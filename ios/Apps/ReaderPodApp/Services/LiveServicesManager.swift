@@ -5,6 +5,7 @@ import os
 import PostHog
 import ReaderPodCore
 import RevenueCat
+import Security
 import StoreKit
 #if canImport(UIKit)
 import UIKit
@@ -228,12 +229,12 @@ public enum LiveServicesManager {
     }
 
     public static var currentUserID: String? {
-        guard isClerkConfigured else { return nil }
+        guard isClerkConfigured, !productSigningOut else { return nil }
         return Clerk.shared.user?.id
     }
 
     public static var currentUserEmail: String? {
-        guard isClerkConfigured else { return nil }
+        guard isClerkConfigured, !productSigningOut else { return nil }
         return Clerk.shared.user?.primaryEmailAddress?.emailAddress
     }
 
@@ -258,7 +259,9 @@ public enum LiveServicesManager {
     }
 
     private static var productGeneration: UInt64 = 0
-    private static var productSigningOut = false
+    private static var activeSignOutCount = 0
+    private static var productSigningOut: Bool { activeSignOutCount > 0 }
+    private static var freshInstallSignOutTask: Task<Void, Never>?
 
     // Pin the SDK-owned user and active session before and after token retrieval.
     // This is the same first-party lease boundary used by the protected native client.
@@ -422,6 +425,28 @@ public enum LiveServicesManager {
         guard !isConfigured else { return }
         isConfigured = true
 
+        // Reconcile fresh install / uninstall+reinstall BEFORE Clerk hydrates iOS Keychain items.
+        // iOS wipes UserDefaults on uninstall while preserving Keychain; ClerkKit's own
+        // `reconcileBiometricCredentialsForCurrentInstallation()` only clears biometric entries
+        // and leaves `clerkDeviceToken` and `cachedClient` intact unless purged here first.
+        let installResetDecision = InstallSessionResetPolicy.evaluate(defaults: .standard)
+        let isFreshInstallPurge: Bool
+        switch installResetDecision {
+        case .preserveSession:
+            isFreshInstallPurge = false
+        case .preserveSessionAndMarkSentinel:
+            InstallSessionResetPolicy.markInstalled(in: .standard)
+            isFreshInstallPurge = false
+        case .purgeStaleKeychainSession:
+            isFreshInstallPurge = true
+            let purgeResult = purgeStaleInstallKeychainItems()
+            if purgeResult {
+                InstallSessionResetPolicy.markInstalled(in: .standard)
+            } else {
+                InstallSessionResetPolicy.markPurgePending(in: .standard)
+            }
+        }
+
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
@@ -440,6 +465,24 @@ public enum LiveServicesManager {
            !rcKey.isEmpty
         {
             Purchases.configure(withAPIKey: rcKey)
+        }
+
+        if isFreshInstallPurge {
+            let hasResidualClerkSession = isClerkConfigured && (Clerk.shared.user != nil || Clerk.shared.session != nil)
+            let hasResidualPurchasesUser = Purchases.isConfigured && !Purchases.shared.isAnonymous
+            if hasResidualClerkSession || hasResidualPurchasesUser {
+                if hasResidualClerkSession {
+                    activeSignOutCount += 1
+                    productGeneration &+= 1
+                    preparedProductLease = nil
+                }
+                freshInstallSignOutTask = Task { @MainActor in
+                    await performDefensiveFreshInstallSignOut(
+                        clearClerk: hasResidualClerkSession,
+                        clearPurchases: hasResidualPurchasesUser
+                    )
+                }
+            }
         }
 
         if let phToken = Bundle.main.object(forInfoDictionaryKey: "POSTHOG_PROJECT_TOKEN") as? String,
@@ -466,6 +509,61 @@ public enum LiveServicesManager {
                 refreshPostHogFeatureFlagCache()
             }
             refreshPostHogFeatureFlagCache()
+        }
+    }
+
+    @discardableResult
+    private static func purgeStaleInstallKeychainItems() -> Bool {
+        let result = InstallSessionResetPolicy.purgeKeychainItems(
+            bundleIdentifier: Bundle.main.bundleIdentifier
+        ) { query in
+            SecItemDelete(query)
+        }
+        for attempt in result.attempts {
+            switch attempt.classification {
+            case .cleared, .unsupportedInEnvironment:
+                break
+            case .deferredDeviceLocked:
+                logger.warning(
+                    "Deferred fresh-install Keychain purge for \(attempt.service, privacy: .public) (dataProtection=\(attempt.isDataProtectionQuery)): device locked"
+                )
+            case .failed(let code):
+                logger.error(
+                    "Fresh-install Keychain purge failed for \(attempt.service, privacy: .public) (dataProtection=\(attempt.isDataProtectionQuery)): OSStatus \(code)"
+                )
+            }
+        }
+        return result.allCleared
+    }
+
+    private static func performDefensiveFreshInstallSignOut(
+        clearClerk: Bool,
+        clearPurchases: Bool
+    ) async {
+        defer {
+            if clearClerk {
+                activeSignOutCount = max(0, activeSignOutCount - 1)
+            }
+            freshInstallSignOutTask = nil
+        }
+        if clearClerk && isClerkConfigured {
+            try? await Clerk.shared.auth.signOut()
+            Clerk.clearAllKeychainItems()
+            UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
+        }
+        if clearPurchases && Purchases.isConfigured && !Purchases.shared.isAnonymous {
+            // Reset RevenueCat to an anonymous user without wiping StoreKit 2 entitlements.
+            _ = try? await Purchases.shared.logOut()
+        }
+        if clearClerk {
+            if Clerk.shared.user == nil && Clerk.shared.session == nil && purgeStaleInstallKeychainItems() {
+                InstallSessionResetPolicy.markInstalled(in: .standard)
+            }
+            ReaderPodAppStore.current?.reconcileAuthenticationState()
+            NotificationCenter.default.post(
+                name: Notification.Name("app.readerpod.authDidChange"),
+                object: nil
+            )
         }
     }
 
@@ -678,6 +776,7 @@ public enum LiveServicesManager {
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
     /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
+        await freshInstallSignOutTask?.value
         if let email = currentUserEmail, !email.isEmpty {
             UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
         }
@@ -808,6 +907,7 @@ public enum LiveServicesManager {
     /// so step-up reverification produces a freshly verified session instead of failing with `session_exists`.
     public static func sendEmailCode(to email: String, reauthenticate: Bool = false) async throws -> ClerkEmailFlow {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured else {
             throw AccountActionError.notConfigured
         }
@@ -857,6 +957,7 @@ public enum LiveServicesManager {
     /// Returns `true` if sign-in completed, `false` if the user cancelled (no error alert should be shown).
     public static func signInWithGoogle(reauthenticate: Bool = false) async throws -> Bool {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured else {
             throw AccountActionError.notConfigured
         }
@@ -1116,13 +1217,14 @@ public enum LiveServicesManager {
     }
 
     public static func signOut() async {
-        productSigningOut = true
+        activeSignOutCount += 1
         productGeneration &+= 1
-        defer { productSigningOut = false }
+        defer { activeSignOutCount = max(0, activeSignOutCount - 1) }
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         if isClerkConfigured {
             try? await Clerk.shared.auth.signOut()
         }
@@ -1166,6 +1268,7 @@ public enum LiveServicesManager {
     /// The profile screen signs out and clears local data after this server confirmation.
     public static func deleteCurrentAccount() async throws -> String {
         configureIfNeeded()
+        await freshInstallSignOutTask?.value
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
