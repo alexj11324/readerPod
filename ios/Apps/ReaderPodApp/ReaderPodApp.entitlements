@@ -4,11 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.app.readerpod.shared</string>
-	</array>
-	<key>com.apple.developer.applesignin</key>
-	<array>
-		<string>Default</string>
+		<string>group.app.readerpod.storecapture.shared</string>
 	</array>
 </dict>
 </plist>

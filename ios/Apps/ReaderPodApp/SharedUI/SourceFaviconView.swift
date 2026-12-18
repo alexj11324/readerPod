@@ -280,6 +280,16 @@ public struct SourceFaviconView: View {
         preferSiteIconOnly ? nil : artworkURL
     }
 
+    private var useStoreCaptureNeutralBadge: Bool {
+        #if DEBUG
+        ["ourworldindata.org", "publicdomainreview.org", "opensource.com"].contains(cleanDomain)
+            && ProcessInfo.processInfo.arguments.contains("--store-capture-fixture")
+            && LiveServicesManager.apiBaseURL.absoluteString == "http://127.0.0.1:9"
+        #else
+        false
+        #endif
+    }
+
     private var effectiveIsCircular: Bool {
         isCircular && effectiveArtworkURL != nil
     }
@@ -310,7 +320,9 @@ public struct SourceFaviconView: View {
 
     public var body: some View {
         Group {
-            if let effectiveArtworkURL {
+            if useStoreCaptureNeutralBadge {
+                fallbackGlobe
+            } else if let effectiveArtworkURL {
                 CachedRemoteImage(
                     url: effectiveArtworkURL,
                     content: { image in

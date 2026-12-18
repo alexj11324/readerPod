@@ -76,6 +76,20 @@ struct ReaderPodApp: App {
         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
+        if launchArguments.contains("--store-capture-fixture"),
+           LiveServicesManager.apiBaseURL.absoluteString == "http://127.0.0.1:9" {
+            initialStore.items = ReaderNativeAcceptanceSeed.makeQueueItems()
+            for index in 0..<6 {
+                if let image = UIImage(named: "StoreCaptureCover\(index)"),
+                   let url = URL(string: "https://readerpod.example.invalid/cover-\(index).png") {
+                    RemoteImageCache.shared.seedMemoryCache(image, for: url)
+                }
+                if let image = UIImage(named: "StoreQueueArtwork\(index)"),
+                   let url = URL(string: "https://readerpod.example.invalid/article-art-\(index).png") {
+                    RemoteImageCache.shared.seedMemoryCache(image, for: url)
+                }
+            }
+        }
         if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
@@ -1022,6 +1036,11 @@ private struct AdaptiveRootView: View {
                 }
                 .id(screen)
             }
+        case "reader_store_long":
+            NavigationStack {
+                ArticleReaderView(item: ReaderNativeAcceptanceSeed.makeSeedItem(), store: store, initialLanguageMode: .original)
+            }
+            .id(screen)
         case "reader_native_highlights":
             let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
                 ?? ReaderNativeAcceptanceSeed.makeSeedItem()
