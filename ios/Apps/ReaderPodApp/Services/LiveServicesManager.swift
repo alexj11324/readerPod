@@ -450,6 +450,8 @@ public enum LiveServicesManager {
             }
         }
 
+        // Existing installations may still have an unscoped email from older builds.
+        UserDefaults.standard.removeObject(forKey: accountEmailDefaultsKey)
         let telemetryEnabled = isTelemetryEnabled
         reliabilityTelemetry.updateContext(buildTelemetryContext())
         reliabilityTelemetry.setEnabled(telemetryEnabled)
@@ -776,13 +778,10 @@ public enum LiveServicesManager {
         preparedProductLease = nil
     }
 
-    /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
+    /// Syncs the authenticated Clerk user identity to RevenueCat and PostHog,
     /// and initializes the backend product session (`POST /v1/users/session/initialize`).
     public static func syncAuthenticatedIdentity() async {
         await freshInstallSignOutTask?.value
-        if let email = currentUserEmail, !email.isEmpty {
-            UserDefaults.standard.set(email, forKey: accountEmailDefaultsKey)
-        }
         guard let userID = currentUserID, !userID.isEmpty else { return }
         if isPostHogConfigured, isTelemetryEnabled {
             PostHogBackgroundCallbackBridge.identifyAndReloadFeatureFlags(

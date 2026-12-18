@@ -981,7 +981,6 @@ private struct AdaptiveRootView: View {
         }
         return nil
     }()
-    @State private var debugEmail: String = "e2e+clerk_test@example.com"
     #endif
 
     var body: some View {
@@ -1335,7 +1334,7 @@ private struct AdaptiveRootView: View {
             }
         case "account":
             NavigationStack {
-                AccountSettingsView(store: store, userEmail: $debugEmail, onAccountClosed: {})
+                AccountSettingsView(store: store, onAccountClosed: {})
             }
         case "connections":
             NavigationStack {
