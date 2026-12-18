@@ -17,7 +17,7 @@ public struct MainTabView: View {
         store.isPresentingRootAudioSheet = false
         store.pendingJumpLocatorID = locatorID
         let libraryItem = store.item(for: item.id)
-        let resolved = libraryItem ?? item
+        let resolved = store.resolvedLibraryItem(for: item)
         if store.selectedPrimaryTab == .search {
             searchAudioJumpItem = resolved
         } else if libraryItem == nil {

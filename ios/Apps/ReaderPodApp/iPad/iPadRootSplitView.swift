@@ -223,7 +223,7 @@ public struct iPadRootSplitView: View {
     private var detailColumn: some View {
         let playingItem = store.audioPlayer.activeItem
         let selectedPlaybackItem = playingItem.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
-        if let selectedItem = store.item(for: store.selectedArticleID) ?? selectedPlaybackItem {
+        if let selectedItem = selectedPlaybackItem.map({ store.resolvedLibraryItem(for: $0) }) ?? store.item(for: store.selectedArticleID) {
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
                     .id(selectedItem.id)

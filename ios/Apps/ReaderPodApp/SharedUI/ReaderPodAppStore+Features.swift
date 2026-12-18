@@ -308,11 +308,13 @@ public extension ReaderPodAppStore {
     }
 
     func resolvedLibraryItem(for item: LibraryItemViewModel) -> LibraryItemViewModel {
-        matchingLibraryItem(
+        guard var resolved = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
             id: item.id
-        ) ?? item
+        ) else { return item }
+        resolved.discoveryCoverURL = item.discoveryCoverURL ?? resolved.discoveryCoverURL
+        return resolved
     }
 
     func makePreviewItem(from card: DiscoverCardItem) -> LibraryItemViewModel {
@@ -458,7 +460,7 @@ public extension ReaderPodAppStore {
             id: item.id
         ) {
             await ensureExtractedIfPlaceholder(for: existing.id)
-            return self.item(for: existing.id) ?? existing
+            return resolvedLibraryItem(for: item)
         }
 
         let proseCount = item.blocks.filter {

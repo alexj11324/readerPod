@@ -711,7 +711,7 @@ public struct ArticleReaderView: View {
                         onOpenArticle: { playing in
                             activeSheet = nil
                             if playing.id != liveItem.id {
-                                pushedReaderArticle = store.item(for: playing.id) ?? playing
+                                pushedReaderArticle = store.resolvedLibraryItem(for: playing)
                             }
                         }
                     )
