@@ -222,7 +222,7 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         coverImageAspectRatio: Double? = nil,
         detectedLanguage: String = "en",
         topics: [String] = [],
-        readingTimeMinutes: Int = 5,
+        readingTimeMinutes: Int = 0,
         publishedAt: Date? = Date(),
         contentKind: String = "article",
         audioEnclosureURL: String? = nil,
@@ -256,7 +256,7 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.coverImageAspectRatio = coverImageAspectRatio
         self.detectedLanguage = detectedLanguage
         self.topics = topics
-        self.readingTimeMinutes = max(1, readingTimeMinutes)
+        self.readingTimeMinutes = max(0, readingTimeMinutes)
         self.publishedAt = publishedAt
         self.contentKind = contentKind
         self.audioEnclosureURL = audioEnclosureURL
@@ -294,7 +294,7 @@ public struct DiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.coverImageAspectRatio = try container.decodeIfPresent(Double.self, forKey: .coverImageAspectRatio)
         self.detectedLanguage = try container.decode(String.self, forKey: .detectedLanguage)
         self.topics = try container.decodeIfPresent([String].self, forKey: .topics) ?? []
-        self.readingTimeMinutes = try container.decode(Int.self, forKey: .readingTimeMinutes)
+        self.readingTimeMinutes = max(0, try container.decodeIfPresent(Int.self, forKey: .readingTimeMinutes) ?? 0)
         self.publishedAt = try container.decodeIfPresent(Date.self, forKey: .publishedAt)
         self.contentKind = try container.decodeIfPresent(String.self, forKey: .contentKind) ?? "article"
         self.audioEnclosureURL = try container.decodeIfPresent(String.self, forKey: .audioEnclosureURL)

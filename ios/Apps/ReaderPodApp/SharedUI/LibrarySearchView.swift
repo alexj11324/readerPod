@@ -818,7 +818,7 @@ private struct SearchCollectionListView: View {
         case .titleAZ:
             return filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
         case .readingTime:
-            return filtered.sorted { $0.estimatedMinutes < $1.estimatedMinutes }
+            return filtered.sorted { $0.readingLengthSortKey < $1.readingLengthSortKey }
         }
     }
 

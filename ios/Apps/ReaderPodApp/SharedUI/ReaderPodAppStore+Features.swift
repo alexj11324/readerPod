@@ -353,7 +353,7 @@ public extension ReaderPodAppStore {
             accessState: isVerifiedFullCard ? .publicFull : .partialExtraction,
             fallbackReason: nil,
             importStatus: isVerifiedFullCard ? "ready" : "queued",
-            estimatedMinutes: max(1, card.readingTimeMinutes),
+            estimatedMinutes: max(0, card.readingTimeMinutes),
             publishedAt: card.publishedAt == .distantPast ? nil : card.publishedAt,
             savedAt: Date(),
             progressLocatorID: nil,
@@ -420,7 +420,7 @@ public extension ReaderPodAppStore {
             accessState: item.accessState,
             fallbackReason: item.fallbackReason,
             importStatus: item.importStatus,
-            estimatedMinutes: max(1, item.estimatedMinutes),
+            estimatedMinutes: max(0, item.estimatedMinutes),
             publishedAt: item.publishedAt,
             savedAt: Date(),
             progressLocatorID: item.progressLocatorID,
@@ -601,7 +601,7 @@ public extension ReaderPodAppStore {
             updated.importStatus = updated.accessState == .fetchFailed
                 ? "failed"
                 : (isPaywall || updated.accessState == .partialExtraction ? "fallback" : "ready")
-            updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
+            updated.estimatedMinutes = max(0, extracted.estimatedReadingMinutes)
             if let publishedAt = extracted.publishedAt {
                 updated.publishedAt = publishedAt
             }
@@ -1387,7 +1387,7 @@ public extension ReaderPodAppStore {
                 accessState: .publicFull,
                 fallbackReason: nil,
                 importStatus: "ready",
-                estimatedMinutes: max(1, dto.estimatedReadMinutes),
+                estimatedMinutes: max(0, dto.estimatedReadMinutes),
                 publishedAt: receivedDate,
                 savedAt: receivedDate,
                 progressLocatorID: nil,
@@ -1556,7 +1556,7 @@ public extension ReaderPodAppStore {
             accessState: .authorizedFull,
             fallbackReason: nil,
             importStatus: "ready",
-            estimatedMinutes: 15,
+            estimatedMinutes: 0,
             publishedAt: Date(),
             savedAt: Date(),
             progressLocatorID: nil,

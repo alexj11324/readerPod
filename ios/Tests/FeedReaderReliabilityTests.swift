@@ -44,6 +44,10 @@ final class FeedReaderReliabilityTests: XCTestCase {
 
         let savedItem = try XCTUnwrap(store.items.first(where: { $0.canonicalURL == "https://sspai.com/post/120244" }))
         XCTAssertEqual(savedItem.bodyCompleteness, .summaryOnly)
+        XCTAssertEqual(entry.estimatedReadingMinutes, 0)
+        XCTAssertEqual(savedItem.estimatedMinutes, 0)
+        XCTAssertFalse(savedItem.shouldDisplayReadingTime)
+        XCTAssertEqual(savedItem.toLocalRecord.estimatedMinutes, 0)
         XCTAssertEqual(savedItem.importStatus, "queued")
         XCTAssertTrue(savedItem.blocks.isEmpty)
 
@@ -51,6 +55,44 @@ final class FeedReaderReliabilityTests: XCTestCase {
         store.updateReadingProgress(itemID: savedItem.id, locatorID: "blk_0", ratio: 1.0)
         let afterProgress = try XCTUnwrap(store.item(for: savedItem.id))
         XCTAssertLessThan(afterProgress.progressRatio, 0.95)
+    }
+
+    func testDiscoverTimeIsUnknownUnlessMeasuredOrReported() throws {
+        let decoder = JSONDecoder()
+        func minutes(_ json: String) throws -> Int {
+            let decoded = try decoder.decode(LiveDiscoverCard.self, from: Data(json.utf8))
+            let fromCache = try decoder.decode(LiveDiscoverCard.self, from: JSONEncoder().encode(decoded))
+            return fromCache.toDiscoverCardItem(index: 0).readingTimeMinutes
+        }
+        XCTAssertEqual(try minutes(#"{"title":"No timing"}"#), 0)
+        XCTAssertEqual(try minutes(#"{"title":"Short","reading_time_minutes":1}"#), 1)
+        XCTAssertEqual(try minutes(#"{"title":"Media","duration_seconds":121}"#), 3)
+
+        let cards = try decoder.decode([LiveDiscoverCard].self, from: Data(
+            #"[{"id":"unknown"},{"id":"known","reading_time_minutes":5},{"id":"long","reading_time_minutes":12}]"#.utf8
+        ))
+        let response = LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "five_min_reads", title: "5-Min Reads", cards: cards),
+            LiveDiscoverSection(sectionKey: "for_you", title: "For You", cards: cards)
+        ])
+        let sections = LiveDiscoverService.mapSections(from: response).liveSections
+        XCTAssertEqual(sections.first?.items.map(\.id), ["known"])
+        XCTAssertEqual(sections.last?.items.map(\.id), ["unknown", "known", "long"])
+
+        let words = Array(repeating: "word", count: 441).joined(separator: " ")
+        func authorCard(_ completeness: BodyCompleteness) -> DiscoverCardItem {
+            let entry = RSSFeedEntry(
+                title: "Essay", link: "https://publisher.example/story", summary: words,
+                paragraphs: [words], author: nil, publishedAt: nil, bodyCompleteness: completeness
+            )
+            return AuthorDirectory.makeDiscoverCard(from: entry, index: 1, fallbackAuthor: "Author", fallbackDomain: "publisher.example")
+        }
+        let teaser = authorCard(.summaryOnly)
+        XCTAssertEqual(teaser.readingTimeMinutes, 0)
+        XCTAssertEqual(AuthorDirectory.essayMetadataLine(for: teaser, sourceLabel: "Source"), "Source")
+        let full = authorCard(.full)
+        XCTAssertEqual(full.readingTimeMinutes, 3)
+        XCTAssertEqual(AuthorDirectory.essayMetadataLine(for: full, sourceLabel: "Source"), "Source · 3 min")
     }
 
     func testWebSyncRetryKeepsInstalledEditionAndDoesNotBorrowAnotherArticle() {

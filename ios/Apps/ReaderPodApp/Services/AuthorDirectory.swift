@@ -923,7 +923,7 @@ public enum AuthorDirectory {
                     detectedLanguage: "en",
                     translatedTitle: nil,
                     translatedSummary: nil,
-                    readingTimeMinutes: 8,
+                    readingTimeMinutes: 0,
                     coverImageURL: nil,
                     editorialTone: .slate,
                     topics: [],
@@ -985,7 +985,7 @@ public enum AuthorDirectory {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: max(1, article.readingTimeMinutes ?? 8),
+            readingTimeMinutes: max(0, article.readingTimeMinutes ?? 0),
             coverImageURL: article.coverImageURL,
             editorialTone: .slate,
             topics: [],
@@ -1018,14 +1018,7 @@ public enum AuthorDirectory {
             }
             return fallbackAuthor
         }()
-        let paragraphTexts = entry.paragraphs.isEmpty
-            ? (entry.summary.isEmpty ? [] : [entry.summary])
-            : entry.paragraphs
-        let blocks = paragraphTexts.enumerated().map { offset, text in
-            ContentBlock(locatorID: "rss-\(index)-p-\(offset)", position: offset, blockType: "paragraph", plainText: text)
-        }
-        let wordCount = paragraphTexts.joined(separator: " ").split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
-        let readingMinutes = max(1, min(60, Int(ceil(Double(max(wordCount, 220)) / 220.0))))
+        let blocks = entry.contentBlocks(idPrefix: "rss-\(index)")
         let stableID = entry.link.isEmpty ? "rss-\(fallbackDomain)-\(index)" : "rss-\(entry.link)"
         return DiscoverCardItem(
             id: stableID,
@@ -1041,14 +1034,16 @@ public enum AuthorDirectory {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: readingMinutes,
+            readingTimeMinutes: entry.estimatedReadingMinutes,
             coverImageURL: entry.coverImageURL,
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,
             reasonLabel: "From \(entryAuthor)",
             publishedAt: entry.publishedAt ?? .distantPast,
-            blocks: blocks
+            blocks: blocks,
+            bodyCompleteness: entry.bodyCompleteness,
+            contentVersion: entry.contentVersion
         )
     }
 
@@ -1244,7 +1239,9 @@ public enum AuthorDirectory {
         if essay.publishedAt != .distantPast {
             parts.append(essay.publishedAt.formatted(.dateTime.year()))
         }
-        parts.append("\(max(1, essay.readingTimeMinutes)) min")
+        if essay.readingTimeMinutes > 0 {
+            parts.append("\(essay.readingTimeMinutes) min")
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -1373,7 +1370,7 @@ public enum AuthorDirectory {
                 detectedLanguage: "en",
                 translatedTitle: nil,
                 translatedSummary: nil,
-                readingTimeMinutes: max(1, item.estimatedMinutes),
+                readingTimeMinutes: item.estimatedMinutes,
                 coverImageURL: rowArtworkURL,
                 editorialTone: .slate,
                 topics: item.tags,

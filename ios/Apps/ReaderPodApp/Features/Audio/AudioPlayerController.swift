@@ -396,8 +396,8 @@ public final class AudioPlayerController: NSObject {
                 activeLocatorID = segment.locatorID
             } else if isSameItem, remoteStreamPlayer != nil, elapsedSeconds < max(totalSeconds - 1.5, 0) {
                 startingSeconds = elapsedSeconds
-            } else if !isSameItem, item.progressRatio > 0.01, item.progressRatio < 0.95 {
-                let estimatedTotal = Double(max(1, item.estimatedMinutes) * 60)
+            } else if !isSameItem, item.estimatedMinutes > 0, item.progressRatio > 0.01, item.progressRatio < 0.95 {
+                let estimatedTotal = Double(item.estimatedMinutes) * 60
                 startingSeconds = estimatedTotal * item.progressRatio
             } else {
                 startingSeconds = 0
@@ -1077,7 +1077,7 @@ public final class AudioPlayerController: NSObject {
         isOfflinePreviewFallback = false
         isBuffering = true
         activeSpokenRange = nil
-        totalSeconds = max(1, Double(max(1, item.estimatedMinutes) * 60))
+        totalSeconds = Double(max(0, item.estimatedMinutes)) * 60
         elapsedSeconds = max(0, startingAtSeconds)
 
         remoteStreamTimeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
