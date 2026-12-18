@@ -235,6 +235,7 @@ public struct FullAudioPlayerSheet: View {
     @State private var isScrubbing: Bool = false
     @State private var scrubbedSeconds: Double = 0
     @State private var isShowingLiveTranscript: Bool = false
+    @State private var followsTranscript = true
     @State private var isPresentingVoicePicker: Bool = false
     @State private var isChaptersExpanded: Bool = false
 
@@ -423,6 +424,7 @@ public struct FullAudioPlayerSheet: View {
                                     set: { newVal in
                                         scrubbedSeconds = newVal
                                         if !isScrubbing {
+                                            followsTranscript = true
                                             controller.seek(to: newVal)
                                         }
                                     }
@@ -434,6 +436,7 @@ public struct FullAudioPlayerSheet: View {
                                     }
                                     isScrubbing = editing
                                     if !editing {
+                                        followsTranscript = true
                                         controller.seek(to: scrubbedSeconds)
                                     }
                                 }
@@ -949,6 +952,7 @@ public struct FullAudioPlayerSheet: View {
                             ForEach(item.transcriptSegments, id: \.locatorID) { segment in
                                 let isCurrent = controller.activeLocatorID == segment.locatorID
                                 Button {
+                                    followsTranscript = true
                                     controller.seekToLocator(segment.locatorID)
                                     onSelectLocator?(segment.locatorID)
                                     if !controller.isPlaying {
@@ -988,17 +992,7 @@ public struct FullAudioPlayerSheet: View {
                         }
                     }
                     .mask(transcriptFadeMask)
-                    .onAppear {
-                        if let activeID = controller.activeLocatorID {
-                            proxy.scrollTo(activeID, anchor: .center)
-                        }
-                    }
-                    .onChange(of: controller.activeLocatorID) { _, newID in
-                        guard let newID else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
-                            proxy.scrollTo(newID, anchor: .center)
-                        }
-                    }
+                    .modifier(transcriptFollow(proxy: proxy))
                 }
             }
         } else if controller.spokenBlocks.isEmpty {
@@ -1015,8 +1009,11 @@ public struct FullAudioPlayerSheet: View {
                         Spacer(minLength: 24)
                         ForEach(Array(controller.spokenBlocks.enumerated()), id: \.element.locatorID) { index, block in
                             let isCurrent = controller.activeLocatorID == block.locatorID
-                            let spokenText = controller.textToSpeak(for: block)
+                            let spokenText = isCurrent
+                                ? controller.tickState.spokenText ?? controller.textToSpeak(for: block)
+                                : controller.textToSpeak(for: block)
                             Button {
+                                followsTranscript = true
                                 controller.seekToLocator(block.locatorID)
                                 onSelectLocator?(block.locatorID)
                                 if !controller.isPlaying {
@@ -1028,7 +1025,8 @@ public struct FullAudioPlayerSheet: View {
                                     baseColor: primaryInk.opacity(index < controller.currentBlockIndex ? 0.62 : 0.66),
                                     spokenColor: primaryInk,
                                     upcomingColor: primaryInk.opacity(0.62),
-                                    tickState: isCurrent ? controller.tickState : nil
+                                    tickState: isCurrent ? controller.tickState : nil,
+                                    followsSpokenLine: isCurrent && followsTranscript
                                 )
                                 .font(.system(.title2, design: .serif, weight: .semibold))
                                 .lineSpacing(6)
@@ -1046,18 +1044,45 @@ public struct FullAudioPlayerSheet: View {
                     }
                 }
                 .mask(transcriptFadeMask)
-                .onAppear {
-                    if let activeID = controller.activeLocatorID {
-                        proxy.scrollTo(activeID, anchor: .center)
-                    }
-                }
-                .onChange(of: controller.activeLocatorID) { _, newID in
-                    guard let newID else { return }
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        proxy.scrollTo(newID, anchor: .center)
-                    }
-                }
+                .modifier(transcriptFollow(proxy: proxy))
             }
+        }
+    }
+
+    private func transcriptFollow(proxy: ScrollViewProxy) -> TranscriptFollowModifier {
+        TranscriptFollowModifier(
+            activeLocator: controller.activeLocatorID, followsTranscript: $followsTranscript, proxy: proxy
+        )
+    }
+
+    private struct TranscriptFollowModifier: ViewModifier {
+        let activeLocator: String?
+        @Binding var followsTranscript: Bool
+        let proxy: ScrollViewProxy
+
+        func body(content: Content) -> some View {
+            content
+                .onAppear {
+                    followsTranscript = true
+                    if let activeLocator { proxy.scrollTo(activeLocator, anchor: .top) }
+                }
+                .onScrollPhaseChange { _, phase in
+                    if phase == .interacting { followsTranscript = false }
+                }
+                .onChange(of: activeLocator) { _, locator in
+                    guard followsTranscript, let locator else { return }
+                    withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(locator, anchor: .top) }
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !followsTranscript, let activeLocator {
+                        Button("Follow playback") {
+                            followsTranscript = true
+                            withAnimation(.easeInOut(duration: 0.25)) { proxy.scrollTo(activeLocator, anchor: .top) }
+                        }
+                        .buttonStyle(.bordered)
+                        .padding(.bottom, DesignTokens.Spacing.sm)
+                    }
+                }
         }
     }
 
