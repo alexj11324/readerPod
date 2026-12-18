@@ -1,4 +1,3 @@
-import os
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -153,12 +152,14 @@ class UserEntitlementSchema(Schema):
 
 
 class RevenueCatEventSchema(Schema):
+    environment: str | None = None
     id: str
     type: str
     app_user_id: str
     product_id: str | None = None
     entitlement_ids: list[str] = Field(default_factory=list)
     expiration_at_ms: int | None = None
+    grace_period_expiration_at_ms: int | None = None
     event_timestamp_ms: int
     store: str = "APP_STORE"
 
@@ -169,7 +170,7 @@ class RevenueCatWebhookPayloadSchema(Schema):
 
 
 class RevenueCatWebhookResponseSchema(Schema):
-    status: Literal["applied", "ignored_duplicate", "ignored_stale"]
+    status: Literal["applied", "ignored_duplicate", "ignored_stale", "ignored_environment", "ignored_entitlement", "ignored_event_type"]
     event_id: str
 
 
@@ -279,11 +280,7 @@ def _get_current_user(request: Any) -> UserProfile:
 
 
 def _verify_revenuecat_webhook_auth(request: Any) -> bool:
-    expected = getattr(
-        settings,
-        "REVENUECAT_WEBHOOK_SECRET",
-        os.environ.get("REVENUECAT_WEBHOOK_SECRET", "dev-revenuecat-webhook-secret"),
-    )
+    expected = settings.REVENUECAT_WEBHOOK_SECRET
     auth_header = request.headers.get("Authorization", "")
     if not auth_header.startswith("Bearer "):
         return False

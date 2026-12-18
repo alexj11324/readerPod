@@ -1335,6 +1335,12 @@ def _ms_to_dt(ms: int | None) -> datetime | None:
 def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
     """Idempotently process RevenueCat StoreKit 2 lifecycle events with zero data loss."""
     event_id = str(event["id"])
+    expected_environment = settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT.upper()
+    if expected_environment not in {"SANDBOX", "PRODUCTION"} or event.get("environment") != expected_environment:
+        # The same integration can deliver sandbox and production events. Do not even
+        # resolve the account, consume an event ID or advance its clock for the wrong store.
+        return {"status": "ignored_environment", "event_id": event_id}
+
     event_type = str(event["type"]).upper()
     app_user_id = str(event["app_user_id"])
     event_ts_ms = int(event["event_timestamp_ms"])
@@ -1351,6 +1357,11 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
     with transaction.atomic():
         if EntitlementEvent.objects.filter(event_id=event_id).exists():
             return {"status": "ignored_duplicate", "event_id": event_id}
+
+        # This legacy table projects only the Pro entitlement; it must never promote
+        # a Plus-only purchase to Pro, nor revoke Pro because an unrelated product expired.
+        if "pro" not in (event.get("entitlement_ids") or []):
+            return {"status": "ignored_entitlement", "event_id": event_id}
 
         user = _resolve_user_for_revenuecat(app_user_id)
         if user is None:
@@ -1390,11 +1401,17 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             entitlement.grace_period_expires_at = None
             pro_active = True
         elif event_type == "BILLING_ISSUE":
-            entitlement.tier = UserEntitlement.Tier.PRO
-            entitlement.status = UserEntitlement.Status.GRACE_PERIOD
-            entitlement.grace_period_expires_at = expires_at or (now + timedelta(days=7))
-            pro_active = True
-        elif event_type == "CANCELLATION":
+            grace_until = _ms_to_dt(event.get("grace_period_expiration_at_ms"))
+            in_grace = grace_until is not None and grace_until > now
+            pro_active = in_grace or (expires_at is not None and expires_at > now)
+            entitlement.tier = UserEntitlement.Tier.PRO if pro_active else UserEntitlement.Tier.FREE
+            entitlement.status = (
+                UserEntitlement.Status.GRACE_PERIOD if in_grace else
+                UserEntitlement.Status.ACTIVE if pro_active else UserEntitlement.Status.BILLING_RETRY
+            )
+            entitlement.expires_at = expires_at
+            entitlement.grace_period_expires_at = grace_until
+        elif event_type in {"CANCELLATION", "SUBSCRIPTION_EXTENDED"}:
             # User stays Pro until current paid period ends; zero data loss.
             still_valid = bool(expires_at and expires_at > now)
             entitlement.tier = UserEntitlement.Tier.PRO if still_valid else UserEntitlement.Tier.FREE
@@ -1408,12 +1425,14 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             entitlement.status = UserEntitlement.Status.REVOKED
             entitlement.expires_at = expires_at or now
             pro_active = False
-        else:
-            # EXPIRATION or unknown downgrade: downgrade to free with ZERO data loss.
+        elif event_type == "EXPIRATION":
             entitlement.tier = UserEntitlement.Tier.FREE
             entitlement.status = UserEntitlement.Status.EXPIRED
             entitlement.expires_at = expires_at or now
             pro_active = False
+        else:
+            # Unknown events are not evidence of a grant or revocation.
+            return {"status": "ignored_event_type", "event_id": event_id}
 
         if product_id:
             entitlement.product_id = str(product_id)

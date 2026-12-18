@@ -159,10 +159,10 @@ it("keeps the admitted owner for cold Nova synthesis, preview and quota status (
     assert.ok(users.has(id));
     lookups.push(id);
     const tier = tiers.get(id);
-    if (!tier) return Response.json({}, { status: 404 });
+    if (!tier) return Response.json({ subscriber: { entitlements: {} } });
     return Response.json({ subscriber: {
       entitlements: { [tier]: { expires_date: expires, product_identifier: "product.fixture" } },
-      subscriptions: { "product.fixture": { period_type: id === ids.intro ? "trial" : "normal" } },
+      subscriptions: { "product.fixture": { is_sandbox: false, period_type: id === ids.intro ? "trial" : "normal" } },
     } });
   });
   setClerkJwtVerifierForTests(async token => users.has(token) ? { ok: true, sub: token } : { ok: false });
@@ -207,7 +207,8 @@ it("keeps the admitted owner for cold Nova synthesis, preview and quota status (
     assert.equal(refusal.status, 402);
     assert.equal((await refusal.json()).code, code);
   }
-  assert.deepEqual(lookups, Object.values(ids));
+  // Rollback receipts are not cached without environment provenance. Every read must still use the admitted owner.
+  assert.deepEqual([...new Set(lookups)], Object.values(ids));
   assert.equal(synthCalls, 4, "only entitled, within-allowance calls get to synthesis");
   assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
 });
@@ -232,6 +233,12 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   t.mock.method(globalThis, "fetch", async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     assert.equal(url.origin, "https://api.revenuecat.com");
+    if (url.pathname === `/v1/subscribers/${reviewOnly}`) {
+      return Response.json({ subscriber: {
+        entitlements: { pro: { product_identifier: "sandbox.pro", expires_date: null } },
+        subscriptions: { "sandbox.pro": { is_sandbox: true } },
+      } });
+    }
     const purchaseEnv = url.searchParams.get("environment");
     assert.ok(["production", "sandbox"].includes(purchaseEnv));
     assert.equal(new Headers(init.headers).get("Authorization"), "Bearer v2_fixture_only");
@@ -382,6 +389,7 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
       ...env,
       USER_QUOTA_LEDGER: makeMockQuotaNamespace(reviewStores),
       REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: cutover,
+      REVENUECAT_SECRET_API_KEY: "legacy_fixture_only",
     };
     const beforeReview = providerCalls;
     const initial = await (await send(reviewOnly, quota, undefined, bindings)).json();
@@ -828,7 +836,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
         skuId: "fish_audio:s3-pro-free",
         capability: "tts_frontier",
         estimatedUnits: 33_333, // ~$0.50/day * 3 = ~$1.50
-        revenueCatFetcher: async () => new Response(JSON.stringify({}), { status: 404 }),
+        revenueCatFetcher: async () => Response.json({ subscriber: { entitlements: {} } }),
         nowMs: ts,
       });
       assert.equal(ok.allowed, true);
@@ -840,7 +848,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
       skuId: "fish_audio:s3-pro-free",
       capability: "tts_frontier",
       estimatedUnits: 2_000,
-      revenueCatFetcher: async () => new Response(JSON.stringify({}), { status: 404 }),
+      revenueCatFetcher: async () => Response.json({ subscriber: { entitlements: {} } }),
       nowMs: BASE_NOW + 3 * 86_400_000,
     });
     assert.equal(monthlyBlocked.allowed, false);
@@ -911,7 +919,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
     assert.equal(spoofBody.current_tier, "free");
     assert.equal(spoofBody.required_tier, "pro");
 
-    // 2. Authenticated Pro subscriber fails closed to "free" without REVENUECAT_SECRET_API_KEY,
+    // 2. Missing RevenueCat verification is unknown, never verified Free,
     //    AND degraded "free" MUST NOT be written into the 5-min tier_cache so adding the secret recovers immediately.
     const stub = quotaNamespace.get(quotaNamespace.idFromName("user:user_pro_recovery"));
     let rcFetchCalls = 0;
@@ -919,8 +927,9 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
       rcFetchCalls += 1;
       return Response.json({
         subscriber: {
+          subscriptions: { "pro.monthly": { is_sandbox: false } },
           entitlements: {
-            pro: { expires_date: "2027-06-01T00:00:00Z" },
+            pro: { expires_date: "2027-06-01T00:00:00Z", product_identifier: "pro.monthly" },
           },
         },
       });
@@ -933,7 +942,7 @@ describe("Structured 402/429 JSON error payloads & REVENUECAT_SECRET_API_KEY fai
       revenueCatFetcher: rcFetcher,
       nowMs: BASE_NOW,
     });
-    assert.equal(degradedTier, "free");
+    assert.equal(degradedTier, null);
     assert.equal(rcFetchCalls, 0, "Must not call RevenueCat without REVENUECAT_SECRET_API_KEY");
     assert.equal(
       storeByName.get("user:user_pro_recovery").store.getCachedPaidTier(BASE_NOW),
@@ -1331,4 +1340,35 @@ describe("handleCachedTtsSynthesize end-to-end integration with UserQuotaLedgerD
     }).monthlyUsedMicroUsd;
     assert.equal(usedAfterReplay, usedAfterFirst);
   });
+});
+
+it("rollback membership cannot trust old unscoped cache, opposite-store or unverifiable receipts (#602)", async () => {
+  const BASE_NOW = Date.UTC(2026, 11, 17);
+  const ledger = makeMockQuotaNamespace(new Map());
+  const stub = ledger.get(ledger.idFromName("user:fixture.rollback"));
+  await stub.fetch("https://quota-do.internal/tier-cache/set", {
+    method: "POST", body: JSON.stringify({ paidTier: "pro", nowMs: BASE_NOW }),
+  });
+  const read = (payload, status = 200, environment = "production") => resolveAuthoritativePaidTier({
+    env: { REVENUECAT_SECRET_API_KEY: "fixture", REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: environment },
+    stub, userId: "fixture.rollback", nowMs: BASE_NOW,
+    revenueCatFetcher: async () => Response.json(payload, { status }),
+  });
+  const mixed = { subscriber: {
+    entitlements: { pro: { product_identifier: "a", expires_date: null }, plus: { product_identifier: "b", expires_date: null } },
+    subscriptions: { a: { is_sandbox: true }, b: { is_sandbox: false } },
+  } };
+  const grace = structuredClone(mixed);
+  grace.subscriber.entitlements.plus.expires_date = new Date(BASE_NOW - 86400000).toISOString();
+  grace.subscriber.entitlements.plus.grace_period_expires_date = new Date(BASE_NOW + 86400000).toISOString();
+  assert.equal(await read(grace), "plus");
+  grace.subscriber.entitlements.plus.grace_period_expires_date = new Date(BASE_NOW - 3600000).toISOString();
+  assert.equal(await read(grace), "free");
+  assert.equal(await read(mixed), "plus");
+  assert.equal(await read(mixed, 200, "sandbox"), "pro");
+  assert.equal(await read({ subscriber: { entitlements: {} } }), "free");
+  assert.equal(await read({}), null);
+  assert.equal(await read({}, 404), null);
+  assert.equal(await read({}, 503), null);
+  assert.equal(await read({ subscriber: { entitlements: mixed.subscriber.entitlements } }), null);
 });

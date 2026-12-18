@@ -983,7 +983,7 @@ export function resolveQuotaStub(
  * 1. Trusts `X-ReaderPod-Verified-Tier` ONLY when accompanied by a valid internal worker secret.
  * 2. Checks the 5-minute DO SQLite tier cache.
  * 3. After V2 cutover, only same-environment V2 Pro receipts may be cached. Unknown never
- *    starts a trial or falls back to V1. Legacy behavior is unchanged before cutover.
+ *    starts a trial or falls back to V1. The rollback reader rejects unknown or opposite-store evidence.
  */
 export async function resolveAuthoritativePaidTier(params: {
   env: QuotaLedgerEnv;
@@ -1003,30 +1003,17 @@ export async function resolveAuthoritativePaidTier(params: {
   }
 
   const nowMs = params.nowMs ?? Date.now();
-  const useV2 = revenueCatV2Enabled(params.env);
-  const readKey = params.env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-  if (useV2 && !readKey) return null;
-  const environment = useV2 ? revenueCatPurchaseEnvironment(params.env) : undefined;
-  try {
-    // Separate internal protocol names ensure neither version reads or writes the other's
-    // receipts even if a Worker and its running ledger instance upgrade independently.
-    const cachePath = useV2 ? "tier-cache-v2" : "tier-cache";
-    const cacheResp = await params.stub.fetch(`https://quota-do.internal/${cachePath}/get`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ nowMs, environment }),
-    });
-    if (cacheResp.ok) {
-      const cached = (await cacheResp.json()) as { paidTier?: PaidSubscriptionTier | null };
-      if (cached.paidTier === "pro" || (!useV2 && (cached.paidTier === "plus" || cached.paidTier === "free"))) {
-        return cached.paidTier;
-      }
-    }
-  } catch {
-    // Fall through to live lookup
-  }
-
-  if (environment && readKey) {
+  const environment = revenueCatPurchaseEnvironment(params.env);
+  if (revenueCatV2Enabled(params.env)) {
+    const readKey = params.env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
+    if (!readKey) return null;
+    try {
+      const cached = await params.stub.fetch("https://quota-do.internal/tier-cache-v2/get", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ nowMs, environment }),
+      });
+      if (cached.ok && ((await cached.json()) as { paidTier?: string }).paidTier === "pro") return "pro";
+    } catch { /* A cache miss does not change authority. */ }
     const membership = await verifiedRevenueCatMembership(
       params.userId, readKey, environment, params.revenueCatFetcher,
     );
@@ -1046,66 +1033,42 @@ export async function resolveAuthoritativePaidTier(params: {
   }
 
   const rcSecret = (params.env.REVENUECAT_SECRET_API_KEY || "").trim();
-  let resolved: PaidSubscriptionTier = "free";
-  let shouldCache = false;
-  if (rcSecret) {
-    try {
-      const fetcher = params.revenueCatFetcher ?? fetch;
-      const rcResp = await fetcher(
-        `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(params.userId)}`,
-        {
-          method: "GET",
-          headers: {
-            Authorization: `Bearer ${rcSecret}`,
-            Accept: "application/json",
-          },
-        }
-      );
-      if (rcResp.ok) {
-        const rcJson = (await rcResp.json()) as {
-          subscriber?: {
-            entitlements?: Record<string, { expires_date?: string | null }>;
-          };
-        };
-        const ents = rcJson.subscriber?.entitlements || {};
-        const isActive = (key: string): boolean => {
-          const entry = ents[key];
-          if (!entry) return false;
-          if (!entry.expires_date) return true;
-          const expMs = Date.parse(entry.expires_date);
-          return Number.isFinite(expMs) && expMs > nowMs;
-        };
-        if (isActive("pro")) {
-          resolved = "pro";
-        } else if (isActive("plus")) {
-          resolved = "plus";
-        }
-        shouldCache = true;
-      } else if (rcResp.status === 404) {
-        // Subscriber has no purchase history in RevenueCat yet -> authoritative "free".
-        resolved = "free";
-        shouldCache = true;
+  // Old V1 cache rows have no environment. Never consume or repopulate them on rollback.
+  if (!rcSecret) return null;
+  try {
+    const fetcher = params.revenueCatFetcher ?? fetch;
+    const response = await fetcher(
+      `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(params.userId)}`,
+      { method: "GET", headers: { Authorization: `Bearer ${rcSecret}`, Accept: "application/json" } },
+    );
+    if (!response.ok) return null;
+    const { subscriber } = await response.json() as { subscriber?: {
+      entitlements?: Record<string, { product_identifier?: string; expires_date?: string | null; grace_period_expires_date?: string | null }>;
+      subscriptions?: Record<string, { is_sandbox?: boolean; refunded_at?: string | null; grace_period_expires_date?: string | null }>;
+    } };
+    const entitlements = subscriber?.entitlements;
+    if (!entitlements || typeof entitlements !== "object" || Array.isArray(entitlements)) return null;
+    for (const tier of ["pro", "plus"] as const) {
+      const item = entitlements[tier];
+      if (!item) continue;
+      const receipt = item.product_identifier ? subscriber?.subscriptions?.[item.product_identifier] : undefined;
+      if (!receipt || typeof receipt.is_sandbox !== "boolean") return null;
+      if (receipt.is_sandbox !== (environment === "sandbox") || receipt.refunded_at) continue;
+      if (item.expires_date === null) return tier;
+      const expiry = Date.parse(item.expires_date ?? "");
+      if (!Number.isFinite(expiry)) return null;
+      if (expiry > nowMs) return tier;
+      const graceEnd = item.grace_period_expires_date ?? receipt.grace_period_expires_date;
+      if (graceEnd != null) {
+        const grace = Date.parse(graceEnd);
+        if (!Number.isFinite(grace)) return null;
+        if (grace > nowMs) return tier;
       }
-    } catch {
-      resolved = "free";
     }
+    return "free";
+  } catch {
+    return null;
   }
-
-  // Only cache authoritative RevenueCat verdicts — NEVER poison the 5-minute DO tier cache
-  // when REVENUECAT_SECRET_API_KEY is absent or RevenueCat experienced a transient outage.
-  if (shouldCache) {
-    try {
-      await params.stub.fetch("https://quota-do.internal/tier-cache/set", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier: resolved, ttlMs: TIER_CACHE_TTL_MS, nowMs }),
-      });
-    } catch {
-      // Best-effort cache write
-    }
-  }
-
-  return resolved;
 }
 
 export interface EdgeQuotaGateHandle {
