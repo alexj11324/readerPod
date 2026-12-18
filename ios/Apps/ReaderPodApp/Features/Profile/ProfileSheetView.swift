@@ -70,7 +70,7 @@ public struct ProfileSheetView: View {
         if store.isReverseTrialActive {
             return "Trial · \(store.trialDaysRemaining)d left"
         }
-        if store.subscriptionVerification?.tier == .free { return "Free" }
+        if store.isConfirmedFree { return "Free" }
         return store.isSubscriptionStatusUnavailable ? "Status unavailable" : "Checking subscription…"
     }
 

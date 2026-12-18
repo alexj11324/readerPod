@@ -4721,21 +4721,8 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         ? `user:${productSubject}`
         : `anon:${getClientIp(request)}`;
       const stub = resolveQuotaStub(env, ledgerKey);
-      if (!stub) {
-        if (revenueCatV2Enabled(env)) return quotaMembershipUnavailable(env);
-        return Response.json(
-          {
-            effective_tier: productSubject ? "trial" : "free",
-            paid_tier: "free",
-            trial_active: Boolean(productSubject),
-            trial_started_at: null,
-            trial_expires_at: null,
-            trial_days_remaining: productSubject ? 7 : 0,
-            frontier_tts_allowed: Boolean(productSubject),
-          },
-          { status: 200, headers: { "Cache-Control": "no-store" } }
-        );
-      }
+      // A missing ledger is not evidence of a trial, a free account, or paid access.
+      if (!stub) return quotaMembershipUnavailable(env);
       const paidTier = await resolveAuthoritativePaidTier({
         env,
         stub,

@@ -222,7 +222,6 @@ struct ReaderPodApp: App {
                     await store.backfillMissingAutoTagsIfNeeded()
                 }
                 LiveServicesManager.reloadFeatureFlags {
-                    store.syncSilentAutoTrial()
                     scheduleCalmGrowthEvaluation(delayMilliseconds: 1_800)
                 }
             }
