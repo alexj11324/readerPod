@@ -102,7 +102,7 @@ ruby -ryaml -rjson -e '
       steps = jobs.dig("publish-backend", "steps") || []
       current = steps.find { |step| step["id"] == "current" } || {}
       unless current.dig("env", "GH_TOKEN") == %q(${{ github.token }}) &&
-             current["run"].to_s.match?(%r{credential\.https://github\.com\.helper=!gh auth git-credential.*fetch .*refs/heads/main})
+             current["run"].to_s.match?(%r{^[ \t]*git -c .*credential\.https://github\.com\.helper=!gh auth git-credential.* fetch .*origin refs/heads/main[ \t]*$})
         errors << "#{path}: the production freshness check must authenticate its private main fetch with the job token"
       end
     end
