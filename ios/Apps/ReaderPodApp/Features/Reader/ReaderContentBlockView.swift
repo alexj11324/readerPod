@@ -5,6 +5,47 @@ import SwiftUI
 import UIKit
 #endif
 
+#if canImport(UIKit)
+/// Pre-computed paragraph fonts and resolved UIKit colors constructed once per reader render pass
+/// above `ForEach(blocks)` so scrolling never re-resolves `UIFontDescriptor` cascades or `UIColor`
+/// wrappers per paragraph.
+struct ReaderParagraphStyleContext {
+    let bodyFont: UIFont
+    let italicFont: UIFont
+    let cjkBodyFont: UIFont?
+    let cjkTranslationFont: UIFont?
+    let primaryUIColor: UIColor
+    let primaryDimmedUIColor: UIColor
+    let secondaryUIColor: UIColor
+    let secondaryDimmedUIColor: UIColor
+
+    @MainActor
+    init(appearance: ReaderAppearanceSettings, systemColorScheme: ColorScheme) {
+        let fontSize = CGFloat(appearance.fontSize)
+        self.bodyFont = appearance.pairedBodyUIFont(size: fontSize)
+        self.italicFont = appearance.pairedBodyUIFont(size: fontSize, italic: true)
+        if appearance.fontFamily.isLatinScript {
+            self.cjkBodyFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.92)
+            self.cjkTranslationFont = appearance.chineseBodyUIFont(size: fontSize, opticalScale: 0.90)
+        } else {
+            self.cjkBodyFont = nil
+            self.cjkTranslationFont = nil
+        }
+        let primary = appearance.theme.primaryTextColor(for: systemColorScheme)
+        let secondary = appearance.theme.secondaryTextColor(for: systemColorScheme)
+        self.primaryUIColor = UIColor(primary)
+        self.primaryDimmedUIColor = UIColor(primary.opacity(0.36))
+        self.secondaryUIColor = UIColor(secondary)
+        self.secondaryDimmedUIColor = UIColor(secondary.opacity(0.36))
+    }
+}
+#else
+struct ReaderParagraphStyleContext {
+    @MainActor
+    init(appearance: ReaderAppearanceSettings, systemColorScheme: ColorScheme) {}
+}
+#endif
+
 /// Layout-stable paragraph & content block renderer for `ArticleReaderView`.
 ///
 /// Architectural guarantees:
@@ -27,6 +68,7 @@ struct ReaderContentBlockView: View {
     let isPlayingAudio: Bool
     let audioTickState: AudioPlaybackTickState?
     let isCenteredAudioPreview: Bool
+    var followsSpokenLine = false
     var originalSearchMatchRanges: [NSRange] = []
     var activeOriginalSearchMatchRange: NSRange? = nil
     var translationSearchMatchRanges: [NSRange] = []
@@ -46,6 +88,7 @@ struct ReaderContentBlockView: View {
     var codeLanguage: String? = nil
     var articleRefererURL: URL? = nil
     var isDeviceOffline: Bool = false
+    var paragraphStyleContext: ReaderParagraphStyleContext? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -72,6 +115,8 @@ struct ReaderContentBlockView: View {
     }
 
     private var translatedText: String {
+        // Keep the visible translation attached to the spoken snapshot until this passage ends.
+        if isAudioPlayingBlock, let spoken = audioTickState?.spokenText(on: .translation) { return spoken }
         if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
             return live
         }
@@ -97,7 +142,7 @@ struct ReaderContentBlockView: View {
             return Color.orange.opacity(0.10)
         }
         if isAudioPlayingBlock {
-            return Color.accentColor.opacity(0.10)
+            return isDarkSurface ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
         }
         if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
@@ -195,27 +240,20 @@ struct ReaderContentBlockView: View {
             }
         }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
-        .overlay(alignment: .leading) {
-            if isAudioPlayingBlock {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor)
-                    .frame(width: 3)
-                    .offset(x: -8)
-            }
-        }
     }
 
     @ViewBuilder
     private func bilingualTranslationTrackView(translatedText: String) -> some View {
         #if canImport(UIKit)
         if isInlineTextKitBlock {
+            let isQuote = block.blockType == "blockquote" || block.blockType == "quote"
+            let resolvedFont = isQuote
+                ? (paragraphStyleContext?.italicFont ?? appearance.pairedBodyUIFont(size: fontSize, italic: true))
+                : (paragraphStyleContext?.bodyFont ?? appearance.pairedBodyUIFont(size: fontSize, italic: false))
             makeTextKit2Paragraph(
                 text: translatedText,
-                font: appearance.pairedBodyUIFont(
-                    size: fontSize,
-                    italic: block.blockType == "blockquote" || block.blockType == "quote"
-                ),
-                textColor: theme.secondaryTextColor(for: systemColorScheme),
+                font: resolvedFont,
+                useSecondaryColor: true,
                 richSpans: [],
                 track: .translation,
                 viewLanguage: targetLanguage.rawValue,
@@ -240,7 +278,7 @@ struct ReaderContentBlockView: View {
         track: HighlightTrack = .original
     ) -> AttributedString {
         var attr = AttributedString(text)
-        if isAudioPlayingBlock, let audioTickState {
+        if isAudioPlayingBlock, let audioTickState, audioTickState.matches(text: text, track: track) {
             let primary = theme.primaryTextColor(for: systemColorScheme)
             SpokenTextHighlighter.apply(
                 to: &attr,
@@ -288,13 +326,14 @@ struct ReaderContentBlockView: View {
 
     @ViewBuilder
     private var primaryBlockBody: some View {
-        let isFullTranslated = languageMode == .fullTranslation && translatedText != block.plainText
-        let displayText = languageMode == .fullTranslation
-            ? translatedText
-            : block.plainText
-        let primaryTrack: HighlightTrack = isFullTranslated ? .translation : .original
+        // If translation was unavailable at playback start, keep showing the audible original
+        // in the single-track reader until this passage finishes, even if the translation arrives.
+        let audibleOriginal = isAudioPlayingBlock ? audioTickState?.spokenText(on: .original) : nil
+        let displayText = languageMode == .fullTranslation ? (audibleOriginal ?? translatedText) : block.plainText
+        let showsTranslation = languageMode == .fullTranslation && audibleOriginal == nil && displayText != block.plainText
+        let primaryTrack: HighlightTrack = showsTranslation ? .translation : .original
         let primaryViewLanguage = primaryTrack == .translation ? targetLanguage.rawValue : articleDetectedLanguage
-        let effectiveSpans: [RichSpan] = languageMode != .fullTranslation ? (block.richSpans ?? []) : []
+        let effectiveSpans: [RichSpan] = primaryTrack == .original ? (block.richSpans ?? []) : []
 
         switch block.blockType {
         case "heading":
@@ -311,8 +350,8 @@ struct ReaderContentBlockView: View {
                 #if canImport(UIKit)
                 makeTextKit2Paragraph(
                     text: displayText,
-                    font: appearance.pairedBodyUIFont(size: fontSize, italic: true),
-                    textColor: theme.secondaryTextColor(for: systemColorScheme),
+                    font: paragraphStyleContext?.italicFont ?? appearance.pairedBodyUIFont(size: fontSize, italic: true),
+                    useSecondaryColor: true,
                     richSpans: effectiveSpans,
                     track: primaryTrack,
                     viewLanguage: primaryViewLanguage
@@ -373,8 +412,8 @@ struct ReaderContentBlockView: View {
                 #if canImport(UIKit)
                 makeTextKit2Paragraph(
                     text: displayText,
-                    font: appearance.pairedBodyUIFont(size: fontSize),
-                    textColor: theme.primaryTextColor(for: systemColorScheme),
+                    font: paragraphStyleContext?.bodyFont ?? appearance.pairedBodyUIFont(size: fontSize),
+                    useSecondaryColor: false,
                     richSpans: effectiveSpans,
                     track: primaryTrack,
                     viewLanguage: primaryViewLanguage
@@ -446,8 +485,8 @@ struct ReaderContentBlockView: View {
             #if canImport(UIKit)
             makeTextKit2Paragraph(
                 text: displayText,
-                font: appearance.pairedBodyUIFont(size: fontSize),
-                textColor: theme.primaryTextColor(for: systemColorScheme),
+                font: paragraphStyleContext?.bodyFont ?? appearance.pairedBodyUIFont(size: fontSize),
+                useSecondaryColor: false,
                 richSpans: effectiveSpans,
                 track: primaryTrack,
                 viewLanguage: primaryViewLanguage
@@ -466,25 +505,47 @@ struct ReaderContentBlockView: View {
     private func makeTextKit2Paragraph(
         text: String,
         font: UIFont,
-        textColor: Color,
+        useSecondaryColor: Bool,
         richSpans: [RichSpan] = [],
         track: HighlightTrack,
         viewLanguage: String,
         isBilingualSecondaryTrack: Bool = false
     ) -> TextKit2ParagraphView {
         let hasCJK = ScriptFontRunDetector.containsCJK(text)
-        let effectiveCJKFont: UIFont? = (appearance.fontFamily.isLatinScript && hasCJK)
-            ? appearance.chineseBodyUIFont(
-                size: fontSize,
-                opticalScale: (languageMode == .fullTranslation || isBilingualSecondaryTrack) ? 0.90 : 0.92
-            )
-            : nil
+        let isTranslationScale = languageMode == .fullTranslation || isBilingualSecondaryTrack
+        let effectiveCJKFont: UIFont?
+        if appearance.fontFamily.isLatinScript && hasCJK {
+            if let ctx = paragraphStyleContext {
+                effectiveCJKFont = isTranslationScale ? ctx.cjkTranslationFont : ctx.cjkBodyFont
+            } else {
+                effectiveCJKFont = appearance.chineseBodyUIFont(
+                    size: fontSize,
+                    opticalScale: isTranslationScale ? 0.90 : 0.92
+                )
+            }
+        } else {
+            effectiveCJKFont = nil
+        }
+        let primaryUIColor: UIColor
+        let dimmedUIColor: UIColor
+        if let ctx = paragraphStyleContext {
+            primaryUIColor = useSecondaryColor ? ctx.secondaryUIColor : ctx.primaryUIColor
+            dimmedUIColor = useSecondaryColor ? ctx.secondaryDimmedUIColor : ctx.primaryDimmedUIColor
+        } else {
+            let textColor = useSecondaryColor
+                ? theme.secondaryTextColor(for: systemColorScheme)
+                : theme.primaryTextColor(for: systemColorScheme)
+            primaryUIColor = UIColor(textColor)
+            dimmedUIColor = UIColor(textColor.opacity(0.36))
+        }
         let effectiveLineSpacing = hasCJK
             ? appearance.opticalChineseLineSpacing
             : CGFloat(appearance.lineSpacing)
-        let trackAnnotations = paragraphAnnotations.filter {
-            $0.resolvedTrack(articleDetectedLanguage: articleDetectedLanguage) == track
-        }
+        let trackAnnotations = paragraphAnnotations.isEmpty
+            ? []
+            : paragraphAnnotations.filter {
+                $0.resolvedTrack(articleDetectedLanguage: articleDetectedLanguage) == track
+            }
         let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
         let activeMatchRange = track == .translation ? activeTranslationSearchMatchRange : activeOriginalSearchMatchRange
 
@@ -493,8 +554,8 @@ struct ReaderContentBlockView: View {
             font: font,
             cjkFont: effectiveCJKFont,
             lineSpacing: effectiveLineSpacing,
-            primaryColor: UIColor(textColor),
-            dimmedColor: UIColor(textColor.opacity(0.36)),
+            primaryColor: primaryUIColor,
+            dimmedColor: dimmedUIColor,
             locatorID: block.locatorID,
             track: track,
             viewLanguage: viewLanguage,
@@ -504,8 +565,9 @@ struct ReaderContentBlockView: View {
             isDarkSurface: isDarkSurface,
             searchMatchRanges: matchRanges,
             activeSearchMatchRange: activeMatchRange,
-            isAudioPlayingBlock: isAudioPlayingBlock && !isBilingualSecondaryTrack,
-            audioTickState: isBilingualSecondaryTrack ? nil : audioTickState,
+            isAudioPlayingBlock: isAudioPlayingBlock,
+            audioTickState: audioTickState,
+            followsSpokenLine: followsSpokenLine,
             onHighlightSelection: { anchor, color, style in
                 onQuickHighlight(anchor, color, style)
             },
@@ -723,14 +785,35 @@ struct ReaderToastState: Equatable {
     }
 }
 
-/// Plain non-observed reference holder for 120Hz scroll geometry so scrolling never triggers
-/// full-view SwiftUI invalidation storms (only anchor locator ID changes invalidate).
+/// Plain non-observed reference holder for 120Hz scroll geometry and deferred progress state so
+/// scrolling never triggers full-view SwiftUI invalidation storms or mid-scroll GRDB writes.
 final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
     var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
+    var isDraggingScroll: Bool = false
+    var isScrolling: Bool = false
+    var isNearArticleEnd: Bool = false
+    var centeredLocatorID: String?
+    var activeLocatorID: String?
+    var firstVisibleLocatorID: String?
+    var pendingProgressBlock: ContentBlock?
+    var lastPersistedProgressRatio: Double = -1
 
-    func centeredLocatorID() -> String? {
+    func resetForNewArticle() {
+        blockFrames.removeAll()
+        scrollOffsetY = 0
+        isDraggingScroll = false
+        isScrolling = false
+        isNearArticleEnd = false
+        centeredLocatorID = nil
+        activeLocatorID = nil
+        firstVisibleLocatorID = nil
+        pendingProgressBlock = nil
+        lastPersistedProgressRatio = -1
+    }
+
+    func computeCenteredLocatorID() -> String? {
         guard viewportHeight > 0, !blockFrames.isEmpty else { return nil }
         let targetY = Double(viewportHeight) * 0.45
         let inViewport = blockFrames.filter { $0.value.midY > 0 && $0.value.midY < Double(viewportHeight) }

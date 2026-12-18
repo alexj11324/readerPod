@@ -596,6 +596,13 @@ struct MarkdownBlockProjectorTests {
         ![Q4 Growth Chart](https://cdn.example.com/charts/q4-growth.png)
         """
 
+        #if DEBUG
+        // TSan checks the same cold/warm projections, not instrumented wall time.
+        let longCold = MarkdownBlockProjector.project(markdown: longFormMarkdown)
+        let longWarmLast = MarkdownBlockProjector.project(markdown: longFormMarkdown)
+        let nlCold = MarkdownBlockProjector.project(markdown: newsletterMarkdown)
+        let nlWarmLast = MarkdownBlockProjector.project(markdown: newsletterMarkdown)
+        #else
         let clock = ContinuousClock()
 
         let longColdStart = clock.now
@@ -636,18 +643,18 @@ struct MarkdownBlockProjectorTests {
             )
         )
 
+        #expect(longColdMs < 500.0, "140-block cold parse exceeded 500ms budget: \(longColdMs)ms")
+        #expect(longWarmAvgMs < 200.0, "140-block warm parse exceeded 200ms budget: \(longWarmAvgMs)ms")
+        #expect(nlColdMs < 100.0, "#38 newsletter cold parse exceeded 100ms budget: \(nlColdMs)ms")
+        #expect(nlWarmAvgMs < 50.0, "#38 newsletter warm parse exceeded 50ms budget: \(nlWarmAvgMs)ms")
+        #endif
+
         #expect(longCold.blocks.count == 140)
         #expect(longWarmLast.blocks.map(\.locatorID) == longCold.blocks.map(\.locatorID))
         #expect(nlCold.blocks.count == 6)
         #expect(nlWarmLast.blocks.map(\.locatorID) == nlCold.blocks.map(\.locatorID))
         #expect(nlCold.blocks.contains(where: { $0.blockType == "table" }))
         #expect(nlCold.blocks.contains(where: { $0.blockType == "image" && $0.mediaRef == "https://cdn.example.com/charts/q4-growth.png" }))
-
-        // Generous TSan-safe CI ceilings (non-TSan typically < 10ms / < 1ms)
-        #expect(longColdMs < 500.0, "140-block cold parse exceeded 500ms budget: \(longColdMs)ms")
-        #expect(longWarmAvgMs < 200.0, "140-block warm parse exceeded 200ms budget: \(longWarmAvgMs)ms")
-        #expect(nlColdMs < 100.0, "#38 newsletter cold parse exceeded 100ms budget: \(nlColdMs)ms")
-        #expect(nlWarmAvgMs < 50.0, "#38 newsletter warm parse exceeded 50ms budget: \(nlWarmAvgMs)ms")
     }
 
     @Test("Upgrade/rollback matrix (json_v1 -> markdown_v1 -> rollback -> unknown v99) preserves user highlight locators")

@@ -53,6 +53,9 @@ public enum ArticleEditorialMetadata {
 
     /// Returns a thumbnail/artwork URL for list rows (prefers `cover`, then falls back to first inline `image`).
     public static func heroImageURL(for item: LibraryItemViewModel) -> URL? {
+        if let coverURL = item.discoveryCoverURL, !LiveWebArticleExtractor.isWrapperAppIconURL(coverURL) {
+            return coverURL
+        }
         if let coverURL = heroBannerURL(for: item) {
             return coverURL
         }

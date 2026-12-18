@@ -1242,9 +1242,9 @@ public enum AuthorDirectory {
             parts.append(sourceLabel)
         }
         if essay.publishedAt != .distantPast {
-            parts.append(essay.publishedAt.formatted(.dateTime.month(.abbreviated).day().year()))
+            parts.append(essay.publishedAt.formatted(.dateTime.year()))
         }
-        parts.append("\(essay.readingTimeMinutes) min")
+        parts.append("\(max(1, essay.readingTimeMinutes)) min")
         return parts.joined(separator: " · ")
     }
 

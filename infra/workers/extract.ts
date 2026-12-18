@@ -30,6 +30,7 @@ import {
   isDirectMarkdownResponse,
   joinMarkdownFragments,
   normalizeImageLookupKey,
+  sanitizeLinkHref,
   MARKDOWN_V1_CONTENT_FORMAT,
   MARKDOWN_V1_DIALECT,
   MARKDOWN_V1_OFFSET_ENCODING,
@@ -1851,6 +1852,58 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
 }
 
 function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: string): void {
+  // Article charts are external documents, not images or in-reader code.
+  // Convert supported embeds to ordinary links before the extractors see them.
+  for (const frame of root.querySelectorAll("iframe[src], iframe[data-src], iframe[data-lazy-src]")) {
+    const raw = frame.getAttribute("src") || frame.getAttribute("data-src") || frame.getAttribute("data-lazy-src");
+    const href = sanitizeLinkHref(raw, baseUrl);
+    const url = href ? new URL(href) : null;
+    const isDatawrapper = url?.origin === "https://datawrapper.dwcdn.net"
+      && !url.username && !url.password && /^\/[A-Za-z0-9]+(?:\/[0-9]+)?\/?$/.test(url.pathname);
+    if (!isDatawrapper) {
+      if (frame.getAttribute("aria-label")?.trim().toLowerCase() === "table") frame.remove();
+      continue;
+    }
+    if (frame.hasAttribute("hidden") || frame.getAttribute("aria-hidden") === "true") {
+      frame.remove();
+      continue;
+    }
+    const doc = frame.ownerDocument;
+    if (!doc || !url) continue;
+    const row = doc.createElement("p");
+    const link = doc.createElement("a");
+    link.setAttribute("href", url.origin + url.pathname);
+    const label = cleanTextWhitespace(frame.getAttribute("title") || "");
+    link.textContent = label ? `${label} (view original)` : "View original chart or table";
+    row.append(link);
+    frame.replaceWith(row);
+  }
+
+  // A publisher may wrap the first letter separately for drop-cap styling. When that
+  // is a single letter directly followed by the rest of its word, keep them in one
+  // text node before the extractor turns the two inline runs into separate words.
+  for (const cap of Array.from(root.querySelectorAll("p > span.dropcap, p > strong > span.dropcap"))) {
+    const initial = cap.textContent ?? "";
+    const wrapper = cap.parentElement;
+    const start = wrapper?.tagName === "STRONG" && wrapper.childNodes.length === 1 ? wrapper : cap;
+    if (cap.childNodes.length !== 1 || cap.firstChild?.nodeType !== 3 ||
+        !/^[A-Z]$/.test(initial) || start.parentElement?.tagName !== "P") continue;
+    let first = start.parentElement.firstChild;
+    while (first?.nodeType === 3 && !first.textContent?.trim()) first = first.nextSibling;
+    if (first !== start) continue;
+
+    const next = start.nextSibling;
+    const inline = next?.nodeType === 1 ? next as Element : null;
+    // Only unadorned inline wrappers or the known editorial emphasis class are safe.
+    // Never move the visible letter into hidden, interactive, or styled content.
+    if (inline && (inline.tagName !== "SPAN" ||
+        [...inline.attributes].some(({ name, value }) => name !== "class" || value !== "bolded"))) continue;
+    const suffix = inline ? inline.firstChild : next;
+    if (suffix?.nodeType !== 3 || !/^[a-z]/.test(suffix.textContent ?? "")) continue;
+    suffix.textContent = initial + suffix.textContent;
+    start.remove();
+  }
+
   // 1. Promote lazy image attributes and preferred non-AVIF <picture> sources to `src` before Defuddle/Readability
   const imgs = Array.from(root.querySelectorAll("img"));
   for (const img of imgs) {

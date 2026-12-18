@@ -257,14 +257,14 @@ enum ReaderPodDailyReminderScheduler {
             let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
             return " — including updates from \(first.title)\(extra)"
         }()
-        if unreadQueue > 0 && unreadInbox > 0 { return "You have \(unreadQueue) queued and \(unreadInbox) inbox articles waiting\(writerSuffix)." }
+        if unreadQueue > 0 && unreadInbox > 0 { return "You have \(unreadQueue) queued and \(unreadInbox) feed articles waiting\(writerSuffix)." }
         if unreadQueue > 0 { return "You have \(unreadQueue) unread \(unreadQueue == 1 ? "article" : "articles") waiting in your Queue\(writerSuffix)." }
-        if unreadInbox > 0 { return "You have \(unreadInbox) new \(unreadInbox == 1 ? "issue" : "issues") waiting in your Inbox\(writerSuffix)." }
+        if unreadInbox > 0 { return "You have \(unreadInbox) new \(unreadInbox == 1 ? "issue" : "issues") waiting in your Feeds\(writerSuffix)." }
         if let firstWriter = priorityWriters.first {
             let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
             return "Check in for new reading from \(firstWriter.title)\(extra) and your Queue."
         }
-        return "Take a calm moment to catch up on your Queue and Inbox."
+        return "Take a calm moment to catch up on your Queue and Feeds."
     }
 }
 
@@ -294,7 +294,7 @@ struct NotificationsOverviewView: View {
         List {
             Section {
                 Toggle(isOn: Binding(get: { pushNotificationsEnabled }, set: { setPushNotifications(enabled: $0) })) {
-                    SettingsIconLabel(icon: "bell.badge", title: "Daily Reading Reminder", subtitle: "Unread Queue & Inbox digest")
+                    SettingsIconLabel(icon: "bell.badge", title: "Daily Reading Reminder", subtitle: "Unread Queue & Feeds digest")
                 }
                 .accessibilityIdentifier("settings.notifications.master")
 
@@ -305,7 +305,7 @@ struct NotificationsOverviewView: View {
                     .accessibilityIdentifier("settings.notifications.reminderTime")
                 }
             } footer: {
-                Text("Schedules a repeating local notification on this device reminding you about unread Queue and Inbox articles.")
+                Text("Schedules a repeating local notification on this device reminding you about unread Queue and Feeds articles.")
             }
 
             Section {
@@ -348,10 +348,7 @@ struct NotificationsOverviewView: View {
             } else {
                 ReaderPodDailyReminderScheduler.cancel()
             }
-        case .denied, .notDetermined:
-            pushNotificationsEnabled = false
-            ReaderPodDailyReminderScheduler.cancel()
-        @unknown default:
+        default:
             pushNotificationsEnabled = false
             ReaderPodDailyReminderScheduler.cancel()
         }
@@ -591,13 +588,8 @@ struct WriterNotificationsListView: View {
                 notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive your daily reading reminder."
             case .notDetermined:
                 do {
-                    let granted = try await center.requestAuthorization(options: [.alert, .sound, .badge])
-                    if granted {
-                        enabledByFeedID[id] = true
-                        UserDefaults.standard.set(true, forKey: key)
-                        if UserDefaults.standard.bool(forKey: "readerpod.customize.pushEnabled") {
-                            await ReaderPodDailyReminderScheduler.schedule(store: store)
-                        }
+                    if try await center.requestAuthorization(options: [.alert, .sound, .badge]) {
+                        await enableWriterNotification(id: id, key: key)
                     } else {
                         notificationAlertMessage = "Notifications were not granted. You can enable them anytime in iOS Settings."
                     }
@@ -605,12 +597,17 @@ struct WriterNotificationsListView: View {
                     notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive reading reminders."
                 }
             default:
-                enabledByFeedID[id] = true
-                UserDefaults.standard.set(true, forKey: key)
-                if UserDefaults.standard.bool(forKey: "readerpod.customize.pushEnabled") {
-                    await ReaderPodDailyReminderScheduler.schedule(store: store)
-                }
+                await enableWriterNotification(id: id, key: key)
             }
+        }
+    }
+
+    @MainActor
+    private func enableWriterNotification(id: String, key: String) async {
+        enabledByFeedID[id] = true
+        UserDefaults.standard.set(true, forKey: key)
+        if UserDefaults.standard.bool(forKey: "readerpod.customize.pushEnabled") {
+            await ReaderPodDailyReminderScheduler.schedule(store: store)
         }
     }
 }
@@ -712,19 +709,40 @@ struct SendFeedbackSheet: View {
 // MARK: - Data Portability Export Preview Sheet (JSON / Markdown)
 
 struct PersonalDataExportSheet: View {
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "PersonalDataExport")
+
     @Bindable var store: ReaderPodAppStore
     @Environment(\.dismiss) private var dismiss
     @State private var selectedFormat: Int = 0
+    @State private var preparedExport: (key: String, url: URL)?
+    @State private var exportAlertTitle: String = "Nothing to Export"
     @State private var exportAlertMessage: String? = nil
 
-    private var exportText: String { selectedFormat == 0 ? store.exportPersonalDataMarkdown() : store.exportPersonalDataJSON() }
     private var formatLabel: String { selectedFormat == 0 ? "Markdown" : "JSON" }
+    private var fileName: String { selectedFormat == 0 ? "readerpod-export.md" : "readerpod-export.json" }
     private var formatDescription: String {
         selectedFormat == 0
-            ? "Readable notes for Obsidian, Notion, Bear, or any text editor."
-            : "Full structured backup for archiving or developer tools."
+            ? "Readable Markdown notes for Obsidian, Bear, or any text editor."
+            : "Full structured JSON backup for archiving or developer tools."
     }
     private var hasExportableData: Bool { !(store.items.isEmpty && store.annotations.isEmpty && store.subscriptions.isEmpty) }
+    private var exportRefreshKey: String { "\(selectedFormat)-\(store.items.count)-\(store.annotationsRevision)-\(store.subscriptions.count)" }
+    private var currentExportURL: URL? { preparedExport?.key == exportRefreshKey ? preparedExport?.url : nil }
+    private var exportText: String { selectedFormat == 0 ? markdownExportContent : store.exportPersonalDataJSON() }
+
+    private var markdownExportContent: String {
+        let base = store.exportPersonalDataMarkdown()
+        guard !base.contains("## Followed Feeds"), !base.contains("## RSS Subscriptions") else { return base }
+        let feedLines: [String] = store.subscriptions.isEmpty
+            ? ["_No followed feeds yet._"]
+            : store.subscriptions.map { sub in
+                let cleanTitle = sub.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let label = cleanTitle.isEmpty ? sub.siteDomain : cleanTitle
+                let cleanURL = sub.feedURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                return cleanURL.isEmpty ? "- \(label) — `\(sub.status.rawValue)`" : "- [\(label)](\(cleanURL)) — `\(sub.status.rawValue)`"
+            }
+        return ([base, "", "## Followed Feeds", ""] + feedLines).joined(separator: "\n")
+    }
 
     private var exportButtonLabel: some View {
         Label("Export \(formatLabel)", systemImage: "square.and.arrow.up")
@@ -741,11 +759,9 @@ struct PersonalDataExportSheet: View {
                 Section("Format") {
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                         Picker("Export Format", selection: $selectedFormat) {
-                            Text("Markdown").tag(0)
-                            Text("JSON").tag(1)
+                            Text("Markdown").tag(0); Text("JSON").tag(1)
                         }
                         .pickerStyle(.segmented)
-
                         Text(formatDescription)
                             .font(DesignTokens.Typography.footnote)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -759,15 +775,22 @@ struct PersonalDataExportSheet: View {
                     exportSummaryRow(icon: "highlighter", title: "Highlights & Notes", count: store.annotations.count)
                     exportSummaryRow(icon: "dot.radiowaves.up.forward", title: "Followed Feeds", count: store.subscriptions.count)
                 } header: { Text("Included in Export") } footer: {
-                    Text("Your data stays yours. Exports are generated locally on this device.")
+                    Text("Your data stays yours. Exports are saved as a local \(fileName) file on this device.")
                 }
 
                 Section {
                     Group {
                         if !hasExportableData {
-                            Button { exportAlertMessage = "There is no library data to export yet." } label: { exportButtonLabel }
+                            Button {
+                                exportAlertTitle = "Nothing to Export"
+                                exportAlertMessage = "There is no library data to export yet."
+                            } label: { exportButtonLabel }
+                        } else if let fileURL = currentExportURL {
+                            ShareLink(item: fileURL, subject: Text("ReaderPod Data Export"), preview: SharePreview(fileName, image: Image(systemName: "doc.text"))) {
+                                exportButtonLabel
+                            }
                         } else {
-                            ShareLink(item: exportText) { exportButtonLabel }
+                            Button { prepareExportFile(surfaceError: true) } label: { exportButtonLabel }
                         }
                     }
                     .buttonStyle(.plain)
@@ -780,20 +803,37 @@ struct PersonalDataExportSheet: View {
             .navigationTitle("Export Data")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .topBarTrailing) { SheetCloseButton { dismiss() } } }
-            .alert("Nothing to Export", isPresented: Binding(get: { exportAlertMessage != nil }, set: { if !$0 { exportAlertMessage = nil } })) {
+            .task(id: exportRefreshKey) {
+                if hasExportableData { prepareExportFile(surfaceError: false) } else { preparedExport = nil }
+            }
+            .alert(exportAlertTitle, isPresented: Binding(get: { exportAlertMessage != nil }, set: { if !$0 { exportAlertMessage = nil } })) {
                 Button("OK", role: .cancel) { exportAlertMessage = nil }
             } message: { Text(exportAlertMessage ?? "") }
         }
         .presentationDetents([.medium, .large])
     }
 
+    private func prepareExportFile(surfaceError: Bool) {
+        let key = exportRefreshKey
+        let targetURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+        do {
+            try exportText.write(to: targetURL, atomically: true, encoding: .utf8)
+            preparedExport = (key: key, url: targetURL)
+        } catch {
+            preparedExport = nil
+            Self.logger.error("Failed to write personal data export file \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            if surfaceError {
+                exportAlertTitle = "Export Failed"
+                exportAlertMessage = "Couldn’t prepare \(fileName) on this device. Please try again."
+            }
+        }
+    }
+
     private func exportSummaryRow(icon: String, title: String, count: Int) -> some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
             SettingsIconLabel(icon: icon, title: title)
             Spacer(minLength: DesignTokens.Spacing.sm)
-            Text("\(count)")
-                .font(DesignTokens.Typography.subheadline.monospacedDigit())
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
+            Text("\(count)").font(DesignTokens.Typography.subheadline.monospacedDigit()).foregroundStyle(DesignTokens.Colors.textSecondary)
         }
     }
 }
@@ -820,18 +860,10 @@ struct APIAndCLISettingsView: View {
     @State private var alertMessage: String?
 
     private static let publicAPIBaseURL = "https://getreaderpod.app/v1"
-
-    private var isCreateDisabled: Bool {
-        requiresSignIn || loadErrorMessage != nil || isLoading
-    }
-
-    private var isShowingAlert: Binding<Bool> {
-        Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })
-    }
-
-    private var cliCurlSnippet: String {
-        "curl -H \"Authorization: Bearer <YOUR_API_TOKEN>\" \"\(Self.publicAPIBaseURL)/library\""
-    }
+    private var isCreateDisabled: Bool { requiresSignIn || loadErrorMessage != nil || isLoading }
+    private var isGenerateDisabled: Bool { newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating }
+    private var isShowingAlert: Binding<Bool> { Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } }) }
+    private var cliCurlSnippet: String { "curl -H \"Authorization: Bearer <YOUR_API_TOKEN>\" \"\(Self.publicAPIBaseURL)/library\"" }
 
     var body: some View {
         List {
@@ -850,15 +882,7 @@ struct APIAndCLISettingsView: View {
                     } actions: {
                         Button {
                             NotificationCenter.default.post(name: Notification.Name("app.readerpod.presentSignIn"), object: nil)
-                        } label: {
-                            Text("Sign In")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                                .foregroundStyle(DesignTokens.Colors.systemBackground)
-                                .padding(.horizontal, DesignTokens.Spacing.xl)
-                                .frame(minHeight: 44)
-                                .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                                .contentShape(Capsule())
-                        }
+                        } label: { primaryActionPill("Sign In") }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("settings.api.signInButton")
                     }
@@ -873,17 +897,9 @@ struct APIAndCLISettingsView: View {
                     ContentUnavailableView {
                         Label("No API Tokens", systemImage: "key")
                     } description: {
-                        Text("Create a personal token to connect scripts, CLI tools, or AI agents to your ReaderPod library.")
+                        Text("Create a personal token to access your ReaderPod library from REST API scripts, cURL, or AI agents.")
                     } actions: {
-                        Button { presentCreateTokenSheet() } label: {
-                            Text("Create Token")
-                                .font(DesignTokens.Typography.subheadlineSemibold)
-                                .foregroundStyle(DesignTokens.Colors.systemBackground)
-                                .padding(.horizontal, DesignTokens.Spacing.xl)
-                                .frame(minHeight: 44)
-                                .background(DesignTokens.Colors.textPrimary, in: Capsule())
-                                .contentShape(Capsule())
-                        }
+                        Button { presentCreateTokenSheet() } label: { primaryActionPill("Create Token") }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("settings.api.createButton")
                     }
@@ -902,19 +918,10 @@ struct APIAndCLISettingsView: View {
                         .padding(.vertical, DesignTokens.Spacing.xs)
 
                     Button {
-                        UIPasteboard.general.string = cliCurlSnippet
-                        ClipboardLinkPromptModifier.markInternalCopyHandled()
-                        copiedCLISnippet = true
-                        Task { @MainActor in
-                            try? await Task.sleep(for: .seconds(2))
-                            copiedCLISnippet = false
-                        }
+                        copyText(cliCurlSnippet) { copiedCLISnippet = $0 }
                     } label: {
-                        Label(
-                            copiedCLISnippet ? "Copied Command" : "Copy Command",
-                            systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc"
-                        )
-                        .font(DesignTokens.Typography.subheadlineMedium)
+                        Label(copiedCLISnippet ? "Copied Command" : "Copy Command", systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc")
+                            .font(DesignTokens.Typography.subheadlineMedium)
                     }
                 }
                 .accessibilityIdentifier("settings.api.quickstart")
@@ -948,7 +955,7 @@ struct APIAndCLISettingsView: View {
             Button("Revoke", role: .destructive) { pendingRevokeToken = nil; revokeToken(token) }
             Button("Cancel", role: .cancel) { pendingRevokeToken = nil }
         } message: { _ in
-            Text("Any script, agent, or CLI tool using this token will immediately lose access to your ReaderPod account.")
+            Text("Any script, integration, or agent using this token will immediately lose access to your ReaderPod account.")
         }
         .alert(alertTitle, isPresented: isShowingAlert) {
             if alertRequiresSignIn {
@@ -971,23 +978,25 @@ struct APIAndCLISettingsView: View {
         }
     }
 
+    private func primaryActionPill(_ title: String) -> some View {
+        Text(title)
+            .font(DesignTokens.Typography.subheadlineSemibold)
+            .foregroundStyle(DesignTokens.Colors.systemBackground)
+            .padding(.horizontal, DesignTokens.Spacing.xl)
+            .frame(minHeight: 44)
+            .background(DesignTokens.Colors.textPrimary, in: Capsule())
+            .contentShape(Capsule())
+    }
+
     private func tokenRow(_ token: PersonalAPITokenDTO) -> some View {
         HStack(spacing: DesignTokens.Spacing.md) {
             SettingsRowIcon(systemName: "key")
             VStack(alignment: .leading, spacing: 2) {
-                Text(token.name)
-                    .font(DesignTokens.Typography.body.weight(.medium))
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Text(token.name).font(DesignTokens.Typography.body.weight(.medium)).foregroundStyle(DesignTokens.Colors.textPrimary)
                 HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("\(token.prefix)••••••••")
-                        .font(DesignTokens.Typography.caption.monospaced())
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
+                    Text("\(token.prefix)••••••••").font(DesignTokens.Typography.caption.monospaced()).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
                     if let formattedDate = Self.formattedCreatedDate(from: token.createdAt) {
-                        Text("· \(formattedDate)")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .lineLimit(1)
+                        Text("· \(formattedDate)").font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
                     }
                 }
             }
@@ -1005,15 +1014,19 @@ struct APIAndCLISettingsView: View {
     private static func formattedCreatedDate(from raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if let date = try? Date(trimmed, strategy: .iso8601) { return date.formatted(date: .abbreviated, time: .omitted) }
-        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed) {
-            return date.formatted(date: .abbreviated, time: .omitted)
-        }
-        return nil
+        let date = (try? Date(trimmed, strategy: .iso8601))
+            ?? (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(trimmed))
+        return date?.formatted(date: .abbreviated, time: .omitted)
     }
 
-    private var isGenerateDisabled: Bool {
-        newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating
+    private func copyText(_ value: String, setCopied: @escaping @MainActor (Bool) -> Void) {
+        UIPasteboard.general.string = value
+        ClipboardLinkPromptModifier.markInternalCopyHandled()
+        setCopied(true)
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            setCopied(false)
+        }
     }
 
     private var createTokenSheet: some View {
@@ -1031,13 +1044,7 @@ struct APIAndCLISettingsView: View {
                                 .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
                                 .textSelection(.enabled)
                             Button {
-                                UIPasteboard.general.string = created.token
-                                ClipboardLinkPromptModifier.markInternalCopyHandled()
-                                copiedNewToken = true
-                                Task { @MainActor in
-                                    try? await Task.sleep(for: .seconds(2))
-                                    copiedNewToken = false
-                                }
+                                copyText(created.token) { copiedNewToken = $0 }
                             } label: {
                                 Label(copiedNewToken ? "Copied Token" : "Copy Token", systemImage: copiedNewToken ? "checkmark" : "doc.on.doc")
                                     .font(DesignTokens.Typography.subheadlineSemibold)
@@ -1054,7 +1061,7 @@ struct APIAndCLISettingsView: View {
                     }
                 } else {
                     Section {
-                        TextField("Token name (e.g. Mac CLI, Obsidian Sync)", text: $newTokenName)
+                        TextField("Token name (e.g. Personal Script, AI Agent)", text: $newTokenName)
                             .font(DesignTokens.Typography.body)
                             .textInputAutocapitalization(.words)
                             .autocorrectionDisabled()
@@ -1102,10 +1109,7 @@ struct APIAndCLISettingsView: View {
     }
 
     private func presentCreateTokenSheet() {
-        newTokenName = ""
-        newlyCreatedToken = nil
-        createErrorMessage = nil
-        isPresentingCreateSheet = true
+        newTokenName = ""; newlyCreatedToken = nil; createErrorMessage = nil; isPresentingCreateSheet = true
     }
 
     private func isUnauthorizedError(_ error: Error) -> Bool {
@@ -1113,46 +1117,39 @@ struct APIAndCLISettingsView: View {
         return code == 401 || code == 403
     }
 
+    private func markSignInRequired() {
+        requiresSignIn = true
+        tokens = []
+    }
+
     @MainActor
     private func loadTokens() async {
         guard LiveServicesManager.currentUserID != nil else {
-            requiresSignIn = true
-            tokens = []
-            loadErrorMessage = nil
-            return
+            markSignInRequired(); loadErrorMessage = nil; return
         }
-        isLoading = true
-        requiresSignIn = false
-        loadErrorMessage = nil
+        isLoading = true; requiresSignIn = false; loadErrorMessage = nil
         defer { isLoading = false }
         do {
             tokens = try await IntegrationsService.shared.listAPITokens()
         } catch {
-            if isUnauthorizedError(error) {
-                requiresSignIn = true
-                tokens = []
-            } else {
-                loadErrorMessage = "Couldn’t load API tokens. Check your connection and try again."
-            }
+            if isUnauthorizedError(error) { markSignInRequired() }
+            else { loadErrorMessage = "Couldn’t load API tokens. Check your connection and try again." }
         }
     }
 
     private func createToken() {
         let name = newTokenName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
-        isCreating = true
-        createErrorMessage = nil
+        isCreating = true; createErrorMessage = nil
         Task { @MainActor in
             defer { isCreating = false }
             do {
-                let created = try await IntegrationsService.shared.createAPIToken(name: name)
-                newlyCreatedToken = created
+                newlyCreatedToken = try await IntegrationsService.shared.createAPIToken(name: name)
                 newTokenName = ""
                 await loadTokens()
             } catch {
                 if isUnauthorizedError(error) {
-                    requiresSignIn = true
-                    tokens = []
+                    markSignInRequired()
                     createErrorMessage = "Sign in to your account to create an API token."
                 } else {
                     createErrorMessage = "Couldn’t create token. Please try again."
@@ -1169,15 +1166,11 @@ struct APIAndCLISettingsView: View {
                 if newlyCreatedToken?.id == token.id { newlyCreatedToken = nil }
             } catch {
                 if isUnauthorizedError(error) {
-                    requiresSignIn = true
-                    tokens = []
-                    alertRequiresSignIn = true
-                    failedRevokeToken = nil
+                    markSignInRequired(); alertRequiresSignIn = true; failedRevokeToken = nil
                     alertTitle = "Sign In Required"
                     alertMessage = "Sign in again to revoke API tokens."
                 } else {
-                    alertRequiresSignIn = false
-                    failedRevokeToken = token
+                    alertRequiresSignIn = false; failedRevokeToken = token
                     alertTitle = "Revoke Failed"
                     alertMessage = "Couldn’t revoke \"\(token.name)\". Check your connection and try again."
                 }

@@ -3,7 +3,7 @@ import ReaderPodCore
 import SwiftUI
 import UIKit
 
-/// Calm, Matter-style vertical Inbox for newly fetched subscriptions, newsletters, and followed writers.
+/// Feeds lists new articles from subscriptions, newsletters, and followed writers.
 /// Matches Figma 04A (`28:306`): bold 20pt section headers (`Today`, `Yesterday`, `This week`, `Earlier`),
 /// relative age metadata (`18h ago`, `3d ago`), dismissible Gmail sync complete banner,
 /// `+` popover (`Add Newsletters > Connect Gmail / Via Forwarding`, `Add Feeds`),
@@ -12,6 +12,7 @@ import UIKit
 public struct InboxListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
+    public let forceProGatePreview: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -45,9 +46,18 @@ public struct InboxListView: View {
         statusToastMessage != nil || store.undoSnapshot != nil || isBulkSelecting
     }
 
-    public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
+    private var isInboxLocked: Bool {
+        forceProGatePreview || !store.hasProAccess
+    }
+
+    public init(
+        store: ReaderPodAppStore,
+        usesSplitDetailSelection: Bool = false,
+        forceProGatePreview: Bool = false
+    ) {
         self.store = store
         self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.forceProGatePreview = forceProGatePreview
     }
 
     private struct DateBucket: Identifiable {
@@ -248,6 +258,16 @@ public struct InboxListView: View {
                 }
             }
         }
+        .proFeatureGate(
+            isLocked: isInboxLocked,
+            title: "Feeds requires Plus or Pro",
+            subtitle: "New posts from the newsletters,\nwriters and feeds you follow.",
+            onUpgrade: { store.isPresentingProPaywall = true },
+            onGoToQueue: {
+                store.selectedPrimaryTab = .queue
+                store.selectedSidebarDestination = .primary(.queue)
+            }
+        )
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
@@ -341,18 +361,19 @@ public struct InboxListView: View {
                     }
                 }
             } else {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        if usesSplitDetailSelection {
-                            store.selectedSidebarDestination = .subscriptions
-                        } else {
-                            isPushingFollowing = true
+                if !isInboxLocked {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        Button {
+                            if usesSplitDetailSelection {
+                                store.selectedSidebarDestination = .subscriptions
+                            } else {
+                                isPushingFollowing = true
+                            }
+                        } label: {
+                            Label("Following", systemImage: "dot.radiowaves.up.forward")
                         }
-                    } label: {
-                        Label("Following", systemImage: "dot.radiowaves.up.forward")
-                    }
-                    .accessibilityLabel("Following")
-                    .accessibilityIdentifier("inbox.toolbar.followingButton")
+                        .accessibilityLabel("Following")
+                        .accessibilityIdentifier("inbox.toolbar.followingButton")
 
                     Button {
                         store.sourceAddCoordinator.presentAddSources(
@@ -369,7 +390,7 @@ public struct InboxListView: View {
                         Button {
                             activeSheet = .filterPopover
                         } label: {
-                            Label("Filter Inbox", systemImage: "line.3.horizontal.decrease")
+                            Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
                         }
 
                         if store.inboxFilter.isActive {
@@ -396,12 +417,13 @@ public struct InboxListView: View {
                     } label: {
                         Label("More", systemImage: "ellipsis")
                     }
-                    .accessibilityLabel("Inbox filter and selection options")
+                    .accessibilityLabel("Feeds filter and selection options")
                     .accessibilityIdentifier("inbox.toolbar.moreButton")
                 }
 
-                if #available(iOS 26.0, *) {
-                    ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    if #available(iOS 26.0, *) {
+                        ToolbarSpacer(.fixed, placement: .topBarTrailing)
+                    }
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -473,7 +495,7 @@ public struct InboxListView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             let count = unreadInboxItems.count
-            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Inbox as read?")
+            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Feeds as read?")
         }
     }
 
@@ -549,7 +571,7 @@ public struct InboxListView: View {
     private var minimalEmptyState: some View {
         VStack(spacing: DesignTokens.Spacing.lg) {
             VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(store.inboxFilter.isActive ? "No Matching Items" : "Inbox is Empty")
+                Text(store.inboxFilter.isActive ? "No Matching Items" : "No Feed Updates")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
 
@@ -740,7 +762,7 @@ public struct InboxListView: View {
         if isBulkSelecting {
             return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
         }
-        return "Inbox"
+        return "Feeds"
     }
 
     private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
@@ -1088,82 +1110,6 @@ struct TagOverflowBadge: View {
             .padding(.vertical, 3)
             .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             .accessibilityLabel("\(count) more tags")
-    }
-}
-
-// MARK: - Gmail Sync Complete Banner (Figma 32:4221)
-
-struct GmailSyncCompleteBanner: View {
-    let newsletterCount: Int
-    let onManage: () -> Void
-    let onDismiss: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                Text("Newsletters synced")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-
-                Spacer()
-
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Gmail sync banner")
-            }
-
-            HStack(spacing: 12) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color(red: 0.87, green: 0.27, blue: 0.34))
-                        .frame(width: 40, height: 40)
-
-                    Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.white)
-                }
-
-                Text("\(newsletterCount) \(newsletterCount == 1 ? "newsletter" : "newsletters")")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(.primary)
-
-                Spacer()
-
-                Button(action: onManage) {
-                    Text("Manage")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBackground))
-                        .padding(.horizontal, 16)
-                        .frame(height: 36)
-                        .background(Color.primary, in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(16)
-        .background(
-            colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.1 : 0.05), lineWidth: 0.5)
-        )
-        .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
     }
 }
 

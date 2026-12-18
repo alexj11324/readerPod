@@ -731,6 +731,83 @@ public final class ReaderPodDatabase: Sendable {
                 END
                 """)
         }
+        migrator.registerMigration("v8_notebook_highlights") { db in
+            try db.create(table: "highlights") { t in
+                t.primaryKey("id", .text)
+                t.column("article_id", .text).notNull()
+                t.column("locator_id", .text).notNull()
+                t.column("quote", .text).notNull().defaults(to: "")
+                t.column("note", .text).notNull().defaults(to: "")
+                t.column("color", .text).notNull().defaults(to: "yellow")
+                t.column("created_at", .datetime).notNull()
+                t.column("updated_at", .datetime).notNull()
+                t.column("utf16_start", .integer)
+                t.column("utf16_end", .integer)
+                t.column("is_deleted", .boolean).notNull().defaults(to: false)
+                t.column("item_id", .text).notNull().defaults(to: "")
+                t.column("article_title", .text).notNull().defaults(to: "")
+                t.column("source_domain", .text).notNull().defaults(to: "")
+                t.column("prefix_context", .text)
+                t.column("suffix_context", .text)
+                t.column("track", .text)
+                t.column("content_version", .integer).notNull().defaults(to: 1)
+                t.column("presentation_style", .text).notNull().defaults(to: "highlight")
+                t.column("view_language", .text).notNull().defaults(to: "en")
+            }
+            try db.create(
+                index: "idx_highlights_article_deleted_created",
+                on: "highlights",
+                columns: ["article_id", "is_deleted", "created_at"]
+            )
+            try db.create(
+                index: "idx_highlights_article_locator",
+                on: "highlights",
+                columns: ["article_id", "locator_id"]
+            )
+            try db.create(
+                index: "idx_highlights_deleted_created",
+                on: "highlights",
+                columns: ["is_deleted", "created_at"]
+            )
+            try db.create(
+                index: "idx_highlights_item_deleted",
+                on: "highlights",
+                columns: ["item_id", "is_deleted"]
+            )
+
+            // Backfill any pre-existing legacy local_highlights rows losslessly into highlights.
+            try db.execute(sql: """
+                INSERT OR IGNORE INTO highlights (
+                    id, article_id, locator_id, quote, note, color,
+                    created_at, updated_at, utf16_start, utf16_end, is_deleted,
+                    item_id, article_title, source_domain,
+                    prefix_context, suffix_context, track, content_version,
+                    presentation_style, view_language
+                )
+                SELECT
+                    id,
+                    articleID,
+                    startLocatorID,
+                    quotedText,
+                    noteBody,
+                    color,
+                    createdAt,
+                    updatedAt,
+                    CASE WHEN endOffset > startOffset THEN startOffset ELSE NULL END,
+                    CASE WHEN endOffset > startOffset THEN endOffset ELSE NULL END,
+                    CASE WHEN deletedAt IS NOT NULL THEN 1 ELSE 0 END,
+                    libraryItemID,
+                    '',
+                    '',
+                    prefixContext,
+                    suffixContext,
+                    track,
+                    contentVersion,
+                    presentationStyle,
+                    viewLanguage
+                FROM local_highlights
+                """)
+        }
         return migrator
     }
 
@@ -799,20 +876,38 @@ public final class ReaderPodDatabase: Sendable {
         localMediaPaths: [String: String] = [:]
     ) throws {
         try dbWriter.write { db in
-            try db.execute(
-                sql: "DELETE FROM local_content_blocks WHERE articleID = ?",
-                arguments: [articleID]
-            )
-            for block in blocks {
-                let record = LocalContentBlockRecord(
-                    articleID: articleID,
-                    block: block,
-                    localMediaPath: localMediaPaths[block.locatorID]
-                )
-                try record.insert(db)
-            }
-            try Self.refreshCachedContentText(db: db, articleID: articleID)
+            try Self.replaceContentBlocks(db, articleID: articleID, blocks: blocks, localMediaPaths: localMediaPaths)
         }
+    }
+
+    /// Keep the cached body and the version used to decide freshness in one transaction.
+    public func saveLibraryEdition(
+        _ item: LocalLibraryRecord,
+        blocks: [ContentBlock],
+        document: LocalArticleDocumentRecord?
+    ) throws {
+        try dbWriter.write { db in
+            try item.save(db)
+            if let document {
+                try document.save(db)
+            } else {
+                _ = try LocalArticleDocumentRecord.deleteOne(db, key: item.articleID)
+            }
+            try Self.replaceContentBlocks(db, articleID: item.articleID, blocks: blocks, localMediaPaths: [:])
+        }
+    }
+
+    private static func replaceContentBlocks(
+        _ db: Database, articleID: String, blocks: [ContentBlock], localMediaPaths: [String: String]
+    ) throws {
+        try db.execute(sql: "DELETE FROM local_content_blocks WHERE articleID = ?", arguments: [articleID])
+        for block in blocks {
+            let record = LocalContentBlockRecord(
+                articleID: articleID, block: block, localMediaPath: localMediaPaths[block.locatorID]
+            )
+            try record.insert(db)
+        }
+        try refreshCachedContentText(db: db, articleID: articleID)
     }
 
     public func fetchContentBlocks(articleID: String) throws -> [ContentBlock] {
@@ -969,7 +1064,7 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
-    public func fetchAllHighlights(includeDeleted: Bool = false) throws -> [HighlightRecord] {
+    public func fetchAllLocalHighlights(includeDeleted: Bool = false) throws -> [HighlightRecord] {
         try dbWriter.read { db in
             let sql = includeDeleted
                 ? "SELECT * FROM local_highlights ORDER BY createdAt ASC"
@@ -985,6 +1080,113 @@ public final class ReaderPodDatabase: Sendable {
                 arguments: [deletedAt, deletedAt, id]
             )
         }
+    }
+
+    // MARK: - Notebook Highlights (v8)
+
+    public func upsertHighlight(_ highlight: NotebookHighlightRecord) throws {
+        try dbWriter.write { db in
+            try highlight.save(db)
+        }
+    }
+
+    public func fetchHighlight(id: String, includeDeleted: Bool = false) throws -> NotebookHighlightRecord? {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM highlights WHERE id = ? LIMIT 1"
+                : "SELECT * FROM highlights WHERE id = ? AND is_deleted = 0 LIMIT 1"
+            return try NotebookHighlightRecord.fetchOne(db, sql: sql, arguments: [id])
+        }
+    }
+
+    public func fetchHighlights(articleID: String, includeDeleted: Bool = false) throws -> [NotebookHighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM highlights WHERE article_id = ? ORDER BY created_at ASC, id ASC"
+                : "SELECT * FROM highlights WHERE article_id = ? AND is_deleted = 0 ORDER BY created_at ASC, id ASC"
+            return try NotebookHighlightRecord.fetchAll(db, sql: sql, arguments: [articleID])
+        }
+    }
+
+    public func fetchHighlights(itemID: String, includeDeleted: Bool = false) throws -> [NotebookHighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM highlights WHERE item_id = ? ORDER BY created_at ASC, id ASC"
+                : "SELECT * FROM highlights WHERE item_id = ? AND is_deleted = 0 ORDER BY created_at ASC, id ASC"
+            return try NotebookHighlightRecord.fetchAll(db, sql: sql, arguments: [itemID])
+        }
+    }
+
+    public func fetchAllHighlights(includeDeleted: Bool = false) throws -> [NotebookHighlightRecord] {
+        try dbWriter.read { db in
+            let sql = includeDeleted
+                ? "SELECT * FROM highlights ORDER BY created_at DESC, id ASC"
+                : "SELECT * FROM highlights WHERE is_deleted = 0 ORDER BY created_at DESC, id ASC"
+            return try NotebookHighlightRecord.fetchAll(db, sql: sql)
+        }
+    }
+
+    public func deleteHighlight(id: String, hardDelete: Bool = false, at updatedAt: Date = Date()) throws {
+        try dbWriter.write { db in
+            if hardDelete {
+                _ = try NotebookHighlightRecord.deleteOne(db, key: id)
+            } else {
+                try db.execute(
+                    sql: "UPDATE highlights SET is_deleted = 1, updated_at = ? WHERE id = ?",
+                    arguments: [updatedAt, id]
+                )
+            }
+        }
+    }
+
+    /// Idempotently imports legacy highlights into the `highlights` table in a single atomic transaction.
+    /// Existing rows (including soft-deleted tombstones) are never overwritten or resurrected.
+    /// - Returns: The number of newly inserted rows.
+    @discardableResult
+    public func importLegacyHighlightsIfNeeded(_ legacyHighlights: [NotebookHighlightRecord]) throws -> Int {
+        guard !legacyHighlights.isEmpty else { return 0 }
+
+        var deduplicatedByID: [String: NotebookHighlightRecord] = [:]
+        var insertionOrder: [String] = []
+        for candidate in legacyHighlights {
+            let cleanID = candidate.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanID.isEmpty else { continue }
+            var normalized = candidate
+            normalized.id = cleanID
+            if let existing = deduplicatedByID[cleanID] {
+                if normalized.updatedAt >= existing.updatedAt {
+                    deduplicatedByID[cleanID] = normalized
+                }
+            } else {
+                insertionOrder.append(cleanID)
+                deduplicatedByID[cleanID] = normalized
+            }
+        }
+        guard !insertionOrder.isEmpty else { return 0 }
+
+        return try dbWriter.write { db in
+            var insertedCount = 0
+            for id in insertionOrder {
+                guard let record = deduplicatedByID[id] else { continue }
+                if try !NotebookHighlightRecord.exists(db, key: id) {
+                    try record.insert(db)
+                    insertedCount += 1
+                }
+            }
+            return insertedCount
+        }
+    }
+
+    /// Decodes a legacy JSON highlights array (UserDefaults `PersistedAnnotationDTO` or snake_case JSON)
+    /// and idempotently imports unseen highlights into the `highlights` table.
+    /// - Returns: The number of newly inserted rows.
+    @discardableResult
+    public func importLegacyHighlightsIfNeeded(jsonData: Data) throws -> Int {
+        guard !jsonData.isEmpty else { return 0 }
+        let payloads = try JSONDecoder().decode([LegacyHighlightPayload].self, from: jsonData)
+        guard !payloads.isEmpty else { return 0 }
+        let records = payloads.map { $0.toNotebookHighlightRecord() }
+        return try importLegacyHighlightsIfNeeded(records)
     }
 
     public func saveTranslatedBlocks(
@@ -1048,6 +1250,7 @@ public final class ReaderPodDatabase: Sendable {
                 "local_article_documents",
                 "local_transcript_segments",
                 "local_highlights",
+                "highlights",
                 "local_translations",
                 "local_sync_cursor",
                 "pending_import_queue"

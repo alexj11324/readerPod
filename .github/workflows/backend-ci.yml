@@ -283,9 +283,11 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/readerpod-wrangler" --no-audit --no-fund wrangler@4.173.1
       - name: Skip an already superseded backend
         id: current
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin refs/heads/main
+          git -c credential.helper= -c 'credential.https://github.com.helper=!gh auth git-credential' fetch --no-tags --depth=1 origin refs/heads/main
           if git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- backend infra .github/workflows/backend-ci.yml; then
             echo "publish=true" >> "$GITHUB_OUTPUT"
           else

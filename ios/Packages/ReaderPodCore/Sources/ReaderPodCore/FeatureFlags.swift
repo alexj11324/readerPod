@@ -10,6 +10,22 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     case extractionApifyFallback = "extraction_apify_fallback"
     case liquidGlassChrome = "liquid_glass_chrome"
     case markdownFirstReader = "reader_markdown_first_enabled"
+    /// Remote-controlled App Store native review prompt (`requestReview`) + JSON tuning payload.
+    case inAppReviewPromptEnabled = "in_app_review_prompt_enabled"
+    /// Remote-controlled random StoreKit 2 / RevenueCat promotional discount popup + JSON campaign payload.
+    case promoPopupEnabled = "promo_popup_enabled"
+    /// Remote-controlled silent 7-day complimentary Pro trial auto-activated on sign-in (no card, auto-expires).
+    case autoFreeTrialEnabled = "auto_free_trial_enabled"
+    /// Remote-controlled UI visibility for importing libraries from external reading apps (Pocket, Instapaper, Readwise, etc.).
+    case externalAppImportEnabled = "external_app_import_enabled"
+    /// Remote-controlled App Store Offer Code / Redeem Code visibility across Paywall, Subscription Status, and Promo Popup.
+    case offerCodeRedemptionEnabled = "offer_code_redemption_enabled"
+    /// Remote-controlled Gmail OAuth newsletter sync visibility (kept off until Google CASA Tier 2 verification completes).
+    case gmailNewsletterSyncEnabled = "gmail_newsletter_sync_enabled"
+    /// Remote-controlled Export Data & note-app export UI visibility (Obsidian/Roam/Logseq/JSON/Markdown).
+    case dataExportEnabled = "data_export_enabled"
+    /// Remote-controlled Xiaomi MiMo TTS voice visibility (kept off while EDGE_MIMO_TTS_APPROVED is disabled).
+    case mimoVoicesEnabled = "mimo_voices_enabled"
 
     /// Fail-safe local default used when PostHog is unconfigured, offline,
     /// or has not defined a remote value for this flag.
@@ -26,6 +42,27 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
             return true
         case .markdownFirstReader:
             return true
+        case .inAppReviewPromptEnabled:
+            return true
+        case .promoPopupEnabled:
+            // Separate discount popup stays off by default unless explicitly activated remotely in PostHog.
+            return false
+        case .autoFreeTrialEnabled:
+            return true
+        case .externalAppImportEnabled:
+            // External app library import UI stays hidden by default until explicitly enabled remotely.
+            return false
+        case .offerCodeRedemptionEnabled:
+            return true
+        case .gmailNewsletterSyncEnabled:
+            // Restricted Google OAuth scope stays hidden until CASA verification completes.
+            return false
+        case .dataExportEnabled:
+            // Export Data / Obsidian / Roam / Logseq UI stays hidden by default until re-enabled remotely.
+            return false
+        case .mimoVoicesEnabled:
+            // Xiaomi MiMo voices stay hidden while server billing approval is off.
+            return false
         }
     }
 }
@@ -56,23 +93,33 @@ public enum FeatureFlagValue: Equatable, Sendable {
 }
 
 /// Abstraction over a remote feature-flag backend (e.g. PostHog SDK) so flag evaluation
-/// is 100% deterministic and unit-testable in `ReaderPodCoreTests`.
+/// and JSON remote-config payloads are 100% deterministic and unit-testable in `ReaderPodCoreTests`.
 public protocol FeatureFlagRemoteProvider: Sendable {
     func rawFlagValue(forKey key: String) -> FeatureFlagValue?
+    func rawPayloadData(forKey key: String) -> Data?
 }
 
-/// Pure, thread-safe evaluator combining local overrides, remote PostHog values,
+public extension FeatureFlagRemoteProvider {
+    func rawPayloadData(forKey key: String) -> Data? {
+        nil
+    }
+}
+
+/// Pure, thread-safe evaluator combining local overrides, remote PostHog values/payloads,
 /// and fail-safe local defaults.
 public struct FeatureFlagEvaluator: Sendable {
     private let provider: (any FeatureFlagRemoteProvider)?
     private let overrides: [ReaderPodFeatureFlag: Bool]
+    private let payloadOverrides: [ReaderPodFeatureFlag: Data]
 
     public init(
         provider: (any FeatureFlagRemoteProvider)? = nil,
-        overrides: [ReaderPodFeatureFlag: Bool] = [:]
+        overrides: [ReaderPodFeatureFlag: Bool] = [:],
+        payloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
     ) {
         self.provider = provider
         self.overrides = overrides
+        self.payloadOverrides = payloadOverrides
     }
 
     public func isEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
@@ -83,6 +130,14 @@ public struct FeatureFlagEvaluator: Sendable {
             return remoteValue
         }
         return flag.defaultValue
+    }
+
+    /// Decodes a typed JSON remote-config payload associated with a feature flag.
+    /// Returns `nil` when no payload exists or decoding fails so callers always fall back safely.
+    public func decodePayload<T: Decodable>(_ type: T.Type, for flag: ReaderPodFeatureFlag) -> T? {
+        let data = payloadOverrides[flag] ?? provider?.rawPayloadData(forKey: flag.rawValue)
+        guard let data, !data.isEmpty else { return nil }
+        return try? JSONDecoder().decode(T.self, from: data)
     }
 
     /// Safely bridges an untyped SDK payload (`Any?`, e.g. from `PostHogSDK.shared.getFeatureFlag(_:)`)
@@ -96,5 +151,21 @@ public struct FeatureFlagEvaluator: Sendable {
             return .string(stringValue)
         }
         return nil
+    }
+
+    /// Safely serializes an untyped PostHog feature-flag payload (`String`, `Data`, `Dictionary`, `Array`)
+    /// into UTF-8 JSON `Data` for typed `Decodable` decoding.
+    public static func serializePayloadObject(_ object: Any?) -> Data? {
+        guard let object else { return nil }
+        if let data = object as? Data {
+            return data.isEmpty ? nil : data
+        }
+        if let string = object as? String {
+            let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else { return nil }
+            return (try? JSONSerialization.jsonObject(with: data)) != nil ? data : nil
+        }
+        guard JSONSerialization.isValidJSONObject(object) else { return nil }
+        return try? JSONSerialization.data(withJSONObject: object, options: [])
     }
 }

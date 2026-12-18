@@ -29,6 +29,29 @@ function makeExtractRequest(payload) {
 }
 
 describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
+  it("keeps a publisher's decorative initial joined to its word (#558)", async () => {
+    const source = "https://publisher.example/reading-room";
+    const paragraph = "The quiet reading room keeps books for anyone who wishes to visit, with a helpful volunteer to answer questions. ";
+    const html = `<!doctype html><html><head><title>A public reading room</title></head>
+      <body><article><h1>A public reading room</h1>
+      <p><strong><span class="dropcap">T</span></strong><span class="bolded">he reading room</span> is open.
+      Visit our <a href="/hours">schedule</a> for full details.</p>
+      <p><strong><span class="dropcap">A</span></strong> separate reading group meets here. ${paragraph}</p>
+      <p><span class="dropcap"><a href="/first-initial">R</a></span><span>ead more about the collection.</span> ${paragraph}</p>
+      <p><span class="dropcap">P</span><span hidden>hidden placeholder</span><span>lease browse our catalog.</span> ${paragraph}</p>
+      <p>${paragraph.repeat(4)}</p>
+      </article></body></html>`;
+    const extracted = await extractArticleFromHtml(html, source);
+    const prose = extracted.blocks.filter((block) => block.block_type === "paragraph");
+    assert.match(prose[0].plain_text, /^The reading room is open\./);
+    assert.match(prose[1].plain_text, /^A separate reading group/);
+    const link = prose[0].rich_spans?.find((span) => span.kind === "link");
+    assert.equal(link?.href, "https://publisher.example/hours");
+    assert.equal(prose[0].plain_text.slice(link?.start, link?.end), "schedule");
+    assert.ok(prose[2].rich_spans?.some((span) => span.href === "https://publisher.example/first-initial"));
+    assert.match(prose[3].plain_text, /^P/);
+  });
+
   it("keeps query-selected public article figures and suppresses duplicate renditions", async () => {
     const source = "https://publisher.example/news/editorial-images";
     const image = (id, width) => `https://cdn.example.com/media?asset=${id}&w=${width}`;
@@ -1120,4 +1143,22 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.equal(neutral.site_name, "Substack");
     assert.equal(neutral.theme_color, null);
   });
+});
+
+it("Datawrapper editorial tables become safe links rather than iframe text", async () => {
+  const paragraph = "This local fixture records how a community compared the two reporting periods. The observations cover several regions and explain why the totals differ across datasets.";
+  const html = `<!doctype html><html><head><title>Regional totals</title></head><body><main><article>
+    <h1>Regional totals</h1><p>Before the table. ${paragraph}</p>
+    <iframe title="Regional totals [2026]" aria-label="Table" src="https://datawrapper.dwcdn.net/Example/2/" height="469"></iframe>
+    <iframe title="Untrusted table" aria-label="Table" src="https://datawrapper.dwcdn.net.example.org/Example/2/"></iframe>
+    <p>After the table. ${paragraph} <a href="/methodology">Read the methodology</a>.</p>
+    <p>${paragraph}</p>
+  </article></main></body></html>`;
+  const result = await extractArticleFromHtml(html, "https://publisher.example/reports/2026");
+  assert.ok(result.markdown_body.includes("https://datawrapper.dwcdn.net/Example/2/"));
+  assert.match(result.markdown_body, /Regional totals/);
+  assert.doesNotMatch(result.markdown_body, /iframe|dwcdn\.net\.example\.org/i);
+  assert.ok(result.markdown_body.indexOf("Before the table") < result.markdown_body.indexOf("/Example/2/"));
+  assert.ok(result.markdown_body.indexOf("/Example/2/") < result.markdown_body.indexOf("After the table"));
+  assert.ok(result.markdown_body.includes("https://publisher.example/methodology"));
 });

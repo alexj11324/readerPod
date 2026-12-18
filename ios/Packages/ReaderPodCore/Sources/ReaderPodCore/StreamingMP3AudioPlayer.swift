@@ -14,6 +14,39 @@ public enum StreamingMP3Error: Error, Sendable {
     case engineStartFailed(String)
 }
 
+/// User-facing playback failure and whether repeating the same request can help.
+public enum AudioPlaybackFailure: Error, Equatable, Sendable {
+    case retryable(String)
+    case admission(EdgeQuotaError)
+    case unavailable(String)
+
+    public var canRetry: Bool {
+        if case .retryable = self { return true }
+        return false
+    }
+
+    public var message: String {
+        switch self {
+        case .retryable(let message), .unavailable(let message): return message
+        case .admission(.tierRequired(.pro, _, _, _)):
+            return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
+        case .admission(let error): return error.userMessage
+        }
+    }
+
+    public var compactMessage: String {
+        switch self {
+        case .retryable: return "Couldn't play · Tap to retry"
+        case .unavailable: return "No compatible voice available"
+        case .admission(.tierRequired(.pro, _, _, _)): return "ReaderPod Pro required"
+        case .admission(.tierRequired): return "Voice plan required"
+        case .admission(.quotaExceeded(_, _, _, _, "DAILY_QUOTA_EXCEEDED", _)): return "Daily allowance reached"
+        case .admission(.quotaExceeded): return "Usage limit reached"
+        case .admission(.rateLimited): return "Audio temporarily limited"
+        }
+    }
+}
+
 /// Incremental CoreAudio (`AudioFileStream` + `AVAudioConverter`) MP3 decoder.
 ///
 /// Accepts arbitrary incoming byte chunks from an HTTP stream (`Transfer-Encoding: chunked`)
@@ -392,11 +425,22 @@ public final class StreamingMP3AudioPlayer {
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamingMP3Error.invalidHTTPResponse
                 }
-                guard (200...299).contains(http.statusCode) else {
-                    throw StreamingMP3Error.httpStatus(http.statusCode)
-                }
                 if let rejectionReason = onHeaderValidation?(http) {
                     throw StreamingMP3Error.rejectedResponseHeader(rejectionReason)
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    // Only Edge quota errors need the response body; successful audio still streams unchanged.
+                    if [402, 429].contains(http.statusCode), http.mimeType == "application/json" {
+                        let limit = 4_096
+                        var body = Data()
+                        for try await byte in bytes.prefix(limit + 1) {
+                            body.append(byte)
+                        }
+                        if body.count <= limit, let quotaError = EdgeQuotaError.parse(response: http, data: body) {
+                            throw quotaError
+                        }
+                    }
+                    throw StreamingMP3Error.httpStatus(http.statusCode)
                 }
 
                 let decoder = try StreamingMP3Decoder()
@@ -494,7 +538,11 @@ public final class StreamingMP3AudioPlayer {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 // Expected cancellation
             } catch {
-                guard self.sessionID == activeSession else { return }
+                guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                guard canContinue?() != false else {
+                    self.stopForNewPlayback()
+                    return
+                }
                 self.isStreaming = false
                 self.isPlaying = false
                 self.hasStartedPlayback = false

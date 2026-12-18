@@ -141,8 +141,26 @@ interface DurableObjectNamespace<_T = unknown> {
   get(id: DurableObjectId): DurableObjectStub;
 }
 
+interface SqlStorageCursor<T = Record<string, unknown>> {
+  toArray(): T[];
+  one(): T;
+}
+
+interface SqlStorage {
+  exec<T = Record<string, unknown>>(query: string, ...bindings: unknown[]): SqlStorageCursor<T>;
+}
+
+interface DurableObjectStorage {
+  readonly sql: SqlStorage;
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put(key: string, value: unknown): Promise<void>;
+  delete(key: string): Promise<boolean>;
+}
+
 interface DurableObjectState {
   readonly id: DurableObjectId;
+  readonly storage: DurableObjectStorage;
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
   waitUntil(promise: Promise<unknown>): void;
 }
 
@@ -231,5 +249,11 @@ declare module "cloudflare:workers" {
     protected readonly env: Env;
     constructor(ctx: ExecutionContext, env: Env);
     run(event: WorkflowEvent<Params>, step: WorkflowStep): Promise<unknown>;
+  }
+
+  export class DurableObject<Env = unknown> {
+    protected readonly ctx: DurableObjectState;
+    protected readonly env: Env;
+    constructor(ctx: DurableObjectState, env: Env);
   }
 }

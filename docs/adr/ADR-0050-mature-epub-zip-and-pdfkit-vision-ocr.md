@@ -10,7 +10,7 @@
 
 ## Context
 
-ReaderPod is a **Matter-first** global content discovery, cross-language reading, AI TTS, and Folio reading app where local documents (`.epub`, `.pdf`, `.html`, `.md`, `.txt`) are a **P1 supplement** (never an EPUB-first product pivot).
+ReaderPod centers on discovering and reading articles, with translation, narration, and Folio available inside the reader. This decision covers supplementary document formats (`.epub`, `.pdf`, `.html`, `.md`, `.txt`).
 
 Prior to `#50`, local file import in `ios/Apps/ReaderPodApp/Services/FileImportParsers.swift` accumulated three categories of high-risk custom parsing debt:
 

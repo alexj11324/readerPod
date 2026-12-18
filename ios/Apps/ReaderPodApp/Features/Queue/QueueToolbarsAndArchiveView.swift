@@ -94,7 +94,6 @@ public struct BulkActionToolbar: View {
     public let showMoveToQueue: Bool
     public let onMoveToQueue: () -> Void
     public let onTag: () -> Void
-    public let onKindle: (() -> Void)?
     public let onArchive: () -> Void
     public let onDelete: () -> Void
     public let onDone: () -> Void
@@ -106,7 +105,6 @@ public struct BulkActionToolbar: View {
         showMoveToQueue: Bool,
         onMoveToQueue: @escaping () -> Void,
         onTag: @escaping () -> Void,
-        onKindle: (() -> Void)? = nil,
         onArchive: @escaping () -> Void,
         onDelete: @escaping () -> Void,
         onDone: @escaping () -> Void
@@ -115,7 +113,6 @@ public struct BulkActionToolbar: View {
         self.showMoveToQueue = showMoveToQueue
         self.onMoveToQueue = onMoveToQueue
         self.onTag = onTag
-        self.onKindle = onKindle
         self.onArchive = onArchive
         self.onDelete = onDelete
         self.onDone = onDone
@@ -155,15 +152,6 @@ public struct BulkActionToolbar: View {
                 tint: .primary,
                 action: onTag
             )
-
-            if let onKindle {
-                circularActionButton(
-                    systemImage: "book.closed",
-                    label: "Send to Kindle",
-                    tint: .primary,
-                    action: onKindle
-                )
-            }
 
             circularActionButton(
                 systemImage: "archivebox",
@@ -277,7 +265,7 @@ public struct ArchiveListView: View {
                 ContentUnavailableView(
                     "No Archived Articles",
                     systemImage: "archivebox",
-                    description: Text("Articles you archive from Inbox or Queue appear here.")
+                    description: Text("Articles you archive from Feeds or Queue appear here.")
                 )
             } else {
                 List {

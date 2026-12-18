@@ -18,6 +18,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.auth import active_product_profile
+from apps.accounts.membership import has_pro_membership
 from apps.accounts.models import UserProfile
 from apps.extended.models import (
     AI_PODCAST_DISCLOSURE_LABEL,
@@ -1515,7 +1516,7 @@ def create_ai_podcast_episode(
     target_language: str,
     idempotency_key: str,
 ) -> AiPodcastEpisode:
-    if not user.pro_entitlement_active:
+    if not has_pro_membership(user):
         raise ProEntitlementRequiredError("Pro entitlement is required for AI Dual-Host Podcasts.")
 
     existing = AiPodcastEpisode.objects.filter(user=user, idempotency_key=idempotency_key).first()

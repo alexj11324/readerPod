@@ -265,17 +265,14 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "profile"]
         app.launch()
 
-        let goProBtn = app.buttons.matching(
-            NSPredicate(format: "label == 'Upgrade to Pro' OR label == 'Go Pro' OR label == 'Upgrade'")
-        ).firstMatch
-        XCTAssertTrue(goProBtn.waitForExistence(timeout: 6), "Go Pro / Upgrade button should exist")
+        let viewPlans = app.buttons["profile.subscription.plans"].firstMatch
+        XCTAssertTrue(viewPlans.waitForExistence(timeout: 6), "Plans remain available while verifying membership")
+        XCTAssertEqual(viewPlans.label, "View Plans", "An unverified account must not be prompted to upgrade")
         snap("p07_profile")
 
-        goProBtn.tap()
-        let paywallControl = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS[c] 'Restore' OR label CONTAINS[c] 'Subscribe' OR label CONTAINS[c] 'Continue' OR label CONTAINS[c] 'Close'")
-        ).firstMatch
-        _ = paywallControl.waitForExistence(timeout: 6)
+        viewPlans.tap()
+        let restorePurchases = app.buttons["paywall.restore_purchases"].firstMatch
+        XCTAssertTrue(restorePurchases.waitForExistence(timeout: 6), "Unknown status must not block access to Restore Purchases")
         snap("p07_paywall")
 
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")

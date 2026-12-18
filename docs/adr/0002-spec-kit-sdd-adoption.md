@@ -6,7 +6,7 @@
 - **Owners**: Engineering Governance
 
 ## Context
-ReaderPod is transitioning to a Matter-first global discovery, cross-language reading, and AI audio product (`#1`). Without formal specification and architecture governance, coding agents risk generating fragmented UI surfaces, incompatible data models, or unverified technology lock-in.
+ReaderPod brings article discovery, cross-language reading, and audio narration into a personal library (`#1`). Without formal specification and architecture governance, coding agents risk generating fragmented UI surfaces, incompatible data models, or unverified technology lock-in.
 
 ## Decision
 Adopt the official **GitHub Spec Kit** (`https://github.com/github/spec-kit`) pinned to stable release **`v1.4.8`** (released `2026-12-04`, commit `4ffb98d96e958f51492544e31a6edeee2f029cfd`) as ReaderPod's engineering workflow tool.
@@ -29,7 +29,7 @@ Adopt the official **GitHub Spec Kit** (`https://github.com/github/spec-kit`) pi
    uvx --from git+https://github.com/github/spec-kit.git@vX.Y.Z specify integration upgrade agy
    ```
 4. Verify `.specify/memory/constitution.md`, `specs/`, and custom docs are preserved and `specify integration status` reports `OK`.
-5. Update the pinned version reference in `README.md`, `AGENTS.md`, and this ADR (or supersede if workflow semantics change).
+5. Update the pinned version in [the development guide](../development.md), `AGENTS.md`, and this ADR (or supersede if workflow semantics change).
 
 ## Consequences
 - **Positive**: Reproducible, vendor-official SDD workflow (`constitution -> specify -> clarify -> plan -> checklist -> tasks -> analyze -> implement -> converge`), zero third-party fork risk, native agent skill integration.

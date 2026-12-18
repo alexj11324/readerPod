@@ -36,7 +36,7 @@ Extend ReaderPod post-MVP (P1) with six modular, independently gated capabilitie
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Strictly P1 post-MVP; preserves 4-entrypoint navigation (`Inbox`/`Queue`/`Discover`/`Search`); EPUB is supplementary; macOS skeuomorphic page-curl explicitly prohibited. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Strictly P1 post-MVP; preserves 4-entrypoint navigation (`Inbox`/`Queue`/`Discover`/`Search`); EPUB is supplementary; macOS skeuomorphic page-curl explicitly prohibited. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Desktop browser extensions are strictly import-only entrypoints (never a web reader); PDF/EPUB/Podcast readers live in the shared native iOS/iPadOS Swift project. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Extends unified locator protocol cleanly (`pdf_v1_p<page>_<pos>_<hash8>`, `epub_v1_<spine>_<pos>_<hash8>` <-> EPUB CFI, `trn_v1_*`); AI Dual-Host Podcast explicitly separated from faithful TTS (`004`). |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Newsletters, browser-captured DOMs, PDFs, EPUBs, and AI podcasts isolated strictly in Zone C (`private/<user_id>/`); DRM-protected PDFs/EPUBs rejected; OAuth/API tokens encrypted and revocable; Send-to-Kindle never redistributes unauthorized paywalled text. |

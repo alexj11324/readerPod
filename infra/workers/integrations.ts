@@ -4,7 +4,7 @@
  * Implements real external integrations and personal API token management:
  * - GET    /v1/integrations/gmail/connect        (Google OAuth2 authorization URL / emulator)
  * - GET    /v1/integrations/gmail/callback       (Google OAuth2 authorization code exchange)
- * - POST   /v1/integrations/gmail/senders        (Fast Matter-parity newsletter sender discovery)
+ * - POST   /v1/integrations/gmail/senders        (Newsletter sender discovery)
  * - POST   /v1/integrations/gmail/sync           (Targeted followed-sender sync + structured HTML blocks)
  * - GET    /v1/integrations/forwarding/inbox     (Cloudflare Email Routing forwarded newsletters inbox)
  * - POST   /v1/integrations/sync/readwise        (Readwise Highlights v2 API export)
@@ -929,7 +929,7 @@ async function buildNormalizedNewsletterItem(params: {
 }
 
 // ============================================================================
-// 2b. Fast Matter-Parity Sender Discovery: POST /v1/integrations/gmail/senders
+// 2b. Newsletter sender discovery: POST /v1/integrations/gmail/senders
 // ============================================================================
 
 export async function handleGmailSenders(request: Request, env: IntegrationsEnv): Promise<Response> {

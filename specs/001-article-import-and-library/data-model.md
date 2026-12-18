@@ -113,7 +113,7 @@ Legacy `r2_content_key` (`v<n>.json`) is retained strictly as an untouched rollb
 | `id` | `UUID` | PK | |
 | `user_id` | `UUID` | NOT NULL, INDEX | Strict row-level tenant boundary |
 | `article_id` | `UUID` | FK -> `CanonicalArticle` | |
-| `state` | `VARCHAR(16)` | `inbox` \| `queue` \| `archive` | Unified Matter-style lifecycle |
+| `state` | `VARCHAR(16)` | `inbox` \| `queue` \| `archive` | Library item lifecycle |
 | `queue_order` | `DOUBLE PRECISION` | NOT NULL, Default `0` | Fractional index for drag-to-reorder |
 | `is_pinned` | `BOOLEAN` | Default `false` | Pin to top of Queue |
 | `is_favorite` | `BOOLEAN` | Default `false` | |

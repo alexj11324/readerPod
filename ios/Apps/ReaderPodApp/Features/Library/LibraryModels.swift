@@ -17,7 +17,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
     public var title: String {
         switch self {
         case .discover: return "Discover"
-        case .inbox: return "Inbox"
+        case .inbox: return "Feeds"
         case .queue: return "Queue"
         case .search: return "Search"
         }
@@ -26,7 +26,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
     public var systemImage: String {
         switch self {
         case .discover: return "safari"
-        case .inbox: return "tray"
+        case .inbox: return "dot.radiowaves.up.forward"
         case .queue: return "list.bullet"
         case .search: return "magnifyingglass"
         }
@@ -62,7 +62,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .primary(let dest): return dest.systemImage
         case .notebook: return "highlighter"
         case .archive: return "archivebox"
-        case .subscriptions: return "dot.radiowaves.up.forward"
+        case .subscriptions: return "person.2"
         }
     }
 }
@@ -214,6 +214,33 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
     public var savedVia: SavedVia = .manual
     public var bodyCompleteness: BodyCompleteness = .unknown
     public var contentVersion: Int = 1
+    public var discoveryCoverURL: URL? = nil
+
+    static func hasReadableWebBody(_ blocks: [ContentBlock]) -> Bool {
+        blocks.contains {
+            let text = $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            return ["paragraph", "blockquote", "list_item", "code", "table"].contains($0.blockType)
+                && !text.isEmpty && !text.hasPrefix("Queued for extraction") && !text.hasPrefix("Extraction failed")
+        }
+    }
+
+    func canReuseWebBody(for dto: LibraryItemDTO) -> Bool {
+        guard id == dto.id, articleID == dto.articleID, sourceType == .web, savedVia == dto.savedVia,
+              accessState == dto.article.accessState, Self.hasReadableWebBody(blocks) else { return false }
+        return bodyCompleteness == .full || (bodyCompleteness == .partial && accessState == .paywallPreview)
+    }
+
+    mutating func keepPreviousWebBody(_ previous: LibraryItemViewModel?) {
+        guard let previous, previous.id == id, previous.articleID == articleID,
+              previous.sourceType == .web, previous.savedVia == savedVia, previous.accessState == accessState else {
+            blocks = []
+            bodyCompleteness = .unknown
+            return
+        }
+        blocks = previous.blocks
+        bodyCompleteness = previous.bodyCompleteness
+        contentVersion = previous.contentVersion
+    }
 
     public var isTranscriptItem: Bool {
         sourceType == .youtube || sourceType == .podcast || !transcriptSegments.isEmpty

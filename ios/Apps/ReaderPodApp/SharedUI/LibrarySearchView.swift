@@ -1,7 +1,7 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Matter-style Search Home (Figma 05 · `28:308`):
+/// Search home (Figma 05 · `28:308`):
 /// 2x2 shortcut cards with counts, Formats & Tags with counts/chevrons,
 /// `Queue | All Saved` scoped Search Results, and collection drill-down.
 public struct LibrarySearchView: View {
@@ -208,7 +208,7 @@ public struct LibrarySearchView: View {
         }
     }
 
-    // MARK: - Matter Search Home (Figma 33:2854)
+    // MARK: - Search home (Figma 33:2854)
 
     private var searchHomeContent: some View {
         ScrollView(.vertical) {
@@ -718,7 +718,7 @@ private struct SearchResultRowView: View {
     private func locationLabel(for state: LibraryState) -> String {
         switch state {
         case .queue: return "Queue"
-        case .inbox: return "Inbox"
+        case .inbox: return "Feeds"
         case .archive: return "Archive"
         }
     }

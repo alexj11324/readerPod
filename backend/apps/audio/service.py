@@ -15,6 +15,7 @@ from django.db import transaction
 from django.db.models import Sum
 from django.utils import timezone
 
+from apps.accounts.membership import has_pro_membership
 from apps.accounts.models import UserProfile
 from apps.audio.models import (
     AnnotationNote,
@@ -381,8 +382,9 @@ def _current_billing_period(now: datetime | None = None) -> tuple[str, datetime]
 
 def get_audio_quota_snapshot(user: UserProfile) -> dict[str, Any]:
     period, reset_at = _current_billing_period()
-    tier = "pro" if user.pro_entitlement_active else "free"
-    chars_limit = PRO_TTS_CHAR_LIMIT if user.pro_entitlement_active else FREE_TTS_CHAR_LIMIT
+    is_pro = has_pro_membership(user)
+    tier = "pro" if is_pro else "free"
+    chars_limit = PRO_TTS_CHAR_LIMIT if is_pro else FREE_TTS_CHAR_LIMIT
     chars_used = (
         AudioQuotaLedger.objects.filter(
             user=user, billing_period=period, cache_hit=False
