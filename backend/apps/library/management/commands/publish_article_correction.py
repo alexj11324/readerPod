@@ -11,7 +11,7 @@ from django.db.models import Q
 
 from apps.audio.models import Highlight
 from apps.extraction.markdown_content import parse_markdown_to_canonical_document
-from apps.library.import_processing import has_readable_text_blocks
+from apps.library.import_processing import has_readable_text_blocks, stored_body_matches_article_edition
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.storage import article_content_repo
 
@@ -86,12 +86,12 @@ class Command(BaseCommand):
             article = (matching.select_for_update() if apply else matching).first()
             if article is None or article.content_version != expected_version:
                 raise CommandError("Expected version of the public web article is no longer current.")
-            if article.content_sha256 == document["content_sha256"]:
+            previous = article_content_repo.read_article_content(article, prefer_markdown=True)
+            if previous is None or not stored_body_matches_article_edition(article, previous):
+                raise CommandError("The previous stored body does not match the current article version.")
+            if previous["content_sha256"] == document["content_sha256"]:
                 self.stdout.write("No change: the reviewed body is already current.")
                 return
-            previous = article_content_repo.read_article_content(article, prefer_markdown=True)
-            if previous is None:
-                raise CommandError("No previous readable edition to correct.")
             preserve_anchors(article, previous, document)
             if not apply:
                 self.stdout.write(f"Dry run: article {article.id} v{expected_version} → v{expected_version + 1}")
