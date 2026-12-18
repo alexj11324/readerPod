@@ -947,9 +947,11 @@ struct AccountSettingsView: View {
         Task { @MainActor in
             defer { isDeletingAccount = false }
             do {
-                try await LiveServicesManager.deleteCurrentAccount()
+                let deletedAccount = try await LiveServicesManager.deleteCurrentAccount()
+                guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == deletedAccount else { return }
                 userEmail = ""
                 await store.signOut()
+                guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == deletedAccount else { return }
                 store.deleteAccountAndWipeLocalData()
                 onAccountClosed()
             } catch {

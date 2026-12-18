@@ -1168,7 +1168,8 @@ public enum LiveServicesManager {
         }
     }
 
-    public static func deleteCurrentAccount() async throws {
+    /// The profile screen signs out and clears local data after this server confirmation.
+    public static func deleteCurrentAccount() async throws -> String {
         configureIfNeeded()
         guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
@@ -1182,8 +1183,7 @@ public enum LiveServicesManager {
         // The backend erases Clerk. Revoke the user's API tokens while their JWT still works.
         try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
         try await requestBackendAccountErasure(bearerToken: bearerToken)
-        guard currentUserID == nil || currentUserID == accountID else { return }
-        await signOut()
+        return accountID
     }
 
     private static func requestBackendAccountErasure(bearerToken: String) async throws {
