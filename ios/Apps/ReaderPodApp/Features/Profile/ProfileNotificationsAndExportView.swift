@@ -859,11 +859,15 @@ struct APIAndCLISettingsView: View {
     @State private var alertTitle: String = ""
     @State private var alertMessage: String?
 
-    private static let publicAPIBaseURL = "https://getreaderpod.app/v1"
     private var isCreateDisabled: Bool { requiresSignIn || loadErrorMessage != nil || isLoading }
     private var isGenerateDisabled: Bool { newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating }
     private var isShowingAlert: Binding<Bool> { Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } }) }
-    private var cliCurlSnippet: String { "curl -H \"Authorization: Bearer <YOUR_API_TOKEN>\" \"\(Self.publicAPIBaseURL)/library\"" }
+    private var cliCurlSnippet: String? {
+        let baseURL = LiveServicesManager.apiBaseURL
+        guard baseURL.scheme?.lowercased() == "https" else { return nil }
+        let url = baseURL.appendingPathComponent("library").absoluteString.replacingOccurrences(of: "'", with: "%27")
+        return "curl -H 'Authorization: Bearer <YOUR_API_TOKEN>' '\(url)'"
+    }
 
     var body: some View {
         List {
@@ -909,22 +913,24 @@ struct APIAndCLISettingsView: View {
                 }
             }
 
-            Section {
-                DisclosureGroup("Example Request", isExpanded: $isQuickstartExpanded) {
-                    Text(cliCurlSnippet)
-                        .font(DesignTokens.Typography.caption.monospaced())
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .textSelection(.enabled)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
+            if let cliCurlSnippet {
+                Section {
+                    DisclosureGroup("Example Request", isExpanded: $isQuickstartExpanded) {
+                        Text(cliCurlSnippet)
+                            .font(DesignTokens.Typography.caption.monospaced())
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .textSelection(.enabled)
+                            .padding(.vertical, DesignTokens.Spacing.xs)
 
-                    Button {
-                        copyText(cliCurlSnippet) { copiedCLISnippet = $0 }
-                    } label: {
-                        Label(copiedCLISnippet ? "Copied Command" : "Copy Command", systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc")
-                            .font(DesignTokens.Typography.subheadlineMedium)
+                        Button {
+                            copyText(cliCurlSnippet) { copiedCLISnippet = $0 }
+                        } label: {
+                            Label(copiedCLISnippet ? "Copied Command" : "Copy Command", systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc")
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                        }
                     }
+                    .accessibilityIdentifier("settings.api.quickstart")
                 }
-                .accessibilityIdentifier("settings.api.quickstart")
             }
         }
         .listStyle(.insetGrouped)
