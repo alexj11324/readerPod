@@ -715,6 +715,7 @@ public struct ProPaywallView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isRestoring || purchasingPlan != nil || isSyncingOfferCode)
+                .accessibilityIdentifier("paywall.restore_purchases")
 
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     footerDotSeparator
