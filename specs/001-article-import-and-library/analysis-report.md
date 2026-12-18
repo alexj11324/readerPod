@@ -24,7 +24,7 @@
 
 | Check | Result | Notes |
 | :--- | :--- | :--- |
-| Matter-first positioning (no EPUB-first blockers) | PASS | `spec.md` focuses exclusively on web article import, Inbox/Queue/Archive, and RSS; EPUB is isolated to `007`. |
+| Article-first reading (EPUB remains supplementary) | PASS | `spec.md` focuses exclusively on web article import, Inbox/Queue/Archive, and RSS; EPUB is isolated to `007`. |
 | Native iOS/iPadOS scope (no Flutter/RN/KMP, no macOS/Android/Web) | PASS | `plan.md` & `tasks.md` (`T009`, `T020`, `T021`) target a single shared Swift project with distinct iPhone/iPad UI layers. |
 | Cloudflare-first, zero AWS | PASS | `plan.md`, `ADR 0001`, and `T001`/`T024` use CF Containers, Workers, R2, Queues, Workflows, and Cron Triggers; zero AWS references. |
 | Unverified candidates separated from decided baseline | PASS | Readability vs. Defuddle (`T002`), Realm vs. SwiftData/GRDB (`T003`), and non-AWS PG host (`T001`) are gated behind Phase 0 spikes & ADRs. |

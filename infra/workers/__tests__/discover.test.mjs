@@ -248,7 +248,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
-  it("includes the Issue 12 Matter regression sources in the Worker source directory", () => {
+  it("includes the regression sources from issue #12 in the Worker source directory", () => {
     const slugs = new Set(CURATED_DISCOVER_SOURCES.map((source) => source.slug));
     for (const slug of [
       "wait-but-why",

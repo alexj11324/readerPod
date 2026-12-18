@@ -24,7 +24,7 @@ public enum DiscoverAdaptiveLayoutPlanner {
     /// Plans a dynamic, aspect-ratio-aware editorial layout for a section's cards:
     /// - Wide / panoramic covers (e.g. X Articles `2.5:1`, `2:1` editorial banners) get full-width wide cards
     ///   so horizontal artwork and embedded text are never sliced off in narrow boxes.
-    /// - Square, standard, and portrait covers pair cleanly into Matter-style 2-column (iPhone) or 3-column (iPad) grids,
+    /// - Square, standard, and portrait covers fit into 2-column (iPhone) or 3-column (iPad) grids,
     ///   adapting tile aspect ratio per row (`0.85` portrait, `1.0` square, `1.28` landscape pair).
     /// - Never emits an orphaned single-column tile: any odd trailing card promotes to a balanced full-width feature.
     public static func planRows(
@@ -112,7 +112,7 @@ public enum DiscoverAdaptiveLayoutPlanner {
     }
 }
 
-// MARK: - Matter-Style Unobstructed Editorial Cards (Image Above Text)
+// MARK: - Editorial cards with artwork above the text
 
 public struct DiscoverEditorialCardView: View {
     public enum PresentationStyle: Sendable {
@@ -298,7 +298,7 @@ public struct DiscoverEditorialCardView: View {
                 .buttonStyle(.plain)
                 .contextMenu { cardMenuItems }
 
-                // 3. Matter-style Frame-0 author portrait / source favicon + reading time + compact actions row
+                // 3. Author portrait or source favicon, reading time, and actions
                 HStack(spacing: 4) {
                     let resolvedCardAvatarURL = card.authorAvatarURL.flatMap(URL.init(string:))
                         ?? AuthorAvatarCache.url(
@@ -378,7 +378,7 @@ public struct DiscoverEditorialCardView: View {
                 }
                 .padding(.top, 2)
 
-                // 4. Restrained semantic editorial pill (Matter-style tinted badge below metadata)
+                // 4. Tinted category badge below the article metadata
                 if let badge = badgeDescriptor {
                     HStack(spacing: 4) {
                         Image(systemName: badge.icon)

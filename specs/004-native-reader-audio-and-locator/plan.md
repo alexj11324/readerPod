@@ -6,7 +6,7 @@
 
 ## Summary
 
-Deliver ReaderPod's native iOS & iPadOS Matter-style long-form reading experience (typography, 4 themes, on-demand reading fonts, Dynamic Type, VoiceOver, Reduce Motion, TOC, in-article search, image zoom, More Like This, and locator-bound highlights/notes/Notebook) paired with an independent **Original TTS** and **Translated TTS** audio subsystem built behind a pluggable `TTSProvider` interface, on-demand segmented synthesis via Cloudflare Queues/Workflows, Zone-isolated Cloudflare R2 audio caching, bidirectional `locator_id` text-audio sync, background `AVAudioSession` playback, `MPNowPlayingInfoCenter` controls, and per-user quota & cost telemetry.
+Deliver ReaderPod's native iOS & iPadOS long-form reading experience (typography, 4 themes, on-demand reading fonts, Dynamic Type, VoiceOver, Reduce Motion, TOC, in-article search, image zoom, More Like This, and locator-bound highlights/notes/Notebook) paired with an independent **Original TTS** and **Translated TTS** audio subsystem built behind a pluggable `TTSProvider` interface, on-demand segmented synthesis via Cloudflare Queues/Workflows, Zone-isolated Cloudflare R2 audio caching, bidirectional `locator_id` text-audio sync, background `AVAudioSession` playback, `MPNowPlayingInfoCenter` controls, and per-user quota & cost telemetry.
 
 ## Technical Context
 
@@ -38,7 +38,7 @@ Deliver ReaderPod's native iOS & iPadOS Matter-style long-form reading experienc
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Continuous vertical scrolling; Notebook in secondary entrypoint (4 primary tabs preserved); SwiftUI-first + selective TextKit; system fonts via Apple APIs + optional fonts on demand; zero EPUB pagination/page-curl. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Continuous vertical scrolling; Notebook in secondary entrypoint (4 primary tabs preserved); SwiftUI-first + selective TextKit; system fonts via Apple APIs + optional fonts on demand; zero EPUB pagination/page-curl. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Single shared `ReaderPodCore` audio state machine, locator mapper, and annotation store; dedicated iPhone (mini-player, sheets) and iPad (wide reading column, keyboard shortcuts, AI side panel harmony) adapters. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Highlights, notes, bookmarks, reading progress, and TTS timestamp cues all bind to canonical `blk_v1_*` / `trn_v1_*` `locator_id` values; Original and Translated TTS tracked independently. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Zone B user annotations scoped by `user_id`; Zone C private article audio isolated under `r2://private/<user_id>/audio/...` with short-lived signed URLs; RevenueCat server-side quota enforcement with no user data loss on downgrade/offline. |

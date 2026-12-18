@@ -1,7 +1,7 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Matter-inspired, aspect-ratio-adaptive Discover feed:
+/// Discover feed with layouts based on cover aspect ratio:
 /// - Clean top-right Profile button
 /// - Strict visual quality gate (only displays articles with valid high-res artwork)
 /// - Dynamic layout per section: wide panoramic covers (e.g. X Articles 2.5:1) get full-width wide cards,
@@ -289,7 +289,7 @@ public struct DiscoverView: View {
         .accessibilityLabel("Loading Discover")
     }
 
-    // MARK: - Adaptive Editorial Section (Dynamic Wide + Matter 2-Up / 3-Up Grid)
+    // MARK: - Adaptive editorial section with wide cards and two- or three-column grids
 
     private func adaptiveSectionView(
         title: String,
@@ -492,7 +492,7 @@ public struct DiscoverView: View {
     }
 }
 
-// MARK: - Similar Articles Sheet (Matter-Style Unobstructed Horizontal Tiles)
+// MARK: - Similar articles in a horizontal row
 
 public struct SimilarArticlesSheet: View {
     public let seedTitle: String

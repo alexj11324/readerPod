@@ -7,7 +7,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-/// Mobbin Matter & Figma Profile + sub-screens:
+/// Profile and related screens in Figma:
 /// - 06A Profile & Account (`34:1569`–`34:2561`)
 /// - 06B Subscription Status (`33:1848`)
 /// - 06C Connections, Import a library & API and CLI (`33:422`–`33:1163`)

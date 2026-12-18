@@ -1,23 +1,9 @@
-<!--
-Sync Impact Report (temporary review note; remove before committing if desired):
-- Version change: 1.1.0 -> 1.2.0 (MINOR: codified Two-Layer Personal Knowledge Library positioning, strict 4-entrypoint primary navigation IA `Discover · Feeds · Queue · Search` [renaming ONLY `Inbox` -> `Feeds` while keeping `Queue`] with D6 wire/API backward compatibility for `inbox`/`queue`/`archive`, canonical `Folio` AI companion naming, and reconciled native iOS Library PDF support)
-- Modified principles:
-  - I. Matter-First Product Positioning, Discover IA & Native Apple Experience -> I. Personal Knowledge Library Positioning, Primary Navigation IA & Native Apple Experience (adopted Two-Layer Personal Knowledge Library framing, updated primary tabs to `Discover · Feeds · Queue · Search`, added D6 backward-compatibility invariant for backend/wire `inbox` state backing `Feeds`, canonicalized `Folio`, and reconciled iOS Library PDF support vs. P1 EPUB)
-  - III. Stable Content Locator, Cross-Language & Transcript Integrity (canonicalized `Folio` naming in locator and provenance rules)
-- Modified sections:
-  - Architecture & Governance Constraints (aligned `library` wire-to-UI mapping for `inbox` -> `Feeds`, `ai_companion` Folio naming, and P0 multi-source PDF support)
-  - Development Workflow & Quality Gates -> Phased Delivery Sequence (updated Step 2/4/5 for `Feeds` & `Queue` IA, Folio, and PDF vs. P1 EPUB/Newsletter/Extensions scope)
-- Added sections: None
-- Removed sections: None
-- Follow-up TODOs: Align iOS `PrimaryDestination.inbox` display title/SF Symbol (`"Feeds"`) and feed/subscription management entrypoints in dedicated iOS implementation PR (keeping `Queue` as `Queue`).
--->
-
 # ReaderPod Constitution
 
 ## Core Principles
 
 ### I. Personal Knowledge Library Positioning, Primary Navigation IA & Native Apple Experience
-ReaderPod MUST be designed and built as a **Matter-first personal reading & knowledge library** for native Apple platforms — NOT an EPUB-first e-book manager, and NOT framed flatly as a single-purpose translation or TTS utility.
+ReaderPod MUST be presented as a **personal reading and knowledge library** for iPhone and iPad. Article discovery, reading, and a searchable personal collection are its core functions.
 - **Two-Layer Product Positioning (2026-12-17 Decision)**:
   - **Layer 1 — Product Category (Personal Reading & Knowledge Library)**:
     1. **Discover** — Curated global long-form recommendations and editorial discovery.
@@ -27,7 +13,7 @@ ReaderPod MUST be designed and built as a **Matter-first personal reading & know
     - Cross-language reading (`en` -> `zh-Hans` launch pair, language-agnostic architecture: Original / Full Translation / Paragraph-by-Paragraph Bilingual), Original & Translated AI TTS audio, and **Folio** (ReaderPod's grounded AI reading companion — always named `Folio`, never legacy `Co-Reader`).
 - **Language Architecture**: English -> Simplified Chinese (`en` -> `zh-Hans`) is the primary launch language pair, but all schemas, prompts, locators, and APIs MUST be language-agnostic and MUST NOT hardcode Chinese-only assumptions.
 - **PDF & EPUB Scope**: Native DRM-free PDF import and reading (Reflowed mode + Original `PDFKit` layout with bounded on-device Vision OCR) is supported in the iOS Library / Queue. EPUB and advanced e-book features (pagination, CFI, page-curl) remain P1 supplementary capabilities (`007`) and MUST NOT block or distort the article-first P0 MVP. Articles MUST default to continuous vertical scrolling; future macOS MUST NOT implement skeuomorphic page-curl.
-- **Discover Layout Baseline (2026-12-07 Decision)**: Discover MUST adopt the **Section-based Editorial Layout** (referencing Matter App Store promotional screenshots alongside Apple Books, Apple Music, and App Store) rather than a pure vertical Mixed Editorial Feed. Competitive research MUST distinguish promotional imagery, observed live versions, official disclosures, and inferences.
+- **Discover Layout Baseline (2026-12-07 Decision)**: Discover MUST adopt the **Section-based Editorial Layout** with a vertical sequence of horizontally scrolling sections. Competitive research MUST distinguish promotional imagery, observed live versions, official disclosures, and inferences.
 - **Discover Sections & Visual Restraint**: Discover MUST use outer vertical scrolling with per-section horizontal carousels (`Top Picks`, `For You`, `Because You Read`, `Trending`, `Favorite Authors`, `Timeless Classics`) backed by real recommendation reasons, natural snapping, and partial next-item peek. Cards MUST use real artwork, source/author, title, summary, and minimal legibility scrims — decorative gradients, heavy shadows, meaningless badges, fabricated popularity, and fake AI scores are prohibited.
 - **Strict 4-Entrypoint Primary Navigation (`Discover · Feeds · Queue · Search`)**: User-facing primary navigation MUST remain strictly four entrypoints — **`Discover`**, **`Feeds`**, **`Queue`**, and **`Search`** (ONLY Tab 2 changed from `Inbox` -> `Feeds`; Tab 3 MUST remain **`Queue`**; `Search` preserves the native standalone search role). Adding extra primary tabs is prohibited.
   - **`Discover`**: Section-based editorial discovery (unchanged layout architecture).
@@ -75,7 +61,7 @@ Already-decided architectural directions MUST be respected across all specs and 
   - Backend: Python + Django (REST API; Django REST Framework where appropriate); Django Admin first for internal operations (no user-facing Web client).
   - Primary Database: PostgreSQL (with `pgvector` evaluated as needed).
   - Cloud Infrastructure: **Cloudflare-first** (Cloudflare Containers + Workers entrypoint for Django/PostgreSQL with on-demand startup and idle sleep, Cloudflare R2 for content/audio object storage, Cloudflare Queues, Workflows, and Cron Triggers for async/scheduled work, Cloudflare Cache/KV where consistency permits).
-  - **Zero AWS Policy**: ReaderPod MUST NOT procure or deploy AWS services (EC2, ECS, Lambda, S3, RDS, ElastiCache, etc.) or maintain a second parallel cloud runtime just to mirror Matter's historical stack.
+  - **Zero AWS Policy**: ReaderPod MUST NOT procure or deploy AWS services (EC2, ECS, Lambda, S3, RDS, ElastiCache, etc.) or maintain a redundant cloud runtime alongside Cloudflare.
 - **Cloudflare + Django Integrity**: Do NOT disable Django async safety checks, forfeit required database transactions, or warp relational schemas to force Django ORM onto SQLite/D1-backed Durable Objects (`django-cf`). Use standard Python runtime (Cloudflare Containers) for Django ORM + PostgreSQL. Treat Hyperdrive strictly as a PostgreSQL connection proxy for applicable Workers paths, NOT as a managed PostgreSQL database. Avoid always-on bots/polling processes; only introduce Redis/Celery if CF native Queues/Workflows are proven insufficient via ADR evidence.
 - **Unverified Candidates (Require ADR + Real Verification)**:
   - Local persistence: Local-only Realm Swift vs. SwiftData / Core Data / SQLite (EOL Atlas Device Sync is strictly prohibited).
@@ -120,11 +106,11 @@ All formal features MUST follow the GitHub Spec Kit (`v1.4.8`) SDD lifecycle usi
 
 ### Phased Delivery Sequence
 Features MUST be delivered in independently verifiable specs following this sequence:
-1. Spec Kit governance & Matter competitive research
+1. Spec Kit governance and product research
 2. Multi-source content import (articles, PDFs in the iOS Library, X, WeChat, YouTube, Podcasts), Discover (Section-based Editorial Layout), `Feeds` & `Queue` IA, and native Reader
 3. Cross-language reading (`en` -> `zh-Hans`, language-agnostic) and original/translated TTS
 4. Folio (grounded AI reading companion with verifiable citations) and iPhone/iPad sync
-5. P1 Matter extensions (Newsletter email forwarding/Gmail OAuth sync, desktop browser extensions, exports) and EPUB; macOS in a separate post-MVP spec
+5. P1 extensions (Newsletter email forwarding/Gmail OAuth sync, desktop browser extensions, exports) and EPUB; macOS in a separate post-MVP spec
 
 ### Traceability & Change Discipline
 - **Spec-First Changes**: When requirements change, update `spec.md` and acceptance criteria FIRST, then `plan.md`, `contracts/`, `tasks.md`, and code.
@@ -142,4 +128,4 @@ Features MUST be delivered in independently verifiable specs following this sequ
 - **Amendment Procedure**: Propose changes via PR updating `.specify/memory/constitution.md`, bump the version and `Last Amended` date, verify alignment with `AGENTS.md`, `docs/architecture/governance.md`, and active specs/ADRs, and obtain review approval before merge.
 - **Compliance Review**: Every feature PR MUST verify compliance against this Constitution via the PR template and `/speckit-analyze` gate. Runtime agent execution guidance is maintained in `AGENTS.md`.
 
-**Version**: 1.2.0 | **Ratified**: 2026-12-06 | **Last Amended**: 2026-12-17
+**Version**: 1.2.1 | **Ratified**: 2026-12-06 | **Last Amended**: 2026-12-17

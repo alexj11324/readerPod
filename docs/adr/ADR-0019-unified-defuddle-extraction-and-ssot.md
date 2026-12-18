@@ -23,7 +23,7 @@ This three-way split caused severe architectural drift and user-visible regressi
 
 ## Constitution & Constraint Check
 
-- **Matter-first & Native iOS/iPadOS Scope**: Yes. Preserves native Swift/SwiftUI rendering and canonical block contracts (`cover`, `image`, `video`, `tweet`, `paragraph`, `heading`, `blockquote`, `list_item`, `code`, `table`, `formula`, `divider`).
+- **Native iOS/iPadOS Scope**: Yes. Preserves native Swift/SwiftUI rendering and canonical block contracts (`cover`, `image`, `video`, `tweet`, `paragraph`, `heading`, `blockquote`, `list_item`, `code`, `table`, `formula`, `divider`).
 - **Cloudflare-First / Zero-AWS Policy**: Yes. `defuddle@0.19.13` (MIT license, 342 KB pure JS bundle, zero Node.js built-in imports) runs natively inside Cloudflare Workers alongside `linkedom/worker`. Zero AWS dependencies, zero paid third-party scraping APIs added.
 - **Three-Zone Privacy & Copyright Isolation**: Yes. Zone C (`saved_via == "authorized_web"`) private captures bypass the Edge pre-extraction interceptor and never touch Zone A R2 extraction caches. All paywall allowlist & blocklist gates (`KNOWN_PAYWALLED_DOMAINS`, `PAYWALL_ALLOWLIST_DOMAINS`) continue to execute before any fetch.
 - **D9 Signal-Driven & SSOT Discipline**: Yes. Replaces custom DOM-rescue guesses with a community-maintained, signal-driven open-source extractor (used in production by Obsidian Web Clipper and Karakeep) and collapses Edge + Django imports onto a single extraction source of truth.

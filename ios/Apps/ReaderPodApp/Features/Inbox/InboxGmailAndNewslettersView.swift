@@ -14,7 +14,7 @@ enum NewsletterSetupTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-// MARK: - Unified Matter [ Gmail | Forwarding ] Newsletter Setup Sheet
+// MARK: - Newsletter setup via Gmail or forwarding
 
 struct SyncNewslettersView: View {
     let store: ReaderPodAppStore?

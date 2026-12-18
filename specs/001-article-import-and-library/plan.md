@@ -6,7 +6,7 @@
 
 ## Summary
 
-Deliver ReaderPod's foundational P0 loop for multi-source content ingestion (web articles, X Articles/Posts/Threads, WeChat Official Accounts, YouTube, Apple Podcasts, Spotify Podcasts), Fetcher/Parser/Renderer separation with Transcript-First resolution and deterministic `locator_id` blocks, Matter-style `Inbox` / `Queue` / `Archive` library management (reorder, pin, filter, bulk actions, undo, offline FTS5 search), compliant RSS/author subscriptions, and strict three-zone privacy isolation across a single shared native iOS/iPadOS Swift project and a Cloudflare-first Python/Django + PlanetScale Postgres backend.
+Deliver ReaderPod's foundational P0 loop for multi-source content ingestion (web articles, X Articles/Posts/Threads, WeChat Official Accounts, YouTube, Apple Podcasts, Spotify Podcasts), Fetcher/Parser/Renderer separation with Transcript-First resolution and deterministic `locator_id` blocks, `Inbox` / `Queue` / `Archive` library management (reorder, pin, filter, bulk actions, undo, offline FTS5 search), compliant RSS/author subscriptions, and strict three-zone privacy isolation across a single shared native iOS/iPadOS Swift project and a Cloudflare-first Python/Django + PlanetScale Postgres backend.
 
 ## Technical Context
 
@@ -37,7 +37,7 @@ Deliver ReaderPod's foundational P0 loop for multi-source content ingestion (web
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Strict 4-entrypoint navigation; Inbox & Queue remain clean vertical lists; SwiftUI-first + iOS 26 Liquid Glass; `SFSafariViewController` fallback; zero EPUB blockers. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Strict 4-entrypoint navigation; Inbox & Queue remain clean vertical lists; SwiftUI-first + iOS 26 Liquid Glass; `SFSafariViewController` fallback; zero EPUB blockers. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Single shared Swift project (`ReaderPodCore` + iPhone/iPad UI adapters); no Flutter/RN/KMP; no macOS/Android/Web abstractions. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Deterministic `blk_v1_<index>_<hash8>` and transcript segment locators (`data-model.md`); Transcript-First, STT-Fallback enforced (`ADR 0005`). |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Paywall bypass prohibited; explicit `access_state` classification; SSRF guard; Apple News+ non-equivalence; Zone A/B/C PlanetScale + R2 separation (`FR-008`). |
