@@ -4,6 +4,57 @@ homebase="$(cd "$(dirname "$0")/.." && pwd -P)"
 qa="$(mktemp -d)"
 qa="$(cd "$qa" && pwd -P)"
 trap 'rm -rf -- "$qa"' EXIT
+test_ui_entrypoint() {
+  local fixture="$qa/ui-entrypoint" valid=11111111-1111-1111-1111-111111111111 status
+  mkdir -p "$fixture"/{scripts,bin}
+  cp "$homebase/scripts/ios-ui-regression-gate.sh" "$fixture/scripts/ios-ui-regression-gate.sh"
+  cat > "$fixture/scripts/ios-architecture-guard.sh" <<'EOF'
+#!/bin/bash
+printf 'architecture\n' >> "$TRACE"
+EOF
+  cat > "$fixture/bin/swiftlint" <<'EOF'
+#!/bin/bash
+printf 'swiftlint\n' >> "$TRACE"
+EOF
+  cat > "$fixture/bin/xcrun" <<'EOF'
+#!/bin/bash
+printf 'unmanaged xcrun\n' >> "$TRACE"
+exit 3
+EOF
+  cat > "$fixture/scripts/readerpod-xcodebuild.sh" <<'EOF'
+#!/bin/bash
+printf 'managed\n' >> "$TRACE"
+printf '%s\n' "$@" > "$ARGS"
+exit "${MANAGED_STATUS:-0}"
+EOF
+  chmod +x "$fixture/bin/"* "$fixture/scripts/readerpod-xcodebuild.sh"
+
+  for id in "" "iPhone 18 Pro" "11111111-1111-1111-1111-11111111111Z"; do
+    status=0
+    PATH="$fixture/bin:$PATH" SIM_UDID="$id" TRACE="$fixture/trace" ARGS="$fixture/args" \
+      bash "$fixture/scripts/ios-ui-regression-gate.sh" >"$fixture/run.log" 2>&1 || status=$?
+    [[ "$status" == 1 && ! -e "$fixture/trace" ]]
+    grep -Fq 'Set SIM_UDID to the authorized, already-booted simulator.' "$fixture/run.log"
+  done
+
+  PATH="$fixture/bin:$PATH" SIM_UDID="$valid" TRACE="$fixture/trace" ARGS="$fixture/args" \
+    bash "$fixture/scripts/ios-ui-regression-gate.sh" >"$fixture/run.log" 2>&1
+  printf 'swiftlint\narchitecture\nmanaged\n' | cmp - "$fixture/trace"
+  grep -Fqx -- "platform=iOS Simulator,id=$valid" "$fixture/args"
+  grep -Fqx -- '-parallel-testing-enabled' "$fixture/args"
+  grep -Fqx -- 'NO' "$fixture/args"
+
+  status=0
+  PATH="$fixture/bin:$PATH" SIM_UDID="$valid" TRACE="$fixture/denied-trace" ARGS="$fixture/args" MANAGED_STATUS=75 \
+    bash "$fixture/scripts/ios-ui-regression-gate.sh" >"$fixture/run.log" 2>&1 || status=$?
+  [[ "$status" == 75 ]]
+  if grep -Fq 'PASS:' "$fixture/run.log"; then return 1; fi
+  printf 'swiftlint\narchitecture\nmanaged\n' | cmp - "$fixture/denied-trace"
+  printf 'PASS: UI entrypoint delegates explicit destination and preserves managed refusal (mock only)\n'
+}
+
+test_ui_entrypoint
+if [[ "${1-}" == "--ui-entrypoint-only" ]]; then exit 0; fi
 mkdir -p "$qa"/{a,b}/{scripts,ios} "$qa"/{bin,home}
 for w in a b; do
   sed -e 's|/usr/bin/xcodebuild|xcodebuild|g' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' "$homebase/scripts/readerpod-xcodebuild.sh" > "$qa/$w/scripts/readerpod-xcodebuild.sh"
