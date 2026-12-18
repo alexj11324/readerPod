@@ -1330,7 +1330,13 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         let original = "The four steps are simple: choose a field, learn enough to get to the frontier, notice gaps, and explore promising ones."
         let translated = "找到一个自己愿意做好的领域。"
         let block = ContentBlock(locatorID: "translation-cache-probe-\(UUID())", position: 0, blockType: "paragraph", plainText: original)
+        let anotherBlock = ContentBlock(
+            locatorID: "translation-cache-probe-\(UUID())", position: 1, blockType: "paragraph",
+            plainText: "Curiosity is the best guide. Your curiosity never lies, and it knows more than you do about what's worth paying attention to."
+        )
+        let blocks = [block, anotherBlock]
         let bodyKey = cache.cacheKey(locatorID: block.locatorID, targetLanguage: .zhHans)
+        let otherBodyKey = cache.cacheKey(locatorID: anotherBlock.locatorID, targetLanguage: .zhHans)
         let titleKey = cache.cacheKey(
             locatorID: cache.titleLocatorID(for: articleID, originalTitle: title), targetLanguage: .zhHans
         )
@@ -1338,26 +1344,26 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         let controller = ReaderDocumentFindController()
         func hasCompleteCache() -> Bool {
             ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                articleID: articleID, title: title, blocks: [block], targetLanguage: .zhHans
+                articleID: articleID, title: title, blocks: blocks, targetLanguage: .zhHans
             )
         }
 
         XCTAssertFalse(hasCompleteCache(), "A sample title and paragraph must not qualify as an offline translation.")
         XCTAssertEqual(cache.viewportDescriptors(for: [block], targetLanguage: .zhHans).first?.isTranslated, false)
-        controller.updateArticleSnapshot(signature: "cold", blocks: [block], languageMode: .fullTranslation, targetLanguage: .zhHans)
+        controller.updateArticleSnapshot(signature: "cold", blocks: blocks, languageMode: .fullTranslation, targetLanguage: .zhHans)
         controller.performSearch(query: "frontier")
         XCTAssertEqual(controller.activeMatch?.track, .original)
 
-        cache.withCommittedTranslationsForTesting([bodyKey: translated]) {
+        cache.withCommittedTranslationsForTesting([bodyKey: translated, otherBodyKey: "好奇心会为你指引方向。"]) {
             XCTAssertFalse(hasCompleteCache(), "A cached body alone is not enough when the title has not been translated.")
         }
-        cache.withCommittedTranslationsForTesting([titleKey: translatedTitle]) {
-            XCTAssertFalse(hasCompleteCache(), "A cached title alone is not enough when a body block has not been translated.")
-        }
         cache.withCommittedTranslationsForTesting([titleKey: translatedTitle, bodyKey: translated]) {
+            XCTAssertFalse(hasCompleteCache(), "A cached title and only one of two body blocks are not a complete translation.")
+        }
+        cache.withCommittedTranslationsForTesting([titleKey: translatedTitle, bodyKey: translated, otherBodyKey: "好奇心会为你指引方向。"]) {
             XCTAssertTrue(hasCompleteCache(), "Committed title and body are sufficient for offline translation.")
             XCTAssertEqual(cache.viewportDescriptors(for: [block], targetLanguage: .zhHans).first?.isTranslated, true)
-            controller.updateArticleSnapshot(signature: "committed", blocks: [block], languageMode: .fullTranslation, targetLanguage: .zhHans)
+            controller.updateArticleSnapshot(signature: "committed", blocks: blocks, languageMode: .fullTranslation, targetLanguage: .zhHans)
             controller.performSearch(query: translated)
             XCTAssertEqual(controller.activeMatch?.track, .translation)
         }
