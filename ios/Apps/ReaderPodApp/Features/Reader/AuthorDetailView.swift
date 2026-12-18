@@ -513,6 +513,7 @@ public struct AuthorDetailView: View {
                         Text(cachedPrimaryDomain)
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .accessibilityLabel("Published on \(cachedPrimaryDomain.replacingOccurrences(of: ".", with: " dot "))")
                             .accessibilityIdentifier("author.header.subtitle")
                     }
                 }
