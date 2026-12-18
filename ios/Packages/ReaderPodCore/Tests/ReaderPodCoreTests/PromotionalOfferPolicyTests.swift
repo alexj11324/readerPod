@@ -313,21 +313,32 @@ struct PromotionalOfferPolicyTests {
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$59.99",
             price: Decimal(string: "59.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
         let promoAnnual = PromoStoreProductSnapshot(
             productID: "app.readerpod.pro.annual.promo",
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$39.99",
             price: Decimal(string: "39.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
+
+        for (currency, group, level) in [("CAD", "reader", 1), ("USD", "other", 1), ("USD", "reader", 2)] {
+            let other = PromoStoreProductSnapshot(
+                productID: "other", displayName: "Other", localizedPriceString: "", price: 60,
+                period: standardAnnual.period, currencyCode: currency, subscriptionGroupID: group, serviceLevel: level
+            )
+            #expect(PromoPopupPolicyEngine.discountedOfferingReference(for: promoAnnual, in: [other]) == nil)
+            #expect(PromoPopupPolicyEngine.discountedOfferingReference(for: promoAnnual, in: [other, standardAnnual]) == standardAnnual)
+        }
 
         // Same SKU fails closed
         #expect(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: standardAnnual,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: .default,
                 now: baseNow
             ) == nil
@@ -339,12 +350,13 @@ struct PromotionalOfferPolicyTests {
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$59.99",
             price: Decimal(string: "59.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
         #expect(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: overpricedSKU,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: .default,
                 now: baseNow
             ) == nil
@@ -363,7 +375,7 @@ struct PromotionalOfferPolicyTests {
         let built = try #require(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: promoAnnual,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: validConfig,
                 now: baseNow
             )

@@ -243,6 +243,9 @@ public struct PromoStoreProductSnapshot: Equatable, Sendable {
     public let displayName: String
     public let localizedPriceString: String
     public let price: Decimal
+    public let currencyCode: String?
+    public let subscriptionGroupID: String?
+    public let serviceLevel: Int?
     public let period: PromoBillingPeriod
 
     public init(
@@ -251,13 +254,19 @@ public struct PromoStoreProductSnapshot: Equatable, Sendable {
         localizedDescription: String = "",
         localizedPriceString: String,
         price: Decimal,
-        period: PromoBillingPeriod
+        period: PromoBillingPeriod,
+        currencyCode: String? = nil,
+        subscriptionGroupID: String? = nil,
+        serviceLevel: Int? = nil
     ) {
         self.productID = productID
         self.displayName = displayName
         self.localizedDescription = localizedDescription
         self.localizedPriceString = localizedPriceString
         self.price = price
+        self.currencyCode = currencyCode
+        self.subscriptionGroupID = subscriptionGroupID
+        self.serviceLevel = serviceLevel
         self.period = period
     }
 }
@@ -685,16 +694,32 @@ public enum PromoPopupPolicyEngine: Sendable {
         }
     }
 
+    /// Only one like-for-like standard price can substantiate a cross-product savings claim.
+    public static func discountedOfferingReference(
+        for promo: PromoStoreProductSnapshot, in standardProducts: [PromoStoreProductSnapshot]
+    ) -> PromoStoreProductSnapshot? {
+        guard let currency = promo.currencyCode, !currency.isEmpty,
+              let group = promo.subscriptionGroupID, !group.isEmpty,
+              let level = promo.serviceLevel, level > 0 else { return nil }
+        let matches = standardProducts.filter {
+            $0.currencyCode == currency && $0.subscriptionGroupID == group &&
+                $0.serviceLevel == level && $0.period == promo.period
+        }
+        guard let first = matches.first, first.productID != promo.productID,
+              matches.allSatisfy({ $0 == first }) else { return nil }
+        return first
+    }
+
     /// Builds a Guideline 3.1.2(c)-compliant `PromoOfferPresentationModel` for a dedicated discounted
     /// RevenueCat Offering SKU strictly verified against the standard `default` Offering SKU.
     /// Fails closed (`nil`) if the promo SKU is not genuinely cheaper than the standard SKU.
     public static func buildDiscountedOfferingPresentation(
         promoProduct: PromoStoreProductSnapshot,
-        standardReferenceProduct: PromoStoreProductSnapshot,
+        standardProducts: [PromoStoreProductSnapshot],
         config: PromoPopupRemoteConfig,
         now: Date = Date()
     ) -> PromoOfferPresentationModel? {
-        guard promoProduct.productID != standardReferenceProduct.productID else {
+        guard let standardReferenceProduct = discountedOfferingReference(for: promoProduct, in: standardProducts) else {
             return nil
         }
         let activeEndDate: Date? = {
@@ -716,7 +741,6 @@ public enum PromoPopupPolicyEngine: Sendable {
 
         let promoWithSuffix = "\(promoProduct.localizedPriceString)\(promoProduct.period.shortSuffix)"
         let standardWithSuffix = "\(standardReferenceProduct.localizedPriceString)\(standardReferenceProduct.period.shortSuffix)"
-        let samePeriod = promoProduct.period == standardReferenceProduct.period
 
         let disclosure = "Billed at \(promoWithSuffix). Automatically renews at \(promoWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings."
 
@@ -732,11 +756,9 @@ public enum PromoPopupPolicyEngine: Sendable {
             billingPeriodLabel: promoProduct.period.billingLabel,
             primaryPriceDisplay: promoProduct.localizedPriceString,
             primaryPriceSuffix: promoProduct.period.shortSuffix,
-            struckThroughRegularPrice: samePeriod ? standardWithSuffix : nil,
+            struckThroughRegularPrice: standardWithSuffix,
             savingsBadgeText: "Save \(savingsPercent)%",
-            offerTermSummary: samePeriod
-                ? "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))"
-                : "Special rate \(promoWithSuffix)",
+            offerTermSummary: "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))",
             ctaTitle: "Claim Offer · \(promoWithSuffix)",
             renewalDisclosureText: disclosure,
             campaignEndDate: activeEndDate,
