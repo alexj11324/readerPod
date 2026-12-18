@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root="$(cd -P "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+root="$(cd -P "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd -P)"
 cd "$root"
 project="$root/ios/ReaderPod.xcodeproj"
 maintenance=0
+pinned_helper=""
 if [[ "${1:-}" == --reap-completed ]]; then
-  [[ "$#" == 1 ]] || { echo 'Usage: readerpod-xcodebuild.sh --reap-completed' >&2; exit 2; }
+  if [[ "$#" == 2 && -z "${BASH_SOURCE[0]:-}" ]]; then
+    # Only the in-memory reviewed adapter branch uses the second parameter.
+    pinned_helper="$2"
+    [[ -n "$pinned_helper" ]] || exit 2
+  elif [[ "$#" != 1 ]]; then
+    echo 'Usage: readerpod-xcodebuild.sh --reap-completed' >&2
+    exit 2
+  fi
   maintenance=1
-  shift
+  shift "$#"
 fi
 if [[ "$#" == 1 && ( "$1" == -version || "$1" == -showsdks ) ]]; then
   exec /usr/bin/xcodebuild "$1"
@@ -133,6 +141,9 @@ for dir in "$account_home/Library" "$account_home/Library/Caches" "$cache" "$cac
   fi
 done
 if (( maintenance )); then
+  if [[ -n "$pinned_helper" ]]; then
+    exec /usr/bin/perl -e "$pinned_helper" -- "$root" "$cache" '' --reap-completed
+  fi
   exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" "$root" "$cache" '' --reap-completed
 fi
 
