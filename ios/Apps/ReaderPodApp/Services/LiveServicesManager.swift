@@ -1170,9 +1170,10 @@ public enum LiveServicesManager {
 
     public static func deleteCurrentAccount() async throws {
         configureIfNeeded()
-        guard isClerkConfigured, let accountID = currentUserID else {
+        guard isClerkConfigured, let user = Clerk.shared.user else {
             throw AccountActionError.notSignedIn
         }
+        let accountID = user.id
         let rawToken = try await Clerk.shared.auth.getToken()
         let bearerToken = rawToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !bearerToken.isEmpty, currentUserID == accountID else {
