@@ -876,20 +876,38 @@ public final class ReaderPodDatabase: Sendable {
         localMediaPaths: [String: String] = [:]
     ) throws {
         try dbWriter.write { db in
-            try db.execute(
-                sql: "DELETE FROM local_content_blocks WHERE articleID = ?",
-                arguments: [articleID]
-            )
-            for block in blocks {
-                let record = LocalContentBlockRecord(
-                    articleID: articleID,
-                    block: block,
-                    localMediaPath: localMediaPaths[block.locatorID]
-                )
-                try record.insert(db)
-            }
-            try Self.refreshCachedContentText(db: db, articleID: articleID)
+            try Self.replaceContentBlocks(db, articleID: articleID, blocks: blocks, localMediaPaths: localMediaPaths)
         }
+    }
+
+    /// Keep the cached body and the version used to decide freshness in one transaction.
+    public func saveLibraryEdition(
+        _ item: LocalLibraryRecord,
+        blocks: [ContentBlock],
+        document: LocalArticleDocumentRecord?
+    ) throws {
+        try dbWriter.write { db in
+            try item.save(db)
+            if let document {
+                try document.save(db)
+            } else {
+                _ = try LocalArticleDocumentRecord.deleteOne(db, key: item.articleID)
+            }
+            try Self.replaceContentBlocks(db, articleID: item.articleID, blocks: blocks, localMediaPaths: [:])
+        }
+    }
+
+    private static func replaceContentBlocks(
+        _ db: Database, articleID: String, blocks: [ContentBlock], localMediaPaths: [String: String]
+    ) throws {
+        try db.execute(sql: "DELETE FROM local_content_blocks WHERE articleID = ?", arguments: [articleID])
+        for block in blocks {
+            let record = LocalContentBlockRecord(
+                articleID: articleID, block: block, localMediaPath: localMediaPaths[block.locatorID]
+            )
+            try record.insert(db)
+        }
+        try refreshCachedContentText(db: db, articleID: articleID)
     }
 
     public func fetchContentBlocks(articleID: String) throws -> [ContentBlock] {
