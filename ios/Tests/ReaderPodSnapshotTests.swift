@@ -722,6 +722,64 @@ final class ReaderPodSnapshotTests: XCTestCase {
 
     // MARK: - Table Block Skip & Indexed Annotation Count Regressions
 
+    func testAudioControlsRejectRepeatAfterKnownVoiceRefusal() {
+        let controller = AudioPlayerController()
+        controller.activeItem = makeSampleLibraryItem(
+            id: "voice-refusal-controls",
+            canonicalURL: "https://example.com/voice-refusal-controls",
+            sourceDomain: "example.com",
+            title: "ReaderPod audio controls",
+            authors: ["ReaderPod"],
+            accessState: .publicFull,
+            blocks: []
+        )
+        defer { controller.stop() }
+
+        let refusal = AudioPlaybackFailure.admission(
+            .tierRequired(requiredTier: .pro, currentTier: .plus, code: "TIER_REQUIRED", serverMessage: nil)
+        )
+        controller.finishCloudTTSFailure(refusal)
+        XCTAssertEqual(controller.playbackFailure?.compactMessage, "ReaderPod Pro required")
+        XCTAssertFalse(controller.playbackFailure?.canRetry ?? true)
+
+        // Exercise both user actions wired into the mini and full player.
+        controller.retryPlayback()
+        controller.togglePlayPause()
+        XCTAssertEqual(controller.playbackFailure, refusal)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertFalse(controller.isBuffering)
+
+        controller.finishCloudTTSFailure(.retryable("The connection was interrupted."))
+        XCTAssertTrue(controller.playbackFailure?.canRetry ?? false)
+        controller.retryPlayback()
+        XCTAssertNil(controller.playbackFailure)
+    }
+
+    func testSeekingOldArticleSpeechDropsPlaybackBeforeReusingAudio() {
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.activeItem = makeSampleLibraryItem(
+            id: "old-article-speech",
+            canonicalURL: "https://example.com/old-article-speech",
+            sourceDomain: "example.com",
+            title: "Audio from the previous session",
+            authors: [],
+            accessState: .publicFull,
+            blocks: [ContentBlock(locatorID: "p1", position: 0, blockType: "paragraph", plainText: "Old narration.")]
+        )
+        controller.articleSpeechLease = .init(subject: "fixture-previous-owner", session: "fixture-old-session", generation: 0)
+        controller.isPlaying = true
+        controller.elapsedSeconds = 2
+        controller.totalSeconds = 4
+
+        controller.seek(to: 3)
+
+        XCTAssertNil(controller.activeItem)
+        XCTAssertNil(controller.articleSpeechLease)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.elapsedSeconds, 0)
+    }
+
     func testTableBlocksAreSkippedByTTSAndTranslationAndLanguageDetection() {
         let proseBlock = ContentBlock(
             locatorID: "blk_prose_1",

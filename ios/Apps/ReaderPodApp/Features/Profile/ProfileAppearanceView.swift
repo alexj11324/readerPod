@@ -415,9 +415,9 @@ private struct VoicePickerSettingsView: View {
         }
     }
 
-    private var failedPreviewInfo: (voiceID: String, message: String)? {
-        if case .failed(let voiceID, let message) = store.audioPlayer.previewState {
-            return (voiceID, message)
+    private var failedPreviewInfo: (voiceID: String, failure: AudioPlaybackFailure)? {
+        if case .failed(let voiceID, let failure) = store.audioPlayer.previewState {
+            return (voiceID, failure)
         }
         return nil
     }
@@ -432,14 +432,14 @@ private struct VoicePickerSettingsView: View {
                             .foregroundStyle(.orange)
                             .accessibilityHidden(true)
 
-                        Text(failed.message)
+                        Text(failed.failure.message)
                             .font(DesignTokens.Typography.footnote)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
 
                         Spacer(minLength: DesignTokens.Spacing.xs)
 
-                        if let retryVoice = activeVoices.first(where: { $0.id == failed.voiceID }) {
+                        if failed.failure.canRetry, let retryVoice = activeVoices.first(where: { $0.id == failed.voiceID }) {
                             Button {
                                 store.audioPlayer.previewVoice(retryVoice)
                             } label: {

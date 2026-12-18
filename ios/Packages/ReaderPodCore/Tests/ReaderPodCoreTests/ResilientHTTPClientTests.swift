@@ -75,6 +75,108 @@ struct ResilientHTTPClientTests {
         let message: String
     }
 
+    @Test("Article audio stream preserves the Edge's Nova admission reason",
+          arguments: ["TIER_REQUIRED", "QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED"])
+    @MainActor
+    func articleAudioKeepsQuotaError(_ code: String) async throws {
+        let host = "nova-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        StubURLProtocol.register(host: host) { request in
+            attempts.withLock { $0 += 1 }
+            let status: Int
+            let body: String
+            switch code {
+            case "TIER_REQUIRED":
+                status = 402
+                body = #"{"code":"TIER_REQUIRED","reason":"FRONTIER_TTS_REQUIRES_PRO","required_tier":"pro","current_tier":"plus"}"#
+            case "DAILY_QUOTA_EXCEEDED":
+                status = 429
+                body = #"{"code":"RATE_LIMITED","reason":"DAILY_QUOTA_EXCEEDED","required_tier":"pro","current_tier":"trial","reset_at":"2027-01-01T00:00:00.000Z","retry_after_seconds":120}"#
+            default:
+                status = 402
+                body = #"{"code":"QUOTA_EXCEEDED","reason":"MONTHLY_QUOTA_EXCEEDED","required_tier":null,"current_tier":"pro","reset_at":"2027-01-01T00:00:00.000Z"}"#
+            }
+            return (makeHTTPResponse(url: request.url ?? url, statusCode: status), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let player = StreamingMP3AudioPlayer()
+        let error: EdgeQuotaError? = await withCheckedContinuation { continuation in
+            player.playStream(request: request, rate: 1, httpClient: client,
+                              onError: { continuation.resume(returning: $0 as? EdgeQuotaError) })
+        }
+        let quotaError = try #require(error)
+        #expect(quotaError.errorCode == code)
+        #expect(attempts.withLock { $0 } == 1)
+        let feedback = AudioPlaybackFailure.admission(quotaError)
+        #expect(!feedback.canRetry)
+        #expect(!feedback.compactMessage.contains("retry"))
+        switch quotaError {
+        case .tierRequired(let requiredTier, let currentTier, _, _):
+            #expect(code == "TIER_REQUIRED")
+            #expect(requiredTier == .pro)
+            #expect(currentTier == .plus)
+            #expect(feedback.compactMessage == "ReaderPod Pro required")
+        case .quotaExceeded(let currentTier, let upgradeTier, let resetAt, let retryAfter, _, _):
+            if code == "DAILY_QUOTA_EXCEEDED" {
+                #expect(currentTier == .trial)
+                #expect(upgradeTier == .pro)
+                #expect(retryAfter == 120)
+                #expect(quotaError.userMessage.contains("daily allowance"))
+                #expect(feedback.compactMessage == "Daily allowance reached")
+            } else {
+                #expect(code == "QUOTA_EXCEEDED")
+                #expect(currentTier == .pro)
+                #expect(upgradeTier == nil)
+                #expect(feedback.compactMessage == "Usage limit reached")
+            }
+            #expect(resetAt != nil)
+        case .rateLimited:
+            Issue.record("An exhausted allowance must not be classified as burst pacing")
+        }
+    }
+
+    @Test("An audio refusal from an invalidated account does not update playback")
+    @MainActor
+    func articleAudioRejectsStaleAccountFeedback() async throws {
+        let host = "nova-lease-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        StubURLProtocol.register(host: host) { request in
+            let body = #"{"code":"TIER_REQUIRED","required_tier":"pro","current_tier":"plus"}"#
+            return (makeHTTPResponse(url: request.url ?? url, statusCode: 402), Data(body.utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let player = StreamingMP3AudioPlayer()
+        let deliveredOldError: Bool = await withCheckedContinuation { continuation in
+            var leaseIsCurrent = true
+            var completed = false
+            func finish(delivered: Bool) {
+                guard !completed else {
+                    Issue.record("The invalidated response must not also deliver an error")
+                    return
+                }
+                completed = true
+                continuation.resume(returning: delivered)
+            }
+            player.playStream(request: request, rate: 1, httpClient: client, onHeaderValidation: { _ in
+                // The account switches after headers, before the asynchronous body is consumed.
+                leaseIsCurrent = false
+                return nil
+            }, canContinue: {
+                if !leaseIsCurrent { finish(delivered: false) }
+                return leaseIsCurrent
+            }, onError: { _ in finish(delivered: true) })
+        }
+        #expect(!deliveredOldError)
+        #expect(!player.isStreaming)
+    }
+
     @Test("Respects HTTP 429 Retry-After header and succeeds on retry")
     func respects429RetryAfterAndRecovers() async throws {
         let host = "retry429.readerpod.test"
