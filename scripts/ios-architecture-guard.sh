@@ -715,7 +715,7 @@ if os.path.exists(reader_models):
 # Rule 46: Leading toolbar titles must declare .fixedSize() or .minimumScaleFactor(...) so iOS 26 toolbar layout never truncates titles like "Queue" -> "Q..."
 # Rule 47: Ban hand-written root tab titles inside ToolbarItem(placement: .topBarLeading); MUST use official .navigationTitle(...) + .navigationBarTitleDisplayMode(.large).
 top_leading_re = re.compile(r'ToolbarItem\(\s*placement:\s*\.topBarLeading\s*\)\s*\{')
-fake_root_title_re = re.compile(r'Text\(\s*"(Queue|Inbox|Discover|Search)"\s*\)')
+fake_root_title_re = re.compile(r'Text\(\s*"(Queue|Inbox|Feeds|Discover|Search)"\s*\)')
 for path in swift_files:
     src = open(path, encoding="utf-8").read()
     for match in top_leading_re.finditer(src):

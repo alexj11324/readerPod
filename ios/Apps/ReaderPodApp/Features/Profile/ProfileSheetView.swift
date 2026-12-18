@@ -319,7 +319,7 @@ public struct ProfileSheetView: View {
                         : (
                             store.isReverseTrialActive
                                 ? "\(store.trialDaysRemaining == 1 ? "1 day" : "\(store.trialDaysRemaining) days") left · Ends automatically with no charge"
-                                : "Discover, Inbox, unlimited TTS, frontier voices & translation"
+                                : "Discover, Feeds, unlimited TTS, frontier voices & translation"
                         )
                 )
                     .font(DesignTokens.Typography.footnote)

@@ -400,16 +400,16 @@ private struct UnifiedNewsletterSetupSheet: View {
         switch gmailHealth {
         case .connected:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Connected as \(email). Choose which senders arrive in your Inbox."
+                return "Connected as \(email). Choose which senders arrive in your Feeds."
             }
-            return "Gmail is connected. Choose which senders arrive in your Inbox."
+            return "Gmail is connected. Choose which senders arrive in your Feeds."
         case .sessionExpired:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Reconnect \(email) to continue syncing your newsletters into your Inbox."
+                return "Reconnect \(email) to continue syncing your newsletters into your Feeds."
             }
-            return "Reconnect Gmail to continue syncing your newsletters into your Inbox."
+            return "Reconnect Gmail to continue syncing your newsletters into your Feeds."
         case .disconnected:
-            return "Connect Gmail securely, and new posts arrive in your Inbox."
+            return "Connect Gmail securely, and new posts arrive in your Feeds."
         }
     }
 
@@ -434,7 +434,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.center)
 
-                Text("Set up forwarding rules in about five minutes. New posts arrive in your Inbox.")
+                Text("Set up forwarding rules in about five minutes. New posts arrive in your Feeds.")
                     .font(DesignTokens.Typography.subheadline)
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .multilineTextAlignment(.center)
@@ -448,7 +448,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     title: "Sign in for your ReaderPod email",
                     systemImage: "envelope.badge",
                     titleColor: DesignTokens.Colors.textPrimary,
-                    message: "Sign in to receive your personal @mail.getreaderpod.app address so forwarded newsletters route privately to your Inbox.",
+                    message: "Sign in to receive your personal @mail.getreaderpod.app address so forwarded newsletters route privately to your Feeds.",
                     buttonTitle: "Sign In to ReaderPod",
                     buttonIdentifier: "newsletters.forwarding.signInButton",
                     action: presentSignIn
@@ -963,7 +963,7 @@ private struct ForwardingInstructionsSheet: View {
                         .foregroundStyle(checkStatusIsNeutral ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
                     }
                 } footer: {
-                    Text("Pull any newsletters already forwarded to your ReaderPod address directly into your Inbox.")
+                    Text("Pull any newsletters already forwarded to your ReaderPod address directly into your Feeds.")
                 }
 
                 Section("Gmail (Desktop)") {
@@ -1048,11 +1048,11 @@ private struct ForwardingInstructionsSheet: View {
                     if added > 0 {
                         let noun = added == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = false
-                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Inbox."
+                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Feeds."
                     } else {
                         let noun = forwarded.count == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = true
-                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Inbox."
+                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Feeds."
                     }
                 } else {
                     let noun = forwarded.count == 1 ? "issue" : "issues"

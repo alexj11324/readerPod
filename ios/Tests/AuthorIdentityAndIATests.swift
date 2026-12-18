@@ -225,4 +225,39 @@ struct AuthorIdentityAndIATests {
         #expect(pg?.canonicalAuthorID == "a7618d94-72ce-5e98-a90a-1f0d92c4058b")
         #expect(annie?.canonicalAuthorID != derek?.canonicalAuthorID)
     }
+
+    @Test("PrimaryDestination exposes Discover · Feeds · Queue · Search while preserving persisted rawValues")
+    func primaryDestinationKnowledgeLibraryIA() {
+        #expect(PrimaryDestination.allCases == [.discover, .inbox, .queue, .search])
+
+        // Only Inbox is renamed to Feeds; Queue remains Queue
+        #expect(PrimaryDestination.discover.title == "Discover")
+        #expect(PrimaryDestination.inbox.title == "Feeds")
+        #expect(PrimaryDestination.queue.title == "Queue")
+        #expect(PrimaryDestination.search.title == "Search")
+
+        #expect(PrimaryDestination.discover.systemImage == "safari")
+        #expect(PrimaryDestination.inbox.systemImage == "dot.radiowaves.up.forward")
+        #expect(PrimaryDestination.queue.systemImage == "list.bullet")
+        #expect(PrimaryDestination.search.systemImage == "magnifyingglass")
+
+        // Persisted startTab / wire rawValues remain backward-compatible (D6 contract guard)
+        #expect(PrimaryDestination.discover.rawValue == "discover")
+        #expect(PrimaryDestination.inbox.rawValue == "inbox")
+        #expect(PrimaryDestination.queue.rawValue == "queue")
+        #expect(PrimaryDestination.search.rawValue == "search")
+    }
+
+    @Test("OnboardingTopicOption exposes canonical Discover slugs with valid default selection")
+    func onboardingTopicOptionsContract() {
+        let slugs = OnboardingTopicOption.allTopics.map(\.slug)
+        #expect(slugs.count == 12)
+        #expect(Set(slugs).count == 12)
+        #expect(slugs.contains("ai"))
+        #expect(slugs.contains("tech"))
+        #expect(slugs.contains("science"))
+        #expect(slugs.contains("software-engineering"))
+        #expect(OnboardingTopicOption.defaultSelectedSlugs == Set(["ai", "tech", "science"]))
+        #expect(OnboardingTopicOption.allTopics.allSatisfy { !$0.systemImage.isEmpty && $0.systemImage != "sparkles" })
+    }
 }

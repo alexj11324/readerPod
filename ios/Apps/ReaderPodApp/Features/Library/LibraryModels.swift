@@ -17,7 +17,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
     public var title: String {
         switch self {
         case .discover: return "Discover"
-        case .inbox: return "Inbox"
+        case .inbox: return "Feeds"
         case .queue: return "Queue"
         case .search: return "Search"
         }
@@ -26,7 +26,7 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
     public var systemImage: String {
         switch self {
         case .discover: return "safari"
-        case .inbox: return "tray"
+        case .inbox: return "dot.radiowaves.up.forward"
         case .queue: return "list.bullet"
         case .search: return "magnifyingglass"
         }
@@ -62,7 +62,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
         case .primary(let dest): return dest.systemImage
         case .notebook: return "highlighter"
         case .archive: return "archivebox"
-        case .subscriptions: return "dot.radiowaves.up.forward"
+        case .subscriptions: return "person.2"
         }
     }
 }

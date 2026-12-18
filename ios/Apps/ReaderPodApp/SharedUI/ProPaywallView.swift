@@ -75,7 +75,7 @@ public struct ProPaywallView: View {
         PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Discover, Inbox & Following", free: .unavailable, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "Discover, Feeds & Following", free: .unavailable, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "RSS & newsletter forwarding", free: .unavailable, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included),
@@ -127,7 +127,7 @@ public struct ProPaywallView: View {
         PaywallTierBenefit(
             id: "discover_inbox_following",
             icon: "tray.full",
-            title: "Discover, Inbox & Following",
+            title: "Discover, Feeds & Following",
             subtitle: "Personalized discovery, followed writers, RSS feeds, and newsletter forwarding."
         ),
         PaywallTierBenefit(
@@ -161,7 +161,7 @@ public struct ProPaywallView: View {
             id: "discover_inbox_following",
             icon: "tray.full",
             title: "Everything in Plus",
-            subtitle: "Discover, Inbox, Following, RSS feeds, and newsletter forwarding."
+            subtitle: "Discover, Feeds, Following, RSS feeds, and newsletter forwarding."
         ),
         PaywallTierBenefit(
             id: "ai_and_translation",
@@ -250,7 +250,7 @@ public struct ProPaywallView: View {
                     }
 
                     VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text(selectedTier == .pro ? "Unlock Frontier AI voices & full ReaderPod" : "Unlock Discover, Inbox & expanded AI")
+                        Text(selectedTier == .pro ? "Unlock Frontier AI voices & full ReaderPod" : "Unlock Discover, Feeds & expanded AI")
                             .font(DesignTokens.Typography.editorialTitle(size: 26))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
@@ -264,7 +264,7 @@ public struct ProPaywallView: View {
                             Text(
                                 selectedTier == .pro
                                     ? "Everything in Plus, plus Frontier AI voices and our highest AI limits."
-                                    : "Discover, Inbox, Following, newsletter forwarding, and expanded Folio AI & translation."
+                                    : "Discover, Feeds, Following, newsletter forwarding, and expanded Folio AI & translation."
                             )
                             .font(DesignTokens.Typography.footnote)
                             .foregroundStyle(.white.opacity(0.76))

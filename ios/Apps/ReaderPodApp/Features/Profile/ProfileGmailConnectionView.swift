@@ -501,7 +501,7 @@ struct GmailConnectionDetailView: View {
             Button("Disconnect Gmail", role: .destructive) { disconnectGmail() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Your Gmail newsletters will no longer sync to ReaderPod. Previously synced issues will remain in your Inbox.")
+            Text("Your Gmail newsletters will no longer sync to ReaderPod. Previously synced issues will remain in your Feeds.")
         }
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertRecoveryAction {
@@ -552,7 +552,7 @@ struct GmailConnectionDetailView: View {
                 Label("Gmail Sync Unavailable", systemImage: "envelope.badge")
             } description: {
                 Text(
-                    "Direct Gmail sync is temporarily unavailable. You can still receive all your newsletters in Inbox by forwarding them to your personal ReaderPod email."
+                    "Direct Gmail sync is temporarily unavailable. You can still receive all your newsletters in Feeds by forwarding them to your personal ReaderPod email."
                 )
             } actions: {
                 VStack(spacing: DesignTokens.Spacing.sm) {
@@ -839,7 +839,7 @@ struct GmailConnectionDetailView: View {
                     assetName: "BrandGmail",
                     fallbackSymbol: "envelope",
                     title: "Sync your newsletters",
-                    subtitle: "Connect Gmail securely and choose exactly which senders arrive in your ReaderPod Inbox."
+                    subtitle: "Connect Gmail securely and choose exactly which senders arrive in your ReaderPod Feeds."
                 )
                 .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                 .listRowBackground(Color.clear)
@@ -870,7 +870,7 @@ struct GmailConnectionDetailView: View {
                 )
                 privacyReassuranceLine(
                     symbol: "eye.slash",
-                    text: "Personal emails and unfollowed senders never enter your Inbox"
+                    text: "Personal emails and unfollowed senders never enter your Feeds"
                 )
                 privacyReassuranceLine(
                     symbol: "hand.raised",
@@ -1085,7 +1085,7 @@ struct GmailConnectionDetailView: View {
         guard !followed.isEmpty else {
             presentAlert(
                 "No Followed Senders",
-                "Tap Follow next to any newsletter sender below to start bringing their issues into your Inbox."
+                "Tap Follow next to any newsletter sender below to start bringing their issues into your Feeds."
             )
             return
         }
