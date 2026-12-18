@@ -14,8 +14,6 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
     case inAppReviewPromptEnabled = "in_app_review_prompt_enabled"
     /// Remote-controlled random StoreKit 2 / RevenueCat promotional discount popup + JSON campaign payload.
     case promoPopupEnabled = "promo_popup_enabled"
-    /// Remote-controlled silent 7-day complimentary Pro trial auto-activated on sign-in (no card, auto-expires).
-    case autoFreeTrialEnabled = "auto_free_trial_enabled"
     /// Remote-controlled UI visibility for importing libraries from external reading apps (Pocket, Instapaper, Readwise, etc.).
     case externalAppImportEnabled = "external_app_import_enabled"
     /// Remote-controlled App Store Offer Code / Redeem Code visibility across Paywall, Subscription Status, and Promo Popup.
@@ -47,8 +45,6 @@ public enum ReaderPodFeatureFlag: String, CaseIterable, Sendable, Codable {
         case .promoPopupEnabled:
             // Separate discount popup stays off by default unless explicitly activated remotely in PostHog.
             return false
-        case .autoFreeTrialEnabled:
-            return true
         case .externalAppImportEnabled:
             // External app library import UI stays hidden by default until explicitly enabled remotely.
             return false

@@ -552,11 +552,6 @@ public enum LiveServicesManager {
         featureFlagPayload(PromoPopupRemoteConfig.self, for: .promoPopupEnabled) ?? .default
     }
 
-    /// Remote-controlled silent 7-day complimentary trial configuration (PostHog JSON payload with safe local defaults).
-    public static func reverseTrialRemoteConfig() -> ReverseTrialRemoteConfig {
-        featureFlagPayload(ReverseTrialRemoteConfig.self, for: .autoFreeTrialEnabled) ?? .default
-    }
-
     /// Numeric App Store Connect ID resolved from Info.plist (`APP_STORE_ID`) or PostHog remote config payload.
     public static var appStoreID: String? {
         if let raw = Bundle.main.object(forInfoDictionaryKey: "APP_STORE_ID") as? String,
