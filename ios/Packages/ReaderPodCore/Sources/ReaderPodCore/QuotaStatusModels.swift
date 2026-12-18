@@ -554,7 +554,8 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 return "This feature requires ReaderPod Plus or Pro. Upgrade to continue."
             }
 
-        case .quotaExceeded(_, _, let resetAt, let retryAfterSeconds, _, _):
+        case .quotaExceeded(_, _, let resetAt, let retryAfterSeconds, let code, _):
+            let limit = code == "DAILY_QUOTA_EXCEEDED" ? "your daily allowance" : "your current usage limit"
             if let resetAt {
                 let style = Date.FormatStyle(
                     date: .abbreviated,
@@ -563,13 +564,13 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                     timeZone: timeZone
                 )
                 let formattedReset = resetAt.formatted(style)
-                return "You've reached your current usage limit. Your allowance resets \(formattedReset). Unlimited standard voices remain available."
+                return "You've reached \(limit). Your allowance resets \(formattedReset). Unlimited standard voices remain available."
             }
             if let seconds = retryAfterSeconds, seconds > 0 {
                 let window = Self.formatCalmDuration(seconds: seconds)
-                return "You've reached your current usage limit. Your allowance resets in \(window). Unlimited standard voices remain available."
+                return "You've reached \(limit). Your allowance resets in \(window). Unlimited standard voices remain available."
             }
-            return "You've reached your current usage limit. Please check back once your allowance resets. Unlimited standard voices remain available."
+            return "You've reached \(limit). Please check back once your allowance resets. Unlimited standard voices remain available."
 
         case .rateLimited(let retryAfterSeconds, _, _):
             if let seconds = retryAfterSeconds, seconds > 0 {
@@ -617,37 +618,10 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         let retryAfter = payload?.retryAfterSeconds ?? parseRetryAfterHeader(retryAfterHeader)
         let safeServerMessage = sanitizeServerMessage(payload?.messageRaw)
 
-        if statusCode == 402 {
-            if isQuotaExceededCode(normalizedCode) {
-                let recommended = resolveUpgradeTierForQuotaExceeded(
-                    explicitRequired: explicitRequiredTier,
-                    currentTier: currentTier
-                )
-                return .quotaExceeded(
-                    currentTier: currentTier,
-                    recommendedUpgradeTier: recommended,
-                    resetAt: resetAt,
-                    retryAfterSeconds: retryAfter,
-                    code: normalizedCode.isEmpty ? "QUOTA_EXCEEDED" : normalizedCode,
-                    serverMessage: safeServerMessage
-                )
-            }
-
-            let requiredTier = resolveRequiredTierFor402(
-                explicitRequired: explicitRequiredTier,
-                currentTier: currentTier,
-                normalizedCode: normalizedCode
-            )
-            return .tierRequired(
-                requiredTier: requiredTier,
-                currentTier: currentTier,
-                code: normalizedCode.isEmpty ? "TIER_REQUIRED" : normalizedCode,
-                serverMessage: safeServerMessage
-            )
-        }
-
-        // HTTP 429
-        if isQuotaExceededCode(normalizedCode) {
+        // The Worker sends HTTP 429 for both burst pacing and exhaustion of the daily allowance.
+        let quotaCode = statusCode == 429 && normalizedCode == "RATE_LIMITED"
+            && payload?.reasonRaw == "DAILY_QUOTA_EXCEEDED" ? "DAILY_QUOTA_EXCEEDED" : normalizedCode
+        if isQuotaExceededCode(quotaCode) {
             let recommended = resolveUpgradeTierForQuotaExceeded(
                 explicitRequired: explicitRequiredTier,
                 currentTier: currentTier
@@ -657,7 +631,21 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 recommendedUpgradeTier: recommended,
                 resetAt: resetAt,
                 retryAfterSeconds: retryAfter,
-                code: normalizedCode.isEmpty ? "QUOTA_EXCEEDED" : normalizedCode,
+                code: quotaCode,
+                serverMessage: safeServerMessage
+            )
+        }
+
+        if statusCode == 402 {
+            let requiredTier = resolveRequiredTierFor402(
+                explicitRequired: explicitRequiredTier,
+                currentTier: currentTier,
+                normalizedCode: normalizedCode
+            )
+            return .tierRequired(
+                requiredTier: requiredTier,
+                currentTier: currentTier,
+                code: normalizedCode.isEmpty ? "TIER_REQUIRED" : normalizedCode,
                 serverMessage: safeServerMessage
             )
         }
@@ -724,6 +712,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
 
     private struct RawErrorPayload: Decodable {
         let codeRaw: String?
+        let reasonRaw: String?
         let messageRaw: String?
         let requiredTierRaw: String?
         let currentTierRaw: String?
@@ -736,6 +725,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
 
         private enum CodingKeys: String, CodingKey {
             case code
+            case reason
             case errorCode = "error_code"
             case error
             case message
@@ -772,6 +762,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 ?? nested?.code?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
                 ?? flatErrorString?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 
+            self.reasonRaw = Self.firstNonEmpty(in: container, keys: [.reason])
             self.messageRaw = Self.firstNonEmpty(in: container, keys: [.message, .detail])
                 ?? nested?.message?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
 

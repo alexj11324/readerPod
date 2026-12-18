@@ -258,8 +258,10 @@ public final class AudioPlayerController: NSObject {
     private var previewSynthTask: Task<Void, Never>?
     private var previewAudioCache: [String: Data] = [:]
     private var activeSynthTask: Task<Void, Never>?
-    private var prefetchedAudioTasks: [String: Task<Data?, Never>] = [:]
-    private var prefetchedAudioCache: [String: Data] = [:]
+    private typealias PrefetchedSpeech = Result<Data, EdgeQuotaError>
+    private var prefetchedAudioTasks: [String: (
+        lease: LiveServicesManager.ProductReadLease, task: Task<PrefetchedSpeech?, Never>
+    )] = [:]
     private var cloudWordTask: Task<Void, Never>?
     private var currentSpokenText: String = ""
     private var blockDurations: [Double] = []
@@ -748,17 +750,19 @@ public final class AudioPlayerController: NSObject {
                 },
                 onError: { [weak self] error in
                     guard let self else { return }
-                    Self.logger.warning("Streaming voice preview failed for \(voice.id, privacy: .public): \(String(describing: error), privacy: .public)")
+                    let category = Self.cloudTTSFailureCategory(error)
+                    Self.logger.warning("Streaming voice preview failed for \(voice.id, privacy: .public): \(category, privacy: .public)")
                     LiveServicesManager.track("tts_synthesis_failed", properties: [
                         "voice_id": voice.id,
                         "provider": voice.provider.rawValue,
                         "context": "voice_preview",
-                        "error_category": ReliabilityErrorCategory.classify(error).rawValue
+                        "error_category": category
                     ])
                     if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                         self.previewState = .failed(
                             voice.id,
-                            "Unable to load preview for \(voice.displayName). Check your connection and try again."
+                            (error as? EdgeQuotaError).map(Self.cloudTTSQuotaMessage)
+                                ?? "Unable to load preview for \(voice.displayName). Check your connection and try again."
                         )
                     }
                 }
@@ -1453,6 +1457,22 @@ public final class AudioPlayerController: NSObject {
         return blockDurations.prefix(min(index, blockDurations.count)).reduce(0, +)
     }
 
+    private nonisolated static func cloudTTSFailureCategory(_ error: any Error) -> String {
+        switch error as? EdgeQuotaError {
+        case .tierRequired?: "tier_required"
+        case .quotaExceeded?: "quota_exceeded"
+        case .rateLimited?: "rate_limited"
+        case nil: ReliabilityErrorCategory.classify(error).rawValue
+        }
+    }
+
+    private nonisolated static func cloudTTSQuotaMessage(_ error: EdgeQuotaError) -> String {
+        if case .tierRequired(.pro, _, _, _) = error {
+            return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
+        }
+        return error.userMessage
+    }
+
     private static func validateCloudTTSHeaders(_ http: HTTPURLResponse, requestedVoice: TTSVoiceOption) -> String? {
         if requestedVoice.provider != .edgeTTS,
            let resolvedProvider = http.value(forHTTPHeaderField: "X-ReaderPod-TTS-Provider"),
@@ -1513,45 +1533,29 @@ public final class AudioPlayerController: NSObject {
         let selectedVoice = resolvedCloudVoice(for: text)
         let cacheKey = "\(blockIdx)::\(selectedVoice.id)"
 
-        let cachedData = prefetchedAudioCache.removeValue(forKey: cacheKey)
-        let inFlightTask = prefetchedAudioTasks.removeValue(forKey: cacheKey)
-
-        if let cachedData {
-            startPlayingBufferedBlock(
-                cachedData,
-                blockIdx: blockIdx,
-                voice: selectedVoice,
-                language: activeLang,
-                text: text
-            )
-            return
-        }
-
         isBuffering = true
-        if let inFlightTask {
-            activeSynthTask = Task { @MainActor [weak self] in
-                guard let self else { return }
-                let prefetched = await inFlightTask.value
-                guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
-                if let prefetched {
-                    self.startPlayingBufferedBlock(
-                        prefetched,
-                        blockIdx: blockIdx,
-                        voice: selectedVoice,
-                        language: activeLang,
-                        text: text
-                    )
-                } else {
-                    self.startStreamingBlock(
-                        text: text,
-                        blockIdx: blockIdx,
-                        voice: selectedVoice,
-                        language: activeLang,
-                        attempt: 1
-                    )
+        if let prefetch = prefetchedAudioTasks.removeValue(forKey: cacheKey) {
+            if LiveServicesManager.productReadLease == prefetch.lease {
+                activeSynthTask = Task { @MainActor [weak self] in
+                    let result = await prefetch.task.value
+                    guard let self, !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx,
+                          LiveServicesManager.productReadLease == prefetch.lease else { return }
+                    switch result {
+                    case .success(let audio):
+                        self.startPlayingBufferedBlock(
+                            audio, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
+                        )
+                    case .failure(let quotaError):
+                        self.finishCloudTTSFailure(Self.cloudTTSQuotaMessage(quotaError))
+                    case nil:
+                        self.startStreamingBlock(
+                            text: text, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, attempt: 1
+                        )
+                    }
                 }
+                return
             }
-            return
+            prefetch.task.cancel()
         }
 
         startStreamingBlock(
@@ -1670,23 +1674,26 @@ public final class AudioPlayerController: NSObject {
             },
             onError: { [weak self] error in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                let quotaError = error as? EdgeQuotaError
+                let category = Self.cloudTTSFailureCategory(error)
                 Self.logger.warning(
-                    "Streaming Cloud TTS failed (attempt \(attempt)) for voice \(voice.id, privacy: .public): \(String(describing: error), privacy: .public)"
+                    "Streaming Cloud TTS failed (attempt \(attempt)) for voice \(voice.id, privacy: .public): \(category, privacy: .public)"
                 )
                 LiveServicesManager.track("tts_synthesis_failed", properties: [
                     "voice_id": voice.id,
                     "provider": voice.provider.rawValue,
                     "attempt": attempt,
                     "char_count": text.count,
-                    "error_category": ReliabilityErrorCategory.classify(error).rawValue
+                    "error_category": category
                 ])
                 // At most 1 bounded same-voice retry on transient failure; NEVER silently degrade
                 // to a different voice or Apple local AVSpeechSynthesizer.
-                if attempt < 2 {
+                if quotaError == nil, attempt < 2 {
                     self.activeSynthTask?.cancel()
                     self.activeSynthTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(400))
-                        guard let self, !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
+                        guard let self, !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx,
+                              LiveServicesManager.productReadLease == lease else { return }
                         self.startStreamingBlock(
                             text: text,
                             blockIdx: blockIdx,
@@ -1697,62 +1704,57 @@ public final class AudioPlayerController: NSObject {
                     }
                     return
                 }
-                self.isBuffering = false
-                self.isPlaying = false
-                self.streamingBlockHasStarted = false
-                self.stopCloudWordTimer()
-                self.playbackErrorMessage = "Couldn't load \(voice.displayName). Check your connection and tap to retry."
-                self.updateNowPlayingInfo()
+                self.finishCloudTTSFailure(
+                    quotaError.map(Self.cloudTTSQuotaMessage)
+                        ?? "Couldn't load \(voice.displayName). Check your connection and tap to retry."
+                )
             }
         )
     }
 
+    private func finishCloudTTSFailure(_ message: String) {
+        isBuffering = false
+        isPlaying = false
+        streamingBlockHasStarted = false
+        stopCloudWordTimer()
+        playbackErrorMessage = message
+        updateNowPlayingInfo()
+    }
+
     private func cancelAllPrefetches() {
-        for task in prefetchedAudioTasks.values {
-            task.cancel()
+        for prefetch in prefetchedAudioTasks.values {
+            prefetch.task.cancel()
         }
         prefetchedAudioTasks.removeAll()
-        prefetchedAudioCache.removeAll()
     }
 
     private func prefetchUpcomingBlocks(startingAfter blockIdx: Int, voice: TTSVoiceOption, language: String) {
-        // Prune already-played blocks so memory stays bounded.
-        for key in Array(prefetchedAudioCache.keys) {
-            if let idx = Int(key.components(separatedBy: "::").first ?? ""), idx < blockIdx {
-                prefetchedAudioCache.removeValue(forKey: key)
-            }
-        }
         for key in Array(prefetchedAudioTasks.keys) {
             if let idx = Int(key.components(separatedBy: "::").first ?? ""), idx < blockIdx {
-                prefetchedAudioTasks.removeValue(forKey: key)?.cancel()
+                prefetchedAudioTasks.removeValue(forKey: key)?.task.cancel()
             }
         }
 
-        // Prefetch 1 upcoming block cleanly in the background so paragraph transitions are gapless
-        // without contending for provider concurrency slots.
+        // Keep one upcoming result until the player consumes it, including explicit quota refusals.
         let targetIdx = blockIdx + 1
-        guard targetIdx < spokenBlocks.count else { return }
+        guard targetIdx < spokenBlocks.count, let lease = LiveServicesManager.productReadLease else { return }
         let key = "\(targetIdx)::\(voice.id)"
-        if prefetchedAudioCache[key] != nil || prefetchedAudioTasks[key] != nil {
-            return
-        }
+        guard prefetchedAudioTasks[key] == nil else { return }
         let nextText = textToSpeak(for: spokenBlocks[targetIdx])
-        let task = Task<Data?, Never> { @MainActor [weak self] in
-            guard let self else { return nil }
-            let data = await self.fetchCloudTTSAudio(text: nextText, voice: voice, language: language)
-            if let data, !Task.isCancelled {
-                self.prefetchedAudioCache[key] = data
-            }
-            self.prefetchedAudioTasks.removeValue(forKey: key)
-            return data
+        let task = Task<PrefetchedSpeech?, Never> { @MainActor [weak self] in
+            await self?.fetchCloudTTSAudio(text: nextText, voice: voice, language: language, lease: lease)
         }
-        prefetchedAudioTasks[key] = task
+        prefetchedAudioTasks[key] = (lease, task)
     }
 
-    private func fetchCloudTTSAudio(text: String, voice: TTSVoiceOption, language: String? = nil) async -> Data? {
+    private func fetchCloudTTSAudio(
+        text: String, voice: TTSVoiceOption, language: String, lease: LiveServicesManager.ProductReadLease
+    ) async -> PrefetchedSpeech? {
         let request = buildCloudTTSRequest(text: text, voice: voice, language: language)
         do {
-            let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .synthesis)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request, purpose: .synthesis, expectedLease: lease
+            )
             guard let http = response as? HTTPURLResponse else {
                 Self.logger.warning("Cloud TTS invalid HTTP response for voice \(voice.id, privacy: .public)")
                 return nil
@@ -1761,13 +1763,16 @@ public final class AudioPlayerController: NSObject {
                 Self.logger.warning("\(rejectedReason, privacy: .public)")
                 return nil
             }
+            if http.mimeType == "application/json", let quotaError = EdgeQuotaError.parse(response: http, data: data) {
+                return .failure(quotaError)
+            }
             guard (200...299).contains(http.statusCode), data.count > 256 else {
                 Self.logger.warning(
                     "Cloud TTS prefetch failed for voice \(voice.id, privacy: .public): status=\(http.statusCode), bytes=\(data.count)"
                 )
                 return nil
             }
-            return data
+            return .success(data)
         } catch is CancellationError {
             return nil
         } catch let urlError as URLError where urlError.code == .cancelled {

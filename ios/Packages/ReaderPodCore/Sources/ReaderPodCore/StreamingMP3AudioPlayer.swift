@@ -392,11 +392,22 @@ public final class StreamingMP3AudioPlayer {
                 guard let http = response as? HTTPURLResponse else {
                     throw StreamingMP3Error.invalidHTTPResponse
                 }
-                guard (200...299).contains(http.statusCode) else {
-                    throw StreamingMP3Error.httpStatus(http.statusCode)
-                }
                 if let rejectionReason = onHeaderValidation?(http) {
                     throw StreamingMP3Error.rejectedResponseHeader(rejectionReason)
+                }
+                guard (200...299).contains(http.statusCode) else {
+                    // Only Edge quota errors need the response body; successful audio still streams unchanged.
+                    if [402, 429].contains(http.statusCode), http.mimeType == "application/json" {
+                        let limit = 4_096
+                        var body = Data()
+                        for try await byte in bytes.prefix(limit + 1) {
+                            body.append(byte)
+                        }
+                        if body.count <= limit, let quotaError = EdgeQuotaError.parse(response: http, data: body) {
+                            throw quotaError
+                        }
+                    }
+                    throw StreamingMP3Error.httpStatus(http.statusCode)
                 }
 
                 let decoder = try StreamingMP3Decoder()
@@ -494,7 +505,11 @@ public final class StreamingMP3AudioPlayer {
             } catch let urlError as URLError where urlError.code == .cancelled {
                 // Expected cancellation
             } catch {
-                guard self.sessionID == activeSession else { return }
+                guard !Task.isCancelled, self.sessionID == activeSession else { return }
+                guard canContinue?() != false else {
+                    self.stopForNewPlayback()
+                    return
+                }
                 self.isStreaming = false
                 self.isPlaying = false
                 self.hasStartedPlayback = false
