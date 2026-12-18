@@ -214,37 +214,11 @@ struct OnboardingPostCarouselFlow: View {
                     }
                 )
 
-                HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("By continuing, you agree to the")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        if let url = URL(string: "https://getreaderpod.app/terms") {
-                            openURL(url)
-                        }
-                    } label: {
-                        Text("Terms")
-                            .font(DesignTokens.Typography.caption)
-                            .underline()
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                    Text("and")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.secondary)
-                    Button {
-                        if let url = URL(string: "https://getreaderpod.app/privacy") {
-                            openURL(url)
-                        }
-                    } label: {
-                        Text("Privacy Policy")
-                            .font(DesignTokens.Typography.caption)
-                            .underline()
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .multilineTextAlignment(.center)
+                Text("By continuing, you agree to the [Terms](https://getreaderpod.app/terms) and [Privacy Policy](https://getreaderpod.app/privacy).")
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             .padding(.horizontal, DesignTokens.Spacing.xxl)
             .padding(.top, DesignTokens.Spacing.md)
@@ -288,7 +262,7 @@ struct OnboardingPostCarouselFlow: View {
                         TextField(
                             "",
                             text: $email,
-                            prompt: Text("name@example.com").foregroundStyle(.tertiary)
+                            prompt: Text("name@example.com").foregroundStyle(.secondary)
                         )
                         .textContentType(.emailAddress)
                         .keyboardType(.emailAddress)
@@ -461,7 +435,7 @@ struct OnboardingPostCarouselFlow: View {
                         if resendSeconds > 0 {
                             Text("Resend in \(resendSeconds)s")
                                 .font(DesignTokens.Typography.footnote.weight(.medium).monospacedDigit())
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(.secondary)
                         } else {
                             Button {
                                 submitEmail()
@@ -791,9 +765,9 @@ struct OnboardingPostCarouselFlow: View {
                 VStack(spacing: 5) {
                     OnboardingAppIconBadge(size: 48, cornerRadius: 12)
                     Text("ReaderPod")
-                        .font(.caption2.weight(.semibold))
+                        .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 VStack(spacing: 5) {
@@ -816,9 +790,9 @@ struct OnboardingPostCarouselFlow: View {
                                 )
                         )
                     Text("More")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
 

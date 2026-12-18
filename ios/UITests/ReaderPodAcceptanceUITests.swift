@@ -278,4 +278,35 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")
         XCTAssertFalse(app.staticTexts["$89.98 billed annually"].exists, "Hardcoded $89.98 must NEVER appear")
     }
+    /// At large type the checkout scrolls; it must not pin a screen-height footer
+    /// over the product description or require users to guess clipped button text.
+    @MainActor
+    func testPaywallRenewalDisclosureAndRestoreAtAccessibilitySize() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "paywall",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"
+        ]
+        app.launch()
+        let scroll = app.scrollViews.firstMatch
+        XCTAssertTrue(scroll.waitForExistence(timeout: 8))
+        let restore = app.buttons["paywall.restore_purchases"]
+        let disclosure = app.staticTexts["paywall.renewal_disclosure"]
+
+        func reveal(_ element: XCUIElement) {
+            for _ in 0..<12 {
+                if element.exists, element.isHittable { return }
+                scroll.swipeUp()
+            }
+        }
+        reveal(disclosure)
+        XCTAssertTrue(disclosure.isHittable)
+        XCTAssertGreaterThan(disclosure.frame.height, 32, "Renewal copy must wrap at accessibility size")
+        snap("paywall_renewal_accessibility")
+        reveal(restore)
+        XCTAssertTrue(restore.isHittable)
+        XCTAssertGreaterThanOrEqual(restore.frame.height, 44)
+        try app.performAccessibilityAudit(for: .textClipped)
+        snap("paywall_restore_accessibility")
+    }
+
 }
