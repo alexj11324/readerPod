@@ -136,7 +136,7 @@ final class TextKit2NativeReaderTests: XCTestCase {
         paragraph.frame = CGRect(x: 0, y: 0, width: 220, height: 1_500)
         paragraph.isScrollEnabled = false
         paragraph.textContainer.lineFragmentPadding = 0
-        paragraph.textContainer.size = CGSize(width: 220, height: .greatestFiniteMagnitude)
+        paragraph.textContainer.size = CGSize(width: 220, height: CGFloat.greatestFiniteMagnitude)
         paragraph.font = UIFont.systemFont(ofSize: 22)
         paragraph.text = String(repeating: "这是同一段很长的正文，播放时需要跟随当前行。", count: 30)
         scroll.addSubview(paragraph)
