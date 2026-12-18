@@ -112,6 +112,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let translatedTitle: String?
     public let translatedSummary: String?
     public let readingTimeMinutes: Int
+    var qualifiesForFiveMinuteReads: Bool { (1...5).contains(readingTimeMinutes) }
     public let coverImageURL: String?
     public let coverImageWidth: Int?
     public let coverImageHeight: Int?

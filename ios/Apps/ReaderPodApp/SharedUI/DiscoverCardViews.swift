@@ -215,7 +215,7 @@ public struct DiscoverEditorialCardView: View {
         if sectionSlug == "deep_reads" || card.reasonKind == .timelessClassic {
             return ("book.pages", "Deep Read", .teal)
         }
-        if (sectionSlug == "five_min_reads" || lower.contains("5-min")), (1...5).contains(card.readingTimeMinutes) {
+        if (sectionSlug == "five_min_reads" || lower.contains("5-min")), card.qualifiesForFiveMinuteReads {
             return ("bolt", "5-Min Read", .orange)
         }
         if sectionSlug == "rising" || card.reasonKind == .externalTrending {

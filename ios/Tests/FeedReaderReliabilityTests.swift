@@ -68,6 +68,17 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertEqual(try minutes(#"{"title":"Short","reading_time_minutes":1}"#), 1)
         XCTAssertEqual(try minutes(#"{"title":"Media","duration_seconds":121}"#), 3)
 
+        let cards = try decoder.decode([LiveDiscoverCard].self, from: Data(
+            #"[{"id":"unknown"},{"id":"known","reading_time_minutes":5},{"id":"long","reading_time_minutes":12}]"#.utf8
+        ))
+        let response = LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "five_min_reads", title: "5-Min Reads", cards: cards),
+            LiveDiscoverSection(sectionKey: "for_you", title: "For You", cards: cards)
+        ])
+        let sections = LiveDiscoverService.mapSections(from: response).liveSections
+        XCTAssertEqual(sections.first?.items.map(\.id), ["known"])
+        XCTAssertEqual(sections.last?.items.map(\.id), ["unknown", "known", "long"])
+
         let words = Array(repeating: "word", count: 441).joined(separator: " ")
         func authorCard(_ completeness: BodyCompleteness) -> DiscoverCardItem {
             let entry = RSSFeedEntry(
