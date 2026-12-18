@@ -60,6 +60,10 @@
       {
         "name": "RSSHUB_CONTAINER",
         "class_name": "RssHubContainer"
+      },
+      {
+        "name": "USER_QUOTA_LEDGER",
+        "class_name": "UserQuotaLedgerDO"
       }
     ]
   },
@@ -71,6 +75,10 @@
     {
       "tag": "v2",
       "new_sqlite_classes": ["RssHubContainer"]
+    },
+    {
+      "tag": "v3",
+      "new_sqlite_classes": ["UserQuotaLedgerDO"]
     }
   ],
   "r2_buckets": [

@@ -7,7 +7,7 @@
 
   ],
   "settings" : {
-    "_applicationInternalID" : "6740000001",
+    "_applicationInternalID" : "6844244508",
     "_developerTeamID" : "READERPOD0",
     "_failTransactionsEnabled" : false,
     "_lastSynchronizedDate" : 787000000.0,
@@ -63,10 +63,10 @@
   },
   "subscriptionGroups" : [
     {
-      "id" : "21500001",
+      "id" : "22676150",
       "localizations" : [
         {
-          "description" : "Local Xcode StoreKit 2 test configuration for ReaderPod Pro ($0 real charges; production prices come exclusively from App Store Connect / RevenueCat).",
+          "description" : "Local Xcode StoreKit 2 test configuration for ReaderPod Plus & Pro ($0 real charges; production prices come exclusively from App Store Connect / RevenueCat).",
           "displayName" : "ReaderPod Pro",
           "locale" : "en_US"
         }
@@ -80,14 +80,14 @@
           "codeOffers" : [
 
           ],
-          "displayPrice" : "7.99",
+          "displayPrice" : "19.99",
           "familyShareable" : false,
           "groupNumber" : 1,
-          "internalID" : "6740000101",
+          "internalID" : "6844247330",
           "introductoryOffer" : null,
           "localizations" : [
             {
-              "description" : "Monthly auto-renewable subscription test fixture for local Xcode StoreKit testing.",
+              "description" : "Monthly auto-renewable Pro subscription with frontier TTS models.",
               "displayName" : "ReaderPod Pro Monthly",
               "locale" : "en_US"
             }
@@ -95,7 +95,57 @@
           "productID" : "app.readerpod.pro.monthly",
           "recurringSubscriptionPeriod" : "P1M",
           "referenceName" : "ReaderPod Pro Monthly",
-          "subscriptionGroupID" : "21500001",
+          "subscriptionGroupID" : "22676150",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [
+            {
+              "displayPrice" : "59.99",
+              "internalID" : "6844247901",
+              "numberOfPeriods" : 1,
+              "offerID" : "readerpod_pro_annual_promo_30",
+              "paymentMode" : "payUpFront",
+              "referenceName" : "ReaderPod Pro Annual Promo Fixture",
+              "subscriptionPeriod" : "P1Y"
+            }
+          ],
+          "codeOffers" : [
+            {
+              "displayPrice" : "59.99",
+              "eligibility" : [
+                "new",
+                "expired",
+                "existing"
+              ],
+              "internalID" : "6844247902",
+              "isStackable" : false,
+              "numberOfPeriods" : 1,
+              "paymentMode" : "payUpFront",
+              "referenceName" : "READERPOD30",
+              "subscriptionPeriod" : "P1Y"
+            }
+          ],
+          "displayPrice" : "143.99",
+          "familyShareable" : false,
+          "groupNumber" : 1,
+          "internalID" : "6844247099",
+          "introductoryOffer" : {
+            "internalID" : "6844247903",
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P1W"
+          },
+          "localizations" : [
+            {
+              "description" : "Annual auto-renewable Pro subscription with frontier TTS models.",
+              "displayName" : "ReaderPod Pro Annual",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "app.readerpod.pro.annual",
+          "recurringSubscriptionPeriod" : "P1Y",
+          "referenceName" : "ReaderPod Pro Annual",
+          "subscriptionGroupID" : "22676150",
           "type" : "RecurringSubscription"
         },
         {
@@ -105,26 +155,47 @@
           "codeOffers" : [
 
           ],
-          "displayPrice" : "59.99",
+          "displayPrice" : "9.99",
           "familyShareable" : false,
-          "groupNumber" : 1,
-          "internalID" : "6740000102",
-          "introductoryOffer" : {
-            "internalID" : "6740000201",
-            "paymentMode" : "free",
-            "subscriptionPeriod" : "P1W"
-          },
+          "groupNumber" : 2,
+          "internalID" : "6848474880",
+          "introductoryOffer" : null,
           "localizations" : [
             {
-              "description" : "Annual auto-renewable subscription test fixture with 7-day introductory free trial for local Xcode StoreKit testing.",
-              "displayName" : "ReaderPod Pro Annual",
+              "description" : "Monthly auto-renewable Plus subscription with unlimited standard TTS and all reading features.",
+              "displayName" : "ReaderPod Plus Monthly",
               "locale" : "en_US"
             }
           ],
-          "productID" : "app.readerpod.pro.annual",
+          "productID" : "app.readerpod.plus.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "ReaderPod Plus Monthly",
+          "subscriptionGroupID" : "22676150",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [
+
+          ],
+          "codeOffers" : [
+
+          ],
+          "displayPrice" : "83.99",
+          "familyShareable" : false,
+          "groupNumber" : 2,
+          "internalID" : "6848474881",
+          "introductoryOffer" : null,
+          "localizations" : [
+            {
+              "description" : "Annual auto-renewable Plus subscription with unlimited standard TTS and all reading features.",
+              "displayName" : "ReaderPod Plus Annual",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "app.readerpod.plus.annual",
           "recurringSubscriptionPeriod" : "P1Y",
-          "referenceName" : "ReaderPod Pro Annual",
-          "subscriptionGroupID" : "21500001",
+          "referenceName" : "ReaderPod Plus Annual",
+          "subscriptionGroupID" : "22676150",
           "type" : "RecurringSubscription"
         }
       ]
