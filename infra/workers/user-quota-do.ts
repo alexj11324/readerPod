@@ -47,7 +47,6 @@ export type QuotaCapability =
 
 export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
   USER_QUOTA_LEDGER?: DurableObjectNamespace<UserQuotaLedgerDO>;
-  QUOTA_TRIAL_DAYS?: string;
   QUOTA_TRIAL_MONTHLY_MICROUSD?: string;
   QUOTA_TRIAL_DAILY_MICROUSD?: string;
   QUOTA_PLUS_MONTHLY_MICROUSD?: string;
@@ -93,7 +92,6 @@ export interface QuotaReservationRequest {
   readonly cacheHit?: boolean;
   readonly paidTier: PaidSubscriptionTier | null;
   readonly isAuthenticated: boolean;
-  readonly trialDays?: number;
   readonly policyOverrides?: Partial<Record<QuotaSubscriptionTier, Partial<TierQuotaPolicy>>>;
   readonly nowMs?: number;
 }
@@ -233,11 +231,6 @@ export function resolveQuotaPoliciesFromEnv(
       monthlyMicroUsd: parsePositiveIntEnv(env?.QUOTA_PRO_MONTHLY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyMicroUsd),
     },
   };
-}
-
-export function resolveTrialDaysFromEnv(env?: QuotaLedgerEnv): number {
-  const days = parsePositiveIntEnv(env?.QUOTA_TRIAL_DAYS, DEFAULT_TRIAL_DAYS);
-  return Math.min(Math.max(1, days), 30);
 }
 
 /**
@@ -405,7 +398,6 @@ export class UserQuotaLedgerCore {
   resolveEffectiveTier(params: {
     paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
-    trialDays?: number;
     nowMs: number;
   }): {
     effectiveTier: QuotaSubscriptionTier;
@@ -458,7 +450,7 @@ export class UserQuotaLedgerCore {
       return { effectiveTier: "free", trialStartedAtMs: null, trialExpiresAtMs: null, trialDaysRemaining: 0 };
     }
     // First authenticated request for this account: silently start one-time 7-day trial.
-    const days = Math.min(Math.max(1, params.trialDays ?? DEFAULT_TRIAL_DAYS), 30);
+    const days = DEFAULT_TRIAL_DAYS;
     const expiresAtMs = params.nowMs + days * 86_400_000;
     this.store.insertTrialState(params.nowMs, expiresAtMs, days);
     return {
@@ -488,7 +480,6 @@ export class UserQuotaLedgerCore {
     const tierState = this.resolveEffectiveTier({
       paidTier: req.paidTier,
       isAuthenticated: req.isAuthenticated,
-      trialDays: req.trialDays,
       nowMs,
     });
     const policy = this.policyFor(tierState.effectiveTier, req.policyOverrides);
@@ -655,7 +646,6 @@ export class UserQuotaLedgerCore {
   status(params: {
     paidTier: PaidSubscriptionTier | null;
     isAuthenticated: boolean;
-    trialDays?: number;
     nowMs?: number;
   }): QuotaStatusResponse {
     const nowMs = params.nowMs ?? Date.now();
@@ -665,7 +655,6 @@ export class UserQuotaLedgerCore {
     const tierState = this.resolveEffectiveTier({
       paidTier: params.paidTier,
       isAuthenticated: params.isAuthenticated,
-      trialDays: params.trialDays,
       nowMs,
     });
     const policy = this.policyFor(tierState.effectiveTier);
@@ -908,7 +897,6 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
         const result = this.core.reserve({
           ...body,
           paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
-          trialDays: body.trialDays ?? resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(result, 200);
       }
@@ -927,7 +915,6 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
         const status = this.core.status({
           ...body,
           paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
-          trialDays: resolveTrialDaysFromEnv(this.env),
         });
         return this.jsonResponse(status, 200);
       }
@@ -974,7 +961,10 @@ export function resolveQuotaStub(
   ledgerKey: string
 ): DurableObjectStub | null {
   if (!env.USER_QUOTA_LEDGER) return null;
-  const id = env.USER_QUOTA_LEDGER.idFromName(ledgerKey);
+  // Keep existing production account records. A separately configured sandbox may share
+  // the binding, but never its trial, paid-tier cache, or consumption counters.
+  const name = revenueCatPurchaseEnvironment(env) === "sandbox" ? `sandbox:${ledgerKey}` : ledgerKey;
+  const id = env.USER_QUOTA_LEDGER.idFromName(name);
   return env.USER_QUOTA_LEDGER.get(id);
 }
 
