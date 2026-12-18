@@ -37,6 +37,8 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
       <p><strong><span class="dropcap">T</span></strong><span class="bolded">he reading room</span> is open.
       Visit our <a href="/hours">schedule</a> for full details.</p>
       <p><strong><span class="dropcap">A</span></strong> separate reading group meets here. ${paragraph}</p>
+      <p><span class="dropcap"><a href="/first-initial">R</a></span><span>ead more about the collection.</span> ${paragraph}</p>
+      <p><span class="dropcap">P</span><span hidden>hidden placeholder</span><span>lease browse our catalog.</span> ${paragraph}</p>
       <p>${paragraph.repeat(4)}</p>
       </article></body></html>`;
     const extracted = await extractArticleFromHtml(html, source);
@@ -46,6 +48,8 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     const link = prose[0].rich_spans?.find((span) => span.kind === "link");
     assert.equal(link?.href, "https://publisher.example/hours");
     assert.equal(prose[0].plain_text.slice(link?.start, link?.end), "schedule");
+    assert.ok(prose[2].rich_spans?.some((span) => span.href === "https://publisher.example/first-initial"));
+    assert.match(prose[3].plain_text, /^P/);
   });
 
   it("keeps query-selected public article figures and suppresses duplicate renditions", async () => {

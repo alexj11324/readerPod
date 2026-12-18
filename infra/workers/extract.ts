@@ -1858,13 +1858,19 @@ function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: str
     const initial = cap.textContent ?? "";
     const wrapper = cap.parentElement;
     const start = wrapper?.tagName === "STRONG" && wrapper.childNodes.length === 1 ? wrapper : cap;
-    if (!/^[A-Z]$/.test(initial) || start.parentElement?.tagName !== "P") continue;
+    if (cap.childNodes.length !== 1 || cap.firstChild?.nodeType !== 3 ||
+        !/^[A-Z]$/.test(initial) || start.parentElement?.tagName !== "P") continue;
     let first = start.parentElement.firstChild;
     while (first?.nodeType === 3 && !first.textContent?.trim()) first = first.nextSibling;
     if (first !== start) continue;
 
     const next = start.nextSibling;
-    const suffix = next?.nodeType === 1 && (next as Element).tagName === "SPAN" ? next.firstChild : next;
+    const inline = next?.nodeType === 1 ? next as Element : null;
+    // Only unadorned inline wrappers or the known editorial emphasis class are safe.
+    // Never move the visible letter into hidden, interactive, or styled content.
+    if (inline && (inline.tagName !== "SPAN" ||
+        [...inline.attributes].some(({ name, value }) => name !== "class" || value !== "bolded"))) continue;
+    const suffix = inline ? inline.firstChild : next;
     if (suffix?.nodeType !== 3 || !/^[a-z]/.test(suffix.textContent ?? "")) continue;
     suffix.textContent = initial + suffix.textContent;
     start.remove();
