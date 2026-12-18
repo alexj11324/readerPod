@@ -2191,7 +2191,7 @@ async function computeBlockLocator(position: number, plainText: string): Promise
   return `blk_v1_${String(position).padStart(4, "0")}_${hex}`;
 }
 
-function countEffectiveWords(blocks: Array<{ block_type: string; plain_text: string }>): number {
+export function countEffectiveWords(blocks: Array<{ block_type: string; plain_text: string }>): number {
   let effectiveWords = 0;
   for (const b of blocks) {
     if (

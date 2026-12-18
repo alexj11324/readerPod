@@ -138,25 +138,29 @@ def test_catalog_sync_preserves_unknown_and_observed_word_counts(catalog_sync_cl
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
     payload = _payload(url)
     del payload["items"][0]["word_count"]
+    del payload["items"][0]["reading_time_minutes"]
     response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
     assert response.status_code == 200, response.content
     article = CanonicalArticle.objects.get(canonical_url=url)
     assert article.word_count == 0
-    assert CatalogItem.objects.get(article=article).reading_time_minutes == 6
+    assert CatalogItem.objects.get(article=article).reading_time_minutes == 0
 
     # A later body observation may fill an unknown count, without making a metadata-only grant full.
     payload["items"][0]["word_count"] = 1125
+    payload["items"][0]["reading_time_minutes"] = 6
     response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
     assert response.status_code == 200, response.content
     article.refresh_from_db()
     assert (article.word_count, article.access_state) == (1125, CanonicalArticle.AccessState.METADATA_ONLY)
 
-    # A subsequent metadata-only delivery can't erase the observed count.
+    # A subsequent metadata-only delivery can't erase either observation.
+    del payload["items"][0]["reading_time_minutes"]
     del payload["items"][0]["word_count"]
     response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
     assert response.status_code == 200, response.content
     article.refresh_from_db()
     assert article.word_count == 1125
+    assert CatalogItem.objects.get(article=article).reading_time_minutes == 6
 
 
 def test_catalog_sync_replicates_edge_daily_run_ledger_with_stale_replay_protection(catalog_sync_client):

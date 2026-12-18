@@ -107,7 +107,7 @@ class AuthorArticleSchema(Schema):
     published_at: str | None = None
     summary: str | None = None
     cover_image_url: str | None = None
-    reading_time_minutes: int = 5
+    reading_time_minutes: int = 0
     source_domain: str | None = None
     source_name: str | None = None
     content_kind: str = "article"
@@ -204,7 +204,7 @@ class AuthorArticleUpsertSchema(Schema):
     audio_url: str | None = None
     cover_image_url: str | None = None
     published_at: datetime | str | None = None
-    reading_time_minutes: int | None = Field(default=5, ge=1, le=240)
+    reading_time_minutes: int | None = Field(default=None, ge=0, le=240)
     acquisition_layer: str | None = None
     evidence_url: str | None = Field(default=None, max_length=2000)
 

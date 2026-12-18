@@ -655,7 +655,7 @@ export function itemPayload(item: DiscoverCatalogArticle): Record<string, unknow
     cover_image_url: item.cover_image_url || null,
     detected_language: item.detected_language || "en",
     topics: item.topics || [],
-    reading_time_minutes: item.reading_time_minutes || 5,
+    reading_time_minutes: item.reading_time_minutes ?? 0,
     word_count: item.word_count ?? 0,
     published_at: item.published_at || null,
     curation_at: item.curation_at || null,
