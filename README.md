@@ -14,6 +14,7 @@
 
 | Document | Purpose |
 | :--- | :--- |
+| [Focused iOS feedback](docs/testing/ios-focused.md) | Select local tests, compile before a single approved simulator boot, preserve final gates |
 | [AGENTS.md](AGENTS.md) | Runtime workflow, agent skill syntax, feature startup, lightweight track & quality gates |
 | [.specify/memory/constitution.md](.specify/memory/constitution.md) | Binding project constitution (`v1.0.0`) |
 | [docs/architecture/governance.md](docs/architecture/governance.md) | Module ownership, decided baseline vs. candidates, contracts, migrations, privacy zones |
