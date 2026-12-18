@@ -171,8 +171,8 @@ jobs:
         run: |
           xcodegen generate
           for plist in Apps/{ReaderPodApp,ShareExtension}/Info.plist; do
-            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = '$(MARKETING_VERSION)'
-            test "$(plutil -extract CFBundleVersion raw "$plist")" = '$(CURRENT_PROJECT_VERSION)'
+            test "$(plutil -extract CFBundleShortVersionString raw "$plist")" = "\$(MARKETING_VERSION)"
+            test "$(plutil -extract CFBundleVersion raw "$plist")" = "\$(CURRENT_PROJECT_VERSION)"
           done
       - name: Verify Effective Swift 6 & Extension-Safe Build Settings
         working-directory: ios
