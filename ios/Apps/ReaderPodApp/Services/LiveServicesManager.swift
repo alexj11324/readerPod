@@ -967,16 +967,6 @@ public enum LiveServicesManager {
         return false
     }
 
-    /// Resolves the highest active paid subscription tier (`.free`, `.plus`, `.pro`) from RevenueCat `CustomerInfo`.
-    public static func resolvePaidSubscriptionTier(from info: CustomerInfo) -> SubscriptionTier {
-        let activeKeys = Set(info.entitlements.active.keys)
-        let activeProducts = Set(info.entitlements.active.values.map(\.productIdentifier))
-        return ReaderPodSubscriptionCatalog.resolveTier(
-            activeEntitlementIDs: activeKeys,
-            activeProductIDs: activeProducts
-        )
-    }
-
     typealias SubscriptionVerification = AccountSubscriptionStatus<ProductReadLease>.Verification
     typealias SubscriptionCheck = AccountSubscriptionStatus<ProductReadLease>.Check
 
@@ -985,27 +975,35 @@ public enum LiveServicesManager {
             && Purchases.shared.appUserID == lease.subject
     }
 
-    private static func subscriptionVerification(
+    /// Only RevenueCat's server-verified current-store answer can authorize the signed-in account.
+    /// The SDK's shorter `active` property deliberately includes purchases from *both* environments.
+    static func subscriptionVerification(
         from info: CustomerInfo, allowingFree: Bool
     ) -> SubscriptionVerification? {
-        // Offline SDK entitlements prove a device's StoreKit purchase, not its ReaderPod account mapping.
-        guard info.entitlements.verification != .verifiedOnDevice,
-              info.entitlements.verification != .failed else { return nil }
-        let tier = resolvePaidSubscriptionTier(from: info)
-        if !tier.isPaid {
-            guard allowingFree, info.entitlements.active.isEmpty else { return nil }
+        guard info.entitlements.verification == .verified else { return nil }
+        let entitlements = info.entitlements.activeInCurrentEnvironment
+        let tier = ReaderPodSubscriptionCatalog.resolveTier(
+            activeEntitlementIDs: Set(entitlements.keys),
+            activeProductIDs: Set(entitlements.values.map(\.productIdentifier))
+        )
+        guard tier.isPaid else {
+            guard allowingFree, entitlements.isEmpty else { return nil }
             return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
         }
 
-        let entitlement = info.entitlements.active.first { entry in
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [entry.key], activeProductIDs: [entry.value.productIdentifier]
-            ) == tier
-        }?.value
+        // Pro products can unlock both "pro" and "plus". By preference use the entitlement for
+        // the winning tier, never the period/date of the first unrelated dictionary entry.
+        guard let entitlement = entitlements[tier.rawValue] ?? entitlements.values.first(where: {
+            ReaderPodSubscriptionCatalog.tier(forProductID: $0.productIdentifier) == tier
+        }) else { return nil }
         return SubscriptionVerification(
-            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement?.expirationDate,
-            willRenew: entitlement?.willRenew ?? false, isIntroductoryTrial: entitlement?.periodType == .trial
+            tier: tier, checkedAt: info.requestDate, expiresAt: entitlement.expirationDate,
+            willRenew: entitlement.willRenew, isIntroductoryTrial: entitlement.periodType == .trial
         )
+    }
+
+    static func matchesStoreEnvironment(_ environment: AppStore.Environment, isSandbox: Bool) -> Bool {
+        isSandbox ? (environment == .sandbox || environment == .xcode) : environment == .production
     }
 
     static func cachedPaidSubscription(for lease: ProductReadLease) -> SubscriptionVerification? {
@@ -1027,13 +1025,15 @@ public enum LiveServicesManager {
             for await verification in Transaction.currentEntitlements {
                 switch verification {
                 case .verified(let transaction)
-                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
+                    where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
+                    && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
                     && transaction.revocationDate == nil:
                     return AccountSubscriptionStatus<ProductReadLease>.confirmed(
                         result, unresolvedStoreKitSubscription: true
                     )
                 case .unverified(let transaction, _)
-                    where ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
+                    where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
+                    && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
                     return AccountSubscriptionStatus<ProductReadLease>.confirmed(
                         result, unresolvedStoreKitSubscription: true
                     )
@@ -1056,6 +1056,7 @@ public enum LiveServicesManager {
         var verifiedProductIDs: Set<String> = []
         for await result in Transaction.currentEntitlements {
             if case .verified(let transaction) = result,
+               matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
                ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
                transaction.revocationDate == nil
             {
@@ -1101,6 +1102,8 @@ public enum LiveServicesManager {
         let cutoff = referenceDate.addingTimeInterval(-15)
         for await result in Transaction.currentEntitlements {
             guard case .verified(let transaction) = result,
+                  Purchases.isConfigured,
+                  matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
                   ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
                   transaction.revocationDate == nil
             else {

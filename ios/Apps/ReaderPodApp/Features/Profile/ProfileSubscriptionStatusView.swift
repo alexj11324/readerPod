@@ -212,7 +212,7 @@ struct SubscriptionStatusView: View {
                             )
                             canRetryRestore = false
                             alertTitle = "Offer Code Redeemed"
-                            alertMessage = "Your ReaderPod \(resolvedTier.displayName) subscription is now active."
+                            alertMessage = "Your ReaderPod \(resolvedTier.displayName) access is available on this account."
                             isPresentingAlert = true
                         }
                     }
@@ -384,8 +384,8 @@ struct SubscriptionStatusView: View {
                 canRetryRestore = false
                 if restoredTier.isPaid {
                     store.applyPaidSubscriptionTier(restoredTier)
-                    alertTitle = "Purchases Restored"
-                    alertMessage = "Your ReaderPod \(restoredTier.displayName) subscription is now active."
+                    alertTitle = "Access Restored"
+                    alertMessage = "Your ReaderPod \(restoredTier.displayName) access is available on this account."
                 } else {
                     alertTitle = "No Active Subscription"
                     alertMessage = "We didn't find an active ReaderPod Plus or Pro subscription for this Apple Account."

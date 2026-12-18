@@ -241,6 +241,8 @@ targets:
       - path: Tests
     dependencies:
       - target: ReaderPodApp
+      - package: RevenueCat
+        product: RevenueCat
       - package: ReaderPodCore
         product: ReaderPodCore
       - package: MarkdownUI
