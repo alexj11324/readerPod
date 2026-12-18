@@ -3,7 +3,6 @@
 
 import { handlePublicSiteRoute } from "./legal-pages";
 
-export const DEFAULT_PLOY_SITE_ORIGIN = "https://my-site-267c9698.ploy.build";
 export const PUBLIC_SITE_ORIGIN = "https://getreaderpod.app";
 const PLOY_PROXY_TIMEOUT_MS = 8_000;
 
@@ -44,6 +43,22 @@ export function rewritePloyOriginText(body: string, ployOrigin: string, publicOr
   return result;
 }
 
+function configuredPloyOrigin(raw?: string): URL | null {
+  try {
+    const url = new URL(raw?.trim() ?? "");
+    return url.protocol === "https:" && !url.username && !url.password && url.pathname === "/" &&
+      !url.search && !url.hash ? url : null;
+  } catch {
+    return null;
+  }
+}
+
+function builtInPage(path: string, method: string): Response | null {
+  if (method !== "GET" && method !== "HEAD") return null;
+  const page = handlePublicSiteRoute(path);
+  return page && method === "HEAD" ? new Response(null, { status: page.status, headers: page.headers }) : page;
+}
+
 export async function handlePloySiteProxy(
   request: Request,
   ployOriginRaw?: string,
@@ -67,21 +82,24 @@ export async function handlePloySiteProxy(
       return Response.redirect(incomingUrl.href, 308);
     }
   }
-  if (isVersionedLegalPage && publicRead) {
-    const page = handlePublicSiteRoute(normalizedPath);
-    if (page) {
-      return request.method === "HEAD"
-        ? new Response(null, { status: page.status, headers: page.headers })
-        : page;
-    }
+  if (isVersionedLegalPage) {
+    const page = builtInPage(normalizedPath, request.method);
+    if (page) return page;
   }
-  const ployOrigin = (ployOriginRaw || DEFAULT_PLOY_SITE_ORIGIN).trim().replace(/\/+$/, "");
+  const upstreamUrl = configuredPloyOrigin(ployOriginRaw);
+  if (!upstreamUrl) {
+    return builtInPage(incomingUrl.pathname, request.method) ?? new Response(
+      request.method === "HEAD" ? null : "Upstream site not configured",
+      { status: 503, headers: { "Cache-Control": "no-store" } }
+    );
+  }
+  const ployOrigin = upstreamUrl.origin;
+  upstreamUrl.pathname = incomingUrl.pathname;
+  upstreamUrl.search = incomingUrl.search;
   const publicOrigin =
     incomingUrl.hostname === "getreaderpod.app" || incomingUrl.hostname === "www.getreaderpod.app"
       ? `${incomingUrl.protocol}//${incomingUrl.host}`
       : PUBLIC_SITE_ORIGIN;
-
-  const upstreamUrl = new URL(incomingUrl.pathname + incomingUrl.search, ployOrigin);
 
   const forwardHeaders = new Headers();
   const passthroughHeaders = [
@@ -127,40 +145,20 @@ export async function handlePloySiteProxy(
       signal: controller.signal,
     });
   } catch {
-    clearTimeout(timer);
-    const fallback =
-      request.method === "GET" || request.method === "HEAD"
-        ? handlePublicSiteRoute(incomingUrl.pathname)
-        : null;
-    if (fallback) {
-      if (request.method === "HEAD") {
-        return new Response(null, { status: fallback.status, headers: fallback.headers });
-      }
-      return fallback;
-    }
-    return new Response("Upstream site temporarily unavailable", { status: 502 });
+    return builtInPage(incomingUrl.pathname, request.method) ?? new Response(
+      request.method === "HEAD" ? null : "Upstream site temporarily unavailable",
+      { status: 502 }
+    );
   } finally {
     clearTimeout(timer);
   }
 
-  if (upstreamResponse.status >= 500 && (request.method === "GET" || request.method === "HEAD")) {
-    const fallback = handlePublicSiteRoute(incomingUrl.pathname);
-    if (fallback) {
-      if (request.method === "HEAD") {
-        return new Response(null, { status: fallback.status, headers: fallback.headers });
-      }
-      return fallback;
-    }
+  if (upstreamResponse.status >= 500) {
+    const fallback = builtInPage(incomingUrl.pathname, request.method);
+    if (fallback) return fallback;
   }
 
   const responseHeaders = new Headers();
-  const ployHost = (() => {
-    try {
-      return new URL(ployOrigin).host;
-    } catch {
-      return "";
-    }
-  })();
 
   upstreamResponse.headers.forEach((value, key) => {
     const lowerKey = key.toLowerCase();
@@ -172,7 +170,7 @@ export async function handlePloySiteProxy(
     ) {
       return;
     }
-    if (lowerKey === "set-cookie" && ployHost && value.toLowerCase().includes("ploy.build")) {
+    if (lowerKey === "set-cookie" && value.toLowerCase().includes("ploy.build")) {
       return;
     }
     if (lowerKey === "location") {
