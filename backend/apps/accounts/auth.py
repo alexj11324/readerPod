@@ -8,6 +8,7 @@ from django.conf import settings
 from django.db.models import Exists, OuterRef, Q
 from ninja.security import HttpBearer
 
+from apps.accounts.membership import attach_verified_membership
 from apps.accounts.models import UserProfile
 
 
@@ -99,17 +100,25 @@ class ClerkBearerAuth(HttpBearer):
         subject = _extract_header(request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID")
         return subject if 1 <= len(subject) <= 128 else None
 
+    def _worker_profile(self, request: Any, subject: str) -> UserProfile | None:
+        user = active_product_profile(subject)
+        if user is not None:
+            attach_verified_membership(user, _extract_header(
+                request, "X-ReaderPod-Membership", "HTTP_X_READERPOD_MEMBERSHIP"
+            ))
+        return user
+
     def __call__(self, request: Any) -> UserProfile | None:
         subject = self._verified_worker_subject(request)
         if subject is not None:
             # Never substitute a second identity when this verified owner is held.
-            return active_product_profile(subject)
+            return self._worker_profile(request, subject)
         return super().__call__(request)
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
         subject = self._verified_worker_subject(request)
         if subject is not None:
-            return active_product_profile(subject)
+            return self._worker_profile(request, subject)
         identity = _clerk_identity(token, enrollment=True)
         if identity is None:
             return None

@@ -1,4 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import {
+  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, verifiedDjangoMembership,
+  type MembershipSnapshot, type PurchaseEnvironment,
+} from "./revenuecat-membership";
 import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
 import {
   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
@@ -208,6 +212,10 @@ export interface Env
     | ManualDiscoverCollectionMessage
   >;
   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
+  REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
+  REVENUECAT_DJANGO_MEMBERSHIP_ENABLED?: "true" | "false";
+  // Omitted in production; isolated server-owned harnesses may select sandbox.
+  REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
   RELEASE_VERIFY_HOST?: string;
   RELEASE_VERIFY_SECRET?: string;
   RELEASE_VERIFY_PUBLIC_KEY?: string;
@@ -671,6 +679,7 @@ export function buildContainerForwardRequest(
     workerSecret?: string;
     attachWorkerSecret?: boolean;
     existingReadableImport?: true;
+    membership?: MembershipSnapshot;
     discoverProjection?: "personalized" | "completed";
     discoverWindow?: string;
     bodyOverride?: string;
@@ -686,14 +695,15 @@ export function buildContainerForwardRequest(
     if (
       normalized === READING_VERIFY_TRACE ||
       normalized === "x-readerpod-import-replay" ||
+      normalized === "x-readerpod-api-user-id" ||
+      normalized === "x-worker-secret" ||
+      normalized === DJANGO_MEMBERSHIP_HEADER.toLowerCase() ||
       normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
       normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
     ) {
       headers.delete(key);
     }
   }
-  headers.delete("X-ReaderPod-Api-User-Id");
-  headers.delete("X-Worker-Secret");
   headers.delete("X-ReaderPod-Discover-Projection");
   headers.delete("X-ReaderPod-Discover-Window");
   headers.delete("X-ReaderPod-Discover-Completed");
@@ -718,6 +728,7 @@ export function buildContainerForwardRequest(
     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
     if (workerSecret) {
       headers.set("X-Worker-Secret", workerSecret);
+      if (options.membership) headers.set(DJANGO_MEMBERSHIP_HEADER, JSON.stringify(options.membership));
     }
   } else if (options.attachWorkerSecret && workerSecret) {
     headers.set("X-Worker-Secret", workerSecret);
@@ -4408,6 +4419,7 @@ export class DjangoBackendContainer extends Container<Env> {
     this.envVars = {
       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED ?? "false",
       ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
@@ -5379,6 +5391,29 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         )
       );
     }
+    // Only billing-sensitive Django routes need a fresh membership verdict.
+    const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
+    if (env.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED === "true" &&
+        productSubject && needsDjangoMembership(request.method, endpointPath)) {
+      const workerSecret = getConfiguredWorkerSecret(env);
+      const membership = workerSecret && revenueCatReadKey ? await verifiedDjangoMembership(
+        productSubject,
+        revenueCatReadKey,
+        env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production",
+      ) : null;
+      if (!membership) {
+        return Response.json({
+          error_code: "membership_unavailable",
+          message: "Membership could not be verified. Try again shortly.",
+        }, { status: 503 });
+      }
+      return fetchDjangoContainer(env, buildContainerForwardRequest(request, {
+        verifiedApiUserId: productSubject,
+        workerSecret,
+        membership,
+      }));
+    }
+
     // Route /v1/* and all backend paths to the Django Cloudflare Container
     return fetchDjangoContainer(
       env,
