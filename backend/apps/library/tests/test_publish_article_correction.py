@@ -32,6 +32,14 @@ def test_correction_publishes_only_one_new_public_edition(settings, monkeypatch,
     )
     previous_key = article.r2_markdown_key
     correction = tmp_path / "reviewed.md"
+    correction.write_text("Retain this paragraph.\n\nOriginal body.", encoding="utf-8")
+    stored = article_content_repo.read_article_content(article, prefer_markdown=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(article_content_repo, "read_article_content", lambda *args, **kwargs: {
+            **stored, "content_version": 0,
+        })
+        with pytest.raises(CommandError, match="does not match"):
+            call_command("publish_article_correction", str(article.id), "1", str(correction))
     correction.write_text("Changes only, deleting the anchor.", encoding="utf-8")
     with pytest.raises(CommandError, match="reading or annotation anchor"):
         call_command("publish_article_correction", str(article.id), "1", str(correction), "--apply")
