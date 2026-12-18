@@ -1,0 +1,59 @@
+[
+  {
+    "key": "runpod.stt.cohere-transcribe-2",
+    "operation": "stt",
+    "provider": "runpod",
+    "modelID": "CohereLabs/cohere-transcribe-2.0-vllm",
+    "revision": "faabecdb2427a8a7d2ea1715927cb8cf8caf4f25",
+    "displayName": "Cohere Transcribe 2",
+    "languages": [
+      "en",
+      "cmn",
+      "mul",
+      "und"
+    ],
+    "notes": "多语基线。覆盖英文、普通话；中英混说和未知语言使用自动识别，实测质量待验证。",
+    "previewPreferred": true,
+    "readiness": "not_deployed",
+    "canPreview": false,
+    "canRoute": false,
+    "releaseDefault": false,
+    "voices": []
+  },
+  {
+    "key": "runpod.stt.sov-transcribe-1",
+    "operation": "stt",
+    "provider": "runpod",
+    "modelID": "salesforce-sovereign-intelligence/SOV-Transcribe-1",
+    "revision": "505d8fae243924c0d8acdc622f7f0abab344eba3",
+    "displayName": "SOV-Transcribe-1",
+    "languages": [
+      "en"
+    ],
+    "notes": "英文专项候选。待用户选择、长播客质量及时标验证。",
+    "previewPreferred": false,
+    "readiness": "not_deployed",
+    "canPreview": false,
+    "canRoute": false,
+    "releaseDefault": false,
+    "voices": []
+  },
+  {
+    "key": "runpod.stt.fun-asr-nano-2512",
+    "operation": "stt",
+    "provider": "runpod",
+    "modelID": "FunAudioLLM/Fun-ASR-Nano-2512-vllm",
+    "revision": "a4362c943d48951f98ca2a62181cc028970270c5",
+    "displayName": "Fun-ASR-Nano-2512-vllm",
+    "languages": [
+      "cmn"
+    ],
+    "notes": "普通话专项候选。待用户选择、长播客质量及时标验证。",
+    "previewPreferred": false,
+    "readiness": "not_deployed",
+    "canPreview": false,
+    "canRoute": false,
+    "releaseDefault": false,
+    "voices": []
+  }
+]

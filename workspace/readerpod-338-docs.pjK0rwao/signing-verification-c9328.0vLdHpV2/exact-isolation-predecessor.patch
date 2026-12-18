@@ -1,0 +1,345 @@
+diff --git a/ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift b/ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift
+index 72c9b226..7d085a28 100644
+--- a/ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift
++++ b/ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift
+@@ -100,7 +100,7 @@ public final class RemoteImageCache: @unchecked Sendable {
+         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+             ?? FileManager.default.temporaryDirectory
+         let diskDirectory = caches
+-            .appendingPathComponent("ReaderPod", isDirectory: true)
++            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+             .appendingPathComponent("remote_http_images_v2", isDirectory: true)
+ 
+         memoryCache.countLimit = maxMemoryCount
+diff --git a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+Feeds.swift b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+Feeds.swift
+index de06162c..9ba86a83 100644
+--- a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+Feeds.swift
++++ b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore+Feeds.swift
+@@ -69,7 +69,8 @@ extension ReaderPodAppStore {
+             }
+             // No v1 payload is imported, exposed, posted, or deleted. There
+             // was no owner provenance in the shared preferences key.
+-            if scope == .device, let data = UserDefaults.standard.data(forKey: Self.subscriptionsDefaultsKey) {
++            if scope == .device, ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults,
++               let data = UserDefaults.standard.data(forKey: Self.subscriptionsDefaultsKey) {
+                 workspace.hasLegacy = !data.isEmpty && data != Data("[]".utf8)
+             }
+             feedWorkspace = workspace
+diff --git a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
+index eb534d51..f33cb5b2 100644
+--- a/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
++++ b/ios/Apps/ReaderPodApp/Features/Library/ReaderPodAppStore.swift
+@@ -23,7 +23,7 @@ public final class ReaderPodAppStore {
+     private static let readerMarginWidthDefaultsKey = "readerpod.reader.marginWidth"
+     private static let previewStyleDefaultsKey = "readerpod.library.previewStyle"
+     private static let queueSortDefaultsKey = "readerpod.library.queueSort"
+-    private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
++    private static let readingActivityTimestampsDefaultsKey = ReaderPodLocalStorage.current.readingActivityDefaultsKey
+     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
+     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
+     static let subscriptionsDefaultsKey = "readerpod.persisted.subscriptions.v1"
+@@ -532,8 +532,8 @@ public final class ReaderPodAppStore {
+         }
+         if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+             let fallbackURL = appSupport
+-                .appendingPathComponent("ReaderPod", isDirectory: true)
+-                .appendingPathComponent("readerpod.sqlite", isDirectory: false)
++                .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
++                .appendingPathComponent(ReaderPodLocalStorage.current.databaseFilename, isDirectory: false)
+             if let fallbackDB = try? ReaderPodDatabase.atPath(fallbackURL.path) {
+                 return fallbackDB
+             }
+@@ -4254,7 +4254,7 @@ public final class ReaderPodAppStore {
+                 if let data = try database.scopedAnnotations(scope) {
+                     annotations = try JSONDecoder().decode([PersistedAnnotationDTO].self, from: data)
+                         .map { $0.toModel() }
+-                } else if case .account = scope {
++                } else if case .account = scope, ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults {
+                     let owners = try database.legacyAnnotationOwners(scope)
+                     let legacy = Self.loadPersistedAnnotations()
+                     let proven = legacy.filter { owners[$0.itemID] == $0.articleID }
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ReaderModels.swift b/ios/Apps/ReaderPodApp/Features/Reader/ReaderModels.swift
+index 740b2005..c49bcde4 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ReaderModels.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ReaderModels.swift
+@@ -1630,7 +1630,7 @@ public final class LiveTranslationCache {
+ 
+     private static var cacheFileURL: URL {
+         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
+-        return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
++        return base.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
+     }
+ 
+     public init() {
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ReaderSheets.swift b/ios/Apps/ReaderPodApp/Features/Reader/ReaderSheets.swift
+index ebf828a0..05c72c92 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ReaderSheets.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ReaderSheets.swift
+@@ -278,7 +278,7 @@ final class ArticleAISummaryCache {
+     private init() {
+         let cachesDirectory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+             ?? FileManager.default.temporaryDirectory
+-        let cacheFolder = cachesDirectory.appendingPathComponent("ReaderPod", isDirectory: true)
++        let cacheFolder = cachesDirectory.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+         do {
+             try FileManager.default.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+         } catch {
+diff --git a/ios/Apps/ReaderPodApp/Services/AuthorDirectory.swift b/ios/Apps/ReaderPodApp/Services/AuthorDirectory.swift
+index 668ff83a..8589f0c0 100644
+--- a/ios/Apps/ReaderPodApp/Services/AuthorDirectory.swift
++++ b/ios/Apps/ReaderPodApp/Services/AuthorDirectory.swift
+@@ -274,7 +274,7 @@ public enum AuthorDirectory {
+     private nonisolated static let cacheDirectoryURL: URL = {
+         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+             ?? FileManager.default.temporaryDirectory
+-        return base.appendingPathComponent("ReaderPod", isDirectory: true)
++        return base.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+     }()
+ 
+     /// Schema-v3 (`author_directory_v3.json`) isolated store backed by `ReaderPodCore`.
+@@ -283,7 +283,7 @@ public enum AuthorDirectory {
+     private nonisolated static let cacheStore = AuthorRegistryCacheStore(
+         cacheDirectory: cacheDirectoryURL,
+         curatedSeeds: curatedSeeds,
+-        migrateLegacyDefaults: true
++        migrateLegacyDefaults: ReaderPodLocalStorage.current.canReadLegacyDevelopmentDefaults
+     )
+ 
+     private nonisolated static let batchHydrationCoordinator = AuthorBatchHydrationCoordinator(
+diff --git a/ios/Apps/ReaderPodApp/Services/FileImportParsers.swift b/ios/Apps/ReaderPodApp/Services/FileImportParsers.swift
+index 15441bfd..d5e438df 100644
+--- a/ios/Apps/ReaderPodApp/Services/FileImportParsers.swift
++++ b/ios/Apps/ReaderPodApp/Services/FileImportParsers.swift
+@@ -1582,7 +1582,7 @@ public enum LocalDocumentParser {
+             return nil
+         }
+         return appSupport
+-            .appendingPathComponent("ReaderPod", isDirectory: true)
++            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+             .appendingPathComponent("PDFs", isDirectory: true)
+     }
+ 
+diff --git a/ios/Apps/ReaderPodApp/Services/IntegrationsService.swift b/ios/Apps/ReaderPodApp/Services/IntegrationsService.swift
+index 9cfdd48c..944a4eb8 100644
+--- a/ios/Apps/ReaderPodApp/Services/IntegrationsService.swift
++++ b/ios/Apps/ReaderPodApp/Services/IntegrationsService.swift
+@@ -520,7 +520,7 @@ public enum IntegrationCredentialKey: String, Sendable {
+ }
+ 
+ public enum IntegrationCredentialStore {
+-    private static let serviceName = "app.readerpod.integrations"
++    private static let serviceName = ReaderPodLocalStorage.current.integrationCredentialServiceName
+ 
+     public static func load(_ key: IntegrationCredentialKey) -> String? {
+         let query: [String: Any] = [
+@@ -1151,7 +1151,7 @@ public actor IntegrationsService {
+         return decoded.items ?? decoded.newsletters ?? []
+     }
+ 
+-    private static let gmailSessionExpiredKey = "readerpod.gmail.sessionExpired"
++    private static let gmailSessionExpiredKey = ReaderPodLocalStorage.current.gmailSessionExpiredDefaultsKey
+     /// Returns `true` when either a Gmail access token or refresh token is stored in Keychain.
+     public static func hasGmailCredentials() -> Bool {
+         guard gmailProductAvailable else { return false }
+diff --git a/ios/Apps/ReaderPodApp/Services/LiveDiscoverService.swift b/ios/Apps/ReaderPodApp/Services/LiveDiscoverService.swift
+index 1430a04e..39f8254a 100644
+--- a/ios/Apps/ReaderPodApp/Services/LiveDiscoverService.swift
++++ b/ios/Apps/ReaderPodApp/Services/LiveDiscoverService.swift
+@@ -1129,7 +1129,7 @@ public actor LiveDiscoverService {
+             return nil
+         }
+         return cachesDir
+-            .appendingPathComponent("ReaderPod", isDirectory: true)
++            .appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+             .appendingPathComponent("discover_feed_v1.json")
+     }
+ 
+diff --git a/ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift b/ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift
+index 8db497b1..de897b24 100644
+--- a/ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift
++++ b/ios/Apps/ReaderPodApp/SharedUI/ReaderPodAppStore+Features.swift
+@@ -1156,7 +1156,7 @@ public extension ReaderPodAppStore {
+             try? fileManager.removeItem(at: discoverCacheURL)
+         }
+         if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
+-            let readerPodCacheDir = cachesBase.appendingPathComponent("ReaderPod", isDirectory: true)
++            let readerPodCacheDir = cachesBase.appendingPathComponent(ReaderPodLocalStorage.current.directoryName, isDirectory: true)
+             let translationCacheURL = readerPodCacheDir.appendingPathComponent("translations_v1.json", isDirectory: false)
+             try? fileManager.removeItem(at: translationCacheURL)
+             if let contents = try? fileManager.contentsOfDirectory(
+diff --git a/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift b/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
+index d126de31..70b691bf 100644
+--- a/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
++++ b/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
+@@ -79,7 +79,7 @@ public final class AuthorAvatarRegistryObserver {
+ /// TTL caching and zero cross-author collisions across shared-hosting or multi-author publications.
+ public enum AuthorAvatarCache {
+     public static let sharedStore = AuthorAvatarCacheStore(
+-        storageKey: AuthorAvatarCacheStore.defaultStorageKey,
++        storageKey: ReaderPodLocalStorage.current.authorAvatarDefaultsKey,
+         maxEntries: 300
+     )
+ 
+diff --git a/ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift b/ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift
+index f1ccb872..35a7d9be 100644
+--- a/ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift
++++ b/ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReaderPodDatabase.swift
+@@ -1,6 +1,46 @@
+ import Foundation
+ import GRDB
+ 
++/// Stable, disjoint local paths for the existing development and production apps.
++public enum ReaderPodLocalStorage: Equatable, Sendable {
++    case development
++    case production
++
++    public static var current: Self {
++        #if DEBUG
++        .development
++        #else
++        .production
++        #endif
++    }
++
++    public var directoryName: String {
++        self == .development ? "ReaderPod" : "ReaderPod-production"
++    }
++
++    public var databaseFilename: String {
++        self == .development ? "readerpod.sqlite" : "readerpod-production.sqlite"
++    }
++
++    public var readingActivityDefaultsKey: String {
++        self == .development ? "readerpod.readingActivity.lastReadAt.v1" : "readerpod.production.readingActivity.lastReadAt.v1"
++    }
++
++    public var canReadLegacyDevelopmentDefaults: Bool { self == .development }
++
++    public var gmailSessionExpiredDefaultsKey: String {
++        self == .development ? "readerpod.gmail.sessionExpired" : "readerpod.production.gmail.sessionExpired"
++    }
++
++    public var integrationCredentialServiceName: String {
++        self == .development ? "app.readerpod.integrations" : "app.readerpod.integrations.production"
++    }
++
++    public var authorAvatarDefaultsKey: String {
++        self == .development ? AuthorAvatarCacheStore.defaultStorageKey : "readerpod.production.author_avatar_cache.v2"
++    }
++}
++
+ public enum ReaderPodDatabaseError: Error, Equatable, Sendable {
+     case appGroupContainerUnavailable(identifier: String)
+     case itemNotFound(id: String)
+@@ -593,7 +633,7 @@ public final class ReaderPodDatabase: Sendable {
+     /// Opens the shared App Group SQLite WAL database for Main App + Share Extension concurrency.
+     public static func appGroup(
+         identifier: String,
+-        filename: String = "readerpod.sqlite",
++        filename: String = ReaderPodLocalStorage.current.databaseFilename,
+         containerURLProvider: (String) -> URL? = {
+             FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: $0)
+         }
+diff --git a/ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/SignedShareOpeningTests.swift b/ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/SignedShareOpeningTests.swift
+index 42fd5e8a..bcd42279 100644
+--- a/ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/SignedShareOpeningTests.swift
++++ b/ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/SignedShareOpeningTests.swift
+@@ -78,4 +78,98 @@ import Testing
+         #expect(try db.signedShareOpening() == nil)
+         #expect(try db.captureSharedImport(pending(), expected: nil, openingFor: owner, signedOpening: beforeExpiry) == nil)
+     }
++
++    @Test(arguments: [false, true])
++    func productionAppAndShareStaySeparateFromInstalledDevelopmentLibrary(existingDevelopment: Bool) throws {
++        // Intentional equal subject exercises physical isolation even if the inputs alias.
++        let owner = try #require(ReadingProjection.ownerKey("synthetic-repeated-subject"))
++        let root = FileManager.default.temporaryDirectory
++            .appendingPathComponent("readerpod-storage-environment-test-\(UUID())", isDirectory: true)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let development = ReaderPodLocalStorage.development
++        let production = ReaderPodLocalStorage.production
++        #expect(development.databaseFilename == "readerpod.sqlite")
++        #expect(development.directoryName == "ReaderPod")
++        #expect(development.readingActivityDefaultsKey == "readerpod.readingActivity.lastReadAt.v1")
++        #expect(production.databaseFilename != development.databaseFilename)
++        #expect(production.directoryName != development.directoryName)
++        #expect(production.readingActivityDefaultsKey != development.readingActivityDefaultsKey)
++        #expect(development.canReadLegacyDevelopmentDefaults)
++        #expect(!production.canReadLegacyDevelopmentDefaults)
++        #expect(development.authorAvatarDefaultsKey == AuthorAvatarCacheStore.defaultStorageKey)
++        #expect(production.authorAvatarDefaultsKey != development.authorAvatarDefaultsKey)
++        #expect(development.integrationCredentialServiceName == "app.readerpod.integrations")
++        #expect(production.integrationCredentialServiceName != development.integrationCredentialServiceName)
++        #expect(development.gmailSessionExpiredDefaultsKey == "readerpod.gmail.sessionExpired")
++        #expect(production.gmailSessionExpiredDefaultsKey != development.gmailSessionExpiredDefaultsKey)
++        func open(_ storage: ReaderPodLocalStorage) throws -> ReaderPodDatabase {
++            try ReaderPodDatabase.appGroup(identifier: "group.synthetic.readerpod",
++                                          filename: storage.databaseFilename, containerURLProvider: { _ in root })
++        }
++        let devPDF = root.appendingPathComponent(development.directoryName)
++            .appendingPathComponent("PDFs/fixture.pdf")
++        let releasePDF = root.appendingPathComponent(production.directoryName)
++            .appendingPathComponent("PDFs/fixture.pdf")
++        let oldBytes = Data("synthetic existing original".utf8)
++        let oldRecord = pending("https://fixture.invalid/old")
++        let oldBody = "SyntheticOldPrivateBody"
++        var oldOpening: ReaderPodDatabase.ShareAccountOpening?
++        if existingDevelopment {
++            try FileManager.default.createDirectory(at: devPDF.deletingLastPathComponent(),
++                                                    withIntermediateDirectories: true)
++            try oldBytes.write(to: devPDF)
++            let db = try open(development)
++            let opening = try db.setSignedShareOpening(ownerKey: owner, session: UUID(), pairedScope: UUID(),
++                                                        validThrough: Date().addingTimeInterval(120))
++            oldOpening = opening
++            let row = LocalLibraryRecord(id: "dev-item", articleID: "dev-story", canonicalURL: "https://fixture.invalid/dev-saved",
++                                         title: "Development fixture", accessState: "authorized_full",
++                                         readOwnerKey: owner, savedVia: "authorized_web", bodyCompleteness: "full")
++            try LibraryStore(database: db).cacheLibraryBody(
++                for: row, blocks: [ContentBlock(locatorID: "dev-content", position: 0,
++                                               blockType: "paragraph", plainText: oldBody)], transcript: []
++            )
++            try db.storeAnnotations(Data("development annotations".utf8), scope: .account(owner))
++            _ = try #require(try db.captureSharedImport(oldRecord, expected: nil, openingFor: owner,
++                                                 capturedHTML: "<p>Development fixture only</p>", signedOpening: opening))
++        }
++
++        let app = try open(production)
++        let share = try open(production)
++        #expect(try share.signedShareOpening() == nil)
++        #expect(try app.fetchPendingImports().isEmpty)
++        #expect(!FileManager.default.fileExists(atPath: releasePDF.path))
++        let active = try app.setSignedShareOpening(ownerKey: owner, session: UUID(), pairedScope: UUID(),
++                                                   validThrough: Date().addingTimeInterval(120))
++        #expect(try share.signedShareOpening() == active)
++        #expect(try app.scopedLibrary(.account(owner)).rows.isEmpty)
++        #expect(try app.scopedAnnotations(.account(owner)) == nil)
++        #expect(try app.searchOffline(query: oldBody, owner: owner).isEmpty)
++        if let oldOpening {
++            #expect(try share.captureSharedImport(oldRecord, expected: nil, openingFor: owner,
++                                                signedOpening: oldOpening) == nil)
++        }
++        let releaseRecord = pending("https://fixture.invalid/new")
++        let receipt = try #require(try share.captureSharedImport(releaseRecord, expected: nil, openingFor: owner,
++                                                             capturedHTML: "<p>Production fixture only</p>",
++                                                             signedOpening: active))
++        #expect(receipt.recipient == owner)
++        #expect(try app.fetchPendingImports().map(\.idempotencyKey) == [releaseRecord.idempotencyKey])
++        try app.setShareRecipient(nil)
++        #expect(try share.signedShareOpening() == nil)
++        if existingDevelopment {
++            let old = try open(development)
++            #expect(try old.signedShareOpening() == oldOpening)
++            #expect(try old.scopedLibrary(.account(owner)).rows.map(\.id) == ["dev-item"])
++            #expect(try old.scopedAnnotations(.account(owner)) == Data("development annotations".utf8))
++            #expect(try old.searchOffline(query: oldBody, owner: owner).map(\.id) == ["dev-item"])
++            #expect(try old.fetchPendingImports().map(\.idempotencyKey) == [oldRecord.idempotencyKey])
++            #expect(try Data(contentsOf: devPDF) == oldBytes)
++        } else {
++            #expect(!FileManager.default.fileExists(atPath: devPDF.path))
++            #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("Database")
++                .appendingPathComponent(development.databaseFilename).path))
++        }
++    }
++
+ }

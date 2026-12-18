@@ -1,0 +1,58 @@
+{
+  "synthetic_only": true,
+  "server_only": {
+    "operation": "stt",
+    "owner_id": "00000000-0000-4000-8000-000000000001",
+    "article_id": "00000000-0000-4000-8000-000000000002",
+    "content_version": 7,
+    "source_sha256": "01d103d51b8907e85d96443f25b96494103d904c408a4f08c03135e9b1052944",
+    "model_id": "CohereLabs/cohere-transcribe-2.0-vllm",
+    "model_revision": "faabecdb2427a8a7d2ea1715927cb8cf8caf4f25",
+    "language": "en",
+    "params": {
+      "transport": "ffmpeg_pcm16_mono_16k_v1",
+      "page_seconds": 600,
+      "timestamps": "word",
+      "verbatim": false,
+      "image": "sha256:6aeb193125b6d13449d20a6d85c570a3d3040c8064650a54dcad5a1e62efc03a"
+    }
+  },
+  "gpu_mock_response": {
+    "text": "A synthetic reading test.",
+    "language": "en",
+    "words": [
+      {
+        "word": "A",
+        "start": 0.02,
+        "end": 0.12
+      },
+      {
+        "word": "synthetic",
+        "start": 0.14,
+        "end": 0.51
+      },
+      {
+        "word": "reading",
+        "start": 0.6,
+        "end": 0.85
+      },
+      {
+        "word": "test.",
+        "start": 0.86,
+        "end": 1.1
+      }
+    ]
+  },
+  "expected_last_transport_page": {
+    "text": "A synthetic reading test.",
+    "segments": [
+      {
+        "start_ms": 10800020,
+        "end_ms": 10801100,
+        "text": "A synthetic reading test.",
+        "speaker": null
+      }
+    ],
+    "language": "en"
+  }
+}

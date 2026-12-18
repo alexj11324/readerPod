@@ -1,0 +1,108 @@
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift b/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
+index e7c6311..c96e55e 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
+@@ -458,28 +458,43 @@ extension View {
+ #if DEBUG
+ @MainActor
+ enum ReaderNativeAcceptanceSeed {
+-    static let itemID = "item-acceptance-native-reader-47"
+-    static let articleID = "art-acceptance-native-reader-47"
++    static let itemID = "item-store-capture-original-en-2026"
++    static let articleID = "art-store-capture-original-en-2026"
+ 
+     /// Pure, side-effect-free fixture builder safe to call inside SwiftUI `body`.
+     static func makeSeedItem() -> LibraryItemViewModel {
+-        let p1 = "A river flows steadily past every reader; every river carries ideas worth keeping; watch the river move without trying to store the ocean."
+-        let p2 = "Return to the river tomorrow and drink from the river with fresh curiosity."
+-        let p3 = "把待读清单当作一条河流，你只需掬起打动你的那一瓢水，不必喝光整条河流。"
+-
+-        let blk1 = ContentBlock(locatorID: "blk_v1_0001_47000001", position: 0, blockType: "paragraph", plainText: p1)
+-        let blk2 = ContentBlock(locatorID: "blk_v1_0002_47000002", position: 1, blockType: "paragraph", plainText: p2)
+-        let blk3 = ContentBlock(locatorID: "blk_v1_0003_47000003", position: 2, blockType: "paragraph", plainText: p3)
++        let paragraphs = [
++            "Take the same walk twice and the street changes. Before eight, the pavement belongs to people who know exactly where they are going. By dusk, the bakery is stacking its trays and the upstairs windows are lit. Nothing on the map has changed. The journey is different because the city has changed its tempo.",
++            "I first noticed this on a route I used to take without thinking. It was the quickest way between my apartment and a bus stop, a stretch of six blocks I could cross while reading a message. One morning the bus was late. With twelve minutes to spare, I left the main road and turned toward a row of small shops I had always passed from the other side.",
++            "The first shop repaired shoes. Inside the window, a neat row of soles stood on edge like a collection of thin, unmarked books. Two doors down someone was sweeping water toward the curb. A bakery that I had assumed opened late was already working, although it would not turn its sign around for another hour.",
++            "Walking gives ordinary changes enough time to register. When the same block takes three minutes instead of thirty seconds, a closed door can become an open workshop. A front step can become a place where neighbors sit down at the end of the day. A tree that looked healthy from the bus can turn out to have a seam of pale wood where a branch broke.",
++            "None of these details is a secret. The woman unlocking the workshop does it most mornings, whether anyone is there to see her or not. But familiarity can be misleading. I thought I knew my route because I could get through it quickly. Speed taught me how to get somewhere and let me forget everything that was not a turning point.",
++            "One afternoon I counted the places a person could stop without buying anything. There were two benches, one public ledge beside a stone planter, and the long steps of a library. The bench at the busiest intersection was usually empty. The library steps were almost always occupied. They were wide enough that a person could sit without having to talk to the next person.",
++            "On rainy days the route changed again. People gathered beneath the deepest awnings rather than the prettiest storefronts. The broken curb mattered more than the painted crossing lines. A man who sold newspapers outside the market could tell you how hard it was raining by the number of people who moved their umbrellas indoors.",
++            "I started leaving a little early, not to look for charming things, but to avoid rushing past the plain ones. The delivery riders had a clever way of lining up their bikes. The morning sun reached the end wall of the library at a sharp angle, then vanished behind an office building. In summer, a whole bench changed from sunny to shady as I ate a peach.",
++            "There is a danger in treating streets like a collection of scenes. They are places where people work, wait, and get tired. The door you admire may be difficult for someone to open. The lively corner may come with four hours of traffic noise. Paying attention is not the same as deciding that everything you see is good.",
++            "Sometimes I walked the route in the opposite direction. What had looked like a blank wall turned out to have a narrow window near the top. I could see into the bakery only when I approached from the west. The corner by the bus stop, which looked generous from one side, had almost no space between the planting bed and the road on the other.",
++            "By then I had stopped counting the minutes. The old shortcut had become a set of choices. I could pass the bench in the sun, climb the library steps, or pause outside the workshop before anyone raised the shutters. Each was an ordinary decision, and each gave the walk a different shape.",
++            "A good map is still useful. It can tell you where to turn, warn you about a steep hill, or help you find the last bus on a wet night. It cannot tell you which bench is warm after the sun moves behind the library, or when the first loaves come out of the oven. For that, there is nothing quite like taking the walk again."
++        ]
++        let blocks = paragraphs.enumerated().map { position, paragraph in
++            ContentBlock(
++                locatorID: String(format: "blk_v1_%04d_%08x", position + 1, 0x5100_0000 + position),
++                position: position,
++                blockType: "paragraph",
++                plainText: paragraph
++            )
++        }
+ 
+         return LibraryItemViewModel(
+             id: itemID,
+             articleID: articleID,
+             sourceType: .web,
+-            canonicalURL: "https://readerpod.app/articles/native-reader-acceptance",
+-            sourceDomain: "readerpod.app",
+-            title: "Treat Your Reading List Like a River",
+-            authors: ["ReaderPod Editorial"],
+-            summary: "Deterministic fixture for native TextKit 2 highlights and UIFindInteraction occurrence stepping.",
++            canonicalURL: "https://getreaderpod.app/samples/reading-the-city-on-foot",
++            sourceDomain: "getreaderpod.app",
++            title: "Reading the City on Foot",
++            authors: ["ReaderPod Sample Desk"],
++            summary: "A familiar route becomes a different place when you give yourself time to notice it.",
+             state: .queue,
+             queueOrder: 1,
+             isPinned: false,
+@@ -489,12 +504,12 @@ enum ReaderNativeAcceptanceSeed {
+             accessState: .publicFull,
+             fallbackReason: nil,
+             importStatus: "ready",
+-            estimatedMinutes: 3,
++            estimatedMinutes: 5,
+             publishedAt: Date(timeIntervalSince1970: 1_760_000_000),
+             savedAt: Date(timeIntervalSince1970: 1_760_000_000),
+             progressLocatorID: nil,
+             progressRatio: 0,
+-            blocks: [blk1, blk2, blk3],
++            blocks: blocks,
+             transcriptMetadata: nil,
+             transcriptSegments: []
+         )
+@@ -510,20 +525,20 @@ enum ReaderNativeAcceptanceSeed {
+             return store.items.first(where: { $0.id == itemID }) ?? item
+         }
+ 
+-        let blk1 = item.blocks[0]
+-        let blk2 = item.blocks[1]
+-        // Seed 4-color highlights + explicit underline + note on distinct exact UTF-16 offsets.
+-        let seeds: [(ContentBlock, Int, Int, HighlightColor, HighlightPresentationStyle, String)] = [
+-            (blk1, 2, 5, .yellow, .highlight, ""),
+-            (blk1, 48, 5, .blue, .highlight, ""),
+-            (blk1, 62, 19, .green, .highlight, "Core metaphor worth revisiting"),
+-            (blk2, 14, 5, .pink, .underline, "")
++        let seeds: [(Int, String, HighlightColor, HighlightPresentationStyle, String)] = [
++            (0, "city has changed its tempo", .yellow, .highlight, ""),
++            (1, "row of small shops", .blue, .highlight, "What would I notice on my usual walk?"),
++            (2, "thin, unmarked books", .green, .highlight, ""),
++            (3, "enough time to register", .pink, .underline, "")
+         ]
+-        for (blk, start, length, color, style, note) in seeds {
++        for (position, phrase, color, style, note) in seeds {
++            let blk = item.blocks[position]
++            let range = (blk.plainText as NSString).range(of: phrase)
++            guard range.location != NSNotFound else { continue }
+             if let anchor = HighlightAnchorResolver.makeAnchor(
+                 locatorID: blk.locatorID,
+                 in: blk.plainText,
+-                selectedUTF16Range: UTF16TextRange(location: start, length: length),
++                selectedUTF16Range: UTF16TextRange(location: range.location, length: range.length),
+                 track: .original,
+                 viewLanguage: "en",
+                 contentVersion: 1

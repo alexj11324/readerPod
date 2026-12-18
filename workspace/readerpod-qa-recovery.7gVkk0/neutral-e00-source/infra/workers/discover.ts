@@ -1,0 +1,6663 @@
+import { mountedReadingKey, verifiedReadingBody } from "./current-published-body";
+import { discoverPublisher, limitFinalDiscoverSections, mayFormPublisherCohort, widenRecommendationOffers, type DiscoverExposurePort, type DiscoverScanProgress, type DiscoverScanWork } from "./discover-exposure";
+import { advanceHomeFrontier, bindHomeFrontier, HOME_FRONTIER_START, homeFrontierOffered, offerHomeFrontierPosition, readHomeFrontier, type HomeWorkCursor } from "./discover-home-frontier";
+import { bodyAuthority, servingAuthority, wholeWindowAuthority } from "./serving-authority";
+import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
+import { PUBLICATION_INDEXES, INDEX_AUDIT, readPublicationLinks, isIndexedDomain } from "./publication-index";
+import { capturePostHogEvent, type PostHogEnv } from "./authors";
+import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observability";
+import {
+  computeCompositeAuthorId,
+  enqueueAuthorEnrichJob,
+  lookupAuthorRegistryBatch,
+  normalizeAuthorKeySlug,
+  normalizeRegistryDomain,
+  resolvePublicAvatarUrl,
+} from "./author-registry";
+import {
+  enqueuePublisherBrandEnrichJob,
+  isPublisherBrandEnrichmentConfigured,
+  lookupPublisherBrandBatch,
+  needsPublisherBrandEnrichment,
+  normalizePublisherDomain,
+  resolvePublisherBrandSummaryForCard,
+} from "./publisher-brand";
+import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
+import type { PublisherObserver } from "./publisher-observations";
+import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
+export { canonicalizeUrl } from "./article-identity";
+import { observeFeed, parseCanonicalFeed, parseCompleteCanonicalFeed, readFeedEnvelope, readFeedText, type CanonicalFeedDocument } from "./feed-parser";
+import { publisherHost, rssOnly, rssOnlyItem, rssOnlyOrigins, substackChannel } from "./rss-only";
+import {
+  BROWSER_USER_AGENT,
+  decodeHtmlEntities,
+  isLowResOrRejectedCoverUrl,
+  normalizeCoverImageUrl,
+  parseUrlDimensionHints,
+} from "./discover-media";
+export {
+  BROWSER_USER_AGENT,
+  decodeHtmlEntities,
+  isLowResOrRejectedCoverUrl,
+  normalizeCoverImageUrl,
+  parseImageDimensionsFromBytes,
+  parseUrlDimensionHints,
+  probeCoverImageDimensions,
+} from "./discover-media";
+import { readingDigest, prepareReadingFilter, reviewedArticle, publishedReading, isRecentPublication, firstPartyArticle, isAcceptedReading, passesArticleReview, type ReadingFilter } from "./public-reading";
+import { isFreshProof, publicArticleUrl, readingKey, validPublicText } from "./public-reading";
+import { type WebExtractResponse, isBlocklistedDomain } from "./extract";
+import {
+  DISCOVER_CATALOG_R2_KEY,
+  prepareDiscoverMetadataTasks,
+  type DiscoverMetadataEnrichmentState,
+} from "./discover-metadata";
+import {
+  discoverCatalogRunPayload,
+  enqueueDiscoverCatalogPgSync,
+  isDiscoverCatalogPgSyncConfigured,
+  prepareDiscoverCatalogPgSyncOutbox,
+  fetchDiscoverCatalogSourceStates,
+  fetchDiscoverCatalogSourceDirectory,
+  type DiscoverCatalogSourceDirectoryEntry,
+} from "./discover-catalog-sync";
+import {
+  DISCOVER_CONTRACT,
+  assertDiscoverCandidateBudget,
+  assertDiscoverProviderAllowed,
+} from "./cost-budget-guard";
+import {
+  DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+  DEFAULT_JEV_BATCH_CONCURRENCY,
+  JEV_ARTICLE_INTEL_VERSION,
+  JEV_DISCOVER_TOPIC_CRITERIA,
+  matchesCatalogJevEvidence,
+  classifyDiscoverArticleBatchWithJev,
+  estimateJevCostUsd,
+  isJevConfigured,
+  readJevBudgetLedger,
+  recordJevUsageBatch,
+  resolveJevTransport,
+  type JevAnswer,
+  type JevContentFormat,
+  type JevEnv,
+  type JevRouteMode,
+  type JevTriageAction,
+} from "./jev";
+import { sha256Hex } from "./r2-cache";
+
+export interface DiscoverEnv extends PostHogEnv, JevEnv {
+  DISCOVER_PUBLIC_READING?: string;
+  DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_DAILY_AUTHOR_RSS?: string;
+  CONTENT_BUCKET?: R2Bucket;
+  IMPORT_QUEUE?: Queue<unknown>;
+  DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  BACKEND_ORIGIN?: string;
+  WORKER_SHARED_SECRET?: string;
+  INTERNAL_WORKER_SECRET?: string;
+  PUBLIC_API_ORIGIN?: string;
+  PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
+  CF_AIG_FIRECRAWL_PROVIDER?: string;
+  FIRECRAWL_API_KEY?: string;
+  EXTRACTION_DOMAIN_BLOCKLIST?: string;
+  EXTRACTION_BLOCKLIST_EXTRA?: string;
+  GOOGLE_DISCOVERY_ENGINE_PROJECT_ID?: string;
+  GOOGLE_DISCOVERY_ENGINE_ACCESS_TOKEN?: string;
+  GOOGLE_RANKING_API_KEY?: string;
+}
+
+export type DiscoverSectionSlug =
+  | "top_picks"
+  | "for_you"
+  | "deep_reads"
+  | "five_min_reads"
+  | "rising"
+  | "topics";
+
+export const VALID_SIGNAL_TYPES = [
+  "open",
+  "save",
+  "thumbs_up",
+  "thumbs_down",
+  "dismiss",
+  "undo_not_interested",
+] as const;
+
+export type DiscoverSignalType = (typeof VALID_SIGNAL_TYPES)[number];
+
+export function isDiscoverSignal(value: string): value is DiscoverSignalType {
+  return VALID_SIGNAL_TYPES.some((signal) => signal === value);
+}
+
+export type RankingEngineName = "jev_system_one" | "sql_rules_hybrid";
+
+export type DiscoverSourceAdapter =
+  | "rss"
+  | "publication_index"
+  | "hn_api"
+  | "hn_algolia"
+  | "apple_podcasts_episodes"
+  | "xworkmind_ranking";
+
+export type DiscoverContentKind =
+  | "article"
+  | "x_article"
+  | "x_post"
+  | "podcast_episode"
+  | "video";
+
+export interface DiscoverSourceDef {
+  slug: string;
+  name: string;
+  domain: string;
+  feedUrl: string;
+  topics: string[];
+  defaultAuthor?: string;
+  kind: "publisher" | "author" | "newsletter" | "podcast" | "curator";
+  qualityWeight: number;
+  typicalReadMinutes: number;
+  adapter?: DiscoverSourceAdapter;
+  sourceCategory?:
+    | "x_articles"
+    | "substack"
+    | "medium"
+    | "cross_media_curated"
+    | "traditional_media"
+    | "independent_blog"
+    | "tech_community"
+    | "podcast_episodes";
+  isActive?: boolean;
+  isLinkAggregator?: boolean;
+  dailyCandidateBudget?: number;
+  validationProvenance?: string;
+  termsUrl?: string;
+  blockerNote?: string;
+  advisoryNote?: string;
+}
+
+export interface DiscoverCatalogArticle {
+  id: string;
+  canonical_url: string;
+  feed_trailing_slash?: boolean;
+  // Internal exact-feed proof delivered only to the manual metadata writer.
+  manual_feed_url?: string;
+  // Internal collection proof, never a public card or a grant. Binds an
+  // ordinary feed to the exact endpoint used to collect this work.
+  daily_feed_key?: string;
+  title: string;
+  summary: string;
+  author_name: string;
+  author_slug: string;
+  author_id?: string | null;
+  author_avatar_url?: string | null;
+  source_slug: string;
+  source_name: string;
+  source_domain: string;
+  publisher_site_name?: string | null;
+  publisher_brand_color?: string | null;
+  publisher_dark_surface_color?: string | null;
+  publisher_logo_url?: string | null;
+  publisher_logo_dark_url?: string | null;
+  publisher_logo_svg_url?: string | null;
+  publisher_icon_url?: string | null;
+  cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
+  cover_image_probed?: boolean;
+  metadata_enrichment_state?: DiscoverMetadataEnrichmentState;
+  metadata_enriched_at?: string;
+  metadata_completed_at?: string;
+  metadata_next_retry_at?: string | null;
+  metadata_failure_reason?: string | null;
+  detected_language: string;
+  topics: string[];
+  reading_time_minutes: number;
+  word_count: number;
+  published_at: string | null;
+  // Observation/curation timestamp supplied by the discovery channel. This is evidence timing,
+  // never a substitute for the original publisher publication date.
+  curation_at?: string | null;
+  discovered_at?: string;
+  acquisition_lane?: "daily" | "recent" | "priority" | "archive";
+  catalog_source_id?: string;
+  carried_from?: string;
+  approval_proof_cutoff_at?: string;
+  quality_weight: number;
+  content_kind?: DiscoverContentKind;
+  rights_state?: "metadata_only" | "public_or_licensed_full";
+  external_guid?: string | null;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
+  external_bookmarks?: number | null;
+  jev_assessed?: boolean;
+  jev_intel_version?: string;
+  jev_content_format?: JevContentFormat;
+  jev_standalone_prob?: number | null;
+  jev_timeliness_type?: "breaking_news" | "timely_discussion" | "evergreen_deep" | null;
+  jev_assessed_at?: string | null;
+  jev_composite_score?: number | null;
+  jev_triage_action?: JevTriageAction;
+  jev_evidence_level?: "metadata_only" | "excerpt" | null;
+  jev_evidence_hash?: string | null;
+  jev_answers?: Record<string, JevAnswer> | null;
+  jev_primary_topic?: string | null;
+  jev_secondary_topics?: string[] | null;
+  jev_input_tokens?: number | null;
+  jev_output_tokens?: number | null;
+  jev_estimated_cost_usd?: number | null;
+  jev_request_correlation_id?: string | null;
+  jev_model_id?: string | null;
+}
+
+export interface DiscoverCatalogSnapshot {
+  // Receipt identity only. Never an input to serving, classification, or acquisition.
+  unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
+  version: 1;
+  automated?: boolean;
+  collection_only?: boolean;
+  generated_at: string;
+  run_completed_at?: string;
+  daily_run_date?: string;
+  cadence_hours?: 24;
+  source_count: number;
+  synced_sources: number;
+  skipped_inactive_sources?: string[];
+  failed_sources: string[];
+  source_failures?: Record<string, string>;
+  item_count: number;
+  daily_candidate_count?: number;
+  daily_candidate_within_target_band?: boolean;
+  xworkmind_item_count?: number;
+  podcast_item_count?: number;
+  // Private publication evidence. Older editions require the existing source
+  // recheck before they can grant a chart entry; never infer this from age.
+  podcast_sources_checked?: boolean;
+  jev_route_mode?: JevRouteMode;
+  jev_enriched_count?: number;
+  jev_total_assessed_count?: number;
+  jev_batch_request_count?: number;
+  jev_input_tokens?: number;
+  jev_output_tokens?: number;
+  jev_estimated_cost_usd?: number;
+  jev_last_error?: string | null;
+  items: DiscoverCatalogArticle[];
+}
+
+export interface DiscoverCard {
+  id: string;
+  publication_version?: string;
+  article_id: string;
+  catalog_item_id: string;
+  canonical_url: string;
+  url: string;
+  title: string;
+  summary: string;
+  authors: Array<{
+    name: string;
+    slug: string;
+    author_id?: string | null;
+    avatar_url?: string | null;
+  }>;
+  author_name: string;
+  primary_author_id?: string | null;
+  author_avatar_url?: string | null;
+  source_name: string;
+  source_domain: string;
+  publisher_site_name?: string | null;
+  publisher_brand_color?: string | null;
+  publisher_dark_surface_color?: string | null;
+  publisher_logo_url?: string | null;
+  publisher_logo_dark_url?: string | null;
+  publisher_logo_svg_url?: string | null;
+  publisher_icon_url?: string | null;
+  cover_image_url: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
+  detected_language: string;
+  topics: string[];
+  reading_time_minutes: number;
+  published_at: string | null;
+  content_kind?: DiscoverContentKind;
+  audio_enclosure_url?: string | null;
+  duration_seconds?: number | null;
+  score: number;
+  reason: {
+    reason_type: string;
+    label: string;
+    is_external_signal: boolean;
+  };
+  is_saved: boolean;
+}
+
+export interface DiscoverSectionPayload {
+  section_key: DiscoverSectionSlug;
+  slug: DiscoverSectionSlug;
+  title: string;
+  subtitle: string;
+  layout: "carousel_hero" | "carousel_standard" | "carousel_compact";
+  has_more: boolean;
+  cards: DiscoverCard[];
+}
+
+export interface UserSignalRecord {
+  item_url: string;
+  signal: DiscoverSignalType;
+  section?: string;
+  topics?: string[];
+  source_domain?: string;
+  recorded_at: string;
+}
+
+export interface UserSignalProfile {
+  user_id: string;
+  updated_at: string;
+  saved_urls: string[];
+  dismissed_urls: string[];
+  topic_weights: Record<string, number>;
+  source_weights: Record<string, number>;
+  // Only the private, bounded Edge profile stores actual deductions. Old events have no
+  // receipt: never guess a nominal reversal and turn a corrective action into a boost.
+  recent_signals: Array<UserSignalRecord & {
+    applied_penalty?: { topics: Array<[string, number]>; source: number };
+  }>;
+}
+
+const CATALOG_R2_KEY = DISCOVER_CATALOG_R2_KEY;
+const SOURCE_STATE_R2_KEY = "discover/source-state/v1.json";
+export const DISCOVER_CADENCE_HOURS = 24 as const;
+const CATALOG_TTL_MS = DISCOVER_CADENCE_HOURS * 60 * 60 * 1000; // 24 hours (Issue #11)
+const FEED_FETCH_TIMEOUT_MS = 6_000;
+const FEED_FETCH_DOMAIN_CONCURRENCY = 8;
+const MAX_ITEMS_PER_SOURCE = 35;
+
+function resolveDiscoverSourceItemBudget(source: DiscoverSourceDef): number {
+  if (source.adapter === "xworkmind_ranking") {
+    return Math.max(1, Math.min(100, source.dailyCandidateBudget ?? 100));
+  }
+  return Math.max(1, Math.min(MAX_ITEMS_PER_SOURCE, source.dailyCandidateBudget ?? MAX_ITEMS_PER_SOURCE));
+}
+
+function requiredDiscoverSourceFloor(source: DiscoverSourceDef): number {
+  // ADR-0011 treats the free XWorkMind overseas ranking as a 100-item supply contract rather
+  // than an ordinary feed ceiling, so global fairness may only redistribute the remaining 600.
+  return source.adapter === "xworkmind_ranking" ? resolveDiscoverSourceItemBudget(source) : 1;
+}
+
+/**
+ * Deterministically scale per-source ceilings into the Issue #11 global raw-candidate ceiling.
+ * Largest remainder allocation preserves the configured relative source weights without letting
+ * feed ordering or duplicate collapse decide which publishers get starved.
+ */
+export function allocateDiscoverSourceCandidateBudgets(
+  sources: readonly DiscoverSourceDef[],
+  totalBudget: number = DISCOVER_CONTRACT.dailyCandidateMax,
+  rotation = 0
+): Map<string, number> {
+  const requested = sources.map((source) => ({
+    slug: source.slug,
+    requested: resolveDiscoverSourceItemBudget(source),
+    floor: requiredDiscoverSourceFloor(source),
+  }));
+  const requestedTotal = requested.reduce((sum, entry) => sum + entry.requested, 0);
+  const allocations = new Map<string, number>();
+  if (requestedTotal <= totalBudget || requestedTotal === 0) {
+    for (const entry of requested) allocations.set(entry.slug, entry.requested);
+    return allocations;
+  }
+
+  const floorTotal = requested.reduce((sum, entry) => sum + entry.floor, 0);
+  if (floorTotal >= totalBudget) {
+    let remaining = Math.max(0, Math.floor(totalBudget));
+    const ordinary = requested.filter(r => r.floor === 1);
+    for (const entry of requested.filter(r => r.floor > 1)) {
+      const count = Math.min(remaining, entry.floor);
+      allocations.set(entry.slug, count);
+      remaining -= count;
+    }
+    for (let i = 0; i < ordinary.length; i++) {
+      const next = ordinary[(i + Math.max(0, rotation)) % ordinary.length];
+      allocations.set(next.slug, i < remaining ? 1 : 0);
+    }
+    return allocations;
+  }
+
+  const flexibleTotal = requested.reduce((sum, entry) => sum + Math.max(0, entry.requested - entry.floor), 0);
+  const flexibleBudget = totalBudget - floorTotal;
+  const remainders: Array<{ slug: string; remainder: number; index: number }> = [];
+  let assigned = floorTotal;
+  requested.forEach((entry, index) => {
+    const flexibleRequested = Math.max(0, entry.requested - entry.floor);
+    const exact = flexibleTotal > 0 ? (flexibleRequested * flexibleBudget) / flexibleTotal : 0;
+    const allocated = entry.floor + Math.floor(exact);
+    allocations.set(entry.slug, allocated);
+    assigned += Math.floor(exact);
+    remainders.push({ slug: entry.slug, remainder: exact - Math.floor(exact), index });
+  });
+
+  remainders.sort((a, b) => {
+    if (b.remainder !== a.remainder) return b.remainder - a.remainder;
+    return a.index - b.index;
+  });
+  for (const entry of remainders) {
+    if (assigned >= totalBudget) break;
+    allocations.set(entry.slug, (allocations.get(entry.slug) ?? 0) + 1);
+    assigned += 1;
+  }
+  return allocations;
+}
+const PUBLISHER_DIVERSITY_CAP = 2;
+export const DISCOVER_READER_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app; discover-v2-daily)";
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+/**
+ * Follow redirects without allowing an HTTPS source to downgrade through a plaintext hop.
+ * Fetch's automatic redirect mode hides intermediate URLs, so a secure feed redirected through
+ * HTTP must be rejected rather than parsed as publisher evidence.
+ */
+export async function fetchWithoutCleartextRedirects(
+  url: string,
+  init: RequestInit = {},
+  maxRedirects = 5
+): Promise<Response> {
+  return (await fetchFeedResponse(url, init, maxRedirects)).response;
+}
+
+async function fetchFeedResponse(url: string, init: RequestInit, maxRedirects = 5) {
+  let currentUrl = url;
+  for (let redirectCount = 0; redirectCount <= maxRedirects; redirectCount += 1) {
+    const response = await fetch(currentUrl, { ...init, redirect: "manual" });
+    if (!REDIRECT_STATUSES.has(response.status)) return { response, finalUrl: currentUrl };
+    const location = response.headers.get("location");
+    if (!location) return { response, finalUrl: currentUrl };
+    await response.body?.cancel().catch(() => {});
+    const nextUrl = new URL(location, currentUrl);
+    if (nextUrl.protocol !== "https:") {
+      throw new Error("cleartext_redirect_blocked");
+    }
+    currentUrl = nextUrl.toString();
+  }
+  throw new Error("too_many_redirects");
+}
+
+export const VALID_DISCOVER_SECTIONS: readonly DiscoverSectionSlug[] = [
+  "top_picks",
+  "for_you",
+  "deep_reads",
+  "five_min_reads",
+  "rising",
+  "topics",
+] as const;
+
+export const SECTION_METADATA: Record<
+  DiscoverSectionSlug,
+  {
+    title: string;
+    subtitle: string;
+    layout: "carousel_hero" | "carousel_standard" | "carousel_compact";
+  }
+> = {
+  top_picks: {
+    title: "Top Picks",
+    subtitle: "Editorial standouts across flagship publications",
+    layout: "carousel_hero",
+  },
+  for_you: {
+    title: "For You",
+    subtitle: "Personalized from your topics and reading signals",
+    layout: "carousel_standard",
+  },
+  deep_reads: {
+    title: "Deep Reads",
+    subtitle: "Long-form essays and investigations worth lingering over",
+    layout: "carousel_standard",
+  },
+  five_min_reads: {
+    title: "5-Min Reads",
+    subtitle: "Sharp, high-signal pieces you can finish in minutes",
+    layout: "carousel_compact",
+  },
+  rising: {
+    title: "Rising",
+    subtitle: "Freshly published across independent writers and magazines",
+    layout: "carousel_standard",
+  },
+  topics: {
+    title: "Topics",
+    subtitle: "Explore AI, Engineering, Science, Philosophy, Economics & Culture",
+    layout: "carousel_standard",
+  },
+};
+
+const sourceDirectory: readonly DiscoverSourceDef[] = [
+  {
+    slug: "aeon",
+    name: "Aeon",
+    domain: "aeon.co",
+    feedUrl: "https://aeon.co/feed.rss",
+    topics: ["philosophy", "culture", "science"],
+    kind: "publisher",
+    qualityWeight: 0.98,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "psyche",
+    name: "Psyche",
+    domain: "psyche.co",
+    feedUrl: "https://psyche.co/feed.rss",
+    topics: ["psychology", "philosophy", "culture"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 7,
+  },
+  {
+    slug: "quanta-magazine",
+    name: "Quanta Magazine",
+    domain: "quantamagazine.org",
+    feedUrl: "https://www.quantamagazine.org/feed/",
+    topics: ["science", "ai", "math"],
+    kind: "publisher",
+    qualityWeight: 0.99,
+    typicalReadMinutes: 11,
+  },
+  {
+    slug: "works-in-progress",
+    name: "Works in Progress",
+    domain: "worksinprogress.co",
+    feedUrl: "https://worksinprogress.co/rss.xml",
+    topics: ["economics", "science", "history"],
+    kind: "publisher",
+    qualityWeight: 0.97,
+    typicalReadMinutes: 16,
+  },
+  {
+    slug: "guardian-long-read",
+    name: "The Guardian Long Read",
+    domain: "theguardian.com",
+    feedUrl: "https://www.theguardian.com/news/series/the-long-read/rss",
+    topics: ["culture", "society", "economics"],
+    kind: "publisher",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 18,
+  },
+  {
+    slug: "nytimes-homepage",
+    name: "The New York Times",
+    domain: "nytimes.com",
+    feedUrl: "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
+    topics: ["news", "culture", "society"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "bbc-news-top",
+    name: "BBC News",
+    domain: "bbc.com",
+    feedUrl: "https://feeds.bbci.co.uk/news/rss.xml",
+    topics: ["news", "society", "science"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 6,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "npr-top-news",
+    name: "NPR",
+    domain: "npr.org",
+    feedUrl: "https://feeds.npr.org/1001/rss.xml",
+    topics: ["news", "culture", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 6,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "new-yorker-everything",
+    name: "The New Yorker",
+    domain: "newyorker.com",
+    feedUrl: "https://www.newyorker.com/feed/everything",
+    topics: ["culture", "society", "politics"],
+    kind: "publisher",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 14,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "the-atlantic-all",
+    name: "The Atlantic",
+    domain: "theatlantic.com",
+    feedUrl: "https://www.theatlantic.com/feed/all/",
+    topics: ["culture", "society", "politics"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "medium-topic-technology",
+    name: "Medium — Technology",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/technology",
+    topics: ["tech", "ai", "engineering"],
+    kind: "curator",
+    qualityWeight: 0.86,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 20,
+  },
+  {
+    slug: "medium-topic-science",
+    name: "Medium — Science",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/science",
+    topics: ["science", "ai", "health"],
+    kind: "curator",
+    qualityWeight: 0.85,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "medium-topic-culture",
+    name: "Medium — Culture",
+    domain: "medium.com",
+    feedUrl: "https://medium.com/feed/tag/culture",
+    topics: ["culture", "society", "psychology"],
+    kind: "curator",
+    qualityWeight: 0.84,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "medium",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "simon-willison",
+    name: "Simon Willison's Weblog",
+    domain: "simonwillison.net",
+    feedUrl: "https://simonwillison.net/atom/everything/",
+    topics: ["ai", "engineering", "tech"],
+    defaultAuthor: "Simon Willison",
+    kind: "author",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 4,
+  },
+  {
+    slug: "stratechery",
+    name: "Stratechery",
+    domain: "stratechery.com",
+    feedUrl: "https://stratechery.com/feed/",
+    topics: ["tech", "business", "ai"],
+    defaultAuthor: "Ben Thompson",
+    kind: "newsletter",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 10,
+  },
+  {
+    slug: "farnam-street",
+    name: "Farnam Street",
+    domain: "fs.blog",
+    feedUrl: "https://fs.blog/feed/",
+    topics: ["psychology", "philosophy", "business"],
+    defaultAuthor: "Shane Parrish",
+    kind: "newsletter",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 6,
+  },
+  {
+    slug: "noema",
+    name: "Noema Magazine",
+    domain: "noemamag.com",
+    feedUrl: "https://www.noemamag.com/feed/",
+    topics: ["philosophy", "society", "ai"],
+    kind: "publisher",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 13,
+  },
+  {
+    slug: "mit-tech-review",
+    name: "MIT Technology Review",
+    domain: "technologyreview.com",
+    feedUrl: "https://www.technologyreview.com/feed/",
+    topics: ["ai", "tech", "science"],
+    kind: "publisher",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 6,
+  },
+  {
+    slug: "paul-graham",
+    name: "Paul Graham",
+    domain: "paulgraham.com",
+    feedUrl: "https://feeds.feedburner.com/PaulGrahamEssays",
+    topics: ["startups", "tech", "philosophy"],
+    defaultAuthor: "Paul Graham",
+    kind: "author",
+    qualityWeight: 0.97,
+    typicalReadMinutes: 12,
+  },
+  {
+    slug: "asimov-press",
+    name: "Asimov Press",
+    domain: "asimov.press",
+    feedUrl: "https://www.asimov.press/feed",
+    topics: ["science", "engineering", "history"],
+    kind: "publisher",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 15,
+  },
+  {
+    slug: "astral-codex-ten",
+    name: "Astral Codex Ten",
+    domain: "astralcodexten.com",
+    feedUrl: "https://www.astralcodexten.com/feed",
+    topics: ["science", "psychology", "economics"],
+    defaultAuthor: "Scott Alexander",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "slate-star-codex",
+    name: "Slate Star Codex",
+    domain: "slatestarcodex.com",
+    feedUrl: "https://slatestarcodex.com/feed/",
+    topics: ["philosophy", "psychology", "science"],
+    defaultAuthor: "Scott Alexander",
+    kind: "author",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 18,
+    sourceCategory: "independent_blog",
+  },
+  {
+    slug: "wait-but-why",
+    name: "Wait But Why",
+    domain: "waitbutwhy.com",
+    feedUrl: "https://waitbutwhy.com/feed",
+    topics: ["society", "science", "philosophy"],
+    defaultAuthor: "Tim Urban",
+    kind: "author",
+    qualityWeight: 0.97,
+    typicalReadMinutes: 25,
+    sourceCategory: "independent_blog",
+  },
+  {
+    slug: "after-babel",
+    name: "After Babel",
+    domain: "afterbabel.com",
+    feedUrl: "https://www.afterbabel.com/feed",
+    topics: ["psychology", "culture", "tech"],
+    kind: "newsletter",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 12,
+    sourceCategory: "substack",
+  },
+  {
+    slug: "the-substack-post",
+    name: "The Substack Post",
+    domain: "post.substack.com",
+    feedUrl: "https://post.substack.com/feed",
+    topics: ["culture", "classic-longform"],
+    kind: "curator",
+    qualityWeight: 0.86,
+    typicalReadMinutes: 9,
+    sourceCategory: "substack",
+  },
+  {
+    slug: "lesswrong",
+    name: "LessWrong",
+    domain: "lesswrong.com",
+    feedUrl: "https://www.lesswrong.com/feed.xml",
+    topics: ["philosophy", "ai", "science"],
+    kind: "publisher",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 15,
+    sourceCategory: "independent_blog",
+  },
+  {
+    slug: "rootsofprogress",
+    name: "The Roots of Progress",
+    domain: "rootsofprogress.org",
+    feedUrl: "https://rootsofprogress.org/feed.xml",
+    topics: ["history", "technology", "economics"],
+    kind: "publisher",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 18,
+    sourceCategory: "independent_blog",
+  },
+  {
+    slug: "wired",
+    name: "WIRED",
+    domain: "wired.com",
+    feedUrl: "https://www.wired.com/feed/rss",
+    topics: ["technology", "science", "culture"],
+    kind: "publisher",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 10,
+    sourceCategory: "traditional_media",
+  },
+  {
+    slug: "marginal-revolution",
+    name: "Marginal Revolution",
+    domain: "marginalrevolution.com",
+    feedUrl: "https://marginalrevolution.com/feed",
+    topics: ["economics", "society", "tech"],
+    defaultAuthor: "Tyler Cowen",
+    kind: "author",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 3,
+  },
+  {
+    slug: "benedict-evans",
+    name: "Benedict Evans",
+    domain: "ben-evans.com",
+    feedUrl: "https://www.ben-evans.com/benedictevans?format=rss",
+    topics: ["tech", "ai", "business"],
+    defaultAuthor: "Benedict Evans",
+    kind: "newsletter",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 8,
+  },
+  {
+    slug: "pragmatic-engineer",
+    name: "The Pragmatic Engineer",
+    domain: "newsletter.pragmaticengineer.com",
+    feedUrl: "https://newsletter.pragmaticengineer.com/feed",
+    topics: ["engineering", "tech", "business"],
+    defaultAuthor: "Gergely Orosz",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 11,
+  },
+  {
+    slug: "interconnected",
+    name: "Interconnected",
+    domain: "interconnected.org",
+    feedUrl: "https://interconnected.org/home/feed",
+    topics: ["tech", "ai", "culture"],
+    defaultAuthor: "Matt Webb",
+    kind: "author",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 4,
+  },
+  {
+    slug: "lilian-weng",
+    name: "Lil'Log",
+    domain: "lilianweng.github.io",
+    feedUrl: "https://lilianweng.github.io/index.xml",
+    topics: ["ai", "engineering", "science"],
+    defaultAuthor: "Lilian Weng",
+    kind: "author",
+    qualityWeight: 0.96,
+    typicalReadMinutes: 16,
+  },
+  {
+    slug: "julia-evans",
+    name: "Julia Evans",
+    domain: "jvns.ca",
+    feedUrl: "https://jvns.ca/atom.xml",
+    topics: ["engineering", "tech"],
+    defaultAuthor: "Julia Evans",
+    kind: "author",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 5,
+  },
+  {
+    slug: "martin-fowler",
+    name: "Martin Fowler",
+    domain: "martinfowler.com",
+    feedUrl: "https://martinfowler.com/feed.atom",
+    topics: ["engineering", "tech", "ai"],
+    defaultAuthor: "Martin Fowler",
+    kind: "author",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 9,
+  },
+  {
+    slug: "construction-physics",
+    name: "Construction Physics",
+    domain: "construction-physics.com",
+    feedUrl: "https://www.construction-physics.com/feed",
+    topics: ["engineering", "economics", "history"],
+    defaultAuthor: "Brian Potter",
+    kind: "newsletter",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 14,
+  },
+  {
+    slug: "nautilus",
+    name: "Nautilus",
+    domain: "nautil.us",
+    feedUrl: "https://nautil.us/feed/",
+    topics: ["science", "philosophy", "culture"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 10,
+  },
+  {
+    slug: "asterisk",
+    name: "Asterisk Magazine",
+    domain: "asteriskmag.com",
+    feedUrl: "https://asteriskmag.com/feed",
+    topics: ["science", "economics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 13,
+  },
+  {
+    slug: "dan-luu",
+    name: "Dan Luu",
+    domain: "danluu.com",
+    feedUrl: "https://danluu.com/atom.xml",
+    topics: ["engineering", "tech"],
+    defaultAuthor: "Dan Luu",
+    kind: "author",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 12,
+    sourceCategory: "independent_blog",
+    isActive: false,
+  },
+  // --- Discover V2 Free-First Multi-Category Supply (Issue #11, 2026-12-09) ---
+  {
+    slug: "kagi-small-web",
+    name: "Kagi Small Web",
+    domain: "kagi.com",
+    feedUrl: "https://kagi.com/api/v1/smallweb/feed/",
+    topics: ["tech", "culture", "science"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "longreads",
+    name: "Longreads",
+    domain: "longreads.com",
+    feedUrl: "https://longreads.com/feed/",
+    topics: ["culture", "history", "society"],
+    kind: "curator",
+    qualityWeight: 0.95,
+    typicalReadMinutes: 16,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
+  },
+  {
+    slug: "arts-and-letters-daily",
+    name: "Arts & Letters Daily",
+    domain: "aldaily.com",
+    feedUrl: "https://www.aldaily.com/feed/",
+    topics: ["philosophy", "culture", "history"],
+    kind: "curator",
+    qualityWeight: 0.94,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "techmeme",
+    name: "Techmeme",
+    domain: "techmeme.com",
+    feedUrl: "https://www.techmeme.com/feed.xml",
+    topics: ["tech", "ai", "business"],
+    kind: "curator",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 4,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "mediagazer",
+    name: "Mediagazer",
+    domain: "mediagazer.com",
+    feedUrl: "https://www.mediagazer.com/feed.xml",
+    topics: ["media", "culture", "business"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
+  },
+  {
+    slug: "sunday-long-read",
+    name: "The Sunday Long Read",
+    domain: "sundaylongread.com",
+    feedUrl: "https://sundaylongread.com/feed/",
+    topics: ["culture", "society", "history"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 15,
+    adapter: "rss",
+    sourceCategory: "cross_media_curated",
+    isActive: true,
+    dailyCandidateBudget: 15,
+  },
+  {
+    slug: "lobsters",
+    name: "Lobsters",
+    domain: "lobste.rs",
+    feedUrl: "https://lobste.rs/rss",
+    topics: ["engineering", "tech"],
+    kind: "curator",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "tech_community",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "hacker-news-top",
+    name: "Hacker News",
+    domain: "news.ycombinator.com",
+    feedUrl: "https://hacker-news.firebaseio.com/v0/topstories.json",
+    topics: ["tech", "engineering", "ai"],
+    kind: "curator",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 6,
+    adapter: "hn_api",
+    sourceCategory: "tech_community",
+    isActive: true,
+    isLinkAggregator: true,
+  },
+  {
+    slug: "hacker-news-algolia-evergreen",
+    name: "Hacker News Historical Best",
+    domain: "news.ycombinator.com",
+    feedUrl: "https://hn.algolia.com/api/v1/search?tags=story&hitsPerPage=25&numericFilters=points%3E500",
+    topics: ["tech", "engineering", "classic-longform"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "hn_algolia",
+    sourceCategory: "tech_community",
+    isActive: true,
+    isLinkAggregator: true,
+    dailyCandidateBudget: 25,
+  },
+  {
+    slug: "apple-podcasts-top-episodes",
+    name: "Apple Podcasts Top Episodes",
+    domain: "podcasts.apple.com",
+    feedUrl: "https://rss.marketingtools.apple.com/api/v2/us/podcasts/top/25/podcast-episodes.json",
+    topics: ["culture", "tech", "science"],
+    kind: "podcast",
+    qualityWeight: 0.9,
+    typicalReadMinutes: 30,
+    adapter: "apple_podcasts_episodes",
+    sourceCategory: "podcast_episodes",
+    isActive: true,
+  },
+  {
+    slug: "xworkmind-overseas",
+    name: "XWorkMind Overseas Bookmarks",
+    domain: "xworkmind.com",
+    feedUrl: "https://xworkmind.com/en/rankings/articles?sort=bookmarks&zone=overseas",
+    topics: ["ai", "tech", "business"],
+    kind: "curator",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "xworkmind_ranking",
+    sourceCategory: "x_articles",
+    isActive: true,
+    dailyCandidateBudget: 100,
+  },
+
+  // Additional broad Supply Matrix entries selected and adapted from the FeedsBar Signal 500 OPML
+  // (CC BY 4.0, https://feeds.bar/signal-500/). Every activated endpoint below returned a public
+  // unauthenticated feed with parseable article entries in the 2026-12-10 live validation run.
+  {
+    slug: "vitalik-buterin-s-blog",
+    name: "Vitalik Buterin's Blog",
+    domain: "vitalik.eth.limo",
+    feedUrl: "https://vitalik.eth.limo/feed.xml",
+    topics: ["business", "economics", "tech"],
+    defaultAuthor: "Vitalik Buterin",
+    kind: "author",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "lenny-s-newsletter",
+    name: "Lenny's Newsletter",
+    domain: "lennysnewsletter.com",
+    feedUrl: "https://www.lennysnewsletter.com/feed",
+    topics: ["business", "economics", "tech"],
+    defaultAuthor: "Lenny Rachitsky",
+    kind: "newsletter",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "web3-is-going-great",
+    name: "Web3 is Going Great (Molly White)",
+    domain: "web3isgoinggreat.com",
+    feedUrl: "https://www.web3isgoinggreat.com/feed/",
+    topics: ["business", "economics", "tech"],
+    defaultAuthor: "Molly White",
+    kind: "author",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "financial-times",
+    name: "Financial Times",
+    domain: "ft.com",
+    feedUrl: "https://www.ft.com/rss/home",
+    topics: ["business", "economics", "tech"],
+    kind: "publisher",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "feld-thoughts",
+    name: "Feld Thoughts",
+    domain: "feld.com",
+    feedUrl: "https://feld.com/feed/",
+    topics: ["business", "economics", "tech"],
+    defaultAuthor: "Brad Feld",
+    kind: "author",
+    qualityWeight: 0.88,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "jstor-daily",
+    name: "JSTOR Daily",
+    domain: "daily.jstor.org",
+    feedUrl: "https://daily.jstor.org/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-quietus",
+    name: "The Quietus",
+    domain: "thequietus.com",
+    feedUrl: "https://thequietus.com/feed",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "london-review-of-books",
+    name: "London Review of Books",
+    domain: "lrb.co.uk",
+    feedUrl: "https://www.lrb.co.uk/feeds/rss",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-paris-review",
+    name: "The Paris Review",
+    domain: "theparisreview.org",
+    feedUrl: "https://www.theparisreview.org/blog/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "3-am-magazine",
+    name: "3:AM Magazine",
+    domain: "3ammagazine.com",
+    feedUrl: "https://www.3ammagazine.com/3am/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: false,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "angry-metal-guy",
+    name: "Angry Metal Guy",
+    domain: "angrymetalguy.com",
+    feedUrl: "https://www.angrymetalguy.com/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "bandcamp-daily",
+    name: "Bandcamp Daily",
+    domain: "daily.bandcamp.com",
+    feedUrl: "https://daily.bandcamp.com/feed",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "aquarium-drunkard",
+    name: "Aquarium Drunkard",
+    domain: "aquariumdrunkard.com",
+    feedUrl: "https://aquariumdrunkard.com/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "colossal",
+    name: "Colossal",
+    domain: "thisiscolossal.com",
+    feedUrl: "https://www.thisiscolossal.com/feed/",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "mubi-notebook",
+    name: "MUBI Notebook",
+    domain: "mubi.com",
+    feedUrl: "https://mubi.com/notebook/posts.rss",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-new-york-review-of-books",
+    name: "The New York Review of Books",
+    domain: "nybooks.com",
+    feedUrl: "https://feeds.feedburner.com/nybooks",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "two-coats-of-paint",
+    name: "Two Coats of Paint",
+    domain: "twocoatsofpaint.com",
+    feedUrl: "https://twocoatsofpaint.com/feed",
+    topics: ["culture", "arts", "media"],
+    kind: "publisher",
+    qualityWeight: 0.89,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "pluralistic",
+    name: "Pluralistic (Cory Doctorow)",
+    domain: "pluralistic.net",
+    feedUrl: "https://pluralistic.net/feed/",
+    topics: ["tech", "ai", "engineering"],
+    defaultAuthor: "Cory Doctorow",
+    kind: "author",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "daring-fireball",
+    name: "Daring Fireball",
+    domain: "daringfireball.net",
+    feedUrl: "https://daringfireball.net/feeds/main",
+    topics: ["tech", "ai", "engineering"],
+    defaultAuthor: "John Gruber",
+    kind: "author",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "krebs-on-security",
+    name: "Krebs on Security",
+    domain: "krebsonsecurity.com",
+    feedUrl: "https://krebsonsecurity.com/feed/",
+    topics: ["tech", "ai", "engineering"],
+    defaultAuthor: "Brian Krebs",
+    kind: "author",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "schneier-on-security",
+    name: "Schneier on Security",
+    domain: "schneier.com",
+    feedUrl: "https://www.schneier.com/feed/atom/",
+    topics: ["tech", "ai", "engineering"],
+    defaultAuthor: "Bruce Schneier",
+    kind: "author",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "eff-deeplinks",
+    name: "EFF Deeplinks",
+    domain: "eff.org",
+    feedUrl: "https://www.eff.org/rss/updates.xml",
+    topics: ["tech", "ai", "engineering"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-markup",
+    name: "The Markup",
+    domain: "themarkup.org",
+    feedUrl: "https://themarkup.org/feeds/rss.xml",
+    topics: ["tech", "ai", "engineering"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "latent-space",
+    name: "Latent Space",
+    domain: "latent.space",
+    feedUrl: "https://www.latent.space/feed",
+    topics: ["tech", "ai", "engineering"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "citizen-lab",
+    name: "Citizen Lab",
+    domain: "citizenlab.ca",
+    feedUrl: "https://citizenlab.ca/feed/",
+    topics: ["tech", "ai", "engineering"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "smitten-kitchen",
+    name: "Smitten Kitchen",
+    domain: "smittenkitchen.com",
+    feedUrl: "https://feeds.feedburner.com/smittenkitchen",
+    topics: ["culture", "food", "travel"],
+    kind: "publisher",
+    qualityWeight: 0.84,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "101-cookbooks",
+    name: "101 Cookbooks",
+    domain: "101cookbooks.com",
+    feedUrl: "https://www.101cookbooks.com/feed",
+    topics: ["culture", "food", "travel"],
+    kind: "publisher",
+    qualityWeight: 0.84,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "carbon-brief",
+    name: "Carbon Brief",
+    domain: "carbonbrief.org",
+    feedUrl: "https://www.carbonbrief.org/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "yale-environment-360",
+    name: "Yale Environment 360",
+    domain: "e360.yale.edu",
+    feedUrl: "https://e360.yale.edu/feed.xml",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "yale-climate-connections",
+    name: "Yale Climate Connections",
+    domain: "yaleclimateconnections.org",
+    feedUrl: "https://yaleclimateconnections.org/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "nasa-breaking-news",
+    name: "NASA Breaking News",
+    domain: "nasa.gov",
+    feedUrl: "https://www.nasa.gov/rss/dyn/breaking_news.rss",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-narwhal",
+    name: "The Narwhal",
+    domain: "thenarwhal.ca",
+    feedUrl: "https://thenarwhal.ca/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "mongabay",
+    name: "Mongabay",
+    domain: "news.mongabay.com",
+    feedUrl: "https://news.mongabay.com/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "undark-magazine",
+    name: "Undark Magazine",
+    domain: "undark.org",
+    feedUrl: "https://undark.org/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "centauri-dreams",
+    name: "Centauri Dreams",
+    domain: "centauri-dreams.org",
+    feedUrl: "https://www.centauri-dreams.org/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "clean-energy-wire",
+    name: "Clean Energy Wire",
+    domain: "cleanenergywire.org",
+    feedUrl: "https://www.cleanenergywire.org/rss.xml",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "knowable-magazine",
+    name: "Knowable Magazine",
+    domain: "knowablemagazine.org",
+    feedUrl: "https://knowablemagazine.org/rss",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "dialogue-earth",
+    name: "Dialogue Earth",
+    domain: "dialogue.earth",
+    feedUrl: "https://dialogue.earth/en/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "science-magazine",
+    name: "Science Magazine",
+    domain: "science.org",
+    feedUrl: "https://www.science.org/rss/news_current.xml",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "universe-today",
+    name: "Universe Today",
+    domain: "universetoday.com",
+    feedUrl: "https://www.universetoday.com/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "grist",
+    name: "Grist",
+    domain: "grist.org",
+    feedUrl: "https://grist.org/feed/",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "volts",
+    name: "Volts",
+    domain: "volts.wtf",
+    feedUrl: "https://volts.wtf/feed",
+    topics: ["science", "climate", "environment"],
+    kind: "publisher",
+    qualityWeight: 0.92,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "propublica",
+    name: "ProPublica",
+    domain: "propublica.org",
+    feedUrl: "https://www.propublica.org/feeds/propublica/main",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "bellingcat",
+    name: "Bellingcat",
+    domain: "bellingcat.com",
+    feedUrl: "https://www.bellingcat.com/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-marshall-project",
+    name: "The Marshall Project",
+    domain: "themarshallproject.org",
+    feedUrl: "https://www.themarshallproject.org/rss/recent.rss",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "rest-of-world",
+    name: "Rest of World",
+    domain: "restofworld.org",
+    feedUrl: "https://restofworld.org/feed/latest/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "just-security",
+    name: "Just Security",
+    domain: "justsecurity.org",
+    feedUrl: "https://www.justsecurity.org/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "balkan-insight",
+    name: "Balkan Insight",
+    domain: "balkaninsight.com",
+    feedUrl: "https://balkaninsight.com/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-conversation",
+    name: "The Conversation (Global)",
+    domain: "theconversation.com",
+    feedUrl: "https://theconversation.com/global/articles.atom",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "ecfr",
+    name: "ECFR (European Council on Foreign Relations)",
+    domain: "ecfr.eu",
+    feedUrl: "https://ecfr.eu/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-bulwark",
+    name: "The Bulwark",
+    domain: "thebulwark.com",
+    feedUrl: "https://www.thebulwark.com/feed",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "coda-story",
+    name: "Coda Story",
+    domain: "codastory.com",
+    feedUrl: "https://www.codastory.com/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-intercept",
+    name: "The Intercept",
+    domain: "theintercept.com",
+    feedUrl: "https://theintercept.com/feed/?rss",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-new-humanitarian",
+    name: "The New Humanitarian",
+    domain: "thenewhumanitarian.org",
+    feedUrl: "https://www.thenewhumanitarian.org/rss.xml",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "opendemocracy",
+    name: "openDemocracy",
+    domain: "opendemocracy.net",
+    feedUrl: "https://www.opendemocracy.net/rss/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "global-voices",
+    name: "Global Voices",
+    domain: "globalvoices.org",
+    feedUrl: "https://globalvoices.org/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "democracy-now",
+    name: "Democracy Now!",
+    domain: "democracynow.org",
+    feedUrl: "https://www.democracynow.org/democracynow.rss",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "slow-boring",
+    name: "Slow Boring",
+    domain: "slowboring.com",
+    feedUrl: "https://www.slowboring.com/feed",
+    topics: ["world", "politics", "society"],
+    defaultAuthor: "Matt Yglesias",
+    kind: "newsletter",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "aspi-the-strategist",
+    name: "ASPI The Strategist",
+    domain: "aspistrategist.org.au",
+    feedUrl: "https://www.aspistrategist.org.au/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "responsible-statecraft",
+    name: "Responsible Statecraft",
+    domain: "responsiblestatecraft.org",
+    feedUrl: "https://responsiblestatecraft.org/feed/",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "drop-site-news",
+    name: "Drop Site News",
+    domain: "dropsitenews.com",
+    feedUrl: "https://www.dropsitenews.com/feed",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "foreign-affairs",
+    name: "Foreign Affairs",
+    domain: "foreignaffairs.com",
+    feedUrl: "https://www.foreignaffairs.com/rss.xml",
+    topics: ["world", "politics", "society"],
+    kind: "publisher",
+    qualityWeight: 0.91,
+    typicalReadMinutes: 9,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-marginalian",
+    name: "The Marginalian",
+    domain: "themarginalian.org",
+    feedUrl: "https://www.themarginalian.org/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Maria Popova",
+    kind: "author",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-pudding",
+    name: "The Pudding",
+    domain: "pudding.cool",
+    feedUrl: "https://pudding.cool/rss.xml",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "public-domain-review",
+    name: "Public Domain Review",
+    domain: "publicdomainreview.org",
+    feedUrl: "https://publicdomainreview.org/rss.xml",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "experimental-history",
+    name: "Experimental History",
+    domain: "experimental-history.com",
+    feedUrl: "https://www.experimental-history.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Adam Mastroianni",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-honest-broker",
+    name: "The Honest Broker",
+    domain: "honest-broker.com",
+    feedUrl: "https://www.honest-broker.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Ted Gioia",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "africa-is-a-country",
+    name: "Africa Is a Country",
+    domain: "africasacountry.com",
+    feedUrl: "https://africasacountry.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "guernica",
+    name: "Guernica",
+    domain: "guernicamag.com",
+    feedUrl: "https://www.guernicamag.com/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "noahpinion",
+    name: "Noahpinion",
+    domain: "noahpinion.blog",
+    feedUrl: "https://www.noahpinion.blog/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Noah Smith",
+    kind: "author",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-diff",
+    name: "The Diff",
+    domain: "thediff.co",
+    feedUrl: "https://www.thediff.co/archive/rss/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Byrne Hobart",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "chartbook",
+    name: "Chartbook",
+    domain: "adamtooze.substack.com",
+    feedUrl: "https://adamtooze.substack.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Adam Tooze",
+    kind: "author",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-browser",
+    name: "The Browser",
+    domain: "thebrowser.com",
+    feedUrl: "https://thebrowser.com/free/rss/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-convivial-society",
+    name: "The Convivial Society",
+    domain: "theconvivialsociety.substack.com",
+    feedUrl: "https://theconvivialsociety.substack.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "L. M. Sacasas",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-american-scholar",
+    name: "The American Scholar",
+    domain: "theamericanscholar.org",
+    feedUrl: "https://theamericanscholar.org/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "vittles",
+    name: "Vittles",
+    domain: "vittlesmagazine.com",
+    feedUrl: "https://www.vittlesmagazine.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "eurozine",
+    name: "Eurozine",
+    domain: "eurozine.com",
+    feedUrl: "https://www.eurozine.com/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "mada-masr",
+    name: "Mada Masr",
+    domain: "madamasr.com",
+    feedUrl: "https://www.madamasr.com/en/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "sinocism",
+    name: "Sinocism",
+    domain: "sinocism.com",
+    feedUrl: "https://sinocism.com/feed",
+    topics: ["classic-longform", "culture", "philosophy"],
+    defaultAuthor: "Bill Bishop",
+    kind: "newsletter",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "harper-s-magazine",
+    name: "Harper's Magazine",
+    domain: "harpers.org",
+    feedUrl: "https://harpers.org/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "palladium-magazine",
+    name: "Palladium Magazine",
+    domain: "palladiummag.com",
+    feedUrl: "https://www.palladiummag.com/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-point-magazine",
+    name: "The Point Magazine",
+    domain: "thepointmag.com",
+    feedUrl: "https://thepointmag.com/feed/",
+    topics: ["classic-longform", "culture", "philosophy"],
+    kind: "publisher",
+    qualityWeight: 0.93,
+    typicalReadMinutes: 12,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "irrational-exuberance",
+    name: "Irrational Exuberance (Will Larson)",
+    domain: "lethain.com",
+    feedUrl: "https://lethain.com/feeds/",
+    topics: ["engineering", "tech", "craft"],
+    defaultAuthor: "Will Larson",
+    kind: "author",
+    qualityWeight: 0.86,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "nikita-prokopov",
+    name: "Nikita Prokopov (tonsky)",
+    domain: "tonsky.me",
+    feedUrl: "https://tonsky.me/atom.xml",
+    topics: ["engineering", "tech", "craft"],
+    defaultAuthor: "Nikita Prokopov",
+    kind: "author",
+    qualityWeight: 0.86,
+    typicalReadMinutes: 8,
+    adapter: "rss",
+    sourceCategory: "independent_blog",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "kff-health-news",
+    name: "KFF Health News",
+    domain: "kffhealthnews.org",
+    feedUrl: "https://kffhealthnews.org/feed/",
+    topics: ["health", "science", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-conversation-2",
+    name: "The Conversation (Health)",
+    domain: "theconversation.com",
+    feedUrl: "https://theconversation.com/global/health/articles.atom",
+    topics: ["health", "science", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "science-based-medicine",
+    name: "Science-Based Medicine",
+    domain: "sciencebasedmedicine.org",
+    feedUrl: "https://sciencebasedmedicine.org/feed/",
+    topics: ["health", "science", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 7,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "pbs-news-politics",
+    name: "PBS News Politics",
+    domain: "pbs.org",
+    feedUrl: "https://www.pbs.org/newshour/feeds/rss/politics",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "meduza",
+    name: "Meduza",
+    domain: "meduza.io",
+    feedUrl: "https://meduza.io/rss/en/all",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "hong-kong-free-press",
+    name: "Hong Kong Free Press",
+    domain: "hongkongfp.com",
+    feedUrl: "https://hongkongfp.com/feed/",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-kyiv-independent",
+    name: "The Kyiv Independent",
+    domain: "kyivindependent.com",
+    feedUrl: "https://kyivindependent.com/news-archive/rss/",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "the-moscow-times",
+    name: "The Moscow Times",
+    domain: "themoscowtimes.com",
+    feedUrl: "https://www.themoscowtimes.com/rss/news",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "rfe-rl",
+    name: "RFE/RL",
+    domain: "rferl.org",
+    feedUrl: "https://www.rferl.org/rss/",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "deutsche-welle",
+    name: "Deutsche Welle",
+    domain: "dw.com",
+    feedUrl: "https://rss.dw.com/rdf/rss-en-all",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "mail-guardian",
+    name: "Mail & Guardian",
+    domain: "mg.co.za",
+    feedUrl: "https://mg.co.za/rss/",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  {
+    slug: "semafor",
+    name: "Semafor",
+    domain: "semafor.com",
+    feedUrl: "https://www.semafor.com/rss.xml",
+    topics: ["news", "world", "society"],
+    kind: "publisher",
+    qualityWeight: 0.87,
+    typicalReadMinutes: 5,
+    adapter: "rss",
+    sourceCategory: "traditional_media",
+    isActive: true,
+    dailyCandidateBudget: 10,
+    validationProvenance: "feedsbar_signal500_ccby40_live_validated_2026-12-10",
+  },
+  ...PUBLISHER_FEEDS,
+  ...PUBLICATION_INDEXES,
+];
+
+// Lifecycle is exact-feed data from the current directory, not a domain
+// blacklist. A publisher advisory is information, never an admission gate.
+export const CURATED_DISCOVER_SOURCES: readonly DiscoverSourceDef[] = sourceDirectory.map(source =>
+  source.domain === "wired.com"
+    ? { ...source, advisoryNote: "WIRED availability varies by article; some links require a subscription." }
+    : source);
+
+
+const STOPWORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "that",
+  "with",
+  "from",
+  "this",
+  "into",
+  "about",
+  "what",
+  "when",
+  "where",
+  "which",
+  "while",
+  "their",
+  "there",
+  "these",
+  "those",
+  "have",
+  "has",
+  "had",
+  "will",
+  "would",
+  "could",
+  "should",
+  "your",
+  "our",
+  "they",
+  "them",
+  "been",
+  "being",
+  "more",
+  "most",
+  "very",
+  "just",
+  "than",
+  "then",
+  "also",
+  "only",
+  "over",
+  "under",
+  "after",
+  "before",
+  "how",
+  "why",
+  "who",
+  "are",
+  "was",
+  "were",
+  "not",
+  "but",
+  "you",
+  "all",
+  "can",
+  "new",
+  "one",
+  "two",
+  "out",
+  "now",
+]);
+
+const TOPIC_SYNONYMS: Record<string, string> = {
+  ai: "ai",
+  "artificial intelligence": "ai",
+  "machine learning": "ai",
+  llm: "ai",
+  llms: "ai",
+  tech: "tech",
+  technology: "tech",
+  computing: "tech",
+  software: "engineering",
+  "software-engineering": "engineering",
+  "health-life": "health",
+  engineering: "engineering",
+  programming: "engineering",
+  systems: "engineering",
+  science: "science",
+  physics: "science",
+  biology: "science",
+  math: "science",
+  mathematics: "science",
+  philosophy: "philosophy",
+  ethics: "philosophy",
+  economics: "economics",
+  economy: "economics",
+  finance: "finance",
+  business: "business",
+  startups: "business",
+  startup: "business",
+  culture: "culture",
+  arts: "culture",
+  literature: "culture",
+  psychology: "psychology",
+  mind: "psychology",
+  society: "society",
+  politics: "politics",
+  ...Object.fromEntries(Object.keys(JEV_DISCOVER_TOPIC_CRITERIA).map(id => [id, id])),
+  history: "history",
+};
+
+// In-memory isolate cache for sub-5ms warm reads (plain data only — NEVER store Promises at module scope in CF Workers)
+let inMemoryCatalog: { snapshot: DiscoverCatalogSnapshot; loadedAt: number } | null = null;
+
+export function resetDiscoverCacheForTests(): void {
+  inMemoryCatalog = null;
+}
+
+export function slugify(input: string): string {
+  return (
+    input
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 64) || "unknown"
+  );
+}
+
+export function stableArticleId(canonicalUrl: string): string {
+  // Deterministic 32-bit FNV-1a hex pairs -> UUID-shaped stable ID for client/Django compatibility
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < canonicalUrl.length; i++) {
+    const c = canonicalUrl.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c + i;
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  const hex1 = (h1 >>> 0).toString(16).padStart(8, "0");
+  const hex2 = (h2 >>> 0).toString(16).padStart(8, "0");
+  const hex3 = ((h1 ^ h2) >>> 0).toString(16).padStart(8, "0");
+  const hex4 = ((Math.imul(h1, 31) ^ h2) >>> 0).toString(16).padStart(8, "0");
+  const full = `${hex1}${hex2}${hex3}${hex4}`;
+  return `${full.slice(0, 8)}-${full.slice(8, 12)}-4${full.slice(13, 16)}-8${full.slice(17, 20)}-${full.slice(20, 32)}`;
+}
+
+type DiscoverApiCardPayload = Record<string, unknown> & {
+  canonical_url?: unknown;
+  url?: unknown;
+};
+
+type DiscoverApiSectionPayload = Record<string, unknown> & {
+  section_key?: unknown;
+  slug?: unknown;
+  cards?: unknown;
+  items?: unknown;
+};
+
+export function stabilizeDiscoverCardIdentity<T extends DiscoverApiCardPayload>(card: T): T {
+  const canonicalUrl =
+    typeof card.canonical_url === "string" && card.canonical_url.trim()
+      ? card.canonical_url.trim()
+      : typeof card.url === "string"
+        ? card.url.trim()
+        : "";
+  if (!canonicalUrl) return { ...card };
+  // Edge cards have always used this deterministic URL-derived UUID-shaped ID. PostgreSQL rows use
+  // database UUIDs internally, but client dismissals and cross-surface dedupe must remain stable when
+  // the same canonical article is served by either the R2 snapshot or PostgreSQL BM25 recall.
+  const stableId = stableArticleId(canonicalUrl);
+  return {
+    ...card,
+    id: stableId,
+    article_id: stableId,
+    catalog_item_id: stableId,
+  };
+}
+
+function normalizeBackendDiscoverSection(section: DiscoverApiSectionPayload): DiscoverApiSectionPayload {
+  const rawCards = Array.isArray(section.cards)
+    ? section.cards
+    : Array.isArray(section.items)
+      ? section.items
+      : [];
+  const cards = rawCards
+    .filter((card): card is DiscoverApiCardPayload => Boolean(card) && typeof card === "object" && !Array.isArray(card))
+    .map((card) => stabilizeDiscoverCardIdentity(card));
+  const key =
+    typeof section.section_key === "string" && section.section_key
+      ? section.section_key
+      : typeof section.slug === "string"
+        ? section.slug
+        : "";
+  return {
+    ...section,
+    section_key: key,
+    slug: key,
+    cards,
+    items: cards,
+  };
+}
+
+export function normalizeBackendDiscoverSectionPayload<T extends Record<string, unknown>>(payload: T, eligible: ReadingFilter = () => true): T {
+  const rawCards = Array.isArray(payload.cards)
+    ? payload.cards
+    : Array.isArray(payload.items)
+      ? payload.items
+      : [];
+  const cards = rawCards
+    .filter((card): card is DiscoverApiCardPayload => Boolean(card) && typeof card === "object" && !Array.isArray(card))
+    .filter(eligible)
+    .map((card) => stabilizeDiscoverCardIdentity(card));
+  return {
+    ...payload,
+    cards,
+    items: cards,
+  };
+}
+
+function canonicalUrlFromApiCard(card: DiscoverApiCardPayload): string {
+  if (typeof card.canonical_url === "string") return card.canonical_url;
+  if (typeof card.url === "string") return card.url;
+  return "";
+}
+
+export function mergeBackendPersonalizedDiscoverFeed<T extends Record<string, unknown>>(
+  edgePayload: T,
+  backendPayload: Record<string, unknown>,
+  eligible: ReadingFilter = () => true,
+  limitPerSection = 8
+): T {
+  const edgeSections = Array.isArray(edgePayload.sections)
+    ? (edgePayload.sections as DiscoverApiSectionPayload[])
+    : [];
+  const backendSections = Array.isArray(backendPayload.sections)
+    ? (backendPayload.sections as DiscoverApiSectionPayload[])
+    : [];
+  const backendByKey = new Map<string, DiscoverApiSectionPayload>();
+  for (const rawSection of backendSections) {
+    const section = normalizeBackendDiscoverSection(normalizeBackendDiscoverSectionPayload(rawSection, eligible));
+    const key = typeof section.section_key === "string" ? section.section_key : "";
+    const cards = Array.isArray(section.cards) ? section.cards : [];
+    if (key && cards.length > 0) {
+      backendByKey.set(key, section);
+    }
+  }
+
+  const backendDismissedCanonicalUrls = new Set<string>();
+  if (Array.isArray(backendPayload.dismissed_article_urls)) {
+    for (const rawUrl of backendPayload.dismissed_article_urls) {
+      if (typeof rawUrl !== "string") continue;
+      const canonical = canonicalizeUrl(rawUrl) || rawUrl.trim();
+      if (canonical) backendDismissedCanonicalUrls.add(canonical);
+    }
+  }
+  const used = new Set<string>();
+  const mergedSections: DiscoverApiSectionPayload[] = [];
+  // Consume every shelf through ONE canonical, suppression-aware path. Candidate order
+  // is authoritative, but an exhausted personalized list never authorizes repetition.
+  const take = (raw: unknown[], cap = Number.MAX_SAFE_INTEGER, perDomain = Number.MAX_SAFE_INTEGER) => {
+    const result: DiscoverApiCardPayload[] = [];
+    const counts = new Map<string, number>();
+    for (const value of raw) {
+      if (result.length === cap) break;
+      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      const card = value as DiscoverApiCardPayload;
+      const key = canonicalizeUrl(canonicalUrlFromApiCard(card));
+      if (!key || used.has(key) || backendDismissedCanonicalUrls.has(key)) continue;
+      const domain = String(card.source_domain || new URL(key).hostname).trim().toLowerCase();
+      const count = counts.get(domain) ?? 0;
+      if (count >= perDomain) continue;
+      counts.set(domain, count + 1);
+      used.add(key);
+      result.push(card);
+    }
+    return result;
+  };
+
+  for (const edgeSection of edgeSections) {
+    const key = String(edgeSection.section_key || edgeSection.slug || "");
+    const local = Array.isArray(edgeSection.cards) ? edgeSection.cards : [];
+    const remote = key === "for_you" ? backendByKey.get(key) : undefined;
+    const personal = Array.isArray(remote?.cards) ? remote.cards : [];
+    const cards = remote
+      ? take([...personal, ...local], limitPerSection, PUBLISHER_DIVERSITY_CAP)
+      : take(local);
+    if (cards.length > 0) {
+      mergedSections.push({
+        ...edgeSection, cards, items: cards,
+        ...(remote ? { has_more: Boolean(remote.has_more) } : {}),
+      });
+    }
+    if (key !== "for_you") continue;
+    const related = backendByKey.get("because_you_read");
+    if (related && Array.isArray(related.cards)) {
+      const cards = take(related.cards, limitPerSection, PUBLISHER_DIVERSITY_CAP);
+      if (cards.length > 0) mergedSections.push({ ...related, cards, items: cards });
+    }
+  }
+
+  return {
+    ...edgePayload,
+    ...(typeof backendPayload.personalization_state === "string"
+      ? { personalization_state: backendPayload.personalization_state }
+      : {}),
+    sections: mergedSections,
+    ranking_engine: "postgres_bm25_sql_hybrid",
+  };
+}
+
+function stripHtmlTags(raw: string): string {
+  const decoded = decodeHtmlEntities(raw);
+  return decoded
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extractImageUrl(block: string, htmlBodies: string[]): string | null {
+  interface ImageCandidate {
+    url: string;
+    score: number;
+    declaredWidth: number | null;
+    declaredHeight: number | null;
+  }
+  const candidates: ImageCandidate[] = [];
+
+  const pushTag = (rawTag: string, rawUrl: string | undefined, priorityBonus: number) => {
+    if (!rawUrl) return;
+    const normalized = normalizeCoverImageUrl(rawUrl);
+    if (!normalized) return;
+    const wAttr = /\bwidth\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const hAttr = /\bheight\s*=\s*["']?(\d{1,5})["']?/i.exec(rawTag);
+    const declaredWidth = wAttr ? Number.parseInt(wAttr[1], 10) : null;
+    const declaredHeight = hAttr ? Number.parseInt(hAttr[1], 10) : null;
+    // Guardian i.guim.co.uk URLs are normalized to width=1200 even when the RSS attribute says width="140"
+    const isUpgradedGuardian = /^https:\/\/i\.guim\.co\.uk\/img\/media\//i.test(normalized);
+    const effectiveW = isUpgradedGuardian ? 1200 : declaredWidth;
+    const effectiveH = isUpgradedGuardian ? null : declaredHeight;
+
+    if (isLowResOrRejectedCoverUrl(normalized, effectiveW, effectiveH)) {
+      return;
+    }
+    const urlHints = parseUrlDimensionHints(normalized);
+    const widthRank = Math.min(2400, effectiveW ?? urlHints.width ?? 640);
+    candidates.push({
+      url: normalized,
+      score: widthRank + priorityBonus,
+      declaredWidth: effectiveW,
+      declaredHeight: effectiveH,
+    });
+  };
+
+  const mediaTagRegex = /<(?:media:content|media:thumbnail|enclosure)\b[^>]*>/gi;
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = mediaTagRegex.exec(block)) !== null) {
+    const tag = tagMatch[0];
+    if (/^<enclosure\b/i.test(tag) && !/\btype\s*=\s*["']image\//i.test(tag)) {
+      continue;
+    }
+    const urlMatch = /\burl\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (urlMatch?.[1]) {
+      const bonus = /^<media:content\b/i.test(tag) ? 200 : 120;
+      pushTag(tag, urlMatch[1], bonus);
+    }
+  }
+
+  for (const rawHtml of htmlBodies) {
+    if (!rawHtml) continue;
+    const decoded = decodeHtmlEntities(rawHtml);
+    const imgTagRegex = /<img\b[^>]*>/gi;
+    let m: RegExpExecArray | null;
+    while ((m = imgTagRegex.exec(decoded)) !== null) {
+      const tag = m[0];
+      const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(tag);
+      if (srcMatch?.[1]) {
+        pushTag(tag, srcMatch[1], 0);
+      }
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0].url;
+}
+
+export function hasQualifiedDiscoverCover(item: DiscoverCatalogArticle): boolean {
+  const normalized = normalizeCoverImageUrl(item.cover_image_url);
+  if (!normalized) return false;
+  if (isLowResOrRejectedCoverUrl(normalized, item.cover_image_width, item.cover_image_height)) {
+    return false;
+  }
+  return true;
+}
+
+function escapeRegExpLiteral(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function extractCuratedTargetFromHtml(rawDesc: string, aggregatorHost: string): {
+  targetUrl: string | null;
+  publisherName: string | null;
+  cleanSummary: string | null;
+} {
+  if (!rawDesc) return { targetUrl: null, publisherName: null, cleanSummary: null };
+  const decoded = decodeHtmlEntities(rawDesc);
+  const aggregatorHostRe = new RegExp(`//(?:www\\.)?${escapeRegExpLiteral(aggregatorHost)}\\b`, "i");
+
+  // 1. Techmeme/Mediagazer canonical headline anchor: <SPAN ...><B><A HREF="https://...">Headline</A></B></SPAN>
+  const headlineMatch = /<span\b[^>]*>\s*<b\b[^>]*>\s*<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/i.exec(decoded);
+  let targetUrl: string | null = null;
+  if (headlineMatch?.[1]) {
+    const candidate = decodeHtmlEntities(headlineMatch[1]).trim();
+    if (/^https?:\/\//i.test(candidate) && !aggregatorHostRe.test(candidate)) {
+      targetUrl = candidate;
+    }
+  }
+
+  // 2. Fallback: first external non-techmeme link with a real article path (skip publisher homepage root links)
+  if (!targetUrl) {
+    const anchorRegex = /<a\b[^>]*\bhref\s*=\s*["']([^"']+)["'][^>]*>/gi;
+    let m: RegExpExecArray | null;
+    let rootFallback: string | null = null;
+    while ((m = anchorRegex.exec(decoded)) !== null) {
+      const candidate = decodeHtmlEntities(m[1]).trim();
+      if (!/^https?:\/\//i.test(candidate)) continue;
+      if (aggregatorHostRe.test(candidate)) continue;
+      try {
+        const parsed = new URL(candidate);
+        if (parsed.pathname && parsed.pathname !== "/" && parsed.pathname.length > 2) {
+          targetUrl = candidate;
+          break;
+        }
+        if (!rootFallback) rootFallback = candidate;
+      } catch {
+        continue;
+      }
+    }
+    if (!targetUrl) targetUrl = rootFallback;
+  }
+
+  // 3. Extract clean excerpt after the em-dash separator (omitting the duplicated "Author / Publisher: Headline —" prefix)
+  let cleanSummary: string | null = null;
+  const plainDesc = stripHtmlTags(rawDesc);
+  const dashIdx = plainDesc.indexOf("—");
+  if (dashIdx >= 0 && dashIdx < plainDesc.length - 20) {
+    const afterDash = plainDesc.slice(dashIdx + 1).trim();
+    if (afterDash.length >= 20) {
+      cleanSummary = afterDash;
+    }
+  }
+
+  // 4. Optional publisher name before the first colon in Techmeme's lead line (e.g. "Alexander Martin / The Record:")
+  let publisherName: string | null = null;
+  const leadMatch = aggregatorHost === "longreads.com" ? null : /^([^:]{2,90}):/.exec(plainDesc);
+  if (leadMatch?.[1]) {
+    const parts = leadMatch[1].split("/").map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      publisherName = parts[parts.length - 1];
+    } else if (parts.length === 1) {
+      publisherName = parts[0];
+    }
+  }
+
+  return { targetUrl, publisherName, cleanSummary };
+}
+
+function parseTechmemeTitleAttribution(rawTitle: string): {
+  cleanTitle: string;
+  authorName: string | null;
+  publisherName: string | null;
+} {
+  // Techmeme titles end with "(Author/Publisher)" or "(Publisher)"
+  const m = /^(.*?)\s*\(([^()]{2,80})\)\s*$/.exec(rawTitle.trim());
+  if (!m) return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  const cleanTitle = m[1].trim();
+  const paren = m[2].trim();
+  if (cleanTitle.length < 12) {
+    return { cleanTitle: rawTitle.trim(), authorName: null, publisherName: null };
+  }
+  const slashParts = paren.split("/").map((p) => p.trim()).filter(Boolean);
+  if (slashParts.length >= 2) {
+    return {
+      cleanTitle,
+      authorName: slashParts[0],
+      publisherName: slashParts[slashParts.length - 1],
+    };
+  }
+  return { cleanTitle, authorName: null, publisherName: paren };
+}
+
+function normalizeTopics(sourceTopics: string[], rawCategories: string[]): string[] {
+  const set = new Set<string>();
+  for (const t of sourceTopics) {
+    const mapped = TOPIC_SYNONYMS[t.toLowerCase()] || t.toLowerCase();
+    if (mapped) set.add(mapped);
+  }
+  for (const cat of rawCategories) {
+    const clean = cat.toLowerCase().trim();
+    if (!clean || clean.length > 40) continue;
+    const mapped = TOPIC_SYNONYMS[clean];
+    if (mapped) {
+      set.add(mapped);
+    }
+  }
+  return Array.from(set).slice(0, 5);
+}
+
+function parseIsoDate(raw: string): string | null {
+  const cleaned = stripHtmlTags(raw);
+  if (!cleaned) return null;
+  const parsed = new Date(cleaned);
+  if (Number.isNaN(parsed.getTime())) return null;
+  const year = parsed.getUTCFullYear();
+  if (year < 1995 || year > 2100) return null;
+  return parsed.toISOString();
+}
+
+export function parseApplePodcastsTopEpisodesJson(
+  payload: unknown,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString()
+): DiscoverCatalogArticle[] {
+  const root = payload as {
+    feed?: {
+      results?: Array<{
+        id?: string;
+        name?: string;
+        artistName?: string;
+        kind?: string;
+        url?: string;
+        artworkUrl100?: string;
+        releaseDate?: string;
+        genres?: Array<{ name?: string }>;
+      }>;
+    };
+  };
+  const results = Array.isArray(root?.feed?.results) ? root.feed.results : [];
+  const items: DiscoverCatalogArticle[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const ep of results.slice(0, resolveDiscoverSourceItemBudget(source))) {
+    // Strictly episode-level entries only (never confuse Top Shows with Top Episodes)
+    if (ep.kind && ep.kind !== "podcast-episodes") continue;
+    const title = stripHtmlTags(ep.name || "");
+    const canonicalUrl = canonicalizeUrl(ep.url || "");
+    if (!title || !canonicalUrl) continue;
+    const guid = ep.id ? `apple-episode:${ep.id}` : canonicalUrl;
+    if (seenKeys.has(guid)) continue;
+    seenKeys.add(guid);
+
+    const authorName = stripHtmlTags(ep.artistName || "") || source.name;
+    const genreNames = (ep.genres || []).map((g) => g.name || "").filter(Boolean);
+    const topics = normalizeTopics(source.topics, genreNames);
+    const artwork = ep.artworkUrl100 ? ep.artworkUrl100.replace("100x100bb", "600x600bb") : null;
+
+    items.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "", // Original episode description fetched only when legally available; never LLM-generated
+      author_name: authorName,
+      author_slug: slugify(authorName),
+      source_slug: source.slug,
+      source_name: authorName,
+      source_domain: "podcasts.apple.com",
+      cover_image_url: artwork,
+      detected_language: "en",
+      topics,
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: 0,
+      published_at: parseIsoDate(ep.releaseDate || ""),
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "podcast_episode",
+      rights_state: "metadata_only",
+      external_guid: guid,
+      audio_enclosure_url: null,
+      duration_seconds: null,
+    });
+  }
+  return items;
+}
+
+/**
+ * Detect meaningless RSS `<description>` placeholders (such as Substack's `"..."` or Lobsters' `"Comments"`)
+ * so ingestion falls back to `<content:encoded>` instead of masking body prose from both readers and Jev.
+ */
+export function isPlaceholderRssDescription(rawText: string): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) return true;
+  if (/^[\s.…·•\-–—_]+$/.test(trimmed)) return true;
+  const alnumCount = (trimmed.match(/[a-z0-9\u4e00-\u9fff]/gi) || []).length;
+  if (alnumCount < 3) return true;
+  if (
+    trimmed.length <= 24 &&
+    /^(?:comments?|read\s+more|continue\s+reading|view\s+(?:post|article|comments)|subscribe|link|permalink)$/i.test(
+      trimmed
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export type NonEssayDiscoverReason =
+  | "community_open_thread"
+  | "classifieds_or_job_board"
+  | "housekeeping_or_meta_notice"
+  | "link_roundup_or_stub";
+
+const NON_ESSAY_COMMUNITY_TITLE_PATTERNS: readonly RegExp[] = [
+  // Open Threads / Hidden Open Threads / Subscriber Open Threads (never matches "Open-Source" or "Pulling the Thread")
+  /\b(?:(?:hidden|subscriber(?:-only)?|paid|weekly|monthly|daily|weekend|visible|general|casual|friday|sunday|monday|saturday|midweek)\s+)*open\s+thread\b/i,
+  // Recurring community discussion / chat / mailbag / check-in threads
+  /^(?:weekly|monthly|daily|weekend|friday|sunday|saturday|subscriber(?:-only)?|reader|community|general)\s+(?:discussion(?:\s+thread)?|thread|chat(?:\s+thread)?|check-?in|hangout|q&a|qa|mailbag|roundtable)(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bdiscussion\s+thread\b/i,
+  /^(?:thread\s*#\d+|weekly\s+thread|monthly\s+thread|reader\s+thread|subscriber\s+chat|office\s+hours(?:\s*(?:#?\d+|[:–—-].*))?)$/i,
+  // AMAs (avoids false positives like "The AMA's Role in Medical Licensing")
+  /\b(?:ask\s+me\s+anything|subscriber\s+ama|ama\s+thread|monthly\s+ama|weekly\s+ama|live\s+ama|reader\s+ama)\b/i,
+  /^ama(?:\s*[:–—#]|\s+with\b|\s+thread\b)/i,
+  /\bama\s+#?\d+\b/i,
+  // Hacker News / Lobsters pure discussion self-posts
+  /^(?:ask\s+hn|tell\s+hn|ask\s+lobsters)\s*:/i,
+];
+
+const NON_ESSAY_COMMUNITY_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:hidden-)?(?:subscriber-)?open-thread(?:-\d+)?(?:\/|$)/i,
+  /\/(?:weekly-discussion|monthly-discussion|subscriber-chat|ama-thread)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_COMMUNITY_BODY_PATTERNS: readonly RegExp[] = [
+  /\bthis\s+is\s+the\s+(?:(?:weekly|monthly|daily|subscriber|hidden|visible)\s+)*open\s+thread\b/i,
+  /\bpost\s+about\s+anything\s+you\s+want\b/i,
+  /\bask\s+random\s+questions\b/i,
+  /\b(?:drop|leave|post|put|share)\s+your\s+(?:questions|thoughts|links|recommendations)\s+in\s+the\s+comments\b/i,
+  /\buse\s+the\s+comments\s+(?:below\s+)?to\s+(?:discuss|chat|ask|post)\b/i,
+  /\bwelcome\s+to\s+(?:this\s+week'?s|our\s+weekly|our\s+monthly|the)\s+(?:open\s+thread|discussion\s+thread|subscriber\s+chat|ama)\b/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:acx\s+|weekly\s+|monthly\s+|subscriber\s+|community\s+)?classifieds(?:\s*(?:#?\d+|[:–—-].*))?$/i,
+  /\bclassifieds\s+(?:thread|board|post)\b/i,
+  /^(?:job\s+board|jobs?\s+thread|who\s+is\s+hiring|who'?s\s+hiring|we'?re\s+hiring|hiring\s+thread)\b/i,
+  /\b(?:assistant|associate|full)?\s*professor\s+of\s+[\w\s]{2,40}\s+advertisement\b/i,
+  /\b(?:job|hiring|position)\s+(?:advertisement|posting|opening|announcement)\s*$/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_URL_PATTERNS: readonly RegExp[] = [
+  /\/(?:p\/)?(?:classifieds|job-board|who-is-hiring)(?:[-/]\d+)?(?:\/|$)/i,
+];
+
+const NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS: readonly RegExp[] = [
+  /^(?:one|two|three|several|\d+)\s+tenure-track\s+slots?,\s+here\s+is\s+the\s+ad\b/i,
+];
+
+const NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:housekeeping|site\s+housekeeping|newsletter\s+housekeeping|meta\s*:|admin\s+note|subscriber\s+(?:announcement|update|notice|housekeeping|survey|poll))\b/i,
+  /^(?:vote\s+in\s+the\s+\d{4}\b|suggest\s+questions\s+for\s+the\s+\d{4}\b|call\s+for\s+(?:submissions|entries|questions|proposals)\b|meetup\s+announcement\b|\d{4}\s+(?:spring|fall|summer|winter)\s+meetups?\s+everywhere\b)/i,
+  /^(?:highlights\s+from\s+the\s+comments|best\s+comments\s+of\s+the\s+week)\b/i,
+];
+
+const NON_ESSAY_STUB_TITLE_PATTERNS: readonly RegExp[] = [
+  /^(?:(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|weekly|monthly|daily|weekend|morning|evening)\s+)?(?:assorted\s+links|interesting\s+links|weekly\s+links|sunday\s+links|friday\s+links|link\s*post|link\s+roundup|links\s+for\s+[a-z]+\s+\d{4}|links\s+#?\d+)\b/i,
+  /^reading\s+list\s+\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?$/i,
+  /^links\s+(?:for|of)\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\b/i,
+  // Bare package semver release tags (e.g. "datasette-llm 0.3a0", "datasette 1.0a48")
+  /^[a-z0-9][a-z0-9._-]{1,40}\s+v?\d+\.\d+(?:\.\d+)?(?:[ab]|rc|alpha|beta|dev)?\d*$/i,
+];
+
+const NON_ESSAY_PAYWALL_TEASER_PATTERNS: readonly RegExp[] = [
+  /^(?:this\s+post\s+is\s+(?:for\s+)?paid\s+subscribers\s+only|to\s+read\s+the\s+rest\s+of\s+this\s+post,\s+subscribe)\b/i,
+];
+
+/**
+ * Layer 1 deterministic pre-filter for comment-dependent threads, classifieds, housekeeping notices,
+ * link roundups, bare release stubs, and article-typed audio stubs.
+ * Designed for high precision: never rejects legitimate essays containing words like "open-source",
+ * "thread", "classified", or "AMA" in normal prose.
+ */
+export function classifyNonEssayDiscoverReason(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): NonEssayDiscoverReason | null {
+  const title = (candidate.title || "").trim();
+  const url = (candidate.canonical_url || "").trim();
+  const summary = (candidate.summary || "").trim();
+  const bodyLead = (candidate.body_text || "").trim().slice(0, 800);
+  const textSample = bodyLead.length >= summary.length ? bodyLead : summary;
+
+  if (
+    NON_ESSAY_COMMUNITY_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_COMMUNITY_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_COMMUNITY_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "community_open_thread";
+  }
+
+  if (
+    NON_ESSAY_CLASSIFIEDS_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (url && NON_ESSAY_CLASSIFIEDS_URL_PATTERNS.some((re) => re.test(url))) ||
+    (textSample && NON_ESSAY_CLASSIFIEDS_BODY_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "classifieds_or_job_board";
+  }
+
+  if (NON_ESSAY_HOUSEKEEPING_TITLE_PATTERNS.some((re) => re.test(title))) {
+    return "housekeeping_or_meta_notice";
+  }
+
+  if (
+    NON_ESSAY_STUB_TITLE_PATTERNS.some((re) => re.test(title)) ||
+    (textSample && NON_ESSAY_PAYWALL_TEASER_PATTERNS.some((re) => re.test(textSample)))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  // Guardian Long Read publishes duplicate audio-only stubs (`/news/audio/...` titled "... – podcast")
+  // alongside the real text long-read essay; drop those article-typed audio stubs while keeping real podcast_episode entries.
+  if (
+    candidate.content_kind !== "podcast_episode" &&
+    ((url && /\/news\/audio\//i.test(url)) || /\s+[–—-]\s+podcast\s*$/i.test(title))
+  ) {
+    return "link_roundup_or_stub";
+  }
+
+  return null;
+}
+
+export function isNonEssayDiscoverCandidate(candidate: {
+  title: string;
+  summary?: string | null;
+  canonical_url?: string | null;
+  body_text?: string | null;
+  content_kind?: string | null;
+}): boolean {
+  return classifyNonEssayDiscoverReason(candidate) !== null;
+}
+
+export function parseRssOrAtomFeed(
+  xml: string,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString()
+): DiscoverCatalogArticle[] {
+  return feedArticles(readSourceFeed(xml, source), source, nowIso);
+}
+
+// Private publisher intake receives the same ordinary bounded selection;
+// the metadata walk is a different consumer, not extra paid work.
+export function observePublisherFeed(xml: string, source: DiscoverSourceDef, nowIso: string) {
+  const observation = observeFeed(xml, source.feedUrl, resolveDiscoverSourceItemBudget(source) * 2);
+  if (!observation) return null;
+  return { sample: feedArticles(observation.preview, source, nowIso), metadata: observation.metadata };
+}
+
+function readSourceFeed(xml: string, source: DiscoverSourceDef) {
+  if (!xml || xml.length < 40) return null;
+  return parseCanonicalFeed(xml, source.feedUrl || "https://" + source.domain + "/feed", {
+    maxEntries: resolveDiscoverSourceItemBudget(source) * 2,
+    includeGenerator: true,
+  });
+}
+
+function feedArticles(canonical: CanonicalFeedDocument | null, source: DiscoverSourceDef, nowIso: string, complete = false) {
+  if (!canonical) return [];
+  const sourceItemBudget = complete ? canonical.entries.length : resolveDiscoverSourceItemBudget(source);
+  const results: DiscoverCatalogArticle[] = [];
+  const seenUrls = new Set<string>();
+
+  for (const entry of canonical.entries) {
+    if (results.length >= sourceItemBudget) break;
+
+    let title = entry.title;
+    if (!title || title.length < 4) continue;
+
+    let rawLink = entry.url;
+    const rawDesc = entry.summary_html || entry.summary_text || "";
+    const rawContent = entry.content_html || entry.content_text || "";
+
+    // Aggregator unwrapping: Techmeme/Mediagazer RSS links point to curator permalinks, and
+    // Longreads editor picks often wrap the original publisher URL inside the curated story body.
+    // Resolve the real destination before identity, domain, metadata completion, and dedup.
+    let resolvedSourceName = source.name;
+    let techmemeAuthor: string | null = null;
+    let techmemeCleanSummary: string | null = null;
+    let usedCuratedUnwrap = false;
+    let rawLinkHost = "";
+    try {
+      rawLinkHost = new URL(rawLink).hostname.replace(/^www\./, "").toLowerCase();
+    } catch {
+      rawLinkHost = "";
+    }
+    const curatedAggregatorHost = [source.domain, rawLinkHost].find((host) =>
+      ["techmeme.com", "mediagazer.com", "longreads.com"].includes(host)
+    );
+    if (curatedAggregatorHost) {
+      const unwrapped = extractCuratedTargetFromHtml(`${rawContent}\n${rawDesc}`, curatedAggregatorHost);
+      if (unwrapped.targetUrl) {
+        rawLink = unwrapped.targetUrl;
+        usedCuratedUnwrap = true;
+        techmemeCleanSummary = curatedAggregatorHost === "longreads.com" ? null : unwrapped.cleanSummary;
+        const attr = parseTechmemeTitleAttribution(title);
+        title = attr.cleanTitle;
+        techmemeAuthor = attr.authorName;
+        let targetPublisherHost: string | null = null;
+        try {
+          targetPublisherHost = new URL(unwrapped.targetUrl).hostname.replace(/^www\./, "").toLowerCase();
+        } catch {
+          targetPublisherHost = null;
+        }
+        resolvedSourceName = attr.publisherName || unwrapped.publisherName || targetPublisherHost || source.name;
+      } else if (curatedAggregatorHost === "techmeme.com" || curatedAggregatorHost === "mediagazer.com") {
+        continue;
+      }
+    }
+
+    const canonicalUrl = canonicalizeUrl(rawLink);
+    if (!canonicalUrl || seenUrls.has(canonicalUrl)) continue;
+    if (source.validationProvenance === PUBLISHER_FEED_AUDIT &&
+        !acceptPublisherEntry(canonicalUrl, source.domain, entry.published_at, nowIso)) continue;
+    seenUrls.add(canonicalUrl);
+
+    const contentText = entry.content_text || stripHtmlTags(rawContent);
+    const descText = entry.summary_text || stripHtmlTags(rawDesc);
+    const usableDesc = isPlaceholderRssDescription(descText) ? "" : descText;
+    const primaryText = contentText.length >= usableDesc.length ? contentText : usableDesc;
+
+    let summary = techmemeCleanSummary || usableDesc || contentText;
+    if (summary.length > 260) {
+      summary = `${summary.slice(0, 257).replace(/\s+\S*$/, "").trimEnd()}...`;
+    }
+
+    if (
+      isNonEssayDiscoverCandidate({
+        title,
+        summary,
+        canonical_url: canonicalUrl,
+        body_text: primaryText,
+        content_kind: "article",
+      })
+    ) {
+      continue;
+    }
+
+    const wordsInFeed = primaryText ? primaryText.split(/\s+/).filter(Boolean).length : 0;
+    const hasFullContentBody = contentText.length >= 120 && contentText.length > usableDesc.length;
+    const readingTimeMinutes =
+      wordsInFeed >= 220
+        ? Math.max(2, Math.min(45, Math.round(wordsInFeed / 225)))
+        : hasFullContentBody && wordsInFeed >= 20
+          ? Math.max(1, Math.round(wordsInFeed / 225))
+          : source.typicalReadMinutes;
+    const wordCount =
+      wordsInFeed >= 220 || (hasFullContentBody && wordsInFeed >= 20)
+        ? wordsInFeed
+        : readingTimeMinutes * 225;
+
+    const authorName =
+      techmemeAuthor ||
+      (!usedCuratedUnwrap ? entry.primary_author : "") ||
+      (resolvedSourceName !== source.name ? resolvedSourceName : "") ||
+      source.defaultAuthor ||
+      source.name;
+
+    const topics = normalizeTopics(source.topics, entry.categories);
+    const normalizedCover = entry.cover_image_url ? normalizeCoverImageUrl(entry.cover_image_url) : null;
+    const htmlCheckedCover = extractImageUrl("", [rawContent, rawDesc]);
+    const coverImageUrl =
+      normalizedCover &&
+      !isLowResOrRejectedCoverUrl(normalizedCover, null, null) &&
+      (!rawDesc.includes(entry.cover_image_url || "\u0000") || htmlCheckedCover !== null)
+        ? normalizedCover
+        : htmlCheckedCover;
+
+    let resolvedDomain = source.domain;
+    if (source.isLinkAggregator) {
+      try {
+        const host = new URL(canonicalUrl).hostname.replace(/^www\./, "").toLowerCase();
+        if (host) resolvedDomain = host;
+      } catch {
+        // Keep fallback source.domain
+      }
+    }
+
+    results.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      ...(rawLink === canonicalUrl + "/" && firstPartyArticle(canonicalUrl, source.domain)
+        ? { feed_trailing_slash: true } : {}),
+      title,
+      summary,
+      author_name: authorName,
+      author_slug: slugify(authorName),
+      source_slug: source.slug,
+      source_name: resolvedSourceName,
+      source_domain: resolvedDomain,
+      cover_image_url: coverImageUrl,
+      detected_language: "en",
+      topics,
+      reading_time_minutes: readingTimeMinutes,
+      word_count: wordCount,
+      published_at: usedCuratedUnwrap ? null : entry.published_at,
+      curation_at: usedCuratedUnwrap ? entry.published_at : null,
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "article",
+      rights_state: "metadata_only",
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Parse XWorkMind overseas bookmarks ranking page (Next.js SSR + RSC payload) into up to 100
+ * X Article catalog candidates. Uses honest `published_at: null` and empty `summary: ""`.
+ * Full text extraction on read uses free FxTwitter (`api.fxtwitter.com`).
+ */
+export function parseXWorkMindRankingsHtml(
+  rawHtml: string,
+  source: DiscoverSourceDef,
+  nowIso: string = new Date().toISOString(),
+  maxItems: number = 100
+): DiscoverCatalogArticle[] {
+  if (!rawHtml || rawHtml.length < 200) return [];
+  const unescaped = rawHtml.replace(/\\"/g, '"');
+
+  const pairs: Array<{ handle: string; statusId: string }> = [];
+  const seenStatusIds = new Set<string>();
+  const urlRe = /https:\/\/x\.com\/([A-Za-z0-9_]{1,40})\/status\/(\d{10,25})/g;
+  let m: RegExpExecArray | null;
+  while ((m = urlRe.exec(unescaped)) !== null) {
+    const handle = m[1];
+    const statusId = m[2];
+    if (seenStatusIds.has(statusId)) continue;
+    seenStatusIds.add(statusId);
+    pairs.push({ handle, statusId });
+    if (pairs.length >= maxItems) break;
+  }
+  if (pairs.length === 0) return [];
+
+  const titleById = new Map<string, string>();
+  // Pass 1: SSR HTML cards (top 12)
+  const htmlTitleRe =
+    /<a[^>]*title="([^"]{3,300})"[^>]*href="\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"/g;
+  while ((m = htmlTitleRe.exec(rawHtml)) !== null) {
+    const title = decodeHtmlEntities(m[1]).trim();
+    const sid = m[2];
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+  // Pass 2: Next.js RSC chunks (all 100 entries)
+  const rscTitleRe =
+    /"href":"\/en\/rankings\/articles\/[^/]+\/(\d{10,25})"[^}]{0,240}?"title":"([^"]{3,300})"/g;
+  while ((m = rscTitleRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    const title = decodeHtmlEntities(m[2]).replace(/\$\$/g, "$").trim();
+    if (!titleById.has(sid) && !/^(View summary|Open this|Rank )/i.test(title)) {
+      titleById.set(sid, title);
+    }
+  }
+
+  const bookmarksById = new Map<string, number>();
+  const bmRe = /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,900}?Bookmarks ([0-9,]+)/g;
+  while ((m = bmRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!bookmarksById.has(sid)) {
+      const parsed = Number.parseInt(m[2].replace(/,/g, ""), 10);
+      if (Number.isFinite(parsed)) bookmarksById.set(sid, parsed);
+    }
+  }
+
+  const coverById = new Map<string, string>();
+  const coverRe =
+    /\/en\/rankings\/articles\/[^/]+\/(\d{10,25})[\s\S]{0,800}?(https:\/\/pbs\.twimg\.com\/media\/[^"&\\\s]+)/g;
+  while ((m = coverRe.exec(unescaped)) !== null) {
+    const sid = m[1];
+    if (!coverById.has(sid)) {
+      coverById.set(sid, m[2]);
+    }
+  }
+
+  const results: DiscoverCatalogArticle[] = [];
+  for (const { handle, statusId } of pairs) {
+    const canonicalUrl = `https://x.com/${handle}/status/${statusId}`;
+    const title = titleById.get(statusId) || `X Article by @${handle}`;
+    const bookmarks = bookmarksById.get(statusId) ?? null;
+    const coverImageUrl = normalizeCoverImageUrl(coverById.get(statusId) ?? null);
+
+    results.push({
+      id: stableArticleId(canonicalUrl),
+      canonical_url: canonicalUrl,
+      title,
+      summary: "",
+      author_name: `@${handle}`,
+      author_slug: slugify(handle),
+      source_slug: source.slug,
+      source_name: source.name,
+      source_domain: "x.com",
+      cover_image_url: coverImageUrl,
+      detected_language: "en",
+      topics: [...source.topics],
+      reading_time_minutes: source.typicalReadMinutes,
+      word_count: source.typicalReadMinutes * 225,
+      published_at: null,
+      discovered_at: nowIso,
+      quality_weight: source.qualityWeight,
+      content_kind: "x_article",
+      rights_state: "metadata_only",
+      external_guid: `x:${statusId}`,
+      external_bookmarks: bookmarks,
+    });
+  }
+  return results;
+}
+
+interface SourceConditionalState {
+  // A mutable human-readable slug is not sufficient to scope a validator.
+  sourceDigest?: string;
+  // Private, one-way binding to the enrolled source's custody and scope.
+  publisherBinding?: string;
+  platformChecked?: boolean;
+  etag?: string;
+  lastModified?: string;
+  lastRunDate?: string;
+}
+
+function dailyRunMarkerKey(runDateUtc: string): string {
+  return `discover/daily-run/v1/${runDateUtc}.json`;
+}
+
+export async function isDailyDiscoverRunDue(
+  env: DiscoverEnv,
+  runDateUtc: string = new Date().toISOString().slice(0, 10)
+): Promise<boolean> {
+  if (!env.CONTENT_BUCKET) return true;
+  return (await env.CONTENT_BUCKET.get(dailyRunMarkerKey(runDateUtc))) === null;
+}
+
+interface HnStoryLike {
+  id?: number;
+  objectID?: string;
+  title?: string;
+  url?: string;
+  by?: string;
+  author?: string;
+  score?: number;
+  points?: number;
+  time?: number;
+  created_at_i?: number;
+}
+
+function buildCuratedLinkItem(
+  story: HnStoryLike,
+  source: DiscoverSourceDef,
+  nowIso: string
+): DiscoverCatalogArticle | null {
+  if (!story.url || !story.title) return null;
+  const canonical = canonicalizeUrl(story.url);
+  if (!canonical) return null;
+  let domain = source.domain;
+  try {
+    domain = new URL(canonical).hostname.replace(/^www\./, "").toLowerCase();
+  } catch {
+    // fallback to source domain
+  }
+  const cleanTitle = stripHtmlTags(story.title);
+  if (
+    isNonEssayDiscoverCandidate({
+      title: cleanTitle,
+      canonical_url: canonical,
+      content_kind: "article",
+    })
+  ) {
+    return null;
+  }
+  // HN's `by`/`author` is only the submitting community member, not the linked article's
+  // publisher byline. Leave authorship unknown rather than fabricating a byline; asynchronous
+  // origin metadata completion owns truthful author recovery.
+  const unixSeconds = typeof story.time === "number" ? story.time : typeof story.created_at_i === "number" ? story.created_at_i : null;
+  const storyId = story.id ?? (story.objectID ? Number.parseInt(story.objectID, 10) : null);
+  return {
+    id: stableArticleId(canonical),
+    canonical_url: canonical,
+    title: cleanTitle,
+    summary: "",
+    author_name: "",
+    author_slug: "",
+    source_slug: source.slug,
+    source_name: source.name,
+    source_domain: domain,
+    cover_image_url: null,
+    detected_language: "en",
+    topics: [...source.topics],
+    reading_time_minutes: source.typicalReadMinutes,
+    word_count: source.typicalReadMinutes * 225,
+    // HN's `time`/`created_at_i` is the submission/observation time, not the linked article's
+    // original publication date. Keep it as curation evidence and let #9 metadata completion fill
+    // the honest publisher date asynchronously.
+    published_at: null,
+    curation_at: unixSeconds ? new Date(unixSeconds * 1000).toISOString() : null,
+    discovered_at: nowIso,
+    quality_weight: source.qualityWeight,
+    content_kind: "article",
+    rights_state: "metadata_only",
+    external_guid: storyId ? `hn:${storyId}` : null,
+    external_bookmarks: typeof story.points === "number" ? story.points : typeof story.score === "number" ? story.score : null,
+  };
+}
+
+async function fetchHackerNewsTopSource(
+  source: DiscoverSourceDef,
+  nowIso: string
+): Promise<{ source: DiscoverSourceDef; items: DiscoverCatalogArticle[]; ok: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
+    }
+    const ids = (await resp.json()) as number[];
+    if (!Array.isArray(ids) || ids.length === 0) return { source, items: [], ok: false };
+    const topIds = ids.slice(0, resolveDiscoverSourceItemBudget(source));
+    const stories = await Promise.all(
+      topIds.map(async (id) => {
+        try {
+          const itemResp = await fetchWithoutCleartextRedirects(
+            `https://hacker-news.firebaseio.com/v0/item/${id}.json`,
+            { signal: AbortSignal.timeout(3_500), headers: { "User-Agent": DISCOVER_READER_USER_AGENT } }
+          );
+          if (!itemResp.ok) return null;
+          return (await itemResp.json()) as HnStoryLike;
+        } catch {
+          return null;
+        }
+      })
+    );
+    const items = stories
+      .map((story) => (story ? buildCuratedLinkItem(story, source, nowIso) : null))
+      .filter((item): item is DiscoverCatalogArticle => Boolean(item));
+    return { source, items, ok: items.length > 0 };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchHackerNewsAlgoliaSource(
+  source: DiscoverSourceDef,
+  nowIso: string
+): Promise<{ source: DiscoverSourceDef; items: DiscoverCatalogArticle[]; ok: boolean }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FEED_FETCH_TIMEOUT_MS);
+  try {
+    const resp = await fetchWithoutCleartextRedirects(source.feedUrl, {
+      method: "GET",
+      signal: controller.signal,
+      headers: { "User-Agent": DISCOVER_READER_USER_AGENT, Accept: "application/json" },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false };
+    }
+    const payload = (await resp.json()) as { hits?: HnStoryLike[] };
+    const hits = Array.isArray(payload.hits) ? payload.hits : [];
+    const items = hits
+      .slice(0, resolveDiscoverSourceItemBudget(source))
+      .map((hit) => buildCuratedLinkItem(hit, source, nowIso))
+      .filter((item): item is DiscoverCatalogArticle => Boolean(item));
+    return { source, items, ok: items.length > 0 };
+  } catch {
+    return { source, items: [], ok: false };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchSingleFeed(
+  source: DiscoverSourceDef,
+  nowIso: string,
+  prevState?: SourceConditionalState,
+  observer?: PublisherObserver,
+  runDate?: string,
+  completeRss = false,
+): Promise<{
+  source: DiscoverSourceDef;
+  items: DiscoverCatalogArticle[];
+  ok: boolean;
+  failure?: string;
+  rssOnlyOrigins?: string[];
+  publisherOwned?: true;
+  publisherBinding?: string;
+  notModified?: boolean;
+  etag?: string;
+  lastModified?: string;
+}> {
+  if (source.isActive === false) {
+    return { source, items: [], ok: false };
+  }
+  if (source.adapter === "publication_index") {
+    const result = await readPublicationLinks(source, nowIso, resolveDiscoverSourceItemBudget(source), DISCOVER_READER_USER_AGENT);
+    const items = new Map<string, DiscoverCatalogArticle>();
+    for (const link of result.links) {
+      const item = buildCuratedLinkItem({
+        title: link.title, url: link.url, time: Date.parse(link.observed) / 1000,
+      }, source, nowIso);
+      if (item) items.set(item.canonical_url, { ...item, summary: link.summary || "" });
+    }
+    return { source, items: [...items.values()], ok: items.size > 0, failure: result.failure ?? "no_eligible_items" };
+  }
+  if (source.adapter === "hn_api") {
+    return fetchHackerNewsTopSource(source, nowIso);
+  }
+  if (source.adapter === "hn_algolia") {
+    return fetchHackerNewsAlgoliaSource(source, nowIso);
+  }
+
+  const controller = new AbortController();
+  const timeoutMs =
+    source.validationProvenance === PUBLISHER_FEED_AUDIT ? 12_000 :
+    source.adapter === "xworkmind_ranking" ? 10_000 : FEED_FETCH_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let checkCustody = !!(observer && runDate);
+  try {
+    const headers: Record<string, string> = {
+      "User-Agent": source.adapter === "xworkmind_ranking" ? BROWSER_USER_AGENT : DISCOVER_READER_USER_AGENT,
+      Accept:
+        source.adapter === "apple_podcasts_episodes"
+          ? "application/json"
+          : source.adapter === "xworkmind_ranking"
+            ? "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+            : "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5",
+    };
+    if (prevState && prevState.sourceDigest !== sourceStateDigest(source)) prevState = undefined;
+    const intake = observer && runDate ? await observer(source, runDate) : null;
+    checkCustody = !!intake;
+    if (intake?.kind === "resume") return { source, items: [], ok: false, publisherOwned: true, failure: "publisher_intake_pending" };
+    if (intake?.kind === "poll") {
+      // Never mix legacy validators with a metadata-coverage receipt.
+      prevState = {
+        platformChecked: true,
+        etag: intake.headers.get("If-None-Match") ?? undefined,
+        lastModified: intake.headers.get("If-Modified-Since") ?? undefined,
+      };
+    }
+    // A legacy ETag alone says nothing about this channel's platform.
+    const useValidators = source.adapter !== "xworkmind_ranking" &&
+      (source.adapter === "apple_podcasts_episodes" || prevState?.platformChecked);
+    if (useValidators && prevState?.etag) {
+      headers["If-None-Match"] = prevState.etag;
+    }
+    if (useValidators && prevState?.lastModified) {
+      headers["If-Modified-Since"] = prevState.lastModified;
+    }
+
+    const { response: resp, finalUrl } = await fetchFeedResponse(source.feedUrl, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers,
+    });
+    if (intake?.kind === "poll") {
+      try {
+        const observed = await intake.accept(resp, finalUrl);
+        if (observed.kind === "feed_only") return {
+          source, items: [], ok: false, publisherOwned: true, rssOnlyOrigins: [source.domain], failure: "publisher_feed_only",
+        };
+        if (observed.kind === "unchanged") return { source, items: [], ok: true, publisherOwned: true, publisherBinding: intake.binding, notModified: true };
+        return { source, items: observed.items, ok: true, publisherOwned: true, publisherBinding: intake.binding };
+      } finally {
+        if (!resp.bodyUsed) await resp.body?.cancel().catch(() => {});
+      }
+    }
+    if (resp.status === 304) {
+      await resp.body?.cancel().catch(() => {});
+      if (!headers["If-None-Match"] && !headers["If-Modified-Since"]) {
+        return { source, items: [], ok: false, failure: "feed_validator_unbound" };
+      }
+      return {
+        source,
+        items: [],
+        ok: true,
+        notModified: true,
+        etag: resp.headers.get("etag") || prevState?.etag,
+        lastModified: resp.headers.get("last-modified") || prevState?.lastModified,
+      };
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return { source, items: [], ok: false, failure: `http_${resp.status}` };
+    }
+    const etag = resp.headers.get("etag") || undefined;
+    const lastModified = resp.headers.get("last-modified") || undefined;
+
+    if (source.adapter === "apple_podcasts_episodes") {
+      const json = await resp.json();
+      const items = parseApplePodcastsTopEpisodesJson(json, source, nowIso);
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
+    if (source.adapter === "xworkmind_ranking") {
+      const html = await resp.text();
+      const items = parseXWorkMindRankingsHtml(html, source, nowIso, resolveDiscoverSourceItemBudget(source));
+      return { source, items, ok: items.length > 0, etag, lastModified };
+    }
+
+    const envelope = completeRss ? await readFeedEnvelope(resp, { timeoutMs }) : null;
+    if (envelope?.clipped) return { source, items: [], ok: false, failure: "partial_feed" };
+    const xml = envelope?.text ?? await readFeedText(resp, { timeoutMs });
+    const channel = completeRss
+      ? parseCompleteCanonicalFeed(xml, source.feedUrl)
+      : readSourceFeed(xml, source);
+    const items = feedArticles(channel, source, nowIso, completeRss);
+    // Trust channel identity even if every entry is filtered out. Never
+    // promote a third-party URL found in the body to a platform record.
+    const origins = substackChannel(channel?.generator, source.feedUrl, finalUrl) && !source.isLinkAggregator
+      ? [source.domain, publisherHost(finalUrl)] : [];
+    return { source, items, ok: items.length > 0, etag, lastModified, rssOnlyOrigins: origins,
+      failure: items.length ? undefined : "no_eligible_items" };
+  } catch {
+    return { source, items: [], ok: false, ...(checkCustody ? { publisherOwned: true as const } : {}),
+      failure: controller.signal.aborted ? "timeout" : "fetch_or_parse_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export { directoryFeedKey as normalizeDiscoverDirectoryFeedKey } from "./article-identity";
+
+export function sourceStateDigest(source: DiscoverSourceDef): string {
+  return readingDigest(JSON.stringify([directoryFeedKey(source.feedUrl), source.domain, source.adapter ?? "rss"]));
+}
+
+function discoverDirectoryAdapter(raw: string | undefined): DiscoverSourceAdapter {
+  return raw === "hn_api" || raw === "hn_algolia" || raw === "apple_podcasts_episodes" || raw === "xworkmind_ranking" ? raw : "rss";
+}
+
+function discoverDirectoryCategory(raw: string | undefined): DiscoverSourceDef["sourceCategory"] {
+  return raw === "x_articles" ||
+    raw === "substack" ||
+    raw === "medium" ||
+    raw === "cross_media_curated" ||
+    raw === "traditional_media" ||
+    raw === "independent_blog" ||
+    raw === "tech_community" ||
+    raw === "podcast_episodes"
+    ? raw
+    : undefined;
+}
+
+/**
+ * PostgreSQL is the runtime source-directory authority: its rows add/retire operator-controlled
+ * sources and carry lifecycle state. The embedded list remains only a cold-start/offline fallback
+ * and supplies transport metadata PostgreSQL does not model yet (quality weight/read minutes).
+ */
+export function mergeDiscoverSourceDirectories(
+  fallbackSources: readonly DiscoverSourceDef[],
+  postgresSources: readonly DiscoverCatalogSourceDirectoryEntry[]
+): DiscoverSourceDef[] {
+  const merged = new Map<string, DiscoverSourceDef>();
+  const guarded = new Set<string>();
+  const distinct = new Map<string, Set<string>>();
+  // Legacy folded names can deny unsafe fallback adoption, never establish
+  // a positive match. Distinct operator-approved endpoints remain distinct.
+  for (const row of postgresSources) {
+    const key = directoryFeedKey(row.feed_url);
+    if (!key) continue;
+    const fold = key.toLowerCase();
+    const aliases = distinct.get(fold) ?? new Set<string>();
+    aliases.add(key);
+    distinct.set(fold, aliases);
+  }
+  for (const source of fallbackSources) {
+    const key = directoryFeedKey(source.feedUrl);
+    if (!key) continue;
+    const fold = key.toLowerCase();
+    const peers = distinct.get(fold);
+    if (source.isActive === false || source.blockerNote || source.isLinkAggregator ||
+        source.adapter === "publication_index" || source.sourceCategory === "substack") guarded.add(fold);
+    if (peers && !peers.has(key)) continue;
+    merged.set(key, merged.get(key)?.isActive === false ? { ...source, isActive: false } : source);
+  }
+  for (const row of postgresSources) {
+    const key = directoryFeedKey(row.feed_url);
+    if (!key) continue;
+    const fallback = merged.get(key);
+    const fold = key.toLowerCase();
+    const split = (distinct.get(fold)?.size ?? 0) > 1;
+    const granted = row.is_active === true && row.is_withdrawn === false &&
+      (fallback != null || !guarded.has(fold)) && fallback?.isActive !== false;
+    // The database represents public indexes as curated lists. Keep their pinned
+    // endpoint and parser when applying operator withdrawal and budget settings.
+    if (fallback?.adapter === "publication_index") {
+      merged.set(key, {
+        ...fallback,
+        isActive: granted,
+        dailyCandidateBudget: Math.min(fallback.dailyCandidateBudget ?? 10, row.daily_candidate_budget || 10),
+      });
+      continue;
+    }
+    merged.set(key, {
+      // Colliding slugs may previously have represented their sibling feed.
+      // Do not inherit legacy validators or old articles across that boundary.
+      slug: fallback?.slug || (split ? row.slug + "-" + readingDigest(key).slice(0, 16) : row.slug),
+      name: row.name || fallback?.name || row.slug,
+      domain: (row.domain || fallback?.domain || "").trim().toLowerCase(),
+      feedUrl: row.feed_url,
+      topics: Array.isArray(row.topics) && row.topics.length > 0 ? row.topics : fallback?.topics || [],
+      defaultAuthor: row.default_author || fallback?.defaultAuthor,
+      kind: row.kind || fallback?.kind || "publisher",
+      qualityWeight: fallback?.qualityWeight ?? row.quality_weight ?? 0.85,
+      typicalReadMinutes: fallback?.typicalReadMinutes ?? row.typical_read_minutes ?? 10,
+      adapter: discoverDirectoryAdapter(row.adapter || fallback?.adapter),
+      sourceCategory: fallback?.sourceCategory === "substack" || rssOnly(row.domain) || rssOnly(row.feed_url)
+        ? "substack" : discoverDirectoryCategory(row.source_category) || fallback?.sourceCategory,
+      // PostgreSQL lifecycle can pause or retire a source, but it must not reactivate an embedded
+      // source that failed validation. Reactivating a blocked fallback requires refreshing the
+      // validated source contract, not merely mirroring an Edge-created database row.
+      isActive: granted,
+      isLinkAggregator: fallback?.isLinkAggregator,
+      dailyCandidateBudget: row.daily_candidate_budget || fallback?.dailyCandidateBudget,
+      validationProvenance: fallback?.validationProvenance,
+      termsUrl: fallback?.termsUrl,
+      blockerNote: fallback?.blockerNote,
+      advisoryNote: fallback?.advisoryNote,
+    });
+  }
+  return Array.from(merged.values()).filter((source) => source.feedUrl && source.domain);
+}
+
+export async function assessCatalogBatch(env: DiscoverEnv, boundedCandidates: DiscoverCatalogArticle[]) {
+    let jevEnrichedCount = 0;
+    let jevBatchRequestCount = 0;
+    let jevInputTokens = 0;
+    let jevOutputTokens = 0;
+    let jevEstimatedCostUsd = 0;
+    let jevLastError: string | null = null;
+    assertDiscoverCandidateBudget(boundedCandidates.length);
+    assertDiscoverProviderAllowed(DISCOVER_CONTRACT.soleDefaultPaidSku, {
+      allowJevPaid: true,
+    });
+    const preloadedLedger = await readJevBudgetLedger(env);
+    const batchResult = await classifyDiscoverArticleBatchWithJev(
+      env,
+      boundedCandidates.map((item) => ({
+        title: item.title,
+        summary: item.summary,
+        source_name: item.source_name,
+        source_domain: item.source_domain,
+        content_kind: item.content_kind,
+      })),
+      {
+        batchSize: DEFAULT_JEV_ARTICLE_BATCH_SIZE,
+        concurrency: DEFAULT_JEV_BATCH_CONCURRENCY,
+        preloadedLedger,
+        skipBudgetWrite: true,
+      }
+    );
+
+    jevBatchRequestCount = batchResult.requestCount;
+    jevLastError = batchResult.lastError;
+    jevInputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.input_tokens, 0);
+    jevOutputTokens = batchResult.batchUsages.reduce((sum, usage) => sum + usage.output_tokens, 0);
+    jevEstimatedCostUsd = estimateJevCostUsd(jevInputTokens);
+    for (let idx = 0; idx < boundedCandidates.length; idx += 1) {
+      const item = boundedCandidates[idx];
+      const decision = batchResult.decisions[idx];
+      if (!decision?.ok || decision.triageAction === "unassessed") {
+        continue;
+      }
+      jevEnrichedCount += 1;
+      item.jev_assessed = true;
+      item.jev_intel_version = decision.intelVersion;
+      item.jev_content_format = decision.contentFormat;
+      item.jev_standalone_prob = decision.standaloneProbability ?? null;
+      item.jev_timeliness_type = decision.timelinessType ?? null;
+      item.jev_assessed_at = new Date().toISOString();
+      item.jev_composite_score = decision.compositeScore ?? null;
+      item.jev_triage_action = decision.triageAction;
+      item.jev_evidence_level = decision.evidenceLevel ?? null;
+      item.jev_evidence_hash = decision.evidenceHash ?? null;
+      item.jev_answers = decision.answers ?? null;
+      item.jev_primary_topic = decision.primaryTopic ?? null;
+      item.jev_secondary_topics = decision.secondaryTopics;
+      item.jev_input_tokens = decision.inputTokens;
+      item.jev_output_tokens = decision.outputTokens;
+      item.jev_estimated_cost_usd = decision.estimatedCostUsd;
+      item.jev_request_correlation_id = decision.requestCorrelationId ?? null;
+      item.jev_model_id = decision.modelId ?? null;
+      if (decision.primaryTopic) {
+        const mergedTopics = [
+          decision.primaryTopic,
+          ...decision.secondaryTopics,
+          ...item.topics,
+        ];
+        item.topics = Array.from(new Set(mergedTopics)).slice(0, 5);
+      }
+    }
+
+    if (batchResult.batchUsages.length > 0) {
+      await recordJevUsageBatch(env, batchResult.batchUsages);
+    }
+    return { jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError };
+}
+
+export function isRecentAssessment(item: DiscoverCatalogArticle) {
+  const age = Date.now() - Date.parse(item.jev_assessed_at || "");
+  return age >= 0 && age < 7 * 86400_000;
+}
+
+export async function refreshDiscoverCatalog(
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  sources: readonly DiscoverSourceDef[] = CURATED_DISCOVER_SOURCES,
+  options?: { dailyRunDate?: string; force?: boolean; enrichCovers?: boolean; isolated?: boolean; publisherFeedsOnly?: boolean; indexedOnly?: boolean; retrySlugs?: ReadonlySet<string>; observer?: PublisherObserver }
+): Promise<DiscoverCatalogSnapshot> {
+  const startedAt = Date.now();
+    const nowIso = new Date().toISOString();
+    const runDateUtc = options?.dailyRunDate || nowIso.slice(0, 10);
+
+    // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
+    // retain previous valid metadata instead of dropping items or escalating to paid providers.
+    let priorItems: DiscoverCatalogArticle[] = [];
+    let sourceStates: Record<string, SourceConditionalState> = {};
+    if (env.CONTENT_BUCKET) {
+      try {
+        const prevObj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
+        if (prevObj) {
+          const prevSnap = (await prevObj.json()) as DiscoverCatalogSnapshot;
+          if (Array.isArray(prevSnap?.items)) {
+            priorItems = prevSnap.items;
+          }
+        }
+      } catch {
+        // Ignore prior catalog read error
+      }
+      try {
+        const stObj = await env.CONTENT_BUCKET.get(SOURCE_STATE_R2_KEY);
+        if (stObj && !options?.isolated) {
+          sourceStates = (await stObj.json()) as Record<string, SourceConditionalState>;
+        }
+      } catch {
+        sourceStates = {};
+      }
+    }
+
+    const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
+    const shouldReadPostgresDirectory = sources === CURATED_DISCOVER_SOURCES;
+    const requiresDirectoryAuthority = (env.DISCOVER_AUTOMATIC_READING === "true" || options?.isolated) && shouldReadPostgresDirectory;
+    const [lifecycleStates, postgresDirectory] = await Promise.all([
+      fetchDiscoverCatalogSourceStates(env),
+      shouldReadPostgresDirectory ? fetchDiscoverCatalogSourceDirectory(env) : Promise.resolve([]),
+    ]);
+    if ((options?.isolated || requiresDirectoryAuthority) && (!lifecycleStates.size || !postgresDirectory.length)) {
+      throw new Error("free_refresh_directory_unavailable");
+    }
+    const directorySources = shouldReadPostgresDirectory
+      ? mergeDiscoverSourceDirectories(sources, postgresDirectory)
+      : sources;
+    const activeSources: DiscoverSourceDef[] = [];
+    const skippedInactiveSources: string[] = [];
+    for (const src of directorySources) {
+      if (options?.isolated && options.publisherFeedsOnly && src.validationProvenance !== PUBLISHER_FEED_AUDIT) continue;
+      if (options?.isolated && options.indexedOnly && src.validationProvenance !== INDEX_AUDIT) continue;
+      if (options?.isolated && options.retrySlugs && !options.retrySlugs.has(src.slug)) continue;
+      const lifecycle = lifecycleStates.get(directoryFeedKey(src.feedUrl));
+      const lifecycleInactive = lifecycle ? lifecycle.is_active === false || lifecycle.is_withdrawn === true : false;
+      if (src.isActive !== false && !lifecycleInactive && !discoverOwnerPaywallHeld(src.domain) && (!requiresDirectoryAuthority || !!lifecycle)) {
+        activeSources.push(src);
+      } else {
+        skippedInactiveSources.push(src.slug);
+      }
+    }
+
+    const sourceBudgetAllocations = allocateDiscoverSourceCandidateBudgets(activeSources, DISCOVER_CONTRACT.dailyCandidateMax, Math.floor(Date.parse(runDateUtc) / 86400_000) || 0);
+    const budgetedActiveSources = activeSources.map((source) => ({
+      ...source,
+      dailyCandidateBudget: sourceBudgetAllocations.get(source.slug) ?? resolveDiscoverSourceItemBudget(source),
+    }));
+    const sourcesByDomain = new Map<string, typeof budgetedActiveSources>();
+    for (const source of budgetedActiveSources) {
+      if (!source.dailyCandidateBudget) continue;
+      let domain = source.domain.toLowerCase();
+      try {
+        domain = new URL(source.feedUrl).hostname.replace(/^www\./, "").toLowerCase() || domain;
+      } catch {
+        // Keep the configured domain when the feed URL is malformed; fetchSingleFeed reports the failure.
+      }
+      const group = sourcesByDomain.get(domain) || [];
+      group.push(source);
+      sourcesByDomain.set(domain, group);
+    }
+    const domainGroups = Array.from(sourcesByDomain.values());
+    const settled: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
+    for (let waveStart = 0; waveStart < domainGroups.length; waveStart += FEED_FETCH_DOMAIN_CONCURRENCY) {
+      const wave = domainGroups.slice(waveStart, waveStart + FEED_FETCH_DOMAIN_CONCURRENCY);
+      const waveResults = await Promise.all(
+        wave.map(async (group) => {
+          const groupResults: Awaited<ReturnType<typeof fetchSingleFeed>>[] = [];
+          for (const source of group) {
+            groupResults.push(await fetchSingleFeed(source, nowIso, sourceStates[source.slug],
+              scheduled ? options?.observer : undefined, runDateUtc));
+          }
+          return groupResults;
+        })
+      );
+      for (const groupResults of waveResults) {
+        settled.push(...groupResults);
+      }
+    }
+
+    const declarations = directorySources
+      .filter(s => s.sourceCategory === "substack" || rssOnly(s.feedUrl))
+      .map(s => s.domain);
+    const observed = settled.flatMap(r => r.rssOnlyOrigins ?? []);
+    const feedOnly = await rssOnlyOrigins(options?.isolated ? undefined : env.CONTENT_BUCKET, [...declarations, ...observed]);
+
+    const byUrl = new Map<string, DiscoverCatalogArticle>();
+    // Seed with prior legitimate items from sources that returned 304 or failed transiently
+    const refreshedSourceSlugs = new Set<string>();
+    for (const res of settled) {
+      if (res.ok && !res.notModified && res.items.length > 0) {
+        refreshedSourceSlugs.add(res.source.slug);
+      }
+    }
+    const priorByUrl = new Map<string, DiscoverCatalogArticle>();
+    const currentSlugs = new Map(activeSources.map(s => [s.slug, sourceStateDigest(s)]));
+    const sampled = new Map(settled.map(res => [res.source.slug, res]));
+    for (const oldItem of priorItems) {
+      const conditional = sourceStates[oldItem.source_slug];
+      const latest = sampled.get(oldItem.source_slug);
+      // No legacy cache fallback for a changed, missing or failed enrollment.
+      // Unbound legacy metadata is usable only on an actual recurring URL
+      // or inside the existing feed-only quarantine, never on a failed poll.
+      // This is a background sample, not a publication or rights decision.
+      if (!currentSlugs.has(oldItem.source_slug) ||
+          (conditional && conditional.sourceDigest !== currentSlugs.get(oldItem.source_slug)) ||
+          (!conditional && !latest?.items.some(row => row.canonical_url === oldItem.canonical_url &&
+            row.source_domain === oldItem.source_domain) &&
+            !(scheduled && latest?.rssOnlyOrigins?.includes(oldItem.source_domain) && rssOnlyItem(oldItem, feedOnly))) ||
+          (latest?.publisherOwned && (!latest.ok || !latest.publisherBinding)) ||
+          conditional?.publisherBinding !== latest?.publisherBinding ||
+          isBlocklistedDomain(oldItem.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA) ||
+          discoverOwnerPaywallHeld(oldItem.source_domain) || discoverOwnerPaywallHeld(new URL(oldItem.canonical_url).hostname) || isNonEssayDiscoverCandidate(oldItem)) {
+        continue;
+      }
+      priorByUrl.set(oldItem.canonical_url, oldItem);
+      if (!options?.isolated && !refreshedSourceSlugs.has(oldItem.source_slug)) {
+        byUrl.set(oldItem.canonical_url, oldItem);
+      }
+    }
+
+    let syncedSources = 0;
+    const failedSources: string[] = [];
+    const failures = new Map<string, string>();
+    const nextSourceStates: Record<string, SourceConditionalState> = { ...sourceStates };
+
+    for (const res of settled) {
+      // The manifest owner is the only authority for enrolled validators.
+      // Never leave a stale legacy conditional usable after custody changes.
+      if (res.publisherOwned) delete nextSourceStates[res.source.slug];
+      if (res.ok) {
+        syncedSources += 1;
+        nextSourceStates[res.source.slug] = {
+          sourceDigest: sourceStateDigest(res.source),
+          publisherBinding: res.publisherBinding,
+          etag: res.etag,
+          lastModified: res.lastModified,
+          lastRunDate: runDateUtc,
+          platformChecked: !res.notModified || nextSourceStates[res.source.slug]?.platformChecked === true,
+        };
+      } else {
+        failedSources.push(res.source.slug);
+        failures.set(res.source.slug, res.failure ?? "unavailable");
+      }
+      for (const item of res.items) {
+        if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallHeld(new URL(item.canonical_url).hostname)) continue;
+        if (
+          isBlocklistedDomain(
+            item.canonical_url,
+            env.EXTRACTION_DOMAIN_BLOCKLIST,
+            env.EXTRACTION_BLOCKLIST_EXTRA
+          ) ||
+          isNonEssayDiscoverCandidate(item)
+        ) {
+          continue;
+        }
+        // A recurring URL can acquire a new title or a real excerpt. Reuse only
+        // when the model would see the same public evidence, including carry-over.
+        const priorAssessed = priorByUrl.get(item.canonical_url);
+        // Sparse, unscored feeds can inherit their recovered description.
+        // A revised title starts a new assessment without the old excerpt.
+        const canCarrySummary = priorAssessed && priorAssessed.source_slug === item.source_slug &&
+          priorAssessed.source_domain === item.source_domain &&
+          (!priorAssessed.jev_assessed || priorAssessed.title === item.title);
+        const summary = item.summary || (canCarrySummary ? priorAssessed.summary : item.summary);
+        const canReusePriorJev =
+          priorAssessed?.jev_assessed === true &&
+          (!scheduled || isRecentAssessment(priorAssessed)) &&
+          priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
+          priorAssessed.jev_triage_action !== "unassessed" &&
+          Boolean(priorAssessed.jev_timeliness_type) &&
+          await matchesCatalogJevEvidence({ ...item, summary }, priorAssessed);
+        const normalizedIncomingCover = normalizeCoverImageUrl(item.cover_image_url);
+        const priorCover = normalizeCoverImageUrl(priorAssessed?.cover_image_url);
+        const retainedCover =
+          normalizedIncomingCover ??
+          (priorCover && !isLowResOrRejectedCoverUrl(priorCover, priorAssessed?.cover_image_width, priorAssessed?.cover_image_height)
+            ? priorCover
+            : null);
+        const sameCoverAsPrior = Boolean(retainedCover && priorCover && retainedCover === priorCover);
+        const coverDimensions = sameCoverAsPrior
+          ? {
+              cover_image_width: priorAssessed?.cover_image_width ?? null,
+              cover_image_height: priorAssessed?.cover_image_height ?? null,
+              cover_image_aspect_ratio: priorAssessed?.cover_image_aspect_ratio ?? null,
+              cover_image_probed: priorAssessed?.cover_image_probed ?? false,
+            }
+          : {};
+        const metadataEnrichmentCarry = priorAssessed
+          ? {
+              metadata_enrichment_state: priorAssessed.metadata_enrichment_state,
+              metadata_enriched_at: priorAssessed.metadata_enriched_at,
+              metadata_completed_at: priorAssessed.metadata_completed_at,
+              metadata_next_retry_at: priorAssessed.metadata_next_retry_at ?? null,
+              metadata_failure_reason: priorAssessed.metadata_failure_reason ?? null,
+            }
+          : {};
+        // A recurring feed entry is only new discovery evidence, not authority to erase metadata
+        // recovered asynchronously from the original article. Prefer fresh feed fields when present,
+        // otherwise carry forward truthful recovered metadata alongside the enrichment state.
+        const recoveredMetadataCarry = priorAssessed
+          ? {
+              summary,
+              author_name:
+                item.author_name && item.author_name !== item.source_name
+                  ? item.author_name
+                  : priorAssessed.author_name || item.author_name,
+              published_at: item.published_at || priorAssessed.published_at,
+              curation_at: item.curation_at || priorAssessed.curation_at || null,
+              detected_language: item.detected_language || priorAssessed.detected_language,
+              reading_time_minutes: item.reading_time_minutes || priorAssessed.reading_time_minutes,
+              word_count: item.word_count || priorAssessed.word_count,
+            }
+          : {};
+        const mergedItem: DiscoverCatalogArticle = canReusePriorJev && priorAssessed
+          ? {
+              ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
+              ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
+              topics: priorAssessed.topics.length > 0 ? priorAssessed.topics : item.topics,
+              jev_assessed: true,
+              jev_intel_version: priorAssessed.jev_intel_version,
+              jev_content_format: priorAssessed.jev_content_format,
+              jev_standalone_prob: priorAssessed.jev_standalone_prob ?? null,
+              jev_timeliness_type: priorAssessed.jev_timeliness_type ?? null,
+              jev_assessed_at: priorAssessed.jev_assessed_at ?? null,
+              jev_composite_score: priorAssessed.jev_composite_score,
+              jev_triage_action: priorAssessed.jev_triage_action,
+              jev_evidence_level: priorAssessed.jev_evidence_level ?? null,
+              jev_evidence_hash: priorAssessed.jev_evidence_hash ?? null,
+              jev_answers: priorAssessed.jev_answers ?? null,
+              jev_primary_topic: priorAssessed.jev_primary_topic ?? null,
+              jev_secondary_topics: priorAssessed.jev_secondary_topics ?? null,
+              jev_input_tokens: priorAssessed.jev_input_tokens ?? null,
+              jev_output_tokens: priorAssessed.jev_output_tokens ?? null,
+              jev_estimated_cost_usd: priorAssessed.jev_estimated_cost_usd ?? null,
+              jev_request_correlation_id: priorAssessed.jev_request_correlation_id ?? null,
+              jev_model_id: priorAssessed.jev_model_id ?? null,
+            }
+          : {
+              ...item,
+              cover_image_url: retainedCover,
+              ...coverDimensions,
+              ...metadataEnrichmentCarry,
+              ...recoveredMetadataCarry,
+            };
+        mergedItem.daily_feed_key = sourceStateDigest(res.source);
+        const existing = byUrl.get(item.canonical_url);
+        if (!existing || mergedItem.quality_weight > existing.quality_weight) {
+          byUrl.set(item.canonical_url, mergedItem);
+        }
+      }
+    }
+
+    const dailyCandidateCount = settled.reduce((sum, res) => sum + res.items.length, 0);
+    const candidateBudget = assertDiscoverCandidateBudget(dailyCandidateCount);
+
+    const sortTimestamp = (item: DiscoverCatalogArticle): number =>
+      Date.parse(item.published_at || item.discovered_at || "") || 0;
+
+    const items = Array.from(byUrl.values())
+      .sort((a, b) => sortTimestamp(b) - sortTimestamp(a));
+
+    // Full-catalog TypeSafe Jev Article Intelligence v2 pass via multi-item parallel-question batching.
+    // Audits 100% of unassessed items (ZERO 24-item cap!) packing up to 10 articles per single Jev call
+    // (~75 requests in waves of 8 for a 750-item cold catalog, ~$0.026 total; daily incremental syncs only
+    // audit newly discovered URLs thanks to R2 `jev_assessed` + `jev_intel_version` persistence).
+    const jevRouteMode = resolveJevTransport(env).mode;
+    let jevEnrichedCount = 0;
+    let jevBatchRequestCount = 0;
+    let jevInputTokens = 0;
+    let jevOutputTokens = 0;
+    let jevEstimatedCostUsd = 0;
+    let jevLastError: string | null = null;
+    if (isJevConfigured(env) && items.length > 0) {
+      const nowMsForPriority = Date.now();
+      const emptyTopics = new Set<string>();
+      const needsAssessment = new Set<DiscoverCatalogArticle>();
+      for (const it of items) {
+        if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
+            it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
+            (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
+          if (scheduled) it.jev_assessed = false;
+          needsAssessment.add(it);
+        }
+      }
+      const unassessedAll = [...needsAssessment]
+        // Prioritize highest-visibility illustrated candidates in wave 1 so top Discover slots are
+        // always audited first even if an external outage or monthly budget cap stops a later wave.
+        .sort((a, b) => {
+          if (scheduled) {
+            const priority = (x: DiscoverCatalogArticle) => Number(x.content_kind === "article" &&
+              (reviewedArticle(x.canonical_url) || firstPartyArticle(x.canonical_url, x.source_domain)));
+            const priorityDiff = priority(b) - priority(a);
+            if (priorityDiff) return priorityDiff;
+          }
+          const coverDiff =
+            (hasQualifiedDiscoverCover(b) ? 1 : 0) - (hasQualifiedDiscoverCover(a) ? 1 : 0);
+          if (coverDiff !== 0) return coverDiff;
+          return (
+            scoreArticleHybrid(b, nowMsForPriority, emptyTopics, null, 14) -
+            scoreArticleHybrid(a, nowMsForPriority, emptyTopics, null, 14)
+          );
+        });
+
+      if (unassessedAll.length > 0) {
+        // Gate D / Issue #11 hard daily candidate ceiling (420-700 daily raw candidates)
+        const boundedCandidates = unassessedAll.slice(0, DISCOVER_CONTRACT.dailyCandidateMax);
+        ({ jevEnrichedCount, jevBatchRequestCount, jevInputTokens, jevOutputTokens, jevEstimatedCostUsd, jevLastError } = await assessCatalogBatch(env, boundedCandidates));
+      }
+    }
+
+    // Feed-only sources still replicate their metadata. Only schedule
+    // article-page work for recommendations that can use the result.
+    const enrichmentItems = items.filter(item => !rssOnlyItem(item, feedOnly) &&
+      (!scheduled || item.content_kind !== "article" || isAcceptedReading(item)));
+    const shouldEnrichMetadata = options?.enrichCovers === true ||
+      (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
+    const preparedMetadataTasks = shouldEnrichMetadata && enrichmentItems.length
+      ? await prepareDiscoverMetadataTasks(env, enrichmentItems.filter(i => !isIndexedDomain(i.source_domain)), runDateUtc, ctx)
+      : null;
+
+    // Publisher Brand Registry V2 proactive pre-build (ADR-0021 Path A):
+    // Immediately after Jev triage, collect unique source_domains across Discover-eligible / JEV-vetted
+    // items (`jev_triage_action !== "suppress_from_discover"`), hydrate existing R2 brand assets onto
+    // catalog items, and enqueue `kind: "publisher_brand_enrich"` for domains missing logo or chromatic color.
+    if (!options?.isolated && items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+      const vettedDomains = new Map<string, string | null>();
+      for (const it of enrichmentItems) {
+        if (it.jev_triage_action === "suppress_from_discover") continue;
+        const dom = normalizePublisherDomain(it.source_domain);
+        if (!dom) continue;
+        if (!vettedDomains.has(dom)) {
+          vettedDomains.set(dom, it.source_name?.trim() || null);
+        }
+      }
+
+      if (vettedDomains.size > 0) {
+        const domainList = Array.from(vettedDomains.keys());
+        const brandBatch = env.CONTENT_BUCKET
+          ? await lookupPublisherBrandBatch(env, domainList)
+          : new Map();
+
+        for (const it of enrichmentItems) {
+          if (it.jev_triage_action === "suppress_from_discover") continue;
+          const dom = normalizePublisherDomain(it.source_domain);
+          if (!dom) continue;
+          const brandRec = brandBatch.get(dom);
+          if (brandRec) {
+            const summary = resolvePublisherBrandSummaryForCard(brandRec, null, env);
+            it.publisher_site_name = summary.publisher_site_name;
+            it.publisher_brand_color = summary.publisher_brand_color;
+            it.publisher_dark_surface_color = summary.publisher_dark_surface_color;
+            it.publisher_logo_url = summary.publisher_logo_url;
+            it.publisher_logo_dark_url = summary.publisher_logo_dark_url;
+            it.publisher_logo_svg_url = summary.publisher_logo_svg_url;
+            it.publisher_icon_url = summary.publisher_icon_url;
+          }
+        }
+
+        if (env.IMPORT_QUEUE && isPublisherBrandEnrichmentConfigured(env)) {
+          const domainsToEnqueue = domainList.filter((dom) =>
+            !isFeedOnlyPublisher(dom) && needsPublisherBrandEnrichment(brandBatch.get(dom))
+          );
+
+          if (domainsToEnqueue.length > 0) {
+            const enqueueBrandAll = Promise.all(
+              domainsToEnqueue.map((dom) =>
+                enqueuePublisherBrandEnrichJob(
+                  env,
+                  {
+                    domain: dom,
+                    siteName: vettedDomains.get(dom) ?? null,
+                    trigger: "discover_refresh",
+                  },
+                  ctx
+                ).catch(() => {})
+              )
+            );
+            if (ctx && typeof ctx.waitUntil === "function") {
+              ctx.waitUntil(enqueueBrandAll);
+            } else {
+              await enqueueBrandAll;
+            }
+          }
+        }
+      }
+    }
+
+    // Author Registry V2 pre-enrichment during Discover refresh (metadata/avatar/bibliography only;
+    // preserves Discover V2 zero-background-translation/summary/TTS/STT/paid-search invariants).
+    if (!options?.isolated && items.length > 0 && (env.CONTENT_BUCKET || env.IMPORT_QUEUE)) {
+      const uniqueAuthorEntries: Array<{
+        mapKey: string;
+        domain: string;
+        authorName: string;
+        articleUrl: string;
+      }> = [];
+      const seenAuthorKeys = new Set<string>();
+      for (const it of enrichmentItems) {
+        if (!isEnrichableDiscoverAuthor(it.author_name, it.source_domain)) continue;
+        const dom = normalizeRegistryDomain(it.source_domain);
+        const slug = normalizeAuthorKeySlug(it.author_name);
+        if (!dom || !slug) continue;
+        const mapKey = `${dom}::${slug}`;
+        if (seenAuthorKeys.has(mapKey)) continue;
+        seenAuthorKeys.add(mapKey);
+        uniqueAuthorEntries.push({
+          mapKey,
+          domain: dom,
+          authorName: it.author_name.trim(),
+          articleUrl: it.canonical_url,
+        });
+        if (uniqueAuthorEntries.length >= 60) break;
+      }
+
+      const registryBatch = env.CONTENT_BUCKET
+        ? await lookupAuthorRegistryBatch(
+            env,
+            uniqueAuthorEntries.map((e) => ({ domain: e.domain, authorName: e.authorName }))
+          )
+        : new Map();
+
+      for (const it of enrichmentItems) {
+        const dom = normalizeRegistryDomain(it.source_domain);
+        const slug = normalizeAuthorKeySlug(it.author_name);
+        if (!dom || !slug) continue;
+        const hit = registryBatch.get(`${dom}::${slug}`);
+        if (hit?.hit && hit.record) {
+          it.author_id = hit.record.author_id;
+          it.author_avatar_url = resolvePublicAvatarUrl(hit.record, null, env);
+        }
+      }
+
+      if (env.IMPORT_QUEUE) {
+        const toEnqueue = uniqueAuthorEntries
+          .filter((entry) => {
+            if (isFeedOnlyPublisher(entry.domain)) return false;
+            const hit = registryBatch.get(entry.mapKey);
+            return (
+              !hit?.hit ||
+              hit.isStale ||
+              !hit.record?.avatar_source_url
+            );
+          })
+          .slice(0, 40);
+
+        if (toEnqueue.length > 0) {
+          const enqueueAll = Promise.all(
+            toEnqueue.map((entry) =>
+              enqueueAuthorEnrichJob(
+                env,
+                {
+                  domain: entry.domain,
+                  authorName: entry.authorName,
+                  articleUrl: entry.articleUrl,
+                  trigger: "discover_refresh",
+                },
+                ctx
+              ).catch(() => {})
+            )
+          );
+          if (ctx && typeof ctx.waitUntil === "function") {
+            ctx.waitUntil(enqueueAll);
+          } else {
+            await enqueueAll;
+          }
+        }
+      }
+    }
+
+    const jevTotalAssessedCount = items.filter(
+      (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+    ).length;
+    const xworkmindItemCount = items.filter((it) => it.source_slug === "xworkmind-overseas").length;
+    const podcastItemCount = items.filter((it) => it.content_kind === "podcast_episode").length;
+
+    const snapshot: DiscoverCatalogSnapshot = {
+      version: 1,
+      generated_at: nowIso,
+      run_completed_at: scheduled ? new Date().toISOString() : nowIso,
+      daily_run_date: runDateUtc,
+      ...(scheduled ? { collection_only: true } : {}),
+      cadence_hours: DISCOVER_CADENCE_HOURS,
+      source_count: activeSources.length,
+      synced_sources: syncedSources,
+      skipped_inactive_sources: skippedInactiveSources,
+      failed_sources: failedSources,
+      source_failures: Object.fromEntries(failures),
+      item_count: items.length,
+      daily_candidate_count: candidateBudget.candidateCount,
+      daily_candidate_within_target_band: candidateBudget.withinTargetBand,
+      xworkmind_item_count: xworkmindItemCount,
+      podcast_item_count: podcastItemCount,
+      jev_route_mode: jevRouteMode,
+      jev_enriched_count: jevEnrichedCount,
+      jev_total_assessed_count: jevTotalAssessedCount,
+      jev_batch_request_count: jevBatchRequestCount,
+      jev_input_tokens: jevInputTokens,
+      jev_output_tokens: jevOutputTokens,
+      jev_estimated_cost_usd: jevEstimatedCostUsd,
+      jev_last_error: jevLastError,
+      items,
+    };
+
+    if (options?.isolated) return snapshot;
+    if (items.length > 0) {
+      if (env.CONTENT_BUCKET) {
+        const pgSyncMessage = {
+          sync_key: `full:${runDateUtc}`,
+          run_date: runDateUtc,
+          run: discoverCatalogRunPayload(snapshot),
+        };
+        // Prepare the durable PostgreSQL outbox before publishing the serving snapshot or daily-run
+        // marker. If this write fails, the run must fail visibly instead of silently losing articles
+        // that may rotate out before the next daily crawl.
+        const preparedPgSyncPayload = isDiscoverCatalogPgSyncConfigured(env)
+          ? await prepareDiscoverCatalogPgSyncOutbox(env, pgSyncMessage, items)
+          : null;
+        if (isDiscoverCatalogPgSyncConfigured(env) && !preparedPgSyncPayload) {
+          throw new Error("discover_catalog_pg_sync_outbox_write_failed");
+        }
+
+        // Publication order is deliberate. A source validator must never point
+        // to an unpublished catalog. The completion marker is the last commit.
+        const metadata = { httpMetadata: { contentType: "application/json; charset=utf-8" } };
+        await env.CONTENT_BUCKET.put(CATALOG_R2_KEY, JSON.stringify(snapshot), metadata);
+        await env.CONTENT_BUCKET.put(SOURCE_STATE_R2_KEY, JSON.stringify(nextSourceStates), metadata);
+        if (!scheduled && env.IMPORT_QUEUE && items.some(i => reviewedArticle(i.canonical_url))) {
+          await env.IMPORT_QUEUE.send({ kind: "discover_reading" });
+        }
+        if (preparedMetadataTasks) await preparedMetadataTasks.send();
+        if (preparedPgSyncPayload) {
+          // The independent outbox reconciler republishes on a queue failure.
+          await enqueueDiscoverCatalogPgSync(env, pgSyncMessage, { preparedPayload: preparedPgSyncPayload });
+        }
+        const { items: _items, ...stats } = snapshot;
+        await env.CONTENT_BUCKET.put(dailyRunMarkerKey(runDateUtc), JSON.stringify({
+          ...stats, run_date: runDateUtc, completed_at: snapshot.run_completed_at,
+          zero_background_ai: {
+            translation_calls: 0, summary_calls: 0, tts_calls: 0, stt_calls: 0,
+            embedding_calls: 0, google_ranking_calls: 0, paid_search_calls: 0, paid_x_api_calls: 0,
+          },
+        }), metadata);
+      }
+      inMemoryCatalog = { snapshot, loadedAt: Date.now() };
+    }
+
+    capturePostHogEvent(
+      env,
+      "discover_supply_synced",
+      {
+        distinct_id: "readerpod-discover-cron",
+        daily_run_date: runDateUtc,
+        cadence_hours: DISCOVER_CADENCE_HOURS,
+        source_count: snapshot.source_count,
+        synced_sources: snapshot.synced_sources,
+        skipped_inactive_count: skippedInactiveSources.length,
+        failed_count: snapshot.failed_sources.length,
+        item_count: snapshot.item_count,
+        duration_ms: Date.now() - startedAt,
+      },
+      ctx
+    );
+
+    return snapshot;
+}
+
+type CatalogLoadMode = "default" | "pull_refresh" | "force_sync";
+
+async function loadCatalogSnapshot(
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  mode: CatalogLoadMode = "default",
+  observation?: DiscoverResponseObservation,
+): Promise<{ snapshot: DiscoverCatalogSnapshot; cacheStatus: "HIT" | "STALE" | "MISS" } | null> {
+  const now = Date.now();
+
+  if (env.DISCOVER_AUTOMATIC_READING === "true") {
+    // Never let a client cache miss or pull-to-refresh start a paid cycle.
+    const current = await publishedReading(env).catch(error => { observation?.catalogFailed(error); return null; });
+    if (!current) return null;
+    return { snapshot: current, cacheStatus: current.automated ? "HIT" : "STALE" };
+  }
+
+  if (mode === "default" && inMemoryCatalog) {
+    const age = now - inMemoryCatalog.loadedAt;
+    if (age < CATALOG_TTL_MS && inMemoryCatalog.snapshot.items.length > 0) {
+      return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "HIT" };
+    }
+  }
+
+  // On user pull-to-refresh (`refresh=1`), bypass isolate memory and reload the latest R2 snapshot
+  // (~40ms). Stale snapshots remain serve-only: interactive reads must never fan out into a full
+  // upstream catalog crawl or repeat Jev work outside the daily cron/authorized force-sync path.
+  if (mode !== "force_sync" && env.CONTENT_BUCKET) {
+    try {
+      const obj = await env.CONTENT_BUCKET.get(CATALOG_R2_KEY);
+      if (obj) {
+        const parsed = (await obj.json()) as DiscoverCatalogSnapshot;
+        if (parsed && Array.isArray(parsed.items) && parsed.items.length > 0) {
+          const generatedMs = Date.parse(parsed.generated_at) || 0;
+          inMemoryCatalog = { snapshot: parsed, loadedAt: generatedMs || now };
+          const isFresh = now - generatedMs < CATALOG_TTL_MS;
+          return { snapshot: parsed, cacheStatus: isFresh ? "HIT" : "STALE" };
+        }
+      }
+    } catch {
+      // Fall back only to an already loaded snapshot.
+    }
+  }
+
+  if (mode !== "force_sync" && inMemoryCatalog && inMemoryCatalog.snapshot.items.length > 0) {
+    return { snapshot: inMemoryCatalog.snapshot, cacheStatus: "STALE" };
+  }
+
+  if (mode !== "force_sync") return null;
+  const fresh = await refreshDiscoverCatalog(env, ctx, CURATED_DISCOVER_SOURCES, { force: true });
+  return { snapshot: fresh, cacheStatus: "MISS" };
+}
+
+function sanitizeUserId(raw: string | null | undefined): string {
+  const cleaned = (raw || "").trim();
+  if (!cleaned) return "";
+  return cleaned.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
+}
+
+function signalProfileKey(userId: string): string {
+  return `discover/signals/${userId}.json`;
+}
+
+async function loadUserSignalProfile(
+  env: DiscoverEnv,
+  userId: string
+): Promise<UserSignalProfile | null> {
+  if (!userId || !env.CONTENT_BUCKET) return null;
+  try {
+    const obj = await env.CONTENT_BUCKET.get(signalProfileKey(userId));
+    if (!obj) return null;
+    return (await obj.json()) as UserSignalProfile;
+  } catch {
+    return null;
+  }
+}
+
+export function applySignalToProfile(
+  existing: UserSignalProfile | null,
+  userId: string,
+  record: UserSignalRecord
+): UserSignalProfile {
+  const profile: UserSignalProfile = existing
+    ? {
+        ...existing,
+        saved_urls: [...(existing.saved_urls || [])],
+        dismissed_urls: [...(existing.dismissed_urls || [])],
+        topic_weights: { ...(existing.topic_weights || {}) },
+        source_weights: { ...(existing.source_weights || {}) },
+        recent_signals: [...(existing.recent_signals || [])],
+      }
+    : {
+        user_id: userId,
+        updated_at: record.recorded_at,
+        saved_urls: [],
+        dismissed_urls: [],
+        topic_weights: {},
+        source_weights: {},
+        recent_signals: [],
+      };
+
+  const deltaBySignal: Record<DiscoverSignalType, number> = {
+    open: 0.4, save: 1.2, thumbs_up: 1.5, thumbs_down: -1.4, dismiss: -1.0, undo_not_interested: 0,
+  };
+  const adjust = (weights: Record<string, number>, key: string, delta: number, min: number, max: number) => {
+    const previous = Object.hasOwn(weights, key) ? weights[key] : 0;
+    const next = Math.max(min, Math.min(max, Number((previous + delta).toFixed(2))));
+    weights[key] = next;
+    return Number((previous - next).toFixed(2));
+  };
+  const negative = record.signal === "dismiss" || record.signal === "thumbs_down";
+  const undo = record.signal === "undo_not_interested";
+  const alreadyDismissed = profile.dismissed_urls.includes(record.item_url);
+  let event: UserSignalProfile["recent_signals"][number] = { ...record };
+  if (negative || undo) {
+    const sameTarget = (prior: UserSignalRecord) =>
+      prior.item_url === record.item_url &&
+      (prior.signal === "dismiss" || prior.signal === "thumbs_down" || prior.signal === "undo_not_interested");
+    const previous = profile.recent_signals.find(sameTarget);
+    // Match PostgreSQL's ordering: an Undo wins a same-second tie. Keep one bounded
+    // tombstone per target so retries never count as another vote.
+    if (previous) {
+      const elapsed = Date.parse(record.recorded_at) - Date.parse(previous.recorded_at);
+      if (elapsed < 0 || (elapsed === 0 && (negative || previous.signal === "undo_not_interested"))) {
+        return profile;
+      }
+    }
+    profile.recent_signals = profile.recent_signals.filter((prior) => !sameTarget(prior));
+    if (undo) {
+      profile.dismissed_urls = profile.dismissed_urls.filter((url) => url !== record.item_url);
+      const deduction = previous?.applied_penalty;
+      if (alreadyDismissed && previous && previous.signal !== "undo_not_interested" && deduction) {
+        for (const [topic, amount] of deduction.topics) {
+          if (amount > 0) adjust(profile.topic_weights, topic, amount, -5, 8);
+        }
+        const domain = previous.source_domain?.trim().toLowerCase();
+        if (domain && deduction.source > 0) adjust(profile.source_weights, domain, deduction.source, -4, 6);
+      }
+    } else if (alreadyDismissed && previous && previous.signal !== "undo_not_interested") {
+      event = { ...previous, recorded_at: record.recorded_at };
+    } else if (!alreadyDismissed) {
+      profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
+    }
+  }
+
+  if (!undo && !(negative && alreadyDismissed)) {
+    const delta = deltaBySignal[record.signal];
+    const topics: Array<[string, number]> = [];
+    const normalized = (record.topics || []).map((value) => value.trim().toLowerCase());
+    for (const topic of negative ? new Set(normalized) : normalized) {
+      if (!topic) continue;
+      const applied = adjust(profile.topic_weights, topic, delta, -5, 8);
+      if (negative && applied > 0) topics.push([topic, applied]);
+    }
+    const domain = record.source_domain?.trim().toLowerCase();
+    const source = domain ? adjust(profile.source_weights, domain, delta * 0.6, -4, 6) : 0;
+    if (negative) event.applied_penalty = { topics, source };
+  }
+  if (record.signal === "save" && !profile.saved_urls.includes(record.item_url)) {
+    profile.saved_urls = [record.item_url, ...profile.saved_urls].slice(0, 200);
+  }
+  profile.updated_at = record.recorded_at;
+  profile.recent_signals = [event, ...profile.recent_signals].slice(0, 100);
+  return profile;
+}
+
+export function applyPublisherDiversityCap<T extends { source_domain: string }>(
+  ranked: T[],
+  limit: number,
+  maxPerPublisher: number = PUBLISHER_DIVERSITY_CAP,
+  initialCounts?: Map<string, number>
+): T[] {
+  const counts = new Map<string, number>(initialCounts || []);
+  const selected: T[] = [];
+  for (const item of ranked) {
+    if (selected.length >= limit) break;
+    const domain = item.source_domain.toLowerCase();
+    const count = counts.get(domain) ?? 0;
+    if (count >= maxPerPublisher) continue;
+    counts.set(domain, count + 1);
+    selected.push(item);
+  }
+  return selected;
+}
+
+const JEV_TIMELINESS_HALF_LIFE_DAYS: Record<string, number> = {
+  breaking_news: 2,
+  timely_discussion: 21,
+  evergreen_deep: 1095,
+};
+
+function scoreArticleHybrid(
+  item: DiscoverCatalogArticle,
+  nowMs: number,
+  preferredTopics: Set<string>,
+  profile: UserSignalProfile | null,
+  halfLifeDays: number = 10
+): number {
+  const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
+  const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
+  const timelinessHalfLifeDays =
+    JEV_TIMELINESS_HALF_LIFE_DAYS[item.jev_timeliness_type || "timely_discussion"] ||
+    JEV_TIMELINESS_HALF_LIFE_DAYS.timely_discussion;
+  const effectiveHalfLifeDays = item.jev_timeliness_type
+    ? timelinessHalfLifeDays
+    : halfLifeDays;
+  const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" ? 0.65 : 0;
+  const rawFreshness = Math.max(
+    evergreenFloor,
+    Math.exp((-Math.log(2) * ageDays) / effectiveHalfLifeDays)
+  );
+  // Items without an honest publisher `published_at` timestamp (e.g. ranking scrapes) cap at 0.75
+  // freshness so they cannot artificially outrank freshly published dated essays.
+  const freshness = item.published_at ? rawFreshness : Math.min(0.75, rawFreshness);
+
+  let topicBoost = 0;
+  for (const topic of item.topics) {
+    if (preferredTopics.has(topic)) {
+      topicBoost += 0.35;
+    }
+    if (profile?.topic_weights[topic]) {
+      topicBoost += profile.topic_weights[topic] * 0.12;
+    }
+  }
+  topicBoost = Math.max(-0.5, Math.min(1.0, topicBoost));
+
+  const sourceAffinity = profile?.source_weights[item.source_domain.toLowerCase()]
+    ? Math.max(-0.4, Math.min(0.4, profile.source_weights[item.source_domain.toLowerCase()] * 0.1))
+    : 0;
+
+  const mediaBonus = item.cover_image_url ? 0.08 : 0;
+  const isJevVerified =
+    item.jev_assessed === true &&
+    typeof item.jev_composite_score === "number" &&
+    item.jev_triage_action !== "unassessed";
+  // Fix unassessed score inversion: unassessed items get a conservative scaled prior (`quality_weight * 0.72`)
+  // so Jev-verified substantive articles reliably outrank unassessed candidates while preserving source order.
+  const effectiveQuality = isJevVerified
+    ? item.jev_composite_score! * 0.72 + item.quality_weight * 0.28
+    : item.quality_weight * 0.72;
+  const downrankFactor =
+    item.jev_triage_action === "downrank"
+      ? 0.45
+      : item.jev_triage_action === "uncertain"
+        ? 0.82
+        : 1.0;
+  const rawScore =
+    (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
+    downrankFactor;
+  return Number(Math.max(0.01, rawScore).toFixed(4));
+}
+
+function isEnrichableDiscoverAuthor(authorName: string | null | undefined, domain: string): boolean {
+  const clean = (authorName || "").trim();
+  if (!clean || clean.length < 2) return false;
+  const lower = clean.toLowerCase();
+  if (
+    lower === "unknown" ||
+    lower === "editor" ||
+    lower === "editors" ||
+    lower === "staff" ||
+    lower === "editorial" ||
+    lower === "staff writer" ||
+    lower === "newsroom" ||
+    lower.includes(".")
+  ) {
+    return false;
+  }
+  const cleanDom = normalizeRegistryDomain(domain);
+  const domCore = (cleanDom.split(".")[0] || "").replace(/[^a-z0-9]/g, "");
+  const compactName = lower.replace(/^the\s+/i, "").replace(/[^a-z0-9]/g, "");
+  if (domCore.length >= 4 && compactName === domCore) {
+    return false;
+  }
+  return true;
+}
+
+async function hydrateDiscoverCardsWithAuthorRegistry(
+  cards: DiscoverCard[],
+  env: DiscoverEnv,
+  requestUrl: string,
+  ctx?: ExecutionContext,
+  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+): Promise<void> {
+  if (cards.length === 0) return;
+
+  const pairs = cards
+    .filter((c) => Boolean(c.author_name?.trim()) && Boolean(c.source_domain?.trim()))
+    .map((c) => ({ domain: c.source_domain, authorName: c.author_name }));
+
+  const batchMap = env.CONTENT_BUCKET ? await lookupAuthorRegistryBatch(env, pairs) : new Map();
+  const pendingEnrichJobs: Array<{
+    authorId: string;
+    domain: string;
+    authorName: string;
+    articleUrl: string;
+  }> = [];
+  const seenPending = new Set<string>();
+  const maxEnqueue = options.maxEnqueue ?? 8;
+
+  for (const card of cards) {
+    const dom = normalizeRegistryDomain(card.source_domain);
+    const authorName = (card.author_name || "").trim();
+    const slug = normalizeAuthorKeySlug(authorName);
+    const mapKey = dom && slug ? `${dom}::${slug}` : "";
+    const lookup = mapKey ? batchMap.get(mapKey) : undefined;
+
+    let resolvedAuthorId: string | null = card.primary_author_id ?? null;
+    let resolvedAvatarUrl: string | null = card.author_avatar_url ?? null;
+
+    if (lookup?.hit && lookup.record) {
+      resolvedAuthorId = lookup.record.author_id;
+      resolvedAvatarUrl = resolvePublicAvatarUrl(lookup.record, requestUrl, env);
+    } else if (dom && authorName) {
+      resolvedAuthorId =
+        resolvedAuthorId || (await computeCompositeAuthorId(dom, authorName, false));
+    }
+
+    card.primary_author_id = resolvedAuthorId;
+    card.author_avatar_url = resolvedAvatarUrl;
+    if (Array.isArray(card.authors) && card.authors.length > 0) {
+      card.authors[0] = {
+        ...card.authors[0],
+        author_id: resolvedAuthorId,
+        avatar_url: resolvedAvatarUrl,
+      };
+    }
+
+    if (
+      options.enqueueMissing &&
+      env.IMPORT_QUEUE &&
+      mapKey &&
+      pendingEnrichJobs.length < maxEnqueue &&
+      !seenPending.has(mapKey) &&
+      !isFeedOnlyPublisher(dom) &&
+      isEnrichableDiscoverAuthor(authorName, dom) &&
+      (!lookup?.hit || lookup.isStale || !lookup.record?.avatar_source_url)
+    ) {
+      seenPending.add(mapKey);
+      pendingEnrichJobs.push({
+        authorId: resolvedAuthorId || "",
+        domain: dom,
+        authorName,
+        articleUrl: card.canonical_url,
+      });
+    }
+  }
+
+  if (pendingEnrichJobs.length > 0 && env.IMPORT_QUEUE) {
+    const enqueueTask = Promise.all(
+      pendingEnrichJobs.map((job) =>
+        enqueueAuthorEnrichJob(
+          env,
+          {
+            authorId: job.authorId || undefined,
+            domain: job.domain,
+            authorName: job.authorName,
+            articleUrl: job.articleUrl,
+            trigger: "discover_feed",
+          },
+          ctx
+        ).catch(() => {})
+      )
+    );
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(enqueueTask);
+    } else {
+      await enqueueTask;
+    }
+  }
+}
+
+export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
+  cards: DiscoverCard[],
+  env: DiscoverEnv,
+  requestUrl: string,
+  ctx?: ExecutionContext,
+  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+): Promise<void> {
+  if (cards.length === 0) return;
+
+  const domainSiteNames = new Map<string, string | null>();
+  for (const card of cards) {
+    const dom = normalizePublisherDomain(card.source_domain);
+    if (!dom) continue;
+    if (!domainSiteNames.has(dom)) {
+      domainSiteNames.set(dom, card.source_name?.trim() || null);
+    }
+  }
+  if (domainSiteNames.size === 0) return;
+
+  const brandMap = env.CONTENT_BUCKET
+    ? await lookupPublisherBrandBatch(env, Array.from(domainSiteNames.keys()))
+    : new Map();
+
+  const pendingBrandDomains: Array<{ domain: string; siteName: string | null }> = [];
+  const seenPending = new Set<string>();
+  const maxEnqueue = options.maxEnqueue ?? 12;
+
+  for (const card of cards) {
+    const dom = normalizePublisherDomain(card.source_domain);
+    if (!dom) continue;
+    const brandRec = brandMap.get(dom);
+    if (brandRec) {
+      const summary = resolvePublisherBrandSummaryForCard(brandRec, requestUrl, env);
+      card.publisher_site_name = summary.publisher_site_name;
+      card.publisher_brand_color = summary.publisher_brand_color;
+      card.publisher_dark_surface_color = summary.publisher_dark_surface_color;
+      card.publisher_logo_url = summary.publisher_logo_url;
+      card.publisher_logo_dark_url = summary.publisher_logo_dark_url;
+      card.publisher_logo_svg_url = summary.publisher_logo_svg_url;
+      card.publisher_icon_url = summary.publisher_icon_url;
+    }
+
+    if (
+      options.enqueueMissing &&
+      env.IMPORT_QUEUE &&
+      isPublisherBrandEnrichmentConfigured(env) &&
+      pendingBrandDomains.length < maxEnqueue &&
+      !seenPending.has(dom) &&
+      !isFeedOnlyPublisher(dom) &&
+      needsPublisherBrandEnrichment(brandRec)
+    ) {
+      seenPending.add(dom);
+      pendingBrandDomains.push({
+        domain: dom,
+        siteName: domainSiteNames.get(dom) ?? null,
+      });
+    }
+  }
+
+  if (pendingBrandDomains.length > 0 && env.IMPORT_QUEUE) {
+    const enqueueTask = Promise.all(
+      pendingBrandDomains.map((entry) =>
+        enqueuePublisherBrandEnrichJob(
+          env,
+          {
+            domain: entry.domain,
+            siteName: entry.siteName,
+            trigger: "discover_feed",
+          },
+          ctx
+        ).catch(() => {})
+      )
+    );
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(enqueueTask);
+    } else {
+      await enqueueTask;
+    }
+  }
+}
+
+function toDiscoverCard(
+  item: DiscoverCatalogArticle,
+  score: number,
+  reasonType: string,
+  reasonLabel: string,
+  savedSet: Set<string>
+): DiscoverCard {
+  const normalizedCover = normalizeCoverImageUrl(item.cover_image_url);
+  const effectiveCover =
+    normalizedCover && !isLowResOrRejectedCoverUrl(normalizedCover, item.cover_image_width, item.cover_image_height)
+      ? normalizedCover
+      : null;
+  const inferredHints = effectiveCover ? parseUrlDimensionHints(effectiveCover) : { width: null, height: null };
+  const coverW = item.cover_image_width ?? inferredHints.width ?? null;
+  const coverH = item.cover_image_height ?? inferredHints.height ?? null;
+  const coverRatio =
+    item.cover_image_aspect_ratio ??
+    (coverW && coverH && coverH > 0 ? Number((coverW / coverH).toFixed(3)) : null);
+
+  return {
+    id: item.id,
+    article_id: item.id,
+    catalog_item_id: item.id,
+    canonical_url: item.canonical_url,
+    url: item.canonical_url,
+    title: item.title,
+    summary: item.summary,
+    authors: [
+      {
+        name: item.author_name,
+        slug: item.author_slug,
+        ...(item.author_id !== undefined ? { author_id: item.author_id } : {}),
+        ...(item.author_avatar_url !== undefined ? { avatar_url: item.author_avatar_url } : {}),
+      },
+    ],
+    author_name: item.author_name,
+    primary_author_id: item.author_id ?? null,
+    author_avatar_url: item.author_avatar_url ?? null,
+    source_name: item.source_name,
+    source_domain: item.source_domain,
+    ...(item.publisher_site_name !== undefined
+      ? { publisher_site_name: item.publisher_site_name }
+      : {}),
+    ...(item.publisher_brand_color !== undefined
+      ? { publisher_brand_color: item.publisher_brand_color }
+      : {}),
+    ...(item.publisher_dark_surface_color !== undefined
+      ? { publisher_dark_surface_color: item.publisher_dark_surface_color }
+      : {}),
+    ...(item.publisher_logo_url !== undefined
+      ? { publisher_logo_url: item.publisher_logo_url }
+      : {}),
+    ...(item.publisher_logo_dark_url !== undefined
+      ? { publisher_logo_dark_url: item.publisher_logo_dark_url }
+      : {}),
+    ...(item.publisher_logo_svg_url !== undefined
+      ? { publisher_logo_svg_url: item.publisher_logo_svg_url }
+      : {}),
+    ...(item.publisher_icon_url !== undefined
+      ? { publisher_icon_url: item.publisher_icon_url }
+      : {}),
+    cover_image_url: effectiveCover,
+    ...(coverW ? { cover_image_width: coverW } : {}),
+    ...(coverH ? { cover_image_height: coverH } : {}),
+    ...(coverRatio ? { cover_image_aspect_ratio: coverRatio } : {}),
+    detected_language: item.detected_language,
+    topics: item.topics,
+    reading_time_minutes: item.reading_time_minutes,
+    published_at: item.published_at,
+    ...(item.content_kind ? { content_kind: item.content_kind } : {}),
+    ...(item.audio_enclosure_url ? { audio_enclosure_url: item.audio_enclosure_url } : {}),
+    ...(item.duration_seconds !== undefined ? { duration_seconds: item.duration_seconds } : {}),
+    score,
+    reason: {
+      reason_type: reasonType,
+      label: reasonLabel,
+      is_external_signal: false,
+    },
+    is_saved: savedSet.has(item.canonical_url),
+  };
+}
+
+const VIDEO_ONLY_URL_RE =
+  /(?:^https?:\/\/(?:www\.|m\.)?(?:youtube\.com\/(?:watch|shorts|live)|youtu\.be\/|vimeo\.com\/\d+|player\.vimeo\.com\/video\/))|(?:\/videos?\/[^/?#]+)/i;
+
+export function isVideoOnlyUrl(url: string): boolean {
+  if (!url) return false;
+  return VIDEO_ONLY_URL_RE.test(url.trim());
+}
+
+/** Editorial review is a property of the work, never of its reader or the number left. */
+function approvedEditorialItem(item: DiscoverCatalogArticle): boolean {
+  if (discoverOwnerPaywallHeld(item.source_domain) || discoverOwnerPaywallUrl(item.canonical_url) ||
+      isNonEssayDiscoverCandidate(item)) return false;
+  // Podcast playback is separately curated. Do not turn it into a prose review.
+  if (item.content_kind === "podcast_episode") return item.jev_triage_action !== "suppress_from_discover";
+  return passesArticleReview(item) && isRecentAssessment(item);
+}
+
+function hiddenKeys(profile: UserSignalProfile | null, excludeUrls?: Set<string>) {
+  const hidden = new Set<string>();
+  for (const raw of [...(profile?.dismissed_urls ?? []), ...(excludeUrls ?? [])]) {
+    const key = canonicalizeUrl(raw);
+    if (key) hidden.add(key);
+  }
+  return hidden;
+}
+
+function editorialDenials(items: DiscoverCatalogArticle[], hidden: Set<string>) {
+  const denied = new Set(hidden);
+  for (const item of items) {
+    if (!approvedEditorialItem(item)) {
+      const key = canonicalizeUrl(item.canonical_url);
+      if (key) denied.add(key);
+    }
+  }
+  return denied;
+}
+
+// A presentation id is not a database id. Check the exact published link
+// and one body proof before sending the stable, normalized key to the reader's
+// private write path. We never look up a reader-selected external URL.
+export async function publishedReadingEventKey(
+  env: DiscoverEnv, url: string, expectedPublication?: string, occurredAt?: string, owner?: string,
+): Promise<string | null> {
+  if (!publicArticleUrl(url)) return null;
+  if (expectedPublication && !owner) throw new Error("reading_receipt_unavailable");
+  if (env.DISCOVER_PUBLIC_READING !== "true" || env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) {
+    throw new Error("reading_receipt_unavailable");
+  }
+  const snapshot = await publishedReading(env);
+  if (!snapshot?.automated) throw new Error("reading_receipt_unavailable");
+  if (!isFreshProof(new Date(snapshot.run_completed_at || ""))) return null;
+  const canonical = canonicalizeUrl(url);
+  if (!canonical || !snapshot.items.some(row => row.canonical_url === url && isAcceptedReading(row))) return null;
+  // A contradictory alias cannot become a grant by arriving before its denial.
+  if (editorialDenials(snapshot.items, new Set()).has(canonical)) return null;
+  // A HEAD or a fresh filename is not evidence of readable prose. This
+  // single first-party check is reserved for an explicit reading command,
+  // never on a feed request or as an eligibility limit on the catalog.
+  const key = expectedPublication ? mountedReadingKey(url,snapshot) : readingKey(url);
+  const proof = await env.CONTENT_BUCKET.get(key);
+  if (expectedPublication) {
+    if (!proof || !owner) return null;
+    const checked = await verifiedReadingBody(
+      env,url,proof,expectedPublication,occurredAt,{verifiedOwner:owner,snapshot},
+    );
+    return checked ? readingDigest(canonical) : null;
+  }
+  if (!proof || proof.key !== key || !isFreshProof(proof.uploaded) ||
+      !Number.isSafeInteger(proof.size) || proof.size <= 0 || proof.size > 16 * 1024 * 1024) return null;
+  const article = await proof.json<WebExtractResponse>();
+  if (!validPublicText(article, url)) return null;
+  const allowed = await bodyAuthority(env, snapshot, url);
+  if (allowed === null) throw new Error("reading_receipt_unavailable");
+  return allowed ? readingDigest(canonical) : null;
+}
+
+function selectableArticles(items: DiscoverCatalogArticle[], hidden = new Set<string>()) {
+  // A pending alias and a current approval for the same work are ambiguous;
+  // the order in which they arrived must not decide what gets exposed.
+  const unavailable = editorialDenials(items, hidden);
+  return items.filter(item => {
+    const key = canonicalizeUrl(item.canonical_url);
+    if (!key || unavailable.has(key)) return false;
+    unavailable.add(key);
+    return true;
+  });
+}
+
+export function buildSectionItems(
+  section: DiscoverSectionSlug,
+  catalogItems: DiscoverCatalogArticle[],
+  options: {
+    nowMs: number;
+    preferredTopics: Set<string>;
+    profile: UserSignalProfile | null;
+    excludeUrls?: Set<string>;
+  }
+): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
+  // Missing covers do not disqualify text cards. A missing review does.
+  const eligible = selectableArticles(catalogItems, hiddenKeys(options.profile, options.excludeUrls));
+  const personalized = section === "for_you";
+  const affinity = personalized ? options.preferredTopics : new Set<string>();
+  const profile = personalized ? options.profile : null;
+
+  let filtered: DiscoverCatalogArticle[] = eligible;
+  let halfLifeDays = 10;
+  let reasonType = "editorial_pick";
+  let reasonLabel = "Editorial pick";
+
+  switch (section) {
+    case "top_picks": {
+      halfLifeDays = 14;
+      reasonType = "editorial_pick";
+      reasonLabel = "Top editorial pick";
+      break;
+    }
+    case "for_you":
+      halfLifeDays = 12;
+      reasonLabel = "Discover pick";
+      break;
+    case "deep_reads":
+    case "five_min_reads": {
+      const long = section === "deep_reads";
+      filtered = eligible.filter((item) =>
+        !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" &&
+        (long ? item.reading_time_minutes >= 10 : item.reading_time_minutes > 0 && item.reading_time_minutes <= 6)
+      );
+      halfLifeDays = long ? 30 : 7;
+      reasonLabel = long ? "Deep long-form essay" : "Quick 5-min read";
+      break;
+    }
+    case "rising":
+      filtered = eligible.filter(i => isRecentPublication(i, options.nowMs));
+      halfLifeDays = 3;
+      reasonType = "external_trending";
+      reasonLabel = "Freshly published";
+      break;
+    case "topics":
+      halfLifeDays = 14;
+      reasonLabel = "Topic spotlight";
+      break;
+  }
+
+  return filtered
+    .map((item) => {
+      let score = scoreArticleHybrid(item, options.nowMs, affinity, profile, halfLifeDays);
+      if (hasQualifiedDiscoverCover(item)) {
+        score += 0.08;
+      }
+      if (section === "deep_reads" && item.reading_time_minutes >= 10) {
+        score += 0.15;
+      } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
+        score += 0.15;
+      } else if (section === "rising") {
+        const ageHours = Math.max(
+          0,
+          (options.nowMs - (Date.parse(item.published_at || item.discovered_at || "") || options.nowMs)) /
+            3_600_000
+        );
+        score += Math.exp(-ageHours / 48) * 0.35;
+      }
+      const matches = item.topics.filter((topic) => affinity.has(topic) || (profile?.topic_weights[topic] ?? 0) > 0);
+      const topic = section === "topics" ? item.topics[0] : undefined;
+      return {
+        item,
+        score: Number(score.toFixed(4)),
+        reasonType: matches.length ? "topic_match" : reasonType,
+        reasonLabel: matches.length
+          ? "Matches " + matches.slice(0, 2).join(" & ")
+          : topic ? "In " + topic.toUpperCase() : reasonLabel,
+      };
+    })
+    .sort((a, b) => b.score - a.score);
+}
+
+const SHORT_SIGNAL_TOKENS = new Set([
+  "ai",
+  "ml",
+  "os",
+  "ui",
+  "ux",
+  "db",
+  "vr",
+  "ar",
+  "uk",
+  "us",
+  "eu",
+  "ev",
+]);
+
+export function tokenizeForSimilarity(text: string): Set<string> {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, " ")
+    .split(/\s+/)
+    .filter((tok) => (tok.length >= 3 || SHORT_SIGNAL_TOKENS.has(tok)) && !STOPWORDS.has(tok));
+  return new Set(tokens);
+}
+
+export function rankRelatedArticles(
+  catalogItems: DiscoverCatalogArticle[],
+  query: { url?: string; title?: string; topics?: string[]; limit?: number },
+  hidden = new Set<string>()
+): DiscoverCard[] {
+  const limit = Math.min(Math.max(query.limit ?? 6, 1), 20);
+  const queryCanonical = query.url ? canonicalizeUrl(query.url) : null;
+  const queryTokens = tokenizeForSimilarity(`${query.title || ""} ${(query.topics || []).join(" ")}`);
+  const queryTopics = new Set((query.topics || []).map((t) => t.toLowerCase().trim()).filter(Boolean));
+
+  // A read anchor is valid, but only a qualified work can supply topics.
+  const qualified = selectableArticles(catalogItems);
+  if (queryCanonical) {
+    const anchor = qualified.find(item => canonicalizeUrl(item.canonical_url) === queryCanonical);
+    if (anchor) {
+      for (const tok of tokenizeForSimilarity(`${anchor.title} ${anchor.summary}`)) {
+        queryTokens.add(tok);
+      }
+      for (const t of anchor.topics) {
+        queryTopics.add(t);
+      }
+    }
+  }
+
+  // Infer topics from title keywords if no explicit topics passed
+  if (queryTopics.size === 0) {
+    for (const tok of queryTokens) {
+      const mapped = TOPIC_SYNONYMS[tok];
+      if (mapped) queryTopics.add(mapped);
+    }
+  }
+
+  const nowMs = Date.now();
+  const scored = qualified
+    .filter(item => {
+      const key = canonicalizeUrl(item.canonical_url);
+      return key && key !== queryCanonical && !hidden.has(key);
+    })
+    .map((item) => {
+      const itemTokens = tokenizeForSimilarity(`${item.title} ${item.summary} ${item.topics.join(" ")}`);
+      let overlap = 0;
+      for (const tok of queryTokens) {
+        if (itemTokens.has(tok)) overlap += 1;
+      }
+      const unionSize = Math.max(1, queryTokens.size + itemTokens.size - overlap);
+      const lexicalScore = queryTokens.size > 0 ? overlap / Math.sqrt(unionSize) : 0;
+
+      let topicOverlap = 0;
+      for (const t of item.topics) {
+        if (queryTopics.has(t)) topicOverlap += 1;
+      }
+      const topicScore = queryTopics.size > 0 ? topicOverlap / Math.max(1, queryTopics.size) : 0;
+
+      const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
+      const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
+      const freshness = Math.exp(-ageDays / 30);
+
+      if (!overlap && !topicOverlap) return null;
+      const totalScore = Number(
+        (lexicalScore * 0.55 + topicScore * 0.3 + item.quality_weight * 0.1 + freshness * 0.05).toFixed(4)
+      );
+      const matchedTopic = item.topics.find((t) => queryTopics.has(t));
+      const reasonLabel =
+        overlap > 0
+          ? "Similar themes & concepts"
+          : matchedTopic
+            ? `Related in ${matchedTopic}`
+            : "Recommended next read";
+
+      return {
+        item, score: totalScore, reasonLabel,
+        reasonType: topicOverlap > 0 ? "topic_match" : "lexical_interest_match",
+      };
+    })
+    .filter(entry => entry !== null)
+    .sort((a, b) => b.score - a.score);
+
+  const diversified = applyPublisherDiversityCap(
+    scored.map((s) => ({ ...s, source_domain: s.item.source_domain })),
+    limit,
+    PUBLISHER_DIVERSITY_CAP
+  );
+
+  const emptySaved = new Set<string>();
+  return diversified.map((entry) =>
+    toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, emptySaved)
+  );
+}
+
+function parseTopicsParam(raw: string | null): Set<string> {
+  const out = new Set<string>();
+  if (!raw) return out;
+  for (const part of raw.split(",")) {
+    const clean = part.trim().toLowerCase();
+    if (!clean) continue;
+    out.add(TOPIC_SYNONYMS[clean] || clean);
+  }
+  return out;
+}
+
+const MAX_REFRESH_WINDOW = 96;
+type LoadDiscoverProjection = (window?: string, ownerWindow?: boolean, signal?: AbortSignal) => Promise<Response | null>;
+
+function confirmedPositions(raw: string | null, size: number): number[] | null {
+  if (size < 1 || size > MAX_REFRESH_WINDOW || !raw || raw.length >= 3 * MAX_REFRESH_WINDOW) return null;
+  if (raw === "-") return [];
+  const positions: number[] = [];
+  for (const value of raw.split(",")) {
+    const n = Number(value);
+    if (!/^(0|[1-9][0-9]?)$/.test(value) || n >= size || n <= (positions.at(-1) ?? -1)) return null;
+    positions.push(n);
+  }
+  return positions;
+}
+
+async function loadHomeOwnerWindow(
+  load: LoadDiscoverProjection, shortlist: string[], observation?: DiscoverResponseObservation,
+  signal?: AbortSignal,
+): Promise<{ backend: Record<string, unknown>; excluded: Set<string> } | Response> {
+  const window = shortlist.map(readingDigest).join(",");
+  observation?.projectionStarted(shortlist.length);
+  const response = await load(window || undefined, true, signal);
+  observation?.projectionResponse(response?.status);
+  if (response?.status === 401 || response?.status === 403) {
+    return Response.json({ code: "discover_access_denied" }, {
+      status: response.status, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+    });
+  }
+  if (response?.status !== 200 || !confirmsPersonalSelection(response) ||
+      response.headers.get("X-ReaderPod-Discover-Owner-Window") !== "owner-window-v1" ||
+      response.headers.get("X-ReaderPod-Discover-Read-History-Policy") !== "meaningful-v1") {
+    return selectionUnavailable();
+  }
+  let backend: Record<string, unknown>;
+  try { backend = await response.json() as Record<string, unknown>; }
+  catch { return selectionUnavailable(); }
+  if (!backend || !Array.isArray(backend.sections) || backend.sections.length !== 0 ||
+      !["personalized", "cold_start_new_user", "personalization_disabled"].includes(String(backend.personalization_state)) ||
+      !Array.isArray(backend.preferred_topics) || backend.preferred_topics.length > 20 ||
+      backend.preferred_topics.some(topic => typeof topic !== "string" || topic.length > 100)) {
+    return selectionUnavailable();
+  }
+  // No private receipt ordinals are serialized to the response or telemetry.
+  const excluded = new Set<string>();
+  for (const header of [
+    "X-ReaderPod-Discover-Completed-V3", "X-ReaderPod-Discover-Excluded", "X-ReaderPod-Discover-Read-History-V1",
+  ]) {
+    const raw = response.headers.get(header);
+    const positions = shortlist.length ? confirmedPositions(raw, shortlist.length) : raw === "-" ? [] : null;
+    if (!positions) return selectionUnavailable();
+    for (const index of positions) excluded.add(shortlist[index]);
+  }
+  return { backend, excluded };
+}
+
+// Home is a preview, not an exhaustive section or a stored reading history.
+// A continuation advances one fixed cohort before per-reader suppression.
+// Never loop to fill a page: a sparse cohort returns immediately.
+// An opt-in receipt means returned cards; the client echoes it only after rendering.
+// The scope and account are never serialized in the receipt.
+// Held private port: one current account/filter transaction, bounded requests.
+// No transition may attach it without a verified service-side pilot owner.
+type DiscoverViewportHistory = {
+  acknowledgeAndIntersect(scope: string, acknowledge: readonly string[], candidates: readonly string[], mayInitialize: boolean): Promise<{ state: "current"; seen: readonly string[] } | { state: "unavailable" }>;
+};
+
+const HOME_IMPRESSION = "X-ReaderPod-Discover-Viewport";
+async function impressionCodec(secret: string, viewerScope: string, issueContext: string) {
+  const utf = new TextEncoder();
+  const key = await crypto.subtle.importKey("raw", utf.encode(secret), {name:"HMAC",hash:"SHA-256"}, false, ["sign","verify"]);
+  const hex = (value: Uint8Array) => Array.from(value, b => b.toString(16).padStart(2,"0")).join("");
+  const proof = (payload: string) => utf.encode("discover-home-viewport-v5:" + viewerScope + ":" + payload);
+  const parse = (v: string) => /^(?:[0-9a-f]{32}){0,96}$/.test(v) ? v.match(/.{32}/g) ?? [] : null;
+  return {
+    async tag(url: string) {
+      // URL is validated canonical public work identity; stable across signing rotation.
+      return (await sha256Hex("discover-viewport-stable-work-v5:" + url)).slice(0,32);
+    },
+    async read(v: string) {
+      const [ticket, ackRaw, overflow] = v.split(":");
+      const [version, issuedAt, issuedRaw, mac, extra] = ticket.split(".");
+      if (overflow !== undefined || extra !== undefined || version !== "imp5" ||
+          !/^[0-9a-f]{64}$/.test(issuedAt ?? "") || !/^[0-9a-f]{64}$/.test(mac ?? "")) return null;
+      const issued = parse(issuedRaw ?? "!"), ack = parse(ackRaw ?? "!");
+      if (!issued || !ack || new Set(issued).size !== issued.length || new Set(ack).size !== ack.length) return null;
+      const sig = new Uint8Array(mac.match(/../g)!.map(x => parseInt(x,16)));
+      if (!await crypto.subtle.verify("HMAC", key, sig, proof(issuedAt + "." + issuedRaw))) return null;
+      const issuedSet = new Set(issued);
+      return ack.every(tag => issuedSet.has(tag)) ? ack : null;
+    },
+    async write(issued: Set<string>) {
+      if (issued.size > 96) return null;
+      const body = issueContext + "." + [...issued].sort().join("");
+      return "imp5." + body + "." + hex(new Uint8Array(await crypto.subtle.sign("HMAC", key, proof(body))));
+    }
+  };
+}
+
+const HOME_SCAN = "X-ReaderPod-Discover-Scan";
+function selectionUnavailable() {
+  return Response.json({ code: "discover_selection_unavailable" }, {
+    status: 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  });
+}
+
+export async function handleDiscoverCatalogRefresh(env: DiscoverEnv, ctx?: ExecutionContext): Promise<Response> {
+  const result = await loadCatalogSnapshot(env, ctx, "force_sync");
+  if (!result) return selectionUnavailable();
+  return Response.json({
+    catalog_synced_at: result.snapshot.generated_at,
+    catalog_item_count: result.snapshot.item_count,
+  }, {headers:{"Cache-Control":"private, no-store",Vary:"Authorization"}});
+}
+
+export async function handleDiscoverFeed(
+  request: Request,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  loadProjection?: LoadDiscoverProjection,
+  observation?: DiscoverResponseObservation,
+  impressionTrialApproved = false,
+  viewportHistory?: DiscoverViewportHistory,
+  exposure?: DiscoverExposurePort,
+): Promise<Response> {
+  // Stay inside the active request. A short cache of the same ranked
+  // edition/identity gives advancing sparse work up to four extra windows
+  // without another client request or rereading the ranked archive.
+  const began = performance.now();
+  const cache: HomeFrameCache = { nowMs:Date.now() };
+  let result = await renderDiscoverFrame(request,env,ctx,loadProjection,observation,impressionTrialApproved,
+    viewportHistory,exposure,cache);
+  const deadline = began + 750;
+  for (let hop=0; hop<4 && cache.pending && performance.now()+80 < deadline; hop++) {
+    const previous = cache.pending;
+    cache.pending = undefined;
+    const headers = new Headers(request.headers);
+    headers.set(HOME_SCAN,previous.cursor);
+    if (previous.viewport) headers.set(HOME_IMPRESSION,previous.viewport + ":");
+    const abort = AbortSignal.any([request.signal,AbortSignal.timeout(Math.max(1,Math.floor(deadline-performance.now())))]);
+    const shadow: HomeFrameCache = {...cache, pending:undefined};
+    let release: (() => void) | undefined;
+    const stopped = new Promise<null>(resolve => {
+      release=()=>resolve(null);
+      abort.addEventListener("abort",release,{once:true});
+      if (abort.aborted) release();
+    });
+    const looked = renderDiscoverFrame(new Request(request,{headers}),env,ctx,loadProjection,undefined,
+      impressionTrialApproved,viewportHistory,exposure,shadow,abort).catch(()=>null);
+    const resumed = await Promise.race([looked,stopped]);
+    if (release) abort.removeEventListener("abort",release);
+    if (!resumed || abort.aborted || resumed.status >= 500) return result;
+    result = resumed;
+    observation?.serialized(shadow.visible ?? 0,0,shadow.more);
+    cache.pending = shadow.pending;
+    cache.index = shadow.index;
+  }
+  return result;
+}
+
+type HomeFrameCache = {
+  nowMs:number;
+  catalogue?:Awaited<ReturnType<typeof loadCatalogSnapshot>> | undefined;
+  loaded?:boolean;
+  profile?:UserSignalProfile | null;
+  ranked?:SectionEntries;
+  scopeDigest?:string;
+  index?:ReadonlyMap<string,DiscoverCatalogArticle | null>;
+  // Same HTTP handler and original publication rows only. The signed Save
+  // pin is part of that row's existing evidence, not a separate I/O or grant.
+  evidence?:Map<DiscoverCatalogArticle,{
+    eligible:ReadingFilter;
+    receipt?: (card:Parameters<ReadingFilter>[0], verifiedOwner:string) => string | null;
+  }>;
+  pending?:{cursor:string; viewport?:string};
+  visible?:number;
+  more?:boolean;
+};
+
+async function renderDiscoverFrame(
+  request:Request,
+  env:DiscoverEnv,
+  ctx:ExecutionContext|undefined,
+  loadProjection:LoadDiscoverProjection|undefined,
+  observation:DiscoverResponseObservation|undefined,
+  impressionTrialApproved:boolean,
+  viewportHistory:DiscoverViewportHistory|undefined,
+  exposure:DiscoverExposurePort|undefined,
+  frame:HomeFrameCache,
+  budget?:AbortSignal,
+):Promise<Response> {
+  // Missing backend configuration is not a guest or a confirmed empty history.
+  if (!loadProjection || !exposure || !request.headers.get("Authorization")?.trim()) return selectionUnavailable();
+  const url = new URL(request.url);
+  const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
+  const userId = sanitizeUserId(url.searchParams.get("user_id"));
+  const refreshParam = (url.searchParams.get("refresh") || "").trim().toLowerCase();
+  const userPullRefresh = refreshParam === "1" || refreshParam === "true";
+  const suppliedScan = request.headers.get(HOME_SCAN);
+  const scanToken = suppliedScan ?? HOME_FRONTIER_START;
+  const frontierSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  const frontier = readHomeFrontier(scanToken);
+  // The protected operator path owns catalog refresh separately.
+  if (!frontier || !userId || refreshParam === "catalog" || url.searchParams.has("force_sync") ||
+      url.searchParams.has("top_reserve")) return invalidDiscoverCursor();
+  if (!frontierSecret || env.DISCOVER_AUTOMATIC_READING !== "true" ||
+      env.DISCOVER_PUBLIC_READING !== "true") return selectionUnavailable();
+  const loadMode: CatalogLoadMode = userPullRefresh ? "pull_refresh" : "default";
+  const limitPerSection = Math.min(
+    Math.max(Number.parseInt(url.searchParams.get("limit_per_section") || "8", 10) || 8, 4),
+    20
+  );
+
+  if (!frame.loaded) {
+    [frame.catalogue,frame.profile] = await timeFeedIO(observation, "catalog", () => Promise.all([
+      loadCatalogSnapshot(env, ctx, loadMode, observation),
+      loadUserSignalProfile(env, userId),
+    ]));
+    frame.loaded=true;
+  }
+  if (!frame.catalogue || budget?.aborted) return selectionUnavailable();
+  const { snapshot, cacheStatus } = frame.catalogue;
+  // Django's signed owner window is the sole authority for explicit hides
+  // and undo/reset. Historical mirrored interaction hints cannot re-hide it.
+  const profile = frame.profile ? {...frame.profile, dismissed_urls:[]} : null;
+  observation?.catalog(cacheStatus);
+
+  if (!snapshot.automated) return selectionUnavailable();
+  const savedSet = new Set(profile?.saved_urls || []);
+  const nowMs = frame.nowMs;
+  const editionTime = Date.parse(snapshot.generated_at);
+  const rankTime = Number.isFinite(editionTime) ? Math.min(editionTime, nowMs) : nowMs;
+  const seekKey = (entry: SectionEntries[number]) => readingDigest(canonicalizeUrl(entry.item.canonical_url)!);
+  const byScore = (a: SectionEntries[number], b: SectionEntries[number]) =>
+    b.score - a.score || a.item.canonical_url.localeCompare(b.item.canonical_url);
+  if (!frame.ranked) {
+    const scoredHome=buildSectionItems("top_picks",snapshot.items,{
+      nowMs:rankTime,preferredTopics,profile,
+    });
+    scoredHome.sort(byScore);
+    frame.ranked=widenRecommendationOffers(scoredHome,MAX_REFRESH_WINDOW,row=>row.item);
+  }
+  const rankedHome=frame.ranked;
+  const start = frontier.anchor ? rankedHome.findIndex(row => seekKey(row) === frontier.anchor) : 0;
+  if (start < 0 || (start && start >= rankedHome.length)) return invalidDiscoverCursor();
+  // Up to two adjacent cohorts share this one frontier. Seen/denied slots
+  // free room to look beyond a crowded predecessor without ever exceeding
+  // the original private/physical authority work window.
+  const top = rankedHome.slice(start, start + 2 * MAX_REFRESH_WINDOW);
+  if ((frontier.offered >> BigInt(top.length)) !== 0n) return invalidDiscoverCursor();
+  const scopeDigest = frame.scopeDigest ??= await sha256Hex(JSON.stringify([
+    userId, [...preferredTopics].sort(), limitPerSection, userPullRefresh, url.searchParams.get("preferred_lang"),
+    snapshot.generated_at, snapshot.run_completed_at, new Date(nowMs).toISOString().slice(0,10),
+    rankedHome.map(row => [row.item.canonical_url, row.item.content_kind]),
+  ]));
+  const frontierCodec = await bindHomeFrontier(frontier, frontierSecret, scopeDigest);
+  if (!frontierCodec) return invalidDiscoverCursor();
+  const work = frontier.work;
+  if (work && (work.start !== start || work.examinedThrough > rankedHome.length ||
+      work.carry.some(position => position >= rankedHome.length))) return invalidDiscoverCursor();
+  const slots = new Set<number>(work?.carry ?? []);
+  if (work?.reclaim) {
+    const settled = BigInt("0x"+work.reclaim.settled);
+    for (let pos=work.reclaim.start;pos<work.reclaim.end;pos++) {
+      if (!homeFrontierOffered(settled,pos % MAX_REFRESH_WINDOW)) slots.add(pos);
+    }
+    if (slots.size > MAX_REFRESH_WINDOW) return invalidDiscoverCursor();
+  } else if (work) {
+    for (let pos = work.examinedThrough; pos < rankedHome.length && slots.size < MAX_REFRESH_WINDOW; pos++) {
+      slots.add(pos);
+    }
+  } else {
+    for (let i = 0; i < top.length && slots.size < MAX_REFRESH_WINDOW; i++) {
+      if (!homeFrontierOffered(frontier.offered,i)) slots.add(start + i);
+    }
+  }
+  const positionByURL = new Map<string,number>();
+  const pendingTop = [...slots].map(pos => {
+    const row = rankedHome[pos];
+    positionByURL.set(canonicalizeUrl(row.item.canonical_url)!,pos);
+    return row;
+  });
+  const homeItems = pendingTop.map(row => row.item);
+  const shortlist = homeItems.filter(row => row.content_kind !== "podcast_episode")
+    .map(row => canonicalizeUrl(row.canonical_url)!);
+  const projection = await timeFeedIO(observation, "projection",
+    () => loadHomeOwnerWindow(loadProjection, shortlist, observation, budget));
+  if (projection instanceof Response) return projection;
+  const backend = projection.backend;
+  const excluded = hiddenKeys(profile, projection.excluded);
+  if (work) {
+    for (const [key,pos] of positionByURL) if (pos >= start && pos < start + top.length &&
+      homeFrontierOffered(frontier.offered,pos-start)) excluded.add(key);
+  }
+  const optedOut = backend?.personalization_state === "personalization_disabled";
+  const personal = !optedOut;
+  const affinityTopics = personal && preferredTopics.size === 0 && Array.isArray(backend?.preferred_topics)
+    ? parseTopicsParam(backend.preferred_topics.join(",")) : preferredTopics;
+  if (frontierCodec.previous !== undefined && frontierCodec.previous !== optedOut) return invalidDiscoverCursor();
+  const previousImpression = request.headers.get(HOME_IMPRESSION);
+  let impression: Awaited<ReturnType<typeof impressionCodec>> | undefined;
+  let seenImpressions = new Set<string>();
+  const impressionKeys = new Map<string,string>();
+  if (previousImpression !== null) {
+    // Narrow matched-client Home mode only. Do not mix with refill/continuations
+    // or promise that the previous library's cached order is current.
+    if (!impressionTrialApproved || !viewportHistory || !backend || !userId || !env.WORKER_SHARED_SECRET ||
+        previousImpression.length > 6500 ||
+        (previousImpression === "start" && userPullRefresh && !start)) return invalidDiscoverCursor();
+    const viewerScope = await sha256Hex(JSON.stringify([
+      userId, [...preferredTopics].sort(), url.searchParams.get("preferred_lang"), limitPerSection, optedOut,
+    ]));
+    // Separate the stable reader's verified history from where individual
+    // tags were issued. Moving cohorts never authorizes unissued ACK tags.
+    const issueContext = await sha256Hex(JSON.stringify([
+      snapshot.generated_at, snapshot.run_completed_at, start,
+      rankedHome.map(row => [row.item.canonical_url, row.item.content_kind]),
+    ]));
+    impression = await impressionCodec(env.WORKER_SHARED_SECRET, viewerScope, issueContext);
+    const acknowledged = previousImpression === "start" ? [] : await impression.read(previousImpression);
+    if (acknowledged === null) return invalidDiscoverCursor();
+    const keyed = impressionKeys;
+    await Promise.all(homeItems.map(async item => {
+      const key = canonicalizeUrl(item.canonical_url);
+      if (key) keyed.set(key, await impression!.tag(key));
+    }));
+    const candidates = [...new Set(keyed.values())];
+    if (candidates.length > MAX_REFRESH_WINDOW) return selectionUnavailable();
+    const bounded = new Set(candidates);
+    try {
+      // Permanent display history belongs to the authenticated account.
+      // Topic, language, limit and personalization only bind the issued ticket.
+      const historyScope = await sha256Hex("viewport-account-history-v1");
+      const receipt = await viewportHistory.acknowledgeAndIntersect(historyScope, acknowledged, candidates, previousImpression === "start");
+      if (receipt?.state !== "current") return selectionUnavailable();
+      const projected = receipt.seen;
+      if (!Array.isArray(projected) || projected.length > candidates.length ||
+          projected.some(tag => typeof tag !== "string" || !bounded.has(tag)) ||
+          new Set(projected).size !== projected.length) return selectionUnavailable();
+      seenImpressions = new Set(projected);
+    } catch {
+      return selectionUnavailable();
+    }
+    for (const [key, tag] of keyed) if (seenImpressions.has(tag)) excluded.add(key);
+
+  }
+  const sections: DiscoverSectionPayload[] = [];
+  const usedInFeed = new Set<string>();
+  for (const slug of VALID_DISCOVER_SECTIONS) {
+    if (slug === "for_you" && !personal) continue;
+    const meta = SECTION_METADATA[slug];
+    const scoredPool = slug === "top_picks"
+      ? pendingTop.filter(row => !excluded.has(canonicalizeUrl(row.item.canonical_url)!)).sort(byScore)
+      : buildSectionItems(slug, homeItems, {
+          nowMs:rankTime, preferredTopics:affinityTopics, profile, excludeUrls:excluded,
+        });
+    // A sparse feed should be short, not repeat the same article across rails.
+    const scored = slug === "top_picks" ? scoredPool
+      : scoredPool.filter((entry) => !usedInFeed.has(canonicalizeUrl(entry.item.canonical_url)!));
+    const domainCap = slug === "top_picks" ? 1 : PUBLISHER_DIVERSITY_CAP;
+    const ranked = scored.map((row) => ({ ...row, source_domain: row.item.source_domain }));
+    // One nearby-quality discovery can break a same-interest streak without
+    // rescuing rejected or low-quality results from the long tail.
+    if (slug === "for_you" && ranked.length > 4 && ranked.slice(0, 4).every(x => x.reasonType === "topic_match")) {
+      const floor = ranked[3].score - 0.2;
+      const alternative = ranked.findIndex((x, i) => i < 32 && x.reasonType !== "topic_match" && x.score >= floor);
+      if (alternative > 3) ranked.splice(3, 0, ...ranked.splice(alternative, 1));
+    }
+    const diversified = applyPublisherDiversityCap(ranked, limitPerSection, domainCap);
+
+    for (const entry of diversified) {
+      usedInFeed.add(canonicalizeUrl(entry.item.canonical_url)!);
+    }
+    sections.push({
+      section_key: slug,
+      slug,
+      title: meta.title,
+      subtitle: meta.subtitle,
+      layout: meta.layout,
+      has_more: scored.length > diversified.length,
+      cards: diversified.map((entry) =>
+        toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
+      ),
+    });
+  }
+
+  // Only examined positions may advance. Use the same publication and
+  // existing authority once for the chosen rows before any physical proof.
+  const visible = sections.flatMap(sec => sec.cards);
+  const unresolved = new Set<string>();
+  const wanted = new Set(visible.map(card => card.canonical_url));
+  const carry = new Set(work?.carry ?? []);
+  const examined = homeItems.filter(item => {
+    const key = canonicalizeUrl(item.canonical_url)!;
+    // Do not recheck a deferred representative just to retain it in a work
+    // lease. If selected into the rendered candidates, it must pass this
+    // same current boundary again; a carry position is never a grant.
+    return work ? !excluded.has(key) &&
+      (!carry.has(positionByURL.get(key)!) || wanted.has(item.canonical_url))
+      : wanted.has(item.canonical_url);
+  });
+  // Additional coalesced hops only borrow the already-indexed direct lane.
+  // A directory-backed lane stays on the ordinary client-request boundary.
+  if (budget && examined.some(item=>!item.catalog_source_id)) return selectionUnavailable();
+  if (work && !frame.index) {
+    const index=new Map<string,DiscoverCatalogArticle|null>();
+    for(const row of snapshot.items) index.set(row.canonical_url,index.has(row.canonical_url) ? null : row);
+    frame.index=index;
+  }
+  const evidence = frame.evidence ??= new Map();
+  const newRows = examined.filter(item => !evidence.has(item));
+  if (newRows.length || !evidence.size) {
+    const checked = await servingAuthority(env,snapshot,newRows,unresolved,{publishedIndex:frame.index,signal:budget});
+    if (!checked || (work && unresolved.size)) return selectionUnavailable();
+    const authorized = newRows.filter(checked);
+    const proof = await timeFeedIO(observation, "proof",
+      () => prepareReadingFilter(env, snapshot, observation, authorized));
+    if (!proof.ready || budget?.aborted) return selectionUnavailable();
+    const entry = {eligible:(row:Parameters<ReadingFilter>[0]) => checked(row) && proof.eligible(row),
+      receipt:proof.receipt};
+    for (const row of newRows) {
+      if (!unresolved.has(row.canonical_url)) evidence.set(row, entry);
+    }
+  }
+  if (budget?.aborted) return selectionUnavailable();
+  const readableItems = examined.filter(item => evidence.get(item)?.eligible(item) === true);
+  const valid = new Map(readableItems.map(item=>[item.canonical_url,item]));
+  for (const item of examined) {
+    // A carried or unresolved position is not an authorization.
+    if (!unresolved.has(item.canonical_url) && !valid.has(item.canonical_url)) {
+      excluded.add(canonicalizeUrl(item.canonical_url)!);
+    }
+  }
+  observation?.authorized(readableItems.length);
+  for (const section of sections) section.cards = section.cards.filter(card => {
+    const original = valid.get(card.canonical_url);
+    if (!original || original.id !== card.catalog_item_id) return false;
+    const verified = evidence.get(original);
+    if (!verified?.eligible(card)) return false;
+    const receipt = verified.receipt?.(card,userId);
+    if (receipt) card.publication_version = receipt;
+    return true;
+  });
+
+  const availableTopics = Array.from(
+    new Set(readableItems.flatMap((item) => item.topics))
+  ).sort();
+
+  const personalizationState = optedOut ? "personalization_disabled"
+    : personal && (affinityTopics.size > 0 || (profile && profile.recent_signals.length > 0) ||
+      (frontier && backend?.personalization_state === "personalized"))
+      ? "personalized"
+      : backend ? "cold_start_new_user" : "cold_start_anonymous";
+
+  const edge = {
+    generated_at: new Date().toISOString(),
+    catalog_synced_at: snapshot.generated_at,
+    personalization_state: personalizationState,
+    ranking_engine: "sql_rules_hybrid" as RankingEngineName,
+    cache_status: cacheStatus,
+    source_count: env.DISCOVER_PUBLIC_READING === "true" ? new Set(readableItems.map(i => i.source_slug)).size : snapshot.synced_sources,
+    item_count: readableItems.length,
+    xworkmind_item_count: env.DISCOVER_PUBLIC_READING === "true" ? readableItems.filter(i => i.content_kind === "x_article").length : snapshot.xworkmind_item_count ?? 0,
+    podcast_item_count: readableItems.filter(item => item.content_kind === "podcast_episode").length,
+    jev_route_mode: snapshot.jev_route_mode ?? "unconfigured",
+    jev_enriched_count: snapshot.jev_enriched_count ?? 0,
+    jev_total_assessed_count:
+      snapshot.jev_total_assessed_count ??
+      readableItems.filter(
+        (it) => it.jev_assessed === true && it.jev_triage_action !== "unassessed"
+      ).length,
+    ...(snapshot.jev_batch_request_count !== undefined
+      ? { jev_batch_request_count: snapshot.jev_batch_request_count }
+      : {}),
+    ...(snapshot.jev_last_error ? { jev_last_error: snapshot.jev_last_error } : {}),
+    available_topics: availableTopics,
+    sections,
+  };
+  const payload = edge;
+  // Verify that any viewport-enabled candidate can receive an unambiguous
+  // receipt before a publisher slot is consumed. Only returned tags leave Edge.
+  const impressionByCard = new Map<string,string>();
+  if (impression) {
+    for (const card of payload.sections.flatMap(section => section.cards)) {
+      const canonical = canonicalizeUrl(card.canonical_url);
+      const tag = canonical ? impressionKeys.get(canonical) : undefined;
+      if (!tag || !card.catalog_item_id ||
+          (impressionByCard.has(card.catalog_item_id) && impressionByCard.get(card.catalog_item_id) !== tag)) {
+        return selectionUnavailable();
+      }
+      impressionByCard.set(card.catalog_item_id,tag);
+    }
+  }
+  let precedingPublishers = frontier.precedingPublishers;
+  let workProgress: DiscoverScanProgress | undefined;
+  let activeWork: HomeWorkCursor | null = work;
+  const actualVisible = payload.sections.some(section => section.cards.length);
+  if (actualVisible || activeWork) {
+    let final = activeWork ? null : await limitFinalDiscoverSections(
+      payload.sections, precedingPublishers, (cards, preceding) => exposure(cards, preceding, nowMs, undefined, budget),
+    );
+    if (final?.state === "unavailable") return selectionUnavailable();
+    if (final?.state === "insufficient_diversity" && unresolved.size) return selectionUnavailable();
+    if (!activeWork && final?.state === "insufficient_diversity" && mayFormPublisherCohort(rankedHome,row=>row.item)) {
+      // When further verification is possible, return a manual exploration
+      // continuation, not a claim of global scarcity.
+      const lease = crypto.randomUUID();
+      activeWork = {lease,revision:0,start,examinedThrough:start,carry:[]};
+    }
+    if (activeWork) {
+      const denied = [...positionByURL].filter(([key])=>excluded.has(key)).map(([,pos])=>pos);
+      const approved = readableItems.filter(row=>!unresolved.has(row.canonical_url)).map(row=>{
+        const {domain,work} = discoverPublisher(row);
+        return {ordinal:positionByURL.get(canonicalizeUrl(row.canonical_url)!)!,publisher:domain,work};
+      });
+      const checkedPositions = new Set([...denied,...approved.map(row=>row.ordinal)]);
+      let through = activeWork.examinedThrough;
+      // Existing settled slots predate this lease but remain authoritative in
+      // the same HMAC-bound traversal. Report them only as already consumed.
+      while (through < rankedHome.length &&
+             (checkedPositions.has(through) || (through < start + top.length &&
+                 homeFrontierOffered(frontier.offered,through-start)))) {
+        if (!checkedPositions.has(through)) {
+          if (checkedPositions.size >= MAX_REFRESH_WINDOW) break;
+          checkedPositions.add(through);
+          denied.push(through);
+        }
+        if (checkedPositions.size > MAX_REFRESH_WINDOW) return selectionUnavailable();
+        through++;
+      }
+      const operation = await sha256Hex("readerpod-home-scan-work:" + activeWork.lease + ":" + activeWork.revision);
+      const signal: Omit<DiscoverScanWork,"cardOrdinals"> = {
+        lease:activeWork.lease,scope:scopeDigest,operation,revision:activeWork.revision,
+        current_count:rankedHome.length,start:activeWork.start,examined_through:through,
+        checked:[...checkedPositions].sort((a,b)=>a-b),denied:denied.sort((a,b)=>a-b),approved,
+        ...(activeWork.reclaim ? {reclaim_start:activeWork.reclaim.start} : {}),
+      };
+      final = await limitFinalDiscoverSections(payload.sections, precedingPublishers, (cards, preceding) =>
+        exposure(cards, preceding, nowMs, {
+          ...signal,
+          cardOrdinals:cards.map(card=>positionByURL.get(canonicalizeUrl(card.canonical_url as string)!)!),
+        },budget),
+      );
+      if (final.state === "unavailable" || !("scan" in final) || !final.scan) return selectionUnavailable();
+      workProgress=final.scan;
+    }
+    if (final?.state === "insufficient_diversity" && (!workProgress ||
+        (workProgress.remaining > 0 && workProgress.finished))) {
+      return Response.json({ code:"discover_insufficient_diversity" }, {
+        status:409, headers:{"Cache-Control":"private, no-store",Vary:"Authorization"},
+      });
+    }
+    if (final?.state === "current") {
+      payload.sections = final.sections;
+      precedingPublishers = final.tail;
+    } else if (workProgress) {
+      for (const section of payload.sections) section.cards = [];
+    }
+  }
+  const shown = payload.sections.flatMap(s => s.cards);
+  payload.item_count = shown.length;
+  if (workProgress && !shown.length) payload.available_topics = [];
+  payload.source_count = new Set(shown.map(card => discoverPublisher(card).key)).size;
+  payload.xworkmind_item_count = shown.filter(card => card.content_kind === "x_article").length;
+  payload.podcast_item_count = shown.filter(card => card.content_kind === "podcast_episode").length;
+  const served = new Map(shown.map(card => [canonicalizeUrl(card.canonical_url), card.canonical_url]));
+  if (!served.size && unresolved.size) return selectionUnavailable();
+  // Consume exactly returned slots and definitive negatives. An unknown
+  // authority result left the request without changing this cursor.
+  let offered = frontier.offered;
+  for (const [position, row] of top.entries()) {
+    const identity = canonicalizeUrl(row.item.canonical_url)!;
+    if (served.has(identity) || excluded.has(identity)) offered = offerHomeFrontierPosition(offered,position);
+  }
+  // Slide only past fully consumed cohorts, including a short final cohort.
+  // Preserve scattered lookahead placements in the same cursor, never by
+  // skipping a quota-deferred or still-unknown card.
+  const {shift, offered: retained} = advanceHomeFrontier(offered, top.length, MAX_REFRESH_WINDOW);
+  const hasMore = start + shift < rankedHome.length;
+  if (!workProgress && hasMore && offered === frontier.offered) return selectionUnavailable();
+  const next = workProgress && workProgress.remaining === 0 ? null : workProgress && activeWork ? await frontierCodec.next(
+    seekKey(rankedHome[start]),offered,optedOut,precedingPublishers,{
+      lease:activeWork.lease,revision:workProgress.revision,start:activeWork.start,
+      examinedThrough:workProgress.examined_through,carry:workProgress.carry,reclaim:workProgress.reclaim,
+    },
+  ) : hasMore ? await frontierCodec.next(
+    seekKey(rankedHome[start + shift]),retained,optedOut,precedingPublishers,
+  ) : null;
+  const receipt = {state: next ? "more" : "end", next_cursor:next,
+    ...(workProgress && next ? {next_action:"manual"} : {})};
+  let viewport: { ticket: string; tags: Record<string,string> } | null = null;
+  if (impression) {
+    const tags: Record<string,string> = Object.create(null);
+    const issued = new Set<string>();
+    for (const card of shown) {
+      const id = card.catalog_item_id!;
+      const tag = impressionByCard.get(id)!;
+      tags[id] = tag;
+      issued.add(tag);
+    }
+    const ticket = await impression.write(issued);
+    if (!ticket) return selectionUnavailable();
+    viewport = { ticket, tags };
+  }
+  await timeFeedIO(observation, "registry", () => Promise.allSettled([
+    hydrateDiscoverCardsWithAuthorRegistry(shown, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 8,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(shown, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 12,
+    }),
+  ]));
+  // A sparse page keeps its already-authorized result; an empty page may
+  // offer the next checked cohort, never an unchecked or read filler.
+  const response = Response.json({ ...payload,
+    home_read_policy: "completed-v3", home_history_policy: "meaningful-v1",
+    home_scan: receipt,
+    ...(viewport ? { home_viewport: viewport } : {}),
+  }, {
+    status: 200,
+    headers: {
+      "Cache-Control": "private, no-store", Vary: "Authorization",
+      "X-Discover-Cache": cacheStatus,
+      "X-Discover-Ranking-Engine": payload.ranking_engine,
+    },
+  });
+  frame.visible=shown.length;
+  frame.more=!!next;
+  if (workProgress && next && !shown.length) frame.pending={cursor:next,viewport:viewport?.ticket};
+  if (observation) {
+    if (backend) observation.merged(optedOut);
+    observation.serialized(
+      payload.sections.reduce((n, section) => n + section.cards.length, 0),
+      0,
+      !!receipt.next_cursor,
+    );
+  }
+  return response;
+}
+
+// Diversity constrains each visible window. Save publisher overflow for later
+// windows so the count and the set reachable by following cursors are identical.
+function discoverWindows<T extends { item: DiscoverCatalogArticle }>(
+  ranked: T[], limit: number, cap: number
+): T[][] {
+  const windows: T[][] = [];
+  const last = new Map<string, { index: number; count: number }>();
+  let firstOpen = 0;
+  for (const row of ranked) {
+    const domain = row.item.source_domain.toLowerCase();
+    const previous = last.get(domain);
+    const earliest = previous ? previous.index + (previous.count === cap ? 1 : 0) : 0;
+    let index = Math.max(firstOpen, earliest);
+    while (windows[index]?.length === limit) index++;
+    (windows[index] ??= []).push(row);
+    last.set(domain, { index, count: previous?.index === index ? previous.count + 1 : 1 });
+    while (windows[firstOpen]?.length === limit) firstOpen++;
+  }
+  return windows;
+}
+
+export function isEdgeSectionCursor(value: string | null): boolean {
+  return !!value && /^edge[.]1[.][0-9a-f]{24}[.][1-9][0-9]{0,14}$/.test(value);
+}
+
+export function isBackendSectionCursor(value: string | null): boolean {
+  return !!value && /^pg[.]1[.][0-9a-f]{24}[.][1-9][0-9]{0,14}$/.test(value);
+}
+
+export function invalidDiscoverCursor(): Response {
+  return Response.json(
+    { code: "invalid_cursor", message: "This selection has changed or the cursor is invalid. Refresh to start again." },
+    { status: 400, headers: { "Cache-Control": "private, no-store" } }
+  );
+}
+
+type SectionEntries = ReturnType<typeof buildSectionItems>;
+
+function privateSectionError(status = 503) {
+  const denied = status === 401 || status === 403;
+  return Response.json({ code: denied ? "discover_access_denied" : "section_unavailable" }, {
+    status: denied ? status : 503, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" },
+  });
+}
+
+// The 96-row boundary is a per-request proof budget, never an eligibility
+// cap. Anchor it before removing completed stories. Recheck the current window
+// on each request; do not fetch a reader's history or guess the next window.
+async function checkedSectionWindow(
+  ranked: SectionEntries, limit: number, cursor: string, userId: string | undefined, load: LoadDiscoverProjection,
+  slug: DiscoverSectionSlug, topics: Set<string>, language: string | null,
+) {
+  if (!userId) return privateSectionError(401);
+  if (cursor !== "0" && !isEdgeSectionCursor(cursor)) return invalidDiscoverCursor();
+  const absolute = cursor === "0" ? 0 : Number(cursor.slice(cursor.lastIndexOf(".") + 1));
+  const offset = absolute % MAX_REFRESH_WINDOW;
+  const start = absolute - offset;
+  if (absolute && absolute >= ranked.length) return invalidDiscoverCursor();
+  const scope = await sha256Hex(JSON.stringify([
+    "checked-section-v2", userId, slug, limit, [...topics].sort(), language,
+    ranked.map(row => [row.item.canonical_url, row.item.content_kind]),
+  ]));
+  const scanPrefix = "edge.1." + scope.slice(0, 24) + ".";
+  if (absolute && !offset && !cursor.startsWith(scanPrefix)) return invalidDiscoverCursor();
+
+  const chunk = ranked.slice(start, start + MAX_REFRESH_WINDOW);
+  const articles = chunk.filter(row => row.item.content_kind !== "podcast_episode");
+  const finished = new Set<SectionEntries[number]>();
+  if (articles.length) {
+    const keys = articles.map(row => readingDigest(canonicalizeUrl(row.item.canonical_url)!));
+    const reply = await load(keys.join(","));
+    if (!reply || reply.status !== 204) return privateSectionError(reply?.status);
+    if (!confirmsPersonalSelection(reply)) return privateSectionError();
+    const positions = confirmedPositions(reply.headers.get("X-ReaderPod-Discover-Completed-V3"), articles.length);
+    if (!positions) return privateSectionError();
+    for (const index of positions) finished.add(articles[index]);
+  }
+  const visible = chunk.filter(row => !finished.has(row));
+  const digest = await sha256Hex(JSON.stringify([scope, start, visible.map(row => row.item.canonical_url)]));
+  const prefix = "edge.1." + digest.slice(0, 24) + ".";
+  if (offset && (!cursor.startsWith(prefix) || offset >= visible.length)) return invalidDiscoverCursor();
+  const end = start + chunk.length;
+  return {
+    visible, start, offset, prefix,
+    scan: end < ranked.length ? scanPrefix + end : null,
+    count: ranked.length <= MAX_REFRESH_WINDOW ? visible.length : undefined,
+  };
+}
+
+export async function handleDiscoverSectionPage(
+  request: Request,
+  sectionSlug: string,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  loadCompleted?: LoadDiscoverProjection
+): Promise<Response> {
+  if (!VALID_DISCOVER_SECTIONS.includes(sectionSlug as DiscoverSectionSlug)) {
+    return Response.json(
+      { code: "SECTION_NOT_FOUND", message: `Unknown Discover section: ${sectionSlug}` },
+      { status: 404 }
+    );
+  }
+
+  const slug = sectionSlug as DiscoverSectionSlug;
+  const url = new URL(request.url);
+  const preferredTopics = parseTopicsParam(url.searchParams.get("topics"));
+  const userId = sanitizeUserId(url.searchParams.get("user_id"));
+  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "20", 10) || 20, 1), 50);
+  const cursorRaw = url.searchParams.get("cursor") || "0";
+
+
+  const [catalog, profile] = await Promise.all([
+    loadCatalogSnapshot(env, ctx, "default"),
+    loadUserSignalProfile(env, userId),
+  ]);
+
+  if (!catalog) return privateSectionError();
+  const { snapshot } = catalog;
+  const proof = await prepareReadingFilter(env, snapshot);
+  if (!proof.ready) return privateSectionError();
+  const readableItems = selectableArticles(snapshot.items).filter(proof.eligible);
+  const savedSet = new Set(profile?.saved_urls || []);
+  const scored = buildSectionItems(slug, readableItems, {
+    nowMs: Date.now(),
+    preferredTopics,
+    profile,
+  });
+
+  const checked = loadCompleted ? await checkedSectionWindow(
+    scored, limit, cursorRaw, userId, loadCompleted, slug, preferredTopics, url.searchParams.get("preferred_lang"),
+  ) : undefined;
+  if (checked instanceof Response) return checked;
+  const visible = checked?.visible ?? scored;
+  const windows = discoverWindows(visible, limit, slug === "topics" ? 4 : PUBLISHER_DIVERSITY_CAP);
+  // Opaque consistency tag, NOT an authorization token. Requalify on every request.
+  let prefix = checked?.prefix;
+  if (!prefix) {
+    const digest = await sha256Hex(JSON.stringify([slug, limit, windows.map(rows => rows.map(row => row.item.canonical_url))]));
+    prefix = "edge.1." + digest.slice(0, 24) + ".";
+    if (cursorRaw !== "0" && (!isEdgeSectionCursor(cursorRaw) || !cursorRaw.startsWith(prefix))) {
+      return invalidDiscoverCursor();
+    }
+  }
+  const cursorValue = checked?.offset ?? (cursorRaw === "0" ? 0 : Number(cursorRaw.slice(prefix.length)));
+  let position = cursorValue;
+  let pageItems: (typeof scored) = [];
+  for (const rows of windows) {
+    if (position < rows.length) {
+      pageItems = rows.slice(position);
+      break;
+    }
+    position -= rows.length;
+  }
+  const next = cursorValue + pageItems.length;
+  const hasMore = next < visible.length;
+  const continuation = hasMore ? prefix + ((checked?.start ?? 0) + next) : checked?.scan ?? null;
+  const meta = SECTION_METADATA[slug];
+
+  // Advance by the exact examined span only after every remaining row can
+  // be resolved. A denial takes its place in the span; a timeout does not.
+  const clear = await wholeWindowAuthority(env, snapshot, pageItems.map(row => row.item));
+  if (!clear) return privateSectionError();
+  const cards = pageItems.filter(row => clear(row.item)).map((entry) =>
+    toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet)
+  );
+  await Promise.all([
+    hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 6,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(cards, env, request.url, ctx, {
+      enqueueMissing: true,
+      maxEnqueue: 8,
+    }),
+  ]);
+
+  return Response.json(
+    {
+      section_key: slug,
+      slug,
+      title: meta.title,
+      subtitle: meta.subtitle,
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
+      total_count: pageItems.length === cards.length ? (checked ? checked.count : scored.length) : undefined,
+      next_cursor: continuation,
+      ...(checked ? {
+        continuation_state: hasMore ? "ready" : checked.scan ? "scan" : "end",
+        has_more: hasMore ? true : checked.scan ? undefined : false,
+      } : {}),
+      cards,
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": checked || env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : userId ? "private, max-age=60" : "public, max-age=300",
+        Vary: "Authorization",
+      },
+    }
+  );
+}
+
+export async function handleDiscoverSignals(
+  request: Request,
+  env: DiscoverEnv,
+  _ctx?: ExecutionContext
+): Promise<Response> {
+  try {
+    const body = (await request.json()) as {
+      user_id?: string;
+      item_url?: string;
+      url?: string;
+      signal?: string;
+      section?: string;
+      topics?: string[];
+      source_domain?: string;
+      timestamp?: string;
+    };
+
+    const rawSignal = (body.signal || "").trim().toLowerCase();
+    if (!isDiscoverSignal(rawSignal)) {
+      return Response.json(
+        {
+          code: "INVALID_SIGNAL",
+          message: `signal must be one of: ${VALID_SIGNAL_TYPES.join(", ")}`,
+        },
+        { status: 400 }
+      );
+    }
+
+    const rawUrl = (body.item_url || body.url || "").trim();
+    const canonical = canonicalizeUrl(rawUrl);
+    if (!canonical) {
+      return Response.json(
+        { code: "INVALID_URL", message: "item_url (or url) must be a valid http/https URL" },
+        { status: 400 }
+      );
+    }
+
+    const userId = sanitizeUserId(body.user_id) || "anonymous";
+    const signal = rawSignal;
+    const clientTimestampMs = typeof body.timestamp === "string" ? Date.parse(body.timestamp) : Number.NaN;
+    const recordedAt = Number.isFinite(clientTimestampMs)
+      ? new Date(clientTimestampMs).toISOString()
+      : new Date().toISOString();
+
+    let sourceDomain = (body.source_domain || "").trim().toLowerCase();
+    if (!sourceDomain) {
+      try {
+        sourceDomain = new URL(canonical).hostname.replace(/^www\./, "");
+      } catch {
+        sourceDomain = "";
+      }
+    }
+
+    const record: UserSignalRecord = {
+      item_url: canonical,
+      signal,
+      section: body.section?.trim() || undefined,
+      topics: Array.isArray(body.topics) ? body.topics.map((t) => String(t).trim().toLowerCase()).filter(Boolean) : undefined,
+      source_domain: sourceDomain || undefined,
+      recorded_at: recordedAt,
+    };
+
+    if (env.CONTENT_BUCKET && userId !== "anonymous") {
+      const existing = await loadUserSignalProfile(env, userId);
+      const updated = applySignalToProfile(existing, userId, record);
+      await env.CONTENT_BUCKET.put(signalProfileKey(userId), JSON.stringify(updated), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      }).catch(() => {});
+    }
+
+    // The request authorizes first-party feedback only. There is no
+    // authoritative analytics preference on this path. Do not mirror it to
+    // PostHog, including under a synthetic service identity.
+
+    return Response.json(
+      {
+        ok: true,
+        accepted: true,
+        user_id: userId,
+        signal,
+        item_url: canonical,
+        recorded_at: recordedAt,
+      },
+      { status: 202, headers: { "Cache-Control": "no-store" } }
+    );
+  } catch (err) {
+    return Response.json(
+      { code: "INVALID_JSON", message: err instanceof Error ? err.message : String(err) },
+      { status: 400 }
+    );
+  }
+}
+
+// The authoritative server may have approved older inventory not present in a
+// legacy local snapshot. A known pending edition, however, cannot be revived by
+// an older backend card. Actual public reading/proof authorization always runs.
+function projectionFilter(
+  snapshot: DiscoverCatalogSnapshot, eligible: ReadingFilter, hidden: Set<string>
+): ReadingFilter {
+  const denied = editorialDenials(snapshot.items, hidden);
+  return card => {
+    const raw = card.canonical_url || card.url;
+    const key = typeof raw === "string" && canonicalizeUrl(raw);
+    return !!key && !denied.has(key) && eligible(card);
+  };
+}
+
+export const DISCOVER_POLICY = "X-ReaderPod-Discover-Policy";
+export function confirmsPersonalSelection(response: Response) {
+  return response.headers.get(DISCOVER_POLICY) === "completed-v3";
+}
+
+async function checkedProjectionFilter(
+  env: DiscoverEnv, snapshot: DiscoverCatalogSnapshot, rows: Record<string, unknown>, eligible: ReadingFilter,
+) {
+  const selected = normalizeBackendDiscoverSectionPayload(rows, eligible);
+  const check = await wholeWindowAuthority(env, snapshot, selected.cards as DiscoverApiCardPayload[]);
+  return check ? (card: DiscoverApiCardPayload) => eligible(card) && check(card) : null;
+}
+
+export async function sectionProjectionFilter(env: DiscoverEnv, rows: Record<string, unknown>, verifiedId?: string) {
+  const [profile, snapshot] = await Promise.all([
+    loadUserSignalProfile(env, sanitizeUserId(verifiedId)),
+    env.DISCOVER_AUTOMATIC_READING === "true"
+      ? publishedReading(env)
+      : env.CONTENT_BUCKET?.get(CATALOG_R2_KEY).then(row => row?.json<DiscoverCatalogSnapshot>()),
+  ]);
+  if (!snapshot?.items || !Array.isArray(snapshot.items)) return null;
+  const proof = await prepareReadingFilter(env, snapshot);
+  if (!proof.ready) return null;
+  return checkedProjectionFilter(env, snapshot, rows, projectionFilter(snapshot, proof.eligible, hiddenKeys(profile)));
+}
+
+export async function handleDiscoverRelated(
+  request: Request,
+  env: DiscoverEnv,
+  ctx?: ExecutionContext,
+  options: { verifiedId?: string; backend?: Promise<Response | null> } = {}
+): Promise<Response> {
+  const url = new URL(request.url);
+  const articleUrl = (url.searchParams.get("url") || "").trim();
+  const title = (url.searchParams.get("title") || "").trim();
+  const topics = Array.from(parseTopicsParam(url.searchParams.get("topics")));
+  const limit = Math.min(Math.max(Number.parseInt(url.searchParams.get("limit") || "6", 10) || 6, 1), 20);
+
+  if (!articleUrl && !title && topics.length === 0) {
+    return Response.json(
+      { code: "INVALID_REQUEST", message: "At least one of url, title, or topics is required" },
+      { status: 400 }
+    );
+  }
+
+  const [catalog, profile] = await Promise.all([
+    loadCatalogSnapshot(env, ctx, "default"),
+    loadUserSignalProfile(env, sanitizeUserId(options.verifiedId)),
+  ]);
+  if (!catalog) {
+    // Observe rejection of a prestarted protected projection without waiting
+    // for it or substituting it for the unavailable shared edition.
+    void options.backend?.catch(() => undefined);
+    return selectionUnavailable();
+  }
+  const { snapshot, cacheStatus } = catalog;
+  const [{ ready, eligible }, backend] = await Promise.all([prepareReadingFilter(env, snapshot), options.backend]);
+  const authenticated = !!request.headers.get("Authorization")?.trim();
+  const hidden = hiddenKeys(profile);
+  const privateHeaders = {
+    "Cache-Control": "private, no-store",
+    Vary: "Authorization",
+  };
+  if (backend && backend.status >= 400 && backend.status < 500) {
+    return Response.json({ code: "related_unavailable" }, {
+      status: backend.status, headers: { ...privateHeaders, "Cache-Control": "private, no-store" },
+    });
+  }
+  if (!ready) return selectionUnavailable();
+  if (backend?.status === 200 && confirmsPersonalSelection(backend)) {
+    try {
+      const data = await backend.json() as Record<string, unknown>;
+      if (Array.isArray(data.cards) || Array.isArray(data.items)) {
+        const check = await checkedProjectionFilter(env, snapshot, data, projectionFilter(snapshot, eligible, hidden));
+        if (!check) return selectionUnavailable();
+        const rows = normalizeBackendDiscoverSectionPayload(data, check);
+        // Successful exhaustion, including all candidates being hidden, is final.
+        return Response.json(rows, {
+          headers: { ...privateHeaders, "X-Discover-Ranking-Engine": "postgres_bm25_sql_hybrid" },
+        });
+      }
+    } catch {
+      // A malformed private result cannot authorize an unchecked public fallback.
+    }
+  }
+  if (authenticated) return selectionUnavailable();
+  const readableItems = selectableArticles(snapshot.items).filter(eligible);
+  const ranked = rankRelatedArticles(readableItems, {
+    url: articleUrl || undefined,
+    title: title || undefined,
+    topics,
+    limit,
+  }, hidden);
+  const check = await wholeWindowAuthority(env, snapshot, ranked);
+  if (!check) return selectionUnavailable();
+  const relatedCards = ranked.filter(check);
+  await Promise.all([
+    hydrateDiscoverCardsWithAuthorRegistry(relatedCards, env, request.url, ctx, {
+      enqueueMissing: false,
+    }),
+    hydrateDiscoverCardsWithPublisherBrandRegistry(relatedCards, env, request.url, ctx, {
+      enqueueMissing: false,
+    }),
+  ]);
+
+  return Response.json(
+    {
+      query: {
+        url: articleUrl || null,
+        title: title || null,
+        topics,
+      },
+      ranking_engine: "sql_rules_hybrid" as RankingEngineName,
+      cache_status: cacheStatus,
+      count: relatedCards.length,
+      items: relatedCards,
+      cards: relatedCards,
+    },
+    {
+      status: 200,
+      headers: {
+        "Cache-Control": env.DISCOVER_AUTOMATIC_READING === "true" ? "private, no-store" : request.headers.get("Authorization") ? "private, max-age=60" : "public, max-age=300",
+        Vary: "Authorization",
+        "X-Discover-Cache": cacheStatus,
+      },
+    }
+  );
+}
+
+// Current directory is the same source authority used by the scheduled collector.
+// Return opaque exact endpoint references; no caller-selected URLs or slugs.
+export async function currentManualDiscoverSources(env: DiscoverEnv) {
+  const [directory, states] = await Promise.all([
+    fetchDiscoverCatalogSourceDirectory(env, "current"), fetchDiscoverCatalogSourceStates(env, "current"),
+  ]);
+  if (!directory.length || !states.size) throw new Error("manual_directory_unavailable");
+  return mergeDiscoverSourceDirectories(CURATED_DISCOVER_SOURCES, directory)
+    .filter(source => {
+      const state = states.get(directoryFeedKey(source.feedUrl));
+      return source.isActive === true && state?.is_active === true && state.is_withdrawn === false &&
+        !discoverOwnerPaywallHeld(source.domain) && !discoverOwnerPaywallUrl(source.feedUrl) &&
+        !isBlocklistedDomain(source.feedUrl, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA);
+    })
+    .map(source => ({ reference: sourceStateDigest(source), source }));
+}
+
+export async function captureManualDiscoverSource(env: DiscoverEnv, reference: string, beforeOrigin?: () => Promise<void>) {
+  const source = (await currentManualDiscoverSources(env)).find(row => row.reference === reference)?.source;
+  if (!source) return { outcome: "source_changed", items: [] as DiscoverCatalogArticle[] };
+  await beforeOrigin?.();
+  const result = await fetchSingleFeed(source, new Date().toISOString(), undefined, undefined, undefined, true);
+  const rssOnlyFacts = await rssOnlyOrigins(env.CONTENT_BUCKET, result.rssOnlyOrigins || []);
+  const items = result.items.filter(item => !rssOnlyItem(item, rssOnlyFacts) && !discoverOwnerPaywallHeld(item.source_domain) &&
+    !discoverOwnerPaywallUrl(item.canonical_url) && !isNonEssayDiscoverCandidate(item) &&
+    !isBlocklistedDomain(item.canonical_url, env.EXTRACTION_DOMAIN_BLOCKLIST, env.EXTRACTION_BLOCKLIST_EXTRA))
+    .map(item => ({ ...item, summary: "", cover_image_url: null, manual_feed_url: source.feedUrl }));
+  return { outcome: result.ok ? "captured" : result.failure || "source_unavailable", items };
+}

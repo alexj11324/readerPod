@@ -1,0 +1,144 @@
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift b/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift
+index 0cf015f..3fb36de 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift
+@@ -287,6 +287,15 @@ public struct ArticleReaderView: View {
+             if isCurrent() { clearGuardedBody(from: .retry) }
+         }
+     }
++    // A current saved edition can temporarily lose its body without
++    // changing identity. Only the exact still-renderable UTF-8 may copy.
++    static func currentCodeCopyText(for rendered: ContentBlock, in blocks: [ContentBlock]) -> String? {
++        guard rendered.blockType == "code",
++              let current = blocks.first(where: { $0.blockType == "code" && $0.locatorID == rendered.locatorID }),
++              current.plainText.utf8.elementsEqual(rendered.plainText.utf8) else { return nil }
++        return current.plainText
++    }
++
+     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
+     private func refreshFindSnapshot() {
+         findController.updateArticleSnapshot(signature: findSnapshotKey, scope: liveItem.textScope, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
+@@ -298,6 +307,11 @@ public struct ArticleReaderView: View {
+                 theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
+ 
+                 let currentItem = liveItem
++                let renderedCopyScope = currentItem.textScope
++                let renderedCopyEpoch = store.readingEpoch
++                let renderedCopyOwner = currentItem.readOwnerKey
++                let canOfferCodeCopy = store.canUseCurrentProductAccount && renderedCopyEpoch != nil
++                    && renderedCopyOwner != nil && renderedCopyOwner == store.signedReadingOwner
+                 let blocks = displayBlocks
+                 let lastProse = blocks.last(where: { $0.representsReadingText })?.locatorID
+                 let previewTextBlocks = blocks.filter {
+@@ -474,6 +488,21 @@ public struct ArticleReaderView: View {
+                                         #endif
+                                         showToast(icon: "doc.on.doc", message: "Copied passage")
+                                     },
++                                    onCopyCode: block.blockType == "code" && canOfferCodeCopy ? {
++                                        #if canImport(UIKit)
++                                        let current = liveItem
++                                        guard readerOnScreen, store.canUseCurrentProductAccount,
++                                              let owner = renderedCopyOwner, owner == store.signedReadingOwner,
++                                              let epoch = renderedCopyEpoch, epoch == store.readingEpoch,
++                                              current.id == currentItem.id, current.readOwnerKey == owner,
++                                              store.isVisibleLibraryItem(current),
++                                              renderedCopyScope.isCurrent, current.textScope == renderedCopyScope,
++                                              let text = Self.currentCodeCopyText(for: block, in: displayBlocks) else { return }
++                                        UIPasteboard.general.string = text
++                                        showToast(icon: "doc.on.doc", message: "Code copied")
++                                        UIAccessibility.post(notification: .announcement, argument: "Code copied")
++                                        #endif
++                                    } : nil,
+                                     onAskFolio: { selectedQuote in
+                                         activeSheet = .folio(selectedBlock: block, selectedQuote: selectedQuote, initialPrompt: nil)
+                                     },
+@@ -669,7 +698,10 @@ public struct ArticleReaderView: View {
+                     clearGuardedBody(from: .retry)
+                 }
+             }
+-            .onChange(of: store.readingEpoch) { _, _ in clearGuardedBody() }
++            .onChange(of: store.readingEpoch) { _, _ in
++                clearGuardedBody()
++                if toastState?.message == "Code copied" { toastState = nil }
++            }
+             .onChange(of: readingWork, initial: true) { _, work in switchReadingWork(work) }
+             .task(id: visit?.id) {
+                 guard let current = visit else { return }
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift b/ios/Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift
+index 8e08d19..e55446e 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift
+@@ -37,6 +37,7 @@ struct ReaderContentBlockView: View {
+     let onQuickHighlight: (HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void
+     let onEditNote: (HighlightAnchor?, String?) -> Void
+     let onCopyText: () -> Void
++    var onCopyCode: (() -> Void)? = nil
+     let onAskFolio: (String?) -> Void
+     let onRemoveHighlight: () -> Void
+     var onChangeHighlightColor: ((ReaderAnnotation, HighlightColor) -> Void)? = nil
+@@ -347,12 +348,30 @@ struct ReaderContentBlockView: View {
+ 
+         case "code":
+             VStack(alignment: .leading, spacing: 0) {
+-                if let codeLanguage, !codeLanguage.isEmpty {
+-                    Text(codeLanguage)
+-                        .font(DesignTokens.Typography.captionSemibold)
+-                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+-                        .padding(.horizontal, DesignTokens.Spacing.md)
+-                        .padding(.top, DesignTokens.Spacing.sm)
++                if codeLanguage?.isEmpty == false || onCopyCode != nil {
++                    HStack {
++                        if let codeLanguage, !codeLanguage.isEmpty {
++                            Text(codeLanguage)
++                                .font(DesignTokens.Typography.captionSemibold)
++                                .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
++                        }
++                        Spacer(minLength: DesignTokens.Spacing.sm)
++                        #if canImport(UIKit)
++                        if let onCopyCode {
++                            Button(action: onCopyCode) {
++                                Label("Copy code", systemImage: "doc.on.doc")
++                                    .labelStyle(.titleAndIcon)
++                                    .frame(minWidth: 44, minHeight: 44)
++                                    .contentShape(Rectangle())
++                            }
++                            .buttonStyle(.plain)
++                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
++                            .accessibilityIdentifier("reader.code.copy")
++                        }
++                        #endif
++                    }
++                    .padding(.horizontal, DesignTokens.Spacing.md)
++                    .padding(.top, onCopyCode == nil ? DesignTokens.Spacing.sm : 0)
+                 }
+                 ScrollView(.horizontal, showsIndicators: false) {
+                     Text(highlightedAttributedString(block.plainText, track: .original))
+diff --git a/ios/Tests/ReaderScopedTextTests.swift b/ios/Tests/ReaderScopedTextTests.swift
+index 527909d..6e52db6 100644
+--- a/ios/Tests/ReaderScopedTextTests.swift
++++ b/ios/Tests/ReaderScopedTextTests.swift
+@@ -22,6 +22,24 @@ struct ReaderScopedTextTests {
+         )
+     }
+ 
++    @Test func codeCopyRequiresTheSameCurrentlyVisibleUTF8() {
++        let rendered = ContentBlock(locatorID: "copy-fence", position: 0, blockType: "code",
++                                    plainText: "\te\u{0301}  \n")
++        var article = work("copy")
++        article.blocks = [rendered]
++        let unavailable = article.withoutPublishedBody()
++        let resolve = ArticleReaderView.currentCodeCopyText
++        #expect(unavailable.id == article.id && unavailable.contentVersion == article.contentVersion)
++        #expect(resolve(rendered, article.blocks).map { Array($0.utf8) } == Array(rendered.plainText.utf8))
++        #expect(resolve(rendered, unavailable.blocks) == nil)
++        #expect(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
++                       blockType: "code", plainText: "\t\u{00E9}  \n")]) == nil)
++        #expect(resolve(rendered, [ContentBlock(locatorID: rendered.locatorID, position: 0,
++                       blockType: "paragraph", plainText: rendered.plainText)]) == nil)
++        #expect(resolve(rendered, [ContentBlock(locatorID: "different-fence", position: 0,
++                       blockType: "code", plainText: rendered.plainText)]) == nil)
++    }
++
+     @Test func translationTargetUsesCurrentThenDistinctRecentThenSupportedLocale() throws {
+         let suite = "offline-reader-target-" + UUID().uuidString
+         let settings = try #require(UserDefaults(suiteName: suite))

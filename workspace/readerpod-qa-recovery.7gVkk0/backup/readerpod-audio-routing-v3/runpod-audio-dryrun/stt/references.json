@@ -1,0 +1,116 @@
+{
+  "checked_utc": "2026-12-15",
+  "runpod_plugin_commit": "c3ea6d4613cdf776c6caaac5d63abaea01747bd0",
+  "references": [
+    {
+      "title": "Runpod agent skills",
+      "url": "https://docs.runpod.io/get-started/agent-skills"
+    },
+    {
+      "title": "Runpod load balancing",
+      "url": "https://docs.runpod.io/serverless/load-balancing/overview"
+    },
+    {
+      "title": "Runpod flex billing",
+      "url": "https://docs.runpod.io/serverless/pricing"
+    },
+    {
+      "title": "Public Serverless prices",
+      "url": "https://www.runpod.io/pricing"
+    },
+    {
+      "title": "Cohere Transcribe 2 for vLLM",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm/commit/faabecdb2427a8a7d2ea1715927cb8cf8caf4f25"
+    },
+    {
+      "title": "Cohere upstream serving flags + word timestamps",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm"
+    },
+    {
+      "title": "Cohere full model card",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+    },
+    {
+      "title": "amd64 image manifest",
+      "url": "https://hub.docker.com/layers/vllm/vllm-openai/cohere-asr-v2/images/sha256-6aeb193125b6d13449d20a6d85c570a3d3040c8064650a54dcad5a1e62efc03a"
+    },
+    {
+      "title": "FFmpeg segment muxer",
+      "url": "https://ffmpeg.org/ffmpeg-formats.html#segment_002c-stream_005fsegment_002c-ssegment"
+    },
+    {
+      "title": "vLLM request/response reference (not necessarily the pinned image build)",
+      "url": "https://github.com/vllm-project/vllm/blob/1bdaf4aa86f732386a68a4e2823ce9c70499cfd2/vllm/entrypoints/speech_to_text/transcription/protocol.py"
+    },
+    {
+      "title": "Runpod create endpoint OpenAPI 3.1.0",
+      "url": "https://docs.runpod.io/api-reference-v2/serverless/create-a-serverless-endpoint.md"
+    },
+    {
+      "title": "HF public file checksum",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm/blob/main/model.safetensors"
+    },
+    {
+      "title": "Official processor metadata",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm/blob/main/processor_config.json"
+    },
+    {
+      "title": "Upstream parity fixtures (not executed)",
+      "url": "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm/tree/main/tests"
+    }
+  ],
+  "runpod_skill_files": [
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod/SKILL.md",
+      "blob_sha": "a51a428e6d329951d86ddd4840ebfbfdf37ac3a1"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-serverless-deploy/SKILL.md",
+      "blob_sha": "b6fdb5d1b0c7d73509e742c492c0b0346e99ab1a"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-vllm/SKILL.md",
+      "blob_sha": "d87f54e112aa27b48117a999c893de726701951c"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-build-template/SKILL.md",
+      "blob_sha": "64954e9850dd8afb31dedce440a0897b817048f9"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-cost-audit/SKILL.md",
+      "blob_sha": "de092bf63a514492ed62bbbe424de74666243e2f"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/.codex-plugin/plugin.json",
+      "blob_sha": "401ebb4cfb6e0e4b35ea3e5b2673b00a5a20cc46"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-discovery/SKILL.md",
+      "blob_sha": "c759492e0a9b0a4746b8d9e28e09954cb9b10acb"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-vllm/reference/lb-endpoint.md",
+      "blob_sha": "9415f2653d284c8cb539327fce7e2b4e8d7209c9"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-build-template/reference/serverless-load-balanced.md",
+      "blob_sha": "93373c93d4b28dbc6c2fae3bbe228dfaa1c1ec83"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-serverless-deploy/reference/scenarios.md",
+      "blob_sha": "edcd555ef700e99455d3b2c44ede77fe4287043e"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod/golden-paths/27-vllm-pod-to-endpoint/README.md",
+      "blob_sha": "a222dbe5a257217fac78016711c0ef2f31561ac1"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-usage/reference/gpu-selection.md",
+      "blob_sha": "3a04464bd67acccee37fa4f6e6e1eca40d6db3bd"
+    },
+    {
+      "url": "https://github.com/runpod/runpod-plugins-official/blob/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills/runpod-usage/reference/development-loop.md",
+      "blob_sha": "eddad2d742ae1582533230056d36795a0f957009"
+    }
+  ]
+}

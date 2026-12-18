@@ -1,0 +1,5 @@
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -16,0 +17,2 @@
++
++For [#7](https://github.com/alexj11324/readerPod/issues/7), a successfully stored podcast transcript is reused unchanged, including speakers and timestamps. Never poll publishers, recheck origin on open, replace a ready track, or expose a re-transcribe control; a failed first commit can retry, a proven bad committed track requires explicit repair, and ownership/account deletion/explicit legal takedowns remain enforced.

@@ -1,0 +1,317 @@
+{
+  "docs": {
+    "ming-conf.json": {
+      "sha256": "2fb0767361b3cd3f41dc9392709fc23fe5b40a39f19d70a38d04acabe991822c",
+      "url": "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B/raw/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/config.json"
+    },
+    "ming-hf-license": {
+      "sha256": "2872f1918dfc04fdeb7f5d66d8d1b773594c9375e7c8f7bda39780bb97ad4fba",
+      "url": "https://huggingface.co/inclusionAI/Ming-3.0-tts-0.5B/raw/ffd36ab5764c39c7e5565dfed66a3aeeced58ab9/LICENSE"
+    },
+    "ming-license.md": {
+      "sha256": "2872f1918dfc04fdeb7f5d66d8d1b773594c9375e7c8f7bda39780bb97ad4fba",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/LICENSE"
+    },
+    "ming-model.py": {
+      "sha256": "0e543f51238c2e1dd457ad48589f9538781e65282d9db91d37bd5a49a4e3f73d",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/ming_tts.py"
+    },
+    "ming-presets.md": {
+      "sha256": "189fc360b02153431ff6e6fc46e90cab4e75ff4baf06ab809ddc9ab41bf7a257",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/cookbooks/instruction_en.md"
+    },
+    "ming-readme.md": {
+      "sha256": "e255094f566adc8b30db4710eb8bc4a8d5f9cdd7a6ff94ef33098ccc748c8b97",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/README.md"
+    },
+    "ming-require.txt": {
+      "sha256": "3393b53cb5fd91729eb075451def83f139ded3dfe7e6cab543f1eadd0e9094da",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/requirements.txt"
+    },
+    "ming-stable-cook.md": {
+      "sha256": "0e3216f9ec8353b1f6feda5536796a12794a3b01a616f7cc05b4bae70239b355",
+      "url": "https://raw.githubusercontent.com/sgl-project/sglang-omni/v0.2.0/docs/cookbook/ming3_tts.md"
+    },
+    "ming-tasks.py": {
+      "sha256": "26a40e152cd5b84ce9c180b8286bc0cb9081eb7f0c804ee0dea54ce44bdf27c0",
+      "url": "https://raw.githubusercontent.com/inclusionAI/Ming-3.0-tts/c88c023ea6ccc08fd1e7a1d289cb6246c21deff1/tts_tasks.py"
+    },
+    "ming-torch-image.json": {
+      "sha256": "1f3fbc5c81bcbd062171520a7f2183d88e372a33337c53b0e324f129b817d9ae",
+      "url": "https://hub.docker.com/v2/repositories/pytorch/pytorch/tags/2.6.0-cuda12.4-cudnn9-runtime"
+    },
+    "omni-base.yaml": {
+      "sha256": "7b8ee79442f44bd8ade69d04f0c24c7ef8393722c4a51a2185a406f32a105e3b",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm-omni/06a28821a7f72bdb436c3df656b10f67fded0846/vllm_omni/deploy/qwen3_tts.yaml"
+    },
+    "omni-pinned.md": {
+      "sha256": "b753d79e5e834c4548238ea4c8e0216c926d220f1b365867d5058ef4cefca1c9",
+      "url": "https://raw.githubusercontent.com/vllm-project/vllm-omni/06a28821a7f72bdb436c3df656b10f67fded0846/recipes/Qwen/Qwen3-TTS.md"
+    },
+    "qwen-card.md": {
+      "sha256": "64f65e809b51cc0c35f393fbbfcc2d735c0cb3fdbbc6f3fdc4a5e6ce55e9d088",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/raw/0c0e3051f131929182e2c023b9537f8b1c68adfe/README.md"
+    },
+    "qwen-conf.json": {
+      "sha256": "17a07f527a1c25ea30b4e023a184482a23d3e279d697b1dc81b1bde498d29cf9",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/raw/0c0e3051f131929182e2c023b9537f8b1c68adfe/config.json"
+    },
+    "qwen-env-image.json": {
+      "sha256": "e10318f458d278454dca07827cc2dc0779d3e83909f5b5b0c640b77cd7dec154",
+      "url": "https://hub.docker.com/v2/repositories/pytorch/pytorch/tags/2.8.0-cuda12.8-cudnn9-runtime"
+    },
+    "qwen-speech-tokenizer.json": {
+      "sha256": "ee65bb901c876664ab8707c487157aa1a6ee57c65969b28fb5ec9dc211e68167",
+      "url": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice/raw/0c0e3051f131929182e2c023b9537f8b1c68adfe/speech_tokenizer/config.json"
+    },
+    "qwen-stable.whl": {
+      "sha256": "11a290d8dabc7ef91a90c54478c8ab19b3edb1d85c0882313721892bdc4af15d",
+      "url": "https://files.pythonhosted.org/packages/31/01/95f3ae26f5b7eb2105f69ad2c15af5a28b9ebdd1258a0b27541f5ebd6225/qwen_tts-0.1.1-py3-none-any.whl"
+    },
+    "rp-agent.md": {
+      "sha256": "d643a25dc144390006216643d2c54842bd7f926859655947b96e4405547bd631",
+      "url": "https://docs.runpod.io/get-started/agent-skills.md"
+    },
+    "rp-gpu.md": {
+      "sha256": "5a17d66782e8f8219a66e87581bbd69879d9a9fc9cb1a79ca5ea09d68ba78e4d",
+      "url": "https://docs.runpod.io/sdk/configuration/gpu-types.md"
+    },
+    "rp-lb.md": {
+      "sha256": "a4083f624d78b0339084e5f6cd4a788522ae2cf0ba8bb076f8ad8f3cd33ee18b",
+      "url": "https://docs.runpod.io/serverless/load-balancing/overview.md"
+    },
+    "rp-model.md": {
+      "sha256": "f9e90c8143b981e98f5a6f93b73bf1afcf7f1bf18361c502a879bf8c0e81be24",
+      "url": "https://docs.runpod.io/serverless/endpoints/model-caching.md"
+    },
+    "rp-v2.md": {
+      "sha256": "e3db7976104a8be57e7f49d7321f2f5db65b60fdd1460890d922a368ff6ec865",
+      "url": "https://docs.runpod.io/api-reference-v2/serverless/create-a-serverless-endpoint.md"
+    }
+  },
+  "format": 2,
+  "models": {
+    "ming": {
+      "api": "ming_tts.MingTTS.synthesize",
+      "base_image": {
+        "compressed_bytes": 3314094972,
+        "digest": "sha256:77f17f843507062875ce8be2a6f76aa6aa3df7f9ef1e31d9d7432f4b0f563dee",
+        "platform": "linux/amd64",
+        "runtime": "pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime"
+      },
+      "cache_bytes": 3003264578,
+      "cuda_floor": "12.4",
+      "display_name": "Ming-3.0-tts-0.5B",
+      "engine": {
+        "repo": "https://github.com/inclusionAI/Ming-3.0-tts",
+        "revision": "c88c023ea6ccc08fd1e7a1d289cb6246c21deff1"
+      },
+      "files": {
+        "added_tokens.json": {
+          "bytes": 1785,
+          "git_blob": "6ed12db23265d04f85fef76b45a75fe6e0a2c5d9"
+        },
+        "campplus.onnx": {
+          "bytes": 28303423,
+          "sha256": "a6ac6a63997761ae2997373e2ee1c47040854b4b759ea41ec48e4e42df0f4d73"
+        },
+        "config.json": {
+          "bytes": 4754,
+          "git_blob": "3b33bfbb7b316f212e3baa4c36b9469666305aa5"
+        },
+        "configuration.json": {
+          "bytes": 51,
+          "git_blob": "b120f7ddae024b7ce9634614656c5120a241fa20"
+        },
+        "merges.txt": {
+          "bytes": 1671853,
+          "git_blob": "31349551d90c7606f325fe0f11bbb8bd5fa0d7c7"
+        },
+        "model.safetensors": {
+          "bytes": 2959055504,
+          "sha256": "45c4d78d8ad6b1d942e3da86ba035fece02de569f7b2ca7e9d121dfaf18d674c"
+        },
+        "special_tokens_map.json": {
+          "bytes": 2726,
+          "git_blob": "cfdd7ee20831ec9f4dc5db451063915b94381ce3"
+        },
+        "tokenizer.json": {
+          "bytes": 11431389,
+          "sha256": "87d54ca3b44ea2f822ba39a0a45cb1b61644bd6606d9d3536dea75367bffb06d"
+        },
+        "tokenizer_config.json": {
+          "bytes": 16260,
+          "git_blob": "d26ca5cf2e50334e29ff075de13e7b3bed3c383b"
+        },
+        "vocab.json": {
+          "bytes": 2776833,
+          "git_blob": "4783fe10ac3adce15ac8f358ef5462739852c569"
+        }
+      },
+      "id": "inclusionAI/Ming-3.0-tts-0.5B",
+      "key": "runpod.tts.ming-3.0-tts-0.5b",
+      "license": "mit",
+      "revision": "ffd36ab5764c39c7e5565dfed66a3aeeced58ab9",
+      "sample_rate": 44100,
+      "service_image_digest": null,
+      "transformers": "transformers==4.46.3",
+      "voices": [
+        {
+          "id": "US_Emma",
+          "language": "en-US",
+          "name": "Emma"
+        },
+        {
+          "id": "UK_Charlotte",
+          "language": "en-GB",
+          "name": "Charlotte"
+        },
+        {
+          "id": "UK_George",
+          "language": "en-GB",
+          "name": "George"
+        },
+        {
+          "id": "灵小柔",
+          "language": "zh-CN",
+          "name": "灵小柔"
+        },
+        {
+          "id": "灵楷",
+          "language": "zh-CN",
+          "name": "灵楷"
+        }
+      ]
+    },
+    "qwen": {
+      "api": "qwen_tts.Qwen3TTSModel.generate_custom_voice",
+      "base_image": {
+        "compressed_bytes": 4288258545,
+        "digest": "sha256:417bd75df6365104c283ea4c1651fb3530d9eb5a4c2fafa51943cff2a94e6385",
+        "platform": "linux/amd64",
+        "runtime": "pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime"
+      },
+      "cache_bytes": 4520159586,
+      "cuda_floor": "12.8",
+      "display_name": "Qwen3-TTS-12Hz-1.7B-CustomVoice",
+      "engine": {
+        "package": "qwen-tts==0.1.1",
+        "revision": "11a290d8dabc7ef91a90c54478c8ab19b3edb1d85c0882313721892bdc4af15d",
+        "wheel": "qwen_tts-0.1.1-py3-none-any.whl"
+      },
+      "files": {
+        "config.json": {
+          "bytes": 4908,
+          "git_blob": "95d74b20b7485f5dfa09d05988d6c606ec226811"
+        },
+        "generation_config.json": {
+          "bytes": 245,
+          "git_blob": "1872b16d4535564abf2db5d6debe6cddd82b7f2e"
+        },
+        "merges.txt": {
+          "bytes": 1671839,
+          "git_blob": "20024bfe7c83998e9aeaf98a0cd6a2ce6306c2f0"
+        },
+        "model.safetensors": {
+          "bytes": 3833402552,
+          "sha256": "38b1d5971bdbd982b561cccec982669a53b0537c3cf5e9bd4778ed07bb2f5137"
+        },
+        "preprocessor_config.json": {
+          "bytes": 127,
+          "git_blob": "0525dd953bb9241912f7147666f0d535165d5d4f"
+        },
+        "speech_tokenizer/config.json": {
+          "bytes": 2336,
+          "git_blob": "06cc8dc4c5ec8a1929086b71b98c313020d9268b"
+        },
+        "speech_tokenizer/configuration.json": {
+          "bytes": 76,
+          "git_blob": "ab58e2eaf53cd14a1a2a7527d9261ceea93a24cd"
+        },
+        "speech_tokenizer/model.safetensors": {
+          "bytes": 682293092,
+          "sha256": "836b7b357f5ea43e889936a3709af68dfe3751881acefe4ecf0dbd30ba571258"
+        },
+        "speech_tokenizer/preprocessor_config.json": {
+          "bytes": 234,
+          "git_blob": "ba40914f4f49ab98a8ca545d4892ef7291a39592"
+        },
+        "tokenizer_config.json": {
+          "bytes": 7344,
+          "git_blob": "6ff9fd60cc623bb54bbd603cbd418c97a11528d7"
+        },
+        "vocab.json": {
+          "bytes": 2776833,
+          "git_blob": "4783fe10ac3adce15ac8f358ef5462739852c569"
+        }
+      },
+      "id": "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+      "key": "runpod.tts.qwen3-tts-12hz-1.7b-customvoice",
+      "license": "apache-2.0",
+      "revision": "0c0e3051f131929182e2c023b9537f8b1c68adfe",
+      "sample_rate": 24000,
+      "service_image_digest": null,
+      "transformers": "transformers==4.57.3",
+      "voices": [
+        {
+          "id": "ryan",
+          "language": "en-US",
+          "name": "Ryan"
+        },
+        {
+          "id": "aiden",
+          "language": "en-US",
+          "name": "Aiden"
+        },
+        {
+          "id": "serena",
+          "language": "zh-CN",
+          "name": "Serena"
+        },
+        {
+          "id": "vivian",
+          "language": "zh-CN",
+          "name": "Vivian"
+        },
+        {
+          "id": "uncle_fu",
+          "language": "zh-CN",
+          "name": "Uncle Fu"
+        },
+        {
+          "id": "eric",
+          "language": "zh-CN",
+          "name": "Eric · 四川话"
+        },
+        {
+          "id": "dylan",
+          "language": "zh-CN",
+          "name": "Dylan · 北京话"
+        },
+        {
+          "id": "ono_anna",
+          "language": "ja-JP",
+          "name": "Ono Anna"
+        },
+        {
+          "id": "sohee",
+          "language": "ko-KR",
+          "name": "Sohee"
+        }
+      ]
+    }
+  },
+  "production_enabled": false,
+  "release_default": null,
+  "runpod": {
+    "revision": "c3ea6d4613cdf776c6caaac5d63abaea01747bd0",
+    "skills": {
+      "runpod": "fc1076b7f67cefb6a4efafa4ef8095879f2af73565907b0d26185234cf82e78e",
+      "runpod-build-template": "0cda4628c685c1dfc85660c78b09405f43eb270756fc1aa177875a141388b340",
+      "runpod-cost-audit": "034c8f26583924dca62c1c52f2704c6a7c329b4bb944aeeaca334201a6ab4c2b",
+      "runpod-serverless-deploy": "c0e69acdb14178b919f77de282e7ad83544829176b6981aa48c685f929ac3a9c",
+      "runpod-vllm": "f2fad7223607ef723986341b2f82cfcee14459e03ffc065cd9b231b00039acc5"
+    },
+    "source": "https://github.com/runpod/runpod-plugins-official/tree/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills"
+  }
+}

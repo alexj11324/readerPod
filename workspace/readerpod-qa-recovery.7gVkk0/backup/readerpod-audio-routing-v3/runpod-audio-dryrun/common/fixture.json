@@ -1,0 +1,18 @@
+{
+  "envelope": {
+    "operation": "tts",
+    "owner_id": "00000000-0000-4000-8000-000000000001",
+    "article_id": "00000000-0000-4000-8000-000000000002",
+    "content_version": 7,
+    "source_sha256": "acacacacacacacacacacacacacacacacacacacacacacacacacacacacacacacac",
+    "model_id": "example/test-only",
+    "model_revision": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "language": "zh-Hans",
+    "params": {
+      "speed_milli": 1000,
+      "voice": "示例",
+      "normalize": true
+    }
+  },
+  "key": "352d640d92ebc59c90b6a898f526f40d731168c5eab75abcf1bead5939d9c6fb"
+}

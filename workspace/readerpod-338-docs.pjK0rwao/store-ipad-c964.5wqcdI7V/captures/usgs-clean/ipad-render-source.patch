@@ -1,0 +1,222 @@
+diff --git a/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift b/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
+index e7c6311..478d11a 100644
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ReaderNativeFindHost.swift
+@@ -458,46 +458,101 @@ extension View {
+ #if DEBUG
+ @MainActor
+ enum ReaderNativeAcceptanceSeed {
+-    static let itemID = "item-acceptance-native-reader-47"
+-    static let articleID = "art-acceptance-native-reader-47"
++    static let itemID = "item-store-capture-usgs-old-faithful"
++    static let articleID = "art-store-capture-usgs-old-faithful"
+ 
+     /// Pure, side-effect-free fixture builder safe to call inside SwiftUI `body`.
+     static func makeSeedItem() -> LibraryItemViewModel {
+-        let p1 = "A river flows steadily past every reader; every river carries ideas worth keeping; watch the river move without trying to store the ocean."
+-        let p2 = "Return to the river tomorrow and drink from the river with fresh curiosity."
+-        let p3 = "把待读清单当作一条河流，你只需掬起打动你的那一瓢水，不必喝光整条河流。"
+-
+-        let blk1 = ContentBlock(locatorID: "blk_v1_0001_47000001", position: 0, blockType: "paragraph", plainText: p1)
+-        let blk2 = ContentBlock(locatorID: "blk_v1_0002_47000002", position: 1, blockType: "paragraph", plainText: p2)
+-        let blk3 = ContentBlock(locatorID: "blk_v1_0003_47000003", position: 2, blockType: "paragraph", plainText: p3)
++        let paragraphs = [
++            "Old Faithful is the most famous geyser in the world, but who named the iconic feature? And how does the current frequency of its eruptions compare to when it was first described?",
++            "Yellowstone Caldera Chronicles is a weekly column written by scientists and collaborators of the Yellowstone Volcano Observatory. This week's contribution is from Mike Poland, Research Geophysicist with the U.S. Geological Survey and Scientist-in-Charge of the Yellowstone Volcano Observatory, and Shaul Hurwitz, Research Hydrologist with the U.S. Geological Survey.",
++            "Old Faithful’s fame is well deserved. The geyser has been erupting at regular intervals for as long as records exist, and it delights visitors from around the world with its eruptions of boiling water. These eruptions regularly reach more than 130 feet (40 meters) and typically last for several minutes.",
++            "Old Faithful is located in the Upper Geyser Basin of Yellowstone National Park, home to the densest concentration of geysers anywhere in the world. In about 1 square mile (about 2.6 square kilometers) of area lie approximately 150 geysers!",
++            "There are no concrete records of what Native Americans might have thought of Old Faithful. Obsidian flakes found at multiple locations around the Upper Geyser Basin, however, indicate that the area was well known to native peoples. The first known Euro-American explorer to the Yellowstone region was John Colter, who explored the area alone in 1807-1808. It is not known if Colter traversed the Upper Geyser Basin or witnessed eruptions of Old Faithful. In 1864, a gold prospector named George Harvey Bacon reportedly traveled through the area with Native Americans and, according to one of his descendants, “spoke of a geyser which was regular in its eruptions and [which] later was called Old Faithful.” A mountaineer also reportedly first witnessed the geyser in 1864 and reported that, to his knowledge, it had not missed an eruption between that year and the time he was interviewed, in 1883.",
++            "The first officially documented observations of the geyser came in 1870, with the Washburn-Doane-Langford expedition to the region. The geyser was reportedly named by Nathanial Langford, who noted: “It spouted at regular intervals nine times during our stay, the columns of boiling water being thrown from ninety to one hundred and twenty-five feet at each discharge, which lasted from fifteen to twenty minutes. We gave it the name of \"Old Faithful.” This name was confirmed by Ferdinand V. Hayden, who led the 1871 geological survey that resulted in- the establishment of Yellowstone as the world’s first national park in 1872. Of Old Faithful, Hayden wrote: “This geyser was named by Mr. N. P. Langford, and well sustains the reputation given it by the Doane and Washburn expedition of 1870. It has been called the Guardian of the Valley. It is so regular in its operations and they occur so frequently that it has afforded unusual facilities for observation.”",
++            "The time between Old Faithful eruptions has not remained constant over the years. In the 1870s, explorers noted that the time between eruptions was 60-70 minutes. This remained the case through the 1950s, but then began to lengthen to the average today, which is 94 +/- 10 minutes between eruptions. About 2% of all eruptions are short, lasting only about 2.5 minutes. Following these short eruptions, the time to the next eruption is likewise shorter, about 65 minutes.",
++            "The lengthening of time between eruptions did not happen smoothly, but instead occurred as a result of nearby seismic events, including the 1959 M7.3 Hebgen Lake (Montana) earthquake, the 1975 M6.1 Norris Geyser Basin earthquake, and the 1983 M6.9 Borah Peak (Idaho) earthquake. In the months following each of these events, the interval between eruptions at Old Faithful increased and maintained a new, longer time period. For example, prior to the 1983 Borah Peak earthquake, Old Faithful erupted on average every 69–70 minutes, but 4 months after the earthquake the interval had increased and stabilized at 77–78 minutes.",
++            "There is also evidence that rainfall can impact Old Faithful eruption intervals. During wet years, the interval is slightly less than during dry years, perhaps reflecting the greater volume of water that is available to feed eruptions. So even climate has an impact on how Old Faithful works!",
++            "Old Faithful has attracted attention since the first explorers visited the area, and no doubt from generations of Native Americans before then. The geyser is indeed a marvel, and like all of Yellowstone’s hydrothermal features, it is dynamic and ever changing."
++        ]
++        let blocks = paragraphs.enumerated().map { position, paragraph in
++            ContentBlock(
++                locatorID: String(format: "blk_v1_%04d_%08x", position + 1, 0x5100_0000 + position),
++                position: position,
++                blockType: "paragraph",
++                plainText: paragraph
++            )
++        }
+ 
+-        return LibraryItemViewModel(
++        var authored = LibraryItemViewModel(
+             id: itemID,
+             articleID: articleID,
+             sourceType: .web,
+-            canonicalURL: "https://readerpod.app/articles/native-reader-acceptance",
+-            sourceDomain: "readerpod.app",
+-            title: "Treat Your Reading List Like a River",
+-            authors: ["ReaderPod Editorial"],
+-            summary: "Deterministic fixture for native TextKit 2 highlights and UIFindInteraction occurrence stepping.",
++            canonicalURL: "https://www.usgs.gov/observatories/yvo/news/story-a-yellowstone-icon-old-faithful-geyser",
++            sourceDomain: "usgs.gov",
++            title: "The story of a Yellowstone icon: Old Faithful Geyser",
++            authors: ["Mike Poland", "Shaul Hurwitz"],
++            summary: "Old Faithful’s history, naming, and changing eruption intervals.",
+             state: .queue,
+             queueOrder: 1,
+             isPinned: false,
+             isFavorite: false,
+-            tags: ["reading"],
++            tags: ["Yellowstone"],
+             note: "",
+             accessState: .publicFull,
+             fallbackReason: nil,
+             importStatus: "ready",
+-            estimatedMinutes: 3,
+-            publishedAt: Date(timeIntervalSince1970: 1_760_000_000),
+-            savedAt: Date(timeIntervalSince1970: 1_760_000_000),
++            estimatedMinutes: 5,
++            publishedAt: Date(timeIntervalSince1970: 1_598_788_800),
++            savedAt: Date(timeIntervalSince1970: 1_598_788_800),
+             progressLocatorID: nil,
+             progressRatio: 0,
+-            blocks: [blk1, blk2, blk3],
++            blocks: blocks,
+             transcriptMetadata: nil,
+             transcriptSegments: []
+         )
++        authored.bodyCompleteness = .full
++        return authored
++    }
++
++    static func makeQueueItems() -> [LibraryItemViewModel] {
++        let first = makeSeedItem()
++        let paragraphs = [
++            "Yellowstone’s hot spring waters ultimately flow for thousands of miles before entering the ocean. But waters enter two different oceans—the Gulf of Mexico and the Pacific Ocean.",
++            "Yellowstone Caldera Chronicles is a weekly column written by scientists and collaborators of the Yellowstone Volcano Observatory. This week's contribution is from Shaul Hurwitz, Research Hydrologist with the U.S. Geological Survey.",
++            "There are numerous hot springs and a lot water flowing in Yellowstone, but what is the fate of the hot water erupted from Old Faithful Geyser, for example? Where does that water ultimately end up?",
++            "The journey begins when the thermal water gushes from Old Faithful into the nearby Firehole River, which drains all the water flowing out of hot springs and geysers in Yellowstone’s Upper, Midway (where the iconic Grand Prismatic Spring is located) and Lower Geyser Basins. At Madison Junction, the Firehole River merges with the Gibbon River carrying water from Norris Geyser Basin, to form the Madison River.",
++            "The Madison River, at this point, accounts for nearly half of the hot spring water discharged from the entire park, as indicated by the amount of chloride measured in the rivers.",
++            "The Madison River crosses from Wyoming to Montana just north of the town of West Yellowstone, Montana, and then into the Hebgen Lake Reservoir, the site of a large (M 7.3) earthquake in 1959. From there, the river heads north to the confluence with the Jefferson and Gallatin rivers in Central Montana to form the Missouri River.",
++            "The Yellowstone River, the largest watershed in Yellowstone National Park, also flows into the Missouri River in North Dakota after it has traversed much of Montana.",
++            "At more than 2,300 miles (3,700 km), the Missouri River is the longest river in North America. It cascades over several large falls before emptying into the Mississippi River north of St. Louis, Missouri. The journey along the Mississippi River from its confluence with the Missouri River to its mouth at the Gulf of Mexico is about 1,200 miles (about 1,900 kilometers) long.",
++            "In total, some of the water that erupted from Old Faithful geyser traveled for more than 3,700 miles (almost 6,000 kilometers) before entering the Gulf of Mexico. This is more than 1,000 miles longer than the flight distance between New York and Los Angeles.",
++            "But what is the path of water flowing out of hot springs near the shores of Shoshone, Lewis and Heart Lakes, all located in the Southern part of Yellowstone, to the ocean? After trickling into Shoshone Lake, water from the hot springs along its western shore flows down the Upper Lewis River, which begins at the southern end of Shoshone Lake and pours into Lewis Lake.",
++            "The Lewis River reemerges at the southern end of Lewis Lake and cascades through a steep canyon with several waterfalls into the Snake River near the southern boundary of Yellowstone National Park. The Snake River begins in southwest Yellowstone, then streams southwest into Grand Teton National Park, southern Idaho, the Oregon–Idaho border, and finally into the Columbia River in southeastern Washington after nearly 1,100 miles (1,750 km).",
++            "The Columbia River, which is the largest North American river that flows into the Pacific Ocean, flows for more than 300 miles (500 km) before entering the ocean on the Oregon-Washington border. In all, water from hot springs near the shores of Shoshone and Heart Lakes traverses about 1,400 miles (2,250 kilometers) before entering the Pacific Ocean.",
++            "Why does water that erupts from Old Faithful Geyser flow all the way to the Gulf of Mexico whereas water from the hot springs on the shores of Shoshone Lake end up in the Pacific Ocean? The continental divide, which runs for about 115 miles (185 kilometers) through much of southern Yellowstone National Park, forms a barrier that separates one drainage basin from another.",
++            "Water coursing north and east of the continental divide will flow out of the park through the Madison, Gardner, or Yellowstone Rivers and eventually to the Gulf of Mexico. Water streaming south and west of the divide will flow out of the park through the Snake and Fall Rivers and eventually to the Pacific Ocean.",
++            "The presence of the Continental Divide in the park can make for some curious features. Isa Lake is located directly astride the Continental Divide at Craig Pass along the road that connects Old Faithful and West Thumb Geyser Basin on the shore of Yellowstone Lake. Isa Lake is one of the few natural lakes in the world which drains to two different oceans. The east side of Isa Lake drains into the Lewis River and after a very long journey, into the Pacific Ocean.",
++            "The west side of the lake drains into the Firehole River and ultimately to the Gulf of Mexico.",
++            "So, the next time you happen to see Old Faithful Geyser erupting, take a moment to appreciate the long journey that the water is beginning. The waters of Yellowstone go on spectacular trips, ending in both oceans and traversing thousands of miles along the way!"
++        ]
++        let blocks = paragraphs.enumerated().map { position, paragraph in
++            ContentBlock(locatorID: String(format: "blk_v1_%04d_%08x", position + 1, 0x5200_0000 + position),
++                         position: position, blockType: "paragraph", plainText: paragraph)
++        }
++        var second = LibraryItemViewModel(
++            id: "item-store-capture-usgs-water", articleID: "art-store-capture-usgs-water",
++            sourceType: .web,
++            canonicalURL: "https://www.usgs.gov/observatories/yvo/news/long-journey-water-yellowstones-hot-springs-and-geysers-different-oceans",
++            sourceDomain: "usgs.gov", title: "The long journey of water from Yellowstone’s hot springs and geysers to different oceans",
++            authors: ["Shaul Hurwitz"], summary: "Follow Yellowstone’s thermal water to the Gulf of Mexico and the Pacific.",
++            state: .queue, queueOrder: 2, isPinned: false, isFavorite: false, tags: ["Yellowstone"], note: "",
++            accessState: .publicFull, fallbackReason: nil, importStatus: "ready", estimatedMinutes: 6,
++            publishedAt: Date(timeIntervalSince1970: 1_625_486_400), savedAt: first.savedAt,
++            progressLocatorID: nil, progressRatio: 0, blocks: blocks, transcriptMetadata: nil, transcriptSegments: []
++        )
++        second.bodyCompleteness = .full
++        return [first, second]
+     }
+ 
+     @discardableResult
+@@ -510,20 +565,20 @@ enum ReaderNativeAcceptanceSeed {
+             return store.items.first(where: { $0.id == itemID }) ?? item
+         }
+ 
+-        let blk1 = item.blocks[0]
+-        let blk2 = item.blocks[1]
+-        // Seed 4-color highlights + explicit underline + note on distinct exact UTF-16 offsets.
+-        let seeds: [(ContentBlock, Int, Int, HighlightColor, HighlightPresentationStyle, String)] = [
+-            (blk1, 2, 5, .yellow, .highlight, ""),
+-            (blk1, 48, 5, .blue, .highlight, ""),
+-            (blk1, 62, 19, .green, .highlight, "Core metaphor worth revisiting"),
+-            (blk2, 14, 5, .pink, .underline, "")
++        let seeds: [(Int, String, HighlightColor, HighlightPresentationStyle, String)] = [
++            (0, "who named the iconic feature?", .yellow, .highlight, ""),
++            (1, "Yellowstone Volcano Observatory", .blue, .highlight, "Compare the early observations with the modern eruption interval."),
++            (2, "130 feet (40 meters)", .green, .highlight, ""),
++            (3, "approximately 150 geysers!", .pink, .underline, "")
+         ]
+-        for (blk, start, length, color, style, note) in seeds {
++        for (position, phrase, color, style, note) in seeds {
++            let blk = item.blocks[position]
++            let range = (blk.plainText as NSString).range(of: phrase)
++            guard range.location != NSNotFound else { continue }
+             if let anchor = HighlightAnchorResolver.makeAnchor(
+                 locatorID: blk.locatorID,
+                 in: blk.plainText,
+-                selectedUTF16Range: UTF16TextRange(location: start, length: length),
++                selectedUTF16Range: UTF16TextRange(location: range.location, length: range.length),
+                 track: .original,
+                 viewLanguage: "en",
+                 contentVersion: 1
+diff --git a/ios/Apps/ReaderPodApp/ReaderPodApp.swift b/ios/Apps/ReaderPodApp/ReaderPodApp.swift
+index 6919765..9d0f99e 100644
+--- a/ios/Apps/ReaderPodApp/ReaderPodApp.swift
++++ b/ios/Apps/ReaderPodApp/ReaderPodApp.swift
+@@ -76,6 +76,16 @@ struct ReaderPodApp: App {
+         let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+         #if DEBUG
+         let launchArguments = ProcessInfo.processInfo.arguments
++        if launchArguments.contains("--store-capture-fixture"),
++           LiveServicesManager.apiBaseURL.absoluteString == "http://127.0.0.1:9" {
++            initialStore.items = ReaderNativeAcceptanceSeed.makeQueueItems()
++            for index in 0..<2 {
++                if let image = UIImage(named: "StoreCaptureCover\(index)"),
++                   let url = URL(string: "https://readerpod.example.invalid/cover-\(index).png") {
++                    RemoteImageCache.shared.seedMemoryCache(image, for: url)
++                }
++            }
++        }
+         if launchArguments.contains("reader_bilingual") {
+             initialStore.languagePreferences.preferredReadLanguage = .zhHans
+         }
+@@ -1022,6 +1032,11 @@ private struct AdaptiveRootView: View {
+                 }
+                 .id(screen)
+             }
++        case "reader_store_long":
++            NavigationStack {
++                ArticleReaderView(item: ReaderNativeAcceptanceSeed.makeSeedItem(), store: store, initialLanguageMode: .original)
++            }
++            .id(screen)
+         case "reader_native_highlights":
+             let nativeSeedItem = store.items.first(where: { $0.id == ReaderNativeAcceptanceSeed.itemID })
+                 ?? ReaderNativeAcceptanceSeed.makeSeedItem()
+diff --git a/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift b/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
+index d126de3..55c1275 100644
+--- a/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
++++ b/ios/Apps/ReaderPodApp/SharedUI/SourceFaviconView.swift
+@@ -280,6 +280,16 @@ public struct SourceFaviconView: View {
+         preferSiteIconOnly ? nil : artworkURL
+     }
+ 
++    private var useStoreCaptureNeutralBadge: Bool {
++        #if DEBUG
++        cleanDomain == "usgs.gov"
++            && ProcessInfo.processInfo.arguments.contains("--store-capture-fixture")
++            && LiveServicesManager.apiBaseURL.absoluteString == "http://127.0.0.1:9"
++        #else
++        false
++        #endif
++    }
++
+     private var effectiveIsCircular: Bool {
+         isCircular && effectiveArtworkURL != nil
+     }
+@@ -310,7 +320,9 @@ public struct SourceFaviconView: View {
+ 
+     public var body: some View {
+         Group {
+-            if let effectiveArtworkURL {
++            if useStoreCaptureNeutralBadge {
++                fallbackGlobe
++            } else if let effectiveArtworkURL {
+                 CachedRemoteImage(
+                     url: effectiveArtworkURL,
+                     content: { image in

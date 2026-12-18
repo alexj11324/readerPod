@@ -1,0 +1,796 @@
+diff --git a/backend/apps/accounts/auth.py b/backend/apps/accounts/auth.py
+index 9e9edd60cd33e8090457eb0ecce405d1cdc8d802..3988c7d0839c2e8495241a3088dc15ed1696532f 100644
+--- a/backend/apps/accounts/auth.py
++++ b/backend/apps/accounts/auth.py
+@@ -8,6 +8,7 @@ from django.conf import settings
+ from django.db.models import Exists, OuterRef, Q
+ from ninja.security import HttpBearer
+ 
++from apps.accounts.membership import attach_verified_membership
+ from apps.accounts.models import UserProfile
+ 
+ 
+@@ -99,17 +100,25 @@ class ClerkBearerAuth(HttpBearer):
+         subject = _extract_header(request, "X-ReaderPod-Api-User-Id", "HTTP_X_READERPOD_API_USER_ID")
+         return subject if 1 <= len(subject) <= 128 else None
+ 
++    def _worker_profile(self, request: Any, subject: str) -> UserProfile | None:
++        user = active_product_profile(subject)
++        if user is not None:
++            attach_verified_membership(user, _extract_header(
++                request, "X-ReaderPod-Membership", "HTTP_X_READERPOD_MEMBERSHIP"
++            ))
++        return user
++
+     def __call__(self, request: Any) -> UserProfile | None:
+         subject = self._verified_worker_subject(request)
+         if subject is not None:
+             # Never substitute a second identity when this verified owner is held.
+-            return active_product_profile(subject)
++            return self._worker_profile(request, subject)
+         return super().__call__(request)
+ 
+     def authenticate(self, request: Any, token: str) -> UserProfile | None:
+         subject = self._verified_worker_subject(request)
+         if subject is not None:
+-            return active_product_profile(subject)
++            return self._worker_profile(request, subject)
+         identity = _clerk_identity(token, enrollment=True)
+         if identity is None:
+             return None
+diff --git a/backend/apps/accounts/membership.py b/backend/apps/accounts/membership.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2ea7451092f1b5357cfc7002b79afdfe5061d968
+--- /dev/null
++++ b/backend/apps/accounts/membership.py
+@@ -0,0 +1,50 @@
++"""Request-scoped membership from the authenticated ReaderPod gateway."""
++
++from typing import Literal
++
++from django.conf import settings
++from ninja.errors import HttpError
++from pydantic import AwareDatetime, BaseModel, ValidationError
++
++from apps.accounts.models import UserProfile
++
++
++class VerifiedMembership(BaseModel):
++    tier: Literal["free", "plus", "pro"]
++    status: Literal["active", "grace_period", "expired"]
++    product_id: str | None
++    expires_at: AwareDatetime | None
++    grace_period_expires_at: AwareDatetime | None
++
++    @property
++    def is_pro(self) -> bool:
++        return self.tier == "pro" and self.status in ("active", "grace_period")
++
++
++def attach_verified_membership(user: UserProfile, payload: str) -> None:
++    """Called only after the gateway's existing secret and exact owner are verified."""
++    if not payload:
++        return
++    try:
++        user._verified_membership = VerifiedMembership.model_validate_json(payload)
++    except ValidationError:
++        # An absent or malformed receipt is unknown, never a confirmed Free account.
++        return
++
++
++def verified_membership(user: UserProfile) -> VerifiedMembership | None:
++    return getattr(user, "_verified_membership", None)
++
++
++def uses_verified_membership() -> bool:
++    return settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED
++
++
++def has_pro_membership(user: UserProfile) -> bool:
++    if not uses_verified_membership():
++        # Keep the existing product behavior until the read-only integration is provisioned.
++        return bool(user.pro_entitlement_active)
++    membership = verified_membership(user)
++    if membership is None:
++        raise HttpError(503, "Membership could not be verified. Try again shortly.")
++    return membership.is_pro
+diff --git a/backend/apps/ai_companion/service.py b/backend/apps/ai_companion/service.py
+index c0dd8e52d58e186c0f890a15c4b57c2c17e467d0..36812368d5304db6ba2f0c8d96bf3a6e0247df89 100644
+--- a/backend/apps/ai_companion/service.py
++++ b/backend/apps/ai_companion/service.py
+@@ -12,6 +12,7 @@ from uuid import UUID
+ from django.db import transaction
+ from django.utils import timezone
+ 
++from apps.accounts.membership import has_pro_membership
+ from apps.accounts.models import UserProfile
+ from apps.ai_companion.grounding import (
+     LOCATOR_ID_RE,
+@@ -633,8 +634,9 @@ def _current_billing_period(now: datetime | None = None) -> tuple[str, datetime]
+ 
+ def get_co_reader_quota_snapshot(user: UserProfile) -> dict[str, Any]:
+     period, reset_at = _current_billing_period()
+-    tier = "pro" if user.pro_entitlement_active else "free"
+-    limit = PRO_CO_READER_MESSAGE_LIMIT if user.pro_entitlement_active else FREE_CO_READER_MESSAGE_LIMIT
++    is_pro = has_pro_membership(user)
++    tier = "pro" if is_pro else "free"
++    limit = PRO_CO_READER_MESSAGE_LIMIT if is_pro else FREE_CO_READER_MESSAGE_LIMIT
+     used = CoReaderUsageLedger.objects.filter(user=user, billing_period=period).count()
+     return {
+         "billing_period": period,
+diff --git a/backend/apps/audio/service.py b/backend/apps/audio/service.py
+index 351b94e0ac35b4e1973f566a78ec5265efee83d2..425ddf21cc4b7ca6b69a18e09e29c2b6eb4289e3 100644
+--- a/backend/apps/audio/service.py
++++ b/backend/apps/audio/service.py
+@@ -15,6 +15,7 @@ from django.db import transaction
+ from django.db.models import Sum
+ from django.utils import timezone
+ 
++from apps.accounts.membership import has_pro_membership
+ from apps.accounts.models import UserProfile
+ from apps.audio.models import (
+     AnnotationNote,
+@@ -381,8 +382,9 @@ def _current_billing_period(now: datetime | None = None) -> tuple[str, datetime]
+ 
+ def get_audio_quota_snapshot(user: UserProfile) -> dict[str, Any]:
+     period, reset_at = _current_billing_period()
+-    tier = "pro" if user.pro_entitlement_active else "free"
+-    chars_limit = PRO_TTS_CHAR_LIMIT if user.pro_entitlement_active else FREE_TTS_CHAR_LIMIT
++    is_pro = has_pro_membership(user)
++    tier = "pro" if is_pro else "free"
++    chars_limit = PRO_TTS_CHAR_LIMIT if is_pro else FREE_TTS_CHAR_LIMIT
+     chars_used = (
+         AudioQuotaLedger.objects.filter(
+             user=user, billing_period=period, cache_hit=False
+diff --git a/backend/apps/extended/service.py b/backend/apps/extended/service.py
+index 9cf3a10fa09255e8d986bef43e9b78cee854caf8..69df512b25a12a6cf0cac0714df08851f5f99937 100644
+--- a/backend/apps/extended/service.py
++++ b/backend/apps/extended/service.py
+@@ -18,6 +18,7 @@ from django.db import transaction
+ from django.utils import timezone
+ 
+ from apps.accounts.auth import active_product_profile
++from apps.accounts.membership import has_pro_membership
+ from apps.accounts.models import UserProfile
+ from apps.extended.models import (
+     AI_PODCAST_DISCLOSURE_LABEL,
+@@ -1515,7 +1516,7 @@ def create_ai_podcast_episode(
+     target_language: str,
+     idempotency_key: str,
+ ) -> AiPodcastEpisode:
+-    if not user.pro_entitlement_active:
++    if not has_pro_membership(user):
+         raise ProEntitlementRequiredError("Pro entitlement is required for AI Dual-Host Podcasts.")
+ 
+     existing = AiPodcastEpisode.objects.filter(user=user, idempotency_key=idempotency_key).first()
+diff --git a/backend/apps/sync/api.py b/backend/apps/sync/api.py
+index 093f25f03e285b5b24eb205dd3467fcd7b26305d..9a8e2bf6cc0353e82387dbac8d7fd50f718dc0b1 100644
+--- a/backend/apps/sync/api.py
++++ b/backend/apps/sync/api.py
+@@ -7,10 +7,12 @@ from uuid import UUID
+ 
+ from django.conf import settings
+ from django.http import HttpResponse
++from django.utils import timezone
+ from ninja import Header, Query, Router, Schema, Status
+ from pydantic import Field
+ 
+ from apps.accounts.auth import ClerkBearerAuth, ExistingClerkBearerAuth, _clerk_identity
++from apps.accounts.membership import uses_verified_membership, verified_membership
+ from apps.accounts.models import UserProfile
+ from apps.sync.models import ErasureRequest, ExportJob
+ from apps.sync.service import (
+@@ -141,7 +143,7 @@ class SearchResponseSchema(Schema):
+ 
+ 
+ class UserEntitlementSchema(Schema):
+-    tier: Literal["free", "pro"]
++    tier: Literal["free", "plus", "pro"]
+     status: Literal["active", "grace_period", "billing_retry", "expired", "revoked"]
+     pro_entitlement_active: bool
+     product_id: str | None = None
+@@ -375,26 +377,40 @@ def search_user_library_endpoint(
+     return Status(200, SearchResponseSchema(**res))
+ 
+ 
++def _membership_response(request: Any):
++    user = _get_current_user(request)
++    if not uses_verified_membership():
++        existing = get_or_create_entitlement(user)
++        return Status(200, UserEntitlementSchema(**serialize_entitlement(existing, user)))
++    membership = verified_membership(user)
++    if membership is None:
++        return Status(503, ErrorResponseSchema(
++            error_code="membership_unavailable",
++            message="Membership could not be verified. Try again shortly.",
++        ))
++    return Status(200, UserEntitlementSchema(
++        **membership.model_dump(),
++        pro_entitlement_active=membership.is_pro,
++        verified_at=timezone.now(),
++    ))
++
++
+ @router.get(
+     "/entitlements/me",
+-    response={200: UserEntitlementSchema},
++    response={200: UserEntitlementSchema, 503: ErrorResponseSchema},
+     operation_id="getMyEntitlement",
+ )
+ def get_my_entitlement(request: Any):
+-    user = _get_current_user(request)
+-    entitlement = get_or_create_entitlement(user)
+-    return Status(200, UserEntitlementSchema(**serialize_entitlement(entitlement, user)))
++    return _membership_response(request)
+ 
+ 
+ @router.post(
+     "/entitlements/sync",
+-    response={200: UserEntitlementSchema},
++    response={200: UserEntitlementSchema, 503: ErrorResponseSchema},
+     operation_id="reconcileRevenueCatEntitlement",
+ )
+ def reconcile_revenuecat_entitlement(request: Any):
+-    user = _get_current_user(request)
+-    entitlement = get_or_create_entitlement(user)
+-    return Status(200, UserEntitlementSchema(**serialize_entitlement(entitlement, user)))
++    return _membership_response(request)
+ 
+ 
+ @router.post(
+diff --git a/backend/apps/sync/tests/test_verified_membership.py b/backend/apps/sync/tests/test_verified_membership.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..efde4346678b559336a53b448ebb62477439ba20
+--- /dev/null
++++ b/backend/apps/sync/tests/test_verified_membership.py
+@@ -0,0 +1,82 @@
++import json
++from datetime import UTC, datetime, timedelta
++
++import pytest
++
++from apps.accounts.models import UserProfile
++from apps.sync.models import EntitlementEvent, UserEntitlement
++
++
++@pytest.mark.django_db
++def test_django_paid_membership_uses_the_verified_edge_snapshot(client, settings):
++    settings.WORKER_SHARED_SECRET = "test-membership-forwarding"
++    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
++    member = UserProfile.objects.create(clerk_user_id="member_549")
++    stale = UserProfile.objects.create(
++        clerk_user_id="stale_549", pro_entitlement_active=True
++    )
++    expiry = (datetime.now(UTC) + timedelta(days=1)).isoformat()
++    pro = {
++        "tier": "pro", "status": "active", "product_id": "app.readerpod.pro.annual",
++        "expires_at": expiry, "grace_period_expires_at": None,
++    }
++    free = {
++        "tier": "free", "status": "expired", "product_id": None,
++        "expires_at": None, "grace_period_expires_at": None,
++    }
++
++    def edge(profile, snapshot):
++        return {
++            "HTTP_X_WORKER_SECRET": settings.WORKER_SHARED_SECRET,
++            "HTTP_X_READERPOD_API_USER_ID": profile.clerk_user_id,
++            "HTTP_X_READERPOD_MEMBERSHIP": json.dumps(snapshot),
++        }
++
++    # A successful purchase has already propagated to the billing provider, but
++    # no webhook has populated the Django projection.
++    received = client.post("/v1/sync/entitlements/sync", **edge(member, pro))
++    assert received.status_code == 200
++    assert received.json()["tier"] == "pro"
++    assert received.json()["pro_entitlement_active"] is True
++    assert client.get("/v1/reader-audio/audio/quota", **edge(member, pro)).json()["tier"] == "pro"
++    assert client.get("/v1/co-reader/co-reader/quota", **edge(member, pro)).json()["tier"] == "pro"
++
++    independent = client.get("/v1/sync/entitlements/me", **edge(stale, free))
++    assert independent.json()["tier"] == "free"
++    assert client.get("/v1/reader-audio/audio/quota", **edge(stale, free)).json()["tier"] == "free"
++    plus = {**pro, "tier": "plus", "product_id": "app.readerpod.plus.annual"}
++    assert client.get("/v1/sync/entitlements/me", **edge(member, plus)).json()["tier"] == "plus"
++    assert client.get("/v1/reader-audio/audio/quota", **edge(member, plus)).json()["tier"] == "free"
++
++    assert client.get(
++        "/v1/sync/entitlements/me", **{**edge(member, pro), "HTTP_X_WORKER_SECRET": "forged"}
++    ).status_code == 401
++    assert client.get(
++        "/v1/sync/entitlements/me",
++        **{**edge(member, pro), "HTTP_X_READERPOD_MEMBERSHIP": ""},
++    ).status_code == 503
++    assert client.get(
++        "/v1/reader-audio/audio/quota",
++        **{**edge(stale, free), "HTTP_X_READERPOD_MEMBERSHIP": ""},
++    ).status_code == 503
++    # Authorization of Pro podcast generation is distinct from paid provider calls:
++    # a missing article makes authenticated Pro reach the ordinary validation.
++    payload = {"article_id": "f1b0a427-bdfc-4494-84ef-a039d514fdba", "target_language": "en"}
++    response = client.post("/v1/extended/audio/ai-podcasts", payload, content_type="application/json", HTTP_IDEMPOTENCY_KEY="readerpod-549-pro", **edge(member, pro))
++    assert response.status_code == 404
++    response = client.post("/v1/extended/audio/ai-podcasts", payload, content_type="application/json", HTTP_IDEMPOTENCY_KEY="readerpod-549-free", **edge(stale, free))
++    assert response.status_code == 403
++    assert EntitlementEvent.objects.count() == UserEntitlement.objects.count() == 0
++    stale.refresh_from_db()
++    assert stale.pro_entitlement_active is True
++
++
++@pytest.mark.django_db
++def test_django_without_provisioned_gateway_keeps_existing_membership_behavior(client, settings):
++    settings.WORKER_SHARED_SECRET = "test-membership-unconfigured"
++    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = False
++    existing = UserProfile.objects.create(clerk_user_id="legacy_549", pro_entitlement_active=True)
++    gateway = {"HTTP_X_WORKER_SECRET": settings.WORKER_SHARED_SECRET,
++               "HTTP_X_READERPOD_API_USER_ID": existing.clerk_user_id}
++    assert client.get("/v1/sync/entitlements/me", **gateway).json()["tier"] == "pro"
++    assert client.get("/v1/reader-audio/audio/quota", **gateway).json()["tier"] == "pro"
+diff --git a/backend/readerpod/settings.py b/backend/readerpod/settings.py
+index e12a42fc4da6702b64a46e8fd4a2f3e056ca5235..e2f1b2ad57b53ad0e665fc7d2b8def768dcda12d 100644
+--- a/backend/readerpod/settings.py
++++ b/backend/readerpod/settings.py
+@@ -105,6 +105,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
+ CLERK_JWKS_URL = os.environ.get("CLERK_JWKS_URL", "")
+ CLERK_ISSUER = os.environ.get("CLERK_ISSUER", "")
+ CLERK_AUDIENCE = os.environ.get("CLERK_AUDIENCE", "")
++# The paired gateway sets this capability from the presence of its read-only binding.
++# The credential is not propagated to Django.
++REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = os.environ.get("REVENUECAT_DJANGO_MEMBERSHIP_ENABLED") == "true"
++
+ 
+ # Cloudflare R2 / AI Gateway / Email Sending (ADR 0002 & 0004)
+ CLOUDFLARE_R2_ENDPOINT = os.environ.get("CLOUDFLARE_R2_ENDPOINT", "")
+diff --git a/infra/workers/__tests__/django-membership.test.mjs b/infra/workers/__tests__/django-membership.test.mjs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4b524ff1ed71160fab09b71bef1d13d38a0aefbd
+--- /dev/null
++++ b/infra/workers/__tests__/django-membership.test.mjs
+@@ -0,0 +1,152 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import worker from "../index.ts";
++import { useProductFixture } from "./authenticated-product-fixture.mjs";
++import { DJANGO_MEMBERSHIP_HEADER } from "../revenuecat-membership.ts";
++
++test("Django pay-gated requests use RevenueCat for the admitted owner and purchase environment", async t => {
++  const subject = "membership-fixture-user";
++  const secret = "membership-fixture-worker";
++  const billingKey = "membership-fixture-revenuecat";
++  const project = "proj8db184ba";
++  const env = {
++    INTERNAL_WORKER_SECRET: secret,
++    REVENUECAT_DJANGO_READ_ONLY_API_KEY: billingKey,
++  };
++  const calls = [];
++  const forwarded = [];
++  const auth = useProductFixture(t, {
++    subject,
++    backend: async request => {
++      assert.equal(request.headers.get("X_ReaderPod_Membership"), null);
++      const receipt = request.headers.get(DJANGO_MEMBERSHIP_HEADER);
++      forwarded.push(new URL(request.url).pathname);
++      if (!receipt) return Response.json({ unrelated: true });
++      assert.equal(request.headers.get("X-ReaderPod-Api-User-Id"), subject);
++      assert.equal(request.headers.get("X-Worker-Secret"), secret);
++      return Response.json(JSON.parse(receipt));
++    },
++  });
++  const later = Date.parse("2099-01-01T00:00:00Z");
++  const product = "app.readerpod.pro.annual";
++  function subscription({
++    tier = "pro", environment = "production", givesAccess = true, status = "active",
++    store = "app_store",
++  } = {}) {
++    const productId = store === "promotional" ? null : "prod_" + tier;
++    return {
++      object: "subscription",
++      original_customer_id: "$RCAnonymousID:same-customer-alias",
++      environment, gives_access: givesAccess, status, store,
++      current_period_ends_at: later, ends_at: later, product_id: productId,
++      entitlements: { items: [
++        { lookup_key: tier, products: { items: productId ? [
++          { id: "prod_unrelated", store_identifier: "not-this-product" },
++          { id: productId, store_identifier: "app.readerpod." + tier + ".annual" },
++        ] : [] } },
++      ] },
++    };
++  }
++  const page = (items, nextPage = null) => Response.json({ object: "list", items, next_page: nextPage });
++  let provider = () => page([subscription()]);
++  const originalFetch = globalThis.fetch;
++  t.after(() => { globalThis.fetch = originalFetch; });
++  globalThis.fetch = async (url, init) => {
++    const target = new URL(url);
++    assert.equal(target.origin, "https://api.revenuecat.com");
++    assert.equal(target.pathname, `/v2/projects/${project}/customers/${subject}/subscriptions`);
++    assert.equal(init.method ?? "GET", "GET");
++    const headers = new Headers(init.headers);
++    assert.equal(headers.get("Authorization"), "Bearer " + billingKey);
++    assert.equal(headers.get("X-Is-Sandbox"), null);
++    calls.push(target.searchParams.get("environment"));
++    return provider(target);
++  };
++
++  function request(path, { method = "GET", signed = true, bindings = env } = {}) {
++    return worker.fetch(new Request("https://readerpod.invalid" + path, {
++      method,
++      headers: {
++        ...(signed ? auth : {}),
++        [DJANGO_MEMBERSHIP_HEADER]: JSON.stringify({ tier: "pro" }),
++        X_ReaderPod_Membership: JSON.stringify({ tier: "pro" }),
++        "X-Is-Sandbox": "true",
++        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
++      },
++      ...(method === "POST" ? { body: "{}" } : {}),
++    }), bindings, { waitUntil() {} });
++  }
++
++  const self = "/v1/sync/entitlements/me";
++  assert.equal((await request(self, { signed: false })).status, 401);
++  assert.equal(calls.length, 0);
++  for (const [method, path] of [
++    ["GET", self],
++    ["POST", "/v1/sync/entitlements/sync"],
++    ["GET", "/v1/reader-audio/audio/quota"],
++    ["POST", "/v1/reader-audio/audio/tracks"],
++    ["POST", "/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba/segments/1/retry"],
++    ["GET", "/v1/co-reader/co-reader/quota"],
++    ["POST", "/v1/co-reader/co-reader/threads/f1b0a427-bdfc-4494-84ef-a039d514fdba/messages"],
++    ["POST", "/v1/extended/audio/ai-podcasts"],
++  ]) {
++    const response = await request(path, { method });
++    assert.equal(response.status, 200);
++    const membership = await response.json();
++    assert.equal(membership.tier, "pro");
++    assert.equal(membership.product_id, product);
++    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
++    assert.equal(calls.at(-1), "production");
++  }
++
++  provider = () => page([subscription({ environment: "sandbox" }), subscription({ tier: "plus" })]);
++  assert.equal((await (await request(self)).json()).tier, "plus");
++  const sandbox = { ...env, REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: "sandbox" };
++  assert.equal((await (await request(self, { bindings: sandbox })).json()).tier, "pro");
++  assert.equal(calls.at(-1), "sandbox");
++
++  // Store offers and accepted billing grace use RevenueCat's actual access verdict.
++  provider = () => page([subscription({ status: "trialing" })]);
++  assert.equal((await (await request(self)).json()).tier, "pro");
++  provider = () => page([subscription({ status: "expired", givesAccess: false }), subscription({ tier: "plus" })]);
++  assert.equal((await (await request(self)).json()).tier, "plus");
++  provider = () => page([subscription({ status: "in_grace_period" })]);
++  assert.equal((await (await request(self)).json()).status, "grace_period");
++  provider = target => target.searchParams.has("starting_after")
++    ? page([subscription({ store: "promotional" })])
++    : page([subscription({ tier: "plus" })], "?starting_after=cursor");
++  const promotional = await (await request(self)).json();
++  assert.equal(promotional.tier, "pro");
++  assert.equal(promotional.product_id, null);
++
++  provider = () => Response.json({
++    object: "error", type: "resource_missing", message: "Could not find customer ID associated with this project",
++  }, { status: 404 });
++  assert.equal((await (await request(self)).json()).tier, "free");
++
++  const count = forwarded.length;
++  for (const error of [
++    () => new Response(null, { status: 429 }),
++    () => new Response(null, { status: 500 }),
++    () => Response.json({ unexpected: {} }),
++    () => new Response(null, { status: 404 }),
++    () => Response.json({ type: "resource_missing", message: "Project not found" }, { status: 404 }),
++    () => Response.json({ type: "authorization_error" }, { status: 403 }),
++    () => { throw new Error("test provider timeout"); },
++  ]) {
++    provider = error;
++    const response = await request(self);
++    assert.equal(response.status, 503);
++    assert.equal((await response.json()).error_code, "membership_unavailable");
++  }
++  assert.equal(forwarded.length, count);
++  provider = () => page([subscription()]);
++  assert.equal((await (await request(self)).json()).tier, "pro");
++  const beforeOrdinaryRead = calls.length;
++  assert.deepEqual(await (await request(self, {
++    bindings: { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined },
++  })).json(), { unrelated: true });
++  const unrelated = await request("/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba");
++  assert.deepEqual(await unrelated.json(), { unrelated: true });
++  assert.equal(calls.length, beforeOrdinaryRead);
++});
+diff --git a/infra/workers/index.ts b/infra/workers/index.ts
+index e2488adb2722fdf12274313eae7f66aee366302e..ceb213e80afd5e2f9f26f0ef66e5f65864b32b33 100644
+--- a/infra/workers/index.ts
++++ b/infra/workers/index.ts
+@@ -1,4 +1,8 @@
+ import { AsyncLocalStorage } from "node:async_hooks";
++import {
++  DJANGO_MEMBERSHIP_HEADER, needsDjangoMembership, verifiedDjangoMembership,
++  type MembershipSnapshot, type PurchaseEnvironment,
++} from "./revenuecat-membership";
+ import { MANUAL_COLLECTION_QUEUE, ManualIdentityUnavailable, manualOwnerProofRetryDelay, observeManualIntakeAdmission, resumeManualDiscoverCollection, runManualDiscoverCollection, type ManualCollectionConfig, type ManualDiscoverCollectionMessage } from "./manual-discover-collection";
+ import {
+   dailyReadingFailureCode, runDailyReading, scheduleDailyReading, type DailyReadingJob, type DailyReadingPhase,
+@@ -208,6 +212,9 @@ export interface Env
+     | ManualDiscoverCollectionMessage
+   >;
+   DJANGO_BACKEND: DurableObjectNamespace<DjangoBackendContainer>;
++  REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
++  // Omitted in production; isolated server-owned harnesses may select sandbox.
++  REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT?: PurchaseEnvironment;
+   RELEASE_VERIFY_HOST?: string;
+   RELEASE_VERIFY_SECRET?: string;
+   RELEASE_VERIFY_PUBLIC_KEY?: string;
+@@ -671,6 +678,7 @@ export function buildContainerForwardRequest(
+     workerSecret?: string;
+     attachWorkerSecret?: boolean;
+     existingReadableImport?: true;
++    membership?: MembershipSnapshot;
+     discoverProjection?: "personalized" | "completed";
+     discoverWindow?: string;
+     bodyOverride?: string;
+@@ -686,14 +694,15 @@ export function buildContainerForwardRequest(
+     if (
+       normalized === READING_VERIFY_TRACE ||
+       normalized === "x-readerpod-import-replay" ||
++      normalized === "x-readerpod-api-user-id" ||
++      normalized === "x-worker-secret" ||
++      normalized === DJANGO_MEMBERSHIP_HEADER.toLowerCase() ||
+       normalized === OPERATING_POLICY_REVISION_HEADER.toLowerCase() ||
+       normalized === OPERATING_POLICY_DIGEST_HEADER.toLowerCase()
+     ) {
+       headers.delete(key);
+     }
+   }
+-  headers.delete("X-ReaderPod-Api-User-Id");
+-  headers.delete("X-Worker-Secret");
+   headers.delete("X-ReaderPod-Discover-Projection");
+   headers.delete("X-ReaderPod-Discover-Window");
+   headers.delete("X-ReaderPod-Discover-Completed");
+@@ -718,6 +727,7 @@ export function buildContainerForwardRequest(
+     headers.set("X-ReaderPod-Api-User-Id", options.verifiedApiUserId);
+     if (workerSecret) {
+       headers.set("X-Worker-Secret", workerSecret);
++      if (options.membership) headers.set(DJANGO_MEMBERSHIP_HEADER, JSON.stringify(options.membership));
+     }
+   } else if (options.attachWorkerSecret && workerSecret) {
+     headers.set("X-Worker-Secret", workerSecret);
+@@ -4408,6 +4418,7 @@ export class DjangoBackendContainer extends Container<Env> {
+     this.envVars = {
+       CLERK_ISSUER: env.CLERK_ISSUER ?? "",
+       CLERK_JWKS_URL: env.CLERK_JWKS_URL ?? "",
++      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: String(Boolean(env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim())),
+       ...(env.CLERK_SECRET_KEY ? { CLERK_SECRET_KEY: env.CLERK_SECRET_KEY } : {}),
+       CLOUDFLARE_R2_BUCKET: env.CLOUDFLARE_R2_BUCKET ?? "readerpod-content",
+       ...(r2Endpoint ? { CLOUDFLARE_R2_ENDPOINT: r2Endpoint } : {}),
+@@ -5379,6 +5390,28 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+         )
+       );
+     }
++    // Only billing-sensitive Django routes need a fresh membership verdict.
++    const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
++    if (revenueCatReadKey && productSubject && needsDjangoMembership(request.method, endpointPath)) {
++      const workerSecret = getConfiguredWorkerSecret(env);
++      const membership = workerSecret ? await verifiedDjangoMembership(
++        productSubject,
++        revenueCatReadKey,
++        env.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT === "sandbox" ? "sandbox" : "production",
++      ) : null;
++      if (!membership) {
++        return Response.json({
++          error_code: "membership_unavailable",
++          message: "Membership could not be verified. Try again shortly.",
++        }, { status: 503 });
++      }
++      return fetchDjangoContainer(env, buildContainerForwardRequest(request, {
++        verifiedApiUserId: productSubject,
++        workerSecret,
++        membership,
++      }));
++    }
++
+     // Route /v1/* and all backend paths to the Django Cloudflare Container
+     return fetchDjangoContainer(
+       env,
+diff --git a/infra/workers/revenuecat-membership.ts b/infra/workers/revenuecat-membership.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..7545e4fa8c3d9ef4111ed97113650f2da155342d
+--- /dev/null
++++ b/infra/workers/revenuecat-membership.ts
+@@ -0,0 +1,111 @@
++export const DJANGO_MEMBERSHIP_HEADER = "X-ReaderPod-Membership";
++// ReaderPod's public RevenueCat project ID. Never select a billing project from a request.
++const READERPOD_REVENUECAT_PROJECT_ID = "proj8db184ba";
++
++export type PurchaseEnvironment = "production" | "sandbox";
++export type MembershipSnapshot = {
++  tier: "free" | "plus" | "pro";
++  status: "active" | "grace_period" | "expired";
++  product_id: string | null;
++  expires_at: string | null;
++  grace_period_expires_at: string | null;
++};
++
++const FREE_MEMBERSHIP: MembershipSnapshot = {
++  tier: "free",
++  status: "expired",
++  product_id: null,
++  expires_at: null,
++  grace_period_expires_at: null,
++};
++
++function record(value: unknown): Record<string, unknown> | null {
++  return value && typeof value === "object" && !Array.isArray(value)
++    ? value as Record<string, unknown>
++    : null;
++}
++
++/** Null means the authority was unavailable, not that it verified Free. */
++export async function verifiedDjangoMembership(
++  userId: string,
++  secret: string,
++  environment: PurchaseEnvironment,
++): Promise<MembershipSnapshot | null> {
++  // V2 list-subscriptions is read-only. V1 GET subscribers can create an empty customer.
++  // This V2 resource also represents granted promotional entitlements as subscriptions.
++  const url = new URL(`https://api.revenuecat.com/v2/projects/${READERPOD_REVENUECAT_PROJECT_ID}/customers/${encodeURIComponent(userId)}/subscriptions`);
++  url.searchParams.set("environment", environment);
++  url.searchParams.set("limit", "100");
++  const headers = { Authorization: `Bearer ${secret}`, Accept: "application/json" };
++  const signal = AbortSignal.timeout(3500);
++  let best = FREE_MEMBERSHIP;
++  const cursors = new Set<string>();
++
++  try {
++    for (;;) {
++      const response = await fetch(url, { headers, signal, redirect: "error" });
++      if (response.status === 404 && cursors.size === 0) {
++        const error = record(await response.json());
++        // An invalid project or URL must not turn an entire account base into Free.
++        return error?.type === "resource_missing" &&
++          error.message === "Could not find customer ID associated with this project" ? FREE_MEMBERSHIP : null;
++      }
++      if (!response.ok) return null;
++      const page = record(await response.json());
++      if (!Array.isArray(page?.items)) return null;
++
++      for (const item of page.items) {
++        const subscription = record(item);
++        if (!subscription || typeof subscription.gives_access !== "boolean" ||
++            (subscription.environment !== "production" && subscription.environment !== "sandbox")) return null;
++        if (subscription.environment !== environment || !subscription.gives_access) continue;
++        const entitlements = record(subscription.entitlements)?.items;
++        if (!Array.isArray(entitlements)) return null;
++        for (const candidate of entitlements) {
++          const entitlement = record(candidate);
++          const tier = entitlement?.lookup_key;
++          if (tier !== "pro" && (tier !== "plus" || best.tier === "plus")) continue;
++          const products = record(entitlement?.products)?.items;
++          const product = subscription.product_id && Array.isArray(products)
++            ? products.map(record).find(item => item?.id === subscription.product_id)
++            : null;
++          // Keep the existing public App Store identifier, not RevenueCat's internal ID.
++          const productId = typeof product?.store_identifier === "string" ? product.store_identifier : null;
++          best = {
++            tier,
++            status: subscription.status === "in_grace_period" ? "grace_period" : "active",
++            product_id: productId,
++            expires_at: typeof subscription.ends_at === "number" ? new Date(subscription.ends_at).toISOString() : null,
++            // V2 does not return a separately authenticated grace deadline.
++            grace_period_expires_at: null,
++          };
++          if (tier === "pro") return best;
++        }
++      }
++
++      if (!page.next_page) return best;
++      if (typeof page.next_page !== "string") return null;
++      const next = new URL(page.next_page, url);
++      const cursor = next.searchParams.get("starting_after");
++      if (!cursor || cursors.has(cursor)) return null;
++      cursors.add(cursor);
++      // Advance only the provider's opaque cursor, never follow a returned host/path.
++      url.searchParams.set("starting_after", cursor);
++    }
++  } catch {
++    return null;
++  }
++}
++
++export function needsDjangoMembership(method: string, path: string): boolean {
++  if (method === "GET") {
++    return path === "/v1/sync/entitlements/me" ||
++      path === "/v1/reader-audio/audio/quota" || path === "/v1/co-reader/co-reader/quota";
++  }
++  return method === "POST" && (
++    path === "/v1/sync/entitlements/sync" || path === "/v1/reader-audio/audio/tracks" ||
++    /^\/v1\/reader-audio\/audio\/tracks\/[^/]+\/segments\/\d+\/retry$/.test(path) ||
++    path === "/v1/extended/audio/ai-podcasts" ||
++    /^\/v1\/co-reader\/co-reader\/threads\/[^/]+\/messages$/.test(path)
++  );
++}
+diff --git a/specs/006-ios-ipados-sync-and-data-portability/contracts/sync-portability-api.yaml b/specs/006-ios-ipados-sync-and-data-portability/contracts/sync-portability-api.yaml
+index 1f731698f52eb1946dbd0a14e31e41a1ca69ed5b..7a5b8e1cc9565c255ae345607f863d462d8602dd 100644
+--- a/specs/006-ios-ipados-sync-and-data-portability/contracts/sync-portability-api.yaml
++++ b/specs/006-ios-ipados-sync-and-data-portability/contracts/sync-portability-api.yaml
+@@ -196,6 +196,8 @@ paths:
+             application/json:
+               schema:
+                 $ref: '#/components/schemas/UserEntitlement'
++        '503':
++          description: Subscription verification temporarily unavailable
+ 
+   /entitlements/sync:
+     post:
+@@ -208,6 +210,8 @@ paths:
+             application/json:
+               schema:
+                 $ref: '#/components/schemas/UserEntitlement'
++        '503':
++          description: Subscription verification temporarily unavailable
+ 
+   /billing/webhooks/revenuecat:
+     post:
+@@ -677,7 +681,7 @@ components:
+       properties:
+         tier:
+           type: string
+-          enum: [free, pro]
++          enum: [free, plus, pro]
+         status:
+           type: string
+           enum: [active, grace_period, billing_retry, expired, revoked]
+diff --git a/specs/006-ios-ipados-sync-and-data-portability/plan.md b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+index 7b4b92add80f6132f70328e83e55c93ce7227346..d8ff656034fb326f3dfb4251441edb6cd83d86dd 100644
+--- a/specs/006-ios-ipados-sync-and-data-portability/plan.md
++++ b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+@@ -29,6 +29,12 @@ Deliver deterministic, offline-first bidirectional delta sync between iPhone and
+ 
+ **Scale/Scope**: P0 MVP supporting single-user to early-cohort scale (100 -> 10,000 active users) with 30-day tombstone retention window and automatic snapshot fallback for stale cursors.
+ 
++## ReaderPod #549: verified backend membership
++
++Use the ReaderPod RevenueCat V2 subscriptions read endpoint with its subscription-read permission, the existing verified Clerk subject, and the server-selected purchase environment. The existing logged-in Worker-to-Django boundary carries the per-request verdict. No new job, webhook, database projection write, dependency or workflow. The Worker credential is not forwarded. Without that binding, the existing deployment behavior remains unchanged; that is not a successful cutover. After activation, an unverified status is unavailable rather than Free.
++
++The existing Backend CI runs the [gateway fixture](../../infra/workers/__tests__/django-membership.test.mjs) and the [Django HTTP regression](../../backend/apps/sync/tests/test_verified_membership.py). These cover purchase/offer access, grants, refunds, sandbox isolation, missing customer versus misconfiguration, provider failure, and legacy behavior when not yet provisioned. A live receipt and deployment are separate, authorized acceptance steps.
++
+ ## Constitution Check
+ 
+ *GATE: Verified against Constitution v1.1.0.*
+diff --git a/specs/006-ios-ipados-sync-and-data-portability/spec.md b/specs/006-ios-ipados-sync-and-data-portability/spec.md
+index 46e34d21cd112aedc4c2c50b859d12fa578141b8..a2647fd03baf11d280c4443624e162b2568d1242 100644
+--- a/specs/006-ios-ipados-sync-and-data-portability/spec.md
++++ b/specs/006-ios-ipados-sync-and-data-portability/spec.md
+@@ -52,11 +52,11 @@ As a ReaderPod user upgrading to Pro, managing my subscription in the App Store,
+ 
+ **Why this priority**: Constitution Principle IV explicitly mandates server-side StoreKit 2 entitlement verification and zero data loss on offline or subscription changes; ADR 0003 locks RevenueCat as the monetization layer.
+ 
+-**Independent Test**: Purchase/renew a sandbox StoreKit 2 Pro subscription via RevenueCat on iPhone; verify webhook ingestion updates PlanetScale Postgres `UserEntitlement` and immediately unlocks Pro capabilities on iPad; disconnect network and verify cached entitlement grace behavior; simulate subscription expiration/cancellation/refund via RevenueCat webhook and verify 100% of saved articles, highlights, notes, tags, and history remain readable, searchable, synced, and exportable.
++**Independent Test**: In a controlled StoreKit/Sandbox fixture, read the same signed-in account’s verified RevenueCat entitlement through the backend without a webhook receipt. An incompatible purchase environment, different account, or unavailable provider must not grant paid access. Check that subscription changes leave saved articles, highlights, notes, tags, and history readable, searchable, synced, and exportable.
+ 
+ **Acceptance Scenarios**:
+ 
+-1. **Given** a Free user purchases a StoreKit 2 Pro subscription on iPhone via the RevenueCat iOS SDK, **When** Apple completes the transaction and RevenueCat delivers the signed webhook event (or the client triggers `POST /v1/entitlements/sync`), **Then** the Django backend verifies the event idempotently, updates the user's authoritative entitlement record in PlanetScale Postgres, and both iPhone and iPad reflect `pro_entitlement_active: true` on next sync/entitlement check.
++1. **Given** the signed-in user has an active purchase verified by RevenueCat in the server’s selected environment, **When** a device checks or syncs its entitlement, **Then** the server returns that account’s Free, Plus or Pro status even if no webhook was ever delivered. Only Pro unlocks Pro-only actions and a provider failure reports temporary unavailability without changing stored data.
+ 2. **Given** a Pro user enables Airplane Mode, **When** they open ReaderPod on iPhone or iPad, **Then** all locally cached articles, highlights, notes, and offline sync queueing remain 100% functional, and the client honors the cached signed entitlement state within the offline grace window without spurious downgrade banners.
+ 3. **Given** a Pro user's subscription expires, is canceled, enters billing grace/retry, or is refunded, **When** the entitlement status transitions to `free` or `grace_period` on the server, **Then** ALL user-owned data (library items, highlights, notes, tags, history, locally cached articles, and data export) remains 100% accessible and intact; only new Pro-gated cloud actions (e.g., high-quota AI TTS/translation/Co-Reader requests) are restricted with clear, non-destructive messaging.
+ 4. **Given** a client sends a spoofed or stale client-side `isPro` flag without a verified RevenueCat server entitlement, **When** requesting a Pro-gated backend endpoint, **Then** the server rejects the request based solely on PlanetScale Postgres authoritative entitlement state (`403 entitlement_required`).
+@@ -118,7 +118,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
+   - `ReadingProgress` and `ListeningProgress` MUST preserve exact `locator_id` (`blk_v1_*` / `trn_v1_*`) and audio millisecond position, preventing stale background flushes from regressing active sessions while honoring explicit user seeks.
+ - **FR-003 (Offline Outbox, Resumability & Snapshot Fallback)**: Apple client MUST persist all local mutations in a durable `GRDB.swift` `sync_outbox` inside the shared App Group WAL database, flush automatically on reconnect/foreground/background refresh with bounded batching and exponential backoff, and support safe `resync_required` snapshot reconciliation when a device's cursor precedes the server's tombstone retention watermark (`min_valid_cursor`).
+ - **FR-004 (Cross-Device Search Convergence)**: System MUST provide unified search across titles, authors, tags, full cached article/transcript text, highlights, and notes via local `GRDB.swift` FTS5 (offline-first, including `en` and `zh-Hans` tokenization) merged with server-side PlanetScale Postgres search (`GET /v1/search`, strictly tenant-scoped to Zone B + authorized Zone C) for non-hydrated items, plus automatic `CoreSpotlight` index updates on sync.
+-- **FR-005 (Server-Verified RevenueCat StoreKit 2 Entitlements)**: System MUST integrate RevenueCat iOS SDK (StoreKit 2) on iPhone/iPad and verify entitlements authoritatively on the Django backend via signed RevenueCat webhooks (`POST /v1/billing/webhooks/revenuecat`, idempotent on `event_id` and monotonic on `event_timestamp_ms`) and server reconciliation (`GET /v1/entitlements/me`, `POST /v1/entitlements/sync`). Backend Pro-gated endpoints MUST enforce PlanetScale Postgres entitlement state, never trusting client-supplied flags.
++- **FR-005 (Server-Verified RevenueCat StoreKit 2 Entitlements)**: The gateway reads the already-authenticated Clerk subject’s current subscriptions with RevenueCat v2 (read-only, no automatic billing-customer creation) and forwards it over the existing trusted service boundary to Django. The account’s entitlement reads and Pro-gated cloud actions use that verification, not client assertions, a dormant webhook projection, or the app’s local subscription state. Production accepts production purchase evidence; sandbox is only an explicit server-side test setting. When the gateway’s read-only credential has not been provisioned, the existing behavior remains in effect; that deployment has not enabled RevenueCat synchronization. Once enabled, a temporary verification failure neither grants paid access nor downgrades stored data.
+ - **FR-006 (Zero Data Loss on Offline or Subscription Transitions)**: Offline states, subscription cancellations, expirations, billing grace periods, or refunds MUST NEVER delete, hide, or block reading, searching, syncing, or exporting of any user-owned library items, highlights, notes, tags, history, or locally cached content.
+ - **FR-007 (Open Personal Data Export)**: System MUST allow authenticated users to trigger an async personal data export (`POST /v1/portability/exports`) executed via Cloudflare Workflows that generates a verifiable ZIP archive (`manifest.json`, `library.json`, `annotations.json`, `subscriptions.json`, `subscriptions.opml`, and per-item `markdown/*.md`) stored in R2 (`exports/<user_id>/<job_id>.zip`), delivered via a short-lived signed download URL (15-minute expiry) with SHA-256 integrity hash, automatic 24-hour R2 lifecycle cleanup, and optional Cloudflare Email Sending readiness notification.
+ - **FR-008 (Verifiable Permanent Account & Zone B/C Erasure)**: System MUST provide a re-authenticated two-step permanent account deletion workflow (`POST /v1/account/erasure-requests`, `GET /v1/account/erasure-requests/{job_id}`) executed via durable Cloudflare Workflows that atomically purges all Zone B and Zone C (`owner_user_id = user_id`) PostgreSQL rows, deletes all R2 objects under `private/<user_id>/` and `exports/<user_id>/` followed by a mandatory empty-prefix verification pass, deletes the Clerk user account, emits a non-PII `ErasureAuditReceipt`, and triggers local `GRDB.swift` + `CoreSpotlight` + cache wipe on iOS/iPadOS devices.
+@@ -138,7 +138,7 @@ As a user exercising my right to leave ReaderPod, I want to permanently delete m
+ - **Note**: User-owned note attached to a `LibraryItem` or `Highlight` (`id` UUID PK, `user_id`, `library_item_id`, `highlight_id` NULLABLE, `body`, `version`, `has_conflict`, `conflict_merged_at`, `created_at`, `updated_at`, `deleted_at`).
+ - **ListeningProgress**: User-owned audio playback state (`id`, `user_id`, `library_item_id`, `locator_id`, `audio_language`, `audio_position_ms`, `playback_rate`, `explicit_seek_at`, `updated_at`).
+ - **ReadingHistoryEvent**: Private observation (id, user_id, optional library_item_id, optional verified_article_id, event_type, locator_id, duration_seconds, occurred_at). Only verified work-backed reading enters Recently read.
+-- **UserEntitlement**: Authoritative server entitlement state (`user_id` PK, `tier`: `free|pro`, `status`: `active|grace_period|billing_retry|expired|revoked`, `revenuecat_app_user_id`, `product_id`, `store`: `app_store`, `expires_at`, `last_event_id`, `last_event_timestamp_ms`, `updated_at`).
++- **UserEntitlement**: Historical webhook projection, not an authorization source (`user_id` PK, `tier`: `free|pro`, `status`: `active|grace_period|billing_retry|expired|revoked`, `revenuecat_app_user_id`, `product_id`, `store`: `app_store`, `expires_at`, `last_event_id`, `last_event_timestamp_ms`, `updated_at`).
+ - **ExportJob**: Async personal data export record (`id` UUID PK, `user_id`, `idempotency_key`, `format`: `zip_json_markdown`, `status`: `queued|running|ready|expired|failed`, `r2_object_key`, `file_size_bytes`, `sha256_checksum`, `expires_at`, `created_at`, `completed_at`).
+ - **ErasureRequest & ErasureAuditReceipt**: Two-step deletion job (`id` UUID PK, `user_id_sha256`, `status`: `pending|purging_pg|purging_r2|verifying_r2|deleting_clerk|completed|failed`, `pg_rows_deleted_json`, `r2_objects_deleted`, `r2_verified_empty`, `clerk_deleted`, `requested_at`, `completed_at`).
+ 

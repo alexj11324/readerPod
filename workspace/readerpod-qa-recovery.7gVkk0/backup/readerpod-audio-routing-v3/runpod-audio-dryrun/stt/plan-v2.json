@@ -1,0 +1,57 @@
+{
+  "schema": "readerpod.audio.stt.routing.v2",
+  "effective": "offline_only",
+  "baseline": "CohereLabs/cohere-transcribe-2.0-vllm",
+  "revision": "faabecdb2427a8a7d2ea1715927cb8cf8caf4f25",
+  "specialists": {
+    "en": {
+      "id": "salesforce-sovereign-intelligence/SOV-Transcribe-1",
+      "revision": "505d8fae243924c0d8acdc622f7f0abab344eba3",
+      "license_card": "Apache-2.0",
+      "wire": "/v1/audio/transcriptions",
+      "official_runtime": "vllm_plugin from pinned model; vLLM 0.32.0",
+      "metric": "WER",
+      "validated_word_timestamps": false,
+      "dispatch": false
+    },
+    "cmn": {
+      "id": "FunAudioLLM/Fun-ASR-Nano-2512-vllm",
+      "revision": "a4362c943d48951f98ca2a62181cc028970270c5",
+      "license_card": "Apache-2.0",
+      "wire": "/v1/audio/transcriptions",
+      "official_runtime": "vLLM 0.27.1, model alias fun-asr-nano",
+      "original": {
+        "id": "FunAudioLLM/Fun-ASR-Nano-2512",
+        "revision": "272c57b82523ada6fd87095e955f8e29100979ab"
+      },
+      "sha256": "96dfbec48282dd24d3334369a01e9e909f321ee39a1b0003c528c5379f68c1a6",
+      "metric": "CER",
+      "validated_word_timestamps": false,
+      "dispatch": false
+    }
+  },
+  "paired_eval": {
+    "categories": [
+      "interview",
+      "panel",
+      "technical",
+      "noisy"
+    ],
+    "min_minutes": 60,
+    "max_minutes": 180,
+    "minimum_independent_shows_per_category": 5,
+    "minimum_relative_gain_bp": 500,
+    "min_pairs_per_category": 10,
+    "alpha_one_sided_bp": 500
+  },
+  "source_urls": [
+    "https://huggingface.co/salesforce-sovereign-intelligence/SOV-Transcribe-1/tree/505d8fae243924c0d8acdc622f7f0abab344eba3",
+    "https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512-vllm/tree/a4362c943d48951f98ca2a62181cc028970270c5",
+    "https://huggingface.co/FunAudioLLM/Fun-ASR-Nano-2512/tree/272c57b82523ada6fd87095e955f8e29100979ab",
+    "https://github.com/QwenAudio/Fun-ASR",
+    "https://www.alibabacloud.com/help/en/model-studio/fun-asr-realtime",
+    "https://huggingface.co/CohereLabs/cohere-transcribe-2.0",
+    "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-vllm",
+    "https://github.com/runpod/runpod-plugins-official/tree/c3ea6d4613cdf776c6caaac5d63abaea01747bd0/plugins/runpod/skills"
+  ]
+}

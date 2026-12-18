@@ -1,0 +1,129 @@
+{
+  "schema": "readerpod.media.stt.dryrun.v1",
+  "as_of_utc": "2026-12-15",
+  "apply": false,
+  "live_provider_calls": false,
+  "plugin": {
+    "name": "runpod",
+    "version": "2.6.0",
+    "commit": "c3ea6d4613cdf776c6caaac5d63abaea01747bd0"
+  },
+  "image": {
+    "tag": "vllm/vllm-openai:cohere-asr-v2",
+    "index": "sha256:e9017cae8e0c7ef40f68fe4dd811b355a327fb88bf5d0449b9e6d5f4b3480901",
+    "amd64": "sha256:6aeb193125b6d13449d20a6d85c570a3d3040c8064650a54dcad5a1e62efc03a",
+    "build_label": "5d531f7f153cdf24a31189e6d5b031df7fd2a4f1",
+    "cuda": "13.0.2",
+    "entrypoint": [
+      "vllm",
+      "serve"
+    ]
+  },
+  "model": {
+    "id": "CohereLabs/cohere-transcribe-2.0-vllm",
+    "revision": "faabecdb2427a8a7d2ea1715927cb8cf8caf4f25",
+    "license": "Apache-2.0",
+    "languages": [
+      "ar",
+      "de",
+      "el",
+      "en",
+      "es",
+      "fr",
+      "it",
+      "ja",
+      "ko",
+      "nl",
+      "pl",
+      "pt",
+      "vi",
+      "zh"
+    ],
+    "weights_sha256": "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30",
+    "sampling_rate": 16000,
+    "max_audio_clip_s": 35,
+    "overlap_chunk_second": 5
+  },
+  "worker_template": {
+    "type": "LOAD_BALANCER",
+    "image": "vllm/vllm-openai@sha256:6aeb193125b6d13449d20a6d85c570a3d3040c8064650a54dcad5a1e62efc03a",
+    "args": "CohereLabs/cohere-transcribe-2.0-vllm --revision faabecdb2427a8a7d2ea1715927cb8cf8caf4f25 --code-revision faabecdb2427a8a7d2ea1715927cb8cf8caf4f25 --tokenizer-revision faabecdb2427a8a7d2ea1715927cb8cf8caf4f25 --trust-remote-code --served-model-name cohere --host 0.0.0.0 --port 8000",
+    "env": {
+      "PORT": "8000",
+      "PORT_HEALTH": "8000",
+      "HEALTH_CHECK_PATH": "/health",
+      "VLLM_USE_V2_MODEL_RUNNER": "1",
+      "VLLM_MAX_AUDIO_PREPROCESS_WORKERS": "3",
+      "VLLM_MAX_AUDIO_DECODE_DURATION_S": "4000",
+      "VLLM_MAX_AUDIO_CLIP_FILESIZE_MB": "700",
+      "VLLM_MAX_AUDIO_DECODE_BYTES": "536870912",
+      "HF_HUB_DISABLE_TELEMETRY": "1",
+      "VLLM_NO_USAGE_STATS": "1",
+      "HF_HUB_CACHE": "/runpod-volume/huggingface-cache/hub",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1"
+    },
+    "ports": [
+      "8000/http"
+    ],
+    "disk": 50,
+    "workers": {
+      "min": 0,
+      "max": 1,
+      "idleTimeout": 5,
+      "initTimeout": 180
+    },
+    "scaling": {
+      "type": "REQUEST_COUNT",
+      "requestCount": 1
+    },
+    "flashboot": "OFF",
+    "timeout": 330000
+  },
+  "profiles": {
+    "rtx4090": {
+      "gpu": {
+        "pools": [
+          "ADA_24"
+        ],
+        "count": 1,
+        "minCudaVersion": "13.0"
+      },
+      "hourly_usd": "1.34",
+      "minimum_vram_gb": 24,
+      "expected_type": "NVIDIA GeForce RTX 4090"
+    },
+    "h100": {
+      "gpu": {
+        "pools": [
+          "ADA_80_PRO"
+        ],
+        "count": 1,
+        "minCudaVersion": "13.0",
+        "excludedTypes": [
+          "NVIDIA H100 NVL",
+          "NVIDIA H100 PCIe"
+        ]
+      },
+      "hourly_usd": "5.89",
+      "minimum_vram_gb": 80,
+      "expected_type": "NVIDIA H100 80GB HBM3"
+    }
+  },
+  "transport": {
+    "page_seconds": 600,
+    "sample_rate": 16000,
+    "input": "PCM signed 16-bit mono WAV",
+    "max_body_bytes": 28000000,
+    "max_reply_bytes": 28000000,
+    "request_path": "/v1/audio/transcriptions",
+    "model": "cohere",
+    "response_format": "verbose_json",
+    "timestamp_granularities[]": "word",
+    "read_timeout_seconds": 315
+  },
+  "active_endpoints": [],
+  "volumes": [],
+  "preserve_current_api": true,
+  "expected_snapshot": "/runpod-volume/huggingface-cache/hub/models--CohereLabs--cohere-transcribe-2.0-vllm/snapshots/faabecdb2427a8a7d2ea1715927cb8cf8caf4f25"
+}

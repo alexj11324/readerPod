@@ -1,0 +1,190 @@
+diff --git a/infra/workers/__tests__/user-quota-ledger.test.mjs b/infra/workers/__tests__/user-quota-ledger.test.mjs
+index 24cff6b091c18858edfb75e4d5fe05b8eeb13e7b..a992008a5b27723ede802d17685f3addfc65ae34 100644
+--- a/infra/workers/__tests__/user-quota-ledger.test.mjs
++++ b/infra/workers/__tests__/user-quota-ledger.test.mjs
+@@ -304,6 +304,28 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
+   const alreadyHasTrial = stores.get("user:" + other).store.trial;
+   assert.equal((await send(other, synth, nova)).status, 200);
+   assert.equal(stores.get("user:" + other).store.trial, alreadyHasTrial);
++  const trialStatus = await send(other, quota);
++  const aiRoutes = [
++    "/v1/translations/blocks", "/v1/translations/blocks/stream",
++    "/v1/ai/coreader/ask", "/v1/ai/coreader/summary",
++    "/v1/co-reader/co-reader/ask", "/v1/co-reader/co-reader/summary",
++  ];
++  const aiStatuses = [];
++  const priorLookups = providerCalls;
++  for (const path of aiRoutes) {
++    assert.equal((await send(null, path, {})).status, 401);
++    const response = await send(unknown, path, {});
++    aiStatuses.push(response.status);
++    if (response.status === 503) assert.equal((await response.json()).code, "MEMBERSHIP_UNAVAILABLE");
++  }
++  assert.deepEqual([trialStatus.status, ...aiStatuses], [200, ...aiRoutes.map(() => 503)]);
++  assert.equal(providerCalls - priorLookups, aiRoutes.length);
++  const shownTrial = await trialStatus.json();
++  assert.equal(shownTrial.effective_tier, "trial");
++  assert.equal(shownTrial.paid_tier, null);
++  assert.equal(shownTrial.trial_active, true);
++  assert.equal(shownTrial.frontier_tts_allowed, true);
++  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+   const missing = await send(unknown, synth, nova);
+   assert.equal(missing.status, 503);
+   assert.equal((await missing.json()).code, "MEMBERSHIP_UNAVAILABLE");
+diff --git a/infra/workers/index.ts b/infra/workers/index.ts
+index 02c1d7255671c882505c89a7245a6108519f1129..e77f9611097b60a512ec4e573dae987bf6634d16 100644
+--- a/infra/workers/index.ts
++++ b/infra/workers/index.ts
+@@ -4737,7 +4737,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+         stub,
+         userId: productSubject,
+       });
+-      if (paidTier === null) return quotaMembershipUnavailable(env);
+       const statusResp = await stub.fetch("https://quota-do.internal/status", {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+@@ -4750,10 +4749,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+         );
+       }
+       const snap = (await statusResp.json()) as QuotaStatusResponse;
++      if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
+       return Response.json(
+         {
+           effective_tier: snap.effectiveTier,
+-          paid_tier: snap.paidTier,
++          paid_tier: paidTier,
+           trial_active: snap.trialActive,
+           trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
+           trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
+@@ -4774,8 +4774,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       );
+     }
+     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
+-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+-      if (!auth.ok) return auth.response;
+       const limited = checkEdgeRateLimit(request, env, "translation");
+       if (limited) return limited;
+       const estInputTokens = Math.max(
+@@ -4784,11 +4782,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       );
+       const quotaGate = await enforceEdgeUserQuota({
+         env,
+-        userId: auth.userId,
+-        clientIp: getClientIp(request),
+-        trustedWorkerTierHeader: auth.trustedWorker
+-          ? request.headers.get("X-ReaderPod-Verified-Tier")
+-          : null,
++        userId: productSubject,
+         skuId: "google_vertex_ai:gemini-3.8-flash",
+         capability: "translation",
+         estimatedUnits: estInputTokens,
+@@ -4803,8 +4797,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       return resp;
+     }
+     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
+-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+-      if (!auth.ok) return auth.response;
+       const limited = checkEdgeRateLimit(request, env, "translation");
+       if (limited) return limited;
+       const estInputTokens = Math.max(
+@@ -4813,11 +4805,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       );
+       const quotaGate = await enforceEdgeUserQuota({
+         env,
+-        userId: auth.userId,
+-        clientIp: getClientIp(request),
+-        trustedWorkerTierHeader: auth.trustedWorker
+-          ? request.headers.get("X-ReaderPod-Verified-Tier")
+-          : null,
++        userId: productSubject,
+         skuId: "google_vertex_ai:gemini-3.8-flash",
+         capability: "translation",
+         estimatedUnits: estInputTokens,
+@@ -4835,8 +4823,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       request.method === "POST" &&
+       (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
+     ) {
+-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+-      if (!auth.ok) return auth.response;
+       const limited = checkEdgeRateLimit(request, env, "coreader");
+       if (limited) return limited;
+       const estInputTokens = Math.max(
+@@ -4845,11 +4831,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       );
+       const quotaGate = await enforceEdgeUserQuota({
+         env,
+-        userId: auth.userId,
+-        clientIp: getClientIp(request),
+-        trustedWorkerTierHeader: auth.trustedWorker
+-          ? request.headers.get("X-ReaderPod-Verified-Tier")
+-          : null,
++        userId: productSubject,
+         skuId: "google_vertex_ai:gemini-3.8-flash",
+         capability: "folio",
+         estimatedUnits: estInputTokens,
+@@ -4867,8 +4849,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       request.method === "POST" &&
+       (url.pathname === "/v1/co-reader/co-reader/summary" || url.pathname === "/v1/ai/coreader/summary")
+     ) {
+-      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+-      if (!auth.ok) return auth.response;
+       const limited = checkEdgeRateLimit(request, env, "coreader");
+       if (limited) return limited;
+       const estInputTokens = Math.max(
+@@ -4877,11 +4857,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+       );
+       const quotaGate = await enforceEdgeUserQuota({
+         env,
+-        userId: auth.userId,
+-        clientIp: getClientIp(request),
+-        trustedWorkerTierHeader: auth.trustedWorker
+-          ? request.headers.get("X-ReaderPod-Verified-Tier")
+-          : null,
++        userId: productSubject,
+         skuId: "google_vertex_ai:gemini-3.8-flash",
+         capability: "folio",
+         estimatedUnits: estInputTokens,
+diff --git a/infra/workers/user-quota-do.ts b/infra/workers/user-quota-do.ts
+index 7fadff7bb7d6eea6414b82e9969b357f5b001c9b..93287dac19de1982fdcc2efcd41424cf5738b2dc 100644
+--- a/infra/workers/user-quota-do.ts
++++ b/infra/workers/user-quota-do.ts
+@@ -145,7 +145,7 @@ export interface QuotaReconcileRequest {
+ 
+ export interface QuotaStatusResponse {
+   readonly effectiveTier: QuotaSubscriptionTier;
+-  readonly paidTier: PaidSubscriptionTier;
++  readonly paidTier: PaidSubscriptionTier | null;
+   readonly trialActive: boolean;
+   readonly trialStartedAtMs: number | null;
+   readonly trialExpiresAtMs: number | null;
+@@ -648,7 +648,7 @@ export class UserQuotaLedgerCore {
+   }
+ 
+   status(params: {
+-    paidTier: PaidSubscriptionTier;
++    paidTier: PaidSubscriptionTier | null;
+     isAuthenticated: boolean;
+     trialDays?: number;
+     nowMs?: number;
+@@ -912,7 +912,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
+       }
+       if (url.pathname === "/status") {
+         const body = (await request.json()) as {
+-          paidTier: PaidSubscriptionTier;
++          paidTier: PaidSubscriptionTier | null;
+           isAuthenticated: boolean;
+           nowMs?: number;
+         };
+diff --git a/specs/006-ios-ipados-sync-and-data-portability/plan.md b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+index d530b9b82615bfcf1f980ef194855042dfcf321f..50ffa6e1a56ffb5d6fb40bc6f7bbcc1fc000c890 100644
+--- a/specs/006-ios-ipados-sync-and-data-portability/plan.md
++++ b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+@@ -37,7 +37,7 @@ The existing Backend CI runs the [gateway fixture](../../infra/workers/__tests__
+ 
+ ## ReaderPod #547: existing Worker quota consumers use the same verification
+ 
+-After #549, use the same RevenueCat V2 authority to resolve the paid tier for authenticated Worker quota consumers. Do not change identity admission, trial duration, caps, provider policy, cache-hit authorization or charging. A confirmed non-member can still begin the existing one-time trial, and an already active trial continues within its existing limits while membership verification is unavailable. An unknown paid tier cannot create, restart, or extend a trial or be reported to the client as Free. A V2 cache hit must be same account (existing per-user ledger), same verified purchase environment, and still current. Do not fall back to V1 after the explicit cutover.
++After #549, use the same RevenueCat V2 authority to resolve the paid tier for authenticated Worker quota consumers. Do not change identity admission, trial duration, caps, provider policy, cache-hit authorization or charging. A confirmed non-member can still begin the existing one-time trial, and an already active trial continues within its existing limits while membership verification is unavailable. An unknown paid tier cannot create, restart, or extend a trial or be reported to the client as Free. The quota response still shows an existing active trial, with a null paid tier. Translation and Folio use the same subject already authenticated at the product gateway. A V2 cache hit must be same account (existing per-user ledger), same verified purchase environment, and still current. Do not fall back to V1 after the explicit cutover.
+ 
+ Verify against the [existing Worker quota suite](../../infra/workers/__tests__/user-quota-ledger.test.mjs), including cold Nova, preview, quota display, existing trial-to-Pro, outage and upgrade, authorization, limits, and no audio-provider call on denial. No new workflow.
+ 

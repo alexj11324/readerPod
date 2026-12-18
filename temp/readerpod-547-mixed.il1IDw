@@ -1,0 +1,191 @@
+diff --git a/infra/workers/__tests__/user-quota-ledger.test.mjs b/infra/workers/__tests__/user-quota-ledger.test.mjs
+index a992008a5b27723ede802d17685f3addfc65ae34..d31e22393b05fa484de9fd18a31702cae70fa3f7 100644
+--- a/infra/workers/__tests__/user-quota-ledger.test.mjs
++++ b/infra/workers/__tests__/user-quota-ledger.test.mjs
+@@ -98,7 +98,7 @@ class InMemoryQuotaStore {
+   }
+ }
+ 
+-function makeMockQuotaNamespace(storeByName = new Map()) {
++function makeMockQuotaNamespace(storeByName = new Map(), { existingTrialProtocol = true, onRequest } = {}) {
+   return {
+     idFromName(name) {
+       return { toString: () => name };
+@@ -114,14 +114,15 @@ function makeMockQuotaNamespace(storeByName = new Map()) {
+         async fetch(url, init) {
+           const path = new URL(String(url)).pathname;
+           const body = JSON.parse(String(init?.body || "{}"));
+-          if (path === "/reserve") {
+-            return Response.json(core.reserve(body), { status: 200 });
++          onRequest?.(path, body);
++          if (path === "/reserve" || (existingTrialProtocol && path === "/reserve/existing-trial")) {
++            return Response.json(core.reserve({ ...body, paidTier: path === "/reserve" ? body.paidTier : null }), { status: 200 });
+           }
+           if (path === "/reconcile") {
+             return Response.json({ updated: core.reconcile(body) }, { status: 200 });
+           }
+-          if (path === "/status") {
+-            return Response.json(core.status(body), { status: 200 });
++          if (path === "/status" || (existingTrialProtocol && path === "/status/existing-trial")) {
++            return Response.json(core.status({ ...body, paidTier: path === "/status" ? body.paidTier : null }), { status: 200 });
+           }
+           const v2 = path.startsWith("/tier-cache-v2/");
+           if (path === "/tier-cache/get" || path === "/tier-cache-v2/get") {
+@@ -337,6 +338,29 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
+   const countBeforeMissingBinding = providerCalls;
+   assert.equal((await send(unknown, synth, nova, { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined })).status, 503);
+   assert.equal(providerCalls, countBeforeMissingBinding);
++
++  // With a previous ledger version, unknown verification must use only the new
++  // existing-trial protocol, whose unsupported routes are harmlessly rejected.
++  const previousStores = new Map();
++  const previousRequests = [];
++  const previousLedger = makeMockQuotaNamespace(previousStores, {
++    existingTrialProtocol: false,
++    onRequest(path, body) {
++      previousRequests.push(path);
++      if (path === "/reserve" || path === "/status") assert.notEqual(body.paidTier, null);
++    },
++  });
++  const rollingEnv = { ...env, USER_QUOTA_LEDGER: previousLedger };
++  for (const response of [await send(unknown, synth, nova, rollingEnv), await send(unknown, quota, undefined, rollingEnv)]) {
++    assert.equal(response.status, 503);
++    assert.equal((await response.json()).code, "MEMBERSHIP_UNAVAILABLE");
++  }
++  assert.deepEqual(previousRequests.filter(path => !path.startsWith("/tier-cache")), [
++    "/reserve/existing-trial", "/status/existing-trial",
++  ]);
++  assert.equal(previousStores.get("user:" + unknown).store.trial, null);
++  assert.equal(previousStores.get("user:" + unknown).store.reservations.size, 0);
++  assert.equal(audioCalls, 4);
+ });
+ 
+ it("reuses the real SQLite quota cache without trusting old or cross-environment receipts", async t => {
+@@ -367,6 +391,20 @@ it("reuses the real SQLite quota cache without trusting old or cross-environment
+   assert.equal((await request("tier-cache-v2/get", { ...at, environment: "sandbox" })).paidTier, null);
+   assert.equal((await request("tier-cache/get", at)).paidTier, null);
+   assert.equal((await request("tier-cache-v2/get", { nowMs: 110, environment: "production" })).paidTier, null);
++
++  const statusInput = { nowMs: 100, isAuthenticated: true };
++  const reserveInput = {
++    ...statusInput, skuId: "fish_audio:s3-pro-free", capability: "tts_frontier", estimatedUnits: 900,
++  };
++  assert.equal((await request("status/existing-trial", statusInput)).trialActive, false);
++  assert.equal((await request("reserve/existing-trial", reserveInput)).allowed, false);
++  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM trial_state").get().count, 0);
++  assert.equal((await request("status", { ...statusInput, paidTier: "free" })).trialActive, true);
++  const existingTrial = await request("status/existing-trial", statusInput);
++  assert.equal(existingTrial.trialActive, true);
++  assert.equal(existingTrial.paidTier, null);
++  assert.equal((await request("reserve/existing-trial", reserveInput)).effectiveTier, "trial");
++  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM trial_state").get().count, 1);
+ });
+ 
+ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
+diff --git a/infra/workers/index.ts b/infra/workers/index.ts
+index e77f9611097b60a512ec4e573dae987bf6634d16..419d5a3b41754aa74d758d16ba637b6cf6c30e07 100644
+--- a/infra/workers/index.ts
++++ b/infra/workers/index.ts
+@@ -167,6 +167,7 @@ import {
+ } from "./cost-budget-guard";
+ import {
+   enforceEdgeUserQuota,
++  EXISTING_TRIAL_STATUS_PATH,
+   reconcileEdgeUserQuota,
+   resolveAuthoritativePaidTier,
+   quotaMembershipUnavailable,
+@@ -4737,12 +4738,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
+         stub,
+         userId: productSubject,
+       });
+-      const statusResp = await stub.fetch("https://quota-do.internal/status", {
++      const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
++      const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
+         method: "POST",
+         headers: { "Content-Type": "application/json" },
+         body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
+       });
+       if (!statusResp.ok) {
++        if (paidTier === null) return quotaMembershipUnavailable(env);
+         return Response.json(
+           { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+           { status: 503, headers: { "Cache-Control": "no-store" } }
+diff --git a/infra/workers/user-quota-do.ts b/infra/workers/user-quota-do.ts
+index 93287dac19de1982fdcc2efcd41424cf5738b2dc..ded62e5bb8b6fc47792c10477dcca4fe60222a06 100644
+--- a/infra/workers/user-quota-do.ts
++++ b/infra/workers/user-quota-do.ts
+@@ -169,6 +169,11 @@ export const DEFAULT_TRIAL_DAYS = 7 as const;
+ export const STALE_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
+ export const TIER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+ 
++// A current Worker can call an older Durable Object during rollout. Only send an
++// unverified membership to paths that an older ledger rejects without acting on it.
++export const EXISTING_TRIAL_STATUS_PATH = "/status/existing-trial";
++const EXISTING_TRIAL_RESERVE_PATH = "/reserve/existing-trial";
++
+ export const DEFAULT_TIER_QUOTA_POLICIES: Readonly<Record<QuotaSubscriptionTier, TierQuotaPolicy>> = {
+   free: {
+     tier: "free",
+@@ -897,10 +902,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
+     }
+ 
+     try {
+-      if (url.pathname === "/reserve") {
++      if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
+         const body = (await request.json()) as QuotaReservationRequest;
++        if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
+         const result = this.core.reserve({
+           ...body,
++          paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
+           trialDays: body.trialDays ?? resolveTrialDaysFromEnv(this.env),
+         });
+         return this.jsonResponse(result, 200);
+@@ -910,14 +917,16 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
+         const updated = this.core.reconcile(body);
+         return this.jsonResponse({ updated }, 200);
+       }
+-      if (url.pathname === "/status") {
++      if (url.pathname === "/status" || url.pathname === EXISTING_TRIAL_STATUS_PATH) {
+         const body = (await request.json()) as {
+           paidTier: PaidSubscriptionTier | null;
+           isAuthenticated: boolean;
+           nowMs?: number;
+         };
++        if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
+         const status = this.core.status({
+           ...body,
++          paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
+           trialDays: resolveTrialDaysFromEnv(this.env),
+         });
+         return this.jsonResponse(status, 200);
+@@ -1209,7 +1218,8 @@ export async function enforceEdgeUserQuota(params: {
+     nowMs: params.nowMs,
+   });
+ 
+-  const resp = await stub.fetch("https://quota-do.internal/reserve", {
++  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
++  const resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
+     method: "POST",
+     headers: { "Content-Type": "application/json" },
+     body: JSON.stringify({
+@@ -1225,6 +1235,7 @@ export async function enforceEdgeUserQuota(params: {
+   });
+ 
+   if (!resp.ok) {
++    if (paidTier === null) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
+     const headers: Record<string, string> = { "Cache-Control": "no-store" };
+     if (degradedReason) {
+       headers[QUOTA_DEGRADED_HEADER] = degradedReason;
+diff --git a/specs/006-ios-ipados-sync-and-data-portability/plan.md b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+index 50ffa6e1a56ffb5d6fb40bc6f7bbcc1fc000c890..ebd5968d0548817e9154680fb7bf0f2208b272f0 100644
+--- a/specs/006-ios-ipados-sync-and-data-portability/plan.md
++++ b/specs/006-ios-ipados-sync-and-data-portability/plan.md
+@@ -37,7 +37,7 @@ The existing Backend CI runs the [gateway fixture](../../infra/workers/__tests__
+ 
+ ## ReaderPod #547: existing Worker quota consumers use the same verification
+ 
+-After #549, use the same RevenueCat V2 authority to resolve the paid tier for authenticated Worker quota consumers. Do not change identity admission, trial duration, caps, provider policy, cache-hit authorization or charging. A confirmed non-member can still begin the existing one-time trial, and an already active trial continues within its existing limits while membership verification is unavailable. An unknown paid tier cannot create, restart, or extend a trial or be reported to the client as Free. The quota response still shows an existing active trial, with a null paid tier. Translation and Folio use the same subject already authenticated at the product gateway. A V2 cache hit must be same account (existing per-user ledger), same verified purchase environment, and still current. Do not fall back to V1 after the explicit cutover.
++After #549, use the same RevenueCat V2 authority to resolve the paid tier for authenticated Worker quota consumers. Do not change identity admission, trial duration, caps, provider policy, cache-hit authorization or charging. A confirmed non-member can still begin the existing one-time trial, and an already active trial continues within its existing limits while membership verification is unavailable. An unknown paid tier cannot create, restart, or extend a trial or be reported to the client as Free. The quota response still shows an existing active trial, with a null paid tier. Translation and Folio use the same subject already authenticated at the product gateway. A V2 cache hit must be same account (existing per-user ledger), same verified purchase environment, and still current. Do not fall back to V1 after the explicit cutover. [Worker/ledger deployments can overlap](https://developers.cloudflare.com/durable-objects/platform/known-issues/#code-updates), so unverified membership uses the existing-trial-only protocol. A prior ledger can reject it without determining a tier, creating a trial, or charging.
+ 
+ Verify against the [existing Worker quota suite](../../infra/workers/__tests__/user-quota-ledger.test.mjs), including cold Nova, preview, quota display, existing trial-to-Pro, outage and upgrade, authorization, limits, and no audio-provider call on denial. No new workflow.
+ 

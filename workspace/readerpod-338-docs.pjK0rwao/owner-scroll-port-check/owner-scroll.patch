@@ -1,0 +1,36 @@
+--- a/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift
++++ b/ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift
+@@ -141,13 +141,9 @@
+         }
+     }
+ 
+-    private func updateVisibleBlocks(_ visibleIDs: [String]) {
+-        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visibleIDs.isEmpty else { return }
+-        let visibleSet = Set(visibleIDs)
+-        guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
+-        let blocks = displayBlocks
+-        guard !blocks.isEmpty else { return }
+-        guard scrollMetrics.updateVisibleBlocks(blocks, visible: visibleSet) else { return }
++    private func updateVisibleBlocks(_ blocks: [ContentBlock], visible: Set<String>) {
++        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visible.isEmpty else { return }
++        guard scrollMetrics.updateVisibleBlocks(blocks, visible: visible) else { return }
+         recomputeViewportAnchors(blocks: blocks)
+     }
+ 
+@@ -561,11 +557,14 @@
+                     }
+                 }
+                 .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.05) { visibleIDs in
++                    guard store.readingEpoch == renderedCopyEpoch,
++                          renderedCopyScope == liveItem.textScope,
++                          renderedCopyScope.isCurrent else { return }
+                     let locators = Set(visibleIDs)
+-                    readingTextVisible = displayBlocks.contains { block in
++                    readingTextVisible = blocks.contains { block in
+                         locators.contains(block.locatorID) && block.representsReadingText
+                     }
+-                    updateVisibleBlocks(visibleIDs)
++                    updateVisibleBlocks(blocks, visible: locators)
+                 }
+                 .readerPodSoftScrollEdges(hideTopEdge: showBrandMasthead && !isScrolledPastMasthead)
+                 .toolbarColorScheme(
