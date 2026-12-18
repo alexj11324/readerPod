@@ -216,6 +216,7 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   const subject = "fixture.nova-v2-owner";
   const other = "fixture.nova-v2-other";
   const unknown = "fixture.nova-v2-unknown";
+  const reviewOnly = "fixture.nova-sandbox-review-only";
   const stores = new Map();
   const ledger = makeMockQuotaNamespace(stores);
   const env = {
@@ -236,9 +237,19 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
     assert.equal(new Headers(init.headers).get("Authorization"), "Bearer v2_fixture_only");
     const expected = `/v2/projects/proj8db184ba/customers/${subject}/subscriptions`;
     const expectedOther = `/v2/projects/proj8db184ba/customers/${other}/subscriptions`;
-    assert.ok([expected, expectedOther, `/v2/projects/proj8db184ba/customers/${unknown}/subscriptions`].includes(url.pathname));
+    const expectedReviewOnly = `/v2/projects/proj8db184ba/customers/${reviewOnly}/subscriptions`;
+    assert.ok([expected, expectedOther, expectedReviewOnly, `/v2/projects/proj8db184ba/customers/${unknown}/subscriptions`].includes(url.pathname));
     providerCalls++;
     if (busy) return new Response(null, { status: 503 });
+    if (url.pathname === expectedReviewOnly) {
+      assert.equal(purchaseEnv, "production");
+      // Even if a sandbox receipt appeared in a production response, it must not
+      // become an App Store production entitlement on the shared gateway.
+      return Response.json({ object: "list", next_page: null, items: [{
+        environment: "sandbox", gives_access: true, status: "active",
+        ends_at: Date.now() + 60_000, entitlements: { items: [{ lookup_key: "pro" }] },
+      }] });
+    }
     return Response.json({
       object: "list", next_page: null,
       items: paid && url.pathname === expected && purchaseEnv === "production" ? [{
@@ -248,7 +259,7 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
       }] : [],
     });
   });
-  setClerkJwtVerifierForTests(async token => [subject, other, unknown].includes(token)
+  setClerkJwtVerifierForTests(async token => [subject, other, unknown, reviewOnly].includes(token)
     ? { ok: true, sub: token } : { ok: false });
   setContainerFetchForTests(async request => {
     if (new URL(request.url).pathname === "/v1/internal/accounts/product-session") {
@@ -361,6 +372,33 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   assert.equal(previousStores.get("user:" + unknown).store.trial, null);
   assert.equal(previousStores.get("user:" + unknown).store.reservations.size, 0);
   assert.equal(audioCalls, 4);
+
+  // A sandbox-only review session retains today's server trial on the shared
+  // production gateway, but a sandbox purchase does not grant production Pro.
+  busy = false;
+  for (const cutover of [undefined, "true"]) {
+    const reviewStores = new Map();
+    const bindings = {
+      ...env,
+      USER_QUOTA_LEDGER: makeMockQuotaNamespace(reviewStores),
+      REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: cutover,
+    };
+    const beforeReview = providerCalls;
+    const initial = await (await send(reviewOnly, quota, undefined, bindings)).json();
+    assert.equal(initial.effective_tier, "trial");
+    assert.equal(initial.paid_tier, "free");
+    assert.equal(initial.frontier_tts_allowed, true);
+    assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 200);
+    const reviewStore = reviewStores.get("user:" + reviewOnly).store;
+    assert.equal(reviewStore.trial.trialDays, 7);
+    reviewStore.trial.expiresAtMs = Date.now() - 1;
+    const ended = await (await send(reviewOnly, quota, undefined, bindings)).json();
+    assert.equal(ended.effective_tier, "free");
+    assert.equal(ended.frontier_tts_allowed, false);
+    assert.equal((await send(reviewOnly, synth, nova, bindings)).status, 402);
+    assert.equal(providerCalls - beforeReview, cutover ? 4 : 0);
+  }
+  assert.equal(audioCalls, 6);
 });
 
 it("reuses the real SQLite quota cache without trusting old or cross-environment receipts", async t => {
