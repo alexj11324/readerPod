@@ -1144,3 +1144,21 @@ describe("L1 Golden Extraction Corpus & L2 Quality Contract", () => {
     assert.equal(neutral.theme_color, null);
   });
 });
+
+it("Datawrapper editorial tables become safe links rather than iframe text", async () => {
+  const paragraph = "This local fixture records how a community compared the two reporting periods. The observations cover several regions and explain why the totals differ across datasets.";
+  const html = `<!doctype html><html><head><title>Regional totals</title></head><body><main><article>
+    <h1>Regional totals</h1><p>Before the table. ${paragraph}</p>
+    <iframe title="Regional totals [2026]" aria-label="Table" src="https://datawrapper.dwcdn.net/Example/2/" height="469"></iframe>
+    <iframe title="Untrusted table" aria-label="Table" src="https://datawrapper.dwcdn.net.example.org/Example/2/"></iframe>
+    <p>After the table. ${paragraph} <a href="/methodology">Read the methodology</a>.</p>
+    <p>${paragraph}</p>
+  </article></main></body></html>`;
+  const result = await extractArticleFromHtml(html, "https://publisher.example/reports/2026");
+  assert.ok(result.markdown_body.includes("https://datawrapper.dwcdn.net/Example/2/"));
+  assert.match(result.markdown_body, /Regional totals/);
+  assert.doesNotMatch(result.markdown_body, /iframe|dwcdn\.net\.example\.org/i);
+  assert.ok(result.markdown_body.indexOf("Before the table") < result.markdown_body.indexOf("/Example/2/"));
+  assert.ok(result.markdown_body.indexOf("/Example/2/") < result.markdown_body.indexOf("After the table"));
+  assert.ok(result.markdown_body.includes("https://publisher.example/methodology"));
+});

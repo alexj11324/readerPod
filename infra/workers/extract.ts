@@ -30,6 +30,7 @@ import {
   isDirectMarkdownResponse,
   joinMarkdownFragments,
   normalizeImageLookupKey,
+  sanitizeLinkHref,
   MARKDOWN_V1_CONTENT_FORMAT,
   MARKDOWN_V1_DIALECT,
   MARKDOWN_V1_OFFSET_ENCODING,
@@ -1851,6 +1852,33 @@ function countRawEditorialImages(rawHtml: string, baseUrl: string): number {
 }
 
 function normalizeLazyImagesAndStripNoise(root: Document | Element, baseUrl: string): void {
+  // Article charts are external documents, not images or in-reader code.
+  // Convert supported embeds to ordinary links before the extractors see them.
+  for (const frame of root.querySelectorAll("iframe[src], iframe[data-src], iframe[data-lazy-src]")) {
+    const raw = frame.getAttribute("src") || frame.getAttribute("data-src") || frame.getAttribute("data-lazy-src");
+    const href = sanitizeLinkHref(raw, baseUrl);
+    const url = href ? new URL(href) : null;
+    const isDatawrapper = url?.origin === "https://datawrapper.dwcdn.net"
+      && !url.username && !url.password && /^\/[A-Za-z0-9]+(?:\/[0-9]+)?\/?$/.test(url.pathname);
+    if (!isDatawrapper) {
+      if (frame.getAttribute("aria-label")?.trim().toLowerCase() === "table") frame.remove();
+      continue;
+    }
+    if (frame.hasAttribute("hidden") || frame.getAttribute("aria-hidden") === "true") {
+      frame.remove();
+      continue;
+    }
+    const doc = frame.ownerDocument;
+    if (!doc || !url) continue;
+    const row = doc.createElement("p");
+    const link = doc.createElement("a");
+    link.setAttribute("href", url.origin + url.pathname);
+    const label = cleanTextWhitespace(frame.getAttribute("title") || "");
+    link.textContent = label ? `${label} (view original)` : "View original chart or table";
+    row.append(link);
+    frame.replaceWith(row);
+  }
+
   // A publisher may wrap the first letter separately for drop-cap styling. When that
   // is a single letter directly followed by the rest of its word, keep them in one
   // text node before the extractor turns the two inline runs into separate words.
