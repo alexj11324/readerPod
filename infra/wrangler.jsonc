@@ -31,6 +31,7 @@
     "AUTHOR_QUEUE_FIRECRAWL_ENABLED": "false",
     "PUBLISHER_BRAND_FIRECRAWL_ENABLED": "false",
     "READERPOD_NEWSLETTER_DOMAIN": "mail.getreaderpod.app",
+    "REVENUECAT_DJANGO_MEMBERSHIP_ENABLED": "true",
     "RSSHUB_BASE_URL": ""
   },
   "containers": [
