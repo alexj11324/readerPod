@@ -603,6 +603,21 @@ final class ReaderPodSnapshotTests: XCTestCase {
         }
     }
 
+    func testPlayingArticleArtworkPrefersTheDiscoverCoverOverAnInlineImage() throws {
+        let cover = try XCTUnwrap(URL(string: "https://example.com/bridge-cover.jpg"))
+        let inline = "https://example.com/other-picture.jpg"
+        var item = makeSampleLibraryItem(
+            id: "playing-bridge", canonicalURL: "https://example.com/bridge",
+            sourceDomain: "example.com", title: "Bridge essay",
+            authors: ["Example Writer"], accessState: .publicFull,
+            blocks: [ContentBlock(locatorID: "image-1", position: 0, blockType: "image", plainText: "", mediaRef: inline)]
+        )
+        item.discoveryCoverURL = cover
+        XCTAssertEqual(ArticleEditorialMetadata.heroImageURL(for: item), cover)
+        item.discoveryCoverURL = nil
+        XCTAssertEqual(ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString, inline)
+    }
+
     private func makeSampleLibraryItem(
         id: String,
         canonicalURL: String,
@@ -1165,7 +1180,7 @@ final class DiscoverBylineSemanticsTests: XCTestCase {
         XCTAssertEqual(item.primaryAuthor, "Hacker News", "presentation may still use the source label as display fallback")
     }
 
-    func testCompactSourceLabelKeepsPublisherVisibleBesideIndividualAuthor() {
+    func testCompactSourceLabelUsesPublisherRatherThanIndividualAuthor() {
         let card = LiveDiscoverCard(
             catalogItemID: "catalog-pragmatic-1",
             articleID: "article-pragmatic-1",
@@ -1180,7 +1195,7 @@ final class DiscoverBylineSemanticsTests: XCTestCase {
 
         XCTAssertEqual(
             DiscoverEditorialCardView.compactSourceLabel(for: card),
-            "The Pragmatic Engineer · Gergely Orosz"
+            "The Pragmatic Engineer"
         )
     }
 

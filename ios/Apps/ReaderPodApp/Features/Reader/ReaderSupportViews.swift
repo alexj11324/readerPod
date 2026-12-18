@@ -1034,9 +1034,9 @@ extension ArticleReaderView {
 
     func openNextArticle() {
         if let nextItem = nextQueueArticle {
-            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedSimilarArticle = nextItem }
+            if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
-            pushedSimilarArticle = store.makePreviewItem(from: firstSimilar)
+            pushedReaderArticle = store.makePreviewItem(from: firstSimilar)
         } else {
             activeSheet = .similar
         }

@@ -325,9 +325,11 @@ public extension ReaderPodAppStore {
                 itemID: card.articleID
             )
         }
+        let coverURL = card.coverImageURL.flatMap(AuthorDirectory.validHTTPURL)
         if var existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
             if existing.authorID == nil { existing.authorID = card.primaryAuthorID }
             if existing.authorAvatarURL == nil { existing.authorAvatarURL = card.authorAvatarURL }
+            existing.discoveryCoverURL = coverURL
             return existing
         }
         let isVerifiedFullCard = card.bodyCompleteness == .full && !card.blocks.isEmpty
@@ -361,7 +363,8 @@ public extension ReaderPodAppStore {
             authorAvatarURL: card.authorAvatarURL,
             savedVia: card.id.hasPrefix("feed-") ? .rss : .manual,
             bodyCompleteness: card.bodyCompleteness,
-            contentVersion: card.contentVersion
+            contentVersion: card.contentVersion,
+            discoveryCoverURL: coverURL
         )
     }
 

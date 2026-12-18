@@ -136,12 +136,10 @@ public struct iPadRootSplitView: View {
             FullAudioPlayerSheet(
                 controller: store.audioPlayer,
                 onSelectLocator: { locatorID in
-                    store.isPresentingRootAudioSheet = false
-                    store.pendingJumpLocatorID = locatorID
-                    if let activeID = store.audioPlayer.activeItem?.id {
-                        store.selectedArticleID = activeID
-                    }
-                }
+                    guard let item = store.audioPlayer.activeItem else { return }
+                    openPlayingArticle(item, locatorID: locatorID)
+                },
+                onOpenArticle: { openPlayingArticle($0) }
             )
         }
         .sheet(isPresented: $isPresentingSubscriptionStatus, onDismiss: {
@@ -215,9 +213,17 @@ public struct iPadRootSplitView: View {
         }
     }
 
+    private func openPlayingArticle(_ item: LibraryItemViewModel, locatorID: String? = nil) {
+        store.isPresentingRootAudioSheet = false
+        store.pendingJumpLocatorID = locatorID
+        store.selectedArticleID = item.id
+    }
+
     @ViewBuilder
     private var detailColumn: some View {
-        if let selectedItem = store.item(for: store.selectedArticleID) {
+        let playingItem = store.audioPlayer.activeItem
+        let selectedPlaybackItem = playingItem.flatMap { $0.id == store.selectedArticleID ? $0 : nil }
+        if let selectedItem = store.item(for: store.selectedArticleID) ?? selectedPlaybackItem {
             if selectedItem.isTranscriptItem {
                 TranscriptReaderView(item: selectedItem, store: store)
                     .id(selectedItem.id)

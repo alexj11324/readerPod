@@ -133,3 +133,10 @@ As a user who alternates between reading and listening (commuting, walking with 
 - `003-cross-language-reading` provides segmented full-text translation (`TranslationSegment` mapped by `locator_id`) consumed by Translated TTS when the user listens in a translated language.
 - Specific TTS vendor selection (e.g., Google Chirp 3, OpenAI TTS, ElevenLabs, Azure Speech, or Cloudflare Workers AI TTS) remains an unverified candidate behind `TTSProvider` until benchmarked on naturalness (`en` + `zh-Hans`), word/sentence timestamp support, first-segment latency, and post-credit unit cost in a dedicated ADR/spike.
 - EPUB dynamic pagination, page-curl animations, and AI dual-host podcast generation are explicitly deferred to `007-extended-sources-and-epub`.
+
+## Article identity across iOS surfaces (#577, #578, #579)
+
+- Discover source metadata identifies the publication; a named publication is not paired with author initials. Explicit author bylines and profile portraits remain author identity.
+- The mini-player shows the playing article's Discover cover when available, otherwise its reader artwork, with the existing site mark as the final fallback. Moving between articles does not change the mini-player's identity.
+- The expanded article player offers “Open Article” on iPhone and iPad. It opens the playing article in ReaderPod without changing playback or requiring a saved item. The existing paragraph jump remains a separate action.
+- The author page uses a left-aligned name, site and bio, a trailing portrait and a text-first works list with per-article source, year and reading time. Saving and following remain independent actions.

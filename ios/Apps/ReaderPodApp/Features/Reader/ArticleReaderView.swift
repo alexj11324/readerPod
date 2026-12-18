@@ -25,7 +25,7 @@ public struct ArticleReaderView: View {
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
-    @State var pushedSimilarArticle: LibraryItemViewModel? = nil
+    @State var pushedReaderArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
     @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
@@ -94,7 +94,7 @@ public struct ArticleReaderView: View {
     }
 
     private func updateVisibleBlocks(_ visibleIDs: [String]) {
-        guard !isShowingAuthorDetail && pushedSimilarArticle == nil, !visibleIDs.isEmpty else { return }
+        guard !isShowingAuthorDetail && pushedReaderArticle == nil, !visibleIDs.isEmpty else { return }
         let visibleSet = Set(visibleIDs)
         guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
         let blocks = displayBlocks
@@ -130,7 +130,7 @@ public struct ArticleReaderView: View {
     }
 
     private func recomputeViewportAnchors(blocks precomputedBlocks: [ContentBlock]? = nil) {
-        guard !isShowingAuthorDetail && pushedSimilarArticle == nil else { return }
+        guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
         if let bestID = scrollMetrics.computeCenteredLocatorID(), bestID != scrollMetrics.centeredLocatorID {
             scrollMetrics.centeredLocatorID = bestID
             scrollMetrics.activeLocatorID = bestID
@@ -407,7 +407,7 @@ public struct ArticleReaderView: View {
                                   let saved = store.saveURL(url.absoluteString, silentDuplicateBanner: true)?.item else {
                                 return .systemAction
                             }
-                            pushedSimilarArticle = saved
+                            pushedReaderArticle = saved
                             return .handled
                         })
                     }
@@ -439,7 +439,7 @@ public struct ArticleReaderView: View {
                     if snapshot.viewportHeight > 0 && abs(scrollMetrics.viewportHeight - snapshot.viewportHeight) >= 10 {
                         scrollMetrics.viewportHeight = snapshot.viewportHeight
                     }
-                    guard !isShowingAuthorDetail && pushedSimilarArticle == nil else { return }
+                    guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
                     let newScrollOffsetY: CGFloat = snapshot.isScrolledPastTop ? 64 : 0
                     let scrollTopChanged = newScrollOffsetY != scrollMetrics.scrollOffsetY
                     scrollMetrics.scrollOffsetY = newScrollOffsetY
@@ -568,9 +568,9 @@ public struct ArticleReaderView: View {
                 flushPendingReadingProgress(force: true)
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
-                if !isShowingAuthorDetail && pushedSimilarArticle == nil {
+                if !isShowingAuthorDetail && pushedReaderArticle == nil {
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
-                    depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedSimilarArticle != nil)
+                    depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
                     findController.requestDismissFindNavigator()
                     if activeFullScreenMedia == nil { activeSheet = nil }
@@ -687,7 +687,7 @@ public struct ArticleReaderView: View {
                     }
                 )
             }
-            .navigationDestination(item: $pushedSimilarArticle) { article in
+            .navigationDestination(item: $pushedReaderArticle) { article in
                 ArticleReaderView(item: article, store: store)
             }
             .sheet(item: $activeSheet, onDismiss: {
@@ -702,13 +702,25 @@ public struct ArticleReaderView: View {
                     }
                     FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
                 case .audioPlayer:
-                    FullAudioPlayerSheet(controller: store.audioPlayer, onSelectLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
+                    FullAudioPlayerSheet(
+                        controller: store.audioPlayer,
+                        onSelectLocator: { locatorID in
+                            guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
+                            jumpAndFlash(locatorID: locatorID, proxy: proxy)
+                        },
+                        onOpenArticle: { playing in
+                            activeSheet = nil
+                            if playing.id != liveItem.id {
+                                pushedReaderArticle = store.item(for: playing.id) ?? playing
+                            }
+                        }
+                    )
                 case .notebook:
                     ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
                 case .similar:
                     SimilarArticlesSheet(
                         seedTitle: liveItem.title, seedURL: liveItem.canonicalURL, candidates: similarCandidates, store: store,
-                        onOpen: { card in activeSheet = nil; pushedSimilarArticle = store.makePreviewItem(from: card) }
+                        onOpen: { card in activeSheet = nil; pushedReaderArticle = store.makePreviewItem(from: card) }
                     )
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)

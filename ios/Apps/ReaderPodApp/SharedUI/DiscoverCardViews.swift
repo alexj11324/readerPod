@@ -194,16 +194,7 @@ public struct DiscoverEditorialCardView: View {
         let source = publisher ?? card.sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedSource = source.isEmpty ? card.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines) : source
 
-        guard !author.isEmpty else {
-            return resolvedSource.isEmpty ? card.primaryAuthor : resolvedSource
-        }
-        guard !resolvedSource.isEmpty,
-              resolvedSource.caseInsensitiveCompare(author) != .orderedSame,
-              !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: author, domain: card.sourceDomain)
-        else {
-            return author
-        }
-        return "\(resolvedSource) · \(author)"
+        return resolvedSource.isEmpty ? (author.isEmpty ? card.primaryAuthor : author) : resolvedSource
     }
 
     private var compactSourceLabel: String {
@@ -298,41 +289,18 @@ public struct DiscoverEditorialCardView: View {
                 .buttonStyle(.plain)
                 .contextMenu { cardMenuItems }
 
-                // 3. Author portrait or source favicon, reading time, and actions
+                // Publication identity, reading time, and actions
                 HStack(spacing: 4) {
-                    let resolvedCardAvatarURL = card.authorAvatarURL.flatMap(URL.init(string:))
-                        ?? AuthorAvatarCache.url(
-                            authorID: card.primaryAuthorID,
-                            itemID: card.articleID,
-                            authorName: card.primaryAuthor,
-                            domain: card.sourceDomain
-                        )
-                    let isIndividualWriterByline = resolvedCardAvatarURL != nil
-                        || (!card.authors.isEmpty
-                            && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: card.primaryAuthor, domain: card.sourceDomain))
-                    if isIndividualWriterByline {
-                        AuthorPortraitAvatarView(
-                            authorName: card.primaryAuthor,
-                            domain: card.sourceDomain,
-                            avatarURL: resolvedCardAvatarURL,
-                            authorID: card.primaryAuthorID,
-                            size: 16,
-                            cornerRadius: 8,
-                            isCircular: true
-                        )
-                        .padding(.trailing, 2)
-                    } else {
-                        SourceFaviconView(
-                            domain: card.sourceDomain,
-                            fallbackTitle: compactSourceLabel,
-                            artworkURL: nil,
-                            size: 16,
-                            cornerRadius: 4,
-                            isCircular: false,
-                            preferSiteIconOnly: true
-                        )
-                        .padding(.trailing, 2)
-                    }
+                    SourceFaviconView(
+                        domain: card.sourceDomain,
+                        fallbackTitle: compactSourceLabel,
+                        artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
+                            ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
+                        size: 16,
+                        cornerRadius: 4,
+                        preferSiteIconOnly: false
+                    )
+                    .padding(.trailing, 2)
 
                     Text(compactSourceLabel)
                         .font(.caption)
