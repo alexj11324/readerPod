@@ -338,7 +338,10 @@ public enum LiveServicesManager {
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            // An initialization/identity refusal is not a product transport error.
+            // Only onboarding may distinguish airplane mode, to read already-downloaded items.
+            // Token, server, and admission refusals remain closed for every protected request.
+            if case .onboarding = purpose, let offline = error as? URLError,
+               offline.code == .notConnectedToInternet { throw offline }
             throw URLError(.userAuthenticationRequired)
         }
         guard let token, hasProductAdmission(lease), !Task.isCancelled else { throw URLError(.userAuthenticationRequired) }

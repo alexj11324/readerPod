@@ -269,7 +269,6 @@ public struct ProfileSheetView: View {
                         onActivateTier: { tier in
                             store.applyPaidSubscriptionTier(tier)
                             activeNestedSheet = nil
-                            if !store.hasCompletedOnboarding { store.completeOnboarding() }
                         },
                         onDismiss: { activeNestedSheet = nil }
                     )

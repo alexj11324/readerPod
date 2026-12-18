@@ -11,7 +11,7 @@ import UIKit
 struct OnboardingPostCarouselFlow: View {
     let mode: OnboardingAuthMode
     @State private var step: OnboardingFlowStep
-    let onDismissToCarousel: () -> Void
+    let onDismissToCarousel: (() -> Void)?
     let onComplete: () -> Void
     let onExplorePro: () -> Void
     let onImportFile: ((URL) async throws -> FileImportSummary)?
@@ -46,7 +46,7 @@ struct OnboardingPostCarouselFlow: View {
     init(
         mode: OnboardingAuthMode,
         initialStep: OnboardingFlowStep,
-        onDismissToCarousel: @escaping () -> Void,
+        onDismissToCarousel: (() -> Void)?,
         onComplete: @escaping () -> Void,
         onExplorePro: @escaping () -> Void,
         onImportFile: ((URL) async throws -> FileImportSummary)? = nil
@@ -167,9 +167,7 @@ struct OnboardingPostCarouselFlow: View {
 
     private var signInScreen: some View {
         VStack(spacing: 0) {
-            topNavigationBar {
-                onDismissToCarousel()
-            }
+            topNavigationBar(onBack: onDismissToCarousel)
 
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 0) {
@@ -206,9 +204,7 @@ struct OnboardingPostCarouselFlow: View {
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: DesignTokens.Spacing.lg) {
                 OnboardingDirectAuthButtons(
-                    onSuccessOAuth: {
-                        step = .pickTopics
-                    },
+                    onSuccessOAuth: authenticationSucceeded,
                     onSelectEmail: {
                         step = .email
                     }
@@ -541,7 +537,7 @@ struct OnboardingPostCarouselFlow: View {
     private var pickTopicsScreen: some View {
         VStack(spacing: 0) {
             topNavigationBar(
-                onBack: { step = .signIn },
+                onBack: onDismissToCarousel == nil ? nil : { step = .signIn },
                 trailingTitle: "Skip",
                 trailingIdentifier: "onboarding.topics.skip",
                 onTrailing: { completeTopicsSelection(skipped: true) }
@@ -1039,34 +1035,36 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - Top Navigation Bar
 
     private func topNavigationBar(
-        onBack: @escaping () -> Void,
+        onBack: (() -> Void)?,
         trailingTitle: String? = nil,
         trailingIdentifier: String? = nil,
         onTrailing: (() -> Void)? = nil
     ) -> some View {
         HStack {
-            Button(action: onBack) {
-                Image(systemName: "chevron.left")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .frame(minWidth: 44, minHeight: 44)
-                    .background(secondarySurface, in: Circle())
-                    .overlay(
-                        Circle()
-                            .strokeBorder(
-                                DesignTokens.Colors.hairlineBorder(
-                                    for: colorScheme,
-                                    contrast: colorSchemeContrast
-                                ),
-                                lineWidth: DesignTokens.Border.hairline
-                            )
-                    )
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Back")
-            .accessibilityIdentifier("onboarding.nav.back")
+            if let onBack {
+                Button(action: onBack) {
+                    Image(systemName: "chevron.left")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .background(secondarySurface, in: Circle())
+                        .overlay(
+                            Circle()
+                                .strokeBorder(
+                                    DesignTokens.Colors.hairlineBorder(
+                                        for: colorScheme,
+                                        contrast: colorSchemeContrast
+                                    ),
+                                    lineWidth: DesignTokens.Border.hairline
+                                )
+                        )
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
+                .accessibilityIdentifier("onboarding.nav.back")
 
+            }
             Spacer()
 
             if let trailingTitle, let onTrailing {
@@ -1089,6 +1087,10 @@ struct OnboardingPostCarouselFlow: View {
     }
 
     // MARK: - Actions (Real Clerk Auth, Real Discover Topic Sync, Real UNUserNotificationCenter)
+
+    private func authenticationSucceeded() {
+        if mode == .logIn { onComplete() } else { step = .pickTopics }
+    }
 
     private func submitEmail() {
         guard !isLoading else { return }
@@ -1127,11 +1129,7 @@ struct OnboardingPostCarouselFlow: View {
             step = .verifying
             do {
                 try await LiveServicesManager.verifyEmailCode(code, flow: flow)
-                if mode == .logIn {
-                    onComplete()
-                } else {
-                    step = .pickTopics
-                }
+                authenticationSucceeded()
             } catch {
                 otpCode = ""
                 let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")

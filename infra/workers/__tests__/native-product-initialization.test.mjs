@@ -104,6 +104,7 @@ test("the ordinary production native setup uses only the pinned production Clerk
   setContainerFetchForTests(async request => {
     ++forwarded;
     forwardedBearer = request.headers.get("Authorization");
+    assert.equal(request.headers.get("X-ReaderPod-Onboarding"), "account-v1");
     assert.equal(new URL(request.url).pathname, "/v1/users/session/initialize");
     assert.equal(request.headers.get("X-ReaderPod-Expected-Django-Artifact"), null);
     return Response.json({ policy: "readerpod-account-v1", ready: true }, { headers: {
@@ -113,7 +114,7 @@ test("the ordinary production native setup uses only the pinned production Clerk
   t.after(() => { resetClerkJwksCacheForTests(); setContainerFetchForTests(null); });
 
   const initialize = authorization => worker.fetch(new Request("https://readerpod.invalid/v1/users/session/initialize", {
-    method: "POST", headers: { Authorization: authorization, "Content-Type": "application/json" }, body: "{}",
+    method: "POST", headers: { Authorization: authorization, "Content-Type": "application/json", "X-ReaderPod-Onboarding": "account-v1" }, body: "{}",
   }), env, { waitUntil() {} });
 
   for (const development of ["https://relaxed-oriole-2742.clerk.accounts.dev", "https://other.clerk.accounts.dev"]) {
