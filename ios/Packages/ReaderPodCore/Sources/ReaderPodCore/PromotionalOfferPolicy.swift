@@ -239,6 +239,7 @@ public struct PromoBillingPeriod: Equatable, Sendable {
 /// Platform-agnostic snapshot of a verified StoreKit 2 / RevenueCat subscription product.
 public struct PromoStoreProductSnapshot: Equatable, Sendable {
     public let productID: String
+    public let localizedDescription: String
     public let displayName: String
     public let localizedPriceString: String
     public let price: Decimal
@@ -247,12 +248,14 @@ public struct PromoStoreProductSnapshot: Equatable, Sendable {
     public init(
         productID: String,
         displayName: String,
+        localizedDescription: String = "",
         localizedPriceString: String,
         price: Decimal,
         period: PromoBillingPeriod
     ) {
         self.productID = productID
         self.displayName = displayName
+        self.localizedDescription = localizedDescription
         self.localizedPriceString = localizedPriceString
         self.price = price
         self.period = period
@@ -568,21 +571,19 @@ public enum PromoPopupPolicyEngine: Sendable {
         switch kind {
         case .winBack:
             defaultBadge = "Welcome Back Offer"
-            defaultHeadline = "Welcome back to ReaderPod Pro"
+            defaultHeadline = "Welcome back to \(product.displayName)"
         case .promotional:
             defaultBadge = "Member Offer"
-            defaultHeadline = "Special savings on ReaderPod Pro"
+            defaultHeadline = "Special savings on \(product.displayName)"
         case .discountedOffering:
             defaultBadge = "Special Offer"
-            defaultHeadline = "Unlock ReaderPod Pro for less"
+            defaultHeadline = "Unlock \(product.displayName) for less"
         case .introductory:
             defaultBadge = discount.paymentMode == .freeTrial ? "Free Trial Offer" : "Introductory Offer"
             defaultHeadline = discount.paymentMode == .freeTrial
-                ? "Try ReaderPod Pro free"
-                : "Unlock ReaderPod Pro for less"
+                ? "Try \(product.displayName) free"
+                : "Unlock \(product.displayName) for less"
         }
-
-        let defaultSubheadline = "Natural voices, instant translation, and Folio AI on every article."
 
         switch discount.paymentMode {
         case .freeTrial:
@@ -596,7 +597,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: "Free",
@@ -631,7 +632,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: discount.localizedPriceString,
@@ -668,7 +669,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 productID: product.productID,
                 badgeTitle: config.badgeTitle ?? defaultBadge,
                 headline: config.headline ?? defaultHeadline,
-                subheadline: config.subheadline ?? defaultSubheadline,
+                subheadline: config.subheadline ?? product.localizedDescription,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: discount.localizedPriceString,
@@ -725,8 +726,8 @@ public enum PromoPopupPolicyEngine: Sendable {
             offerIdentifier: config.offeringID,
             productID: promoProduct.productID,
             badgeTitle: config.badgeTitle ?? "Special Offer",
-            headline: config.headline ?? "Unlock ReaderPod Pro for less",
-            subheadline: config.subheadline ?? "Natural voices, instant translation, and Folio AI on every article.",
+            headline: config.headline ?? "Unlock \(promoProduct.displayName) for less",
+            subheadline: config.subheadline ?? promoProduct.localizedDescription,
             planTitle: promoProduct.displayName,
             billingPeriodLabel: promoProduct.period.billingLabel,
             primaryPriceDisplay: promoProduct.localizedPriceString,

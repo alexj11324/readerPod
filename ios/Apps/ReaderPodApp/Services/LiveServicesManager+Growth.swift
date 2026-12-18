@@ -66,8 +66,9 @@ public extension LiveServicesManager {
 
             let offerings = try await Purchases.shared.offerings()
             let standardOffering = offerings.current
-            let remoteOffering: Offering? = config.offeringID.flatMap { offerings.offering(identifier: $0) }
-            guard let targetOffering = remoteOffering ?? standardOffering else {
+            guard let targetOffering = promotionalOffering(
+                named: config.offeringID, available: offerings.all, current: standardOffering
+            ) else {
                 return nil
             }
 
@@ -107,9 +108,9 @@ public extension LiveServicesManager {
             }
 
             // 3. Dedicated lower-priced RevenueCat Offering SKU (works for both brand-new & lapsed users)
-            if let remoteOffering,
+            if config.offeringID != nil,
                let standardOffering,
-               remoteOffering.identifier != standardOffering.identifier,
+               targetOffering.identifier != standardOffering.identifier,
                let standardReferencePackage = selectMatchingReferencePackage(
                    in: standardOffering,
                    matching: targetPackage
@@ -164,6 +165,13 @@ public extension LiveServicesManager {
     }
 
     // MARK: - Private StoreKit / RevenueCat Offer Resolvers
+
+    internal static func promotionalOffering(
+        named identifier: String?, available: [String: Offering], current: Offering?
+    ) -> Offering? {
+        guard let identifier else { return current }
+        return available[identifier]
+    }
 
     private static func selectTargetPackage(in offering: Offering, preferAnnual: Bool) -> Package? {
         if preferAnnual {
@@ -330,10 +338,11 @@ public extension LiveServicesManager {
         }
 
         let rawTitle = product.localizedTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let title = rawTitle.isEmpty ? "ReaderPod Pro" : rawTitle
+        guard !rawTitle.isEmpty else { return nil }
         return PromoStoreProductSnapshot(
             productID: product.productIdentifier,
-            displayName: title,
+            displayName: rawTitle,
+            localizedDescription: product.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines),
             localizedPriceString: package.localizedPriceString,
             price: product.price as Decimal,
             period: billingPeriod
