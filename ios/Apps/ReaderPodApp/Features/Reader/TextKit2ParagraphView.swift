@@ -383,6 +383,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var activeSearchMatchRange: NSRange? = nil
     let isAudioPlayingBlock: Bool
     let audioTickState: AudioPlaybackTickState?
+    var followsSpokenLine: Bool = false
+    var isNarrationCaption: Bool = false
     var onHighlightSelection: ((HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void)? = nil
     var onNoteSelection: ((HighlightAnchor?, String) -> Void)? = nil
     var onAskFolioSelection: ((String) -> Void)? = nil
@@ -404,6 +406,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         var lastMeasuredWidth: CGFloat?
         var lastMeasuredSize: CGSize?
         var lastSpokenRange: NSRange?
+        let speechFollow = NarrationLineFollow()
+
         var lastResolvedHighlights: [ResolvedHighlight] = []
         var lastIsDarkSurface: Bool = false
         var lastSearchMatchRanges: [NSRange] = []
@@ -642,7 +646,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.delegate = context.coordinator
         textView.isEditable = false
         textView.isScrollEnabled = false
-        textView.isSelectable = true
+        textView.isSelectable = !isNarrationCaption
+        textView.isUserInteractionEnabled = !isNarrationCaption
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
@@ -653,16 +658,18 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         ]
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
-        let editInteraction = UIEditMenuInteraction(delegate: context.coordinator)
-        textView.addInteraction(editInteraction)
-        context.coordinator.editMenuInteraction = editInteraction
-        let tapGesture = UITapGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleTap(_:))
-        )
-        tapGesture.cancelsTouchesInView = false
-        tapGesture.delegate = context.coordinator
-        textView.addGestureRecognizer(tapGesture)
+        if !isNarrationCaption {
+            let editInteraction = UIEditMenuInteraction(delegate: context.coordinator)
+            textView.addInteraction(editInteraction)
+            context.coordinator.editMenuInteraction = editInteraction
+            let tapGesture = UITapGestureRecognizer(
+                target: context.coordinator,
+                action: #selector(Coordinator.handleTap(_:))
+            )
+            tapGesture.cancelsTouchesInView = false
+            tapGesture.delegate = context.coordinator
+            textView.addGestureRecognizer(tapGesture)
+        }
         return textView
     }
 
@@ -688,7 +695,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let sortedAnnotations = paragraphAnnotations.count > 1
             ? paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
             : paragraphAnnotations
-        let spokenRange: NSRange? = isAudioPlayingBlock ? audioTickState?.activeSpokenRange : nil
+        let isNarrationTrack = isAudioPlayingBlock && audioTickState?.matches(text: text, track: track) == true
+        let spokenRange: NSRange? = isNarrationTrack ? audioTickState?.activeSpokenRange : nil
+        defer {
+            context.coordinator.speechFollow.revealSpeechLine(in: textView, range: followsSpokenLine ? spokenRange : nil)
+        }
         let metricsKey = TextKit2LayoutMetricsKey(
             text: text,
             fontName: font.fontName,
@@ -721,7 +732,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             track: track,
             viewLanguage: viewLanguage,
             isDarkSurface: isDarkSurface,
-            isAudioPlayingBlock: isAudioPlayingBlock,
+            isAudioPlayingBlock: isNarrationTrack,
             searchMatchRanges: searchMatchRanges,
             activeSearchMatchRange: activeSearchMatchRange,
             annotations: annotationKeys
@@ -731,7 +742,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             let savedSelection: NSRange? = (textView.text == text && textView.selectedRange.location != NSNotFound)
                 ? textView.selectedRange
                 : nil
-            let isCleanCacheable = !isAudioPlayingBlock && searchMatchRanges.isEmpty && sortedAnnotations.isEmpty
+            let isCleanCacheable = !isNarrationTrack && searchMatchRanges.isEmpty && sortedAnnotations.isEmpty
             let attributedKey = TextKit2AttributedKey(metrics: metricsKey, primaryColorRGBA: primaryRGBA)
             let resolvedHighlights: [ResolvedHighlight]
             let finalAttributed: NSAttributedString
@@ -746,7 +757,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: font,
-                    .foregroundColor: isAudioPlayingBlock ? dimmedColor : primaryColor,
+                    .foregroundColor: isNarrationTrack ? dimmedColor : primaryColor,
                     .paragraphStyle: paragraphStyle
                 ]
 
@@ -767,7 +778,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 } else {
                     resolvedHighlights = resolveHighlights(in: attributed.string, annotations: sortedAnnotations)
                     applyNativeHighlights(to: attributed, highlights: resolvedHighlights)
-                    if isAudioPlayingBlock {
+                    if isNarrationTrack {
                         applySpokenColors(
                             to: attributed,
                             spokenRange: spokenRange,
@@ -812,7 +823,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         // Fast path: Only the spoken word range changed -> mutate foregroundColor in-place
         // on NSTextStorage without touching font/paragraph metrics (0 layout reflow).
         // Skip while the user has an active text selection so handles are not dismissed.
-        if isAudioPlayingBlock && context.coordinator.lastSpokenRange != spokenRange && textView.selectedRange.length == 0 {
+        if isNarrationTrack && context.coordinator.lastSpokenRange != spokenRange && textView.selectedRange.length == 0 {
             let storage = textView.textStorage
             storage.beginEditing()
             applySpokenColors(

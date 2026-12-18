@@ -68,6 +68,7 @@ struct ReaderContentBlockView: View {
     let isPlayingAudio: Bool
     let audioTickState: AudioPlaybackTickState?
     let isCenteredAudioPreview: Bool
+    var followsSpokenLine = false
     var originalSearchMatchRanges: [NSRange] = []
     var activeOriginalSearchMatchRange: NSRange? = nil
     var translationSearchMatchRanges: [NSRange] = []
@@ -139,7 +140,7 @@ struct ReaderContentBlockView: View {
             return Color.orange.opacity(0.10)
         }
         if isAudioPlayingBlock {
-            return Color.accentColor.opacity(0.10)
+            return isDarkSurface ? Color.white.opacity(0.12) : Color.black.opacity(0.07)
         }
         if showCenteredAudioPreview {
             return Color.primary.opacity(systemColorScheme == .dark ? 0.14 : 0.07)
@@ -237,14 +238,6 @@ struct ReaderContentBlockView: View {
             }
         }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
-        .overlay(alignment: .leading) {
-            if isAudioPlayingBlock {
-                RoundedRectangle(cornerRadius: 2)
-                    .fill(Color.accentColor)
-                    .frame(width: 3)
-                    .offset(x: -8)
-            }
-        }
     }
 
     @ViewBuilder
@@ -283,7 +276,7 @@ struct ReaderContentBlockView: View {
         track: HighlightTrack = .original
     ) -> AttributedString {
         var attr = AttributedString(text)
-        if isAudioPlayingBlock, let audioTickState {
+        if isAudioPlayingBlock, let audioTickState, audioTickState.matches(text: text, track: track) {
             let primary = theme.primaryTextColor(for: systemColorScheme)
             SpokenTextHighlighter.apply(
                 to: &attr,
@@ -569,8 +562,9 @@ struct ReaderContentBlockView: View {
             isDarkSurface: isDarkSurface,
             searchMatchRanges: matchRanges,
             activeSearchMatchRange: activeMatchRange,
-            isAudioPlayingBlock: isAudioPlayingBlock && !isBilingualSecondaryTrack,
-            audioTickState: isBilingualSecondaryTrack ? nil : audioTickState,
+            isAudioPlayingBlock: isAudioPlayingBlock,
+            audioTickState: audioTickState,
+            followsSpokenLine: followsSpokenLine,
             onHighlightSelection: { anchor, color, style in
                 onQuickHighlight(anchor, color, style)
             },

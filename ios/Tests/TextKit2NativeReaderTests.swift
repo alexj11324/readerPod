@@ -15,6 +15,59 @@ import XCTest
 @MainActor
 final class TextKit2NativeReaderTests: XCTestCase {
 
+    func testNarrationProjectionKeepsTranslatedHighlightOffTheOriginalTrack() {
+        let tick = AudioPlaybackTickState()
+        tick.spokenText = "正在朗读的是译文，不是原文。"
+        tick.spokenTrack = .translation
+        tick.activeSpokenRange = NSRange(location: 0, length: 4)
+        XCTAssertTrue(tick.matches(text: "正在朗读的是译文，不是原文。", track: .translation))
+        XCTAssertFalse(tick.matches(text: "正在朗读的是译文，不是原文。", track: .original))
+        XCTAssertFalse(tick.matches(text: "This is the original paragraph.", track: .original))
+        XCTAssertFalse(tick.matches(text: "后来下载的另一版译文。", track: .translation))
+    }
+
+    func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
+        final class RecordingScrollView: UIScrollView {
+            var didReveal: ((CGRect) -> Void)?
+            override func scrollRectToVisible(_ rect: CGRect, animated: Bool) {
+                didReveal?(rect)
+            }
+        }
+
+        let visible = CGRect(x: 0, y: 0, width: 240, height: 240)
+        XCTAssertNil(NarrationLineFollow.speechFollowTarget(
+            line: CGRect(x: 10, y: 100, width: 1, height: 24), visible: visible
+        ))
+
+        let scroll = RecordingScrollView(frame: visible)
+        scroll.contentSize = CGSize(width: 240, height: 1_500)
+        let paragraph = UITextView(usingTextLayoutManager: true)
+        paragraph.frame = CGRect(x: 0, y: 0, width: 220, height: 1_500)
+        paragraph.isScrollEnabled = false
+        paragraph.textContainer.lineFragmentPadding = 0
+        paragraph.textContainer.size = CGSize(width: 220, height: .greatestFiniteMagnitude)
+        paragraph.font = UIFont.systemFont(ofSize: 22)
+        paragraph.text = String(repeating: "这是同一段很长的正文，播放时需要跟随当前行。", count: 30)
+        scroll.addSubview(paragraph)
+        paragraph.layoutIfNeeded()
+        if let layout = paragraph.textLayoutManager {
+            layout.ensureLayout(for: layout.documentRange)
+        }
+
+        let didReveal = expectation(description: "the native line, not the entire paragraph, is revealed")
+        didReveal.assertForOverFulfill = true
+        scroll.didReveal = { target in
+            XCTAssertGreaterThan(target.midY, visible.maxY)
+            XCTAssertLessThan(target.height, visible.height)
+            didReveal.fulfill()
+        }
+        let range = NSRange(location: 0, length: paragraph.text.utf16.count - 2)
+        let follow = NarrationLineFollow()
+        follow.revealSpeechLine(in: paragraph, range: range)
+        follow.revealSpeechLine(in: paragraph, range: range)
+        wait(for: [didReveal], timeout: 2)
+    }
+
     // MARK: - 1. Native 4-Color Highlight Matrix & Zero Duplicate Underlines
 
     func testPlainHighlightsNeverEmitUnderlineAndUseNativeSchemesForBlueGreenPink() {

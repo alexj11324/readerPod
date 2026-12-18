@@ -266,7 +266,18 @@ public final class AudioPlayerController: NSObject {
         lease: LiveServicesManager.ProductReadLease, task: Task<PrefetchedSpeech?, Never>
     )] = [:]
     private var cloudWordTask: Task<Void, Never>?
-    private var currentSpokenText: String = ""
+    private var spokenProgress = SpokenTextProgress(text: "")
+    private var currentSpokenText: String = "" {
+        didSet {
+            // Use the same text limit as the synthesis request, while keeping the rendered
+            // passage identity intact for the matching reader/caption track.
+            spokenProgress = SpokenTextProgress(text: String(currentSpokenText.prefix(3800)))
+            tickState.spokenText = currentSpokenText.isEmpty ? nil : currentSpokenText
+            let blocks = spokenBlocks
+            tickState.spokenTrack = audioMode == .translated && blocks.indices.contains(currentBlockIndex)
+                && blocks[currentBlockIndex].plainText != currentSpokenText ? .translation : .original
+        }
+    }
     private var blockDurations: [Double] = []
     private var sleepDeadline: Date?
     private var lastAppliedVoicePreference: String?
@@ -530,7 +541,6 @@ public final class AudioPlayerController: NSObject {
         articleSpeechLease = nil
         activeItem = nil
         activeLocatorID = nil
-        activeSpokenRange = nil
         currentBlockIndex = 0
         elapsedSeconds = 0
         totalSeconds = 0
@@ -925,6 +935,7 @@ public final class AudioPlayerController: NSObject {
             let offsetInBlock = min(max(targetTime - blockStart, 0), max(streamingPlayer.decodedDuration - 0.05, 0))
             let wasPlaying = isPlaying
             let seekBlockIdx = currentBlockIndex
+            activeSpokenRange = spokenProgress.range(elapsed: offsetInBlock, duration: streamingPlayer.decodedDuration)
             streamingPlayer.playData(
                 buffered,
                 rate: playbackRate,
@@ -998,6 +1009,8 @@ public final class AudioPlayerController: NSObject {
         streamingBlockHasStarted = false
         streamingBlockAudioData = nil
         stopCloudWordTimer()
+        activeSpokenRange = nil
+        if !currentSpokenText.isEmpty { currentSpokenText = "" }
     }
 
     private func configureAudioSessionObservers() {
@@ -1535,7 +1548,6 @@ public final class AudioPlayerController: NSObject {
         let block = spokenBlocks[currentBlockIndex]
         let blockIdx = currentBlockIndex
         activeLocatorID = block.locatorID
-        activeSpokenRange = nil
         elapsedSeconds = cumulativeDuration(before: blockIdx)
         playbackFailure = nil
         isOfflinePreviewFallback = false
@@ -1837,24 +1849,15 @@ public final class AudioPlayerController: NSObject {
                 let estimatedDur = self.currentBlockIndex < self.blockDurations.count
                     ? self.blockDurations[self.currentBlockIndex]
                     : 4.0
-                let effectiveDuration = self.streamingPlayer.isStreaming
-                    ? max(estimatedDur, self.streamingPlayer.decodedDuration, 0.5)
-                    : max(self.streamingPlayer.decodedDuration, estimatedDur, 0.5)
-                let fraction = min(1.0, max(0.0, currentPos / effectiveDuration))
-                let utf16 = self.currentSpokenText.utf16
-                let totalLen = utf16.count
-                if totalLen > 0 {
-                    let targetOffset = min(totalLen - 1, Int(Double(totalLen) * fraction))
-                    var wordEndIndex = utf16.index(utf16.startIndex, offsetBy: targetOffset)
-                    while wordEndIndex < utf16.endIndex {
-                        if let scalar = Unicode.Scalar(utf16[wordEndIndex]),
-                           CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                            break
-                        }
-                        wordEndIndex = utf16.index(after: wordEndIndex)
-                    }
-                    let wordEndOffset = utf16.distance(from: utf16.startIndex, to: wordEndIndex)
-                    self.activeSpokenRange = NSRange(location: 0, length: max(1, wordEndOffset))
+                let decodedDuration = self.streamingPlayer.decodedDuration
+                // While chunks arrive the duration is an estimate. Once fully decoded, follow
+                // the same media timeline as the player, including its playback speed and seek.
+                let effectiveDuration = self.streamingPlayer.isStreaming || decodedDuration == 0
+                    ? max(estimatedDur, decodedDuration, 0.5)
+                    : max(decodedDuration, 0.5)
+                if let next = self.spokenProgress.range(elapsed: currentPos, duration: effectiveDuration),
+                   next.length > (self.activeSpokenRange?.length ?? 0) {
+                    self.activeSpokenRange = next
                 }
                 let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
                 self.elapsedSeconds = min(self.totalSeconds, blockStart + currentPos)

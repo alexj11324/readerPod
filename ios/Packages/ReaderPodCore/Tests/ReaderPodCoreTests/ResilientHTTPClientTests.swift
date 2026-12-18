@@ -177,6 +177,27 @@ struct ResilientHTTPClientTests {
         #expect(!player.isStreaming)
     }
 
+    @Test("Narration progress advances through unspaced Chinese without splitting UTF-16 characters")
+    func spokenProgressUsesStableNativeBoundaries() throws {
+        let chinese = "这是一个没有空格的完整中文段落，听读高亮应该逐步向前。"
+        let english = "A careful reader hears one passage and continues to the next."
+        let withEmoji = "甲👩🏽‍💻乙，继续听下一句。"
+        for text in [chinese, english, withEmoji] {
+            let progress = SpokenTextProgress(text: text)
+            let start = try #require(progress.range(elapsed: 0.1, duration: 12))
+            let middle = try #require(progress.range(elapsed: 5, duration: 12))
+            let end = try #require(progress.range(elapsed: 12, duration: 12))
+            #expect(start.length < middle.length)
+            #expect(middle.length < end.length)
+            #expect(end.length == text.utf16.count)
+            for range in [start, middle, end] {
+                #expect(Range(range, in: text) != nil)
+            }
+            #expect(progress.range(elapsed: 0, duration: 12) == nil)
+            #expect(progress.range(elapsed: 5, duration: 12) == middle)
+        }
+    }
+
     @Test("Respects HTTP 429 Retry-After header and succeeds on retry")
     func respects429RetryAfterAndRecovers() async throws {
         let host = "retry429.readerpod.test"
