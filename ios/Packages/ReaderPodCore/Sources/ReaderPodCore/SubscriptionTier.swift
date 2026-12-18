@@ -44,6 +44,100 @@ public enum SubscriptionTier: String, Codable, Equatable, Hashable, CaseIterable
     }
 }
 
+/// What the current, authenticated ReaderPod account has actually verified.
+public struct AccountSubscriptionStatus<Account: Equatable & Sendable>: Sendable {
+    public struct Verification: Equatable, Sendable {
+        public let tier: SubscriptionTier
+        public let checkedAt: Date
+        public let expiresAt: Date?
+        public let willRenew: Bool
+        public let isIntroductoryTrial: Bool
+
+        public init(
+            tier: SubscriptionTier,
+            checkedAt: Date,
+            expiresAt: Date? = nil,
+            willRenew: Bool = false,
+            isIntroductoryTrial: Bool = false
+        ) {
+            self.tier = tier
+            self.checkedAt = checkedAt
+            self.expiresAt = expiresAt
+            self.willRenew = willRenew
+            self.isIntroductoryTrial = isIntroductoryTrial
+        }
+
+        fileprivate func isCurrent(at now: Date) -> Bool {
+            expiresAt.map { $0 > now } ?? true
+        }
+    }
+
+    public enum Check: Equatable, Sendable {
+        case verified(Verification)
+        case unavailable
+        case unresolvedReceipt(checkedAt: Date)
+
+        public var verification: Verification? {
+            if case .verified(let value) = self { return value }
+            return nil
+        }
+    }
+
+    public private(set) var account: Account?
+    public private(set) var isUnavailable = false
+    private var lastVerification: Verification?
+    private var lastCheckedAt: Date?
+
+    public init() {}
+
+    public mutating func switchAccount(to account: Account?) {
+        guard self.account != account else { return }
+        self.account = account
+        isUnavailable = false
+        lastVerification = nil
+        lastCheckedAt = nil
+    }
+
+    public mutating func apply(_ result: Check, for account: Account) {
+        guard account == self.account else { return }
+        switch result {
+        case .verified(let verification):
+            if let lastCheckedAt, verification.checkedAt < lastCheckedAt { return }
+            lastCheckedAt = verification.checkedAt
+            lastVerification = verification
+            isUnavailable = false
+        case .unavailable:
+            isUnavailable = true
+        case .unresolvedReceipt(let checkedAt):
+            if let lastCheckedAt, checkedAt < lastCheckedAt { return }
+            lastCheckedAt = checkedAt
+            lastVerification = nil
+            isUnavailable = true
+        }
+    }
+
+    public func verification(at now: Date = Date()) -> Verification? {
+        guard let lastVerification, lastVerification.isCurrent(at: now),
+              !isUnavailable || lastVerification.tier.isPaid else { return nil }
+        return lastVerification
+    }
+
+    /// Seeing a previously verified plan is safe during a transient failure; starting new billing isn't.
+    public func canCheckOut(at now: Date = Date()) -> Bool {
+        !isUnavailable && verification(at: now) != nil
+    }
+
+    /// Only a fresh successful absence with no unresolved StoreKit evidence confirms Free.
+    public static func confirmed(
+        _ result: Verification, unresolvedStoreKitSubscription: Bool
+    ) -> Check {
+        if !result.tier.isPaid && unresolvedStoreKitSubscription {
+            return .unresolvedReceipt(checkedAt: result.checkedAt)
+        }
+        return .verified(result)
+    }
+}
+
 /// Single Source of Truth for App Store Connect Product IDs, RevenueCat Entitlements,
 /// and RevenueCat Package identifiers across ReaderPod Plus and ReaderPod Pro.
 public enum ReaderPodSubscriptionCatalog {

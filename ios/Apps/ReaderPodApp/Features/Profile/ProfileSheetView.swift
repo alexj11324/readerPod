@@ -63,6 +63,17 @@ public struct ProfileSheetView: View {
         return max(todayReadMinutes, Int(total.rounded()))
     }
 
+    private var subscriptionSubtitle: String {
+        if let verified = store.subscriptionVerification, verified.tier.isPaid {
+            return verified.tier.displayName
+        }
+        if store.isReverseTrialActive {
+            return "Trial · \(store.trialDaysRemaining)d left"
+        }
+        if store.subscriptionVerification?.tier == .free { return "Free" }
+        return store.isSubscriptionStatusUnavailable ? "Status unavailable" : "Checking subscription…"
+    }
+
     public var body: some View {
         NavigationStack {
             List {
@@ -100,9 +111,7 @@ public struct ProfileSheetView: View {
                         ProfileSettingsRow(
                             icon: "creditcard",
                             title: "Subscription",
-                            subtitle: store.paidSubscriptionTier.isPaid
-                                ? store.paidSubscriptionTier.displayName
-                                : (store.isReverseTrialActive ? "Trial · \(store.trialDaysRemaining)d left" : "Free")
+                            subtitle: subscriptionSubtitle
                         )
                     }
                 }
@@ -303,10 +312,11 @@ public struct ProfileSheetView: View {
     }
 
     private var proMembershipCard: some View {
-        HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
+        let showUpgrade = store.canCheckOutSubscription && !store.isReverseTrialActive
+        return HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text(
-                    store.paidSubscriptionTier == .plus
+                    showUpgrade && store.paidSubscriptionTier == .plus
                         ? "Upgrade to Pro"
                         : (store.isReverseTrialActive ? "ReaderPod Trial" : "ReaderPod Plus & Pro")
                 )
@@ -314,12 +324,14 @@ public struct ProfileSheetView: View {
                     .foregroundStyle(.white)
 
                 Text(
-                    store.paidSubscriptionTier == .plus
+                    showUpgrade && store.paidSubscriptionTier == .plus
                         ? "Unlock access to frontier TTS models"
                         : (
                             store.isReverseTrialActive
                                 ? "\(store.trialDaysRemaining == 1 ? "1 day" : "\(store.trialDaysRemaining) days") left · Ends automatically with no charge"
-                                : "Discover, Feeds, unlimited TTS, frontier voices & translation"
+                                : (showUpgrade
+                                    ? "Discover, Feeds, unlimited TTS, frontier voices & translation"
+                                    : "Compare plans or restore an existing subscription")
                         )
                 )
                     .font(DesignTokens.Typography.footnote)
@@ -333,7 +345,7 @@ public struct ProfileSheetView: View {
             Button {
                 activeNestedSheet = .paywall
             } label: {
-                Text(store.isReverseTrialActive ? "Plans" : "Upgrade")
+                Text(showUpgrade ? "Upgrade" : "View Plans")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
                     .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -343,7 +355,8 @@ public struct ProfileSheetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Upgrade to Pro")
+            .accessibilityLabel(showUpgrade ? "Upgrade to Pro" : "View Plans")
+            .accessibilityIdentifier("profile.subscription.plans")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.md)
