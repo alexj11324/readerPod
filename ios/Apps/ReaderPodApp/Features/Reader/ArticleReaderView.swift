@@ -37,6 +37,7 @@ public struct ArticleReaderView: View {
 
     @State private var toastState: ReaderToastState? = nil
     @State private var scrollMetrics = ReaderScrollMetrics()
+    @State private var followsAudioPlayback = true
     @State private var bottomPillState = ReaderBottomPillState()
     @State private var centeredBlockLocatorID: String? = nil
     @State private var firstVisibleBlockLocatorID: String? = nil
@@ -352,6 +353,7 @@ public struct ArticleReaderView: View {
                                     appearance: store.appearance, annotation: annotation, paragraphAnnotations: blockAnnotations,
                                     isAudioPlayingBlock: isAudioActive, isPlayingAudio: isAudioActiveOnThisArticle && store.audioPlayer.isPlaying,
                                     audioTickState: isAudioActive ? store.audioPlayer.tickState : nil, isCenteredAudioPreview: isCenteredAudioPreview,
+                                    followsSpokenLine: followsAudioPlayback && !findController.isNavigatorVisible,
                                     originalSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .original),
                                     activeOriginalSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .original),
                                     translationSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .translation),
@@ -375,7 +377,10 @@ public struct ArticleReaderView: View {
                                     onChangeHighlightColor: { store.updateAnnotationColor(id: $0.id, color: $1) },
                                     onChangeHighlightStyle: { store.updateAnnotationStyle(id: $0.id, style: $1) },
                                     onRemoveSpecificHighlight: { removeHighlightWithUndo($0) },
-                                    onListenFromHere: { startAudio(startingAt: block.locatorID, expandPlayer: false) },
+                                    onListenFromHere: {
+                                        followsAudioPlayback = true
+                                        startAudio(startingAt: block.locatorID, expandPlayer: false)
+                                    },
                                     onOpenFullScreen: { activeFullScreenMedia = .image($0, referer: articleRefererURL) },
                                     tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
                                     codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID),
@@ -459,6 +464,7 @@ public struct ArticleReaderView: View {
                     scrollMetrics.isDraggingScroll = (newPhase == .interacting)
                     scrollMetrics.isScrolling = (newPhase != .idle)
                     if newPhase == .idle { flushPendingReadingProgress() }
+                    if newPhase == .interacting, isAudioActiveOnThisArticle { followsAudioPlayback = false }
                     guard oldPhase == .interacting && newPhase != .interacting else { return }
                     if bottomPillState.isArmedForNextArticle && !store.audioPlayer.hasActiveSession {
                         bottomPillState.isArmedForNextArticle = false; bottomPillState.bottomOverscroll = 0
@@ -494,12 +500,13 @@ public struct ArticleReaderView: View {
 
                     if !findController.isNavigatorVisible {
                         if store.audioPlayer.hasActiveSession {
-                            if isScrolledAwayFromAudio, let activeID = activeAudioLocatorID {
+                            if isScrolledAwayFromAudio || !followsAudioPlayback, let activeID = activeAudioLocatorID {
                                 ReaderJumpToPlayingButton(isAboveViewportCenter: isActiveAudioAboveViewportCenter) {
-                                    withAnimation(.easeInOut(duration: 0.35)) {
-                                        proxy.scrollTo(activeID, anchor: .center)
-                                        scrollMetrics.centeredLocatorID = activeID
-                                        centeredBlockLocatorID = activeID
+                                    followsAudioPlayback = true
+                                    if scrollMetrics.blockFrames[activeID] == nil {
+                                        withAnimation(.easeInOut(duration: 0.3)) {
+                                            proxy.scrollTo(activeID, anchor: .top)
+                                        }
                                     }
                                 }
                             }
@@ -631,14 +638,15 @@ public struct ArticleReaderView: View {
                 preserveReadingAnchor(proxy: proxy)
             }
             .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy) }
-            .onChange(of: store.audioPlayer.activeLocatorID) { oldID, newAudioLocator in
-                guard let newAudioLocator, store.audioPlayer.activeItem?.id == liveItem.id else { return }
-                let oldInViewport = oldID.flatMap { scrollMetrics.blockFrames[$0]?.midY }.map {
-                    scrollMetrics.viewportHeight > 0 && (0..<Double(scrollMetrics.viewportHeight)).contains($0)
-                } ?? false
-                guard (scrollMetrics.centeredLocatorID ?? centeredBlockLocatorID) == oldID || oldInViewport || !isScrolledAwayFromAudio else { return }
+            .onChange(of: isAudioActiveOnThisArticle) { _, isActive in
+                if isActive { followsAudioPlayback = true }
+            }
+            .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
+                guard followsAudioPlayback, !findController.isNavigatorVisible,
+                      let newAudioLocator, isAudioActiveOnThisArticle,
+                      scrollMetrics.blockFrames[newAudioLocator] == nil else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
-                    proxy.scrollTo(newAudioLocator, anchor: .center)
+                    proxy.scrollTo(newAudioLocator, anchor: .top)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
