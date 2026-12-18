@@ -153,16 +153,17 @@ struct ReaderPodApp: App {
 
     private var mountsProductUI: Bool {
         #if DEBUG
-        let arguments = ProcessInfo.processInfo.arguments
         // Existing visual fixtures are explicit launch modes and not available in Release.
-        if arguments.contains("--acceptance-screen") || arguments.contains("--marketing-mode") {
-            return true
-        }
+        if ReaderPodAppStore.isVisualFixture { return true }
         #endif
         return store.isAuthenticated && LiveServicesManager.productReadLease != nil
     }
 
-    private var showsProductUI: Bool { signInRequest == nil && mountsProductUI }
+    private var windowAccess: ReaderPodWindowAccess {
+        .init(hasOwnedSession: mountsProductUI, signInRequest: signInRequest?.reauthenticate)
+    }
+
+    private var showsProductUI: Bool { windowAccess == .product }
 
     var body: some Scene {
         WindowGroup {
@@ -172,7 +173,7 @@ struct ReaderPodApp: App {
                 } else {
                     SignInSheet(
                         store: store,
-                        reauthenticate: signInRequest?.reauthenticate == true,
+                        reauthenticate: windowAccess == .verifyAccount,
                         isRoot: true,
                         onCancel: signInRequest != nil && mountsProductUI ? { finishSignInScreen() } : nil,
                         onLocalReset: { signInRequest = nil },

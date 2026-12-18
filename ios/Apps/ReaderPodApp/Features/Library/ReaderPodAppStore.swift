@@ -951,17 +951,35 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    #if DEBUG
+    static var isVisualFixture: Bool {
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("--acceptance-screen") || arguments.contains("--marketing-mode")
+    }
+    #endif
+
+    private func libraryAPIClient(for lease: LiveServicesManager.ProductReadLease?) -> ReaderPodAPIClient? {
+        if authTokenProvider is ClerkAuthTokenProvider, let lease, let apiBaseURL {
+            return ReaderPodAPIClient(
+                baseURL: apiBaseURL,
+                tokenProvider: ClerkAuthTokenProvider(expectedLease: lease),
+                requireAuthToken: true
+            )
+        }
+        return apiClient
+    }
+
     public func refreshFromCloud() async {
         let cacheLease = LiveServicesManager.productReadLease
         let isProductStore = authTokenProvider is ClerkAuthTokenProvider
         func canUseLocalCache() -> Bool {
-            !isProductStore || (cacheLease != nil && cacheLease == LiveServicesManager.productReadLease)
+            !isProductStore || cacheLease?.permitsCompletion(in: LiveServicesManager.productReadLease) == true
         }
         guard canUseLocalCache() else { return }
         let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission()
         reconcilePrivateDocuments(with: LiveServicesManager.productReadLease)
         await fetchDiscoverFromCloud()
-        guard let apiClient else { return }
+        guard let apiClient = libraryAPIClient(for: cacheLease) else { return }
         do {
             var remoteDTOs: [LibraryItemDTO] = []
             var seenDTOIDs = Set<String>()
@@ -1443,6 +1461,16 @@ public final class ReaderPodAppStore {
         savedVia: SavedVia = .manual,
         silentDuplicateBanner: Bool = false
     ) -> (item: LibraryItemViewModel, deduplicated: Bool)? {
+        let saveScope = LiveServicesManager.productReadLease
+        let needsLiveSession = authTokenProvider is ClerkAuthTokenProvider
+        func canContinueSave() -> Bool {
+            #if DEBUG
+            if Self.isVisualFixture { return true }
+            #endif
+            return !needsLiveSession
+                || saveScope?.permitsCompletion(in: LiveServicesManager.productReadLease) == true
+        }
+        guard canContinueSave() else { return nil }
         guard let parsed = normalizedWebURL(from: rawURL),
               let host = parsed.host?.lowercased(),
               !host.isEmpty else {
@@ -1496,7 +1524,9 @@ public final class ReaderPodAppStore {
                 let targetID = updated.id
                 Task { [weak self] in
                     guard let self else { return }
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard canContinueSave() else { return }
+                    switch result {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: targetID, fallbackLocalID: targetID, showSavedBanner: true)
                     case .failure(let error):
@@ -1569,10 +1599,11 @@ public final class ReaderPodAppStore {
         let coreXSaveMode: ReaderPodCore.XSaveMode? = xSaveMode.flatMap {
             ReaderPodCore.XSaveMode(rawValue: $0.rawValue)
         }
-        if let apiClient {
+        if let apiClient = libraryAPIClient(for: saveScope) {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
+                guard canContinueSave() else { return }
                 do {
                     let response = try await apiClient.importContentUrl(
                         ImportContentRequest(
@@ -1584,9 +1615,11 @@ public final class ReaderPodAppStore {
                         ),
                         idempotencyKey: "ios-save-\(UUID().uuidString)"
                     )
+                    guard canContinueSave() else { return }
                     let dto = response.libraryItem
                     let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
                     let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown)
+                    guard canContinueSave() else { return }
                     let backendBlocks: [ContentBlock]
                     if let content {
                         let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
@@ -1654,7 +1687,9 @@ public final class ReaderPodAppStore {
                     if backendTextCount < 2
                         || synced.accessState != .publicFull
                         || (synced.sourceType == .web && !backendHasCover) {
-                        switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                        let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                        guard canContinueSave() else { return }
+                        switch result {
                         case .success(let extracted):
                             let extractedHasCover = extracted.blocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                             let extractedImageCount = extracted.blocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1671,6 +1706,7 @@ public final class ReaderPodAppStore {
                         }
                     }
                 } catch {
+                    guard canContinueSave() else { return }
                     if let syncEngine = self.syncEngine {
                         _ = try? syncEngine.enqueueSave(
                             url: normalizedURL,
@@ -1681,7 +1717,9 @@ public final class ReaderPodAppStore {
                         )
                     }
                     // The native extractor separately checks the same active product account before any fallback.
-                    switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                    let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                    guard canContinueSave() else { return }
+                    switch result {
                     case .success(let extracted):
                         self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                     case .failure(let error):
@@ -1702,7 +1740,9 @@ public final class ReaderPodAppStore {
             Task { [weak self] in
                 guard let self else { return }
                 defer { self.activeSaveCount = max(0, self.activeSaveCount - 1) }
-                switch await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed) {
+                let result = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsed)
+                guard canContinueSave() else { return }
+                switch result {
                 case .success(let extracted):
                     self.applyExtractedWebArticle(extracted, targetID: localID, fallbackLocalID: localID, showSavedBanner: true)
                 case .failure(let error):

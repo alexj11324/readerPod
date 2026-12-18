@@ -83,6 +83,22 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         snap("signed_out_authentication_root")
     }
 
+    @MainActor
+    func testProductWindowRoutesNativeSaveLink() throws {
+        // The existing visual fixture gives the simulator a product window without a live Clerk account.
+        // The Core tests separately exercise which authenticated sessions are allowed to mount it.
+        app.launchArguments = ["--acceptance-screen", "queue"]
+        app.launch()
+
+        let path = "session-link-" + UUID().uuidString.prefix(4).lowercased()
+        let link = try XCTUnwrap(URL(string: "readerpod://save?url=https%3A%2F%2Fexample.invalid%2F" + path))
+        app.open(link)
+
+        let title = path.replacingOccurrences(of: "-", with: " ").capitalized
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label == %@", title))
+            .firstMatch.waitForExistence(timeout: 8), "A product window must route the native URL to its Queue or Reader.")
+    }
+
     // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
 
     @MainActor

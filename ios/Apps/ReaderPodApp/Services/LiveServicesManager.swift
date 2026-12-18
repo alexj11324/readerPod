@@ -248,11 +248,7 @@ public enum LiveServicesManager {
         return components.url ?? URL(fileURLWithPath: "/")
     }
 
-    struct ProductReadLease: Equatable, Sendable {
-        let subject: String
-        let session: String
-        let generation: UInt64
-    }
+    typealias ProductReadLease = LocalLibraryOperationScope
 
     private static var productGeneration: UInt64 = 0
     private static var productSigningOut = false
@@ -285,8 +281,9 @@ public enum LiveServicesManager {
     private static var preparedProductLease: ProductReadLease?
     private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
 
-    fileprivate static func preparedProductToken() async throws -> String? {
-        guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
+    fileprivate static func preparedProductToken(expectedLease: ProductReadLease? = nil) async throws -> String? {
+        guard let lease = productReadLease, expectedLease == nil || expectedLease == lease,
+              let token = try await Clerk.shared.auth.getToken(),
               !token.isEmpty, productReadLease == lease, !Task.isCancelled else { return nil }
         if preparedProductLease != lease {
             let task: Task<Void, Error>
@@ -1963,9 +1960,13 @@ public enum ClerkEmailFlow: Sendable {
 
 /// Bridges ClerkKit 1.8.0 active session JWTs to `ReaderPodAPIClient` Bearer Authorization.
 public struct ClerkAuthTokenProvider: AuthTokenProvider, Sendable {
-    public init() {}
+    private let expectedLease: LocalLibraryOperationScope?
+
+    public init() { expectedLease = nil }
+
+    init(expectedLease: LocalLibraryOperationScope) { self.expectedLease = expectedLease }
 
     public func bearerToken() async throws -> String? {
-        try await LiveServicesManager.preparedProductToken()
+        try await LiveServicesManager.preparedProductToken(expectedLease: expectedLease)
     }
 }

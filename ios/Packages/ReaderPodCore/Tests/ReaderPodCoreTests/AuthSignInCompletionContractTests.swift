@@ -168,7 +168,7 @@ struct AuthSignInCompletionContractTests {
         #expect(ensureHelper.contains("preparedProductToken()"))
         #expect(ensureHelper.contains("hasProductAdmission(lease)"))
 
-        let preparedTokenHelper = try extractBlock(containing: "fileprivate static func preparedProductToken()", in: source)
+        let preparedTokenHelper = try extractBlock(containing: "fileprivate static func preparedProductToken(", in: source)
         #expect(preparedTokenHelper.contains("initializeProductAccount()"))
 
         let syncHelper = try extractBlock(containing: "public static func syncAuthenticatedIdentity() async", in: source)
