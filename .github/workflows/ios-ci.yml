@@ -28,6 +28,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       should_run: ${{ steps.filter.outputs.should_run }}
+      benchmark: ${{ steps.filter.outputs.benchmark }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -41,6 +42,9 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
+          if grep -qE '^(ios/Packages/ReaderPodCore/|\.github/workflows/ios-ci\.yml$)' <<< "$CHANGED"; then
+            echo "benchmark=true" >> "$GITHUB_OUTPUT"
+          fi
           if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
@@ -95,6 +99,15 @@ jobs:
       - name: Run SwiftPM unit tests with Thread Sanitizer
         working-directory: ios/Packages/ReaderPodCore
         run: swift test --sanitize=thread
+      - name: Measure Markdown latency without sanitizer instrumentation
+        if: github.event_name == 'push' || needs.changes.outputs.benchmark == 'true'
+        working-directory: ios/Packages/ReaderPodCore
+        run: |
+          set -euo pipefail
+          # SwiftPM can exit 0 on an empty filter. Count actual results, not log text.
+          report="$RUNNER_TEMP/markdown.xml"
+          swift test -c release --disable-xctest --filter 'MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets' --xunit-output "$report"
+          test "$(xmllint --xpath 'count(//testcase[not(skipped)])' "$report")" -eq 1
 
   ios-app-build:
     name: Build ReaderPodApp & RuntimeAPI Test Bundle (iOS Simulator)
