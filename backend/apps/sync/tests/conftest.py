@@ -64,6 +64,11 @@ def _clean_stores():
 
 
 @pytest.fixture
+def revenuecat_test_settings(settings):
+    settings.REVENUECAT_WEBHOOK_SECRET = "readerpod-test-fixture"
+
+
+@pytest.fixture
 def sync_users(db):
     alice = UserProfile.objects.create(clerk_user_id="clerk_sync_alice", email="alice@example.com")
     bob = UserProfile.objects.create(clerk_user_id="clerk_sync_bob", email="bob@example.com")

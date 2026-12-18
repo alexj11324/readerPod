@@ -1358,6 +1358,12 @@ it("rollback membership cannot trust old unscoped cache, opposite-store or unver
     entitlements: { pro: { product_identifier: "a", expires_date: null }, plus: { product_identifier: "b", expires_date: null } },
     subscriptions: { a: { is_sandbox: true }, b: { is_sandbox: false } },
   } };
+  const grace = structuredClone(mixed);
+  grace.subscriber.entitlements.plus.expires_date = new Date(BASE_NOW - 86400000).toISOString();
+  grace.subscriber.entitlements.plus.grace_period_expires_date = new Date(BASE_NOW + 86400000).toISOString();
+  assert.equal(await read(grace), "plus");
+  grace.subscriber.entitlements.plus.grace_period_expires_date = new Date(BASE_NOW - 3600000).toISOString();
+  assert.equal(await read(grace), "free");
   assert.equal(await read(mixed), "plus");
   assert.equal(await read(mixed, 200, "sandbox"), "pro");
   assert.equal(await read({ subscriber: { entitlements: {} } }), "free");

@@ -795,6 +795,7 @@ def test_search_enforces_strict_tenant_isolation(sync_client, sync_users):
 
 
 @pytest.mark.django_db
+@pytest.mark.usefixtures("revenuecat_test_settings")
 def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_client, sync_users):
     alice = sync_users["alice"]
     _, item = _seed_library_item(alice)
@@ -844,7 +845,7 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
                 "expiration_at_ms": 1900000000000,
             },
         },
-        headers={"Authorization": "Bearer dev-revenuecat-webhook-secret"},
+        headers={"Authorization": "Bearer readerpod-test-fixture"},
     )
     assert ok.status_code == 200
     assert ok.json() == {"status": "applied", "event_id": "rc-evt-001"}
@@ -865,7 +866,7 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
                 "event_timestamp_ms": 1700000001000,
             },
         },
-        headers={"Authorization": "Bearer dev-revenuecat-webhook-secret"},
+        headers={"Authorization": "Bearer readerpod-test-fixture"},
     )
     assert dup.status_code == 200
     assert dup.json()["status"] == "ignored_duplicate"
@@ -884,7 +885,7 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
                 "event_timestamp_ms": 1600000000000,
             },
         },
-        headers={"Authorization": "Bearer dev-revenuecat-webhook-secret"},
+        headers={"Authorization": "Bearer readerpod-test-fixture"},
     )
     assert stale.status_code == 200
     assert stale.json()["status"] == "ignored_stale"
@@ -905,7 +906,7 @@ def test_revenuecat_webhook_idempotency_and_zero_data_loss_on_expiration(sync_cl
                 "event_timestamp_ms": 1700000009000,
             },
         },
-        headers={"Authorization": "Bearer dev-revenuecat-webhook-secret"},
+        headers={"Authorization": "Bearer readerpod-test-fixture"},
     )
     assert exp.status_code == 200
     assert exp.json()["status"] == "applied"

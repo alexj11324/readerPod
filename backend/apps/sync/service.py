@@ -1401,11 +1401,17 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             entitlement.grace_period_expires_at = None
             pro_active = True
         elif event_type == "BILLING_ISSUE":
-            entitlement.tier = UserEntitlement.Tier.PRO
-            entitlement.status = UserEntitlement.Status.GRACE_PERIOD
-            entitlement.grace_period_expires_at = expires_at or (now + timedelta(days=7))
-            pro_active = True
-        elif event_type == "CANCELLATION":
+            grace_until = _ms_to_dt(event.get("grace_period_expiration_at_ms"))
+            in_grace = grace_until is not None and grace_until > now
+            pro_active = in_grace or (expires_at is not None and expires_at > now)
+            entitlement.tier = UserEntitlement.Tier.PRO if pro_active else UserEntitlement.Tier.FREE
+            entitlement.status = (
+                UserEntitlement.Status.GRACE_PERIOD if in_grace else
+                UserEntitlement.Status.ACTIVE if pro_active else UserEntitlement.Status.BILLING_RETRY
+            )
+            entitlement.expires_at = expires_at
+            entitlement.grace_period_expires_at = grace_until
+        elif event_type in {"CANCELLATION", "SUBSCRIPTION_EXTENDED"}:
             # User stays Pro until current paid period ends; zero data loss.
             still_valid = bool(expires_at and expires_at > now)
             entitlement.tier = UserEntitlement.Tier.PRO if still_valid else UserEntitlement.Tier.FREE
@@ -1419,12 +1425,14 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             entitlement.status = UserEntitlement.Status.REVOKED
             entitlement.expires_at = expires_at or now
             pro_active = False
-        else:
-            # EXPIRATION or unknown downgrade: downgrade to free with ZERO data loss.
+        elif event_type == "EXPIRATION":
             entitlement.tier = UserEntitlement.Tier.FREE
             entitlement.status = UserEntitlement.Status.EXPIRED
             entitlement.expires_at = expires_at or now
             pro_active = False
+        else:
+            # Unknown events are not evidence of a grant or revocation.
+            return {"status": "ignored_event_type", "event_id": event_id}
 
         if product_id:
             entitlement.product_id = str(product_id)

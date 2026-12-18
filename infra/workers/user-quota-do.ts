@@ -1043,8 +1043,8 @@ export async function resolveAuthoritativePaidTier(params: {
     );
     if (!response.ok) return null;
     const { subscriber } = await response.json() as { subscriber?: {
-      entitlements?: Record<string, { product_identifier?: string; expires_date?: string | null }>;
-      subscriptions?: Record<string, { is_sandbox?: boolean; refunded_at?: string | null }>;
+      entitlements?: Record<string, { product_identifier?: string; expires_date?: string | null; grace_period_expires_date?: string | null }>;
+      subscriptions?: Record<string, { is_sandbox?: boolean; refunded_at?: string | null; grace_period_expires_date?: string | null }>;
     } };
     const entitlements = subscriber?.entitlements;
     if (!entitlements || typeof entitlements !== "object" || Array.isArray(entitlements)) return null;
@@ -1058,6 +1058,12 @@ export async function resolveAuthoritativePaidTier(params: {
       const expiry = Date.parse(item.expires_date ?? "");
       if (!Number.isFinite(expiry)) return null;
       if (expiry > nowMs) return tier;
+      const graceEnd = item.grace_period_expires_date ?? receipt.grace_period_expires_date;
+      if (graceEnd != null) {
+        const grace = Date.parse(graceEnd);
+        if (!Number.isFinite(grace)) return null;
+        if (grace > nowMs) return tier;
+      }
     }
     return "free";
   } catch {

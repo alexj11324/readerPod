@@ -105,6 +105,8 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 CLERK_JWKS_URL = os.environ.get("CLERK_JWKS_URL", "")
 CLERK_ISSUER = os.environ.get("CLERK_ISSUER", "")
 CLERK_AUDIENCE = os.environ.get("CLERK_AUDIENCE", "")
+REVENUECAT_WEBHOOK_SECRET = os.environ.get("REVENUECAT_WEBHOOK_SECRET", "").strip()
+
 # The paired gateway supplies the explicit V2 cutover state, even when its key is unavailable.
 # The credential is not propagated to Django.
 REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = os.environ.get("REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT", "production")

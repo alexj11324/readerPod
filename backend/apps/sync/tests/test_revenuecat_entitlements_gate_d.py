@@ -23,7 +23,9 @@ from apps.accounts.models import UserProfile
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.sync.models import EntitlementEvent, Highlight, Note, UserEntitlement
 
-WEBHOOK_AUTH = {"Authorization": "Bearer dev-revenuecat-webhook-secret"}
+pytestmark = pytest.mark.usefixtures("revenuecat_test_settings")
+
+WEBHOOK_AUTH = {"Authorization": "Bearer readerpod-test-fixture"}
 
 
 def _auth(token: str) -> dict[str, str]:
@@ -67,6 +69,7 @@ def _webhook_body(
     ts_ms: int,
     product_id: str | None = "app.readerpod.pro.annual",
     expiration_at_ms: int | None = None,
+    grace_period_expiration_at_ms: int | None = None,
 ) -> dict:
     return {
         "api_version": "1.0",
@@ -80,6 +83,7 @@ def _webhook_body(
             "store": "APP_STORE",
             "event_timestamp_ms": ts_ms,
             "expiration_at_ms": expiration_at_ms,
+            "grace_period_expiration_at_ms": grace_period_expiration_at_ms,
         },
     }
 
@@ -199,7 +203,8 @@ def test_revenuecat_full_lifecycle_purchase_renewal_grace_cancel_refund_revoke(
             app_user_id=str(alice.id),
             product_id="app.readerpod.pro.annual",
             ts_ms=1_800_000_030_000,
-            expiration_at_ms=future_ms,
+            expiration_at_ms=past_ms,
+            grace_period_expiration_at_ms=future_ms,
         ),
         headers=WEBHOOK_AUTH,
     )
@@ -431,3 +436,36 @@ def test_plus_purchase_does_not_write_to_legacy_pro_projection(sync_client, sync
     assert result.json()["status"] == "ignored_entitlement"
     user.refresh_from_db()
     assert not user.pro_entitlement_active
+
+def test_unconfigured_revenuecat_webhook_is_not_authorized(settings, rf):
+    from apps.sync.api import _verify_revenuecat_webhook_auth
+
+    settings.REVENUECAT_WEBHOOK_SECRET = ""
+    assert not _verify_revenuecat_webhook_auth(rf.post("/", headers=WEBHOOK_AUTH))
+
+
+@pytest.mark.django_db
+def test_verified_subscription_extension_unknown_event_and_no_grace(sync_client, sync_users):
+    user = sync_users["alice"]
+    now = timezone.now()
+    future_ms = int((now + timedelta(days=2)).timestamp() * 1000)
+    ext_ms = future_ms + 86_400_000
+    old_ms = int((now - timedelta(days=1)).timestamp() * 1000)
+
+    def deliver(kind, index, expires):
+        payload = _webhook_body(event_id=f"lifecycle-{index}", event_type=kind,
+                                app_user_id=user.clerk_user_id, ts_ms=1_800_000_000_000 + index,
+                                expiration_at_ms=expires)
+        return sync_client.post("/billing/webhooks/revenuecat", json=payload, headers=WEBHOOK_AUTH).json()["status"]
+
+    assert deliver("INITIAL_PURCHASE", 1, future_ms) == "applied"
+    assert deliver("SUBSCRIPTION_EXTENDED", 2, ext_ms) == "applied"
+    assert deliver("UNRECOGNIZED_EVENT", 3, None) == "ignored_event_type"
+    entitlement = UserEntitlement.objects.get(user=user)
+    assert entitlement.tier == UserEntitlement.Tier.PRO
+    assert entitlement.last_event_id == "lifecycle-2"
+    assert int(entitlement.expires_at.timestamp() * 1000) == ext_ms
+    assert deliver("BILLING_ISSUE", 4, old_ms) == "applied"
+    entitlement.refresh_from_db()
+    assert entitlement.tier == UserEntitlement.Tier.FREE
+    assert entitlement.grace_period_expires_at is None
