@@ -1,7 +1,7 @@
 # ADR-0564: Separate deploy from exposure for high-risk changes
 
 - **Status**: Accepted release policy; rollout adoption and evidence tracked separately
-- **Related issue**: [#564](https://github.com/alexj11324/readerPod/issues/564)
+- **Related Issue**: `#564`
 - **Decision branch**: `docs/564-vercel-release-pattern`
 
 ## Decision
