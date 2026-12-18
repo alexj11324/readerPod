@@ -59,6 +59,21 @@ public struct RSSFeedEntry: Sendable, Hashable {
         self.contentVersion = max(1, contentVersion)
     }
 
+    /// A title or feed teaser is not evidence of the length of the whole article.
+    public nonisolated var estimatedReadingMinutes: Int {
+        guard bodyCompleteness == .full else { return 0 }
+        let words: Int
+        if blocks.isEmpty {
+            words = paragraphs.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
+        } else {
+            words = blocks.reduce(0) { count, block in
+                guard block.blockType != "image", block.blockType != "video" else { return count }
+                return count + block.plainText.split(whereSeparator: \.isWhitespace).count
+            }
+        }
+        return Int(ceil(Double(words) / 220))
+    }
+
     /// Converts verified full RSS/Atom blocks into canonical `ContentBlock` values for the Reader.
     /// Summary-only / partial / empty entries return `[]` so Reader never mistakes a summary for a full article.
     public func contentBlocks(idPrefix: String) -> [ContentBlock] {

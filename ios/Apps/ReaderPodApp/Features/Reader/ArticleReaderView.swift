@@ -955,7 +955,7 @@ public struct ArticleReaderView: View {
             authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile,
             authorID: resolvedAuthorID, preResolvedAvatarURL: resolvedAuthorAvatarURL,
             formattedPublishDate: formattedPublishDate,
-            showReadingTime: !isPaywallHandoff,
+            showReadingTime: !isPaywallHandoff && liveItem.shouldDisplayReadingTime,
             isSummaryExpanded: isSummaryExpanded,
             isTranslating: isActivelyTranslatingThisArticle,
             onTapAuthor: { isShowingAuthorDetail = true },

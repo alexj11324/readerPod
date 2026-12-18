@@ -272,7 +272,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         coverImageHeight: Int? = nil,
         coverImageAspectRatio: Double? = nil,
         topics: [String] = [],
-        readingTimeMinutes: Int = 5,
+        readingTimeMinutes: Int = 0,
         publishedAt: String = Date().formatted(.iso8601),
         contentKind: String = "article",
         audioEnclosureURL: String? = nil,
@@ -305,7 +305,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.coverImageHeight = coverImageHeight
         self.coverImageAspectRatio = coverImageAspectRatio
         self.topics = topics
-        self.readingTimeMinutes = max(1, readingTimeMinutes)
+        self.readingTimeMinutes = max(0, readingTimeMinutes)
         self.publishedAt = publishedAt
         self.contentKind = contentKind
         self.audioEnclosureURL = audioEnclosureURL
@@ -370,8 +370,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         } else {
             self.topics = []
         }
-        let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 5
-        self.readingTimeMinutes = max(1, minutes)
+        let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 0
+        self.readingTimeMinutes = max(0, minutes)
         self.publishedAt = Self.firstString(in: container, keys: [.publishedAt]) ?? Date().formatted(.iso8601)
         self.contentKind = Self.firstString(in: container, keys: [.contentKind]) ?? "article"
         self.audioEnclosureURL = Self.firstString(in: container, keys: [.audioEnclosureURL])
@@ -498,7 +498,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             detectedLanguage: detectedLanguage,
             translatedTitle: translatedTitle,
             translatedSummary: translatedSummary,
-            readingTimeMinutes: max(1, readingTimeMinutes),
+            readingTimeMinutes: readingTimeMinutes > 0 ? readingTimeMinutes : Int(ceil(Double(max(0, durationSeconds ?? 0)) / 60)),
             coverImageURL: coverImageURL,
             coverImageWidth: coverImageWidth,
             coverImageHeight: coverImageHeight,

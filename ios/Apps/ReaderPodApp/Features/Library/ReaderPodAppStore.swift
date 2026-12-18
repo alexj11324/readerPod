@@ -805,7 +805,7 @@ public final class ReaderPodAppStore {
             if art.wordCount > 0 {
                 return max(1, Int(ceil(Double(art.wordCount) / 225.0)))
             }
-            return 5
+            return 0
         }()
         let rawSummaryText = blocks.first(where: { $0.blockType == "paragraph" })?.plainText
             ?? fallbackSummary
@@ -1117,7 +1117,7 @@ public final class ReaderPodAppStore {
                                     updated.transcriptMetadata = existingMetadata
                                 }
                             }
-                            if updated.estimatedMinutes <= 5 && existing.estimatedMinutes > updated.estimatedMinutes {
+                            if updated.estimatedMinutes == 0 && existing.bodyCompleteness == .full && existing.estimatedMinutes > 0 {
                                 updated.estimatedMinutes = existing.estimatedMinutes
                             }
                             if (updated.authors.isEmpty || updated.authorsDisplay.hasPrefix("http")) && !existing.authors.isEmpty {
@@ -1419,7 +1419,7 @@ public final class ReaderPodAppStore {
             guard item.state == state else { return false }
             if filter.favoritesOnly && !item.isFavorite { return false }
             if let category = filter.contentCategory, !category.matches(item) { return false }
-            if let maxMinutes = filter.maxMinutes, item.estimatedMinutes > maxMinutes { return false }
+            if let maxMinutes = filter.maxMinutes, item.estimatedMinutes == 0 || item.estimatedMinutes > maxMinutes { return false }
             if filter.oldieOnly {
                 let referenceDate = item.publishedAt ?? item.savedAt
                 let oneYearAgo = Date().addingTimeInterval(-86_400 * 365)
@@ -1464,7 +1464,7 @@ public final class ReaderPodAppStore {
             case .dateAdded:
                 return lhs.savedAt > rhs.savedAt
             case .length:
-                return lhs.estimatedMinutes < rhs.estimatedMinutes
+                return lhs.readingLengthSortKey < rhs.readingLengthSortKey
             case .publishDate:
                 return (lhs.publishedAt ?? lhs.savedAt) > (rhs.publishedAt ?? rhs.savedAt)
             case .shuffle:
@@ -1611,7 +1611,7 @@ public final class ReaderPodAppStore {
             accessState: isPaywallHandoffHost ? .paywallPreview : .publicFull,
             fallbackReason: nil,
             importStatus: "queued",
-            estimatedMinutes: isPaywallHandoffHost ? 1 : 5,
+            estimatedMinutes: 0,
             publishedAt: nil,
             savedAt: Date(),
             progressLocatorID: nil,
@@ -2579,7 +2579,7 @@ public final class ReaderPodAppStore {
                 updated.fallbackReason = nil
             }
         }
-        updated.estimatedMinutes = max(1, extracted.estimatedReadingMinutes)
+        updated.estimatedMinutes = max(0, extracted.estimatedReadingMinutes)
         if let publishedAt = extracted.publishedAt {
             updated.publishedAt = publishedAt
         }
@@ -3540,8 +3540,7 @@ public final class ReaderPodAppStore {
             let stableID = "rss-\(UUID().uuidString.prefix(12))"
             let isVerifiedFull = entry.bodyCompleteness == .full
             let blocks = isVerifiedFull ? entry.contentBlocks(idPrefix: stableID) : []
-            let wordCount = blocks.reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
-            let estimatedMinutes = isVerifiedFull ? max(2, min(45, max(1, wordCount / 220))) : 3
+            let estimatedMinutes = entry.estimatedReadingMinutes
 
             let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
@@ -3800,15 +3799,15 @@ public final class ReaderPodAppStore {
         // Private documents are reloaded from the authenticated server, not the shared device cache.
         guard item.savedVia != .fileImport, let store = libraryStore else { return }
         var record = item.toLocalRecord
-        let blocksWordCount = item.blocks.reduce(0) { count, block in
-            guard block.blockType != "image" else { return count }
-            return count + block.plainText.split(whereSeparator: \.isWhitespace).count
-        }
         if item.sourceType == .podcast || item.sourceType == .youtube {
-            record.durationSeconds = max(60, item.estimatedMinutes * 60)
-            record.wordCount = max(blocksWordCount, item.estimatedMinutes * 225)
-        } else {
-            record.wordCount = max(blocksWordCount, item.estimatedMinutes * 225)
+            record.durationSeconds = item.estimatedMinutes > 0 ? item.estimatedMinutes * 60 : nil
+            record.wordCount = 0
+        } else if item.bodyCompleteness == .full, !item.blocks.isEmpty {
+            let words = item.blocks.reduce(0) { count, block in
+                guard block.blockType != "image", block.blockType != "video" else { return count }
+                return count + block.plainText.split(whereSeparator: \.isWhitespace).count
+            }
+            if words > 0 { record.wordCount = words }
         }
         try? store.upsert(record)
         if includeContent {

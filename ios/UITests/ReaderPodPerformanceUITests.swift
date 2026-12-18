@@ -376,9 +376,9 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         in app: XCUIApplication,
         verticalContainer: XCUIElement
     ) -> XCUIElement {
-        let popularCarousel = app.scrollViews["discover.writers.carousel.Popular on ReaderPod"].firstMatch
-        if popularCarousel.waitForExistence(timeout: 3) {
-            return popularCarousel
+        let suggestedCarousel = app.scrollViews["discover.writers.carousel.Suggested Writers"].firstMatch
+        if suggestedCarousel.waitForExistence(timeout: 3) {
+            return suggestedCarousel
         }
         return verticalContainer.scrollViews.firstMatch
     }

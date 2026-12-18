@@ -206,7 +206,7 @@ public struct DiscoverEditorialCardView: View {
         let lower = trimmed.lowercased()
         let host = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
 
-        if AuthorIdentityMatcher.isXHost(host) {
+        if AuthorIdentityMatcher.isXHost(host), card.reasonKind == .externalTrending {
             return ("flame", "Trending on X", .indigo)
         }
         if host == "podcasts.apple.com" || host == "open.spotify.com" {
@@ -215,7 +215,7 @@ public struct DiscoverEditorialCardView: View {
         if sectionSlug == "deep_reads" || card.reasonKind == .timelessClassic {
             return ("book.pages", "Deep Read", .teal)
         }
-        if sectionSlug == "five_min_reads" || lower.contains("5-min") {
+        if (sectionSlug == "five_min_reads" || lower.contains("5-min")), (1...5).contains(card.readingTimeMinutes) {
             return ("bolt", "5-Min Read", .orange)
         }
         if sectionSlug == "rising" || card.reasonKind == .externalTrending {
@@ -308,12 +308,14 @@ public struct DiscoverEditorialCardView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text("· \(max(1, card.readingTimeMinutes)) min")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
+                    if card.readingTimeMinutes > 0 {
+                        Text("· \(card.readingTimeMinutes) min")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .layoutPriority(1)
+                            .fixedSize()
+                    }
 
                     Spacer(minLength: 2)
 

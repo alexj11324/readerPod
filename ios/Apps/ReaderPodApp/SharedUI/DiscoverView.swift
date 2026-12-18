@@ -653,7 +653,7 @@ private struct SimilarArticleTileButton: View {
                             isCircular: true
                         )
                     }
-                    Text("\(card.primaryAuthor) · \(max(1, card.readingTimeMinutes)) min")
+                    Text(card.readingTimeMinutes > 0 ? "\(card.primaryAuthor) · \(card.readingTimeMinutes) min" : card.primaryAuthor)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
