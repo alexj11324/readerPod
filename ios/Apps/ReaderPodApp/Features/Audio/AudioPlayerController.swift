@@ -935,6 +935,7 @@ public final class AudioPlayerController: NSObject {
             let offsetInBlock = min(max(targetTime - blockStart, 0), max(streamingPlayer.decodedDuration - 0.05, 0))
             let wasPlaying = isPlaying
             let seekBlockIdx = currentBlockIndex
+            activeLocatorID = spokenBlocks[seekBlockIdx].locatorID
             tickState.updateSpokenRange(from: spokenProgress, position: offsetInBlock, duration: streamingPlayer.decodedDuration)
             streamingPlayer.playData(
                 buffered,
@@ -1867,7 +1868,7 @@ public final class AudioPlayerController: NSObject {
         cloudWordTask = nil
     }
 
-    private func advanceAfterBlockFinished() {
+    func advanceAfterBlockFinished() {
         activeSpokenRange = nil
         if currentBlockIndex + 1 < spokenBlocks.count {
             let nextIndex = currentBlockIndex + 1
@@ -1892,6 +1893,9 @@ public final class AudioPlayerController: NSObject {
             }
             isPlaying = false
             streamingBlockHasStarted = false
+            // No paragraph is being spoken after natural completion. Keep the audio buffer and
+            // its matching text for a deliberate seek; pausing still retains the active paragraph.
+            activeLocatorID = nil
             elapsedSeconds = totalSeconds
             stopCloudWordTimer()
             updateNowPlayingInfo()

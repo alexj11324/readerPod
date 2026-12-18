@@ -35,14 +35,23 @@ final class TextKit2NativeReaderTests: XCTestCase {
         XCTAssertNotEqual(newerTranslation, original)
         XCTAssertNotEqual(spokenTranslation, newerTranslation)
         let progress = SpokenTextProgress(text: spokenTranslation)
-        let tick = AudioPlaybackTickState()
+        var item = ReaderNativeAcceptanceSeed.makeSeedItem()
+        item.blocks = [block]
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.activeItem = item
+        XCTAssertEqual(controller.spokenBlocks.map(\.locatorID), [block.locatorID])
+        controller.activeLocatorID = block.locatorID
+        controller.isPlaying = true
+        let tick = controller.tickState
         tick.spokenTrack = .translation
         tick.spokenText = spokenTranslation
 
-        func reader(mode: ReaderLanguageMode, active: Bool) -> ReaderContentBlockView {
-            ReaderContentBlockView(
+        func reader(mode: ReaderLanguageMode) -> ReaderContentBlockView {
+            let active = controller.activeLocatorID == block.locatorID
+            return ReaderContentBlockView(
                 block: block, languageMode: mode, targetLanguage: .zhHans, appearance: ReaderAppearanceSettings(),
-                annotation: nil, isAudioPlayingBlock: active, isPlayingAudio: active, audioTickState: active ? tick : nil,
+                annotation: nil, isAudioPlayingBlock: active, isPlayingAudio: controller.isPlaying, audioTickState: active ? tick : nil,
                 isCenteredAudioPreview: false, followsSpokenLine: true, isCitationFlash: false,
                 onQuickHighlight: { _, _, _ in }, onEditNote: { _, _ in }, onCopyText: {}, onAskFolio: { _ in },
                 onRemoveHighlight: {}, onListenFromHere: {}
@@ -61,7 +70,7 @@ final class TextKit2NativeReaderTests: XCTestCase {
         }
         func renderTracks() throws -> (original: NSAttributedString, reader: NSAttributedString, player: NSAttributedString) {
             let rendered = nativeTextViews(for: VStack {
-                reader(mode: .bilingual, active: true)
+                reader(mode: .bilingual)
                 StableSpokenText(plainText: newerTranslation, baseColor: .primary, spokenColor: .primary,
                                  upcomingColor: .secondary, tickState: tick, followsSpokenLine: true)
             })
@@ -94,12 +103,18 @@ final class TextKit2NativeReaderTests: XCTestCase {
         tick.spokenTrack = .original
         tick.spokenText = original
         tick.updateSpokenRange(from: SpokenTextProgress(text: original), position: 5, duration: 18)
-        let fallback = try XCTUnwrap(nativeTextViews(for: reader(mode: .fullTranslation, active: true)).first)
+        let fallback = try XCTUnwrap(nativeTextViews(for: reader(mode: .fullTranslation)).first)
         XCTAssertEqual(fallback.text, original, "Translation arriving after fallback playback must not replace the audible passage")
         let fallbackSpoken = fallback.attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor
         let fallbackUpcoming = fallback.attributedText.attribute(.foregroundColor, at: original.utf16.count - 1, effectiveRange: nil) as? UIColor
         XCTAssertNotEqual(try XCTUnwrap(fallbackSpoken), try XCTUnwrap(fallbackUpcoming))
-        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation, active: false)).first?.text, newerTranslation)
+        controller.pause()
+        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation)).first?.text, original)
+        controller.isPlaying = true
+        controller.advanceAfterBlockFinished() // Same callback reached by live and buffered article audio.
+        XCTAssertNil(controller.activeLocatorID)
+        XCTAssertNil(controller.activeSpokenRange)
+        XCTAssertEqual(nativeTextViews(for: reader(mode: .fullTranslation)).first?.text, newerTranslation)
     }
 
     func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
