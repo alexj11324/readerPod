@@ -15,9 +15,10 @@ public enum StreamingMP3Error: Error, Sendable {
 }
 
 /// User-facing playback failure and whether repeating the same request can help.
-public enum AudioPlaybackFailure: Equatable, Sendable {
+public enum AudioPlaybackFailure: Error, Equatable, Sendable {
     case retryable(String)
     case admission(EdgeQuotaError)
+    case unavailable(String)
 
     public var canRetry: Bool {
         if case .retryable = self { return true }
@@ -26,7 +27,7 @@ public enum AudioPlaybackFailure: Equatable, Sendable {
 
     public var message: String {
         switch self {
-        case .retryable(let message): return message
+        case .retryable(let message), .unavailable(let message): return message
         case .admission(.tierRequired(.pro, _, _, _)):
             return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
         case .admission(let error): return error.userMessage
@@ -36,6 +37,7 @@ public enum AudioPlaybackFailure: Equatable, Sendable {
     public var compactMessage: String {
         switch self {
         case .retryable: return "Couldn't play · Tap to retry"
+        case .unavailable: return "No compatible voice available"
         case .admission(.tierRequired(.pro, _, _, _)): return "ReaderPod Pro required"
         case .admission(.tierRequired): return "Voice plan required"
         case .admission(.quotaExceeded(_, _, _, _, "DAILY_QUOTA_EXCEEDED", _)): return "Daily allowance reached"

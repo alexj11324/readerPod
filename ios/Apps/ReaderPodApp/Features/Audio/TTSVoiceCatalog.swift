@@ -701,37 +701,64 @@ public enum TTSVoiceCatalog {
         }
     }
 
+    static let explicitVoicePreferencesKey = "readerpod.audio.explicitVoices"
+
+    private static func explicitVoicePreferences(_ data: Data?) -> [String: [String: String]] {
+        guard let data else { return [:] }
+        return (try? JSONDecoder().decode([String: [String: String]].self, from: data)) ?? [:]
+    }
+
+    /// One selection policy for Settings, voice changes and the synthesized article.
+    /// Automatic selection never writes a preference or silently falls back from Frontier.
+    @MainActor
+    static func playbackVoice(
+        forLanguageCode code: String,
+        accountID: String?,
+        frontierAllowed: Bool,
+        prefersFrontierByDefault: Bool,
+        explicitPreferences: Data? = nil,
+        defaults: UserDefaults = .standard
+    ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
+        let language = normalizedLanguageCode(code)
+        let voices = RemoteVoiceCatalog.shared.voices(forLanguageCode: language)
+            .filter { $0.supports(languageCode: language) }
+        let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
+        if let accountID, let selectedID = preferences[accountID]?[language],
+           let voice = voices.first(where: { $0.id == selectedID }),
+           frontierAllowed || voice.provider.tier != .premium {
+            return .success(voice)
+        }
+        if frontierAllowed && prefersFrontierByDefault {
+            if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
+                return .success(firstPro)
+            }
+            return .failure(.unavailable("No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen."))
+        }
+        // Earlier versions used these keys for both hand selections and automatic writes.
+        // Keep compatible Standard behavior outside Pro without treating them as deliberate choices.
+        let legacyAliases = ["Elena": "edge_en_aria", "Marcus": "edge_en_guy", "Sora": "edge_zh_xiaoxiao"]
+        for saved in [defaults.string(forKey: "readerpod.audio.defaultVoice.\(language)"),
+                      defaults.string(forKey: "readerpod.audio.voice")].compactMap({ $0 }) {
+            let key = legacyAliases[saved] ?? saved
+            if let voice = voices.first(where: { ($0.id == key || $0.displayName == key) && $0.provider.tier == .enhanced }) {
+                return .success(voice)
+            }
+        }
+        if let standard = voices.first(where: { $0.provider.tier == .enhanced }) {
+            return .success(standard)
+        }
+        return .failure(.unavailable("No voice is available for \(languageDisplayName(for: language)). Choose another voice or language."))
+    }
+
     @MainActor
     public static var defaultVoice: TTSVoiceOption {
         defaultVoice(forLanguageCode: "en")
     }
 
-    /// Issue #6: Per-language default voice persisted in UserDefaults (zero-cost Edge Neural default).
-    /// Safely falls back to the language's default Standard voice if a previously saved MiMo voice is disabled.
+    /// Placeholder for non-playing surfaces that require a voice even before membership is known.
     @MainActor
     public static func defaultVoice(forLanguageCode langCode: String) -> TTSVoiceOption {
-        let normalized = normalizedLanguageCode(langCode)
-        let key = "readerpod.audio.defaultVoice.\(normalized)"
-        let available = allVoices
-        if let saved = UserDefaults.standard.string(forKey: key) {
-            if let remoteMatch = RemoteVoiceCatalog.shared.voices(forLanguageCode: normalized)
-                .first(where: { $0.displayName == saved || $0.id == saved }) {
-                return remoteMatch
-            }
-            if let match = available.first(where: { ($0.displayName == saved || $0.id == saved) && $0.languageCodes.contains(normalized) }) {
-                return match
-            }
-        }
-        let fallbackID: String
-        switch normalized {
-        case "zh-Hans": fallbackID = "edge_zh_xiaoxiao"
-        case "ja": fallbackID = "edge_ja_nanami"
-        case "ko": fallbackID = "edge_ko_sunhi"
-        case "es": fallbackID = "edge_es_elvira"
-        case "fr": fallbackID = "edge_fr_denise"
-        default: fallbackID = "edge_en_aria"
-        }
-        return available.first(where: { $0.id == fallbackID }) ?? available[0]
+        defaultStandardVoice(forLanguageCode: langCode)
     }
 
     /// Always returns a zero-cost standard (Edge Neural) voice for the requested language — used for
@@ -762,10 +789,14 @@ public enum TTSVoiceCatalog {
     }
 
     @MainActor
-    public static func setDefaultVoice(_ voice: TTSVoiceOption, forLanguageCode langCode: String) {
-        guard isVoiceAvailable(voice) else { return }
-        let normalized = normalizedLanguageCode(langCode)
-        UserDefaults.standard.set(voice.displayName, forKey: "readerpod.audio.defaultVoice.\(normalized)")
+    static func setExplicitVoice(
+        _ voice: TTSVoiceOption, forLanguageCode langCode: String, accountID: String, defaults: UserDefaults = .standard
+    ) {
+        let language = normalizedLanguageCode(langCode)
+        guard isVoiceAvailable(voice), voice.supports(languageCode: language) else { return }
+        var preferences = explicitVoicePreferences(defaults.data(forKey: explicitVoicePreferencesKey))
+        preferences[accountID, default: [:]][language] = voice.id
+        if let data = try? JSONEncoder().encode(preferences) { defaults.set(data, forKey: explicitVoicePreferencesKey) }
     }
 
     @MainActor
@@ -1057,7 +1088,7 @@ public struct VoicePickerSheet: View {
                                             dismiss()
                                             ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
                                         } else {
-                                            controller.selectVoice(voice)
+                                            controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
                                             dismiss()
                                         }
                                     } label: {
