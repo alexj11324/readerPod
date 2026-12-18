@@ -15,7 +15,7 @@ public extension ReaderPodAppStore {
                 return nil
             }
             let filteredItems = section.items.filter { card in
-                !isCardDismissed(card)
+                isEligibleForDiscover(card)
             }
             guard !filteredItems.isEmpty else { return nil }
             return DiscoverSectionModel(key: section.key, items: filteredItems)
@@ -41,7 +41,7 @@ public extension ReaderPodAppStore {
             if section.isPersonalized && !personalizationEnabled {
                 return nil
             }
-            let filteredItems = section.items.filter { !isCardDismissed($0) }
+            let filteredItems = section.items.filter { isEligibleForDiscover($0) }
             guard !filteredItems.isEmpty else { return nil }
             return LiveDiscoverSectionModel(
                 slug: section.slug,
@@ -61,7 +61,7 @@ public extension ReaderPodAppStore {
         let seedKey = Self.normalizedCanonicalURLKey(seed.canonicalURL)
         let scored = pool
             .filter { card in
-                guard card.id != seed.id, !isCardDismissed(card) else { return false }
+                guard card.id != seed.id, isEligibleForDiscover(card) else { return false }
                 if !seedKey.isEmpty && Self.normalizedCanonicalURLKey(card.canonicalURL) == seedKey {
                     return false
                 }
@@ -120,7 +120,7 @@ public extension ReaderPodAppStore {
         let mappedRemote = remoteCards.enumerated().compactMap { idx, card -> DiscoverCardItem? in
             let item = card.toDiscoverCardItem(index: idx, sectionKey: "related")
             if let excludeID, item.id == excludeID { return nil }
-            guard !isCardDismissed(item) else { return nil }
+            guard isEligibleForDiscover(item) else { return nil }
             let key = Self.normalizedCanonicalURLKey(item.canonicalURL)
             if !seedKey.isEmpty && key == seedKey { return nil }
             let dedupeKey = key.isEmpty ? item.id : key
@@ -129,6 +129,10 @@ public extension ReaderPodAppStore {
         }
         AuthorDirectory.hydrateDiscoverCards(mappedRemote)
         return Array(mappedRemote.prefix(max(1, limit)))
+    }
+
+    internal func isEligibleForDiscover(_ card: DiscoverCardItem) -> Bool {
+        !readHistory.contains(card) && !isCardDismissed(card)
     }
 
     func isCardDismissed(_ card: DiscoverCardItem) -> Bool {
@@ -154,28 +158,7 @@ public extension ReaderPodAppStore {
     }
 
     static func normalizedCanonicalURLKey(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        guard var components = URLComponents(string: trimmed) else {
-            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        }
-        components.scheme = components.scheme?.lowercased()
-        if let host = components.host?.lowercased() {
-            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
-        if let queryItems = components.queryItems {
-            let filtered = queryItems.filter {
-                let name = $0.name.lowercased()
-                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
-            }
-            components.queryItems = filtered.isEmpty ? nil : filtered
-        }
-        components.fragment = nil
-        var result = (components.string ?? trimmed).lowercased()
-        while result.hasSuffix("/") {
-            result.removeLast()
-        }
-        return result
+        ArticleReferenceIdentity.canonicalURLKey(raw)
     }
 
     internal func ensureItemsIndexUpToDate() {
@@ -256,7 +239,7 @@ public extension ReaderPodAppStore {
         return nil
     }
 
-    private func matchingLibraryItem(
+    internal func matchingLibraryItem(
         forCanonicalURL canonicalURL: String,
         articleID: String,
         id: String? = nil
@@ -1052,6 +1035,16 @@ public extension ReaderPodAppStore {
             "schema_version": 1,
             "exported_at": Date.now.formatted(.iso8601),
             "preferred_read_language": languagePreferences.preferredReadLanguage.rawValue,
+            "recently_read": readHistory.entries.map { visit in
+                [
+                    "article_id": visit.articleID,
+                    "title": visit.title,
+                    "canonical_url": visit.canonicalURL,
+                    "source_domain": visit.sourceDomain,
+                    "authors": visit.authors,
+                    "read_at": Date(timeIntervalSince1970: visit.readAt).formatted(.iso8601)
+                ] as [String: Any]
+            },
             "library_items": items.map { item in
                 [
                     "id": item.id,
@@ -1125,6 +1118,13 @@ public extension ReaderPodAppStore {
             lines.append("- [\(item.title)](\(item.canonicalURL)) — `\(item.state.rawValue)`\(tagLine)")
         }
 
+        lines.append("")
+        lines.append("## Recently Read")
+        lines.append("")
+        for visit in readHistory.entries {
+            let label = visit.requiresLibrary ? visit.title : "[\(visit.title)](\(visit.canonicalURL))"
+            lines.append("- \(label) · \(Date(timeIntervalSince1970: visit.readAt).formatted(.iso8601))")
+        }
         return lines.joined(separator: "\n")
     }
 

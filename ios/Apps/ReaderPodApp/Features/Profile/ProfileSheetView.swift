@@ -87,6 +87,13 @@ public struct ProfileSheetView: View {
                 // Section 1: Account & Subscription
                 Section {
                     NavigationLink {
+                        RecentlyReadView(store: store)
+                    } label: {
+                        ProfileSettingsRow(icon: "clock.arrow.circlepath", title: "Recently Read")
+                    }
+                    .accessibilityIdentifier("profile.recentlyRead")
+
+                    NavigationLink {
                         AccountSettingsView(store: store, userEmail: $userEmail) { dismiss() }
                     } label: {
                         ProfileSettingsRow(icon: "person.circle", title: "Account", subtitle: displayedEmail)

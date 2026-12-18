@@ -126,6 +126,8 @@ public final class ReaderPodAppStore {
     public var isRefreshingFeeds: Bool = false
     public var undoSnapshot: LibraryUndoSnapshot?
     private var undoPreviousAnnotations: [ReaderAnnotation]?
+    private var undoReads: (items: [LibraryItemViewModel], visits: [LocalRecentRead], timestamps: [String: TimeInterval])?
+    internal let readHistory: RecentlyReadHistory
     private var undoAutoDismissTask: Task<Void, Never>?
     public var bannerMessage: String?
 
@@ -247,7 +249,9 @@ public final class ReaderPodAppStore {
         self.apiBaseURL = apiBaseURL
         self.authTokenProvider = authTokenProvider
         self.spotlightIndexService = spotlightIndexService
-        self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
+        let accountIDProvider: @MainActor () -> String? = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
+        self.spotlightAccountIDProvider = accountIDProvider
+        self.readHistory = RecentlyReadHistory(database: resolvedDatabase, accountID: accountIDProvider)
         if spotlightIndexService === CoreSpotlightIndexService.shared {
             self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
                 forKey: SpotlightPrivacySettings.enabledDefaultsKey
@@ -383,6 +387,9 @@ public final class ReaderPodAppStore {
         let signedIn = LiveServicesManager.isSignedIn
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
+        let previousScope = readHistory.scope
+        readHistory.reconcileAccount()
+        if readHistory.scope != previousScope { dismissUndo() }
         if signedIn {
             if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
                !email.isEmpty {
@@ -425,6 +432,7 @@ public final class ReaderPodAppStore {
         lastReconciledSpotlightAccountID = nil
         audioPlayer.stop()
         dismissUndo()
+        readHistory.invalidate()
         await LiveServicesManager.signOut()
         isAuthenticated = false
         isProEntitled = false
@@ -495,6 +503,8 @@ public final class ReaderPodAppStore {
     }
 
     internal func wipeAllPersistedLocalDataForAccountDeletion() {
+        dismissUndo()
+        readHistory.invalidate()
         isHydratingPersistedState = true
         defer { isHydratingPersistedState = false }
 
@@ -2392,7 +2402,9 @@ public final class ReaderPodAppStore {
 
     public func deleteItem(_ id: String) {
         recordUndo(actionLabel: "Deleted item")
-        let removedArticleID = items.first(where: { $0.id == id })?.articleID
+        let removed = items.filter { $0.id == id }
+        removeLibraryOnlyVisits(for: removed)
+        let removedArticleID = removed.first?.articleID
         items.removeAll { $0.id == id }
         lastReadTimestamps.removeValue(forKey: id)
         if let removedArticleID {
@@ -2445,22 +2457,52 @@ public final class ReaderPodAppStore {
     public func setReadStatus(itemID: String, isRead: Bool) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         recordUndo(actionLabel: isRead ? "Marked as read" : "Marked as unread")
-        let newRatio = isRead ? 1.0 : 0.0
-        let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
-        items[index].progressRatio = newRatio
-        items[index].progressLocatorID = newLocator
-        if isRead {
-            lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+        applyReadStatus([index], isRead: isRead)
+    }
+
+    func markInboxItemsRead(_ ids: Set<String>, archiveAfter: Bool) {
+        let indices = items.indices.filter { ids.contains(items[$0].id) }
+        guard !indices.isEmpty else { return }
+        if archiveAfter {
+            bulkArchive(ids)
         } else {
-            lastReadTimestamps.removeValue(forKey: itemID)
-            lastReadTimestamps.removeValue(forKey: items[index].articleID)
+            recordUndo(actionLabel: "Marked as read")
         }
-        _ = try? libraryStore?.updateProgress(
-            itemID: itemID,
-            locatorID: newLocator ?? "",
-            ratio: newRatio
-        )
-        persist(items[index], includeContent: false)
+        applyReadStatus(indices, isRead: true)
+    }
+
+    private func applyReadStatus(_ indices: [Int], isRead: Bool) {
+        let affected = indices.map { items[$0] }
+        let previous = readHistory.matching(affected)
+        undoReads = (affected, previous, lastReadTimestamps)
+        let date = Date.now
+        if isRead {
+            readHistory.record(affected, at: date)
+        } else {
+            readHistory.replace(previous)
+        }
+        var timestamps = lastReadTimestamps
+        for index in indices {
+            let item = items[index]
+            let locator = isRead ? item.blocks.last?.locatorID : nil
+            items[index].progressRatio = isRead ? 1 : 0
+            items[index].progressLocatorID = locator
+            if isRead {
+                timestamps[item.id] = date.timeIntervalSince1970
+            } else {
+                timestamps.removeValue(forKey: item.id)
+                timestamps.removeValue(forKey: item.articleID)
+            }
+            persist(items[index], includeContent: false)
+        }
+        lastReadTimestamps = timestamps
+    }
+
+    private func removeLibraryOnlyVisits(for removed: [LibraryItemViewModel]) {
+        let visits = readHistory.matching(removed).filter(\.requiresLibrary)
+        guard !visits.isEmpty else { return }
+        undoReads = (removed, readHistory.matching(removed), lastReadTimestamps)
+        readHistory.replace(visits)
     }
 
     public func setTags(_ tags: [String], for itemID: String) {
@@ -2540,7 +2582,9 @@ public final class ReaderPodAppStore {
         guard !ids.isEmpty else { return }
         let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
         recordUndo(actionLabel: "Deleted \(label)")
-        let removedArticleIDs = Set(items.filter { ids.contains($0.id) }.map(\.articleID))
+        let removed = items.filter { ids.contains($0.id) }
+        removeLibraryOnlyVisits(for: removed)
+        let removedArticleIDs = Set(removed.map(\.articleID))
         items.removeAll { ids.contains($0.id) }
         for id in ids {
             lastReadTimestamps.removeValue(forKey: id)
@@ -2577,6 +2621,15 @@ public final class ReaderPodAppStore {
             scheduleSpotlightDelete(canonicalIDs: Array(idsToDelete) + deletedArticleIDs)
         }
         items = snapshot.previousItems
+        if let undoReads {
+            readHistory.replace(readHistory.matching(undoReads.items), with: undoReads.visits)
+            var timestamps = lastReadTimestamps
+            for item in undoReads.items {
+                timestamps[item.id] = undoReads.timestamps[item.id]
+                timestamps[item.articleID] = undoReads.timestamps[item.articleID]
+            }
+            lastReadTimestamps = timestamps
+        }
         if let previousAnnotations = undoPreviousAnnotations {
             annotations = previousAnnotations
         }
@@ -2584,6 +2637,7 @@ public final class ReaderPodAppStore {
         undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
+        undoReads = nil
         persistAllToLocalDatabase(includeContent: true)
     }
 
@@ -2592,6 +2646,7 @@ public final class ReaderPodAppStore {
         undoAutoDismissTask = nil
         undoSnapshot = nil
         undoPreviousAnnotations = nil
+        undoReads = nil
     }
 
     // MARK: - RSS Subscriptions & Live Feed Fetching
@@ -3262,6 +3317,7 @@ public final class ReaderPodAppStore {
         undoAutoDismissTask?.cancel()
         undoSnapshot = LibraryUndoSnapshot(actionLabel: actionLabel, previousItems: items)
         undoPreviousAnnotations = annotations
+        undoReads = nil
         undoAutoDismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(5))
             guard !Task.isCancelled else { return }

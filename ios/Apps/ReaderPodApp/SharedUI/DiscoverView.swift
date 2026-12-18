@@ -61,7 +61,7 @@ public struct DiscoverView: View {
 
     private var visibleTopPicks: [DiscoverCardItem] {
         let raw = visibleLiveSections.first(where: { $0.slug == "top_picks" })?.items ?? allVisibleCards
-        return raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        return raw.filter { isQualifiedVisualCard($0) }
     }
 
     private var visibleSecondarySections: [LiveDiscoverSectionModel] {
@@ -69,7 +69,7 @@ public struct DiscoverView: View {
         return visibleLiveSections.compactMap { section in
             guard section.slug != "top_picks" else { return nil }
             let filtered = section.items.filter {
-                isQualifiedVisualCard($0) && !excludedIDs.contains($0.id) && !store.isCardDismissed($0)
+                isQualifiedVisualCard($0) && !excludedIDs.contains($0.id)
             }
             guard !filtered.isEmpty else { return nil }
             for item in filtered { excludedIDs.insert(item.id) }
@@ -120,26 +120,19 @@ public struct DiscoverView: View {
                         }
                         .padding(.top, 48)
                     } else if allVisibleCards.isEmpty {
+                        let canRestore = !store.dismissedDiscoverTargets.isEmpty
                         ContentUnavailableView {
-                            Label(
-                                store.discoverCatalog.isEmpty ? "Nothing New Right Now" : "You've Seen Today's Picks",
-                                systemImage: "safari"
-                            )
+                            Label("Nothing New Right Now", systemImage: "safari")
                         } description: {
-                            Text(
-                                store.discoverCatalog.isEmpty
-                                    ? "Check back soon for fresh picks."
-                                    : "You've hidden all of today's recommendations."
-                            )
+                            Text(store.readHistory.entries.isEmpty
+                                 ? "Check back soon for fresh picks."
+                                 : "Check back for fresh picks, or revisit articles in Settings → Recently Read.")
                         } actions: {
-                            if store.discoverCatalog.isEmpty {
-                                primaryCapsuleButton("Try Again") {
-                                    Task { await store.fetchDiscoverFromCloud() }
-                                }
-                            } else {
-                                primaryCapsuleButton("Restore Hidden Picks") {
-                                    store.resetPersonalization()
-                                }
+                            primaryCapsuleButton("Refresh") {
+                                Task { await store.fetchDiscoverFromCloud() }
+                            }
+                            if canRestore {
+                                Button("Restore Hidden Picks") { store.resetPersonalization() }
                             }
                         }
                         .padding(.top, 48)
@@ -234,6 +227,7 @@ public struct DiscoverView: View {
                     Label("Profile", systemImage: "person")
                 }
                 .accessibilityLabel("Profile and settings")
+                .accessibilityIdentifier("discover.profile")
             }
         }
     }
@@ -473,7 +467,7 @@ public struct SimilarArticlesSheet: View {
     @State private var liveCandidates: [DiscoverCardItem]?
 
     private var activeCandidates: [DiscoverCardItem] {
-        (liveCandidates ?? candidates).filter(\.hasValidCoverImageURL)
+        (liveCandidates ?? candidates).filter { $0.hasValidCoverImageURL && store.isEligibleForDiscover($0) }
     }
 
     private var shouldTranslate: Bool {

@@ -25,6 +25,8 @@ public struct ArticleReaderView: View {
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
+    @State private var recordedVisit = false
+    @State private var readerScope: String
     @State var pushedSimilarArticle: LibraryItemViewModel? = nil
 
     @State private var languageMode: ReaderLanguageMode = .original
@@ -68,6 +70,7 @@ public struct ArticleReaderView: View {
     ) {
         self.item = item
         self.store = store
+        self._readerScope = State(initialValue: store.readHistory.scope)
         self._languageMode = State(initialValue: initialLanguageMode)
         self._cachedAuthorAvatarURL = State(initialValue: item.authorAvatarURL.flatMap(URL.init(string:)))
         if initialShowAppearance {
@@ -107,6 +110,9 @@ public struct ArticleReaderView: View {
         let proseVisible = orderedVisible.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if !recordedVisit, !hasPlaceholderOnlyBlocks, !proseVisible.isEmpty {
+            recordedVisit = store.recordVisibleArticle(liveItem, visibleBlocks: proseVisible, readerScope: readerScope)
         }
         let tracked = proseVisible.isEmpty ? orderedVisible : proseVisible
         let viewportH = Double(max(scrollMetrics.viewportHeight, 600))
@@ -579,6 +585,8 @@ public struct ArticleReaderView: View {
             .onChange(of: readerArticleTaskKey) { oldArticleID, _ in LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID) }
             .onChange(of: item.id) { _, _ in
                 previewItem = nil
+                recordedVisit = false
+                readerScope = store.readHistory.scope
                 completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false
                 translationGenerationApprovedTargetLanguage = nil

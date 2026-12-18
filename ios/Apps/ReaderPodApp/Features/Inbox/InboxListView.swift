@@ -760,24 +760,8 @@ public struct InboxListView: View {
         let count = unread.count
         let ids = Set(unread.map(\.id))
 
-        if archiveAfter {
-            // Record bulk undo snapshot BEFORE mutating read progress so Undo restores unread items to Inbox.
-            store.bulkArchive(ids)
-            for item in unread {
-                store.updateReadingProgress(
-                    itemID: item.id,
-                    locatorID: item.blocks.last?.locatorID ?? "",
-                    ratio: 1.0
-                )
-            }
-        } else {
-            for item in unread {
-                store.updateReadingProgress(
-                    itemID: item.id,
-                    locatorID: item.blocks.last?.locatorID ?? "",
-                    ratio: 1.0
-                )
-            }
+        store.markInboxItemsRead(ids, archiveAfter: archiveAfter)
+        if !archiveAfter {
             showStatusToast("Marked \(count) \(count == 1 ? "item" : "items") as read")
         }
     }

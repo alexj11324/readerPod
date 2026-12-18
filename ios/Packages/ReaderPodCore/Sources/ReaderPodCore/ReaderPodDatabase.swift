@@ -731,6 +731,23 @@ public final class ReaderPodDatabase: Sendable {
                 END
                 """)
         }
+        migrator.registerMigration("v8_recently_read") { db in
+            try db.create(table: LocalRecentRead.databaseTableName) { table in
+                table.column("scope", .text).notNull()
+                table.column("id", .text).notNull()
+                table.column("articleID", .text).notNull()
+                table.column("canonicalURL", .text).notNull()
+                table.column("title", .text).notNull()
+                table.column("sourceDomain", .text).notNull()
+                table.column("authors", .text).notNull()
+                table.column("estimatedMinutes", .integer).notNull()
+                table.column("requiresLibrary", .boolean).notNull()
+                table.column("readAt", .double).notNull()
+                table.primaryKey(["scope", "id"])
+            }
+            try db.create(index: "reads_by_article", on: LocalRecentRead.databaseTableName, columns: ["scope", "articleID"])
+            try db.create(index: "reads_by_date", on: LocalRecentRead.databaseTableName, columns: ["scope", "readAt"])
+        }
         return migrator
     }
 
@@ -1043,6 +1060,7 @@ public final class ReaderPodDatabase: Sendable {
     public func wipeAllTables() throws {
         try dbWriter.write { db in
             let tables = [
+                LocalRecentRead.databaseTableName,
                 "local_library_items",
                 "local_content_blocks",
                 "local_article_documents",

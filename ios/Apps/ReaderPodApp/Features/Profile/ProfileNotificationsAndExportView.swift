@@ -724,7 +724,7 @@ struct PersonalDataExportSheet: View {
             ? "Readable notes for Obsidian, Notion, Bear, or any text editor."
             : "Full structured backup for archiving or developer tools."
     }
-    private var hasExportableData: Bool { !(store.items.isEmpty && store.annotations.isEmpty && store.subscriptions.isEmpty) }
+    private var hasExportableData: Bool { !(store.items.isEmpty && store.annotations.isEmpty && store.subscriptions.isEmpty && store.readHistory.entries.isEmpty) }
 
     private var exportButtonLabel: some View {
         Label("Export \(formatLabel)", systemImage: "square.and.arrow.up")
@@ -756,6 +756,7 @@ struct PersonalDataExportSheet: View {
 
                 Section {
                     exportSummaryRow(icon: "books.vertical", title: "Library Articles", count: store.items.count)
+                    exportSummaryRow(icon: "clock.arrow.circlepath", title: "Recently Read", count: store.readHistory.entries.count)
                     exportSummaryRow(icon: "highlighter", title: "Highlights & Notes", count: store.annotations.count)
                     exportSummaryRow(icon: "dot.radiowaves.up.forward", title: "Followed Feeds", count: store.subscriptions.count)
                 } header: { Text("Included in Export") } footer: {
