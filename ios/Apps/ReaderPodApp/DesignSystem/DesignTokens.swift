@@ -137,6 +137,9 @@ public enum DesignTokens {
         public static let obsidianCanvas = Color(red: 0.035, green: 0.035, blue: 0.042)
         /// Obsidian elevated card surface for the Pro Paywall.
         public static let obsidianSurface = Color(red: 0.082, green: 0.084, blue: 0.095)
+        /// Opaque ink for supporting copy on the paywall's fixed dark surfaces.
+        /// Unlike translucent white its color doesn't depend on the animated backdrop.
+        public static let obsidianSecondaryText = Color(white: 0.86)
         /// Subtle obsidian hairline border for dark monochrome cards.
         public static let obsidianBorder = Color.white.opacity(0.14)
 

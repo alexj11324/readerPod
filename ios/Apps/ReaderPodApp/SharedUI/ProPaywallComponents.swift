@@ -80,7 +80,7 @@ struct PaywallBenefitsCardView: View {
                             .foregroundStyle(.white)
                         Text(benefit.subtitle)
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -114,7 +114,7 @@ struct PaywallPlanTileContentView: View {
             HStack(spacing: DesignTokens.Spacing.xs) {
                 Text(title)
                     .font(DesignTokens.Typography.subheadlineSemibold)
-                    .foregroundStyle(isSelected ? .white : .white.opacity(0.68))
+                    .foregroundStyle(isSelected ? .white : DesignTokens.Colors.obsidianSecondaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
 
@@ -143,22 +143,21 @@ struct PaywallPlanTileContentView: View {
             HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
                 Text(headlinePrice)
                     .font(DesignTokens.Typography.sectionHeader)
-                    .foregroundStyle(isSelected ? .white : .white.opacity(0.76))
+                    .foregroundStyle(isSelected ? .white : DesignTokens.Colors.obsidianSecondaryText)
                     .monospacedDigit()
                     .minimumScaleFactor(0.75)
                     .lineLimit(1)
 
                 Text(periodSuffix)
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.74))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                     .lineLimit(1)
             }
 
             Text(subCaption)
-                .font(DesignTokens.Typography.caption)
-                .foregroundStyle(.white.opacity(0.74))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, DesignTokens.Spacing.md)
         .padding(.vertical, DesignTokens.Spacing.sm)
@@ -242,7 +241,7 @@ struct ProComparisonSheetView: View {
 
                         Text("Plus unlocks Discover, Feeds, Following & expanded AI. Pro adds Frontier AI voices.")
                             .font(DesignTokens.Typography.subheadline)
-                            .foregroundStyle(.white.opacity(0.68))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .multilineTextAlignment(.center)
                     }
                     .padding(.top, DesignTokens.Spacing.sm)
@@ -251,11 +250,11 @@ struct ProComparisonSheetView: View {
                         HStack(spacing: DesignTokens.Spacing.xs) {
                             Text("Features")
                                 .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(.white.opacity(0.65))
+                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             Spacer(minLength: DesignTokens.Spacing.xs)
                             Text("Free")
                                 .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(.white.opacity(0.60))
+                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                                 .frame(width: tierColumnWidth)
                             Text("Plus")
                                 .font(DesignTokens.Typography.captionSemibold)
@@ -329,7 +328,7 @@ struct ProComparisonSheetView: View {
             case .unavailable:
                 Text("—")
                     .font(DesignTokens.Typography.captionSemibold)
-                    .foregroundStyle(.white.opacity(0.28))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
         }
         .frame(width: tierColumnWidth)

@@ -88,6 +88,7 @@ public struct ProPaywallView: View {
     public let onActivateTier: (SubscriptionTier) -> Void
     public let onDismiss: () -> Void
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedTier: PaywallTier
@@ -246,7 +247,7 @@ public struct ProPaywallView: View {
                     VStack(spacing: DesignTokens.Spacing.xs) {
                         Text("Read and listen to articles you save from")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.70))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, DesignTokens.Spacing.xl)
 
@@ -266,7 +267,7 @@ public struct ProPaywallView: View {
                         if let trialNote = activeLoadedPlan?.trialNote {
                             Text(trialNote)
                                 .font(DesignTokens.Typography.subheadlineMedium)
-                                .foregroundStyle(.white.opacity(0.84))
+                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                         } else {
                             Text(
                                 selectedTier == .pro
@@ -274,7 +275,7 @@ public struct ProPaywallView: View {
                                     : "Discover, Feeds, Following, newsletter forwarding, and expanded Folio AI & translation."
                             )
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .multilineTextAlignment(.center)
                         }
                     }
@@ -290,6 +291,9 @@ public struct ProPaywallView: View {
 
                     comparePlansButton
                         .padding(.bottom, DesignTokens.Spacing.lg)
+
+                    // At accessibility sizes a pinned checkout can consume the entire viewport.
+                    if dynamicTypeSize.isAccessibilitySize { pinnedBottomDock }
                 }
                 .padding(.top, DesignTokens.Spacing.md)
             }
@@ -297,7 +301,7 @@ public struct ProPaywallView: View {
                 topHeaderBar
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                pinnedBottomDock
+                if !dynamicTypeSize.isAccessibilitySize { pinnedBottomDock }
             }
         }
         .preferredColorScheme(.dark)
@@ -439,23 +443,18 @@ public struct ProPaywallView: View {
                         selectedTier = tier
                     }
                 } label: {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
+                    let layout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.xs))
+                    layout {
                         Text(tier.title)
                             .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(isSelected ? .black : .white.opacity(0.76))
+                            .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
 
-                        if tier == .pro {
-                            Text("Frontier TTS")
-                                .font(DesignTokens.Typography.badge)
-                                .foregroundStyle(isSelected ? .black.opacity(0.72) : .white.opacity(0.56))
-                                .lineLimit(1)
-                        } else {
-                            Text("Standard TTS")
-                                .font(DesignTokens.Typography.badge)
-                                .foregroundStyle(isSelected ? .black.opacity(0.72) : .white.opacity(0.56))
-                                .lineLimit(1)
-                        }
+                        Text(tier == .pro ? "Frontier TTS" : "Standard TTS")
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.vertical, DesignTokens.Spacing.xs)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: 40)
                     .contentShape(Capsule())
@@ -507,7 +506,7 @@ public struct ProPaywallView: View {
                     .tint(.white)
                 Text("Loading plans…")
                     .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(.white.opacity(0.60))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
             .frame(maxWidth: .infinity)
             .frame(minHeight: 84)
@@ -527,7 +526,7 @@ public struct ProPaywallView: View {
                     .foregroundStyle(.white)
                 Text(reason)
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.62))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                     .multilineTextAlignment(.center)
                 Button {
                     Task { await loadOfferings() }
@@ -558,7 +557,24 @@ public struct ProPaywallView: View {
         }
     }
 
+    @ViewBuilder
     private func planSelectorTrack(_ plans: [LoadedPlan]) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                ForEach(plans) { plan in
+                    planTileButton(plan)
+                        .background(
+                            selectedPlan == plan.option ? Color.white.opacity(0.13) : DesignTokens.Colors.obsidianSurface,
+                            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg)
+                        )
+                }
+            }
+        } else {
+            horizontalPlanTrack(plans)
+        }
+    }
+
+    private func horizontalPlanTrack(_ plans: [LoadedPlan]) -> some View {
         let tileSpacing: CGFloat = DesignTokens.Spacing.sm
         let isTwoColumn = plans.count >= 2
         let thumbWidth: CGFloat = isTwoColumn
@@ -671,12 +687,11 @@ public struct ProPaywallView: View {
                         }
                         Text(ctaTitle(for: activePlan))
                             .font(DesignTokens.Typography.cardTitle)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
-                    .frame(height: 52)
+                    .frame(minHeight: 52)
                     .padding(.horizontal, DesignTokens.Spacing.md)
                     .background(.white, in: Capsule())
                     .contentShape(Capsule())
@@ -691,25 +706,29 @@ public struct ProPaywallView: View {
 
             if let plan = activeLoadedPlan {
                 Text("Renews at \(plan.headlinePrice)\(plan.periodSuffix) unless canceled at least 24 hours before renewal. Manage in App Store Settings.")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.68))
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("paywall.renewal_disclosure")
             } else {
                 Text("Auto-renews unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.")
-                    .font(.caption2)
-                    .foregroundStyle(.white.opacity(0.68))
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
                     .multilineTextAlignment(.center)
+                    .accessibilityIdentifier("paywall.renewal_disclosure")
             }
 
-            HStack(spacing: DesignTokens.Spacing.sm) {
+            let footerLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.sm))
+            footerLayout {
                 Button {
                     Task { await restorePurchases() }
                 } label: {
                     Text(isRestoring ? "Restoring…" : "Restore Purchases")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.white.opacity(0.76))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.78)
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(.white)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -718,7 +737,7 @@ public struct ProPaywallView: View {
                 .accessibilityIdentifier("paywall.restore_purchases")
 
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
-                    footerDotSeparator
+                    if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
                     Button {
                         guard let account = LiveServicesManager.productReadLease else { return }
                         offerCodeAccount = account
@@ -733,10 +752,9 @@ public struct ProPaywallView: View {
                         isPresentingOfferCodeSheet = true
                     } label: {
                         Text(isSyncingOfferCode ? "Redeeming…" : "Redeem Code")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -745,29 +763,27 @@ public struct ProPaywallView: View {
                     .accessibilityIdentifier("paywall_redeem_code_button")
                 }
 
-                footerDotSeparator
+                if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
 
                 if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
                     Link(destination: privacyURL) {
                         Text("Privacy")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                 }
 
-                footerDotSeparator
+                if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
 
                 if let termsURL = URL(string: "https://getreaderpod.app/terms") {
                     Link(destination: termsURL) {
                         Text("Terms")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.78)
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(.white)
+                            .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -805,7 +821,7 @@ public struct ProPaywallView: View {
         } label: {
             Text("Compare Free, Plus & Pro")
                 .font(DesignTokens.Typography.captionSemibold)
-                .foregroundStyle(.white.opacity(0.76))
+                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .frame(minHeight: 44)
                 .background(Color.white.opacity(0.08), in: Capsule())

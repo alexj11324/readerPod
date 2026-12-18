@@ -86,10 +86,6 @@ struct SubscriptionStatusView: View {
         isDarkCard ? .white : DesignTokens.Colors.textPrimary
     }
 
-    private var cardSecondaryText: Color {
-        isDarkCard ? .white.opacity(0.72) : DesignTokens.Colors.textSecondary
-    }
-
     private var planCardBackground: some View {
         ZStack(alignment: .top) {
             if isDarkCard {
@@ -282,7 +278,7 @@ struct SubscriptionStatusView: View {
                 } else if let statusBadgeTitle {
                     Text(statusBadgeTitle)
                         .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(DesignTokens.Colors.success)
+                        .foregroundStyle(cardPrimaryText)
                         .padding(.horizontal, DesignTokens.Spacing.sm)
                         .padding(.vertical, DesignTokens.Spacing.xs)
                         .background(
@@ -295,7 +291,7 @@ struct SubscriptionStatusView: View {
             if let billingSummaryCopy {
                 Text(billingSummaryCopy)
                     .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(cardSecondaryText)
+                    .foregroundStyle(cardPrimaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
 
@@ -350,7 +346,6 @@ struct SubscriptionStatusView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, DesignTokens.Spacing.xs)
-                .accessibilityLabel("Upgrade to Pro")
             }
         }
         .padding(DesignTokens.Spacing.lg)
