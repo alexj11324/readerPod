@@ -617,7 +617,7 @@ struct StoreKitPricingContractTests {
         #expect(src.contains("Queue, offline reader & highlights"))
         #expect(src.contains("Standard AI voices (unlimited)"))
         #expect(src.contains("REST API access"))
-        #expect(src.contains("Discover, Inbox & Following"))
+        #expect(src.contains("Discover, Feeds & Following"))
         #expect(src.contains("RSS & newsletter forwarding"))
         #expect(src.contains("Bilingual translation"))
         #expect(src.contains("Folio AI assistant"))
@@ -698,7 +698,7 @@ struct StoreKitPricingContractTests {
         )
         #expect(
             paywallSrc.contains(
-                #"PaywallComparisonRow(feature: "Discover, Inbox & Following", free: .unavailable, plus: .included, pro: .included)"#
+                #"PaywallComparisonRow(feature: "Discover, Feeds & Following", free: .unavailable, plus: .included, pro: .included)"#
             )
         )
         #expect(

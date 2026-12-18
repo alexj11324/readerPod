@@ -107,7 +107,7 @@ struct ImportLibraryView: View {
 
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     ImportStepCardHeader(number: "3", title: "Read right away in your library")
-                    Text("Articles, highlights, notes, PDFs, EPUBs, and OPML feed subscriptions are parsed locally and added directly to your Queue and Inbox.")
+                    Text("Articles, highlights, notes, PDFs, EPUBs, and OPML feed subscriptions are parsed locally and added directly to your Queue and Feeds.")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }

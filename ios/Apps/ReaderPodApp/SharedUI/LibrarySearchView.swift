@@ -718,7 +718,7 @@ private struct SearchResultRowView: View {
     private func locationLabel(for state: LibraryState) -> String {
         switch state {
         case .queue: return "Queue"
-        case .inbox: return "Inbox"
+        case .inbox: return "Feeds"
         case .archive: return "Archive"
         }
     }

@@ -3064,7 +3064,7 @@ public final class ReaderPodAppStore {
                 allowTitleUpdate: false
             )
             if inserted > 0 {
-                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Inbox from \(resolvedTitle)."
+                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Feeds from \(resolvedTitle)."
             }
             if let apiClient {
                 Task {
@@ -3322,7 +3322,7 @@ public final class ReaderPodAppStore {
                 allowTitleUpdate: allowTitleUpdate
             )
             if inserted > 0 {
-                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Inbox from \(parsed.feedTitle ?? fallbackTitle)."
+                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Feeds from \(parsed.feedTitle ?? fallbackTitle)."
             }
         } catch {
             let friendly = Self.friendlyFeedErrorMessage(for: error)

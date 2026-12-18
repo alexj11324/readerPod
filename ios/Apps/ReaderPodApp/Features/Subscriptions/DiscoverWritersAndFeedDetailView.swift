@@ -849,7 +849,7 @@ struct FeedDetailView: View {
                     } else if matchedItems.isEmpty && unifiedFeedError == nil {
                         VStack(spacing: 12) {
                             Text("No articles from \(target.title) in your library yet.").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                            Text("New posts from this feed will appear in your Inbox when they publish.").font(.subheadline).foregroundStyle(.secondary)
+                            Text("New posts from this feed will appear in your Feeds when they publish.").font(.subheadline).foregroundStyle(.secondary)
                         }
                         .multilineTextAlignment(.center)
                         .padding(.horizontal, 36)

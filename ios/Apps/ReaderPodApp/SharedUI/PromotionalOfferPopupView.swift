@@ -55,7 +55,7 @@ public struct PromotionalOfferPopupView: View {
         HighlightRow(
             id: "ai",
             icon: "text.alignleft",
-            title: "Folio AI, Discover & Inbox",
+            title: "Folio AI, Discover & Feeds",
             subtitle: "Cited Q&A, personalized picks, newsletters, and feeds."
         )
     ]

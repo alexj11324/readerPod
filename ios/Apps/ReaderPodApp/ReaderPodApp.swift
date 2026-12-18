@@ -1110,7 +1110,7 @@ private struct AdaptiveRootView: View {
             store.selectedPrimaryTab = .discover
             store.selectedSidebarDestination = .primary(.discover)
             store.selectedArticleID = isMarketingRegular ? "item-queue-3" : nil
-        case "inbox":
+        case "inbox", "feeds":
             store.selectedPrimaryTab = .inbox
             store.selectedSidebarDestination = .primary(.inbox)
             store.selectedArticleID = isMarketingRegular ? "item-inbox-1" : nil
@@ -1143,6 +1143,55 @@ private struct AdaptiveRootView: View {
                 onExplorePro: { store.isPresentingProPaywall = true },
                 onImportFile: { url in try await store.importSelectedFile(at: url) }
             )
+            .id(screen)
+        case "onboarding_signin":
+            OnboardingView(
+                initialStep: .signIn,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
+        case "onboarding_email":
+            OnboardingView(
+                initialStep: .email,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
+        case "onboarding_otp":
+            OnboardingView(
+                initialStep: .otp,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
+        case "onboarding_topics":
+            OnboardingView(
+                initialStep: .pickTopics,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
+        case "onboarding_share":
+            OnboardingView(
+                initialStep: .saveFromAnyApp,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
+        case "onboarding_notifications":
+            OnboardingView(
+                initialStep: .notifications,
+                onContinue: { store.completeOnboarding() },
+                onExplorePro: { store.isPresentingProPaywall = true },
+                onImportFile: { url in try await store.importSelectedFile(at: url) }
+            )
+            .id(screen)
         case "marketing_pro":
             Color.clear
                 .onAppear {
@@ -1176,7 +1225,7 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 DiscoverView(store: store)
             }
-        case "queue", "discover", "inbox", "search", "profile":
+        case "queue", "discover", "inbox", "feeds", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
@@ -1693,7 +1742,7 @@ private struct ReaderPodCommands: Commands {
             .keyboardShortcut("1", modifiers: .command)
             .disabled(commandsDisabled)
 
-            Button("Inbox") {
+            Button("Feeds") {
                 dismissModals()
                 store.selectedPrimaryTab = .inbox
                 store.selectedSidebarDestination = .primary(.inbox)

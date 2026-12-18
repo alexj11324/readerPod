@@ -161,7 +161,7 @@ public struct SubscriptionsView: View {
                     ContentUnavailableView {
                         Label("Not Following Anything Yet", systemImage: "dot.radiowaves.up.forward")
                     } description: {
-                        Text("Follow writers, newsletters, or RSS feeds to receive new posts in your Inbox.")
+                        Text("Follow writers, newsletters, or RSS feeds to receive new posts in your Feeds.")
                     } actions: {
                         primaryCapsuleButton("Add Sources") {
                             store.sourceAddCoordinator.presentAddSources(
@@ -309,7 +309,7 @@ public struct SubscriptionsView: View {
                 pendingUnfollowSubscription = nil
             }
         } message: {
-            Text("New issues from this source will stop appearing in your Inbox.")
+            Text("New issues from this source will stop appearing in your Feeds.")
         }
         .toolbar {
             if store.hasProAccess {
