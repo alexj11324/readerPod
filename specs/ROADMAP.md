@@ -1,6 +1,6 @@
 # ReaderPod Specification Roadmap (Issue #1 Breakdown)
 
-This roadmap decomposes [Issue #1](https://github.com/alexj11324/readerPod/issues/1) (Matter-first personal reading & knowledge library — Layer 1: Discover, Feeds, and Queue & personal library; Layer 2 in-reader superpowers: cross-language reading, Original & Translated AI TTS, and Folio) into **7 independently verifiable feature specifications**.
+This roadmap decomposes [Issue #1](https://github.com/alexj11324/readerPod/issues/1) (ReaderPod’s personal library, article discovery, subscriptions, search, translation, narration, and Folio) into **7 independently verifiable feature specifications**.
 
 All specs inherit the [ReaderPod Constitution](../.specify/memory/constitution.md) and [Architecture Governance](../docs/architecture/governance.md). Launch acceptance covers **native iOS & iPadOS** and the **Cloudflare-first Django/PostgreSQL backend**; macOS is deferred to a separate post-MVP spec.
 
@@ -12,8 +12,8 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
    ├──► 001-article-import-and-library (P0) ──┐
    │                                          ├──► 003-cross-language-reading (P0)
    ├──► 002-discover-and-cold-start (P0) ─────┤         │
-   │         (includes Matter competitive     │         ▼
-   │          research artifact)              └──► 004-native-reader-audio-and-locator (P0)
+   │         (includes discovery research)    │         ▼
+   │                                          └──► 004-native-reader-audio-and-locator (P0)
    │                                                    │
    │                                                    ├──► 005-ai-co-reader (P0)
    │                                                    └──► 006-ios-ipados-sync-and-data-portability (P0)
@@ -47,9 +47,9 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
 ### `002-discover-and-cold-start` — Global Content Discovery, Cold Start & Explainable Ranking
 - **Priority**: P0
 - **Status**: Planned
-- **Dependencies**: `001-article-import-and-library` (canonical article & extraction pipeline), Matter Competitive Research artifact
+- **Dependencies**: `001-article-import-and-library` (canonical article & extraction pipeline), [information architecture and identity rules](../docs/architecture/readerpod-ia-and-sitemap.md)
 - **Core User Stories**:
-  1. Complete evidence-backed competitive analysis of Matter (real client, official site, release notes) separating direct observation, official disclosure, and inference.
+  1. Document discovery behavior using observed interactions, official product documentation, and release notes. Label any inferences.
   2. Browse Discover sections: Today's Picks, For You, Because You Read X, Recent Trending, New from Followed Authors, and Long-form Classics (horizontal carousels + vertical feed) on iPhone and iPad.
   3. Zero-user cold start ingestion from compliant RSS, independent author/media public feeds, Hacker News API, public editorial picks, and permitted popularity signals — with source directory, incremental crawling, deduplication, language detection, categorization, quality filtering, dead-link checks, and manual curation.
   4. Privacy-respecting platform trending aggregation (unique-user valid read, completion, favorite, highlight, share, valid listen) with time decay, dedup, and bot/anomaly filtering — explicitly displaying external trending or editorial picks when internal signal volume is insufficient (never fabricating ranks).
@@ -88,7 +88,7 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
 - **Status**: Planned
 - **Dependencies**: `001-article-import-and-library`, `003-cross-language-reading`
 - **Core User Stories**:
-  1. Matter-style native SwiftUI long-form reader on iPhone and iPad: typography (font, size, line spacing), themes, Dark Mode, Dynamic Type, VoiceOver, Reduce Motion, reading progress, text selection, highlights, notes, bookmarks, and offline cache.
+  1. Native SwiftUI long-form reader on iPhone and iPad: typography (font, size, line spacing), themes, Dark Mode, Dynamic Type, VoiceOver, Reduce Motion, reading progress, text selection, highlights, notes, bookmarks, and offline cache.
   2. Independent **Original TTS** and **Translated TTS** toggle (e.g., listen to an English article directly in Mandarin Chinese) with language detection, voice selection, playback speed, playback queue, resume from last position, background playback, iOS/iPadOS system media controls (`MPNowPlayingInfoCenter`), and synchronized text-audio `locator_id` highlighting.
   3. On-demand segmented audio synthesis, streaming/chunked playback, authorized R2 caching, user cancellation & retry, and per-article cost/quota telemetry (STT/TTS/translation evaluated independently; never assume Google GenAI App Builder credits apply).
 - **Explicit Non-Goals**: EPUB dynamic pagination or page-curl animation (deferred to `007`); AI dual-host podcast generation (deferred to `007`).

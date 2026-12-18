@@ -16,7 +16,7 @@
 
 As a reader subscribed to independent email newsletters (Substack, Beehiiv, Stratechery, Ghost, etc.), I want a dedicated ReaderPod forwarding email address — and an optional Gmail OAuth newsletter sync — so that my newsletters arrive cleanly in my `Inbox` alongside RSS feeds, stripped of tracking pixels and email clutter, without exposing my private subscriptions to other users.
 
-**Why this priority**: Email newsletters are one of the highest-volume long-form reading sources for Matter-style readers, and Cloudflare Email Routing + Sending (ADR 0004) enables a zero-AWS, low-cost inbound pipeline.
+**Why this priority**: Readers can collect newsletters alongside saved articles. Cloudflare Email Routing and Sending (ADR 0004) provide a low-cost inbound pipeline without AWS.
 
 **Independent Test**: Provision a per-user forwarding address (`<alias>@mail.readerpod.example`), send a real HTML newsletter (and a newsletter confirmation email), verify SPF/DKIM checks, tracking-pixel stripping, canonical `ContentBlock` extraction, and delivery to `Inbox` in Zone C; test sender blocking and address rotation; separately connect a test Gmail account with minimal `gmail.readonly` scope for selected senders, verify incremental sync, then revoke Gmail OAuth and confirm graceful non-destructive disconnection and token purge.
 
@@ -65,7 +65,7 @@ As a reader reviewing research papers, whitepapers, and reports in PDF format, I
 
 As a reader building a personal knowledge base, I want to export my highlights, notes, and articles to Obsidian, Readwise, and shareable quote cards — prioritized by user demand — with idempotent incremental syncing and clean credential revocation.
 
-**Why this priority**: Matter's strongest retention loop for power readers is seamless export of highlights and notes into their PKM tools (Obsidian and Readwise) alongside social quote sharing.
+**Why this priority**: Readers can reuse their highlights and notes in Obsidian and Readwise and share individual passages as quote cards.
 
 **Independent Test**: Generate Obsidian Markdown files with YAML frontmatter and `locator_id` deep links, use the Readwise emulator to verify highlight sync and idempotency, and verify native quote card sharing independently. Verify retired Notion and Kindle route denials using synthetic requests; they must not dispatch to a provider.
 

@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-// MARK: - Matter Surface Palette & Shared Overflow Menu (Figma 30:2320, 30:864, 30:1200)
+// MARK: - Queue palette and overflow menu (Figma 30:2320, 30:864, 30:1200)
 
 public enum ReaderPodPalette {
     /// Soft #F3F3F5 editorial canvas in Light Mode, native system grouped dark background in Dark Mode.
@@ -15,7 +15,7 @@ public enum ReaderPodPalette {
     }
 }
 
-public struct MatterOverflowMenu: View {
+public struct QueueOverflowMenu: View {
     @Bindable var store: ReaderPodAppStore
     @Binding var filter: LibraryFilterCriteria
     @Binding var sort: LibrarySortOption
@@ -215,7 +215,7 @@ public struct MatterOverflowMenu: View {
     }
 }
 
-// MARK: - Editorial Publication Monogram & Matter-Style Row (Figma 9:222, 30:1807, 30:1882)
+// MARK: - Publication monogram and article row (Figma 9:222, 30:1807, 30:1882)
 
 public struct PublicationMonogramView: View {
     public let item: LibraryItemViewModel

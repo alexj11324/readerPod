@@ -26,7 +26,7 @@ Related Issue: `#`
 
 ## Constitution & Quality Gates
 
-- [ ] Aligned with `.specify/memory/constitution.md` (Matter-first, native iOS/iPadOS only, Cloudflare-first / zero AWS, three-zone privacy isolation).
+- [ ] Aligned with `.specify/memory/constitution.md` (personal reading library, native iOS/iPadOS only, Cloudflare-first / zero AWS, three-zone privacy isolation).
 - [ ] Unverified technical candidates are NOT hardcoded as final decisions without ADR + spike evidence.
 - [ ] Requirements changed? `spec.md` and acceptance criteria were updated BEFORE plan/code.
 - [ ] **Native-First / OSS-Second (Gate C)**: Checked Apple iOS 18+ public APIs first, then mature permissive OSS (zero unapproved GPL/AGPL/LGPL); any new custom parser/UI primitive/dependency records gap, license, security, owner & expiry in `docs/governance/native-first-oss-inventory.md` / ADR.

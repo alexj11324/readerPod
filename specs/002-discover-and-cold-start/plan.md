@@ -49,7 +49,7 @@ Apply the [FR-014 source policy](spec.md#issue-12-acceptance-for-substack-rss) p
 
 | Principle | Status | Evidence / Alignment |
 | :--- | :--- | :--- |
-| **I. Matter-First, Discover IA & Native Apple** | PASS | Adopts 2026-12-07 Section-based Editorial Layout (outer vertical scroll + horizontal carousels for all 6 sections), visual restraint, strict 4-tab IA (`Discover`/`Inbox`/`Queue`/`Search`), and SwiftUI-first snapping APIs. |
+| **I. Personal Library, Discover IA & Native Apple** | PASS | Adopts 2026-12-07 Section-based Editorial Layout (outer vertical scroll + horizontal carousels for all 6 sections), visual restraint, strict 4-tab IA (`Discover`/`Inbox`/`Queue`/`Search`), and SwiftUI-first snapping APIs. |
 | **II. iOS/iPadOS Scope & Shared Semantics** | PASS | Single shared Swift package (`ReaderPodCore`) + dedicated iPhone and iPad Discover presentation layers; no cross-platform frameworks or unplanned platform abstractions. |
 | **III. Stable Locator, Cross-Lang & Transcript Integrity** | PASS | Discover cards reference canonical `article_id` and `detected_language`, ready for `003` translated titles/summaries and one-tap original reveal without altering locator semantics. |
 | **IV. Privacy, Copyright, Security & Tenant Isolation** | PASS | Strict Zone A public-only catalog (`visibility_zone = 'public'`, `access_state = 'public_full'`); Zone B user preferences/feedback isolated per `user_id`; zero paywalled/private leakage; SSRF guards reused from `001`. |

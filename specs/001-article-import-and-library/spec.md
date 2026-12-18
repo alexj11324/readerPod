@@ -49,7 +49,7 @@ As a reader consuming knowledge across social threads, Chinese long-form essays,
 
 ### User Story 3 - Unified Feeds, Queue, Archive, Triage & Search (Priority: P2)
 
-As a reader managing dozens of saved items and subscriptions, I want a calm, Matter-style vertical reading experience separated into **`Feeds`** (unified subscription stream for RSS feeds, newsletters, and followed writers — backed by backward-compatible wire state `inbox`, with integrated subscription/source management), **`Queue`** (saved reading list for articles, PDFs, posts, videos, and podcasts — wire state `queue`), and **`Archive`** (finished/dismissed items — wire state `archive`, alongside `Notebook` for highlights & notes), with drag-to-reorder, pinning, filtering, bulk actions, undo, favorites, tags, reading progress, and native standalone **`Search`** tailored for both iPhone and iPad.
+As a reader managing dozens of saved items and subscriptions, I want a clean, vertically scrolling reading list separated into **`Feeds`** (unified subscription stream for RSS feeds, newsletters, and followed writers — backed by backward-compatible wire state `inbox`, with integrated subscription/source management), **`Queue`** (saved reading list for articles, PDFs, posts, videos, and podcasts — wire state `queue`), and **`Archive`** (finished/dismissed items — wire state `archive`, alongside `Notebook` for highlights & notes), with drag-to-reorder, pinning, filtering, bulk actions, undo, favorites, tags, reading progress, and native standalone **`Search`** tailored for both iPhone and iPad.
 
 **Why this priority**: Separating the live subscription stream (`Feeds`) from the personal reading list (`Queue`) and finished reads (`Archive`) keeps reading calm and actionable while preserving the canonical `inbox` -> `queue` -> `archive` backend/wire state machine required by Discover, Translation, Audio, Folio, and Sync.
 
@@ -94,7 +94,7 @@ As a reader following independent writers and publications, I want to subscribe 
 ### Session 2026-12-06 (`/speckit-clarify` Walkthrough)
 
 - **Q1: Where do manually saved URLs land vs. RSS subscription items?**
-  - **Resolved**: Manually saved URLs (paste or Share Extension) land in `Queue`; newly fetched RSS/author subscription items land in `Inbox` for triage (matching Matter's mental model). *(User-facing Tab 2 subsequently renamed from `Inbox` to `Feeds` while keeping `Queue` unchanged and keeping backend/wire `inbox`/`queue`/`archive` states backward-compatible per Session 2026-12-17 Q6 below.)*
+  - **Resolved**: Manually saved URLs (paste or Share Extension) land in `Queue`; newly fetched RSS/author subscription items land in `Inbox` for triage. *(User-facing Tab 2 subsequently renamed from `Inbox` to `Feeds` while keeping `Queue` unchanged and keeping backend/wire `inbox`/`queue`/`archive` states backward-compatible per Session 2026-12-17 Q6 below.)*
 - **Q2: How are private/paywalled articles isolated from public discovery articles?**
   - **Resolved**: Strictly enforced via Constitution Three-Zone Separation: Zone A (public catalog metadata), Zone B (user private library state), Zone C (authorized full text/transcripts/derivatives scoped per user when private/paywalled, never exposed to Zone A).
 - **Q3: What happens when a user unsubscribes from an RSS feed?**

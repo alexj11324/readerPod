@@ -1187,7 +1187,7 @@ public enum OPMLParser {
     }
 }
 
-// MARK: - JSON Bookmark & Highlight Export Parser (Matter / Pocket / Instapaper / Omnivore / Readwise)
+// MARK: - JSON bookmark and highlight import
 
 public enum JSONBookmarkParser {
     private struct AggregatedJSONGroup {

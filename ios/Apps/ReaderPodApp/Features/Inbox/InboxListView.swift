@@ -3,7 +3,7 @@ import ReaderPodCore
 import SwiftUI
 import UIKit
 
-/// Calm, Matter-style vertical Inbox for newly fetched subscriptions, newsletters, and followed writers.
+/// Feeds lists new articles from subscriptions, newsletters, and followed writers.
 /// Matches Figma 04A (`28:306`): bold 20pt section headers (`Today`, `Yesterday`, `This week`, `Earlier`),
 /// relative age metadata (`18h ago`, `3d ago`), dismissible Gmail sync complete banner,
 /// `+` popover (`Add Newsletters > Connect Gmail / Via Forwarding`, `Add Feeds`),

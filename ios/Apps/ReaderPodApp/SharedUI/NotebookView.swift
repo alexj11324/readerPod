@@ -4,7 +4,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter / Figma `03D · Notebook` screen:
+/// Notebook (Figma `03D`):
 /// Preserves `NotebookView(store:usesSplitDetailSelection:onJumpCompleted:)` while rendering
 /// Figma's exact Notebook visual layout:
 /// - Centered `Notebook` title + article title subtitle + top-right circular `...` button

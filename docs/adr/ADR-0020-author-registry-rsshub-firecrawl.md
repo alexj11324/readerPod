@@ -20,7 +20,7 @@ To fix all four failure modes structurally, we adopt **Option B: Two-Layer Acqui
 
 ## Constitution & Constraint Check
 
-- **Matter-First & Native iOS/iPadOS Scope**: Yes. Delivers Frame-0 author portraits on Discover cards and Reader headers plus sub-100ms Author Detail loads in native Swift/SwiftUI (`DesignTokens`, zero Liquid Glass on content cards per `AGENTS.md` §7 D8).
+- **Native iOS/iPadOS Scope**: Yes. Delivers Frame-0 author portraits on Discover cards and Reader headers plus sub-100ms Author Detail loads in native Swift/SwiftUI (`DesignTokens`, zero Liquid Glass on content cards per `AGENTS.md` §7 D8).
 - **Cloudflare-First / Zero-AWS Policy**: Yes. Runs entirely on Cloudflare Workers, Cloudflare R2 (Registry index + Avatar Mirror/CDN), Cloudflare Queues (`IMPORT_QUEUE`), Cloudflare AI Gateway (optional TypeSafe Jev disambiguation), and Django Ninja + PlanetScale PostgreSQL. Zero AWS services.
 - **Three-Zone Privacy & Copyright Isolation**: Yes. Stores strictly Zone A public author/publisher metadata and license-verified portraits (`first_party`, `cc0`, `public_domain`, `cc_by`, `cc_by_sa`); never scrapes paywalled bodies or leaks Zone B/C user data.
 - **D9 Signal-Driven & Zero Hardcoded Editorial Lists**: Yes. Multi-author vs. personal-site classification uses dynamic web/schema/feed signals — zero hardcoded newspaper/magazine domain whitelists or per-site HTML scrapers.

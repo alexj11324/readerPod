@@ -5,7 +5,7 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Matter-style native long-form Reader (Figma `03A`–`03E`):
+/// Native long-form reader (Figma `03A`–`03E`):
 /// - Top-left circular `<` Liquid Glass Back button
 /// - Top-right Liquid Glass pill (`▶` Listen | `↑` Share | `🔖` Bookmark | `•••` More)
 /// - Sans-serif bold title + clickable author avatar/byline (`AuthorDetailView`) + hero editorial art
