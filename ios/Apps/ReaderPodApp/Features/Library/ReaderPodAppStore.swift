@@ -531,10 +531,6 @@ public final class ReaderPodAppStore {
         complimentaryTrial.switchAccount(to: lease)
         reconcilePrivateDocuments(with: lease)
         if signedIn {
-            if let email = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !email.isEmpty {
-                UserDefaults.standard.set(email, forKey: "readerpod.account.email")
-            }
             let defaults = UserDefaults.standard
             let cachedOwner = defaults.string(forKey: Self.forwardingAliasOwnerDefaultsKey)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -550,7 +546,6 @@ public final class ReaderPodAppStore {
                 newsletterForwardingAddress = Self.loadOrCreateForwardingAddress()
             }
         } else {
-            UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
             newsletterForwardingAddress = ""
         }
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil

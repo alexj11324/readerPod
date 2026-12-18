@@ -26,19 +26,16 @@ public struct ProfileSheetView: View {
         var id: String { rawValue }
     }
 
-    @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
     @State private var isAnalyticsEnabled: Bool = LiveServicesManager.isTelemetryEnabled
 
     public init(store: ReaderPodAppStore) { self.store = store }
 
     private var displayedEmail: String {
-        guard store.isAuthenticated && LiveServicesManager.isSignedIn else { return "Not signed in" }
-        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
-            return liveEmail
-        }
-        let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Signed in" : stored
+        AccountIdentityPresentation.label(
+            isSignedIn: store.isAuthenticated && LiveServicesManager.isSignedIn,
+            primaryEmail: LiveServicesManager.currentUserEmail
+        )
     }
 
     private var todayReadMinutes: Int {
@@ -100,7 +97,7 @@ public struct ProfileSheetView: View {
                 // Section 1: Account & Subscription
                 Section {
                     NavigationLink {
-                        AccountSettingsView(store: store, userEmail: $userEmail) { dismiss() }
+                        AccountSettingsView(store: store) { dismiss() }
                     } label: {
                         ProfileSettingsRow(icon: "person.circle", title: "Account", subtitle: displayedEmail)
                     }
@@ -249,10 +246,6 @@ public struct ProfileSheetView: View {
             .onAppear {
                 store.reconcileAuthenticationState()
                 isAnalyticsEnabled = LiveServicesManager.isTelemetryEnabled
-                if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !liveEmail.isEmpty, userEmail != liveEmail {
-                    userEmail = liveEmail
-                }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.presentSignIn"))) { note in
                 let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
@@ -275,8 +268,6 @@ public struct ProfileSheetView: View {
                 case .signIn, .reauthenticate:
                     SignInSheet(store: store, reauthenticate: sheet == .reauthenticate) {
                         activeNestedSheet = nil
-                        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !liveEmail.isEmpty { userEmail = liveEmail }
                     }
                 }
             }
@@ -489,6 +480,20 @@ struct SettingsActionRow: View {
 
 // MARK: - 06A · Account Settings (`34:2050`–`34:2561`)
 
+enum AccountIdentityPresentation {
+    static func label(isSignedIn: Bool, primaryEmail: String?) -> String {
+        guard isSignedIn else { return "Not signed in" }
+        guard let email = primaryEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
+            return "Signed in"
+        }
+        return email
+    }
+
+    static func hasLinkedAppleAccount(verifiedStrategies: [String]) -> Bool {
+        verifiedStrategies.contains { OAuthProvider(strategy: $0) == .apple }
+    }
+}
+
 struct AccountSettingsView: View {
     private enum AccountRetryTarget: Equatable { case requestEmailChange(String), verifyEmail, deleteAccount }
     private enum AccountInfoAlert: Identifiable {
@@ -524,12 +529,12 @@ struct AccountSettingsView: View {
 
         var id: String { rawValue }
         var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
-        func message(isSignedInWithApple: Bool) -> String {
+        func message(hasLinkedAppleAccount: Bool) -> String {
             switch self {
             case .signOut:
                 "You can sign back in anytime to access your library and highlights."
             case .deleteAccount:
-                if isSignedInWithApple {
+                if hasLinkedAppleAccount {
                     "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone."
                 } else {
                     "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
@@ -539,7 +544,6 @@ struct AccountSettingsView: View {
     }
 
     @Bindable var store: ReaderPodAppStore
-    @Binding var userEmail: String
     let onAccountClosed: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -569,48 +573,28 @@ struct AccountSettingsView: View {
 
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
     private var isDataExportEnabled: Bool { LiveServicesManager.isFeatureEnabled(.dataExportEnabled) }
-    private var isSignedInWithApple: Bool { authProviderCaption == "Signed in with Apple" }
+    private var hasLinkedAppleAccount: Bool {
+        guard isSignedIn, let user = Clerk.shared.user else { return false }
+        return AccountIdentityPresentation.hasLinkedAppleAccount(
+            verifiedStrategies: user.verifiedExternalAccounts.map(\.provider)
+        )
+    }
 
     private var deleteAccountFooterText: String {
         let base = "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription."
-        guard isSignedInWithApple else { return base }
+        guard hasLinkedAppleAccount else { return base }
         return "\(base) To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple."
     }
 
     private var displayedEmail: String {
-        guard isSignedIn else { return "Not signed in" }
-        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
-            return liveEmail
-        }
-        let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Signed in" : stored
-    }
-
-    private var authProviderCaption: String? {
-        guard isSignedIn else { return nil }
-        guard LiveServicesManager.currentUserID != nil, let user = Clerk.shared.user else {
-            return nil
-        }
-        let accounts = user.verifiedExternalAccounts.isEmpty
-            ? user.externalAccounts
-            : user.verifiedExternalAccounts
-        let providers = accounts.map { $0.provider.lowercased() }
-        if providers.contains(where: { $0.contains("apple") }) {
-            return "Signed in with Apple"
-        }
-        if providers.contains(where: { $0.contains("google") }) {
-            return "Signed in with Google"
-        }
-        if user.primaryEmailAddress != nil || !user.emailAddresses.isEmpty {
-            return "Signed in with Email"
-        }
-        return nil
+        AccountIdentityPresentation.label(isSignedIn: isSignedIn, primaryEmail: LiveServicesManager.currentUserEmail)
     }
 
     private var monogramInitials: String? {
-        guard isSignedIn else { return nil }
-        let localPart = displayedEmail.split(separator: "@").first.map(String.init) ?? displayedEmail
-        let tokens = localPart
+        guard isSignedIn,
+              let email = LiveServicesManager.currentUserEmail,
+              let localPart = email.split(separator: "@").first else { return nil }
+        let tokens = String(localPart)
             .components(separatedBy: CharacterSet.alphanumerics.inverted)
             .filter { !$0.isEmpty }
         if tokens.count >= 2,
@@ -741,7 +725,7 @@ struct AccountSettingsView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: { confirmation in
-            Text(confirmation.message(isSignedInWithApple: isSignedInWithApple))
+            Text(confirmation.message(hasLinkedAppleAccount: hasLinkedAppleAccount))
         }
         .alert(
             activeInfoAlert?.title ?? "",
@@ -843,20 +827,11 @@ struct AccountSettingsView: View {
             .frame(width: 64, height: 64)
             .accessibilityHidden(true)
 
-            VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(displayedEmail)
-                    .font(DesignTokens.Typography.cardTitle)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(2)
-
-                if let authProviderCaption {
-                    Text(authProviderCaption)
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .multilineTextAlignment(.center)
-                }
-            }
+            Text(displayedEmail)
+                .font(DesignTokens.Typography.cardTitle)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, DesignTokens.Spacing.sm)
@@ -928,7 +903,7 @@ struct AccountSettingsView: View {
             defer { isVerifyingEmailCode = false }
             do {
                 try await LiveServicesManager.verifyEmailChange(code: code, emailAddress: target)
-                userEmail = pendingEmailTarget; pendingEmailAddress = nil; emailVerificationCode = ""
+                pendingEmailAddress = nil; emailVerificationCode = ""
                 await waitForAlertTransitionIfNeeded(since: startedAt)
                 activeInfoAlert = .message(title: "Email Verified", message: "Your email has been updated to \(pendingEmailTarget).")
             } catch {
@@ -948,7 +923,6 @@ struct AccountSettingsView: View {
             do {
                 let deletedAccount = try await LiveServicesManager.deleteCurrentAccount()
                 guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == deletedAccount else { return }
-                userEmail = ""
                 await store.signOut()
                 guard LiveServicesManager.currentUserID == nil || LiveServicesManager.currentUserID == deletedAccount else { return }
                 store.deleteAccountAndWipeLocalData()
