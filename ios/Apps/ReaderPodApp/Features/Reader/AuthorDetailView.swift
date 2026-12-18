@@ -506,6 +506,7 @@ public struct AuthorDetailView: View {
                     Text(displayAuthorName)
                         .font(.largeTitle.weight(.bold))
                         .accessibilityAddTraits(.isHeader)
+                        .accessibilityIdentifier("author.header.name")
                         .fixedSize(horizontal: false, vertical: true)
 
                     if !cachedPrimaryDomain.isEmpty {
