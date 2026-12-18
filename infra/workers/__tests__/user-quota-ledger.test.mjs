@@ -210,7 +210,7 @@ it("keeps the admitted owner for cold Nova synthesis, preview and quota status (
   // Rollback receipts are not cached without environment provenance. Every read must still use the admitted owner.
   assert.deepEqual([...new Set(lookups)], Object.values(ids));
   assert.equal(synthCalls, 4, "only entitled, within-allowance calls get to synthesis");
-  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+  assert.ok([...stores.keys()].every(key => key.startsWith("user:") || key.startsWith("sandbox:user:")));
 });
 
 it("uses one read-only V2 membership for Nova, preview and quota after trial upgrades (#547)", async (t) => {
@@ -311,6 +311,13 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   // A scoped cached receipt neither crosses the purchase environment nor survives its deadline.
   const sandbox = { ...env, REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: "sandbox" };
   assert.equal((await (await send(subject, quota, undefined, sandbox)).json()).effective_tier, "trial");
+  const sandboxStore = stores.get("sandbox:user:" + subject).store;
+  assert.notEqual(sandboxStore, store);
+  assert.notEqual(sandboxStore.trial, store.trial);
+  // Simulate a previous whole week of testing. Neither its trial nor its spend moves to production.
+  sandboxStore.trial.expiresAtMs = Date.now() - 1;
+  assert.equal((await (await send(subject, quota, undefined, sandbox)).json()).effective_tier, "free");
+  assert.deepEqual(store.trial, priorTrial);
   store.cachedTier.expiresAtMs = Date.now() - 1;
   store.trial.expiresAtMs = Date.now() - 1;
   revoked = true;
@@ -344,7 +351,7 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   assert.equal(shownTrial.paid_tier, null);
   assert.equal(shownTrial.trial_active, true);
   assert.equal(shownTrial.frontier_tts_allowed, true);
-  assert.ok([...stores.keys()].every(key => key.startsWith("user:")));
+  assert.ok([...stores.keys()].every(key => key.startsWith("user:") || key.startsWith("sandbox:user:")));
   const missing = await send(unknown, synth, nova);
   assert.equal(missing.status, 503);
   assert.equal((await missing.json()).code, "MEMBERSHIP_UNAVAILABLE");
@@ -353,6 +360,13 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   assert.equal(stores.get("user:" + unknown).store.reservations.size, 0);
   assert.equal(audioCalls, 4);
 
+  for (const cutover of [undefined, "true"]) {
+    const missingLedger = await send(subject, quota, undefined, {
+      ...env, USER_QUOTA_LEDGER: undefined, REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: cutover,
+    });
+    assert.equal(missingLedger.status, 503);
+    assert.equal((await missingLedger.json()).code, "MEMBERSHIP_UNAVAILABLE");
+  }
   const countBeforeMissingBinding = providerCalls;
   assert.equal((await send(unknown, synth, nova, { ...env, REVENUECAT_DJANGO_READ_ONLY_API_KEY: undefined })).status, 503);
   assert.equal(providerCalls, countBeforeMissingBinding);
