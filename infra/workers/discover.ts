@@ -63,7 +63,7 @@ import {
   type DiscoverRequestProofCache,
   type ReadingFilter,
 } from "./public-reading";
-import { type WebExtractResponse, isBlocklistedDomain } from "./extract";
+import { type WebExtractResponse, countEffectiveWords, isBlocklistedDomain } from "./extract";
 import {
   DISCOVER_CATALOG_R2_KEY,
   prepareDiscoverMetadataTasks,
@@ -3216,7 +3216,7 @@ export function parseApplePodcastsTopEpisodesJson(
       cover_image_url: artwork,
       detected_language: "en",
       topics,
-      reading_time_minutes: source.typicalReadMinutes,
+      reading_time_minutes: 0,
       word_count: 0,
       published_at: parseIsoDate(ep.releaseDate || ""),
       discovered_at: nowIso,
@@ -3497,17 +3497,9 @@ function feedArticles(
       continue;
     }
 
-    const wordsInFeed = primaryText ? primaryText.split(/\s+/).filter(Boolean).length : 0;
-    const hasFullContentBody = contentText.length >= 120 && contentText.length > usableDesc.length;
-    const readingTimeMinutes =
-      wordsInFeed >= 220
-        ? Math.max(2, Math.min(45, Math.round(wordsInFeed / 225)))
-        : hasFullContentBody && wordsInFeed >= 20
-          ? Math.max(1, Math.round(wordsInFeed / 225))
-          : source.typicalReadMinutes;
     // The source's usual duration and the aggregator's synopsis are not a count of the target article.
     const wordCount = entry.has_full_content && !source.isLinkAggregator && !usedCuratedUnwrap
-      ? contentText.trim().split(/\s+/).filter(Boolean).length : 0;
+      ? countEffectiveWords([{ block_type: "paragraph", plain_text: contentText }]) : 0;
 
     const authorName =
       techmemeAuthor ||
@@ -3551,7 +3543,7 @@ function feedArticles(
       cover_image_url: coverImageUrl,
       detected_language: "en",
       topics,
-      reading_time_minutes: readingTimeMinutes,
+      reading_time_minutes: wordCount > 0 ? Math.max(1, Math.ceil(wordCount / 225)) : 0,
       word_count: wordCount,
       published_at: usedCuratedUnwrap ? null : entry.published_at,
       curation_at: usedCuratedUnwrap ? entry.published_at : null,
@@ -3655,7 +3647,7 @@ export function parseXWorkMindRankingsHtml(
       cover_image_url: coverImageUrl,
       detected_language: "en",
       topics: [...source.topics],
-      reading_time_minutes: source.typicalReadMinutes,
+      reading_time_minutes: 0,
       word_count: 0,
       published_at: null,
       discovered_at: nowIso,
@@ -3790,7 +3782,7 @@ function buildCuratedLinkItem(
     cover_image_url: null,
     detected_language: "en",
     topics: [...source.topics],
-    reading_time_minutes: source.typicalReadMinutes,
+    reading_time_minutes: 0,
     word_count: 0,
     // HN's `time`/`created_at_i` is the submission/observation time, not the linked article's
     // original publication date. Keep it as curation evidence and let #9 metadata completion fill

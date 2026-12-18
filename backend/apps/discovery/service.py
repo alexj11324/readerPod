@@ -186,7 +186,7 @@ def _upsert_public_catalog_item(
     norm_topics = normalize_topics(
         topics if topics is not None else (source.default_topics if source else [])
     )
-    reading_minutes = max(1, round(word_count / READING_WPM)) if word_count else 5
+    reading_minutes = math.ceil(word_count / READING_WPM) if word_count else 0
     clean_summary = re.sub(r"<[^>]+>", " ", summary or "")
     clean_summary = re.sub(r"\s+", " ", clean_summary).strip()[:320]
 
@@ -1160,7 +1160,7 @@ def _serialize_card(
         "cover_image_url": item.cover_image_url,
         "detected_language": item.detected_language,
         "topics": list(item.topics or []),
-        "reading_time_minutes": max(1, item.reading_time_minutes),
+        "reading_time_minutes": item.reading_time_minutes,
         "published_at": item.published_at,
         "content_kind": item.content_kind,
         "audio_enclosure_url": item.audio_enclosure_url or None,

@@ -37,6 +37,7 @@ from apps.extraction.security import (
     canonicalize_url,
     detect_source_type,
 )
+from apps.ingestion.service import count_visible_prose_words, extract_visible_entry_text
 from apps.library.models import CanonicalArticle
 
 MAX_FEED_TIMEOUT_SECONDS = 8.0
@@ -239,15 +240,6 @@ def _extract_entry_cover_image(entry: Any) -> str | None:
             if href.startswith(("http://", "https://")) and mime.startswith("image/"):
                 return href
     return None
-
-
-def _extract_entry_body_text(entry: Any) -> str:
-    content_list = entry.get("content")
-    if isinstance(content_list, list) and content_list:
-        first = content_list[0]
-        if isinstance(first, dict) and first.get("value"):
-            return _strip_html(str(first["value"]))
-    return ""
 
 
 def default_fetch_feed(url: str, timeout: float = MAX_FEED_TIMEOUT_SECONDS) -> str:
@@ -529,10 +521,10 @@ def ingest_curated_feed(
             continue
 
         entry_domain = normalize_domain(urlsplit(canonical_url).hostname or curated.domain)
-        body_text = _extract_entry_body_text(entry)
-        clean_summary = (body_text or _strip_html(str(entry.get("summary") or entry.get("description") or "")))[:320]
-        words = len(body_text.split())
-        reading_minutes = max(1, round(words / READING_WPM)) if words else 0
+        visible_text, has_full_content, _ = extract_visible_entry_text(entry)
+        clean_summary = visible_text[:320]
+        words = count_visible_prose_words(visible_text) if has_full_content else 0
+        reading_minutes = (words + READING_WPM - 1) // READING_WPM
         authors = _normalize_entry_authors(entry, fallback_author=curated.author_name)
         published_at = _extract_entry_published_at(entry)
         cover_image_url = _extract_entry_cover_image(entry)
