@@ -256,126 +256,63 @@ struct ImportLibrarySheet: View {
     }
 }
 
-// MARK: - Set Up Link Saving Modal (Figma 30:2044)
-
-struct SetUpLinkSavingSheet: View {
-    let onCompleted: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
+/// Incoming URLs are entered here, never sent to an outgoing share sheet.
+struct QueueSaveLinkForm: View {
+    let onSave: (String) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var invalid = false
+    @FocusState private var isEditing: Bool
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Apps")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
-                            HStack(spacing: 10) {
-                                sharePreviewIcon(for: app)
-                                Text(app)
-                                    .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if app == "ReaderPod" {
-                                    Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(.green)
-                                }
-                            }
-                        }
+            Form {
+                Section {
+                    TextField("", text: $input)
+                        .foregroundStyle(Color(uiColor: .label))
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Web address")
+                        .accessibilityIdentifier("queue.saveLink.url")
+                        .focused($isEditing)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                        .onChange(of: input) { _, _ in invalid = false }
+                } header: {
+                    Text("Web address")
+                        .font(.headline)
+                        .foregroundStyle(Color(uiColor: .label))
+                        .textCase(nil)
+                } footer: {
+                    if invalid {
+                        Text("Enter a valid web address.")
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("queue.saveLink.error")
                     }
-                    .padding(18)
-                    .frame(width: 220)
-                    .background(
-                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 14, y: 6)
-                    .padding(.vertical, 8)
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        stepItem(1, "Open the share menu")
-                        stepItem(2, "Scroll to the right and tap \"More\"")
-                        stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    setupBottomActionsRow
-                        .padding(.top, 10)
                 }
-                .padding(24)
             }
-            .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
-            .navigationTitle("Set Up Link Saving")
+            .navigationTitle("Save a link")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier("queue.saveLink.cancel")
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        onCompleted()
-                    }
+                    Button("Save", action: save)
+                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("queue.saveLink.submit")
                 }
             }
+            .onAppear { isEditing = true }
         }
+        .presentationDetents([.large])
     }
 
-    @ViewBuilder
-    private var setupBottomActionsRow: some View {
-        if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
-            ShareLink(item: sampleShareURL) {
-                Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                    .font(.headline)
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 50)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    @ViewBuilder
-    private func sharePreviewIcon(for app: String) -> some View {
-        switch app {
-        case "ReaderPod":
-            Image("BrandAppIcon")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        case "Messages":
-            Image("BrandMessages")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        default:
-            ZStack {
-                Circle()
-                    .fill(Color(red: 0.0, green: 0.48, blue: 1.0))
-                    .frame(width: 24, height: 24)
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-
-    private func stepItem(_ number: Int, _ text: String) -> some View {
-        HStack(spacing: 12) {
-            Text("\(number)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.08), in: Circle())
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-        }
+    private func save() {
+        if onSave(input) { dismiss() } else { invalid = true }
     }
 }
 

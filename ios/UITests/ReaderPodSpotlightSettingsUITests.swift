@@ -1,4 +1,3 @@
-import UIKit
 import XCTest
 
 /// Deterministic UI & Accessibility verification for Core Spotlight Privacy Settings
@@ -103,9 +102,7 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
         app.launch()
         waitForForeground()
 
-        let searchField = UIDevice.current.userInterfaceIdiom == .phone
-            ? app.textFields["readerpod.search.field"].firstMatch
-            : app.searchFields.firstMatch
+        let searchField = app.searchFields.firstMatch
         XCTAssertTrue(searchField.waitForExistence(timeout: 8), "In-app search backed by GRDB FTS5 must exist")
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
