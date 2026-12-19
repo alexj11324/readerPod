@@ -154,6 +154,15 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertEqual(LiveServicesManager.productAPIEndpoint(nil, isDebug: false).scheme, "readerpod-unconfigured")
     }
 
+    func testExplicitCampaignDoesNotFallBackToAnUnrelatedOffering() {
+        let current = Offering(identifier: "current", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
+        let sale = Offering(identifier: "sale", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
+        let available = ["sale": sale, "current": current]
+        XCTAssertNil(LiveServicesManager.promotionalOffering(named: "removed", available: available, current: current))
+        XCTAssertEqual(LiveServicesManager.promotionalOffering(named: nil, available: available, current: current)?.identifier, "current")
+        XCTAssertEqual(LiveServicesManager.promotionalOffering(named: "sale", available: available, current: current)?.identifier, "sale")
+    }
+
     func testStoreKitEvidenceCannotCrossEnvironment() {
         XCTAssertFalse(LiveServicesManager.matchesStoreEnvironment(.sandbox, isSandbox: false))
         XCTAssertFalse(LiveServicesManager.matchesStoreEnvironment(.xcode, isSandbox: false))

@@ -283,8 +283,9 @@ struct PromotionalOfferPolicyTests {
             numberOfPeriods: 3
         )
         let monthly = PromoStoreProductSnapshot(
-            productID: "app.readerpod.pro.monthly",
-            displayName: "ReaderPod Pro Monthly",
+            productID: "app.readerpod.plus.monthly",
+            displayName: "ReaderPod Plus Monthly",
+            localizedDescription: "Listen with standard voices.",
             localizedPriceString: "$7.99",
             price: Decimal(string: "7.99")!,
             period: PromoBillingPeriod(value: 1, unit: .month)
@@ -298,6 +299,8 @@ struct PromotionalOfferPolicyTests {
                 now: baseNow
             )
         )
+        #expect(paygModel.headline == "Special savings on ReaderPod Plus Monthly")
+        #expect(paygModel.subheadline == monthly.localizedDescription)
         #expect(paygModel.savingsBadgeText == "Save 50%")
         #expect(paygModel.struckThroughRegularPrice == "$7.99/mo")
         #expect(paygModel.renewalDisclosureText.contains("$3.99/mo for 3 months"))
@@ -310,21 +313,32 @@ struct PromotionalOfferPolicyTests {
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$59.99",
             price: Decimal(string: "59.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
         let promoAnnual = PromoStoreProductSnapshot(
             productID: "app.readerpod.pro.annual.promo",
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$39.99",
             price: Decimal(string: "39.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
+
+        for (currency, group, level) in [("CAD", "reader", 1), ("USD", "other", 1), ("USD", "reader", 2)] {
+            let other = PromoStoreProductSnapshot(
+                productID: "other", displayName: "Other", localizedPriceString: "", price: 60,
+                period: standardAnnual.period, currencyCode: currency, subscriptionGroupID: group, serviceLevel: level
+            )
+            #expect(PromoPopupPolicyEngine.discountedOfferingReference(for: promoAnnual, in: [other]) == nil)
+            #expect(PromoPopupPolicyEngine.discountedOfferingReference(for: promoAnnual, in: [other, standardAnnual]) == standardAnnual)
+        }
 
         // Same SKU fails closed
         #expect(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: standardAnnual,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: .default,
                 now: baseNow
             ) == nil
@@ -336,12 +350,13 @@ struct PromotionalOfferPolicyTests {
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: "$59.99",
             price: Decimal(string: "59.99")!,
-            period: PromoBillingPeriod(value: 1, unit: .year)
+            period: PromoBillingPeriod(value: 1, unit: .year),
+            currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
         )
         #expect(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: overpricedSKU,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: .default,
                 now: baseNow
             ) == nil
@@ -360,7 +375,7 @@ struct PromotionalOfferPolicyTests {
         let built = try #require(
             PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
                 promoProduct: promoAnnual,
-                standardReferenceProduct: standardAnnual,
+                standardProducts: [standardAnnual],
                 config: validConfig,
                 now: baseNow
             )
@@ -368,7 +383,7 @@ struct PromotionalOfferPolicyTests {
         #expect(built.offerKind == .discountedOffering)
         #expect(built.savingsBadgeText == "Save 33%")
         #expect(built.struckThroughRegularPrice == "$59.99/yr")
-        #expect(built.headline == "Unlock ReaderPod Pro for less")
+        #expect(built.headline == "Unlock \(promoAnnual.displayName) for less")
         #expect(built.renewalDisclosureText.contains("$39.99/yr"))
     }
 }
