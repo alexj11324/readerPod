@@ -11,32 +11,26 @@ import UIKit
 private struct SettingsRowIcon: View {
     let systemName: String
     var body: some View {
-        Image(systemName: systemName)
-            .font(.body)
-            .foregroundStyle(DesignTokens.Colors.textPrimary)
-            .frame(width: 24, alignment: .center)
-            .accessibilityHidden(true)
+        Image(systemName: systemName).font(.body).foregroundStyle(DesignTokens.Colors.textPrimary).frame(width: 24, alignment: .center).accessibilityHidden(true)
     }
 }
 
 private struct SettingsIconLabel: View {
     let icon: String
-    let title: String
-    var subtitle: String? = nil
-
+    private let titleText: Text
+    private let subtitleText: Text?
+    init(icon: String, title: LocalizedStringKey, subtitle: LocalizedStringKey? = nil) {
+        self.icon = icon; self.titleText = Text(title); self.subtitleText = subtitle.map { Text($0) }
+    }
+    init(icon: String, verbatimTitle: String) {
+        self.icon = icon; self.titleText = Text(verbatim: verbatimTitle); self.subtitleText = nil
+    }
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.md) {
             SettingsRowIcon(systemName: icon)
             VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(DesignTokens.Typography.body)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
-                }
+                titleText.font(DesignTokens.Typography.body).foregroundStyle(DesignTokens.Colors.textPrimary)
+                if let subtitleText { subtitleText.font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1) }
             }
         }
         .padding(.vertical, 2)
@@ -48,32 +42,25 @@ private struct EditorialFilterPill: View {
     let isSelected: Bool
     let action: () -> Void
     @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
         Button(action: action) {
-            Text(title)
-                .font(DesignTokens.Typography.subheadlineMedium)
+            Text(title).font(DesignTokens.Typography.subheadlineMedium)
                 .foregroundStyle(isSelected ? DesignTokens.Colors.systemBackground : DesignTokens.Colors.textPrimary)
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .frame(minHeight: 36)
+                .padding(.horizontal, DesignTokens.Spacing.lg).frame(minHeight: 36)
                 .background(isSelected ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.groupedSurface, in: Capsule())
                 .overlay(Capsule().strokeBorder(isSelected ? Color.clear : DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline))
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+                .frame(minHeight: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 }
 
 private struct SheetCloseButton: View {
-    var accessibilityLabel: String = "Close"
+    var accessibilityLabel: String = String(localized: "Close")
     let action: () -> Void
     var body: some View {
-        Button(action: action) {
-            Image(systemName: "xmark")
-                .font(.body.weight(.semibold))
-        }
-        .accessibilityLabel(accessibilityLabel)
+        Button(action: action) { Image(systemName: "xmark").font(.body.weight(.semibold)) }
+            .accessibilityLabel(accessibilityLabel)
     }
 }
 
@@ -169,14 +156,14 @@ struct HeadphoneGesturesSettingsView: View {
         List {
             Section {
                 Picker(selection: doubleActionBinding) {
-                    ForEach(headphoneActions, id: \.self) { Text($0).tag($0) }
+                    ForEach(headphoneActions, id: \.self) { Text(Self.localizedActionLabel(for: $0)).tag($0) }
                 } label: { SettingsIconLabel(icon: "2.circle", title: "Double Press") }
                 .pickerStyle(.menu)
                 .tint(DesignTokens.Colors.textSecondary)
                 .accessibilityIdentifier("settings.audio.headphoneDouble")
 
                 Picker(selection: tripleActionBinding) {
-                    ForEach(headphoneActions, id: \.self) { Text($0).tag($0) }
+                    ForEach(headphoneActions, id: \.self) { Text(Self.localizedActionLabel(for: $0)).tag($0) }
                 } label: { SettingsIconLabel(icon: "3.circle", title: "Triple Press") }
                 .pickerStyle(.menu)
                 .tint(DesignTokens.Colors.textSecondary)
@@ -209,6 +196,17 @@ struct HeadphoneGesturesSettingsView: View {
             binding.wrappedValue = mapped
         }
     }
+
+    private static func localizedActionLabel(for action: String) -> String {
+        switch action {
+        case "Highlight": String(localized: "Highlight")
+        case "Skip Back": String(localized: "Skip Back")
+        case "Skip Forward": String(localized: "Skip Forward")
+        case "Play/Pause": String(localized: "Play/Pause")
+        case "Off": String(localized: "Off")
+        default: action
+        }
+    }
 }
 
 // MARK: - Local Daily Reading Reminder Scheduler
@@ -233,7 +231,7 @@ enum ReaderPodDailyReminderScheduler {
         let resolvedMinute = min(max(minute ?? (defaults.object(forKey: minuteKey) != nil ? defaults.integer(forKey: minuteKey) : 0), 0), 59)
 
         let content = UNMutableNotificationContent()
-        content.title = "Daily Reading Digest"
+        content.title = String(localized: "Daily Reading Digest")
         content.body = reminderBody(for: store)
         content.sound = .default
 
@@ -252,20 +250,29 @@ enum ReaderPodDailyReminderScheduler {
         let priorityWriters = store.subscriptions.filter {
             UserDefaults.standard.bool(forKey: WriterNotificationsListView.notificationStorageKey(feedURL: $0.feedURL, siteDomain: $0.siteDomain, title: $0.title))
         }
-        let writerSuffix: String = {
-            guard let first = priorityWriters.first else { return "" }
-            let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
-            return " — including updates from \(first.title)\(extra)"
-        }()
-        if unreadQueue > 0 && unreadInbox > 0 { return "You have \(unreadQueue) queued and \(unreadInbox) feed articles waiting\(writerSuffix)." }
-        if unreadQueue > 0 { return "You have \(unreadQueue) unread \(unreadQueue == 1 ? "article" : "articles") waiting in your Queue\(writerSuffix)." }
-        if unreadInbox > 0 { return "You have \(unreadInbox) new \(unreadInbox == 1 ? "issue" : "issues") waiting in your Feeds\(writerSuffix)." }
-        if let firstWriter = priorityWriters.first {
-            let extra = priorityWriters.count > 1 ? " and \(priorityWriters.count - 1) more" : ""
-            return "Check in for new reading from \(firstWriter.title)\(extra) and your Queue."
+        let writerSummary: String? = priorityWriters.first.map { first in
+            let extra = priorityWriters.count - 1
+            return extra > 0 ? String(localized: "\(first.title) and \(extra) more") : first.title
         }
-        return "Take a calm moment to catch up on your Queue and Feeds."
+        if unreadQueue > 0 && unreadInbox > 0 {
+            return writerSummary.map { String(localized: "You have \(unreadQueue) queued and \(unreadInbox) feed articles waiting — including updates from \($0).") }
+                ?? String(localized: "You have \(unreadQueue) queued and \(unreadInbox) feed articles waiting.")
+        }
+        if unreadQueue > 0 {
+            return writerSummary.map { String(localized: "You have \(unreadQueue) unread articles waiting in your Queue — including updates from \($0).") }
+                ?? String(localized: "You have \(unreadQueue) unread articles waiting in your Queue.")
+        }
+        if unreadInbox > 0 {
+            return writerSummary.map { String(localized: "You have \(unreadInbox) new issues waiting in your Feeds — including updates from \($0).") }
+                ?? String(localized: "You have \(unreadInbox) new issues waiting in your Feeds.")
+        }
+        if let writerSummary { return String(localized: "Check in for new reading from \(writerSummary) and your Queue.") }
+        return String(localized: "Take a calm moment to catch up on your Queue and Feeds.")
     }
+
+    static var notificationsDeniedMessage: String { String(localized: "Enable notifications for ReaderPod in iOS Settings to receive your daily reading reminder.") }
+    static var notificationsNotGrantedMessage: String { String(localized: "Notifications were not granted. You can enable them anytime in iOS Settings.") }
+    static var notificationsErrorMessage: String { String(localized: "Enable notifications for ReaderPod in iOS Settings to receive reading reminders.") }
 }
 
 // MARK: - 06E · Notifications Overview (`33:2381`)
@@ -318,8 +325,8 @@ struct NotificationsOverviewView: View {
             } footer: {
                 Text(
                     pushNotificationsEnabled
-                        ? "Choose writers, newsletters, or feeds to prioritize in your local daily reading reminder. Real-time server push alerts aren't active yet."
-                        : "Turn on Daily Reading Reminder above to schedule local reminders and prioritize favorite writers."
+                        ? String(localized: "Choose writers, newsletters, or feeds to prioritize in your local daily reading reminder. Real-time server push alerts aren't active yet.")
+                        : String(localized: "Turn on Daily Reading Reminder above to schedule local reminders and prioritize favorite writers.")
                 )
             }
         }
@@ -364,9 +371,8 @@ struct NotificationsOverviewView: View {
             let center = UNUserNotificationCenter.current()
             switch (await center.notificationSettings()).authorizationStatus {
             case .denied:
-                pushNotificationsEnabled = false
-                ReaderPodDailyReminderScheduler.cancel()
-                notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive your daily reading reminder."
+                pushNotificationsEnabled = false; ReaderPodDailyReminderScheduler.cancel()
+                notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsDeniedMessage
             case .notDetermined:
                 do {
                     let granted = try await center.requestAuthorization(options: [.alert, .badge, .sound])
@@ -375,12 +381,11 @@ struct NotificationsOverviewView: View {
                         await ReaderPodDailyReminderScheduler.schedule(store: store, hour: reminderHour, minute: reminderMinute)
                     } else {
                         ReaderPodDailyReminderScheduler.cancel()
-                        notificationAlertMessage = "Notifications were not granted. You can enable them anytime in iOS Settings."
+                        notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsNotGrantedMessage
                     }
                 } catch {
-                    pushNotificationsEnabled = false
-                    ReaderPodDailyReminderScheduler.cancel()
-                    notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive reading reminders."
+                    pushNotificationsEnabled = false; ReaderPodDailyReminderScheduler.cancel()
+                    notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsErrorMessage
                 }
             default:
                 pushNotificationsEnabled = true
@@ -396,10 +401,15 @@ struct WriterNotificationsListView: View {
     @Bindable var store: ReaderPodAppStore
 
     private enum FeedCategory: String, CaseIterable, Identifiable {
-        case newsletters = "Newsletters"
-        case writers = "Writers"
-        case feeds = "Feeds"
+        case newsletters = "Newsletters", writers = "Writers", feeds = "Feeds"
         var id: String { rawValue }
+        var displayName: String {
+            switch self {
+            case .newsletters: String(localized: "Newsletters")
+            case .writers: String(localized: "Writers")
+            case .feeds: String(localized: "Feeds")
+            }
+        }
     }
 
     private struct FollowedWriterNotification: Identifiable {
@@ -507,7 +517,7 @@ struct WriterNotificationsListView: View {
                                     Spacer(minLength: DesignTokens.Spacing.sm)
                                     Toggle(writer.name, isOn: Binding(get: { writer.isEnabled }, set: { _ in toggleWriterNotification(for: writer) }))
                                         .labelsHidden()
-                                        .accessibilityLabel(writer.isEnabled ? "Disable daily digest priority for \(writer.name)" : "Enable daily digest priority for \(writer.name)")
+                                        .accessibilityLabel(writer.isEnabled ? String(localized: "Disable daily digest priority for \(writer.name)") : String(localized: "Enable daily digest priority for \(writer.name)"))
                                 }
                                 .padding(.vertical, 2)
                             }
@@ -524,7 +534,7 @@ struct WriterNotificationsListView: View {
                         HStack(spacing: DesignTokens.Spacing.sm) {
                             ForEach(FeedCategory.allCases) { category in
                                 let isActive = selectedCategory == category
-                                EditorialFilterPill(title: category.rawValue, isSelected: isActive) {
+                                EditorialFilterPill(title: category.displayName, isSelected: isActive) {
                                     selectedCategory = isActive ? nil : category
                                 }
                             }
@@ -548,7 +558,7 @@ struct WriterNotificationsListView: View {
         .notificationsDisabledAlert(message: $notificationAlertMessage, openURL: openURL)
     }
 
-    private func emptyStateView(icon: String, title: String, message: String) -> some View {
+    private func emptyStateView(icon: String, title: LocalizedStringKey, message: LocalizedStringKey) -> some View {
         VStack(spacing: DesignTokens.Spacing.md) {
             ZStack {
                 Circle().fill(Color(.tertiarySystemFill)).frame(width: 56, height: 56)
@@ -584,20 +594,14 @@ struct WriterNotificationsListView: View {
             let center = UNUserNotificationCenter.current()
             let settings = await center.notificationSettings()
             switch settings.authorizationStatus {
-            case .denied:
-                notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive your daily reading reminder."
+            case .denied: notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsDeniedMessage
             case .notDetermined:
                 do {
                     if try await center.requestAuthorization(options: [.alert, .sound, .badge]) {
                         await enableWriterNotification(id: id, key: key)
-                    } else {
-                        notificationAlertMessage = "Notifications were not granted. You can enable them anytime in iOS Settings."
-                    }
-                } catch {
-                    notificationAlertMessage = "Enable notifications for ReaderPod in iOS Settings to receive reading reminders."
-                }
-            default:
-                await enableWriterNotification(id: id, key: key)
+                    } else { notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsNotGrantedMessage }
+                } catch { notificationAlertMessage = ReaderPodDailyReminderScheduler.notificationsErrorMessage }
+            default: await enableWriterNotification(id: id, key: key)
             }
         }
     }
@@ -616,11 +620,16 @@ struct WriterNotificationsListView: View {
 
 struct SendFeedbackSheet: View {
     private enum FeedbackCategory: String, CaseIterable, Identifiable {
-        case idea = "Feature Idea"
-        case bug = "Bug Report"
-        case reading = "Reading & Audio"
-        case other = "Other"
+        case idea = "Feature Idea", bug = "Bug Report", reading = "Reading & Audio", other = "Other"
         var id: String { rawValue }
+        var displayName: String {
+            switch self {
+            case .idea: String(localized: "Feature Idea")
+            case .bug: String(localized: "Bug Report")
+            case .reading: String(localized: "Reading & Audio")
+            case .other: String(localized: "Other")
+            }
+        }
     }
 
     @Environment(\.dismiss) private var dismiss
@@ -651,7 +660,7 @@ struct SendFeedbackSheet: View {
             Form {
                 Section {
                     Picker("Topic", selection: $selectedCategory) {
-                        ForEach(FeedbackCategory.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(FeedbackCategory.allCases) { Text($0.displayName).tag($0) }
                     }
                     .pickerStyle(.menu)
                 }
@@ -668,7 +677,7 @@ struct SendFeedbackSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(didSubmit ? "Opened" : "Send") { submitFeedback() }
+                    Button(didSubmit ? String(localized: "Opened") : String(localized: "Send")) { submitFeedback() }
                         .disabled(trimmedFeedback.isEmpty || isSubmitting)
                 }
             }
@@ -715,15 +724,15 @@ struct PersonalDataExportSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedFormat: Int = 0
     @State private var preparedExport: (key: String, url: URL)?
-    @State private var exportAlertTitle: String = "Nothing to Export"
+    @State private var exportAlertTitle: String = String(localized: "Nothing to Export")
     @State private var exportAlertMessage: String? = nil
 
     private var formatLabel: String { selectedFormat == 0 ? "Markdown" : "JSON" }
     private var fileName: String { selectedFormat == 0 ? "readerpod-export.md" : "readerpod-export.json" }
     private var formatDescription: String {
         selectedFormat == 0
-            ? "Readable Markdown notes for Obsidian, Bear, or any text editor."
-            : "Full structured JSON backup for archiving or developer tools."
+            ? String(localized: "Readable Markdown notes for Obsidian, Bear, or any text editor.")
+            : String(localized: "Full structured JSON backup for archiving or developer tools.")
     }
     private var hasExportableData: Bool { !(store.items.isEmpty && store.annotations.isEmpty && store.subscriptions.isEmpty) }
     private var exportRefreshKey: String { "\(selectedFormat)-\(store.items.count)-\(store.annotationsRevision)-\(store.subscriptions.count)" }
@@ -759,7 +768,7 @@ struct PersonalDataExportSheet: View {
                 Section("Format") {
                     VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
                         Picker("Export Format", selection: $selectedFormat) {
-                            Text("Markdown").tag(0); Text("JSON").tag(1)
+                            Text(verbatim: "Markdown").tag(0); Text(verbatim: "JSON").tag(1)
                         }
                         .pickerStyle(.segmented)
                         Text(formatDescription)
@@ -782,8 +791,8 @@ struct PersonalDataExportSheet: View {
                     Group {
                         if !hasExportableData {
                             Button {
-                                exportAlertTitle = "Nothing to Export"
-                                exportAlertMessage = "There is no library data to export yet."
+                                exportAlertTitle = String(localized: "Nothing to Export")
+                                exportAlertMessage = String(localized: "There is no library data to export yet.")
                             } label: { exportButtonLabel }
                         } else if let fileURL = currentExportURL {
                             ShareLink(item: fileURL, subject: Text("ReaderPod Data Export"), preview: SharePreview(fileName, image: Image(systemName: "doc.text"))) {
@@ -823,17 +832,17 @@ struct PersonalDataExportSheet: View {
             preparedExport = nil
             Self.logger.error("Failed to write personal data export file \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
             if surfaceError {
-                exportAlertTitle = "Export Failed"
-                exportAlertMessage = "Couldn’t prepare \(fileName) on this device. Please try again."
+                exportAlertTitle = String(localized: "Export Failed")
+                exportAlertMessage = String(localized: "Couldn’t prepare \(fileName) on this device. Please try again.")
             }
         }
     }
 
-    private func exportSummaryRow(icon: String, title: String, count: Int) -> some View {
+    private func exportSummaryRow(icon: String, title: LocalizedStringKey, count: Int) -> some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
             SettingsIconLabel(icon: icon, title: title)
             Spacer(minLength: DesignTokens.Spacing.sm)
-            Text("\(count)").font(DesignTokens.Typography.subheadline.monospacedDigit()).foregroundStyle(DesignTokens.Colors.textSecondary)
+            Text(count, format: .number).font(DesignTokens.Typography.subheadline.monospacedDigit()).foregroundStyle(DesignTokens.Colors.textSecondary)
         }
     }
 }
@@ -916,7 +925,7 @@ struct APIAndCLISettingsView: View {
             if let cliCurlSnippet {
                 Section {
                     DisclosureGroup("Example Request", isExpanded: $isQuickstartExpanded) {
-                        Text(cliCurlSnippet)
+                        Text(verbatim: cliCurlSnippet)
                             .font(DesignTokens.Typography.caption.monospaced())
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .textSelection(.enabled)
@@ -925,7 +934,7 @@ struct APIAndCLISettingsView: View {
                         Button {
                             copyText(cliCurlSnippet) { copiedCLISnippet = $0 }
                         } label: {
-                            Label(copiedCLISnippet ? "Copied Command" : "Copy Command", systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc")
+                            Label(copiedCLISnippet ? String(localized: "Copied Command") : String(localized: "Copy Command"), systemImage: copiedCLISnippet ? "checkmark" : "doc.on.doc")
                                 .font(DesignTokens.Typography.subheadlineMedium)
                         }
                     }
@@ -953,7 +962,7 @@ struct APIAndCLISettingsView: View {
             Task { await loadTokens() }
         }
         .confirmationDialog(
-            "Revoke \"\(pendingRevokeToken?.name ?? "API Token")\"?",
+            "Revoke \"\(pendingRevokeToken?.name ?? String(localized: "API Token"))\"?",
             isPresented: Binding(get: { pendingRevokeToken != nil }, set: { if !$0 { pendingRevokeToken = nil } }),
             titleVisibility: .visible,
             presenting: pendingRevokeToken
@@ -984,14 +993,10 @@ struct APIAndCLISettingsView: View {
         }
     }
 
-    private func primaryActionPill(_ title: String) -> some View {
-        Text(title)
-            .font(DesignTokens.Typography.subheadlineSemibold)
-            .foregroundStyle(DesignTokens.Colors.systemBackground)
-            .padding(.horizontal, DesignTokens.Spacing.xl)
-            .frame(minHeight: 44)
-            .background(DesignTokens.Colors.textPrimary, in: Capsule())
-            .contentShape(Capsule())
+    private func primaryActionPill(_ title: LocalizedStringKey) -> some View {
+        Text(title).font(DesignTokens.Typography.subheadlineSemibold).foregroundStyle(DesignTokens.Colors.systemBackground)
+            .padding(.horizontal, DesignTokens.Spacing.xl).frame(minHeight: 44)
+            .background(DesignTokens.Colors.textPrimary, in: Capsule()).contentShape(Capsule())
     }
 
     private func tokenRow(_ token: PersonalAPITokenDTO) -> some View {
@@ -1000,9 +1005,9 @@ struct APIAndCLISettingsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(token.name).font(DesignTokens.Typography.body.weight(.medium)).foregroundStyle(DesignTokens.Colors.textPrimary)
                 HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("\(token.prefix)••••••••").font(DesignTokens.Typography.caption.monospaced()).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
+                    Text(verbatim: "\(token.prefix)••••••••").font(DesignTokens.Typography.caption.monospaced()).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
                     if let formattedDate = Self.formattedCreatedDate(from: token.createdAt) {
-                        Text("· \(formattedDate)").font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
+                        Text(verbatim: "· \(formattedDate)").font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary).lineLimit(1)
                     }
                 }
             }
@@ -1041,8 +1046,8 @@ struct APIAndCLISettingsView: View {
                 if let created = newlyCreatedToken {
                     Section {
                         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                            SettingsIconLabel(icon: "key.fill", title: created.name)
-                            Text(created.token)
+                            SettingsIconLabel(icon: "key.fill", verbatimTitle: created.name)
+                            Text(verbatim: created.token)
                                 .font(DesignTokens.Typography.caption.monospaced())
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
                                 .padding(DesignTokens.Spacing.md)
@@ -1052,7 +1057,7 @@ struct APIAndCLISettingsView: View {
                             Button {
                                 copyText(created.token) { copiedNewToken = $0 }
                             } label: {
-                                Label(copiedNewToken ? "Copied Token" : "Copy Token", systemImage: copiedNewToken ? "checkmark" : "doc.on.doc")
+                                Label(copiedNewToken ? String(localized: "Copied Token") : String(localized: "Copy Token"), systemImage: copiedNewToken ? "checkmark" : "doc.on.doc")
                                     .font(DesignTokens.Typography.subheadlineSemibold)
                                     .foregroundStyle(DesignTokens.Colors.systemBackground)
                                     .frame(maxWidth: .infinity, minHeight: 46)
@@ -1081,7 +1086,7 @@ struct APIAndCLISettingsView: View {
                                 if isCreating {
                                     ProgressView().tint(DesignTokens.Colors.systemBackground).controlSize(.small)
                                 }
-                                Text(isCreating ? "Creating Token…" : "Create Token")
+                                Text(isCreating ? String(localized: "Creating Token…") : String(localized: "Create Token"))
                                     .font(DesignTokens.Typography.subheadlineSemibold)
                             }
                             .foregroundStyle(DesignTokens.Colors.systemBackground)
@@ -1101,11 +1106,11 @@ struct APIAndCLISettingsView: View {
                 }
             }
             .listStyle(.insetGrouped)
-            .navigationTitle(newlyCreatedToken == nil ? "New API Token" : "Token Created")
+            .navigationTitle(newlyCreatedToken == nil ? String(localized: "New API Token") : String(localized: "Token Created"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    SheetCloseButton(accessibilityLabel: newlyCreatedToken == nil ? "Cancel" : "Done") {
+                    SheetCloseButton(accessibilityLabel: newlyCreatedToken == nil ? String(localized: "Cancel") : String(localized: "Done")) {
                         isPresentingCreateSheet = false
                     }
                 }
@@ -1139,7 +1144,7 @@ struct APIAndCLISettingsView: View {
             tokens = try await IntegrationsService.shared.listAPITokens()
         } catch {
             if isUnauthorizedError(error) { markSignInRequired() }
-            else { loadErrorMessage = "Couldn’t load API tokens. Check your connection and try again." }
+            else { loadErrorMessage = String(localized: "Couldn’t load API tokens. Check your connection and try again.") }
         }
     }
 
@@ -1156,9 +1161,9 @@ struct APIAndCLISettingsView: View {
             } catch {
                 if isUnauthorizedError(error) {
                     markSignInRequired()
-                    createErrorMessage = "Sign in to your account to create an API token."
+                    createErrorMessage = String(localized: "Sign in to your account to create an API token.")
                 } else {
-                    createErrorMessage = "Couldn’t create token. Please try again."
+                    createErrorMessage = String(localized: "Couldn’t create token. Please try again.")
                 }
             }
         }
@@ -1173,12 +1178,12 @@ struct APIAndCLISettingsView: View {
             } catch {
                 if isUnauthorizedError(error) {
                     markSignInRequired(); alertRequiresSignIn = true; failedRevokeToken = nil
-                    alertTitle = "Sign In Required"
-                    alertMessage = "Sign in again to revoke API tokens."
+                    alertTitle = String(localized: "Sign In Required")
+                    alertMessage = String(localized: "Sign in again to revoke API tokens.")
                 } else {
                     alertRequiresSignIn = false; failedRevokeToken = token
-                    alertTitle = "Revoke Failed"
-                    alertMessage = "Couldn’t revoke \"\(token.name)\". Check your connection and try again."
+                    alertTitle = String(localized: "Revoke Failed")
+                    alertMessage = String(localized: "Couldn’t revoke \"\(token.name)\". Check your connection and try again.")
                 }
             }
         }

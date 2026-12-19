@@ -369,11 +369,17 @@ struct OnboardingPostCarouselFlow: View {
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("onboarding.otp.title")
 
-                    Text("Enter the 6-digit code sent to \(cleanEmail.isEmpty ? "your email" : cleanEmail).")
-                        .font(DesignTokens.Typography.body)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, DesignTokens.Spacing.sm)
+                    Group {
+                        if cleanEmail.isEmpty {
+                            Text("Enter the 6-digit code sent to your email.")
+                        } else {
+                            Text("Enter the 6-digit code sent to \(cleanEmail).")
+                        }
+                    }
+                    .font(DesignTokens.Typography.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignTokens.Spacing.sm)
 
                     // 6 crisp native OTP boxes with hidden AutoFill TextField
                     ZStack {
@@ -383,7 +389,7 @@ struct OnboardingPostCarouselFlow: View {
                                 let digit = idx < chars.count ? String(chars[idx]) : ""
                                 let isActive = isOTPFocused && idx == min(chars.count, otpBoxCount - 1)
 
-                                Text(digit)
+                                Text(verbatim: digit)
                                     .font(.title2.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(.primary)
                                     .frame(maxWidth: .infinity)
@@ -624,9 +630,9 @@ struct OnboardingPostCarouselFlow: View {
     private var topicsSelectionCaption: String {
         let count = selectedTopicSlugs.count
         if count == 0 {
-            return "Choose topics above, or tap Skip"
+            return String(localized: "Choose topics above, or tap Skip")
         }
-        return count == 1 ? "1 topic selected" : "\(count) topics selected"
+        return String(localized: "\(count) topics selected")
     }
 
     // MARK: - 06 · Save from Any App (iOS Share Sheet Setup)
@@ -711,7 +717,7 @@ struct OnboardingPostCarouselFlow: View {
                 Button {
                     step = .notifications
                 } label: {
-                    Text(hasOpenedShareMenu ? "Continue" : "Not Now")
+                    Text(hasOpenedShareMenu ? String(localized: "Continue") : String(localized: "Not Now"))
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -772,7 +778,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 VStack(spacing: 5) {
                     OnboardingAppIconBadge(size: 48, cornerRadius: 12)
-                    Text("ReaderPod")
+                    Text(verbatim: "ReaderPod")
                         .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -807,7 +813,7 @@ struct OnboardingPostCarouselFlow: View {
             // Pin to Favorites row
             HStack(spacing: 10) {
                 OnboardingAppIconBadge(size: 26, cornerRadius: 6)
-                Text("ReaderPod")
+                Text(verbatim: "ReaderPod")
                     .font(DesignTokens.Typography.subheadlineMedium)
                     .foregroundStyle(.primary)
                 Spacer()
@@ -852,9 +858,9 @@ struct OnboardingPostCarouselFlow: View {
         }
     }
 
-    private func numberedStepRow(_ number: Int, _ text: String) -> some View {
+    private func numberedStepRow(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(spacing: DesignTokens.Spacing.md) {
-            Text("\(number)")
+            Text(number, format: .number)
                 .font(.footnote.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .frame(width: 24, height: 24)
@@ -1022,7 +1028,7 @@ struct OnboardingPostCarouselFlow: View {
 
     private func topNavigationBar(
         onBack: (() -> Void)?,
-        trailingTitle: String? = nil,
+        trailingTitle: LocalizedStringKey? = nil,
         trailingIdentifier: String? = nil,
         onTrailing: (() -> Void)? = nil
     ) -> some View {
@@ -1089,11 +1095,11 @@ struct OnboardingPostCarouselFlow: View {
                 resendTrigger += 1
                 step = .otp
             } catch {
-                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: String(localized: "Email"))
                 alertAction = .retrySendEmail
-                alertTitle = mapped.title == "Email Sign In Failed" ? "Unable to Send Code" : mapped.title
-                alertMessage = mapped.title == "Email Sign In Failed"
-                    ? "We couldn’t send a verification code right now. Check your email address and connection, then try again."
+                alertTitle = mapped.isFallback ? String(localized: "Unable to Send Code") : mapped.title
+                alertMessage = mapped.isFallback
+                    ? String(localized: "We couldn’t send a verification code right now. Check your email address and connection, then try again.")
                     : mapped.message
                 isShowingAlert = true
             }
@@ -1105,8 +1111,8 @@ struct OnboardingPostCarouselFlow: View {
         guard !isLoading else { return }
         guard let flow = emailFlow else {
             alertAction = .sendNewCode
-            alertTitle = "Code Expired"
-            alertMessage = "Your verification session expired. Request a new 6-digit code to continue."
+            alertTitle = String(localized: "Code Expired")
+            alertMessage = String(localized: "Your verification session expired. Request a new 6-digit code to continue.")
             isShowingAlert = true
             return
         }
@@ -1118,11 +1124,11 @@ struct OnboardingPostCarouselFlow: View {
                 authenticationSucceeded()
             } catch {
                 otpCode = ""
-                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: String(localized: "Email"))
                 alertAction = mapped.isExpiredCode ? .sendNewCode : .retryOTPOrResend
-                alertTitle = mapped.title == "Email Sign In Failed" ? "Verification Failed" : mapped.title
-                alertMessage = mapped.title == "Email Sign In Failed"
-                    ? "We couldn’t verify that code. Check your email and try again, or send a new code."
+                alertTitle = mapped.isFallback ? String(localized: "Verification Failed") : mapped.title
+                alertMessage = mapped.isFallback
+                    ? String(localized: "We couldn’t verify that code. Check your email and try again, or send a new code.")
                     : mapped.message
                 isShowingAlert = true
                 step = .otp

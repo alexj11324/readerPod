@@ -53,8 +53,8 @@ struct ImportLibraryView: View {
                     IntegrationHeroHeader(
                         assetName: nil,
                         fallbackSymbol: "tray.and.arrow.down",
-                        title: "Import a Library",
-                        subtitle: "Bring saved articles and highlights into ReaderPod."
+                        title: String(localized: "Import a Library"),
+                        subtitle: String(localized: "Bring saved articles and highlights into ReaderPod.")
                     )
 
                     HStack(spacing: DesignTokens.Spacing.sm) {
@@ -141,11 +141,11 @@ struct ImportLibraryView: View {
                         let summary = try await store.importSelectedFile(at: url)
                         guard !Task.isCancelled else { return }
                         if summary.totalAdded == 0 {
-                            importAlertTitle = "Nothing Imported"
-                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                            importAlertTitle = String(localized: "Nothing Imported")
+                            importAlertMessage = String(localized: "No new articles, highlights, or feeds were found in this file.")
                             importAlertAllowRetry = true
                         } else {
-                            importAlertTitle = "Import Complete"
+                            importAlertTitle = String(localized: "Import Complete")
                             importAlertMessage = Self.formattedImportSummary(
                                 articlesAdded: summary.itemsAdded,
                                 highlightsAdded: summary.highlightsAdded,
@@ -158,15 +158,15 @@ struct ImportLibraryView: View {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
-                        importAlertTitle = "Couldn’t Import File"
+                        importAlertTitle = String(localized: "Couldn’t Import File")
                         importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         importAlertAllowRetry = true
                         isPresentingImportAlert = true
                     }
                 }
             case .failure:
-                importAlertTitle = "Couldn’t Import File"
-                importAlertMessage = "ReaderPod couldn’t open the selected file. Please choose another file."
+                importAlertTitle = String(localized: "Couldn’t Import File")
+                importAlertMessage = String(localized: "ReaderPod couldn’t open the selected file. Please choose another file.")
                 importAlertAllowRetry = true
                 isPresentingImportAlert = true
             }
@@ -197,46 +197,47 @@ struct ImportLibraryView: View {
         if nsError.domain == NSCocoaErrorDomain {
             switch nsError.code {
             case NSFileReadNoPermissionError:
-                return "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again."
+                return String(localized: "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again.")
             case NSFileReadNoSuchFileError:
-                return "The selected file could not be found. Make sure it’s downloaded to this device and try again."
+                return String(localized: "The selected file could not be found. Make sure it’s downloaded to this device and try again.")
             case NSFileReadCorruptFileError:
-                return "This file appears damaged or unreadable. Try exporting a fresh copy and importing again."
+                return String(localized: "This file appears damaged or unreadable. Try exporting a fresh copy and importing again.")
             default:
                 break
             }
         }
-        return "ReaderPod couldn’t read this file. Make sure it’s a supported export format and choose another file."
+        return String(localized: "ReaderPod couldn’t read this file. Make sure it’s a supported export format and choose another file.")
     }
 
     private static func formattedImportSummary(articlesAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0) -> String {
         if feedsAdded > 0 && articlesAdded == 0 && highlightsAdded == 0 {
-            return "Subscribed to \(feedsAdded == 1 ? "1 feed" : "\(feedsAdded) feeds")."
+            return String(localized: "Subscribed to \(feedsAdded) feeds.")
         }
         var parts: [String] = []
         if articlesAdded > 0 {
-            parts.append(articlesAdded == 1 ? "1 article" : "\(articlesAdded) articles")
+            parts.append(String(localized: "\(articlesAdded) articles"))
         }
         if highlightsAdded > 0 {
-            parts.append(highlightsAdded == 1 ? "1 highlight" : "\(highlightsAdded) highlights")
+            parts.append(String(localized: "\(highlightsAdded) highlights"))
         }
         if feedsAdded > 0 {
-            parts.append(feedsAdded == 1 ? "1 feed" : "\(feedsAdded) feeds")
+            parts.append(String(localized: "\(feedsAdded) feeds"))
         }
         guard !parts.isEmpty else {
-            return "No new articles, highlights, or feeds were found in this file."
+            return String(localized: "No new articles, highlights, or feeds were found in this file.")
         }
-        return "Imported \(parts.joined(separator: ", ")) into your library."
+        let summaryList = parts.formatted(.list(type: .and))
+        return String(localized: "Imported \(summaryList) into your library.")
     }
 }
 
 struct ImportStepCardHeader: View {
     let number: String
-    let title: String
+    let title: LocalizedStringKey
 
     var body: some View {
         HStack(spacing: DesignTokens.Spacing.sm) {
-            Text(number)
+            Text(verbatim: number)
                 .font(DesignTokens.Typography.captionSemibold)
                 .foregroundStyle(DesignTokens.Colors.systemBackground)
                 .frame(width: 22, height: 22)

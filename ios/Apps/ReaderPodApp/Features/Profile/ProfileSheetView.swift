@@ -48,12 +48,12 @@ public struct ProfileSheetView: View {
     public init(store: ReaderPodAppStore) { self.store = store }
 
     private var displayedEmail: String {
-        guard store.isAuthenticated && LiveServicesManager.isSignedIn else { return "Not signed in" }
+        guard store.isAuthenticated && LiveServicesManager.isSignedIn else { return String(localized: "Not signed in") }
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
             return liveEmail
         }
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Signed in" : stored
+        return stored.isEmpty ? String(localized: "Signed in") : stored
     }
 
     private var todayReadMinutes: Int {
@@ -83,10 +83,12 @@ public struct ProfileSheetView: View {
             return verified.tier.displayName
         }
         if store.isReverseTrialActive {
-            return "Trial · \(store.trialDaysRemaining)d left"
+            return String(localized: "Trial · \(store.trialDaysRemaining)d left")
         }
-        if store.isConfirmedFree { return "Free" }
-        return store.isSubscriptionStatusUnavailable ? "Status unavailable" : "Checking subscription…"
+        if store.isConfirmedFree { return String(localized: "Free") }
+        return store.isSubscriptionStatusUnavailable
+            ? String(localized: "Status unavailable")
+            : String(localized: "Checking subscription…")
     }
 
     public var body: some View {
@@ -233,7 +235,7 @@ public struct ProfileSheetView: View {
                                     .frame(minHeight: 44)
                                     .contentShape(Rectangle())
                             }
-                            Text("·")
+                            Text(verbatim: "·")
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                             if let termsURL = URL(string: "https://getreaderpod.app/terms") {
                                 Link("Terms of Service", destination: termsURL)
@@ -243,7 +245,7 @@ public struct ProfileSheetView: View {
                         }
                         .font(DesignTokens.Typography.footnote)
 
-                        Text(appVersionLabel)
+                        Text(verbatim: appVersionLabel)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
@@ -335,21 +337,21 @@ public struct ProfileSheetView: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text(
                     showUpgrade && store.paidSubscriptionTier == .plus
-                        ? "Upgrade to Pro"
-                        : (store.isReverseTrialActive ? "ReaderPod Trial" : "ReaderPod Plus & Pro")
+                        ? String(localized: "Upgrade to Pro")
+                        : (store.isReverseTrialActive ? String(localized: "ReaderPod Trial") : String(localized: "ReaderPod Plus & Pro"))
                 )
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(.white)
 
                 Text(
                     showUpgrade && store.paidSubscriptionTier == .plus
-                        ? "Unlock access to frontier TTS models"
+                        ? String(localized: "Unlock access to frontier TTS models")
                         : (
                             store.isReverseTrialActive
-                                ? "\(store.trialDaysRemaining == 1 ? "1 day" : "\(store.trialDaysRemaining) days") left · Ends automatically with no charge"
+                                ? String(localized: "\(store.trialDaysRemaining) days left · Ends automatically with no charge")
                                 : (showUpgrade
-                                    ? "Discover, Feeds, unlimited TTS, frontier voices & translation"
-                                    : "Compare plans or restore an existing subscription")
+                                    ? String(localized: "Discover, Feeds, unlimited TTS, frontier voices & translation")
+                                    : String(localized: "Compare plans or restore an existing subscription"))
                         )
                 )
                     .font(DesignTokens.Typography.footnote)
@@ -363,7 +365,7 @@ public struct ProfileSheetView: View {
             Button {
                 activeNestedSheet = .paywall(defaultPaywallTier)
             } label: {
-                Text(showUpgrade ? "Upgrade" : "View Plans")
+                Text(showUpgrade ? String(localized: "Upgrade") : String(localized: "View Plans"))
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
                     .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -373,7 +375,7 @@ public struct ProfileSheetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(showUpgrade ? "Upgrade to Pro" : "View Plans")
+            .accessibilityLabel(showUpgrade ? String(localized: "Upgrade to Pro") : String(localized: "View Plans"))
             .accessibilityIdentifier("profile.subscription.plans")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -392,7 +394,7 @@ struct ReadingActivityCard: View {
         HStack(spacing: 0) {
             statColumn(
                 icon: "clock",
-                title: "Today",
+                title: String(localized: "Today"),
                 minutes: todayMinutes
             )
 
@@ -401,7 +403,7 @@ struct ReadingActivityCard: View {
 
             statColumn(
                 icon: "calendar",
-                title: "This Week",
+                title: String(localized: "This Week"),
                 minutes: thisWeekMinutes
             )
         }
@@ -422,7 +424,7 @@ struct ReadingActivityCard: View {
             }
 
             HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
-                Text("\(minutes)")
+                Text(minutes, format: .number)
                     .font(.title.weight(.semibold).monospacedDigit())
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .contentTransition(.numericText())
@@ -434,13 +436,13 @@ struct ReadingActivityCard: View {
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(title), \(minutes) minutes")
+        .accessibilityLabel(String(localized: "\(title), \(minutes) minutes"))
     }
 }
 
 struct ProfileSettingsRow: View {
     let icon: String
-    let title: String
+    let title: LocalizedStringKey
     var subtitle: String? = nil
 
     var body: some View {
@@ -450,7 +452,7 @@ struct ProfileSettingsRow: View {
 
 struct SettingsActionRow: View {
     let icon: String
-    let title: String
+    let title: LocalizedStringKey
     var subtitle: String? = nil
     var trailingSystemImage: String? = nil
     var isLoading: Bool = false
@@ -523,14 +525,14 @@ struct AccountSettingsView: View {
         }
         var title: String {
             switch self {
-            case .invalidEmail: "Invalid Email Address"
+            case .invalidEmail: String(localized: "Invalid Email Address")
             case .actionError(let p, _): p.title
             case .message(let title, _): title
             }
         }
         var message: String {
             switch self {
-            case .invalidEmail: "Enter a valid email address."
+            case .invalidEmail: String(localized: "Enter a valid email address.")
             case .actionError(let p, _): p.message
             case .message(_, let message): message
             }
@@ -542,19 +544,27 @@ struct AccountSettingsView: View {
         case deleteAccount
 
         var id: String { rawValue }
-        var title: String { self == .signOut ? "Sign Out?" : "Delete Account?" }
+        var title: String {
+            self == .signOut ? String(localized: "Sign Out?") : String(localized: "Delete Account?")
+        }
         func message(isSignedInWithApple: Bool) -> String {
             switch self {
             case .signOut:
-                "You can sign back in anytime to access your library and highlights."
+                String(localized: "You can sign back in anytime to access your library and highlights.")
             case .deleteAccount:
                 if isSignedInWithApple {
-                    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone."
+                    String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.")
                 } else {
-                    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+                    String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.")
                 }
             }
         }
+    }
+
+    private enum AuthProvider {
+        case apple
+        case google
+        case email
     }
 
     @Bindable var store: ReaderPodAppStore
@@ -588,24 +598,25 @@ struct AccountSettingsView: View {
 
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
     private var isDataExportEnabled: Bool { LiveServicesManager.isFeatureEnabled(.dataExportEnabled) }
-    private var isSignedInWithApple: Bool { authProviderCaption == "Signed in with Apple" }
+    private var isSignedInWithApple: Bool { authProvider == .apple }
 
     private var deleteAccountFooterText: String {
-        let base = "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription."
-        guard isSignedInWithApple else { return base }
-        return "\(base) To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple."
+        if isSignedInWithApple {
+            return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple.")
+        }
+        return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription.")
     }
 
     private var displayedEmail: String {
-        guard isSignedIn else { return "Not signed in" }
+        guard isSignedIn else { return String(localized: "Not signed in") }
         if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !liveEmail.isEmpty {
             return liveEmail
         }
         let stored = userEmail.trimmingCharacters(in: .whitespacesAndNewlines)
-        return stored.isEmpty ? "Signed in" : stored
+        return stored.isEmpty ? String(localized: "Signed in") : stored
     }
 
-    private var authProviderCaption: String? {
+    private var authProvider: AuthProvider? {
         guard isSignedIn else { return nil }
         guard LiveServicesManager.currentUserID != nil, let user = Clerk.shared.user else {
             return nil
@@ -615,15 +626,24 @@ struct AccountSettingsView: View {
             : user.verifiedExternalAccounts
         let providers = accounts.map { $0.provider.lowercased() }
         if providers.contains(where: { $0.contains("apple") }) {
-            return "Signed in with Apple"
+            return .apple
         }
         if providers.contains(where: { $0.contains("google") }) {
-            return "Signed in with Google"
+            return .google
         }
         if user.primaryEmailAddress != nil || !user.emailAddresses.isEmpty {
-            return "Signed in with Email"
+            return .email
         }
         return nil
+    }
+
+    private var authProviderCaption: String? {
+        switch authProvider {
+        case .apple: return String(localized: "Signed in with Apple")
+        case .google: return String(localized: "Signed in with Google")
+        case .email: return String(localized: "Signed in with Email")
+        case nil: return nil
+        }
     }
 
     private var monogramInitials: String? {
@@ -850,7 +870,7 @@ struct AccountSettingsView: View {
                         lineWidth: borderWidth
                     )
                 if let initials = monogramInitials {
-                    Text(initials)
+                    Text(verbatim: initials)
                         .font(.title2.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
                 } else {
@@ -924,7 +944,10 @@ struct AccountSettingsView: View {
                 isPresentingVerifyEmailAlert = true
             } catch {
                 await waitForAlertTransitionIfNeeded(since: startedAt)
-                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Unable to Update Email")
+                let presentation = LiveServicesManager.classifyAccountMutationError(
+                    error,
+                    defaultTitle: String(localized: "Unable to Update Email")
+                )
                 activeInfoAlert = .actionError(presentation, retryTarget: .requestEmailChange(newEmail))
             }
         }
@@ -936,7 +959,11 @@ struct AccountSettingsView: View {
         guard let target = pendingEmailAddress, !code.isEmpty else {
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
-                let p = AccountErrorPresentation(title: "Verification Required", message: "Please enter the verification code sent to your new email.", recovery: .retry)
+                let p = AccountErrorPresentation(
+                    title: String(localized: "Verification Required"),
+                    message: String(localized: "Please enter the verification code sent to your new email."),
+                    recovery: .retry
+                )
                 activeInfoAlert = .actionError(p, retryTarget: .verifyEmail)
             }
             return
@@ -949,10 +976,16 @@ struct AccountSettingsView: View {
                 try await LiveServicesManager.verifyEmailChange(code: code, emailAddress: target)
                 userEmail = pendingEmailTarget; pendingEmailAddress = nil; emailVerificationCode = ""
                 await waitForAlertTransitionIfNeeded(since: startedAt)
-                activeInfoAlert = .message(title: "Email Verified", message: "Your email has been updated to \(pendingEmailTarget).")
+                activeInfoAlert = .message(
+                    title: String(localized: "Email Verified"),
+                    message: String(localized: "Your email has been updated to \(pendingEmailTarget).")
+                )
             } catch {
                 await waitForAlertTransitionIfNeeded(since: startedAt)
-                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Verification Failed")
+                let presentation = LiveServicesManager.classifyAccountMutationError(
+                    error,
+                    defaultTitle: String(localized: "Verification Failed")
+                )
                 activeInfoAlert = .actionError(presentation, retryTarget: .verifyEmail)
             }
         }
@@ -974,7 +1007,10 @@ struct AccountSettingsView: View {
                 onAccountClosed()
             } catch {
                 await waitForAlertTransitionIfNeeded(since: startedAt)
-                let presentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Account Deletion Failed")
+                let presentation = LiveServicesManager.classifyAccountMutationError(
+                    error,
+                    defaultTitle: String(localized: "Account Deletion Failed")
+                )
                 activeInfoAlert = .actionError(presentation, retryTarget: .deleteAccount)
             }
         }

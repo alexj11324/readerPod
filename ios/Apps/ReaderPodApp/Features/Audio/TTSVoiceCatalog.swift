@@ -9,15 +9,15 @@ public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .premium: return "Frontier · Pro"
-        case .enhanced: return "Standard"
+        case .premium: return String(localized: "Frontier · Pro")
+        case .enhanced: return String(localized: "Standard")
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .premium: return "PRO"
-        case .enhanced: return "Standard"
+        case .premium: return String(localized: "PRO")
+        case .enhanced: return String(localized: "Standard")
         }
     }
 }
@@ -739,7 +739,7 @@ public enum TTSVoiceCatalog {
             if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
                 return .success(firstPro)
             }
-            return .failure(.unavailable("No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen."))
+            return .failure(.unavailable(String(localized: "No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen.")))
         }
         // Earlier versions used these keys for both hand selections and automatic writes.
         // Keep compatible Standard behavior outside Pro without treating them as deliberate choices.
@@ -754,7 +754,7 @@ public enum TTSVoiceCatalog {
         if let standard = catalog.standardVoice(forLanguageCode: language) {
             return .success(standard)
         }
-        return .failure(.unavailable("No voice is available for \(languageDisplayName(for: language)). Choose another voice or language."))
+        return .failure(.unavailable(String(localized: "No voice is available for \(languageDisplayName(for: language)). Choose another voice or language.")))
     }
 
     @MainActor
@@ -1022,7 +1022,7 @@ public struct VoicePickerSheet: View {
                 if availableTiers.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            tierChip(title: "All Voices", tier: nil)
+                            tierChip(title: String(localized: "All Voices"), tier: nil)
                             ForEach(availableTiers) { tier in
                                 tierChip(title: tier.displayName, tier: tier)
                             }
@@ -1043,14 +1043,14 @@ public struct VoicePickerSheet: View {
                     } else {
                         ContentUnavailableView {
                             Label(
-                                didFailLoadingVoices ? "Couldn't Load Voices" : "No Voices Available",
+                                didFailLoadingVoices ? String(localized: "Couldn't Load Voices") : String(localized: "No Voices Available"),
                                 systemImage: didFailLoadingVoices ? "wifi.exclamationmark" : "waveform.slash"
                             )
                         } description: {
                             Text(
                                 didFailLoadingVoices
-                                    ? "Check your internet connection and try loading voices again."
-                                    : "No voices are available for this language right now."
+                                    ? String(localized: "Check your internet connection and try loading voices again.")
+                                    : String(localized: "No voices are available for this language right now.")
                             )
                         } actions: {
                             Button {
@@ -1174,8 +1174,10 @@ public struct VoicePickerSheet: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(
                                         isLoadingPreview
-                                            ? "Loading preview of \(voice.displayName)"
-                                            : (isPlayingPreview ? "Stop preview of \(voice.displayName)" : "Preview \(voice.displayName)")
+                                            ? String(localized: "Loading preview of \(voice.displayName)")
+                                            : (isPlayingPreview
+                                                ? String(localized: "Stop preview of \(voice.displayName)")
+                                                : String(localized: "Preview \(voice.displayName)"))
                                     )
 
                                     if isSelected {
@@ -1194,7 +1196,7 @@ public struct VoicePickerSheet: View {
                 }
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("\(TTSVoiceCatalog.languageDisplayName(for: activeLanguageCode)) Voices")
+            .navigationTitle(String(localized: "\(TTSVoiceCatalog.languageDisplayName(for: activeLanguageCode)) Voices"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -1315,14 +1317,16 @@ struct AudioPlayerEmptyTranscriptView: View {
     var body: some View {
         ContentUnavailableView {
             Label(
-                controller.isActiveItemUntranscribable ? "Transcript Unavailable" : "No Transcript Yet",
+                controller.isActiveItemUntranscribable
+                    ? String(localized: "Transcript Unavailable")
+                    : String(localized: "No Transcript Yet"),
                 systemImage: "text.quote"
             )
         } description: {
             Text(
                 controller.isActiveItemUntranscribable
-                    ? "Transcript unavailable for this source."
-                    : "Generate a synced transcript to read along or jump to any moment."
+                    ? String(localized: "Transcript unavailable for this source.")
+                    : String(localized: "Generate a synced transcript to read along or jump to any moment.")
             )
         } actions: {
             if !controller.isActiveItemUntranscribable {
@@ -1338,7 +1342,11 @@ struct AudioPlayerEmptyTranscriptView: View {
                             } else {
                                 Image(systemName: "waveform.and.magnifyingglass")
                             }
-                            Text(controller.isGeneratingTranscript ? "Transcribing..." : "Generate Transcript")
+                            Text(
+                                controller.isGeneratingTranscript
+                                    ? String(localized: "Transcribing...")
+                                    : String(localized: "Generate Transcript")
+                            )
                                 .font(DesignTokens.Typography.subheadlineSemibold)
                         }
                         .foregroundStyle(DesignTokens.Colors.obsidianCanvas)

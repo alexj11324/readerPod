@@ -93,18 +93,18 @@ public struct DiscoverView: View {
 
     private var becauseYouReadTitle: String {
         guard store.personalizationEnabled else {
-            return "Timeless Classics"
+            return String(localized: "Timeless Classics")
         }
         let readableItems = store.items.filter {
             !$0.isTranscriptItem && !$0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         if let readItem = readableItems.first(where: { $0.progressRatio > 0.1 }) {
-            return "Because you read \(readItem.title)"
+            return String(localized: "Because you read \(readItem.title)")
         }
         if let savedItem = readableItems.first {
-            return "Because you saved \(savedItem.title)"
+            return String(localized: "Because you saved \(savedItem.title)")
         }
-        return "Inspired by Your Queue"
+        return String(localized: "Inspired by Your Queue")
     }
 
     public var body: some View {
@@ -129,14 +129,16 @@ public struct DiscoverView: View {
                     } else if allVisibleCards.isEmpty {
                         ContentUnavailableView {
                             Label(
-                                store.discoverCatalog.isEmpty ? "Nothing New Right Now" : "You've Seen Today's Picks",
+                                store.discoverCatalog.isEmpty
+                                    ? String(localized: "Nothing New Right Now")
+                                    : String(localized: "You've Seen Today's Picks"),
                                 systemImage: "safari"
                             )
                         } description: {
                             Text(
                                 store.discoverCatalog.isEmpty
-                                    ? "Check back soon for fresh picks."
-                                    : "You've hidden all of today's recommendations."
+                                    ? String(localized: "Check back soon for fresh picks.")
+                                    : String(localized: "You've hidden all of today's recommendations.")
                             )
                         } actions: {
                             if store.discoverCatalog.isEmpty {
@@ -155,7 +157,7 @@ public struct DiscoverView: View {
                         // 1. Top Stories (Lead wide feature + adaptive 2-up / wide mix)
                         if !visibleTopPicks.isEmpty {
                             adaptiveSectionView(
-                                title: "Top Stories",
+                                title: String(localized: "Top Stories"),
                                 sectionSlug: "top_picks",
                                 cards: visibleTopPicks
                             )
@@ -216,8 +218,8 @@ public struct DiscoverView: View {
         }
         .proFeatureGate(
             isLocked: isDiscoverLocked,
-            title: "Discover is a Pro feature",
-            subtitle: "A daily feed of curated picks,\npersonalized recommendations, and more.",
+            title: String(localized: "Discover requires Plus or Pro"),
+            subtitle: String(localized: "A daily feed of curated picks,\npersonalized recommendations, and more."),
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
                 store.selectedPrimaryTab = .queue
@@ -260,7 +262,7 @@ public struct DiscoverView: View {
 
     private var discoverLoadingSkeleton: some View {
         adaptiveSectionView(
-            title: "Top Stories", sectionSlug: "top_picks",
+            title: String(localized: "Top Stories"), sectionSlug: "top_picks",
             cards: Array(Self.loadingCards.prefix(isRegularWidth ? 4 : 3)), isLoading: true
         )
         .redacted(reason: .placeholder)
@@ -368,7 +370,7 @@ public struct DiscoverView: View {
             onOpen: { openCard(card, section: sectionSlug) },
             onSave: {
                 let saved = store.toggleDiscoverCardInQueue(card, section: sectionSlug, suppressBanner: true)
-                showFeedbackToast(saved ? "Saved to Queue" : "Removed from Queue")
+                showFeedbackToast(saved ? String(localized: "Saved to Queue") : String(localized: "Removed from Queue"))
             },
             onLike: { recordPositiveFeedback(for: card, section: sectionSlug) },
             onShowSimilar: { similarArticlesSeed = card },
@@ -419,17 +421,17 @@ public struct DiscoverView: View {
 
     private func dismissedToastMessage(for target: NotInterestedTarget) -> String {
         switch target {
-        case .article: return "Hid article"
-        case .author(let name): return "Muted \(name)"
-        case .source(let domain): return "Muted \(domain)"
-        case .topic(let topic): return "Muted #\(topic)"
+        case .article: return String(localized: "Hid article")
+        case .author(let name): return String(localized: "Muted \(name)")
+        case .source(let domain): return String(localized: "Muted \(domain)")
+        case .topic(let topic): return String(localized: "Muted #\(topic)")
         }
     }
 
     private func recordPositiveFeedback(for card: DiscoverCardItem, section: String) {
         UserDefaults.standard.set("like", forKey: Self.feedbackPreferenceKey(for: card.id))
         store.sendDiscoverSignal(itemURL: card.canonicalURL, signal: "thumbs_up", section: section)
-        showFeedbackToast("We'll show more like this")
+        showFeedbackToast(String(localized: "We'll show more like this"))
     }
 
     private func showFeedbackToast(_ message: String, isError: Bool = false) {
@@ -463,13 +465,13 @@ public struct DiscoverView: View {
         if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
             showFeedbackToast(errorMessage, isError: true)
         } else if resetSucceeded {
-            showFeedbackToast("Restored hidden picks")
+            showFeedbackToast(String(localized: "Restored hidden picks"))
         } else {
-            showFeedbackToast("Restored hidden picks locally")
+            showFeedbackToast(String(localized: "Restored hidden picks locally"))
         }
     }
 
-    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func primaryCapsuleButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.semibold))

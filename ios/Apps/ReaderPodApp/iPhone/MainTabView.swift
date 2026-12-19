@@ -264,15 +264,19 @@ struct SignInSheet: View {
                             .frame(width: 52, height: 52)
                             .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
                             .accessibilityHidden(true)
-                        Text(reauthenticate ? "Verify Your Identity" : "Sign in to ReaderPod")
+                        Text(
+                            reauthenticate
+                                ? String(localized: "Verify Your Identity")
+                                : String(localized: "Sign in to ReaderPod")
+                        )
                             .font(DesignTokens.Typography.sectionHeader)
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                         Text(
                             reauthenticate
-                                ? "Sign in again to confirm this account change."
-                                : "Sync your library, highlights, and reading progress across devices."
+                                ? String(localized: "Sign in again to confirm this account change.")
+                                : String(localized: "Sync your library, highlights, and reading progress across devices.")
                         )
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -356,8 +360,8 @@ struct SignInSheet: View {
                             .accessibilityIdentifier("signin.emailSubmit")
                             .accessibilityHint(
                                 trimmedEmail.isEmpty
-                                    ? "Focuses the email address field"
-                                    : "Sends a 6-digit verification code to your email"
+                                    ? String(localized: "Focuses the email address field")
+                                    : String(localized: "Sends a 6-digit verification code to your email")
                             )
                             .animation(.smooth(duration: 0.18), value: trimmedEmail.isEmpty)
                         }
@@ -441,7 +445,7 @@ struct SignInSheet: View {
             }
             .scrollBounceBehavior(.basedOnSize)
             .scrollDismissesKeyboard(.interactively)
-            .navigationTitle(reauthenticate ? "Verify Account" : "Sign In")
+            .navigationTitle(reauthenticate ? String(localized: "Verify Account") : String(localized: "Sign In"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -458,7 +462,7 @@ struct SignInSheet: View {
             }
         }
         .alert(
-            alertPresentation?.title ?? "Sign In Failed",
+            alertPresentation?.title ?? String(localized: "Sign In Failed"),
             isPresented: Binding(get: { alertPresentation != nil }, set: { if !$0 { alertPresentation = nil } }),
             presenting: alertPresentation
         ) { presentation in
@@ -473,7 +477,7 @@ struct SignInSheet: View {
 
     private func authProviderButton<Icon: View>(
         action: AuthAction,
-        title: String,
+        title: LocalizedStringKey,
         style: AuthButtonStyle,
         onTapOverride: (() -> Void)? = nil,
         @ViewBuilder icon: () -> Icon
@@ -554,7 +558,9 @@ struct SignInSheet: View {
         if action == .sendCode, !isValidEmailAddress(trimmedEmail) {
             lastFailedAction = nil
             alertPresentation = AccountErrorPresentation(
-                title: "Invalid Email Address", message: "Please enter a valid email address.", recovery: .editEmail
+                title: String(localized: "Invalid Email Address"),
+                message: String(localized: "Please enter a valid email address."),
+                recovery: .editEmail
             )
             return
         }
@@ -580,7 +586,10 @@ struct SignInSheet: View {
                 }
             } catch {
                 guard !LiveServicesManager.isUserCancelledAuthError(error) else { return }
-                alertPresentation = LiveServicesManager.classifyAccountMutationError(error, defaultTitle: "Sign In Failed")
+                alertPresentation = LiveServicesManager.classifyAccountMutationError(
+                    error,
+                    defaultTitle: String(localized: "Sign In Failed")
+                )
             }
         }
     }

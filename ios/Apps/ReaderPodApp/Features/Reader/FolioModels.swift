@@ -11,9 +11,9 @@ public enum FolioEvidenceKind: String, Sendable {
 
     public var badgeLabel: String {
         switch self {
-        case .inArticle: return "In-Article Evidence"
-        case .externalRetrieval: return "External Context"
-        case .generalContext: return "General Context"
+        case .inArticle: return String(localized: "In-Article Evidence")
+        case .externalRetrieval: return String(localized: "External Context")
+        case .generalContext: return String(localized: "General Context")
         }
     }
 
@@ -46,7 +46,7 @@ public struct FolioExternalSource: Identifiable, Equatable, Hashable, Sendable {
         title: String,
         domain: String,
         url: String,
-        disclaimer: String = "External background — not stated in the article."
+        disclaimer: String = String(localized: "External background — not stated in the article.")
     ) {
         self.id = id
         self.title = title
@@ -189,40 +189,25 @@ public enum FolioError: Error, Equatable, Sendable {
     case cancelled
 
     public var userFacingMessage: String {
-        userFacingMessage(isChineseUI: false)
-    }
-
-    public func userFacingMessage(isChineseUI: Bool) -> String {
-        if isChineseUI {
-            switch self {
-            case .networkUnavailable:
-                return "当前似乎处于离线状态，请检查网络连接后重试。"
-            case .timedOut:
-                return "Folio 等待响应超时，请重试。"
-            case .rateLimited:
-                return "Folio 当前较忙，请稍后再试。"
-            case .serverError:
-                return "Folio 暂时无法完成此请求，请重试。"
-            case .emptyArticle:
-                return "这篇文章暂无可供 Folio 分析的正文内容。"
-            case .cancelled:
-                return "请求已取消。"
-            }
-        }
         switch self {
         case .networkUnavailable:
-            return "You appear to be offline. Check your connection and try again."
+            return String(localized: "You appear to be offline. Check your connection and try again.")
         case .timedOut:
-            return "Folio timed out waiting for a response. Please try again."
+            return String(localized: "Folio timed out waiting for a response. Please try again.")
         case .rateLimited:
-            return "Folio is temporarily busy. Please wait a moment and try again."
+            return String(localized: "Folio is temporarily busy. Please wait a moment and try again.")
         case .serverError:
-            return "Folio couldn't complete that request right now. Please try again."
+            return String(localized: "Folio couldn't complete that request right now. Please try again.")
         case .emptyArticle:
-            return "This article has no extracted text for Folio to analyze."
+            return String(localized: "This article has no extracted text for Folio to analyze.")
         case .cancelled:
-            return "Request cancelled."
+            return String(localized: "Request cancelled.")
         }
+    }
+
+    /// Backwards-compatible overload retained for callers outside this slice while migrating to String Catalogs.
+    public func userFacingMessage(isChineseUI _: Bool) -> String {
+        userFacingMessage
     }
 }
 
@@ -964,8 +949,8 @@ public enum P1DocumentKind: String, CaseIterable, Identifiable, Sendable {
 
     public var subtitle: String {
         switch self {
-        case .epub: return "DRM-free EPUB 2/3 with TOC & CFI locator bridge"
-        case .pdf: return "DRM-free PDF with PDFKit + reflowable text mode"
+        case .epub: return String(localized: "DRM-free EPUB 2/3 with TOC & CFI locator bridge")
+        case .pdf: return String(localized: "DRM-free PDF with PDFKit + reflowable text mode")
         }
     }
 }
