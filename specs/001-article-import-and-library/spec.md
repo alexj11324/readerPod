@@ -175,7 +175,7 @@ A successful submission is not proof of a saved article. The existing import rec
 
 ### Library Search field (#624)
 
-On iPhone, the Library Search home follows the [approved Search Home frame](https://www.figma.com/design/JS5EViwJvH8J0uUVNWff23?node-id=33-2854): a compact 2×2 shortcut grid, Content Types, Tags, and an always-visible bottom Search field next to the navigation control. Light and dark modes use the same layout. Already supported search results, collections, sorting, reading and audio actions keep their behavior. iPad retains its native split-view search placement.
+The approved iPhone Search directory ([#624](https://github.com/alexj11324/readerPod/issues/624), corrected in [#676](https://github.com/alexj11324/readerPod/issues/676)) is the library-sources prototype, not the earlier four-card frame. Use an always-visible native “Search your library” field below the navigation title; preserve the profile action and normal primary tabs. Show All Library, Favorites, Highlights and Archive as four full-width grouped rows, followed by Sources from saved items, Formats and Tags. No invented sources. Light and dark appearances share the same layout. Keep iPad split-view presentation and navigation, search results and playback unchanged.
 
 ### Loading-state parity (#664)
 

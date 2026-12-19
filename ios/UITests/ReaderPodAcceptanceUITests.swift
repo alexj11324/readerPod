@@ -191,26 +191,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
     @MainActor
     func testPage05_Search_RealQuery() throws {
-        app.launchArguments = ["--acceptance-screen", "search"]
+        // Populate the QA library explicitly; offline, empty installs must not invent results.
+        app.launchArguments = ["--marketing-mode", "--acceptance-screen", "search"]
         app.launch()
 
-        let dock = app.buttons["readerpod.search.navigation"].firstMatch
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let field = isPhone ? app.textFields["readerpod.search.field"].firstMatch : app.searchFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 8), "Search must be visible without a reveal gesture")
-        if isPhone {
-            XCTAssertTrue(dock.exists, "The layout includes a context button beside the search field")
-            XCTAssertTrue(app.staticTexts["Content Types"].exists)
-            XCTAssertTrue(app.buttons["Recents"].exists || app.staticTexts["Recents"].exists)
-            XCTAssertGreaterThan(field.frame.midY, app.windows.firstMatch.frame.midY)
-            XCTAssertEqual(field.frame.midY, dock.frame.midY, accuracy: 8)
-            snap("p05_figma_search_home")
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8), "Native search must appear without a reveal gesture")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let titles = ["All Library", "Favorites", "Highlights", "Archive"]
+            let rows = titles.map { app.buttons[$0].firstMatch }
+            XCTAssertTrue(rows.allSatisfy { $0.exists })
+            XCTAssertLessThan(field.frame.maxY, rows[0].frame.minY)
+            for (above, below) in zip(rows, rows.dropFirst()) {
+                XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY + 1)
+                XCTAssertEqual(above.frame.minX, below.frame.minX, accuracy: 1)
+            }
+            XCTAssertTrue(app.buttons["search.sources"].exists)
+            XCTAssertTrue(app.tabBars.buttons["Search"].exists)
+            snap("p05_native_search_directory")
         }
         field.tap()
-        field.typeText("river")
+        field.typeText("Why Books")
 
-        let riverMatch = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch
-        XCTAssertTrue(riverMatch.waitForExistence(timeout: 6), "Search should return matching 'river' article")
+        let match = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Why Books Don't Work")).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 6), "A saved article should match its actual title")
         snap("p05_search_results")
     }
 

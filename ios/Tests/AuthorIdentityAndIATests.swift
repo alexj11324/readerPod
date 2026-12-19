@@ -6,6 +6,45 @@ import Testing
 @Suite("Author Identity, 4-Class Images & Converged Add Sources IA (#12 & #48)")
 @MainActor
 struct AuthorIdentityAndIATests {
+    @Test("Source browsing groups URL aliases and keeps equally named publications separate")
+    func librarySourceDirectory() throws {
+        var article = try #require(ReaderPodAppStore.sampleItems.first)
+        article.sourceType = .web
+        article.sourceDomain = "WWW.NYTIMES.COM"
+        article.savedAt = Date(timeIntervalSince1970: 100)
+        var other = article
+        other.sourceDomain = "news.nytimes.com"
+        other.savedAt = Date(timeIntervalSince1970: 200)
+        other.state = .archive
+        var recent = article
+        recent.sourceDomain = "m.nytimes.com"
+        recent.savedAt = Date(timeIntervalSince1970: 300)
+        let directory = LibrarySource.directory(for: [article, other, recent])
+        #expect(directory.map { $0.source.domain } == ["nytimes.com", "news.nytimes.com"])
+        #expect(Set(directory.map(\.title)).count == 2)
+        #expect(article.librarySource == recent.librarySource)
+        #expect(other.librarySource != recent.librarySource)
+    }
+
+    @Test("Unresolved wrapper, local file and newsletter placeholders never supply a source")
+    func librarySourceAttribution() throws {
+        var item = try #require(ReaderPodAppStore.sampleItems.first)
+        item.sourceType = .web
+        item.authors = ["Bloomberg"]
+        item.canonicalURL = "https://apple.news/example"
+        for host in ["apple.news", "newsletter.readerpod.local", "newsletter.local", "unknown.invalid", ""] {
+            item.sourceDomain = host
+            #expect(item.librarySource == nil)
+        }
+        item.canonicalURL = "https://www.nytimes.com/article"
+        #expect(item.librarySource?.domain == "nytimes.com")
+        item.sourceType = .pdf
+        #expect(item.librarySource == nil)
+        item.sourceType = .xPost
+        item.sourceDomain = "twitter.com"
+        #expect(item.librarySource?.domain == "x.com")
+    }
+
     @Test("An X import identifier is not an article title, but a genuine numeric headline is kept")
     func readerDoesNotDisplayXImportIdentifier() throws {
         var article = try #require(ReaderPodAppStore.sampleItems.first)

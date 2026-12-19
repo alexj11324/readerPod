@@ -111,3 +111,37 @@ struct PlayingArticleThumbnail: View {
         )
     }
 }
+
+/// Browsing the private library must not send its list of domains to a favicon provider.
+struct LibrarySourceIcon: View {
+    let source: LibrarySource
+    let size: CGFloat
+
+    private var cachedIcon: UIImage? {
+        let urls = [EditorialBrandMetadataCache.iconURL(for: source.domain),
+                    EditorialBrandColorExtractor.faviconURL(for: source.domain)]
+        for case let url? in urls {
+            if let icon = RemoteImageCache.shared.cachedImage(for: url, maxPixelSize: 256) {
+                return icon
+            }
+        }
+        return nil
+    }
+
+    var body: some View {
+        Group {
+            if let asset = SourceFaviconView.bundledBrandAssetName(for: source.domain) {
+                Image(asset).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: size / 4))
+            } else if let cachedIcon {
+                Image(uiImage: cachedIcon).resizable().scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: size / 4))
+            } else {
+                Image(systemName: "globe").resizable().scaledToFit()
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+    }
+}
