@@ -32,6 +32,7 @@ public struct PromotionalOfferPopupView: View {
     @State private var isPurchasing: Bool = false
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
+    @State private var offerCodeSheetOpenedAt = Date()
     @State private var offerCodeAccount: LiveServicesManager.ProductReadLease?
     @State private var isSyncingOfferCode: Bool = false
     @State private var pendingRetryAction: RetryAction? = nil
@@ -179,8 +180,8 @@ public struct PromotionalOfferPopupView: View {
                     isSyncingOfferCode = true
                     defer { isSyncingOfferCode = false }
 
-                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
-                       resolvedTier.isPaid {
+                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt),
+                       LiveServicesManager.productReadLease == account, resolvedTier.isPaid {
                         pendingRetryAction = nil
                         LiveServicesManager.track(
                             "offer_code_redeemed",
@@ -510,6 +511,7 @@ public struct PromotionalOfferPopupView: View {
                     Button {
                         guard let account = LiveServicesManager.productReadLease else { return }
                         offerCodeAccount = account
+                        offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
                             "promo_popup_redeem_code_tapped",
                             properties: ["campaign_id": presentation.campaignID]

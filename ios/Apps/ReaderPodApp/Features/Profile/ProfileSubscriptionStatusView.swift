@@ -189,31 +189,19 @@ struct SubscriptionStatusView: View {
                     isRedeemingOfferCode = true
                     defer { isRedeemingOfferCode = false }
 
-                    let previousTier = store.paidSubscriptionTier
-                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
-                       resolvedTier.isPaid {
-                        store.applyPaidSubscriptionTier(resolvedTier)
-                        let didActivateOrUpgrade = resolvedTier > previousTier
-                        let didRedeemSameTierCode: Bool
-                        if didActivateOrUpgrade {
-                            didRedeemSameTierCode = false
-                        } else {
-                            didRedeemSameTierCode = await LiveServicesManager.hasVerifiedOfferCodeTransaction(since: offerCodeSheetOpenedAt)
-                        }
-                        if LiveServicesManager.productReadLease == account,
-                           didActivateOrUpgrade || didRedeemSameTierCode {
-                            LiveServicesManager.track(
-                                "offer_code_redeemed",
-                                properties: [
-                                    "source": "profile_subscription",
-                                    "tier": resolvedTier.rawValue
-                                ]
-                            )
-                            canRetryRestore = false
-                            alertTitle = "Offer Code Redeemed"
-                            alertMessage = "Your ReaderPod \(resolvedTier.displayName) access is available on this account."
-                            isPresentingAlert = true
-                        }
+                    if let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt),
+                       LiveServicesManager.productReadLease == account, resolvedTier.isPaid {
+                        LiveServicesManager.track(
+                            "offer_code_redeemed",
+                            properties: [
+                                "source": "profile_subscription",
+                                "tier": resolvedTier.rawValue
+                            ]
+                        )
+                        canRetryRestore = false
+                        alertTitle = "Offer Code Redeemed"
+                        alertMessage = "Your ReaderPod \(resolvedTier.displayName) access is available on this account."
+                        isPresentingAlert = true
                     }
                 case .failure(let error):
                     LiveServicesManager.track(

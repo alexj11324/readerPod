@@ -1174,67 +1174,32 @@ public enum LiveServicesManager {
         }
     }
 
-    /// A verified device purchase can justify syncing; only the account's RevenueCat entitlements grant access.
-    private static func hasVerifiedStoreKitSubscription() async -> Bool {
-        for await result in Transaction.currentEntitlements {
-            if case .verified(let transaction) = result,
-               matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
-               ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
-               transaction.revocationDate == nil
-            {
-                return true
-            }
-        }
-        return false
-    }
-
-    /// Syncs StoreKit 2 and RevenueCat immediately after Apple's `.offerCodeRedemption` sheet completes,
-    /// resolving the exact active tier (`.free`, `.plus`, or `.pro`) so redeeming either a Plus or Pro
-    /// App Store Offer Code (including upgrading from Plus to Pro) updates entitlements accurately.
+    /// The legacy system sheet reports dismissal, not whether a code was redeemed.
+    /// Purchases observes new transactions and publishes CustomerInfo updates itself, including
+    /// ones that arrive after the sheet closes. Never restore the device receipt here.
     static func refreshSubscriptionTierAfterOfferCodeRedemption(
-        for lease: ProductReadLease
+        for lease: ProductReadLease, since openedAt: Date
     ) async -> SubscriptionTier? {
         guard hasSubscriptionIdentity(lease) else { return nil }
-        // Synchronize newly redeemed App Store Offer Code transactions into StoreKit 2.
-        try? await AppStore.sync()
-        guard hasSubscriptionIdentity(lease) else { return nil }
-        let hasStoreSubscription = await hasVerifiedStoreKitSubscription()
-        guard hasSubscriptionIdentity(lease) else { return nil }
+        for await result in Transaction.currentEntitlements {
+            guard hasSubscriptionIdentity(lease) else { return nil }
+            guard case .verified(let transaction) = result,
+                  matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
+                  ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
+                  transaction.revocationDate == nil, transaction.offer?.type == .code,
+                  transaction.purchaseDate >= openedAt else { continue }
 
-        Purchases.shared.invalidateCustomerInfoCache()
-        if hasStoreSubscription, let info = try? await Purchases.shared.syncPurchases(),
-           hasSubscriptionIdentity(lease),
-           let verified = subscriptionVerification(from: info, allowingFree: false) {
+            // A device transaction only identifies the redemption. It cannot grant this account access.
+            guard let info = try? await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent),
+                  hasSubscriptionIdentity(lease),
+                  let verified = subscriptionVerification(from: info, allowingFree: false),
+                  info.entitlements.activeInCurrentEnvironment.values.contains(where: {
+                      $0.productIdentifier == transaction.productID
+                  }) else { return nil }
             ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
             return verified.tier
         }
-        let result = await checkSubscriptionStatus(for: lease)
-        guard hasSubscriptionIdentity(lease) else { return nil }
-        ReaderPodAppStore.current?.applySubscriptionCheck(result, for: lease)
-        return result.verification?.tier
-    }
-
-    /// Returns `true` when StoreKit 2 holds a verified, non-revoked `.code` offer transaction signed or
-    /// purchased around or after `referenceDate` (distinguishes a same-tier Plus/Pro offer-code renewal
-    /// from cancelling the redemption sheet while already subscribed).
-    public static func hasVerifiedOfferCodeTransaction(since referenceDate: Date) async -> Bool {
-        let cutoff = referenceDate.addingTimeInterval(-15)
-        for await result in Transaction.currentEntitlements {
-            guard case .verified(let transaction) = result,
-                  Purchases.isConfigured,
-                  matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox),
-                  ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID),
-                  transaction.revocationDate == nil
-            else {
-                continue
-            }
-            if transaction.offer?.type == .code,
-               max(transaction.signedDate, transaction.purchaseDate) >= cutoff
-            {
-                return true
-            }
-        }
-        return false
+        return nil
     }
 
     public static func signOut() async {

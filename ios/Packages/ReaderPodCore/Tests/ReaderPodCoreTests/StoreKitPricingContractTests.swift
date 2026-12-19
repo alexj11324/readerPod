@@ -597,7 +597,6 @@ struct StoreKitPricingContractTests {
         #expect(liveServicesSrc.contains("ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)"))
         #expect(liveServicesSrc.contains("Transaction.currentEntitlements"))
         #expect(liveServicesSrc.contains("transaction.revocationDate == nil"))
-        #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
     }
 
     @Test func proPaywallUsesDynamicStorePricesAndZeroHardcodedPricesOrFakeDiscounts() throws {
@@ -828,15 +827,21 @@ struct StoreKitPricingContractTests {
     @Test func offerCodeRedemptionIsCompliantAndTierAwareAcrossAllSurfaces() throws {
         let iosDir = iosDirectoryURL()
 
-        // 1. LiveServicesManager must sync StoreKit 2 + RevenueCat and resolve exact Plus/Pro SubscriptionTier
+        // The sheet is not a restore request. The SDK posts new transactions; a pre-existing
+        // paid entitlement or a sheet dismissal alone must not produce a redemption confirmation.
         let liveServicesURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift")
         let liveServicesSrc = try String(contentsOf: liveServicesURL, encoding: .utf8)
-        #expect(liveServicesSrc.contains("func refreshSubscriptionTierAfterOfferCodeRedemption("))
-        #expect(liveServicesSrc.contains("AppStore.sync()"))
-        #expect(liveServicesSrc.contains("Purchases.shared.invalidateCustomerInfoCache()"))
-        #expect(liveServicesSrc.contains("Purchases.shared.syncPurchases()"))
-        #expect(liveServicesSrc.contains("ReaderPodSubscriptionCatalog.allKnownProductIDs"))
-        #expect(liveServicesSrc.contains("transaction.offer?.type == .code"))
+        let start = try #require(liveServicesSrc.range(of: "static func refreshSubscriptionTierAfterOfferCodeRedemption("))
+        let end = try #require(liveServicesSrc[start.upperBound...].range(of: "\n    }"))
+        let redemption = liveServicesSrc[start.lowerBound..<end.lowerBound]
+        #expect(!redemption.contains("AppStore.sync("))
+        #expect(!redemption.contains("syncPurchases("))
+        #expect(!redemption.contains("restorePurchases("))
+        #expect(redemption.contains("transaction.offer?.type == .code"))
+        #expect(redemption.contains("transaction.purchaseDate >= openedAt"))
+        #expect(redemption.contains("subscriptionVerification(from: info, allowingFree: false)"))
+        #expect(redemption.contains("$0.productIdentifier == transaction.productID"))
+        #expect(liveServicesSrc.contains("Purchases.shared.restorePurchases()"))
 
         // 2. ProPaywallView must expose feature-flagged Redeem Code, wire .offerCodeRedemption, track PostHog events,
         //    and activate exact Plus/Pro SubscriptionTier
@@ -845,7 +850,7 @@ struct StoreKitPricingContractTests {
         #expect(paywallSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
         #expect(paywallSrc.contains("\"Redeem Code\""))
         #expect(paywallSrc.contains(".offerCodeRedemption(isPresented:"))
-        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
+        #expect(paywallSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt)"))
         #expect(paywallSrc.contains("onActivateTier("))
         #expect(paywallSrc.contains("\"offer_code_sheet_opened\""))
         #expect(paywallSrc.contains("\"offer_code_redeemed\""))
@@ -856,15 +861,14 @@ struct StoreKitPricingContractTests {
         let profileSubSrc = try String(contentsOf: profileSubURL, encoding: .utf8)
         #expect(profileSubSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
         #expect(profileSubSrc.contains(".offerCodeRedemption(isPresented:"))
-        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
-        #expect(profileSubSrc.contains("store.applyPaidSubscriptionTier(resolvedTier)"))
+        #expect(profileSubSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt)"))
         #expect(!profileSubSrc.contains("store.isProEntitled = true"))
 
         // 4. PromotionalOfferPopupView must gate Redeem Code by feature flag, use tier-aware redemption refresh, and pass exact tier
         let promoURL = iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift")
         let promoSrc = try String(contentsOf: promoURL, encoding: .utf8)
         #expect(promoSrc.contains("LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled)"))
-        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account)"))
+        #expect(promoSrc.contains("LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt)"))
         #expect(promoSrc.contains("onActivateTier(resolvedTier)"))
 
         // An offer code initiates sync; only RevenueCat's resulting entitlement can upgrade Plus to Pro.
