@@ -524,6 +524,7 @@ struct FeedDirectoryListSection: View {
                             onTapRow: { onTapRow(item) }
                         )
                         .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("addSources.directoryRow.\(item.id)")
 
                         if index < items.count - 1 {
@@ -660,6 +661,7 @@ struct FeedsEmptyPopularSection: View {
                             }
                         )
                         .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("feeds.empty.popular.row.\(item.id)")
 
                         if index < popularItems.count - 1 {

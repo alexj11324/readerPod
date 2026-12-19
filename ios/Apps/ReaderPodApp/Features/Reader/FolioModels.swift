@@ -204,11 +204,6 @@ public enum FolioError: Error, Equatable, Sendable {
             return String(localized: "Request cancelled.")
         }
     }
-
-    /// Backwards-compatible overload retained for callers outside this slice while migrating to String Catalogs.
-    public func userFacingMessage(isChineseUI _: Bool) -> String {
-        userFacingMessage
-    }
 }
 
 public enum FolioLiveClient {

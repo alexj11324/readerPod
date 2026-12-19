@@ -288,8 +288,8 @@ public struct AddSourcesView: View {
                 }
 
                 if selectedTab == .feedsAndWriters {
-                    if !visibleRouteBuilders.isEmpty {
-                        ToolbarItem(placement: .topBarTrailing) {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if !visibleRouteBuilders.isEmpty {
                             Menu {
                                 ForEach(visibleRouteBuilders) { builder in
                                     Button {
@@ -304,22 +304,16 @@ public struct AddSourcesView: View {
                             .accessibilityLabel("Add platform channel")
                             .accessibilityIdentifier("addSources.routeBuilder.menu")
                         }
-                    }
 
-                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             activeModalSheet = .languagePicker
                         } label: {
-                            HStack(spacing: DesignTokens.Spacing.xs) {
-                                Image(systemName: "globe")
-                                    .font(DesignTokens.Typography.captionSemibold)
-                                Text(languagePreferences.feedDiscoveryPillLabel)
-                                    .font(DesignTokens.Typography.captionSemibold)
-                                    .fixedSize()
-                                Image(systemName: "chevron.down")
-                                    .font(DesignTokens.Typography.badge)
-                            }
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            Label("Feed Languages", systemImage: "globe")
+                                .foregroundStyle(
+                                    languagePreferences.feedDiscoveryShowAllLanguages
+                                        ? DesignTokens.Colors.textPrimary
+                                        : DesignTokens.Colors.readableLink(for: colorScheme)
+                                )
                         }
                         .accessibilityLabel("Filter feed languages: \(languagePreferences.feedDiscoveryPillLabel)")
                         .accessibilityIdentifier("add_sources.language_picker")
