@@ -101,4 +101,123 @@ extension ArticleReaderView {
         }
         showToast(icon: "highlighter", message: String(localized: "Highlighted spoken passage"))
     }
+
+    func handleReaderSheetDismiss() {
+        if store.audioPlayer.isExpandedPlayerPresented {
+            store.audioPlayer.isExpandedPlayerPresented = false
+        }
+    }
+
+    @ViewBuilder
+    func readerAuthorDetailDestination() -> some View {
+        AuthorDetailView(
+            authorName: resolvedAuthorDisplayName,
+            sourceDomain: liveItem.effectivePublisherDomain,
+            sourceArticleURL: liveItem.canonicalURL,
+            authorID: resolvedAuthorID,
+            authorAvatarURL: resolvedAuthorAvatarURL?.absoluteString,
+            store: store,
+            onAvatarResolved: { resolvedURL in
+                if cachedAuthorAvatarURL != resolvedURL {
+                    cachedAuthorAvatarURL = resolvedURL
+                    authorAvatarRefreshToken += 1
+                }
+                openTracker.recordAvatarResolution(
+                    hasAvatarURL: true,
+                    isCached: false,
+                    isPersonalSite: cachedAuthorProfile?.isPersonalSite == true,
+                    isOffline: store.isOfflineMode
+                )
+                refreshAuthorIdentityState()
+            }
+        )
+    }
+
+    @ViewBuilder
+    func readerSheetContent(for sheet: ReaderActiveSheet, proxy: ScrollViewProxy) -> some View {
+        switch sheet {
+        case .folio(let selectedBlock, let selectedQuote, let initialPrompt):
+            let effectiveFolioBlock = selectedBlock.map { block in
+                (selectedQuote?.isEmpty == false)
+                    ? ContentBlock(locatorID: block.locatorID, position: block.position, blockType: block.blockType, plainText: selectedQuote!, mediaRef: block.mediaRef)
+                    : block
+            }
+            FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
+        case .audioPlayer:
+            audioPlayerSheet(in: proxy)
+        case .notebook:
+            ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
+        case .similar:
+            SimilarArticlesSheet(
+                seedTitle: liveItem.title,
+                seedURL: liveItem.canonicalURL,
+                candidates: similarCandidates,
+                store: store,
+                onOpen: { card in activeSheet = nil; pushedReaderArticle = store.makePreviewItem(from: card) }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        case .editTags:
+            AddTagsSheetView(itemTitle: liveItem.title, existingTags: liveItem.tags, suggestedTags: store.allTags, onSave: { store.setTags($0, for: liveItem.id) })
+        case .appearance:
+            AppearanceSheetView(
+                settings: $store.appearance,
+                includesChineseScript: detectedArticleLanguage.hasPrefix("zh") || (languageMode != .original && targetLanguage == .zhHans),
+                onActivateSearch: {
+                    activeSheet = nil
+                    Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }
+                }
+            )
+        case .annotationEditor(let block, let anchor, let selectedQuote):
+            let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
+            let activeText = selectedQuote.flatMap { $0.isEmpty ? nil : $0 }
+                ?? existingAnnotation.flatMap { $0.quotedText.isEmpty ? nil : $0.quotedText }
+                ?? activeDisplayText(for: block)
+            let effectiveLanguage = anchor?.viewLanguage ?? (languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue)
+            let effectiveTrack = anchor?.track ?? (languageMode == .fullTranslation ? .translation : .original)
+            let effectiveVersion = anchor?.contentVersion ?? ArticleDocumentProjectionCache.shared.contentVersion(for: liveItem.articleID)
+            BlockAnnotationEditorSheet(
+                item: liveItem,
+                block: block,
+                quotedText: activeText,
+                existing: existingAnnotation,
+                viewLanguage: effectiveLanguage,
+                onSave: { color, note in
+                    let targetItem = ensurePersistedLibraryItem()
+                    if let existing = existingAnnotation, existing.itemID == targetItem.id {
+                        store.updateAnnotationNote(id: existing.id, noteBody: note); store.updateAnnotationColor(id: existing.id, color: color)
+                    } else {
+                        _ = store.upsertAnnotation(
+                            item: targetItem,
+                            locatorID: block.locatorID,
+                            quotedText: activeText,
+                            noteBody: note,
+                            color: color,
+                            viewLanguage: effectiveLanguage,
+                            utf16Start: anchor?.utf16Start,
+                            utf16Length: anchor?.utf16Length,
+                            prefixContext: anchor?.prefixContext,
+                            suffixContext: anchor?.suffixContext,
+                            track: effectiveTrack,
+                            contentVersion: effectiveVersion
+                        )
+                    }
+                },
+                onDelete: { if let existing = existingAnnotation { removeHighlightWithUndo(existing) } }
+            )
+        case .safari(let url):
+            SafariFallbackView(url: url).ignoresSafeArea()
+        }
+    }
+
+    @ViewBuilder
+    func readerFullScreenMediaContent(for media: ReaderFullScreenMedia) -> some View {
+        switch media {
+        case .image(let imageURL, let refererURL):
+            FullScreenImageViewer(url: imageURL, refererURL: refererURL, enableCustomSwipeToDismiss: false)
+                .navigationTransition(.zoom(sourceID: "reader-img-\(imageURL.absoluteString)", in: mediaZoomNamespace))
+        case .video:
+            ReaderFullScreenMediaView(media: media)
+        }
+    }
 }

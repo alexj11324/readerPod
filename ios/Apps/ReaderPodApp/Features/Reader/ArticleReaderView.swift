@@ -33,7 +33,7 @@ public struct ArticleReaderView: View {
     @State var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var citationFlashLocatorID: String?
 
-    @State private var findController = ReaderDocumentFindController()
+    @State var findController = ReaderDocumentFindController()
 
     @State private var toastState: ReaderToastState? = nil
     @State var scrollMetrics = ReaderScrollMetrics()
@@ -51,12 +51,12 @@ public struct ArticleReaderView: View {
     @State private var resolvedMastheadIsDarkSurface: Bool? = nil
     @State private var depthLease = ReaderDepthLease()
     @State private var completedExtractionTaskKey: String? = nil
-    @State private var authorAvatarRefreshToken: Int = 0
-    @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
-    @State private var cachedAuthorAvatarURL: URL? = nil
-    @State private var openTracker = ReaderOpenTelemetryTracker()
+    @State var authorAvatarRefreshToken: Int = 0
+    @State var cachedAuthorProfile: AuthorEntityProfile? = nil
+    @State var cachedAuthorAvatarURL: URL? = nil
+    @State var openTracker = ReaderOpenTelemetryTracker()
     @State var imagePrefetchCoordinator = ImagePrefetchCoordinator()
-    @Namespace private var mediaZoomNamespace
+    @Namespace var mediaZoomNamespace
 
     public init(
         item: LibraryItemViewModel,
@@ -190,7 +190,7 @@ public struct ArticleReaderView: View {
         return enriched
     }
 
-    private func activeDisplayText(for block: ContentBlock) -> String {
+    func activeDisplayText(for block: ContentBlock) -> String {
         let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
             ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
         switch languageMode {
@@ -207,7 +207,7 @@ public struct ArticleReaderView: View {
         let tCount = languageMode == .original ? 0 : LiveTranslationCache.shared.translations.count
         return "\(aid)|v\(ver)|b\(displayBlocks.count)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|t\(tCount)"
     }
-    private func refreshFindSnapshot() {
+    func refreshFindSnapshot() {
         findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
 
@@ -229,35 +229,73 @@ public struct ArticleReaderView: View {
         let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
             && (isExtractingContent || !hasCompletedExtractionCheck)
         return ScrollViewReader { proxy in
-            ZStack(alignment: .bottom) {
-                theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
+            let scrollLayer = readerScrollContainer(
+                proxy: proxy,
+                currentItem: currentItem,
+                blocks: blocks,
+                previewTextBlocks: previewTextBlocks,
+                effectiveBodyCompleteness: effectiveBodyCompleteness,
+                articleRefererURL: articleRefererURL,
+                isPaywallHandoff: isPaywallHandoff,
+                isAwaitingExtraction: isAwaitingExtraction
+            )
+            let trackedLayer = applyReaderLifecycleModifiers(to: scrollLayer, proxy: proxy)
+            applyReaderPresentationModifiers(
+                to: trackedLayer,
+                proxy: proxy,
+                isAwaitingExtraction: isAwaitingExtraction
+            )
+        }
+        .environment(\.colorScheme, effectiveThemeColorScheme)
+        .preferredColorScheme(theme.preferredColorScheme)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.hidden, for: .tabBar)
+        .alert("Delete article?", isPresented: $isConfirmingDelete) {
+            Button("Delete Article", role: .destructive) { deleteCurrentArticle() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This permanently removes the article from your library.") }
+    }
 
-                let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
-                let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
-                    ? nil
-                    : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
-                let mastheadDomain = currentItem.effectivePublisherDomain
-                let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
-                let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
-                let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
-                let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
-                let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
-                    LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
-                }
-                ScrollView {
-                    VStack(spacing: 0) {
-                        if showBrandMasthead {
-                            ArticlePublicationMastheadView(
-                                domain: mastheadDomain,
-                                sourceType: currentItem.sourceType,
-                                publicationTitle: mastheadTitle,
-                                theme: theme,
-                                onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
-                            )
-                        }
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            if isAwaitingExtraction {
-                                VStack(alignment: .leading, spacing: 18) {
+    private func readerScrollContainer(
+        proxy: ScrollViewProxy,
+        currentItem: LibraryItemViewModel,
+        blocks: [ContentBlock],
+        previewTextBlocks: [ContentBlock],
+        effectiveBodyCompleteness: BodyCompleteness,
+        articleRefererURL: URL?,
+        isPaywallHandoff: Bool,
+        isAwaitingExtraction: Bool
+    ) -> some View {
+        let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
+        let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
+            ? nil
+            : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
+        let mastheadDomain = currentItem.effectivePublisherDomain
+        let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
+        let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
+        let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
+        let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
+        let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
+            LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
+        }
+        return ZStack(alignment: .bottom) {
+            theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    if showBrandMasthead {
+                        ArticlePublicationMastheadView(
+                            domain: mastheadDomain,
+                            sourceType: currentItem.sourceType,
+                            publicationTitle: mastheadTitle,
+                            theme: theme,
+                            onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
+                        )
+                    }
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if isAwaitingExtraction {
+                            VStack(alignment: .leading, spacing: 18) {
                                     articleHeader(isPaywallHandoff: false, isLoading: true)
                                     ArticleLoadingSkeletonView(appearance: store.appearance)
                                 }
@@ -523,6 +561,13 @@ public struct ArticleReaderView: View {
                 }
                 .padding(.bottom, 10)
             }
+    }
+
+    private func applyReaderLifecycleModifiers<Content: View>(
+        to content: Content,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        content
             .readerNativeFindHost(controller: findController)
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: readerArticleTaskKey) {
@@ -661,6 +706,14 @@ public struct ArticleReaderView: View {
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
+    }
+
+    private func applyReaderPresentationModifiers<Content: View>(
+        to content: Content,
+        proxy: ScrollViewProxy,
+        isAwaitingExtraction: Bool
+    ) -> some View {
+        content
             .toolbar {
                 if !isAwaitingExtraction && canRunFullArticleFeatures {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -686,100 +739,18 @@ public struct ArticleReaderView: View {
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
-                AuthorDetailView(
-                    authorName: resolvedAuthorDisplayName, sourceDomain: liveItem.effectivePublisherDomain,
-                    sourceArticleURL: liveItem.canonicalURL, authorID: resolvedAuthorID,
-                    authorAvatarURL: resolvedAuthorAvatarURL?.absoluteString, store: store,
-                    onAvatarResolved: { resolvedURL in
-                        if cachedAuthorAvatarURL != resolvedURL {
-                            cachedAuthorAvatarURL = resolvedURL
-                            authorAvatarRefreshToken += 1
-                        }
-                        openTracker.recordAvatarResolution(hasAvatarURL: true, isCached: false, isPersonalSite: cachedAuthorProfile?.isPersonalSite == true, isOffline: store.isOfflineMode)
-                        refreshAuthorIdentityState()
-                    }
-                )
+                readerAuthorDetailDestination()
             }
             .navigationDestination(item: $pushedReaderArticle) { article in
                 ArticleReaderView(item: article, store: store)
             }
-            .sheet(item: $activeSheet, onDismiss: {
-                if store.audioPlayer.isExpandedPlayerPresented { store.audioPlayer.isExpandedPlayerPresented = false }
-            }) { sheet in
-                switch sheet {
-                case .folio(let selectedBlock, let selectedQuote, let initialPrompt):
-                    let effectiveFolioBlock = selectedBlock.map { block in
-                        (selectedQuote?.isEmpty == false)
-                            ? ContentBlock(locatorID: block.locatorID, position: block.position, blockType: block.blockType, plainText: selectedQuote!, mediaRef: block.mediaRef)
-                            : block
-                    }
-                    FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
-                case .audioPlayer:
-                    audioPlayerSheet(in: proxy)
-                case .notebook:
-                    ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
-                case .similar:
-                    SimilarArticlesSheet(
-                        seedTitle: liveItem.title, seedURL: liveItem.canonicalURL, candidates: similarCandidates, store: store,
-                        onOpen: { card in activeSheet = nil; pushedReaderArticle = store.makePreviewItem(from: card) }
-                    )
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                case .editTags:
-                    AddTagsSheetView(itemTitle: liveItem.title, existingTags: liveItem.tags, suggestedTags: store.allTags, onSave: { store.setTags($0, for: liveItem.id) })
-                case .appearance:
-                    AppearanceSheetView(
-                        settings: $store.appearance,
-                        includesChineseScript: detectedArticleLanguage.hasPrefix("zh") || (languageMode != .original && targetLanguage == .zhHans),
-                        onActivateSearch: {
-                            activeSheet = nil
-                            Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }
-                        }
-                    )
-                case .annotationEditor(let block, let anchor, let selectedQuote):
-                    let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
-                    let activeText = selectedQuote.flatMap { $0.isEmpty ? nil : $0 }
-                        ?? existingAnnotation.flatMap { $0.quotedText.isEmpty ? nil : $0.quotedText }
-                        ?? activeDisplayText(for: block)
-                    let effectiveLanguage = anchor?.viewLanguage ?? (languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue)
-                    let effectiveTrack = anchor?.track ?? (languageMode == .fullTranslation ? .translation : .original)
-                    let effectiveVersion = anchor?.contentVersion ?? ArticleDocumentProjectionCache.shared.contentVersion(for: liveItem.articleID)
-                    BlockAnnotationEditorSheet(
-                        item: liveItem, block: block, quotedText: activeText, existing: existingAnnotation, viewLanguage: effectiveLanguage,
-                        onSave: { color, note in
-                            let targetItem = ensurePersistedLibraryItem()
-                            if let existing = existingAnnotation, existing.itemID == targetItem.id {
-                                store.updateAnnotationNote(id: existing.id, noteBody: note); store.updateAnnotationColor(id: existing.id, color: color)
-                            } else {
-                                _ = store.upsertAnnotation(item: targetItem, locatorID: block.locatorID, quotedText: activeText, noteBody: note, color: color, viewLanguage: effectiveLanguage, utf16Start: anchor?.utf16Start, utf16Length: anchor?.utf16Length, prefixContext: anchor?.prefixContext, suffixContext: anchor?.suffixContext, track: effectiveTrack, contentVersion: effectiveVersion)
-                            }
-                        },
-                        onDelete: { if let existing = existingAnnotation { removeHighlightWithUndo(existing) } }
-                    )
-                case .safari(let url):
-                    SafariFallbackView(url: url).ignoresSafeArea()
-                }
+            .sheet(item: $activeSheet, onDismiss: handleReaderSheetDismiss) { sheet in
+                readerSheetContent(for: sheet, proxy: proxy)
             }
             .environment(\.readerMediaZoomNamespace, mediaZoomNamespace)
             .fullScreenCover(item: $activeFullScreenMedia) { media in
-                switch media {
-                case .image(let imageURL, let refererURL):
-                    FullScreenImageViewer(url: imageURL, refererURL: refererURL, enableCustomSwipeToDismiss: false)
-                        .navigationTransition(.zoom(sourceID: "reader-img-\(imageURL.absoluteString)", in: mediaZoomNamespace))
-                case .video:
-                    ReaderFullScreenMediaView(media: media)
-                }
+                readerFullScreenMediaContent(for: media)
             }
-        }
-        .environment(\.colorScheme, effectiveThemeColorScheme)
-        .preferredColorScheme(theme.preferredColorScheme)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarVisibility(.hidden, for: .tabBar)
-        .alert("Delete article?", isPresented: $isConfirmingDelete) {
-            Button("Delete Article", role: .destructive) { deleteCurrentArticle() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("This permanently removes the article from your library.") }
     }
 
     // MARK: - Top-Right Liquid Glass Toolbar Group (A文 | 🔊 | 🔖 | •••)
@@ -939,20 +910,20 @@ public struct ArticleReaderView: View {
     // MARK: - Article Header & Hero Editorial Artwork (Figma `03A_reader_top`)
 
     private var resolvedAuthorProfile: AuthorEntityProfile? { cachedAuthorProfile }
-    private var resolvedAuthorID: String? { liveItem.authorID ?? cachedAuthorProfile?.authorID }
-    private var resolvedAuthorAvatarURL: URL? {
+    var resolvedAuthorID: String? { liveItem.authorID ?? cachedAuthorProfile?.authorID }
+    var resolvedAuthorAvatarURL: URL? {
         _ = authorAvatarRefreshToken
         return cachedAuthorAvatarURL
             ?? liveItem.authorAvatarURL.flatMap(URL.init(string:))
             ?? cachedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
     }
-    private var resolvedAuthorDisplayName: String {
+    var resolvedAuthorDisplayName: String {
         let raw = liveItem.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let domain = liveItem.effectivePublisherDomain
         if let profile = cachedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(domain) == .orderedSame { return profile.displayName }
         return raw.isEmpty ? liveItem.effectivePublisherDisplayName : raw
     }
-    private func refreshAuthorIdentityState() {
+    func refreshAuthorIdentityState() {
         let current = liveItem
         let effectiveDomain = current.effectivePublisherDomain
         let nextProfile = AuthorDirectory.profile(forAuthorID: current.authorID, authorName: current.effectiveBylineDisplay, domain: effectiveDomain)
@@ -1088,7 +1059,7 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private func removeHighlightWithUndo(_ annotation: ReaderAnnotation) {
+    func removeHighlightWithUndo(_ annotation: ReaderAnnotation) {
         store.deleteAnnotation(id: annotation.id)
         showToast(icon: "trash", message: String(localized: "Highlight removed"), undoActionTitle: String(localized: "Undo"), undoKind: .restoreAnnotation(annotation))
     }
