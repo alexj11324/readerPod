@@ -251,6 +251,7 @@ targets:
       properties:
         CFBundleDisplayName: "$(READERPOD_SHARE_DISPLAY_NAME)"
         READERPOD_APP_GROUP: "$(READERPOD_APP_GROUP)"
+        READERPOD_APP_SCHEME: "$(READERPOD_APP_SCHEME)"
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -279,6 +280,7 @@ targets:
         Development:
           PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.dev.share
           READERPOD_APP_GROUP: group.app.readerpod.dev.shared
+          READERPOD_APP_SCHEME: readerpod-dev
           READERPOD_SHARE_DISPLAY_NAME: Save to ReaderPod Dev
           CODE_SIGN_STYLE: Manual
           CODE_SIGN_IDENTITY: Apple Development

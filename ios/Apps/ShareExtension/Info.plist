@@ -43,5 +43,7 @@
 	</dict>
 	<key>READERPOD_APP_GROUP</key>
 	<string>$(READERPOD_APP_GROUP)</string>
+	<key>READERPOD_APP_SCHEME</key>
+	<string>$(READERPOD_APP_SCHEME)</string>
 </dict>
 </plist>
