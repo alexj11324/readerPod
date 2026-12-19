@@ -10,6 +10,23 @@ import UIKit
 #endif
 
 #if canImport(UIKit)
+/// Descriptor for a single background image lookahead prefetch request.
+public struct RemoteImagePrefetchRequest: Hashable, Sendable {
+    public let url: URL
+    public let refererURL: URL?
+    public let maxPixelSize: Int
+
+    public init(
+        url: URL,
+        refererURL: URL? = nil,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) {
+        self.url = url
+        self.refererURL = refererURL
+        self.maxPixelSize = maxPixelSize
+    }
+}
+
 /// Industry-standard two-tier (Memory `NSCache` + Persistent Disk) remote image cache with
 /// strictly memory-only synchronous lookup for Frame-0 rendering, in-flight request deduplication,
 /// and off-MainActor disk reads + ImageIO downsampling (`CGImageSourceCreateThumbnailAtIndex`).
@@ -149,6 +166,76 @@ public final class RemoteImageCache: @unchecked Sendable {
             return memoryCache.object(forKey: CacheKeyBox(defaultKey))
         }
         return nil
+    }
+
+    /// Synchronous Tier-1 memory lookup that also falls back to `defaultMaxPixelSize` for
+    /// higher-resolution callers (e.g. 2400px lightbox reusing an already-decoded 1600px inline image
+    /// on Frame 0 while the HD decode finishes in the background).
+    public func bestAvailableMemoryImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        if let exact = memoryImage(for: url, maxPixelSize: maxPixelSize) {
+            return exact
+        }
+        if maxPixelSize > Self.defaultMaxPixelSize {
+            return memoryImage(for: url, maxPixelSize: Self.defaultMaxPixelSize)
+        }
+        return nil
+    }
+
+    /// Bounded, deduplicated lookahead prefetch that warms Tier-1 memory & Tier-2 disk cache
+    /// before scrolling brings upcoming images into the viewport. Shares `inFlightTasks` with
+    /// on-screen `CachedRemoteImage` views so zero duplicate network requests are issued.
+    public func prefetch(
+        _ requests: [RemoteImagePrefetchRequest],
+        maxConcurrent: Int = 3
+    ) async {
+        guard !requests.isEmpty, !Task.isCancelled else { return }
+        var seen: Set<RemoteImagePrefetchRequest> = []
+        var pending: [RemoteImagePrefetchRequest] = []
+        pending.reserveCapacity(requests.count)
+        for request in requests where seen.insert(request).inserted {
+            guard !LiveServicesManager.isFirstPartyAPILocation(request.url) else { continue }
+            guard memoryImage(for: request.url, maxPixelSize: request.maxPixelSize) == nil else { continue }
+            pending.append(request)
+        }
+        guard !pending.isEmpty else { return }
+
+        let adaptiveLimit = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(maxConcurrent, 2) : maxConcurrent
+        let concurrencyLimit = max(1, min(adaptiveLimit, pending.count))
+        var nextIndex = 0
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<concurrencyLimit {
+                let request = pending[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .utility) { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    _ = await self.loadImageOutcome(
+                        for: request.url,
+                        refererURL: request.refererURL,
+                        maxPixelSize: request.maxPixelSize,
+                        bypassCache: false
+                    )
+                }
+            }
+
+            while await group.next() != nil {
+                guard !Task.isCancelled, nextIndex < pending.count else { continue }
+                let request = pending[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .utility) { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    _ = await self.loadImageOutcome(
+                        for: request.url,
+                        refererURL: request.refererURL,
+                        maxPixelSize: request.maxPixelSize,
+                        bypassCache: false
+                    )
+                }
+            }
+        }
     }
 
     /// Strictly memory-only synchronous cache lookup (`NSCache`) safe for SwiftUI `init`/`body`.
@@ -1051,7 +1138,11 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                         isShowingFullScreen = true
                     }
                     .fullScreenCover(isPresented: $isShowingFullScreen) {
-                        FullScreenImageViewer(url: url, refererURL: refererURL)
+                        FullScreenImageViewer(
+                            url: url,
+                            refererURL: refererURL,
+                            enableCustomSwipeToDismiss: false
+                        )
                             .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
                     }
             }

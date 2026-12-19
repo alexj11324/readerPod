@@ -35,6 +35,7 @@ public struct DiscoverView: View {
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
     @State private var feedbackToastMessage: String? = nil
     @State private var feedbackToastIsError: Bool = false
+    @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     public init(
         store: ReaderPodAppStore,
@@ -183,6 +184,13 @@ public struct DiscoverView: View {
                 if store.liveDiscoverSections.isEmpty {
                     await store.fetchDiscoverFromCloud(forceRefresh: false)
                 }
+                imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
+            }
+            .onChange(of: allVisibleCards.count) { _, _ in
+                imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
+            }
+            .onDisappear {
+                imagePrefetchCoordinator.reset()
             }
             .refreshable {
                 failedCoverCardIDs.removeAll()
@@ -385,6 +393,10 @@ public struct DiscoverView: View {
             },
             isLoading: isLoading
         )
+        .onAppear {
+            guard !isLoading else { return }
+            imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, currentCardID: card.id)
+        }
     }
 
     // MARK: - Daily Cap Footer (Figma 03A)

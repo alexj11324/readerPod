@@ -49,6 +49,22 @@ extension ArticleReaderView {
         syncAudioFollowOverlayState()
     }
 
+    func prefetchUpcomingArticleImages(blocks precomputedBlocks: [ContentBlock]? = nil) {
+        guard !store.isOfflineMode else { return }
+        let blocks = precomputedBlocks ?? displayBlocks
+        let currentItem = liveItem
+        let heroVideo = ArticleHeroVideoDescriptor.resolve(for: currentItem)
+        let heroBannerURL = heroVideo == nil ? ArticleEditorialMetadata.heroBannerURL(for: currentItem) : nil
+        let requests = ImagePrefetchPlanner.articleLookaheadRequests(
+            blocks: blocks,
+            heroBannerURL: heroBannerURL,
+            heroVideoPosterURL: heroVideo?.posterURL,
+            canonicalURL: currentItem.canonicalURL,
+            visibleLocatorIDs: scrollMetrics.visibleLocatorIDs
+        )
+        imagePrefetchCoordinator.schedule(requests: requests)
+    }
+
     func handleHeadphoneHighlightNotification(_ notification: Notification) {
         guard isAudioActiveOnThisArticle,
               let locatorID = (notification.userInfo?["locatorID"] as? String) ?? activeAudioLocatorID else { return }

@@ -251,9 +251,9 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["zh-Hans-CN"]), ["zh-Hans", "en"])
-        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["en-US"]), ["en"])
-        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["ja-JP", "en-US"]), ["ja", "en"])
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["zh-Hans-CN"]), ["zh-Hans"])
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["en-US", "zh-Hans-CN", "zh-Hant-TW"]), ["en"])
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["ja-JP", "en-US"]), ["ja"])
 
         // Verify Locale-driven displayName/shortDisplayName and cmn normalization parity with Edge
         XCTAssertEqual(LanguagePreferences.normalizeLanguageCode("cmn"), "zh-Hans")
@@ -297,5 +297,101 @@ final class FeedReaderReliabilityTests: XCTestCase {
         let reloaded = LanguagePreferences(defaults: defaults)
         XCTAssertEqual(reloaded.feedDiscoveryLanguages, ["zh-Hans", "en", "ja"])
         XCTAssertTrue(reloaded.feedDiscoveryShowAllLanguages)
+    }
+
+    func testBestAvailableMemoryImageReusesInlineCacheForLightboxResolution() throws {
+        let probeURL = try XCTUnwrap(URL(string: "https://images.example.com/chart-\(UUID().uuidString).png"))
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 10))
+        let inlineImage = renderer.image { ctx in
+            UIColor.systemBlue.setFill()
+            ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
+        }
+        RemoteImageCache.shared.seedMemoryCache(
+            inlineImage,
+            for: probeURL,
+            maxPixelSize: RemoteImageCache.defaultMaxPixelSize
+        )
+
+        // Exact 2400px lookup stays nil so HD upgrade still runs,
+        // while bestAvailableMemoryImage returns the 1600px preview on Frame 0.
+        XCTAssertNil(RemoteImageCache.shared.memoryImage(for: probeURL, maxPixelSize: 2400))
+        XCTAssertNotNil(RemoteImageCache.shared.bestAvailableMemoryImage(for: probeURL, maxPixelSize: 2400))
+    }
+
+    func testArticleImagePrefetchPlannerAdvancesLookaheadWindowWithScroll() throws {
+        let heroURL = try XCTUnwrap(URL(string: "https://example.com/hero.jpg"))
+        var blocks: [ContentBlock] = []
+        for idx in 0..<10 {
+            blocks.append(ContentBlock(
+                locatorID: "p_\(idx)",
+                position: idx * 2,
+                blockType: "paragraph",
+                plainText: "Paragraph \(idx)"
+            ))
+            blocks.append(ContentBlock(
+                locatorID: "img_\(idx)",
+                position: idx * 2 + 1,
+                blockType: "image",
+                plainText: "Caption \(idx)",
+                mediaRef: "https://example.com/inline-\(idx).jpg"
+            ))
+        }
+
+        // Initial open warms hero + first 5 inline images (6 total) with article origin Referer.
+        let initial = ImagePrefetchPlanner.articleLookaheadRequests(
+            blocks: blocks,
+            heroBannerURL: heroURL,
+            canonicalURL: "https://example.com/articles/demo",
+            visibleLocatorIDs: [],
+            aheadCount: 6,
+            behindCount: 1
+        )
+        XCTAssertEqual(initial.count, 6)
+        XCTAssertEqual(initial.first?.url, heroURL)
+        XCTAssertEqual(initial.first?.refererURL?.absoluteString, "https://example.com/")
+        XCTAssertEqual(initial.last?.url.absoluteString, "https://example.com/inline-4.jpg")
+
+        // Scrolled down to p_5/img_5 advances lookahead ahead to inline-9 + retains 1 trailing (inline-4).
+        let scrolled = ImagePrefetchPlanner.articleLookaheadRequests(
+            blocks: blocks,
+            heroBannerURL: heroURL,
+            canonicalURL: "https://example.com/articles/demo",
+            visibleLocatorIDs: ["p_5", "img_5"],
+            aheadCount: 4,
+            behindCount: 1
+        )
+        let scrolledURLs = scrolled.map(\.url.absoluteString)
+        XCTAssertTrue(scrolledURLs.contains("https://example.com/inline-5.jpg"))
+        XCTAssertTrue(scrolledURLs.contains("https://example.com/inline-6.jpg"))
+        XCTAssertTrue(scrolledURLs.contains("https://example.com/inline-9.jpg"))
+        XCTAssertTrue(scrolledURLs.contains("https://example.com/inline-4.jpg"))
+        XCTAssertFalse(scrolledURLs.contains(heroURL.absoluteString))
+    }
+
+    func testZoomableImageMathAspectFitZoomRectAndDismissThresholds() {
+        let fittedLandscape = ZoomableImageMath.aspectFitSize(
+            imageSize: CGSize(width: 2000, height: 1000),
+            containerSize: CGSize(width: 390, height: 844)
+        )
+        XCTAssertEqual(fittedLandscape.width, 390)
+        XCTAssertEqual(fittedLandscape.height, 195)
+
+        let zoomRect = ZoomableImageMath.zoomRect(
+            forScale: 2.0,
+            center: CGPoint(x: 150, y: 100),
+            in: CGSize(width: 400, height: 800)
+        )
+        XCTAssertEqual(zoomRect.width, 200, accuracy: 0.01)
+        XCTAssertEqual(zoomRect.height, 400, accuracy: 0.01)
+        XCTAssertEqual(zoomRect.midX, 150, accuracy: 0.01)
+        XCTAssertEqual(zoomRect.midY, 100, accuracy: 0.01)
+
+        XCTAssertFalse(ZoomableImageMath.shouldDismiss(translationY: 40, velocityY: 120))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: 120, velocityY: 50))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: -25, velocityY: -720))
+        XCTAssertEqual(ZoomableImageMath.backdropOpacity(forDragOffsetY: 0), 1.0, accuracy: 0.001)
+        XCTAssertLessThan(ZoomableImageMath.backdropOpacity(forDragOffsetY: 200), 0.7)
+        XCTAssertEqual(ZoomableImageMath.dismissDragScale(forDragOffsetY: 0), 1.0, accuracy: 0.001)
+        XCTAssertGreaterThanOrEqual(ZoomableImageMath.dismissDragScale(forDragOffsetY: 1000), 0.86)
     }
 }

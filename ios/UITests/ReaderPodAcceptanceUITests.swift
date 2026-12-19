@@ -426,8 +426,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.buttons["inbox.toolbar.followingButton"].exists, "Empty Feeds must hide dead Following toolbar button")
         XCTAssertFalse(app.buttons["inbox.toolbar.moreButton"].exists, "Empty Feeds must hide disabled More toolbar button")
 
-        let languageTrigger = app.buttons["feeds.empty.trending.language_picker"].firstMatch
-        XCTAssertTrue(languageTrigger.waitForExistence(timeout: 4), "Quiet language filter trigger must appear beside Popular")
+        XCTAssertFalse(
+            app.buttons["feeds.empty.trending.language_picker"].exists,
+            "Empty Feeds Popular header must stay clean without a cluttered inline language pill"
+        )
         let seeAll = app.buttons["feeds.empty.trending.see_all"].firstMatch
         XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular See All action")
         snap("feeds_empty_popular")

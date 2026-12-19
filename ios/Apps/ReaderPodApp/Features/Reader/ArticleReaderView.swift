@@ -55,6 +55,7 @@ public struct ArticleReaderView: View {
     @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
     @State private var cachedAuthorAvatarURL: URL? = nil
     @State private var openTracker = ReaderOpenTelemetryTracker()
+    @State var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     public init(
         item: LibraryItemViewModel,
@@ -111,6 +112,7 @@ public struct ArticleReaderView: View {
         if visibilityChanged && isAudioActiveOnThisArticle {
             syncAudioFollowOverlayState(blocks: blocks)
         }
+        if visibilityChanged { prefetchUpcomingArticleImages(blocks: blocks) }
     }
 
     private func preserveReadingAnchor(proxy: ScrollViewProxy) {
@@ -532,6 +534,7 @@ public struct ArticleReaderView: View {
             .onAppear {
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
+                prefetchUpcomingArticleImages()
                 findController.preferredStartLocatorProvider = {
                     scrollMetrics.centeredLocatorID ?? scrollMetrics.firstVisibleLocatorID ?? scrollMetrics.activeLocatorID
                 }
@@ -574,6 +577,7 @@ public struct ArticleReaderView: View {
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
+                    imagePrefetchCoordinator.reset()
                     findController.requestDismissFindNavigator()
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
@@ -586,10 +590,11 @@ public struct ArticleReaderView: View {
                 previewItem = nil; completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
-                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset()
+                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
-                refreshAuthorIdentityState()
+                refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
             }
+            .onChange(of: displayBlocks.count) { _, _ in prefetchUpcomingArticleImages() }
             .onChange(of: store.audioPlayer.isExpandedPlayerPresented) { _, isPresented in
                 if isPresented {
                     if case .audioPlayer = activeSheet {} else { activeSheet = .audioPlayer }

@@ -547,7 +547,6 @@ struct FeedsEmptyPopularSection: View {
     @Bindable var store: ReaderPodAppStore
     @Bindable var preferences: LanguagePreferences
     @Bindable var directory: FeedDirectoryService
-    let onTapLanguagePicker: () -> Void
     let onTapSeeAll: () -> Void
     let onSelectFeed: (FeedDirectoryItemDTO) -> Void
     let onFollowError: (String) -> Void
@@ -571,27 +570,6 @@ struct FeedsEmptyPopularSection: View {
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .fixedSize()
-
-                Button(action: onTapLanguagePicker) {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: "globe")
-                            .font(DesignTokens.Typography.caption)
-                        Text(preferences.feedDiscoveryPillLabel)
-                            .font(DesignTokens.Typography.footnote.weight(.medium))
-                            .fixedSize()
-                        Image(systemName: "chevron.down")
-                            .font(DesignTokens.Typography.badge)
-                    }
-                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-                    .padding(.horizontal, DesignTokens.Spacing.sm + 2)
-                    .frame(minHeight: 30)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Popular feed languages: \(preferences.feedDiscoveryPillLabel)")
-                .accessibilityIdentifier("feeds.empty.trending.language_picker")
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
 
@@ -728,7 +706,6 @@ struct FeedsZeroSubscriptionsEmptyView: View {
     @Bindable var preferences: LanguagePreferences
     @Bindable var directory: FeedDirectoryService
     let gmailHealth: GmailConnectionHealth
-    let onTapLanguagePicker: () -> Void
     let onSelectFeed: (FeedDirectoryItemDTO) -> Void
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
@@ -814,7 +791,6 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                 store: store,
                 preferences: preferences,
                 directory: directory,
-                onTapLanguagePicker: onTapLanguagePicker,
                 onTapSeeAll: {
                     store.sourceAddCoordinator.presentAddSources(
                         tab: .feedsAndWriters,

@@ -146,26 +146,19 @@ public final class LanguagePreferences {
 
     // MARK: - Multi-Language Feed Discovery Selection
 
-    /// Smart default feed discovery languages derived from `Locale.preferredLanguages`.
-    /// Non-English devices default to `[nativeLanguage, "en"]`; English devices default to `["en"]`.
+    /// Smart default feed discovery language derived from the device's primary preferred language.
+    /// Defaults to a single clean language so discovery never mixes multiple scripts unprompted;
+    /// users can still add extra languages or switch to All Languages inside Add Sources.
     public nonisolated static func defaultFeedDiscoveryLanguages(
         from preferredLocales: [String] = Locale.preferredLanguages
     ) -> [String] {
-        var result: [String] = []
-        var seen = Set<String>()
-        for identifier in preferredLocales.prefix(3) {
+        for identifier in preferredLocales {
             let code = normalizeLanguageCode(identifier)
-            guard !code.isEmpty, code != "und" else { continue }
-            if seen.insert(code).inserted {
-                result.append(code)
+            if !code.isEmpty && code != "und" {
+                return [code]
             }
         }
-        if result.isEmpty {
-            result = ["en"]
-        } else if !seen.contains("en") {
-            result.append("en")
-        }
-        return Array(result.prefix(4))
+        return ["en"]
     }
 
     public nonisolated static func sanitizeDiscoveryLanguages(_ raw: [String]) -> [String] {

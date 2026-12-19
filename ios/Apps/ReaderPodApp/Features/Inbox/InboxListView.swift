@@ -21,7 +21,6 @@ public struct InboxListView: View {
 
     private enum InboxActiveSheet: String, Identifiable {
         case filterPopover
-        case feedLanguagesPicker
 
         var id: String { rawValue }
     }
@@ -41,6 +40,7 @@ public struct InboxListView: View {
     @State private var isRefreshingInbox: Bool = false
     @State private var keepStarterDiscoveryVisible: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "InboxListView")
 
@@ -155,7 +155,6 @@ public struct InboxListView: View {
                                         preferences: languagePreferences,
                                         directory: feedDirectory,
                                         gmailHealth: gmailHealth,
-                                        onTapLanguagePicker: { activeSheet = .feedLanguagesPicker },
                                         onSelectFeed: { pushedPopularDirectoryItem = $0 },
                                         onFollowError: { popularFollowAlertMessage = $0 },
                                         onFollowSuccess: { showStatusToast($0) }
@@ -215,6 +214,9 @@ public struct InboxListView: View {
                                     ForEach(bucket.items) { item in
                                         let isRead = item.progressRatio >= 0.95
                                         rowContainer(for: item)
+                                            .onAppear {
+                                                imagePrefetchCoordinator.scheduleLibraryLookahead(items: visibleItems, currentItemID: item.id)
+                                            }
                                             .listRowBackground(surfaceBackground)
                                             .listRowSeparator(.hidden)
                                             .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
@@ -281,6 +283,8 @@ public struct InboxListView: View {
                     .refreshable {
                         await handlePullToRefresh()
                     }
+                    .onAppear { imagePrefetchCoordinator.scheduleLibraryLookahead(items: visibleItems, lookaheadCount: 12) }
+                    .onDisappear { imagePrefetchCoordinator.reset() }
                     .environment(\.editMode, $editMode)
                 }
             }
@@ -490,11 +494,6 @@ public struct InboxListView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-            case .feedLanguagesPicker:
-                FeedLanguagesPickerSheet(
-                    preferences: languagePreferences,
-                    directory: feedDirectory
-                )
             }
         }
         .onAppear {

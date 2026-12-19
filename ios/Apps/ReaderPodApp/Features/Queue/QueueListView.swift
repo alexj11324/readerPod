@@ -58,6 +58,7 @@ public struct QueueListView: View {
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -270,7 +271,11 @@ public struct QueueListView: View {
             Text("Selected items will be removed from your library. You can still undo immediately afterward.")
         }
         .task {
+            imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, lookaheadCount: 12)
             await store.backfillMissingAutoTagsIfNeeded()
+        }
+        .onDisappear {
+            imagePrefetchCoordinator.reset()
         }
     }
 
@@ -384,6 +389,9 @@ public struct QueueListView: View {
             } else {
                 ForEach(items) { item in
                     rowContainer(for: item)
+                        .onAppear {
+                            imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, currentItemID: item.id)
+                        }
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
