@@ -936,3 +936,138 @@ def test_internal_import_processing_selects_public_rss_item_not_private_capture(
 
     assert response.status_code == 200, response.content
     assert calls == [(public_article.id, public_item.id)]
+
+
+@pytest.mark.django_db
+def test_rsshub_feed_url_canonicalization_subscription_and_r2_staged_poll(
+    auth_client, monkeypatch, users
+):
+    from apps.extraction.security import UnsafeURLError, canonicalize_url
+    from apps.ingestion.feed_url import canonicalize_feed_url, rsshub_raw_r2_key
+    from apps.library.storage import content_store
+
+    # 1. Extraction article canonicalize_url MUST stay strictly HTTP(S)-only.
+    with pytest.raises(UnsafeURLError):
+        canonicalize_url("rsshub://sspai/index")
+
+    # 2. Feed canonicalizer accepts valid rsshub:// routes and blocks admin/traversal routes.
+    canonical, digest = canonicalize_feed_url("RSSHUB://SSPAI/index/")
+    assert canonical == "rsshub://sspai/index"
+    assert len(digest) == 64
+
+    for bad_route in (
+        "rsshub://api/radar/rules",
+        "rsshub://__internal/stop",
+        "rsshub://sspai/../api/namespace",
+        "rsshub://sspai//index",
+        "rsshub://sspai/",
+    ):
+        with pytest.raises(UnsafeURLError):
+            canonicalize_feed_url(bad_route)
+
+    # 3. Subscribing to rsshub://sspai/index persists cleanly even when RSSHUB_BASE_URL is unset
+    #    (zero DB migration; FeedSource.canonical_feed_url stores canonical rsshub:// URI).
+    monkeypatch.delenv("RSSHUB_BASE_URL", raising=False)
+    content_store._memory.pop(rsshub_raw_r2_key("rsshub://sspai/index"), None)
+
+    sub_resp = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "rsshub://sspai/index"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert sub_resp.status_code == 201, sub_resp.content
+    sub_body = sub_resp.json()
+    assert sub_body["feed_url"] == "rsshub://sspai/index"
+    assert sub_body["status"] == "active"
+
+    feed = FeedSource.objects.get(canonical_feed_url="rsshub://sspai/index")
+    assert feed.site_url == "https://sspai.com/"
+
+    # 4. Disallowed rsshub:// route returns 422 on subscription endpoint.
+    bad_sub_resp = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "rsshub://api/namespace"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert bad_sub_resp.status_code == 422
+
+    # 5. Stage raw RSSHub XML in R2 (as RssIngestionWorkflow does) and poll via default_feed_fetcher.
+    rsshub_sspai_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <title>少数派 - 首页</title>
+        <link>https://sspai.com</link>
+        <item>
+          <title>少数派全文测试文章</title>
+          <link>/post/121048</link>
+          <author>少数派作者</author>
+          <pubDate>Sat, 19 Dec 2026 08:00:00 GMT</pubDate>
+          <description><![CDATA[
+            <p><img src="https://cdnfile.sspai.com/2026/12/19/hero.jpeg" /></p>
+            <p>这是通过 RSSHub 路由获取的完整文章正文，包含多个段落与配图标签，没有任何查看全文或者省略号截断标记，用于验证 Django 端在缺少 content:encoded 时也能准确识别完整正文并计算词数。</p>
+            <h2>正文小节</h2>
+            <p>第二段进一步补充了多语言订阅与图片防盗链回退策略的细节，确保阅读体验一致。</p>
+          ]]></description>
+        </item>
+      </channel>
+    </rss>"""
+    raw_key = rsshub_raw_r2_key("rsshub://sspai/index")
+    content_store.put_text(raw_key, rsshub_sspai_xml, content_type="application/xml; charset=utf-8")
+    try:
+        poll_res = poll_feed_source(feed, create_import_jobs=True)
+        assert poll_res.status == "ok"
+        assert poll_res.entries_created == 1
+        feed.refresh_from_db()
+        assert feed.title == "少数派 - 首页"
+        assert feed.site_url == "https://sspai.com"
+
+        item = LibraryItem.objects.select_related("article").get(
+            user=users["alice"],
+            article__canonical_url="https://sspai.com/post/121048",
+        )
+        assert item.article.title == "少数派全文测试文章"
+        assert item.article.word_count >= 50
+    finally:
+        content_store._memory.pop(raw_key, None)
+
+
+def test_rss2_full_html_description_promotion_keeps_truncated_sspai_summary_only():
+    import feedparser
+
+    from apps.ingestion.service import extract_visible_entry_text
+
+    # Full HTML <description> without <content:encoded> promotes cleanly -> has_full_content=True
+    full_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>少数派</title><link>https://sspai.com</link>
+      <item>
+        <title>完整文章</title>
+        <link>https://sspai.com/post/121048</link>
+        <description><![CDATA[
+          <p><img src="https://cdnfile.sspai.com/hero.jpg" /></p>
+          <p>这是一篇通过 RSSHub 输出的完整长文，正文包含完整的段落结构与多张配图，用来测试在没有 content:encoded 字段的情况下是否正确提升为完整 HTML 正文内容。</p>
+          <h2>完整小节</h2>
+          <p>继续展开技术方案与落地实践细节，确保字符长度与结构信号均满足完整正文判定条件。</p>
+        ]]></description>
+      </item>
+    </channel></rss>"""
+    parsed_full = feedparser.parse(full_xml)
+    text, has_full, content_html = extract_visible_entry_text(parsed_full.entries[0])
+    assert has_full is True
+    assert "cdnfile.sspai.com/hero.jpg" in content_html
+    assert len(text) >= 120
+
+    # Truncated sspai.com/feed entry with '...查看全文' MUST remain has_full_content=False
+    trunc_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel><title>少数派</title><link>https://sspai.com</link>
+      <item>
+        <title>摘要文章</title>
+        <link>https://sspai.com/post/120244</link>
+        <description><![CDATA[<p>这是一段非常长的摘要预览内容，即使字符数足够长，只要结尾包含截断提示链接就绝对不能被误判为全文内容。这里重复一段说明文字以模拟较长摘要，确保截断检测逻辑优先于长度阈值生效。 ...</p><p><a href="https://sspai.com/post/120244">查看全文</a></p>]]></description>
+      </item>
+    </channel></rss>"""
+    parsed_trunc = feedparser.parse(trunc_xml)
+    _t_text, t_has_full, t_html = extract_visible_entry_text(parsed_trunc.entries[0])
+    assert t_has_full is False
+    assert t_html == ""

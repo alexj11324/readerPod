@@ -187,4 +187,89 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       "integrations.ts must delegate newsletter MIME & normalization to ./newsletter-parser"
     );
   });
+
+  it("SSOT shared/feed-directory-v1.json satisfies strict multi-language schema, zero fabricated counts, and valid URLs", () => {
+    const raw = JSON.parse(readText("shared/feed-directory-v1.json"));
+    assert.equal(raw.contract_version, 1);
+    assert.ok(Array.isArray(raw.items), "items must be an array");
+    assert.ok(
+      raw.items.length >= 125 && raw.items.length <= 145,
+      `Expected 125-145 curated items in shared/feed-directory-v1.json, got ${raw.items.length}`
+    );
+    assert.ok(Array.isArray(raw.route_builders), "route_builders must be an array");
+    assert.ok(
+      raw.route_builders.length >= 6 && raw.route_builders.length <= 8,
+      `Expected 6-8 route_builders, got ${raw.route_builders.length}`
+    );
+
+    const allowedKinds = new Set(["feed", "writer", "newsletter", "podcast", "video", "channel"]);
+    const allowedTransports = new Set(["direct_rss", "rsshub"]);
+    const seenIds = new Set();
+    const seenFeedUrls = new Set();
+    const langCounts = new Map();
+
+    for (const item of raw.items) {
+      assert.equal(typeof item.id, "string");
+      assert.ok(item.id.length > 0 && !seenIds.has(item.id), `Duplicate or empty id: ${item.id}`);
+      seenIds.add(item.id);
+
+      assert.equal(typeof item.title, "string");
+      assert.ok(item.title.trim().length > 0, `Empty title on ${item.id}`);
+      assert.equal(typeof item.subtitle, "string");
+      assert.ok(item.subtitle.trim().length > 0, `Empty subtitle on ${item.id}`);
+
+      assert.equal(typeof item.feed_url, "string");
+      assert.ok(!seenFeedUrls.has(item.feed_url.toLowerCase()), `Duplicate feed_url: ${item.feed_url}`);
+      seenFeedUrls.add(item.feed_url.toLowerCase());
+
+      assert.ok(allowedTransports.has(item.transport), `Invalid transport on ${item.id}: ${item.transport}`);
+      if (item.transport === "rsshub") {
+        assert.match(item.feed_url, /^rsshub:\/\/[a-z0-9][a-z0-9_-]{0,48}\/[^\s#<>]+$/i);
+      } else {
+        assert.match(item.feed_url, /^https?:\/\//i);
+      }
+      if (item.fallback_feed_url !== null && item.fallback_feed_url !== undefined) {
+        assert.match(item.fallback_feed_url, /^https?:\/\//i, `Invalid fallback_feed_url on ${item.id}`);
+      }
+      assert.match(item.site_url, /^https?:\/\//i, `site_url must be http(s) on ${item.id}`);
+      assert.equal(typeof item.site_domain, "string");
+      assert.ok(item.site_domain.includes("."), `site_domain must be a domain on ${item.id}`);
+      assert.equal(typeof item.language, "string");
+      assert.ok(item.language.length >= 2, `Invalid language on ${item.id}`);
+      langCounts.set(item.language, (langCounts.get(item.language) || 0) + 1);
+      assert.ok(Array.isArray(item.categories) && item.categories.length > 0, `Missing categories on ${item.id}`);
+      assert.ok(allowedKinds.has(item.source_kind), `Invalid source_kind on ${item.id}: ${item.source_kind}`);
+      assert.equal(typeof item.featured_rank, "number");
+      assert.ok(Number.isInteger(item.featured_rank) && item.featured_rank >= 1);
+      assert.equal(item.subscriber_count, null, `subscriber_count MUST always be null (no fabricated counts): ${item.id}`);
+    }
+
+    for (const requiredLang of ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]) {
+      assert.ok((langCounts.get(requiredLang) || 0) >= 4, `Expected >=4 feeds for language ${requiredLang}`);
+    }
+
+    const sspai = raw.items.find((i) => i.id === "sspai-index");
+    assert.ok(sspai, "shared/feed-directory-v1.json must include sspai-index");
+    assert.equal(sspai.feed_url, "rsshub://sspai/index");
+    assert.equal(sspai.fallback_feed_url, "https://sspai.com/feed");
+
+    const seenBuilderIds = new Set();
+    for (const builder of raw.route_builders) {
+      assert.ok(builder.id && !seenBuilderIds.has(builder.id), `Duplicate builder id: ${builder.id}`);
+      seenBuilderIds.add(builder.id);
+      assert.ok(builder.route_template.includes("{input}"), `route_template must contain {input}: ${builder.id}`);
+      assert.ok(Array.isArray(builder.languages) && builder.languages.length > 0);
+    }
+
+    // If iOS bundled fallback exists in the tree, ensure exact JSON parity.
+    const iosResourcePath = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json");
+    if (fs.existsSync(iosResourcePath)) {
+      const iosRaw = JSON.parse(fs.readFileSync(iosResourcePath, "utf8"));
+      assert.deepEqual(
+        iosRaw,
+        raw,
+        "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json must stay in exact sync with shared/feed-directory-v1.json"
+      );
+    }
+  });
 });

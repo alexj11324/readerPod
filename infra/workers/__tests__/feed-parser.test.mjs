@@ -306,4 +306,55 @@ describe("Canonical Feed Parser (Content G — Issue #38, feedsmith)", () => {
       assert.equal(first.has_full_content, tc.expected.first_entry.has_full_content);
     }
   });
+
+  it("promotes RSSHub sspai/index full-HTML <description> to content_html with inline images & cover while keeping truncated sspai.com/feed strictly summary_only", () => {
+    const rsshubSspaiXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0">
+        <channel>
+          <title>少数派 - 首页</title>
+          <link>https://sspai.com</link>
+          <description>少数派首页全文</description>
+          <item>
+            <title>在移动端搭建高效双语阅读工作流</title>
+            <link>https://sspai.com/post/121048</link>
+            <guid>https://sspai.com/post/121048</guid>
+            <author>少数派作者</author>
+            <pubDate>Sat, 19 Dec 2026 08:00:00 GMT</pubDate>
+            <description><![CDATA[
+              <p><img data-original="https://cdnfile.sspai.com/2026/12/19/hero.jpeg?imageView2/2/w/1120&amp;format=webp" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="封面" /></p>
+              <p>相比只提供摘要的传统 RSS 订阅源，通过结构化接口输出完整正文与配图可以大幅减少阅读器打开时的等待时间，同时让离线缓存与双语对照在首屏立即可用。</p>
+              <h2>保留完整配图与排版</h2>
+              <p>这篇文章演示了如何在没有 content:encoded 字段的 RSS 2.0 源里，自动识别无截断信号的完整 HTML 正文并保留所有正文插图，同时避免误判带有查看全文标记的摘要源。</p>
+              <p><img src="https://cdnfile.sspai.com/2026/12/19/detail-2.png?imageMogr2/quality/90&amp;format=webp" alt="插图" /></p>
+            ]]></description>
+          </item>
+        </channel>
+      </rss>`;
+
+    const rsshubDoc = parseCanonicalFeed(rsshubSspaiXml, "https://sspai.com/");
+    assert.ok(rsshubDoc);
+    assert.equal(rsshubDoc.entries.length, 1);
+    const fullEntry = rsshubDoc.entries[0];
+    assert.equal(fullEntry.has_full_content, true);
+    assert.equal(fullEntry.body_completeness, "full");
+    assert.ok(fullEntry.content_html && fullEntry.content_html.includes("detail-2.png"));
+    assert.equal(
+      fullEntry.cover_image_url,
+      "https://cdnfile.sspai.com/2026/12/19/hero.jpeg?imageView2/2/w/1120&format=webp"
+    );
+
+    // Real truncated sspai.com/feed fixture MUST remain strictly summary_only!
+    const sspaiTruncXml = fs.readFileSync(
+      path.join(__dirname, "fixtures/sspai-feed.xml"),
+      "utf8"
+    );
+    const truncDoc = parseCanonicalFeed(sspaiTruncXml, "https://sspai.com/feed");
+    assert.ok(truncDoc);
+    assert.equal(truncDoc.entries.length, 10);
+    for (const entry of truncDoc.entries) {
+      assert.equal(entry.has_full_content, false);
+      assert.equal(entry.body_completeness, "summary_only");
+      assert.equal(entry.content_html, null);
+    }
+  });
 });

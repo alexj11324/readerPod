@@ -59,6 +59,8 @@ import {
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
 import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
+import { handleFeedDirectoryGet, handleFeedResolvePost } from "./feed-directory";
+import { handleMediaImageProxy } from "./media-image-proxy";
 import {
   extractPersonalApiToken,
   handleForwardingInbox,
@@ -308,6 +310,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   authors: 40,
   publishers: 40,
   feeds: 60,
+  media: 120,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -1112,7 +1115,8 @@ export function checkEdgeRateLimit(
     | "integrations"
     | "authors"
     | "publishers"
-    | "feeds",
+    | "feeds"
+    | "media",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -5014,6 +5018,39 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
       return handleFeedFetch(request, env, ctx);
+    }
+    if (request.method === "GET" && url.pathname === "/v1/feeds/directory") {
+      const limited = checkEdgeRateLimit(request, env, "feeds");
+      if (limited) return limited;
+      return handleFeedDirectoryGet(request, env);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/feeds/resolve") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
+      if (!auth.ok) return auth.response;
+      const limited = checkEdgeRateLimit(request, env, "feeds");
+      if (limited) return limited;
+      return handleFeedResolvePost(request, env);
+    }
+    if ((request.method === "GET" || request.method === "HEAD") && url.pathname === "/v1/media/image") {
+      const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId, true);
+      if (!auth.ok) return auth.response;
+      const effectiveUserId = productSubject || auth.userId;
+      if (!effectiveUserId) {
+        return Response.json(
+          { code: "UNAUTHORIZED", message: "Authenticated Clerk session required." },
+          {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": "Bearer",
+              "Cache-Control": "private, no-store",
+              Vary: "Authorization",
+            },
+          }
+        );
+      }
+      const limited = checkEdgeRateLimit(request, env, "media");
+      if (limited) return limited;
+      return handleMediaImageProxy(request, { authenticatedUserId: effectiveUserId });
     }
     if (request.method === "POST" && url.pathname === "/v1/articles/classify") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
