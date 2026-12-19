@@ -14,6 +14,10 @@ struct APIAndCLISettingsView: View {
     @State private var copiedNewToken: Bool = false
     @State private var copiedCLISnippet: Bool = false
     @State private var isQuickstartExpanded: Bool = false
+    @State private var isMCPExpanded: Bool = false
+    @State private var selectedMCPClient: MCPAgentClientKind = .claudeCode
+    @State private var copiedMCPEndpoint: Bool = false
+    @State private var copiedMCPConfig: Bool = false
     @State private var isLoading: Bool = false
     @State private var isCreating: Bool = false
     @State private var requiresSignIn: Bool = false
@@ -33,6 +37,9 @@ struct APIAndCLISettingsView: View {
         guard baseURL.scheme?.lowercased() == "https" else { return nil }
         let url = baseURL.appendingPathComponent("library").absoluteString.replacingOccurrences(of: "'", with: "%27")
         return "curl -H 'Authorization: Bearer <YOUR_API_TOKEN>' '\(url)'"
+    }
+    private var mcpEndpointURL: URL? {
+        MCPAgentConfigurationBuilder.mcpEndpointURL(from: LiveServicesManager.apiBaseURL)
     }
 
     var body: some View {
@@ -96,6 +103,67 @@ struct APIAndCLISettingsView: View {
                         }
                     }
                     .accessibilityIdentifier("settings.api.quickstart")
+                }
+            }
+
+            if let mcpEndpointURL {
+                let configSnippet = MCPAgentConfigurationBuilder.configurationSnippet(
+                    for: selectedMCPClient,
+                    endpointURL: mcpEndpointURL
+                )
+                Section {
+                    DisclosureGroup("Connect AI Agents (MCP)", isExpanded: $isMCPExpanded) {
+                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                            Text("MCP Endpoint")
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+
+                            Text(verbatim: mcpEndpointURL.absoluteString)
+                                .font(DesignTokens.Typography.caption.monospaced())
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                                .textSelection(.enabled)
+
+                            Button {
+                                copyText(mcpEndpointURL.absoluteString) { copiedMCPEndpoint = $0 }
+                            } label: {
+                                Label(
+                                    copiedMCPEndpoint ? String(localized: "Copied Endpoint") : String(localized: "Copy Endpoint"),
+                                    systemImage: copiedMCPEndpoint ? "checkmark" : "doc.on.doc"
+                                )
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                            }
+                            .accessibilityIdentifier("settings.api.mcpCopyEndpoint")
+                        }
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+
+                        Picker("AI Agent Client", selection: $selectedMCPClient) {
+                            ForEach(MCPAgentClientKind.allCases) { client in
+                                Text(verbatim: client.displayName).tag(client)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .accessibilityIdentifier("settings.api.mcpClientPicker")
+
+                        Text(verbatim: configSnippet)
+                            .font(DesignTokens.Typography.caption.monospaced())
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .textSelection(.enabled)
+                            .padding(.vertical, DesignTokens.Spacing.xs)
+
+                        Button {
+                            copyText(configSnippet) { copiedMCPConfig = $0 }
+                        } label: {
+                            Label(
+                                copiedMCPConfig ? String(localized: "Copied Configuration") : String(localized: "Copy Configuration"),
+                                systemImage: copiedMCPConfig ? "checkmark" : "doc.on.doc"
+                            )
+                            .font(DesignTokens.Typography.subheadlineMedium)
+                        }
+                        .accessibilityIdentifier("settings.api.mcpCopyConfig")
+                    }
+                    .accessibilityIdentifier("settings.api.mcpSection")
+                } footer: {
+                    Text("Connect Claude Code, Cursor, or Antigravity to your ReaderPod library, highlights, and Folio Memory. Replace <YOUR_API_TOKEN> with a personal API token created above.")
                 }
             }
         }

@@ -29,6 +29,7 @@ public struct FolioSheetView: View {
     @State private var promptText: String = ""
     @State private var didDispatchInitialPrompt: Bool = false
     @State private var isConfirmingClearConversation: Bool = false
+    @State private var isPresentingReadingMemory: Bool = false
 
     // Live Q&A State
     @State private var isSending: Bool = false
@@ -181,6 +182,12 @@ public struct FolioSheetView: View {
                             Label("Answer Language", systemImage: "globe")
                         }
 
+                        Button {
+                            isPresentingReadingMemory = true
+                        } label: {
+                            Label("Folio Memory", systemImage: "brain.head.profile")
+                        }
+
                         if !messages.isEmpty {
                             Divider()
                             Button(role: .destructive) {
@@ -248,6 +255,11 @@ public struct FolioSheetView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("This clears all Folio questions and answers for this article.")
+        }
+        .sheet(isPresented: $isPresentingReadingMemory) {
+            NavigationStack {
+                FolioMemorySettingsView(store: store, showsCloseButton: true)
+            }
         }
     }
 
