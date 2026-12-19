@@ -59,7 +59,7 @@ public struct FeedLanguagesPickerSheet: View {
                 } header: {
                     Text("Feed Languages")
                 } footer: {
-                    Text("Select one or more languages to personalize Trending feeds and categories.")
+                    Text("Select one or more languages to personalize Popular feeds and categories.")
                 }
 
                 if !customSelectedLanguages.isEmpty {

@@ -6,7 +6,7 @@ import ReaderPodCore
 // MARK: - Canonical Discovery Categories
 
 public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable {
-    case trending = "trending"
+    case popular = "popular"
     case writers = "writers"
     case aiTech = "ai-tech"
     case engineering = "engineering"
@@ -15,13 +15,13 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
     case design = "design"
     case news = "news"
     case culture = "culture"
-    case channelsVideo = "channels-video"
+    case podcasts = "podcasts"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .trending: return "Trending"
+        case .popular: return "Popular"
         case .aiTech: return "AI & Tech"
         case .engineering: return "Engineering"
         case .science: return "Science"
@@ -29,14 +29,14 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
         case .design: return "Design"
         case .news: return "News"
         case .culture: return "Culture"
-        case .channelsVideo: return "Channels & Video"
+        case .podcasts: return "Podcasts"
         case .writers: return "Writers"
         }
     }
 
     public var systemImage: String {
         switch self {
-        case .trending: return "flame"
+        case .popular: return "flame"
         case .aiTech: return "cpu"
         case .engineering: return "chevron.left.forwardslash.chevron.right"
         case .science: return "atom"
@@ -44,17 +44,17 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
         case .design: return "paintpalette"
         case .news: return "newspaper"
         case .culture: return "book"
-        case .channelsVideo: return "play.rectangle"
+        case .podcasts: return "waveform"
         case .writers: return "person.2"
         }
     }
 
-    /// Maps backend category aliases cleanly so both `"tech"` and `"ai-tech"` match `.aiTech`.
+    /// Maps backend category aliases cleanly so both `"popular"`/`"trending"` and `"tech"`/`"ai-tech"` match seamlessly.
     public func matches(categorySlug raw: String) -> Bool {
         let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch self {
-        case .trending:
-            return lower == "trending" || lower == "featured"
+        case .popular:
+            return lower == "popular" || lower == "trending" || lower == "featured"
         case .aiTech:
             return lower == "ai-tech" || lower == "ai" || lower == "tech" || lower == "technology"
         case .engineering:
@@ -69,8 +69,8 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
             return lower == "news" || lower == "world"
         case .culture:
             return lower == "culture" || lower == "essays" || lower == "humanities"
-        case .channelsVideo:
-            return lower == "channels-video" || lower == "video" || lower == "channel" || lower == "channels" || lower == "podcast"
+        case .podcasts:
+            return lower == "podcasts" || lower == "podcast" || lower == "audio"
         case .writers:
             return lower == "writers" || lower == "writer" || lower == "blogs" || lower == "newsletter"
         }
@@ -106,6 +106,8 @@ public final class FeedDirectoryService {
     public private(set) var isLoadedFromEdge: Bool = false
 
     private var lastEdgeFetchAt: Date? = nil
+    private var lastPodcastFetchKey: String? = nil
+    private var lastPodcastFetchAt: Date? = nil
     private var didLoadInitialFallback: Bool = false
 
     private init() {}
@@ -177,6 +179,75 @@ public final class FeedDirectoryService {
         }
     }
 
+    /// Optionally fetches live podcast recommendations (e.g. Apple Podcasts Top Charts via Edge
+    /// `GET /v1/feeds/directory?category=podcasts`) and merges them into the local catalog.
+    /// Fails silently so bundled podcasts always remain available offline.
+    public func loadPodcastsIfNeeded(languages: [String]?) async {
+        let langParam: String
+        if let languages, !languages.isEmpty {
+            langParam = languages.map(LanguagePreferences.normalizeLanguageCode).joined(separator: ",")
+        } else {
+            langParam = "all"
+        }
+        if lastPodcastFetchKey == langParam,
+           let lastFetch = lastPodcastFetchAt,
+           Date().timeIntervalSince(lastFetch) < Self.cacheTTL {
+            return
+        }
+        guard let lease = LiveServicesManager.productReadLease else { return }
+
+        let apiBase = LiveServicesManager.apiBaseURL
+        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
+        let endpoint = versionedBase.appendingPathComponent("feeds/directory")
+        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        comps.queryItems = [
+            URLQueryItem(name: "langs", value: langParam),
+            URLQueryItem(name: "category", value: FeedDirectoryCategory.podcasts.rawValue),
+            URLQueryItem(name: "limit", value: "30")
+        ]
+        guard let url = comps.url else { return }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request,
+                purpose: .feed,
+                expectedLease: lease
+            )
+            guard !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data)
+            lastPodcastFetchKey = langParam
+            lastPodcastFetchAt = Date()
+            guard !decoded.items.isEmpty else { return }
+
+            var existingIDs = Set(items.map(\.id))
+            var existingURLs = Set(items.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+            var appended: [FeedDirectoryItemDTO] = []
+            for item in decoded.items {
+                let normURL = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
+                guard !existingIDs.contains(item.id), !existingURLs.contains(normURL) else { continue }
+                existingIDs.insert(item.id)
+                existingURLs.insert(normURL)
+                appended.append(item)
+            }
+            if !appended.isEmpty {
+                items.append(contentsOf: appended)
+                availableLanguages = Self.computeLanguageCounts(items: items, rsshubEnabled: rsshubEnabled)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            Self.logger.debug("Edge podcasts refresh skipped; using bundled podcasts: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
     /// Calls `POST /v1/feeds/resolve` for live URL `<link rel="alternate">` discovery, RSSHub Radar
     /// route detection, and server-side keyword/namespace lookup. Returns `nil` cleanly when offline
     /// or when Edge hasn't deployed `/v1/feeds/resolve` yet so the UI smoothly uses local filtering.
@@ -220,7 +291,7 @@ public final class FeedDirectoryService {
     // MARK: - Local Filtering & Ranking Queries
 
     /// Returns directory feeds filtered by active language selection (`nil` = all languages)
-    /// and category, ordered by `featuredRank` ascending while keeping user-selected languages prioritized.
+    /// and category, fairly round-robin interleaved across selected languages when browsing.
     public func filteredItems(
         languages: [String]?,
         category: FeedDirectoryCategory,
@@ -247,6 +318,9 @@ public final class FeedDirectoryService {
                 if category == .writers {
                     matchesCat = item.sourceKind.lowercased() == "writer"
                         || item.categories.contains(where: { category.matches(categorySlug: $0) })
+                } else if category == .podcasts {
+                    matchesCat = item.sourceKind.lowercased() == "podcast"
+                        || item.categories.contains(where: { category.matches(categorySlug: $0) })
                 } else {
                     matchesCat = item.categories.contains(where: { category.matches(categorySlug: $0) })
                 }
@@ -263,45 +337,60 @@ public final class FeedDirectoryService {
             return true
         }
 
-        let orderedLangs = (languages ?? []).map(LanguagePreferences.normalizeLanguageCode)
-        let sorted = matching.sorted { lhs, rhs in
-            let lRank = lhs.featuredRank ?? 999
-            let rRank = rhs.featuredRank ?? 999
-            if lRank != rRank {
-                return lRank < rRank
+        let ordered: [FeedDirectoryItemDTO]
+        if needle.isEmpty {
+            ordered = FeedDirectoryItemDTO.interleavedByLanguage(
+                matching,
+                preferredLanguages: languages,
+                normalizeLanguage: LanguagePreferences.normalizeLanguageCode
+            )
+        } else {
+            ordered = matching.sorted { lhs, rhs in
+                let lPrefix = lhs.title.lowercased().hasPrefix(needle)
+                let rPrefix = rhs.title.lowercased().hasPrefix(needle)
+                if lPrefix != rPrefix { return lPrefix }
+                let lRank = lhs.featuredRank ?? 999
+                let rRank = rhs.featuredRank ?? 999
+                if lRank != rRank { return lRank < rRank }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
             }
-            let lLangIdx = orderedLangs.firstIndex(of: LanguagePreferences.normalizeLanguageCode(lhs.language)) ?? 99
-            let rLangIdx = orderedLangs.firstIndex(of: LanguagePreferences.normalizeLanguageCode(rhs.language)) ?? 99
-            if lLangIdx != rLangIdx {
-                return lLangIdx < rLangIdx
-            }
-            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
         }
 
         if let limit, limit > 0 {
-            return Array(sorted.prefix(limit))
+            return Array(ordered.prefix(limit))
         }
-        return sorted
+        return ordered
     }
 
-    /// Convenience helper for Trending feeds (used by both `AddSourcesView` and `InboxListView` empty state).
-    public func trendingItems(languages: [String]?, limit: Int = 8) -> [FeedDirectoryItemDTO] {
-        let primary = filteredItems(languages: languages, category: .trending, limit: limit)
+    /// Convenience helper for Popular feeds (used by both `AddSourcesView` and `InboxListView` empty state).
+    public func popularItems(languages: [String]?, limit: Int = 6) -> [FeedDirectoryItemDTO] {
+        let primary = filteredItems(languages: languages, category: .popular, limit: limit)
         if !primary.isEmpty {
             return primary
         }
-        // If the user picked a niche ISO-639 language with 0 trending entries, fall back to all items in that language,
-        // and finally to global trending so the section is never mysteriously blank.
+        // If the user picked a niche ISO-639 language with 0 popular entries, fall back to all items
+        // in that language (fairly interleaved), and finally to global Popular so it is never blank.
         if let languages, !languages.isEmpty {
             let langSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
-            let anyInLang = items
-                .filter { $0.isAvailable(rsshubEnabled: rsshubEnabled) && langSet.contains(LanguagePreferences.normalizeLanguageCode($0.language)) }
-                .sorted { ($0.featuredRank ?? 999) < ($1.featuredRank ?? 999) }
+            let anyInLang = items.filter {
+                $0.isAvailable(rsshubEnabled: rsshubEnabled)
+                    && langSet.contains(LanguagePreferences.normalizeLanguageCode($0.language))
+            }
             if !anyInLang.isEmpty {
-                return Array(anyInLang.prefix(limit))
+                let interleaved = FeedDirectoryItemDTO.interleavedByLanguage(
+                    anyInLang,
+                    preferredLanguages: languages,
+                    normalizeLanguage: LanguagePreferences.normalizeLanguageCode
+                )
+                return Array(interleaved.prefix(limit))
             }
         }
-        return filteredItems(languages: nil, category: .trending, limit: limit)
+        return filteredItems(languages: nil, category: .popular, limit: limit)
+    }
+
+    /// Backward-compatible alias for `popularItems(languages:limit:)`.
+    public func trendingItems(languages: [String]?, limit: Int = 6) -> [FeedDirectoryItemDTO] {
+        popularItems(languages: languages, limit: limit)
     }
 
     /// Returns the number of curated feeds available for a given BCP-47 language code.

@@ -29,8 +29,8 @@ public struct InboxListView: View {
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: InboxActiveSheet? = nil
     @State private var isPushingFollowing: Bool = false
-    @State private var pushedTrendingDirectoryItem: FeedDirectoryItemDTO? = nil
-    @State private var trendingFollowAlertMessage: String? = nil
+    @State private var pushedPopularDirectoryItem: FeedDirectoryItemDTO? = nil
+    @State private var popularFollowAlertMessage: String? = nil
     @State private var languagePreferences = LanguagePreferences.shared
     @State private var feedDirectory = FeedDirectoryService.shared
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
@@ -155,8 +155,8 @@ public struct InboxListView: View {
                                         directory: feedDirectory,
                                         gmailHealth: gmailHealth,
                                         onTapLanguagePicker: { activeSheet = .feedLanguagesPicker },
-                                        onSelectFeed: { pushedTrendingDirectoryItem = $0 },
-                                        onFollowError: { trendingFollowAlertMessage = $0 },
+                                        onSelectFeed: { pushedPopularDirectoryItem = $0 },
+                                        onFollowError: { popularFollowAlertMessage = $0 },
                                         onFollowSuccess: { showStatusToast($0) }
                                     )
                                 } else {
@@ -307,7 +307,7 @@ public struct InboxListView: View {
             SubscriptionsView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
                 .toolbarVisibility(.hidden, for: .tabBar)
         }
-        .navigationDestination(item: $pushedTrendingDirectoryItem) { item in
+        .navigationDestination(item: $pushedPopularDirectoryItem) { item in
             FeedDetailView(
                 store: store,
                 directoryItem: item,
@@ -540,11 +540,11 @@ public struct InboxListView: View {
         }
         .alert(
             "Couldn't Follow Feed",
-            isPresented: Binding(get: { trendingFollowAlertMessage != nil }, set: { if !$0 { trendingFollowAlertMessage = nil } })
+            isPresented: Binding(get: { popularFollowAlertMessage != nil }, set: { if !$0 { popularFollowAlertMessage = nil } })
         ) {
-            Button("OK", role: .cancel) { trendingFollowAlertMessage = nil }
+            Button("OK", role: .cancel) { popularFollowAlertMessage = nil }
         } message: {
-            Text(trendingFollowAlertMessage ?? "")
+            Text(popularFollowAlertMessage ?? "")
         }
     }
 

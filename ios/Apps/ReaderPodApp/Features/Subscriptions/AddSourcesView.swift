@@ -44,7 +44,7 @@ public struct AddSourcesView: View {
     }
 
     @State private var selectedTab: SourceAddTab
-    @State private var selectedCategory: FeedDirectoryCategory = .trending
+    @State private var selectedCategory: FeedDirectoryCategory = .popular
     @State private var searchText: String = ""
     @State private var resolvingFeedKeys: Set<String> = []
     @State private var activeModalSheet: AddSourcesModalSheet? = nil
@@ -127,10 +127,6 @@ public struct AddSourcesView: View {
         languagePreferences.activeFeedDiscoveryFilterCodes
     }
 
-    private var showRowLanguageBadge: Bool {
-        languagePreferences.feedDiscoveryShowAllLanguages || languagePreferences.feedDiscoveryLanguages.count > 1
-    }
-
     private var categoryDirectoryItems: [FeedDirectoryItemDTO] {
         feedDirectory.filteredItems(
             languages: activeLanguageFilter,
@@ -147,7 +143,7 @@ public struct AddSourcesView: View {
         guard !trimmedQuery.isEmpty else { return [] }
         return feedDirectory.filteredItems(
             languages: nil,
-            category: .trending,
+            category: .popular,
             query: trimmedQuery,
             limit: 40
         )
@@ -214,6 +210,11 @@ public struct AddSourcesView: View {
         return "\(trimmedQuery.lowercased())|\(langKey)"
     }
 
+    private var podcastsRefreshTaskID: String {
+        guard selectedTab == .feedsAndWriters, selectedCategory == .podcasts else { return "" }
+        return activeLanguageFilter?.joined(separator: ",") ?? "all"
+    }
+
     private var isShowingAlert: Binding<Bool> {
         Binding(
             get: { alertMessage != nil },
@@ -242,7 +243,7 @@ public struct AddSourcesView: View {
                     }
                 }
             }
-            .background(DesignTokens.Colors.groupedSurface.ignoresSafeArea())
+            .background(DesignTokens.Colors.canvas(for: colorScheme).ignoresSafeArea())
             .navigationTitle("Add Sources")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -252,6 +253,34 @@ public struct AddSourcesView: View {
                         dismiss()
                     }
                     .accessibilityIdentifier("addSources.doneButton")
+                }
+
+                if selectedTab == .feedsAndWriters {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        if visibleRouteBuilders.count > 1 {
+                            Menu {
+                                ForEach(visibleRouteBuilders) { builder in
+                                    Button {
+                                        activeModalSheet = .routeBuilder(initialBuilderID: builder.id)
+                                    } label: {
+                                        Label(builder.platform, systemImage: builder.icon)
+                                    }
+                                }
+                            } label: {
+                                Label("Add Platform Channel", systemImage: "plus.circle")
+                            }
+                            .accessibilityLabel("Add platform channel")
+                            .accessibilityIdentifier("addSources.routeBuilder.menu")
+                        }
+
+                        Button {
+                            activeModalSheet = .languagePicker
+                        } label: {
+                            Label("Feed Languages", systemImage: "globe")
+                        }
+                        .accessibilityLabel("Filter feed languages: \(languagePreferences.feedDiscoveryPillLabel)")
+                        .accessibilityIdentifier("add_sources.language_picker")
+                    }
                 }
             }
             .navigationDestination(isPresented: $isPushingGmailManagement) {
@@ -334,6 +363,10 @@ public struct AddSourcesView: View {
         .task {
             await feedDirectory.loadDirectoryIfNeeded()
         }
+        .task(id: podcastsRefreshTaskID) {
+            guard !podcastsRefreshTaskID.isEmpty else { return }
+            await feedDirectory.loadPodcastsIfNeeded(languages: activeLanguageFilter)
+        }
         .task(id: resolveSearchTaskID) {
             let query = trimmedQuery
             guard selectedTab == .feedsAndWriters, query.count >= 2 else {
@@ -389,28 +422,17 @@ public struct AddSourcesView: View {
         }
     }
 
-    // MARK: - Tab 1: Feeds & Writers (Folo-Style Multi-Language Discovery, Unified Search & Route Builder)
+    // MARK: - Tab 1: Feeds & Writers (Minimalist Apple HIG Multi-Language Discovery & Unified Search)
 
     private var feedsAndWritersContent: some View {
         VStack(spacing: 0) {
             if trimmedQuery.isEmpty {
-                FeedDirectoryLanguageAndCategoryBar(
-                    languagePillLabel: languagePreferences.feedDiscoveryPillLabel,
-                    selectedCategory: $selectedCategory,
-                    onTapLanguagePicker: { activeModalSheet = .languagePicker }
-                )
+                FeedDirectoryCategoryBar(selectedCategory: $selectedCategory)
             }
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     if trimmedQuery.isEmpty {
-                        if !visibleRouteBuilders.isEmpty && (selectedCategory == .trending || selectedCategory == .channelsVideo) {
-                            FeedRouteBuilderQuickStrip(
-                                builders: visibleRouteBuilders,
-                                onSelectBuilder: { activeModalSheet = .routeBuilder(initialBuilderID: $0) }
-                            )
-                        }
-
                         if selectedCategory == .writers {
                             ForEach(WriterCategory.allCases) { category in
                                 AddSourcesWriterCarouselSection(
@@ -422,17 +444,15 @@ public struct AddSourcesView: View {
                                 )
                             }
                             if !categoryDirectoryItems.isEmpty {
-                                rankedDirectorySection(
+                                directorySection(
                                     title: "Curated Writers & Blogs",
-                                    items: categoryDirectoryItems,
-                                    showRank: false
+                                    items: categoryDirectoryItems
                                 )
                             }
                         } else {
-                            rankedDirectorySection(
-                                title: selectedCategory == .trending ? "Trending Feeds" : selectedCategory.title,
-                                items: categoryDirectoryItems,
-                                showRank: selectedCategory == .trending
+                            directorySection(
+                                title: selectedCategory.title,
+                                items: categoryDirectoryItems
                             )
                         }
                     } else {
@@ -464,7 +484,7 @@ public struct AddSourcesView: View {
                         )
                     }
                 }
-                .padding(.top, DesignTokens.Spacing.sm)
+                .padding(.top, DesignTokens.Spacing.xs)
                 .padding(.bottom, DesignTokens.Spacing.xxxl)
             }
             .background(DesignTokens.Colors.canvas(for: colorScheme))
@@ -486,17 +506,15 @@ public struct AddSourcesView: View {
         }
     }
 
-    private func rankedDirectorySection(
+    private func directorySection(
         title: String,
-        items: [FeedDirectoryItemDTO],
-        showRank: Bool
+        items: [FeedDirectoryItemDTO]
     ) -> some View {
-        FeedDirectoryRankedListSection(
+        FeedDirectoryListSection(
             title: title,
             emptyCategoryTitle: selectedCategory.title,
+            languageLabel: languagePreferences.feedDiscoveryPillLabel,
             items: items,
-            showRank: showRank,
-            showLanguageBadge: showRowLanguageBadge,
             isLoading: feedDirectory.isLoadingDirectory,
             rsshubEnabled: feedDirectory.rsshubEnabled,
             isFollowing: { matchingSubscription(for: $0) != nil },
@@ -508,6 +526,7 @@ public struct AddSourcesView: View {
                 toggleFollowDirectoryItem(item, existing: matchingSubscription(for: item))
             },
             onTapRow: { pushedDirectoryItem = $0 },
+            onTapLanguageFilter: { activeModalSheet = .languagePicker },
             onShowAllLanguages: { languagePreferences.feedDiscoveryShowAllLanguages = true }
         )
     }
