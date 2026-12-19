@@ -16,3 +16,14 @@ export {
   FOLIO_QA_AI_PROMPT_VERSION,
   buildFolioQaAISystemInstruction,
 } from "./folio-qa";
+export {
+  HN_COMMENT_TRANSLATION_PROMPT_VERSION,
+  HN_DIGEST_PROMPT_VERSION,
+  buildHNCommentTranslationSystemInstruction,
+  buildHNCommentTranslationUserPrompt,
+  buildHNDigestSystemInstruction,
+  buildHNDigestUserPrompt,
+  type HNDigestPromptComment,
+  type HNDigestUserPromptParams,
+  type HNTranslatePromptComment,
+} from "./hn-discussion";

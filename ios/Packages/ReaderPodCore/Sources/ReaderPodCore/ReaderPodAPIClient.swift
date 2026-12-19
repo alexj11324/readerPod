@@ -445,6 +445,90 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    // MARK: - Hacker News Dual-Core Discussion
+
+    /// Creates a `ReaderPodAPIClient` backed by `ResilientHTTPClient` over the private redirect-rejecting session.
+    public static func resilient(
+        baseURL: URL,
+        tokenProvider: any AuthTokenProvider,
+        configuration: ResilientHTTPClientConfiguration = ResilientHTTPClientConfiguration(
+            defaultTimeout: 30,
+            maxRetries: 1,
+            baseBackoffSeconds: 0.4,
+            maxBackoffSeconds: 3.0
+        ),
+        requireAuthToken: Bool = true
+    ) -> ReaderPodAPIClient {
+        let resilientTransport = ResilientHTTPClient(
+            configuration: configuration,
+            transport: ReaderPodURLSessions.api,
+            streamingSession: ReaderPodURLSessions.api
+        )
+        return ReaderPodAPIClient(
+            baseURL: baseURL,
+            tokenProvider: tokenProvider,
+            transport: resilientTransport,
+            requireAuthToken: requireAuthToken
+        )
+    }
+
+    public func lookupHNDiscussion(
+        url: String? = nil,
+        hnID: Int? = nil
+    ) async throws -> HNDiscussionLookupResponse {
+        var queryItems: [URLQueryItem] = []
+        if let url, !url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            queryItems.append(URLQueryItem(name: "url", value: url))
+        }
+        if let hnID, hnID > 0 {
+            queryItems.append(URLQueryItem(name: "hn_id", value: String(hnID)))
+        }
+        return try await sendJSON(
+            method: "GET",
+            path: "/hn/lookup",
+            queryItems: queryItems,
+            expectedStatuses: [200]
+        )
+    }
+
+    public func fetchHNDiscussionDigest(
+        hnID: Int,
+        targetLang: String? = nil,
+        forceRefresh: Bool = false
+    ) async throws -> HNDiscussionDigestDTO {
+        let payload = HNDiscussionDigestRequest(
+            hnID: hnID,
+            targetLang: targetLang,
+            forceRefresh: forceRefresh ? true : nil
+        )
+        let body = try Self.makeEncoder().encode(payload)
+        return try await sendJSON(
+            method: "POST",
+            path: "/hn/digest",
+            body: body,
+            expectedStatuses: [200]
+        )
+    }
+
+    public func translateHNComments(
+        hnID: Int,
+        commentIDs: [Int],
+        targetLang: String
+    ) async throws -> HNCommentTranslationResponse {
+        let payload = HNTranslateCommentsRequest(
+            hnID: hnID,
+            commentIDs: commentIDs,
+            targetLang: targetLang
+        )
+        let body = try Self.makeEncoder().encode(payload)
+        return try await sendJSON(
+            method: "POST",
+            path: "/hn/translate-comments",
+            body: body,
+            expectedStatuses: [200]
+        )
+    }
+
     // MARK: - Request Execution
 
     private func buildRequest(

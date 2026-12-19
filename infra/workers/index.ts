@@ -62,6 +62,11 @@ import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./fe
 import { handleFeedDirectoryGet, handleFeedResolvePost } from "./feed-directory";
 import { handleMediaImageProxy } from "./media-image-proxy";
 import {
+  handleHNDigest,
+  handleHNLookup,
+  handleHNTranslateComments,
+} from "./hacker-news";
+import {
   extractPersonalApiToken,
   handleForwardingInbox,
   handleInboundForwardedEmail,
@@ -326,6 +331,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   publishers: 40,
   feeds: 60,
   media: 120,
+  hn: 60,
   folio_memory: 60,
   mcp: 120,
 };
@@ -1134,6 +1140,7 @@ export function checkEdgeRateLimit(
     | "publishers"
     | "feeds"
     | "media"
+    | "hn"
     | "folio_memory"
     | "mcp",
   nowMs: number = Date.now()
@@ -5104,6 +5111,65 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       await scheduleR2Write(
         ctx,
         reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/hn/lookup") {
+      const limited = checkEdgeRateLimit(request, env, "hn");
+      if (limited) return limited;
+      return handleHNLookup(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/hn/digest") {
+      const limited = checkEdgeRateLimit(request, env, "coreader");
+      if (limited) return limited;
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: productSubject,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: 3000,
+        estimatedOutputUnits: 1200,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleHNDigest(request, env, ctx);
+      const isZeroCostHit =
+        resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
+        resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, {
+          succeeded: resp.ok,
+          actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
+        })
+      );
+      return resp;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/hn/translate-comments") {
+      const limited = checkEdgeRateLimit(request, env, "translation");
+      if (limited) return limited;
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: productSubject,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleHNTranslateComments(request, env, ctx);
+      const isZeroCostHit =
+        resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
+        resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, {
+          succeeded: resp.ok,
+          actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
+        })
       );
       return resp;
     }
