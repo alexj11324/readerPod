@@ -140,10 +140,31 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(dismiss.frame.height, 44)
         snap("01_candidate_queue")
 
+        let guide = app.buttons["queue.saveGuide.open"]
+        XCTAssertTrue(guide.isHittable)
+        guide.tap()
+        let guideBar = app.navigationBars["Save from Safari"]
+        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["queue.saveGuide.destination"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["queue.saveGuide.note"].exists)
+        XCTAssertFalse(app.buttons["Copy"].exists, "The pictured iOS actions are not controls")
+        XCTAssertFalse(app.buttons["View More"].exists)
+        snap("05_candidate_safari_guide")
+        guideBar.buttons.firstMatch.tap()
+        XCTAssertEqual(waitForElementToDisappear(guideBar), .completed)
+
         dismiss.tap()
         XCTAssertEqual(waitForElementToDisappear(hint), .completed)
         XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.exists)
         snap("02_candidate_dismissed")
+
+        let overflow = app.buttons["More actions, sort, and filters"]
+        XCTAssertTrue(overflow.isHittable)
+        overflow.tap()
+        let help = app.buttons["How to save from Safari"].firstMatch
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        help.tap()
+        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
     }
 
     @MainActor
@@ -158,6 +179,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["No saved articles yet"].waitForExistence(timeout: 12))
         XCTAssertTrue(app.staticTexts["In Safari, tap Share, then choose ReaderPod."].exists)
         XCTAssertFalse(app.buttons["queue.incomingSave.dismiss"].exists)
+        XCTAssertTrue(app.buttons["queue.saveGuide.open"].exists)
         snap("03_candidate_empty")
 
         app.buttons["Enter or paste a link"].tap()

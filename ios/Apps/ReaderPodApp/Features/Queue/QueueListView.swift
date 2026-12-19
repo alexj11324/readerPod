@@ -24,6 +24,7 @@ public struct QueueListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSegment: QueueSegment = .unread
     @State private var isShowingArchive: Bool = false
+    @State private var isShowingSaveGuide: Bool = false
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
@@ -96,6 +97,10 @@ public struct QueueListView: View {
         }
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+        }
+        .navigationDestination(isPresented: $isShowingSaveGuide) {
+            QueueSafariSaveGuide()
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
@@ -181,6 +186,7 @@ public struct QueueListView: View {
                         onOpenTags: { activeSheet = .tags },
                         onOpenImport: { activeSheet = .importLibrary },
                         onOpenArchive: { isShowingArchive = true },
+                        onOpenSaveGuide: { isShowingSaveGuide = true },
                         onStartSelect: { editMode = .active }
                     )
                 }
@@ -299,7 +305,7 @@ public struct QueueListView: View {
             }
 
             if !items.isEmpty && canShowIncomingSaveTip {
-                QueueIncomingSaveTip {
+                QueueIncomingSaveTip(onShowGuide: { isShowingSaveGuide = true }) {
                     withAnimation {
                         store.isGetStartedDismissed = true
                     }
@@ -353,6 +359,9 @@ public struct QueueListView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        if canShowIncomingSaveTip {
+                            QueueSaveGuideLink { isShowingSaveGuide = true }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -620,10 +629,11 @@ private struct QueueIncomingSaveInstruction: View {
 }
 
 private struct QueueIncomingSaveTip: View {
+    let onShowGuide: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Save from other apps")
@@ -647,7 +657,79 @@ private struct QueueIncomingSaveTip: View {
                 .accessibilityLabel("Dismiss save tip")
                 .accessibilityIdentifier("queue.incomingSave.dismiss")
             }
+            QueueSaveGuideLink(action: onShowGuide)
             Divider()
         }
+    }
+}
+
+private struct QueueSaveGuideLink: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("See how")
+                .font(.subheadline.weight(.semibold))
+                .underline()
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.primary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("See how to save from Safari")
+        .accessibilityIdentifier("queue.saveGuide.open")
+    }
+}
+
+private struct QueueSafariSaveGuide: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    Text("Save a page to your Queue")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("On the page you want to save in Safari, tap Share.")
+                    Label {
+                        Text("Choose \(queueShareDestinationName) in the row of apps.")
+                    } icon: {
+                        Image("BrandAppIcon")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: DesignTokens.Spacing.xxl, height: DesignTokens.Spacing.xxl)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityIdentifier("queue.saveGuide.destination")
+                }
+                .font(.body)
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("iOS Share sheet example")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Screenshot only. Your apps may be in a different order.")
+                        .font(.subheadline)
+                        .accessibilityIdentifier("queue.saveGuide.note")
+                    Image("QueueSafariShareExample")
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg))
+                        .padding(.top, DesignTokens.Spacing.xs)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+                Text("Don’t see \(queueShareDestinationName)? Swipe the row of apps, then tap More at the end of that row.")
+                    .font(.subheadline)
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: 480, alignment: .leading)
+            .padding(DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("Save from Safari")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("queue.saveGuide")
     }
 }

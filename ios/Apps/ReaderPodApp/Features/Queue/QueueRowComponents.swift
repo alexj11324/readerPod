@@ -25,6 +25,7 @@ public struct QueueOverflowMenu: View {
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
     public let onOpenArchive: (() -> Void)?
+    public let onOpenSaveGuide: () -> Void
     public let onOpenMoreFilters: (() -> Void)?
     public let onStartSelect: () -> Void
 
@@ -38,6 +39,7 @@ public struct QueueOverflowMenu: View {
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
         onOpenArchive: (() -> Void)? = nil,
+        onOpenSaveGuide: @escaping () -> Void,
         onOpenMoreFilters: (() -> Void)? = nil,
         onStartSelect: @escaping () -> Void
     ) {
@@ -50,6 +52,7 @@ public struct QueueOverflowMenu: View {
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
         self.onOpenArchive = onOpenArchive
+        self.onOpenSaveGuide = onOpenSaveGuide
         self.onOpenMoreFilters = onOpenMoreFilters
         self.onStartSelect = onStartSelect
     }
@@ -67,6 +70,10 @@ public struct QueueOverflowMenu: View {
                     Button(action: onOpenImport) {
                         Label("Import", systemImage: "square.and.arrow.down")
                     }
+                }
+
+                Button(action: onOpenSaveGuide) {
+                    Label("How to save from Safari", systemImage: "questionmark.circle")
                 }
             }
 
