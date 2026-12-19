@@ -55,7 +55,7 @@ Separately on an eligible native candidate, exercise two signed test owners, no 
 
 ### Search home visual regression (#624)
 
-Open Search on an iPhone at default and accessibility text sizes in light and dark appearance. The four shortcuts precede the Content Types and Tags sections, and the Search field and context menu are visible together near the bottom before keyboard input. Type a real saved-article query, confirm its result opens, and navigate out via the context menu. On iPad, verify native split view and search still work. Compare the iPhone screenshot to Figma 33:2854 rather than to the previous app layout.
+Compare the running iPhone against the approved library-sources reference. In light and dark appearance the native field sits above four sequential full-width rows, not in the bottom tab bar. Check Sources, Formats and Tags, and focus the field, enter a query and inspect real results. The regular tab bar and profile remain available. On iPad verify the existing split-view search and collection selection.
 
 ### #664 loading-state parity
 
@@ -70,3 +70,10 @@ the existing empty, retry and cached states are still distinct.
 ### Returning account launch (#666)
 
 With a still-active Clerk session, complete onboarding online and relaunch with a slow or unavailable onboarding endpoint. The previously confirmed account enters without an account-sync loading screen; a successful background lookup still replaces that confirmation. An explicit authorization rejection drops the confirmation and offers Retry or Sign Out. Use a different account, session, or service endpoint and verify it cannot inherit the confirmation; a signed-out launch still shows sign-in.
+
+
+#### Search source icons (#678)
+
+- A previously uncached public, non-bundled publisher loads the icon it advertises, alongside the same source row.
+- Reopening uses memory/disk without re-querying the publisher; failures keep the globe and briefly back off. Off-origin links/redirects, local hosts, oversized or non-image responses never yield icons.
+- Requests go to the publisher's root and icon (or the app's known public asset) without credentials, referrers or article URLs. Browsing Sources does not use Google, Brandfetch or Firecrawl.

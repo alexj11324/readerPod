@@ -2,7 +2,7 @@ import ReaderPodCore
 import SwiftUI
 import UIKit
 
-/// Compact collections and bottom search on iPhone; iPad keeps native split-view search.
+/// Browse the saved library or search its text in place.
 public struct LibrarySearchView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -45,8 +45,8 @@ public struct LibrarySearchView: View {
 
     fileprivate enum ContentTypeBucket: String, CaseIterable, Identifiable, Hashable {
         case articles
-        case pdfs
         case newsletters
+        case pdfs
         case youtube
         case podcasts
 
@@ -62,7 +62,7 @@ public struct LibrarySearchView: View {
             }
         }
 
-        /// Monochrome outline SF symbols matching Figma 33:2854
+        /// System format icons used in the library directory.
         var systemImage: String {
             switch self {
             case .articles: return "doc.plaintext"
@@ -149,64 +149,40 @@ public struct LibrarySearchView: View {
         }
     }
 
-    private var usesPhoneSearchHome: Bool {
-        UIDevice.current.userInterfaceIdiom == .phone && !usesSplitDetailSelection
-    }
-
     private var surfaceBackground: Color {
-        if usesPhoneSearchHome, colorScheme == .light {
-            return Color(red: 237 / 255, green: 237 / 255, blue: 236 / 255)
-        }
-        return ReaderPodPalette.surfaceBackground(for: colorScheme)
+        ReaderPodPalette.surfaceBackground(for: colorScheme)
     }
 
     private var cardBackground: Color {
-        if colorScheme == .dark { return Color(.secondarySystemGroupedBackground) }
-        if usesPhoneSearchHome { return Color(red: 245 / 255, green: 245 / 255, blue: 244 / 255) }
-        return Color(.systemBackground)
+        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground)
     }
 
     private var cardShadowColor: Color {
         Color.black.opacity(colorScheme == .dark ? 0.25 : 0.05)
     }
 
-    private var cardOutline: Color {
-        colorScheme == .dark ? Color.white.opacity(0.09) : Color.white.opacity(0.7)
-    }
+    @ScaledMetric(relativeTo: .body) private var iconSize: CGFloat = 26
+    @State private var showsSources = true
+    @State private var showsFormats = true
+    @State private var showsTags = true
+    @State private var showAllSources = false
+    private let recentSourcesLimit = 4
 
-    private var searchSurface: some View {
+    public var body: some View {
         ZStack {
             surfaceBackground.ignoresSafeArea()
+
             if trimmedQuery.isEmpty {
-                searchHomeContent
+                if UIDevice.current.userInterfaceIdiom == .pad {
+                    iPadSearchHome
+                } else {
+                    searchHomeContent
+                }
             } else {
                 searchResultsContent
             }
         }
-    }
-
-    @ViewBuilder
-    private var searchPresentation: some View {
-        if usesPhoneSearchHome {
-            searchSurface
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    LibrarySearchDock(
-                        store: store,
-                        surfaceBackground: surfaceBackground,
-                        cardBackground: cardBackground,
-                        cardOutline: cardOutline,
-                        cardShadowColor: cardShadowColor
-                    )
-                }
-                .toolbarVisibility(.hidden, for: .navigationBar, .tabBar)
-        } else {
-            searchSurface
-                .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
-        }
-    }
-
-    public var body: some View {
-        searchPresentation
+        .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
@@ -231,7 +207,7 @@ public struct LibrarySearchView: View {
         .navigationTitle("Search")
         .toolbarTitleDisplayMode(usesSplitDetailSelection ? .inline : .inlineLarge)
         .toolbar {
-            if !usesSplitDetailSelection && !usesPhoneSearchHome {
+            if !usesSplitDetailSelection {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         store.isPresentingProfileSheet = true
@@ -244,37 +220,219 @@ public struct LibrarySearchView: View {
         }
     }
 
+    // MARK: - Library directory
+
     private var searchHomeContent: some View {
-        ScrollView(.vertical) {
-            VStack(alignment: .leading, spacing: usesPhoneSearchHome ? 22 : 24) {
-                if usesPhoneSearchHome {
-                    LibrarySearchTitle()
-                        .padding(.horizontal, 2)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                collections
+                sourcesSection
+                directorySection("Formats", id: "search.formats", expanded: $showsFormats) {
+                    ForEach(ContentTypeBucket.allCases) { bucket in
+                        collectionLink(bucket.title, kind: .contentType(bucket)) {
+                            Image(systemName: bucket.systemImage)
+                        }
+                        .accessibilityIdentifier("search.format.\(bucket.rawValue)")
+                    }
                 }
-                quickCollectionsGrid
-                contentTypesSection
                 tagsSection
             }
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.vertical, DesignTokens.Spacing.md)
+        }
+        .scrollDismissesKeyboard(.interactively)
+        .readerPodSoftScrollEdges()
+    }
+
+    private var collections: some View {
+        directoryGroup {
+            collectionLink(String(localized: "All Library"), kind: .recents) {
+                Image(systemName: "books.vertical.fill")
+            }
+            collectionLink(String(localized: "Favorites"), kind: .favorites) {
+                Image(systemName: "star.fill")
+            }
+            NavigationLink {
+                NotebookView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+            } label: {
+                directoryRow(String(localized: "Highlights")) { Image(systemName: "highlighter") }
+            }
+            NavigationLink {
+                ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+            } label: {
+                directoryRow(String(localized: "Archive")) { Image(systemName: "archivebox.fill") }
+            }
+        }
+    }
+
+    private var sourcesSection: some View {
+        let sources = LibrarySource.directory(for: store.items)
+        return directorySection("Sources", id: "search.sources", expanded: $showsSources) {
+            if sources.isEmpty {
+                emptyDirectory("Sources will appear here when you save articles.")
+            } else {
+                ForEach(sources.prefix(showAllSources ? sources.count : recentSourcesLimit), id: \.source) { entry in
+                    collectionLink(entry.title, kind: .source(entry.source)) {
+                        LibrarySourceIcon(source: entry.source, size: iconSize)
+                    }
+                    .accessibilityLabel("Saved items from \(entry.title)")
+                    .accessibilityIdentifier("search.source.\(entry.source.domain)")
+                }
+                if sources.count > recentSourcesLimit {
+                    Button {
+                        showAllSources.toggle()
+                    } label: {
+                        directoryRow(showAllSources ? String(localized: "Show Less") : String(localized: "Show All Sources")) {
+                            Image(systemName: showAllSources ? "chevron.up" : "ellipsis")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var tagsSection: some View {
+        directorySection("Tags", id: "search.tags", expanded: $showsTags, hasSort: true) {
+            let tags = sortedTags
+            if tags.isEmpty {
+                emptyDirectory("Tags you add to saved items will appear here.")
+            } else {
+                ForEach(tags) { entry in
+                    collectionLink(entry.tag, kind: .tag(entry.tag), count: entry.count) {
+                        Image(systemName: "tag")
+                    }
+                }
+            }
+        }
+    }
+
+    private func emptyDirectory(_ message: LocalizedStringKey) -> some View {
+        Text(message)
+            .font(DesignTokens.Typography.subheadline)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(DesignTokens.Spacing.lg)
+    }
+
+    private func directorySection<Rows: View>(
+        _ title: LocalizedStringKey, id: String, expanded: Binding<Bool>, hasSort: Bool = false,
+        @ViewBuilder rows: () -> Rows
+    ) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                if hasSort && expanded.wrappedValue {
+                    Menu {
+                        Picker("Sort Tags", selection: $tagSortOrder) {
+                            ForEach(TagSortOrder.allCases) { order in
+                                Text(order.label).tag(order)
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down")
+                            .frame(width: 44, height: 44)
+                    }
+                    .foregroundStyle(.secondary)
+                    .accessibilityLabel("Sort tags")
+                }
+                Button {
+                    expanded.wrappedValue.toggle()
+                } label: {
+                    HStack {
+                        Text(title).foregroundStyle(.secondary)
+                        Spacer()
+                        Image(systemName: expanded.wrappedValue ? "chevron.down" : "chevron.forward")
+                            .font(.subheadline.weight(.bold))
+                            .accessibilityHidden(true)
+                    }
+                    .font(.body.weight(.medium))
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier(id)
+                .accessibilityValue(expanded.wrappedValue ? Text("Expanded") : Text("Collapsed"))
+            }
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            if expanded.wrappedValue { directoryGroup(rows) }
+        }
+    }
+
+    private func directoryGroup<Rows: View>(@ViewBuilder _ rows: () -> Rows) -> some View {
+        LazyVStack(spacing: 0, content: rows)
+            .buttonStyle(.plain)
+            .background(DesignTokens.Colors.groupedSurface)
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous))
+    }
+
+    private func collectionLink<Icon: View>(
+        _ title: String, kind: SearchCollectionKind, count: Int? = nil, @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        NavigationLink {
+            SearchCollectionListView(
+                title: title, kind: kind, store: store, usesSplitDetailSelection: usesSplitDetailSelection
+            )
+        } label: {
+            directoryRow(title, count: count, icon: icon)
+        }
+    }
+
+    private func directoryRow<Icon: View>(
+        _ title: String, count: Int? = nil, @ViewBuilder icon: () -> Icon
+    ) -> some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            icon()
+                .font(.title3)
+                .frame(width: iconSize)
+                .accessibilityHidden(true)
+            HStack {
+                Text(title)
+                    .font(DesignTokens.Typography.body)
+                    .multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
+                if let count {
+                    Text(count, format: .number).font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, DesignTokens.Spacing.md)
+            .frame(minHeight: 49)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color(uiColor: .separator))
+                    .frame(height: DesignTokens.Border.hairline)
+                    .offset(y: DesignTokens.Border.hairline)
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .contentShape(Rectangle())
+    }
+
+    // Preserve the iPad sidebar presentation; phones never enter this layout.
+    private var iPadSearchHome: some View {
+        ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: 24) {
+                iPadCollectionsGrid
+                contentTypesSection
+                iPadTagsSection
+            }
             .padding(.horizontal, 16)
-            .padding(.top, usesPhoneSearchHome ? 0 : 10)
+            .padding(.top, 10)
             .padding(.bottom, 24)
         }
         .scrollDismissesKeyboard(.interactively)
         .readerPodSoftScrollEdges()
     }
 
-    private var quickCollectionsGrid: some View {
+    private var iPadCollectionsGrid: some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
-        let recentsTitle = usesPhoneSearchHome ? String(localized: "Recents") : String(localized: "All Library")
 
         return LazyVGrid(columns: columns, spacing: 12) {
             NavigationLink {
-                SearchCollectionListView(title: recentsTitle, kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+                SearchCollectionListView(title: String(localized: "All Library"), kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                SearchHomeShortcutCard(
-                    title: usesPhoneSearchHome ? "Recents" : "All Library", asset: "recents", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count,
-                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
-                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                PadSearchShortcutCard(
+                    title: "All Library", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count,
+                    cardBackground: cardBackground,
+                    cardShadowColor: cardShadowColor
                 )
             }
             .buttonStyle(.plain)
@@ -282,10 +440,10 @@ public struct LibrarySearchView: View {
             NavigationLink {
                 SearchCollectionListView(title: String(localized: "Favorites"), kind: .favorites, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                SearchHomeShortcutCard(
-                    title: "Favorites", asset: "favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count,
-                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
-                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                PadSearchShortcutCard(
+                    title: "Favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count,
+                    cardBackground: cardBackground,
+                    cardShadowColor: cardShadowColor
                 )
             }
             .buttonStyle(.plain)
@@ -297,10 +455,10 @@ public struct LibrarySearchView: View {
                     !item.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         && !store.hasAnnotations(for: item.id)
                 }.count
-                SearchHomeShortcutCard(
-                    title: "Highlights", asset: "highlights", systemImage: "highlighter", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount,
-                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
-                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                PadSearchShortcutCard(
+                    title: "Highlights", systemImage: "highlighter", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount,
+                    cardBackground: cardBackground,
+                    cardShadowColor: cardShadowColor
                 )
             }
             .buttonStyle(.plain)
@@ -308,10 +466,10 @@ public struct LibrarySearchView: View {
             NavigationLink {
                 ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
-                SearchHomeShortcutCard(
-                    title: "Archive", asset: "archive", systemImage: "archivebox.fill", iconColor: Color(.systemGray), count: store.items.filter { $0.state == .archive }.count,
-                    usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
-                    cardOutline: cardOutline, cardShadowColor: cardShadowColor
+                PadSearchShortcutCard(
+                    title: "Archive", systemImage: "archivebox.fill", iconColor: Color(.systemGray), count: store.items.filter { $0.state == .archive }.count,
+                    cardBackground: cardBackground,
+                    cardShadowColor: cardShadowColor
                 )
             }
             .buttonStyle(.plain)
@@ -319,9 +477,9 @@ public struct LibrarySearchView: View {
     }
 
     private var contentTypesSection: some View {
-        let buckets = usesPhoneSearchHome ? ContentTypeBucket.allCases.filter { $0 != .articles } : ContentTypeBucket.allCases
+        let buckets: [ContentTypeBucket] = [.articles, .pdfs, .newsletters, .youtube, .podcasts]
         return VStack(alignment: .leading, spacing: 10) {
-            Text(usesPhoneSearchHome ? "Content Types" : "Formats")
+            Text("Formats")
                 .font(.headline)
                 .foregroundStyle(.primary)
                 .accessibilityAddTraits(.isHeader)
@@ -339,16 +497,10 @@ public struct LibrarySearchView: View {
                     } label: {
                         let count = store.items.filter { bucket.matches($0) }.count
                         HStack(spacing: 14) {
-                            if usesPhoneSearchHome {
-                                Image("SearchHome-\(bucket.rawValue)")
-                                    .foregroundStyle(.primary)
-                                    .accessibilityHidden(true)
-                            } else {
-                                Image(systemName: bucket.systemImage)
-                                    .font(.system(size: 16))
-                                    .foregroundStyle(.primary)
-                                    .frame(width: 22)
-                            }
+                            Image(systemName: bucket.systemImage)
+                                .font(.system(size: 16))
+                                .foregroundStyle(.primary)
+                                .frame(width: 22)
 
                             Text(bucket.title)
                                 .font(.callout)
@@ -356,15 +508,13 @@ public struct LibrarySearchView: View {
 
                             Spacer()
 
-                            if !usesPhoneSearchHome {
-                                Text(verbatim: "\(count)")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                    .monospacedDigit()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                            }
+                            Text(verbatim: "\(count)")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 8)
@@ -378,20 +528,20 @@ public struct LibrarySearchView: View {
                     if index < buckets.count - 1 {
                         Divider()
                             .padding(.leading, 54)
-                            .padding(.trailing, usesPhoneSearchHome ? 16 : 0)
+                            .padding(.trailing, 0)
                     }
                 }
             }
-            .modifier(SearchHomePanel(background: cardBackground, outline: cardOutline, shadow: cardShadowColor, showsOutline: usesPhoneSearchHome))
+            .modifier(PadSearchPanel(background: cardBackground, shadow: cardShadowColor))
         }
     }
 
-    private var tagsSection: some View {
+    private var iPadTagsSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Tags")
                     .font(.headline)
-                    .foregroundStyle(usesPhoneSearchHome ? .secondary : .primary)
+                    .foregroundStyle(.primary)
                     .accessibilityAddTraits(.isHeader)
 
                 Spacer()
@@ -404,12 +554,8 @@ public struct LibrarySearchView: View {
                     }
                 } label: {
                     Group {
-                        if usesPhoneSearchHome {
-                            Image("SearchHome-sort")
-                        } else {
-                            Image(systemName: "arrow.up.arrow.down")
-                                .font(.subheadline.weight(.medium))
-                        }
+                        Image(systemName: "arrow.up.arrow.down")
+                            .font(.subheadline.weight(.medium))
                     }
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 44, minHeight: 44)
@@ -442,15 +588,13 @@ public struct LibrarySearchView: View {
                                     .foregroundStyle(.primary)
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
-                                if !usesPhoneSearchHome {
-                                    Text(verbatim: "\(entry.count)")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
+                                Text(verbatim: "\(entry.count)")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
                             }
                             .padding(.horizontal, 18)
                             .padding(.vertical, 8)
@@ -468,7 +612,7 @@ public struct LibrarySearchView: View {
                     }
                 }
             }
-            .modifier(SearchHomePanel(background: cardBackground, outline: cardOutline, shadow: cardShadowColor, showsOutline: usesPhoneSearchHome))
+            .modifier(PadSearchPanel(background: cardBackground, shadow: cardShadowColor))
         }
     }
 
@@ -476,14 +620,9 @@ public struct LibrarySearchView: View {
 
     private var searchResultsContent: some View {
         VStack(spacing: 0) {
-            if usesPhoneSearchHome {
-                LibrarySearchTitle()
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18)
-            }
             Picker("Search Scope", selection: $searchScope) {
                 ForEach(SearchScope.allCases) { scope in
-                    Text(usesPhoneSearchHome ? (scope == .queueOnly ? String(localized: "Queue Only") : String(localized: "Full Library")) : scope.localizedLabel).tag(scope)
+                    Text(scope.localizedLabel).tag(scope)
                 }
             }
             .pickerStyle(.segmented)
@@ -614,200 +753,13 @@ private struct LibraryItemActionsModifier: ViewModifier {
     }
 }
 
-// MARK: - Search Result Row with Yellow-Highlighted Serif Excerpt (Figma 33:2929)
-
-private struct SearchResultRowView: View {
-    let item: LibraryItemViewModel
-    let query: String
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    private var queryTokens: [String] {
-        query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
-    }
-
-    private var excerptSource: String {
-        let nonBoilerplateBlocks = item.blocks.filter {
-            !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText)
-        }
-        if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: query, options: .caseInsensitive) != nil }) {
-            return snippetAroundMatch(in: block.plainText, query: query)
-        }
-        if let segment = item.transcriptSegments.first(where: { $0.text.range(of: query, options: .caseInsensitive) != nil }) {
-            return snippetAroundMatch(in: segment.text, query: query)
-        }
-        for token in queryTokens {
-            if let block = nonBoilerplateBlocks.first(where: { $0.plainText.range(of: token, options: .caseInsensitive) != nil }) {
-                return snippetAroundMatch(in: block.plainText, query: token)
-            }
-            if let segment = item.transcriptSegments.first(where: { $0.text.range(of: token, options: .caseInsensitive) != nil }) {
-                return snippetAroundMatch(in: segment.text, query: token)
-            }
-        }
-        return ArticleEditorialMetadata.displayExcerpt(for: item)
-    }
-
-    var body: some View {
-        let sourceLabel = item.effectiveBylineDisplay
-        let safeMinutes = max(1, item.estimatedMinutes)
-        let isCompleted = item.progressRatio >= 0.95
-        let isInProgress = item.progressRatio > 0.05 && item.progressRatio < 0.95
-        let readingTimeLabel = isInProgress
-            ? String(localized: "\(max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))) min left")
-            : String(localized: "\(safeMinutes) min")
-
-        HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item), artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL), size: 40, cornerRadius: 10)
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(highlightedText(item.title, matching: query))
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-
-                if !excerptSource.isEmpty {
-                    Text(highlightedText(excerptSource, matching: query))
-                        .font(.system(size: 14, design: .serif))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                HStack(spacing: 5) {
-                    if isCompleted {
-                        Image(systemName: "checkmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.green)
-                            .accessibilityLabel("Read")
-                        Text(verbatim: "·").accessibilityHidden(true)
-                    } else if isInProgress {
-                        CompactReadingProgressRing(progress: item.progressRatio)
-                        Text(verbatim: "·").accessibilityHidden(true)
-                    }
-                    if !sourceLabel.isEmpty {
-                        Text(highlightedText(sourceLabel, matching: query))
-                            .lineLimit(1)
-                        Text(verbatim: "·").accessibilityHidden(true)
-                    }
-                    Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
-                        .fixedSize()
-                        .layoutPriority(1)
-                    if item.shouldDisplayReadingTime {
-                        Text(verbatim: "·").accessibilityHidden(true)
-                        Text(readingTimeLabel)
-                            .fixedSize()
-                            .layoutPriority(1)
-                    }
-                    Text(verbatim: "·").accessibilityHidden(true)
-                    Text(locationLabel(for: item.state))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                }
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-
-                if item.isFavorite || !item.tags.isEmpty {
-                    HStack(spacing: 6) {
-                        if item.isFavorite {
-                            Image(systemName: "star.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(Color(red: 0.78, green: 0.56, blue: 0.04))
-                                .accessibilityLabel("Favorited")
-                        }
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                                .lineLimit(1)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .contentShape(Rectangle())
-    }
-
-    private func snippetAroundMatch(in text: String, query: String) -> String {
-        guard let range = text.range(of: query, options: .caseInsensitive) else { return text }
-        let startIdx = text.index(range.lowerBound, offsetBy: -56, limitedBy: text.startIndex) ?? text.startIndex
-        let endIdx = text.index(range.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
-        let prefix = startIdx > text.startIndex ? "…" : ""
-        let suffix = endIdx < text.endIndex ? "…" : ""
-        return "\(prefix)\(text[startIdx..<endIdx])\(suffix)"
-    }
-
-    private func highlightedText(_ source: String, matching query: String) -> AttributedString {
-        var attributed = AttributedString(source)
-        let tokens = query.split(whereSeparator: \.isWhitespace).map(String.init).filter { !$0.isEmpty }
-        guard !tokens.isEmpty else { return attributed }
-
-        let highlightBackground: Color = colorScheme == .dark
-            ? Color(red: 0.96, green: 0.82, blue: 0.30).opacity(0.32)
-            : Color(red: 242.0 / 255.0, green: 230.0 / 255.0, blue: 158.0 / 255.0)
-        let highlightForeground: Color = colorScheme == .dark ? .white : .black
-
-        for token in tokens {
-            var searchStart = attributed.startIndex
-            while searchStart < attributed.endIndex,
-                  let range = attributed[searchStart..<attributed.endIndex].range(of: token, options: .caseInsensitive) {
-                attributed[range].backgroundColor = highlightBackground
-                attributed[range].foregroundColor = highlightForeground
-                searchStart = range.upperBound
-            }
-        }
-        return attributed
-    }
-
-    private func locationLabel(for state: LibraryState) -> String {
-        switch state {
-        case .queue: return String(localized: "Queue")
-        case .inbox: return String(localized: "Feeds")
-        case .archive: return String(localized: "Archive")
-        }
-    }
-}
-
-// MARK: - Colored Tag Pill (Figma 33:2929 / 33:3074)
-
-struct ColoredTagPill: View {
-    let tag: String
-
-    private static let tagPalette: [Color] = [
-        Color(red: 0.62, green: 0.22, blue: 0.25), // muted rose ("design")
-        Color(red: 0.16, green: 0.44, blue: 0.26), // forest sage ("mental")
-        Color(red: 0.20, green: 0.35, blue: 0.60), // slate blue
-        Color(red: 0.56, green: 0.34, blue: 0.10), // warm ochre
-        Color(red: 0.38, green: 0.26, blue: 0.58)  // muted violet
-    ]
-
-    private var pillColor: Color {
-        let lower = tag.lowercased()
-        if lower == "design" { return Self.tagPalette[0] }
-        if lower == "mental" { return Self.tagPalette[1] }
-        let seed = lower.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return Self.tagPalette[abs(seed) % Self.tagPalette.count]
-    }
-
-    var body: some View {
-        Text(tag)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.white)
-            .lineLimit(1)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(pillColor, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-    }
-}
-
 // MARK: - Filtered Collection Drill-Down (Figma 33:3051 & 33:3074)
 
 private enum SearchCollectionKind: Equatable {
     case recents
     case favorites
     case contentType(LibrarySearchView.ContentTypeBucket)
+    case source(LibrarySource)
     case tag(String)
 }
 
@@ -824,6 +776,7 @@ private struct SearchCollectionListView: View {
 
     private enum CollectionSortMode: String, CaseIterable, Identifiable {
         case mostRecent = "Newest", titleAZ = "Title (A–Z)", readingTime = "Shortest"
+
         var id: String { rawValue }
         var localizedLabel: String {
             switch self {
@@ -846,6 +799,8 @@ private struct SearchCollectionListView: View {
             return store.items.filter(\.isFavorite)
         case .contentType(let bucket):
             return store.items.filter { bucket.matches($0) }
+        case .source(let source):
+            return store.items.filter { $0.librarySource == source }
         case .tag(let tag):
             let cleanTarget = tag.trimmingCharacters(in: .whitespacesAndNewlines)
             return store.items.filter { item in
@@ -876,6 +831,7 @@ private struct SearchCollectionListView: View {
         switch kind {
         case .recents: return String(localized: "Nothing Saved Yet")
         case .favorites: return String(localized: "No Favorites Yet")
+        case .source: return String(localized: "No Saved Items")
         case .contentType: return String(localized: "No \(title) Yet")
         case .tag(let tag): return String(localized: "No Items Tagged \"\(tag)\"")
         }
@@ -886,6 +842,7 @@ private struct SearchCollectionListView: View {
         case .favorites: return "star"
         case .recents: return "tray"
         case .contentType(let bucket): return bucket.systemImage
+        case .source: return "globe"
         case .tag: return "tag"
         }
     }
@@ -894,6 +851,7 @@ private struct SearchCollectionListView: View {
         switch kind {
         case .favorites: return String(localized: "Star articles while reading to find them here.")
         case .recents: return String(localized: "Articles you save will appear here.")
+        case .source: return String(localized: "Items you save from \(title) will appear here.")
         case .contentType: return String(localized: "Saved items in \(title) will appear here.")
         case .tag(let tag): return String(localized: "Articles tagged \(tag) will appear here.")
         }
@@ -1038,22 +996,6 @@ private struct SearchCollectionListView: View {
     }
 }
 
-private struct CompactReadingProgressRing: View {
-    let progress: Double
-
-    var body: some View {
-        ZStack {
-            Circle().stroke(Color.secondary.opacity(0.25), lineWidth: 1.8)
-            Circle()
-                .trim(from: 0, to: min(max(progress, 0.02), 1.0))
-                .stroke(Color.blue, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-        }
-        .frame(width: 12, height: 12)
-        .accessibilityLabel("\(Int(progress * 100))% read")
-    }
-}
-
 private struct CollectionArticleRowView: View {
     let item: LibraryItemViewModel
     let highlightCount: Int
@@ -1084,7 +1026,12 @@ private struct CollectionArticleRowView: View {
         let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
 
         HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(descriptor: imageDescriptor, artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL), size: 40, cornerRadius: 10)
+            EntityLeadingArtworkView(
+                descriptor: imageDescriptor,
+                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
+                size: 40,
+                cornerRadius: 10
+            )
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)
