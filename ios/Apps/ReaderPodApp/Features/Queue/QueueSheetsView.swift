@@ -19,7 +19,7 @@ struct QueueTagsSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            tagChip(title: "No tags", isSelected: noTagsOnly) {
+                            tagChip(title: String(localized: "No tags"), isSelected: noTagsOnly) {
                                 noTagsOnly.toggle()
                                 if noTagsOnly {
                                     selectedTag = nil
@@ -146,11 +146,11 @@ struct ImportLibrarySheet: View {
                         let summary = try await store.importSelectedFile(at: url)
                         guard !Task.isCancelled else { return }
                         if summary.totalAdded == 0 {
-                            importAlertTitle = "Nothing Imported"
-                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                            importAlertTitle = String(localized: "Nothing Imported")
+                            importAlertMessage = String(localized: "No new articles, highlights, or feeds were found in this file.")
                             canChooseAnotherFileInAlert = true
                         } else {
-                            importAlertTitle = "Import Complete"
+                            importAlertTitle = String(localized: "Import Complete")
                             importAlertMessage = Self.formattedImportSummary(summary)
                             canChooseAnotherFileInAlert = false
                         }
@@ -159,14 +159,14 @@ struct ImportLibrarySheet: View {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
-                        importAlertTitle = "Couldn't Import File"
+                        importAlertTitle = String(localized: "Couldn't Import File")
                         importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         canChooseAnotherFileInAlert = true
                         isPresentingImportAlert = true
                     }
                 }
             case .failure(let error):
-                importAlertTitle = "Couldn't Open File"
+                importAlertTitle = String(localized: "Couldn't Open File")
                 importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                 canChooseAnotherFileInAlert = true
                 isPresentingImportAlert = true
@@ -192,22 +192,23 @@ struct ImportLibrarySheet: View {
 
     private static func formattedImportSummary(_ summary: FileImportSummary) -> String {
         if summary.feedsAdded > 0 && summary.itemsAdded == 0 && summary.highlightsAdded == 0 {
-            return "Subscribed to \(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")."
+            return String(localized: "Subscribed to \(summary.feedsAdded) feeds.")
         }
         var parts: [String] = []
         if summary.itemsAdded > 0 {
-            parts.append("\(summary.itemsAdded) \(summary.itemsAdded == 1 ? "item" : "items")")
+            parts.append(String(localized: "\(summary.itemsAdded) items"))
         }
         if summary.highlightsAdded > 0 {
-            parts.append("\(summary.highlightsAdded) \(summary.highlightsAdded == 1 ? "highlight" : "highlights")")
+            parts.append(String(localized: "\(summary.highlightsAdded) highlights"))
         }
         if summary.feedsAdded > 0 {
-            parts.append("\(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")")
+            parts.append(String(localized: "\(summary.feedsAdded) feeds"))
         }
         guard !parts.isEmpty else {
-            return "No new articles, highlights, or feeds were found in this file."
+            return String(localized: "No new articles, highlights, or feeds were found in this file.")
         }
-        return "Imported \(parts.joined(separator: ", ")) into your library."
+        let summaryList = parts.formatted(.list(type: .and))
+        return String(localized: "Imported \(summaryList) into your library.")
     }
 
     private static func friendlyImportErrorMessage(for error: Error) -> String {
@@ -216,15 +217,15 @@ struct ImportLibrarySheet: View {
         }
         let lower = error.localizedDescription.lowercased()
         if lower.contains("drm") || lower.contains("encrypted") {
-            return "This book is DRM-protected and can't be imported into ReaderPod."
+            return String(localized: "This book is DRM-protected and can't be imported into ReaderPod.")
         }
         if lower.contains("permission") || lower.contains("access") || lower.contains("denied") {
-            return "ReaderPod couldn't access that file. Try copying it to Files and importing again."
+            return String(localized: "ReaderPod couldn't access that file. Try copying it to Files and importing again.")
         }
         if lower.contains("empty") || lower.contains("no readable") || lower.contains("unsupported") {
-            return "This file format isn't supported or doesn't contain readable articles."
+            return String(localized: "This file format isn't supported or doesn't contain readable articles.")
         }
-        return "We couldn't read that file. Make sure it's a valid CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown export and try again."
+        return String(localized: "We couldn't read that file. Make sure it's a valid CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown export and try again.")
     }
 
     private var importButtonsRow: some View {
@@ -242,9 +243,9 @@ struct ImportLibrarySheet: View {
         .buttonStyle(.plain)
     }
 
-    private func stepRow(_ number: Int, _ text: String) -> some View {
+    private func stepRow(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(spacing: 12) {
-            Text("\(number)")
+            Text(verbatim: "\(number)")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
@@ -273,7 +274,7 @@ struct SetUpLinkSavingSheet: View {
                         ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
                             HStack(spacing: 10) {
                                 sharePreviewIcon(for: app)
-                                Text(app)
+                                Text(app == "Messages" ? String(localized: "Messages") : app)
                                     .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
                                     .foregroundStyle(.primary)
                                 Spacer()
@@ -365,9 +366,9 @@ struct SetUpLinkSavingSheet: View {
         }
     }
 
-    private func stepItem(_ number: Int, _ text: String) -> some View {
+    private func stepItem(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(spacing: 12) {
-            Text("\(number)")
+            Text(verbatim: "\(number)")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)

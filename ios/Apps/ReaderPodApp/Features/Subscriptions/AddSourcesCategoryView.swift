@@ -144,7 +144,7 @@ struct AddSourcesWriterCategoryView: View {
                     telemetryTimer: timer
                 )
                 if !subscribed {
-                    alertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+                    alertMessage = String(localized: "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
                 }
             } catch {
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
@@ -177,7 +177,7 @@ struct AddSourcesEmailForwardingSection: View {
     let onCheckForwarded: () -> Void
 
     private var instructionTarget: String {
-        forwardingAddress ?? "your personal ReaderPod email"
+        forwardingAddress ?? String(localized: "your personal ReaderPod email")
     }
 
     var body: some View {
@@ -208,7 +208,7 @@ struct AddSourcesEmailForwardingSection: View {
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text(addressStatusMessage ?? "Forwarding email unavailable right now.")
+                        Text(addressStatusMessage ?? String(localized: "Forwarding email unavailable right now."))
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -325,7 +325,7 @@ struct AddSourcesEmailForwardingSection: View {
         }
     }
 
-    private func forwardingInstructionRow(provider: String, steps: String) -> some View {
+    private func forwardingInstructionRow(provider: LocalizedStringKey, steps: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(provider)
                 .font(DesignTokens.Typography.footnote.weight(.semibold))
@@ -776,7 +776,7 @@ struct AddSourcesSearchResultsView: View {
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .lineLimit(1)
 
-                        Text("\(sub.sourceKind.singularLabel) · \(sub.siteDomain)")
+                        Text(verbatim: "\(sub.sourceKind.singularLabel) · \(sub.siteDomain)")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .lineLimit(1)

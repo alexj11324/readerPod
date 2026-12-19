@@ -180,7 +180,7 @@ public struct FeedLanguagesPickerSheet: View {
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
                 if feedCount > 0 {
-                    Text("\(feedCount)")
+                    Text(verbatim: "\(feedCount)")
                         .font(DesignTokens.Typography.footnote.monospacedDigit())
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
@@ -285,7 +285,7 @@ private struct OtherISOLanguagePickerView: View {
                                 .font(DesignTokens.Typography.body)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
                             if option.nativeName.caseInsensitiveCompare(option.localizedName) != .orderedSame {
-                                Text("\(option.nativeName) · \(option.code)")
+                                Text(verbatim: "\(option.nativeName) · \(option.code)")
                                     .font(DesignTokens.Typography.caption)
                                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                             } else {

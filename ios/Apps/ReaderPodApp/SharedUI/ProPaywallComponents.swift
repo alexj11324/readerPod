@@ -4,8 +4,8 @@ import SwiftUI
 struct PaywallTierBenefit: Identifiable, Sendable {
     let id: String
     let icon: String
-    let title: String
-    let subtitle: String
+    let title: LocalizedStringResource
+    let subtitle: LocalizedStringResource
 }
 
 struct PaywallBackdropView: View {
@@ -213,16 +213,16 @@ enum PaywallTierAvailability: Equatable, Sendable {
 
     var accessibilityDescription: String {
         switch self {
-        case .included: return "Included"
-        case .limited: return "Limited"
-        case .unavailable: return "Not included"
+        case .included: return String(localized: "Included")
+        case .limited: return String(localized: "Limited")
+        case .unavailable: return String(localized: "Not included")
         }
     }
 }
 
 struct PaywallComparisonRow: Identifiable, Sendable {
     let id = UUID()
-    let feature: String
+    let feature: LocalizedStringResource
     let free: PaywallTierAvailability
     let plus: PaywallTierAvailability
     let pro: PaywallTierAvailability
@@ -261,11 +261,11 @@ struct ProComparisonSheetView: View {
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                                 .frame(width: tierColumnWidth)
-                            Text("Plus")
+                            Text(verbatim: "Plus")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white.opacity(0.88))
                                 .frame(width: tierColumnWidth)
-                            Text("Pro")
+                            Text(verbatim: "Pro")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white)
                                 .frame(width: tierColumnWidth)
@@ -288,7 +288,7 @@ struct ProComparisonSheetView: View {
                             .padding(.vertical, DesignTokens.Spacing.sm + 1)
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(
-                                "\(row.feature): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
+                                "\(String(localized: row.feature)): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
                             )
                         }
                     }
@@ -331,7 +331,7 @@ struct ProComparisonSheetView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             case .unavailable:
-                Text("—")
+                Text(verbatim: "—")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
@@ -342,7 +342,7 @@ struct ProComparisonSheetView: View {
 
 struct PaywallFooterDot: View {
     var body: some View {
-        Text("·")
+        Text(verbatim: "·")
             .font(DesignTokens.Typography.caption)
             .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
             .accessibilityHidden(true)

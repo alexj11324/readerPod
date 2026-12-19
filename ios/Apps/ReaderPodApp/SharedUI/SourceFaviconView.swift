@@ -911,19 +911,19 @@ public enum EditorialDateFormatter {
         if calendar.isDate(date, inSameDayAs: now) {
             let seconds = now.timeIntervalSince(date)
             if seconds < 3600 {
-                return "\(max(1, Int(seconds / 60)))m ago"
+                return String(localized: "\(max(1, Int(seconds / 60)))m ago")
             }
-            return "\(max(1, Int(seconds / 3600)))h ago"
+            return String(localized: "\(max(1, Int(seconds / 3600)))h ago")
         }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
            calendar.isDate(date, inSameDayAs: yesterday) {
-            return "Yesterday"
+            return String(localized: "Yesterday")
         }
         let startOfDate = calendar.startOfDay(for: date)
         let startOfNow = calendar.startOfDay(for: now)
         let calendarDays = calendar.dateComponents([.day], from: startOfDate, to: startOfNow).day ?? 0
         if calendarDays >= 2 && calendarDays < 7 {
-            return "\(calendarDays)d ago"
+            return String(localized: "\(calendarDays)d ago")
         }
         return calendarDateLabel(for: date, now: now)
     }
@@ -934,13 +934,13 @@ public enum EditorialDateFormatter {
         }
         let seconds = now.timeIntervalSince(date)
         if seconds < 3600 {
-            return "\(max(1, Int(seconds / 60)))m ago"
+            return String(localized: "\(max(1, Int(seconds / 60)))m ago")
         }
         if seconds < 86_400 {
-            return "\(Int(seconds / 3600))h ago"
+            return String(localized: "\(Int(seconds / 3600))h ago")
         }
         if seconds < 7 * 86_400 {
-            return "\(Int(seconds / 86_400))d ago"
+            return String(localized: "\(Int(seconds / 86_400))d ago")
         }
         return calendarDateLabel(for: date, now: now)
     }

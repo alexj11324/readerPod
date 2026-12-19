@@ -24,6 +24,7 @@ public struct LibrarySearchView: View {
         case fullLibrary = "All Library"
 
         var id: String { rawValue }
+        var localizedLabel: String { self == .queueOnly ? String(localized: "Queue") : String(localized: "All Library") }
     }
 
     private enum TagSortOrder: String, CaseIterable, Identifiable {
@@ -35,9 +36,9 @@ public struct LibrarySearchView: View {
 
         var label: String {
             switch self {
-            case .mostRecent: return "Recently Used"
-            case .mostArticles: return "Most Saved"
-            case .aToZ: return "A–Z"
+            case .mostRecent: return String(localized: "Recently Used")
+            case .mostArticles: return String(localized: "Most Saved")
+            case .aToZ: return String(localized: "A–Z")
             }
         }
     }
@@ -53,11 +54,11 @@ public struct LibrarySearchView: View {
 
         var title: String {
             switch self {
-            case .articles: return "Articles"
-            case .pdfs: return "PDFs"
-            case .newsletters: return "Newsletters"
-            case .youtube: return "YouTube"
-            case .podcasts: return "Podcasts"
+            case .articles: return String(localized: "Articles")
+            case .pdfs: return String(localized: "PDFs")
+            case .newsletters: return String(localized: "Newsletters")
+            case .youtube: return String(localized: "YouTube")
+            case .podcasts: return String(localized: "Podcasts")
             }
         }
 
@@ -264,14 +265,14 @@ public struct LibrarySearchView: View {
 
     private var quickCollectionsGrid: some View {
         let columns = Array(repeating: GridItem(.flexible(), spacing: 12), count: dynamicTypeSize.isAccessibilitySize ? 1 : 2)
-        let recentsTitle = usesPhoneSearchHome ? "Recents" : "All Library"
+        let recentsTitle = usesPhoneSearchHome ? String(localized: "Recents") : String(localized: "All Library")
 
         return LazyVGrid(columns: columns, spacing: 12) {
             NavigationLink {
                 SearchCollectionListView(title: recentsTitle, kind: .recents, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
                 SearchHomeShortcutCard(
-                    title: recentsTitle, asset: "recents", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count,
+                    title: usesPhoneSearchHome ? "Recents" : "All Library", asset: "recents", systemImage: "clock.fill", iconColor: Color(red: 0.42, green: 0.42, blue: 0.85), count: store.items.count,
                     usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
                     cardOutline: cardOutline, cardShadowColor: cardShadowColor
                 )
@@ -279,7 +280,7 @@ public struct LibrarySearchView: View {
             .buttonStyle(.plain)
 
             NavigationLink {
-                SearchCollectionListView(title: "Favorites", kind: .favorites, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+                SearchCollectionListView(title: String(localized: "Favorites"), kind: .favorites, store: store, usesSplitDetailSelection: usesSplitDetailSelection)
             } label: {
                 SearchHomeShortcutCard(
                     title: "Favorites", asset: "favorites", systemImage: "star.fill", iconColor: Color(red: 0.78, green: 0.56, blue: 0.04), count: store.items.filter(\.isFavorite).count,
@@ -356,7 +357,7 @@ public struct LibrarySearchView: View {
                             Spacer()
 
                             if !usesPhoneSearchHome {
-                                Text("\(count)")
+                                Text(verbatim: "\(count)")
                                     .font(.subheadline)
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
@@ -370,7 +371,7 @@ public struct LibrarySearchView: View {
                         .frame(minHeight: 48)
                         .contentShape(Rectangle())
                         .accessibilityLabel(bucket.title)
-                        .accessibilityValue(Text("\(count)"))
+                        .accessibilityValue(Text(verbatim: "\(count)"))
                     }
                     .buttonStyle(.plain)
 
@@ -442,7 +443,7 @@ public struct LibrarySearchView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 if !usesPhoneSearchHome {
-                                    Text("\(entry.count)")
+                                    Text(verbatim: "\(entry.count)")
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
                                         .monospacedDigit()
@@ -456,7 +457,7 @@ public struct LibrarySearchView: View {
                             .frame(minHeight: 48)
                             .contentShape(Rectangle())
                             .accessibilityLabel(entry.tag)
-                            .accessibilityValue(Text("\(entry.count)"))
+                            .accessibilityValue(Text(verbatim: "\(entry.count)"))
                         }
                         .buttonStyle(.plain)
 
@@ -482,8 +483,7 @@ public struct LibrarySearchView: View {
             }
             Picker("Search Scope", selection: $searchScope) {
                 ForEach(SearchScope.allCases) { scope in
-                    Text(usesPhoneSearchHome ? (scope == .queueOnly ? "Queue Only" : "Full Library") : scope.rawValue)
-                        .tag(scope)
+                    Text(usesPhoneSearchHome ? (scope == .queueOnly ? String(localized: "Queue Only") : String(localized: "Full Library")) : scope.localizedLabel).tag(scope)
                 }
             }
             .pickerStyle(.segmented)
@@ -653,8 +653,8 @@ private struct SearchResultRowView: View {
         let isCompleted = item.progressRatio >= 0.95
         let isInProgress = item.progressRatio > 0.05 && item.progressRatio < 0.95
         let readingTimeLabel = isInProgress
-            ? "\(max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))) min left"
-            : "\(safeMinutes) min"
+            ? String(localized: "\(max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))) min left")
+            : String(localized: "\(safeMinutes) min")
 
         HStack(alignment: .top, spacing: 12) {
             EntityLeadingArtworkView(descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item), artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL), size: 40, cornerRadius: 10)
@@ -679,26 +679,26 @@ private struct SearchResultRowView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
                             .accessibilityLabel("Read")
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     } else if isInProgress {
                         CompactReadingProgressRing(progress: item.progressRatio)
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     }
                     if !sourceLabel.isEmpty {
                         Text(highlightedText(sourceLabel, matching: query))
                             .lineLimit(1)
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     }
                     Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
                     if item.shouldDisplayReadingTime {
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                         Text(readingTimeLabel)
                             .fixedSize()
                             .layoutPriority(1)
                     }
-                    Text("·").accessibilityHidden(true)
+                    Text(verbatim: "·").accessibilityHidden(true)
                     Text(locationLabel(for: item.state))
                         .lineLimit(1)
                         .layoutPriority(1)
@@ -763,9 +763,9 @@ private struct SearchResultRowView: View {
 
     private func locationLabel(for state: LibraryState) -> String {
         switch state {
-        case .queue: return "Queue"
-        case .inbox: return "Feeds"
-        case .archive: return "Archive"
+        case .queue: return String(localized: "Queue")
+        case .inbox: return String(localized: "Feeds")
+        case .archive: return String(localized: "Archive")
         }
     }
 }
@@ -823,11 +823,15 @@ private struct SearchCollectionListView: View {
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     private enum CollectionSortMode: String, CaseIterable, Identifiable {
-        case mostRecent = "Newest"
-        case titleAZ = "Title (A–Z)"
-        case readingTime = "Shortest"
-
+        case mostRecent = "Newest", titleAZ = "Title (A–Z)", readingTime = "Shortest"
         var id: String { rawValue }
+        var localizedLabel: String {
+            switch self {
+            case .mostRecent: String(localized: "Newest")
+            case .titleAZ: String(localized: "Title (A–Z)")
+            case .readingTime: String(localized: "Shortest")
+            }
+        }
     }
 
     private var surfaceBackground: Color {
@@ -870,10 +874,10 @@ private struct SearchCollectionListView: View {
 
     private var emptyStateTitle: String {
         switch kind {
-        case .recents: return "Nothing Saved Yet"
-        case .favorites: return "No Favorites Yet"
-        case .contentType: return "No \(title) Yet"
-        case .tag(let tag): return "No Items Tagged \"\(tag)\""
+        case .recents: return String(localized: "Nothing Saved Yet")
+        case .favorites: return String(localized: "No Favorites Yet")
+        case .contentType: return String(localized: "No \(title) Yet")
+        case .tag(let tag): return String(localized: "No Items Tagged \"\(tag)\"")
         }
     }
 
@@ -888,10 +892,10 @@ private struct SearchCollectionListView: View {
 
     private var emptyStateDescription: String {
         switch kind {
-        case .favorites: return "Star articles while reading to find them here."
-        case .recents: return "Articles you save will appear here."
-        case .contentType: return "Saved items in \(title) will appear here."
-        case .tag(let tag): return "Articles tagged \(tag) will appear here."
+        case .favorites: return String(localized: "Star articles while reading to find them here.")
+        case .recents: return String(localized: "Articles you save will appear here.")
+        case .contentType: return String(localized: "Saved items in \(title) will appear here.")
+        case .tag(let tag): return String(localized: "Articles tagged \(tag) will appear here.")
         }
     }
 
@@ -1014,7 +1018,7 @@ private struct SearchCollectionListView: View {
                     Menu {
                         Picker("Sort", selection: $sortMode) {
                             ForEach(CollectionSortMode.allCases) { mode in
-                                Text(mode.rawValue).tag(mode)
+                                Text(mode.localizedLabel).tag(mode)
                             }
                         }
 
@@ -1064,14 +1068,14 @@ private struct CollectionArticleRowView: View {
         let safeMinutes = max(1, item.estimatedMinutes)
         if isInProgress {
             let remaining = max(1, Int(ceil(Double(safeMinutes) * (1.0 - item.progressRatio))))
-            return "\(remaining) min left"
+            return String(localized: "\(remaining) min left")
         }
         if safeMinutes >= 60 {
             let hours = safeMinutes / 60
             let remainder = safeMinutes % 60
-            return remainder == 0 ? "\(hours)h" : "\(hours)h \(remainder)m"
+            return remainder == 0 ? String(localized: "\(hours)h") : String(localized: "\(hours)h \(remainder)m")
         }
-        return "\(safeMinutes) min"
+        return String(localized: "\(safeMinutes) min")
     }
 
     var body: some View {
@@ -1093,20 +1097,20 @@ private struct CollectionArticleRowView: View {
                         Image(systemName: "checkmark")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     } else if isInProgress {
                         CompactReadingProgressRing(progress: item.progressRatio)
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     }
                     if !sourceLabel.isEmpty {
                         Text(sourceLabel).lineLimit(1)
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                     }
                     Text(EditorialDateFormatter.calendarDateLabel(for: item.savedAt))
                         .fixedSize()
                         .layoutPriority(1)
                     if item.shouldDisplayReadingTime {
-                        Text("·").accessibilityHidden(true)
+                        Text(verbatim: "·").accessibilityHidden(true)
                         Text(formattedReadingTime)
                             .fixedSize()
                             .layoutPriority(1)
@@ -1136,7 +1140,7 @@ private struct CollectionArticleRowView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "doc.text")
                                     .font(.system(size: 10, weight: .semibold))
-                                Text("\(highlightCount)")
+                                Text(verbatim: "\(highlightCount)")
                                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             }
                             .foregroundStyle(

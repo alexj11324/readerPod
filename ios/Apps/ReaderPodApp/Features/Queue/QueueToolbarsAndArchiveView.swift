@@ -62,7 +62,7 @@ public struct LibraryFilterPopover: View {
                         Picker("Tag", selection: $filter.tag) {
                             Text("All Tags").tag(String?.none)
                             ForEach(availableTags, id: \.self) { tag in
-                                Text("#\(tag)").tag(String?.some(tag))
+                                Text(verbatim: "#\(tag)").tag(String?.some(tag))
                             }
                         }
                     }
@@ -171,7 +171,7 @@ public struct BulkActionToolbar: View {
 
     private func circularActionButton(
         systemImage: String,
-        label: String,
+        label: LocalizedStringKey,
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {

@@ -34,7 +34,7 @@ public struct SubscriptionsView: View {
     @State private var toastMessage: String?
     @State private var toastUndoAction: (() -> Void)?
     @State private var toastDismissTask: Task<Void, Never>?
-    @State private var feedErrorAlertTitle: String = "Couldn't Refresh Feed"
+    @State private var feedErrorAlertTitle: String = String(localized: "Couldn't Refresh Feed")
     @State private var feedErrorAlertMessage: String?
     @State private var canRetryFeedRefresh: Bool = false
     @State private var pendingUnfollowSubscription: FeedSubscriptionItem? = nil
@@ -94,7 +94,7 @@ public struct SubscriptionsView: View {
             let kind = sub.sourceKind
             let subtitle: String
             if sub.status == .error || sub.consecutiveFailures > 0 {
-                subtitle = "\(kind.singularLabel) · Couldn't refresh"
+                subtitle = String(localized: "\(kind.singularLabel) · Couldn't refresh")
             } else if let latest {
                 subtitle = "\(kind.singularLabel) · \(EditorialDateFormatter.shortLabel(for: latest))"
             } else {
@@ -242,7 +242,7 @@ public struct SubscriptionsView: View {
             if let toastMessage {
                 DiscoverDarkToastBar(
                     message: toastMessage,
-                    undoTitle: toastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: toastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: toastUndoAction.map { undoAction in
                         {
                             self.toastDismissTask?.cancel()
@@ -261,8 +261,8 @@ public struct SubscriptionsView: View {
         }
         .proFeatureGate(
             isLocked: !store.hasProAccess,
-            title: "Following is a Pro feature",
-            subtitle: "Follow writers, newsletters, and RSS feeds\nin one place.",
+            title: String(localized: "Following requires Plus or Pro"),
+            subtitle: String(localized: "Follow writers, newsletters, and RSS feeds\nin one place."),
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
                 store.isPresentingSubscriptions = false
@@ -276,7 +276,7 @@ public struct SubscriptionsView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .confirmationDialog(
-            "Unfollow \(pendingUnfollowSubscription?.title ?? "Source")?",
+            "Unfollow \(pendingUnfollowSubscription?.title ?? String(localized: "Source"))?",
             isPresented: Binding(
                 get: { pendingUnfollowSubscription != nil },
                 set: { if !$0 { pendingUnfollowSubscription = nil } }
@@ -295,7 +295,7 @@ public struct SubscriptionsView: View {
                             feedURL: sub.feedURL
                         )
                     }
-                    showToast("Unfollowed \(sub.title)") {
+                    showToast(String(localized: "Unfollowed \(sub.title)")) {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             store.restoreSubscription(sub)
                         }
@@ -448,7 +448,7 @@ public struct SubscriptionsView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 filterChipButton(
-                    title: "All",
+                    title: String(localized: "All"),
                     isSelected: activeFilter == nil,
                     identifier: "following.filter.all"
                 ) {
@@ -567,7 +567,7 @@ public struct SubscriptionsView: View {
     @MainActor
     private func refreshFollowingFeeds() async {
         if store.isRefreshingFeeds {
-            showToast("Already refreshing feeds…")
+            showToast(String(localized: "Already refreshing feeds…"))
             return
         }
         if store.isAuthenticated && LiveServicesManager.isSignedIn {
@@ -579,18 +579,18 @@ public struct SubscriptionsView: View {
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
         if added > 0 {
-            showToast("\(added) new \(added == 1 ? "article" : "articles") added")
+            showToast(String(localized: "\(added) new articles added"))
         }
         if let firstFailed = newlyFailed.first {
             canRetryFeedRefresh = true
-            feedErrorAlertTitle = "Couldn't Refresh Feed"
+            feedErrorAlertTitle = String(localized: "Couldn't Refresh Feed")
             if newlyFailed.count == 1 {
-                feedErrorAlertMessage = "We couldn't reach \(firstFailed.title) right now. Check your connection and try again."
+                feedErrorAlertMessage = String(localized: "We couldn't reach \(firstFailed.title) right now. Check your connection and try again.")
             } else {
-                feedErrorAlertMessage = "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again."
+                feedErrorAlertMessage = String(localized: "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again.")
             }
         } else if added == 0 {
-            showToast("Up to date")
+            showToast(String(localized: "Up to date"))
         }
     }
 
@@ -603,7 +603,7 @@ public struct SubscriptionsView: View {
         cachedMetricsKey = key
     }
 
-    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func primaryCapsuleButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
@@ -701,7 +701,15 @@ enum WriterCategory: String, CaseIterable, Identifiable, Sendable {
     case nytimes = "The New York Times"
 
     var id: String { rawValue }
-    var title: String { rawValue }
+    var localizedLabel: String {
+        switch self {
+        case .popular: return String(localized: "Popular on ReaderPod")
+        case .theAtlantic: return String(localized: "The Atlantic")
+        case .techCommentators: return String(localized: "Tech Commentators")
+        case .nytimes: return String(localized: "The New York Times")
+        }
+    }
+    var title: String { localizedLabel }
 }
 
 enum FeedDetailTarget: Hashable, Sendable {
@@ -872,7 +880,7 @@ struct FollowingFeedLinkContent: View {
 private struct ConditionalSearchableModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
-    let prompt: String
+    let prompt: LocalizedStringKey
 
     @ViewBuilder
     func body(content: Content) -> some View {

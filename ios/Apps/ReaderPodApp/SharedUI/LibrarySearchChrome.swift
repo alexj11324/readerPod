@@ -99,7 +99,7 @@ struct LibrarySearchDock: View {
 }
 
 struct SearchHomeShortcutCard: View {
-    let title: String
+    let title: LocalizedStringKey
     let asset: String
     let systemImage: String
     let iconColor: Color
@@ -121,7 +121,7 @@ struct SearchHomeShortcutCard: View {
                         .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(iconColor)
                     Spacer(minLength: 4)
-                    Text("\(count)")
+                    Text(verbatim: "\(count)")
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
@@ -141,7 +141,7 @@ struct SearchHomeShortcutCard: View {
         .contentShape(shape)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(Text("\(count)"))
+        .accessibilityValue(Text(verbatim: "\(count)"))
     }
 }
 

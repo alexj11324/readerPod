@@ -11,11 +11,11 @@ import SwiftUI
 /// - Retains Restore Purchases, native StoreKit 2 Offer Code Redemption, Privacy Policy, and Terms of Service links.
 /// - Provides an unobscured close (`xmark`) dismissal action (zero dark patterns or fake countdown timers).
 public struct PromotionalOfferPopupView: View {
-    private struct HighlightRow: Identifiable {
+    private struct HighlightRow: Identifiable, Sendable {
         let id: String
         let icon: String
-        let title: String
-        let subtitle: String
+        let title: LocalizedStringResource
+        let subtitle: LocalizedStringResource
     }
 
     private enum RetryAction {
@@ -24,8 +24,8 @@ public struct PromotionalOfferPopupView: View {
         case restoreExisting
 
         var buttonTitle: String {
-            if case .restoreExisting = self { return "Restore Purchases" }
-            return "Try Again"
+            if case .restoreExisting = self { return String(localized: "Restore Purchases") }
+            return String(localized: "Try Again")
         }
     }
 
@@ -219,8 +219,8 @@ public struct PromotionalOfferPopupView: View {
                             )
                         ]
                     )
-                    feedbackAlertTitle = "Redemption Unavailable"
-                    feedbackAlertMessage = "Couldn’t open the App Store offer code sheet right now. Please try again later."
+                    feedbackAlertTitle = String(localized: "Redemption Unavailable")
+                    feedbackAlertMessage = String(localized: "Couldn’t open the App Store offer code sheet right now. Please try again later.")
                     isPresentingFeedbackAlert = true
                 }
             }
@@ -266,7 +266,7 @@ public struct PromotionalOfferPopupView: View {
                     )
                     .accessibilityHidden(true)
 
-                Text("ReaderPod")
+                Text(verbatim: "ReaderPod")
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(.white)
 
@@ -323,7 +323,7 @@ public struct PromotionalOfferPopupView: View {
                 .font(DesignTokens.Typography.captionSemibold)
 
             if let endDate = presentation.campaignEndDate {
-                Text("·")
+                Text(verbatim: "·")
                     .font(DesignTokens.Typography.caption)
                     .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                     .accessibilityHidden(true)
@@ -466,7 +466,7 @@ public struct PromotionalOfferPopupView: View {
                         ProgressView()
                             .tint(.black)
                     }
-                    Text(isProEntitled ? "ReaderPod Pro Active" : presentation.ctaTitle)
+                    Text(isProEntitled ? String(localized: "ReaderPod Pro Active") : presentation.ctaTitle)
                         .font(DesignTokens.Typography.cardTitle)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
@@ -593,7 +593,7 @@ public struct PromotionalOfferPopupView: View {
     }
 
     private var dotSeparator: some View {
-        Text("·")
+        Text(verbatim: "·")
             .font(DesignTokens.Typography.caption)
             .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
             .accessibilityHidden(true)
@@ -651,8 +651,8 @@ public struct PromotionalOfferPopupView: View {
                 onActivateTier(resolvedTier)
             case .pendingApproval:
                 pendingRetryAction = nil
-                feedbackAlertTitle = "Purchase Pending"
-                feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
+                feedbackAlertTitle = String(localized: "Purchase Pending")
+                feedbackAlertMessage = String(localized: "Your App Store purchase is awaiting approval or confirmation.")
                 isPresentingFeedbackAlert = true
             case .cancelled:
                 pendingRetryAction = nil
@@ -687,8 +687,8 @@ public struct PromotionalOfferPopupView: View {
             if restoredTier.isPaid {
                 onActivateTier(restoredTier)
             } else {
-                feedbackAlertTitle = "No Active Subscription"
-                feedbackAlertMessage = "No active ReaderPod Plus or Pro subscription was found for this Apple Account."
+                feedbackAlertTitle = String(localized: "No Active Subscription")
+                feedbackAlertMessage = String(localized: "No active ReaderPod Plus or Pro subscription was found for this Apple Account.")
                 isPresentingFeedbackAlert = true
             }
         } catch {
