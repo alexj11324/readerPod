@@ -58,7 +58,7 @@ public final class ReaderPodAppStore {
         #endif
         return accountOnboarding.route(for: LiveServicesManager.productReadLease)
     }
-    public var hasCompletedOnboarding: Bool { onboardingRoute == .completed || onboardingRoute == .offlineCompleted }
+    public var hasCompletedOnboarding: Bool { onboardingRoute == .completed || onboardingRoute == .cachedCompleted }
     #if DEBUG
     func markOnboardedForPreview() { previewOnboarding = true }
     #endif
@@ -526,7 +526,8 @@ public final class ReaderPodAppStore {
         let previousAccountID = lastReconciledSpotlightAccountID
         isAuthenticated = signedIn
         let lease = LiveServicesManager.productReadLease
-        accountOnboarding.select(lease)
+        if accountOnboarding.owner != lease { onboardingRequestID = nil }
+        accountOnboarding.select(lease, cachedCompletion: lease.map { onboardingReceipt(for: $0).matches() } ?? false)
         subscriptionStatus.switchAccount(to: lease)
         complimentaryTrial.switchAccount(to: lease)
         reconcilePrivateDocuments(with: lease)
@@ -580,39 +581,50 @@ public final class ReaderPodAppStore {
         }
     }
 
+    private func onboardingReceipt(for account: LiveServicesManager.ProductReadLease) -> CloudOnboardingCompletion {
+        CloudOnboardingCompletion(service: LiveServicesManager.apiBaseURL.absoluteString,
+                                  subject: account.subject, session: account.session)
+    }
+
+    @ObservationIgnored private var onboardingRequestID: UUID?
+
     func resolveOnboarding(for account: LiveServicesManager.ProductReadLease?, completing: Bool = false) async {
         guard let account, !Task.isCancelled, account == LiveServicesManager.productReadLease,
-              accountOnboarding.begin(for: account, completing: completing) else { return }
-        let receipt = CloudOnboardingCompletion(service: LiveServicesManager.apiBaseURL.absoluteString,
-                                               subject: account.subject, session: account.session)
+              onboardingRequestID == nil, accountOnboarding.begin(for: account, completing: completing) else { return }
+        let requestID = UUID()
+        onboardingRequestID = requestID
+        defer { if onboardingRequestID == requestID { onboardingRequestID = nil } }
         if !completing && isOfflineMode {
-            accountOnboarding.receive(required: nil, for: account, completing: false, offlineReceipt: receipt.matches())
+            accountOnboarding.receive(required: nil, for: account, completing: false)
             return
         }
         var request = URLRequest(url: LiveServicesManager.apiBaseURL.appendingPathComponent("users/me/onboarding"))
         request.httpMethod = completing ? "POST" : "GET"
         request.timeoutInterval = 12
         var required: Bool?
-        var offline = false
+        var authorizationRejected = false
         do {
             struct Status: Decodable { let required: Bool }
             let (data, response) = try await LiveServicesManager.dataForProductRead(
                 request, purpose: .onboarding, expectedLease: account
             )
-            if (response as? HTTPURLResponse)?.statusCode == 200 {
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 200 {
                 required = try JSONDecoder().decode(Status.self, from: data).required
+            } else {
+                authorizationRejected = status == 401 || status == 403
             }
-        } catch let error as URLError where error.code == .notConnectedToInternet {
-            offline = true
-        } catch { /* A rejection or an unavailable server is not offline proof. */ }
-        guard !Task.isCancelled, LiveServicesManager.productReadLease == account else { return }
+        } catch { /* Transport and account-initialization failures are not cloud onboarding decisions. */ }
+        guard !Task.isCancelled, LiveServicesManager.productReadLease == account,
+              onboardingRequestID == requestID else { return }
+        let receipt = onboardingReceipt(for: account)
         if required == false {
             receipt.save()
-        } else if !offline {
+        } else if required == true || authorizationRejected {
             receipt.revoke()
         }
         accountOnboarding.receive(required: required, for: account, completing: completing,
-                                  offlineReceipt: offline && receipt.matches())
+                                  authorizationRejected: authorizationRejected)
     }
 
     public func completeOnboarding() {

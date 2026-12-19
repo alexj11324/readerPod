@@ -386,6 +386,8 @@ public enum LiveServicesManager {
         if let http = result.1 as? HTTPURLResponse,
            ReaderPodProductRequest.admissionUnavailable(http, data: result.0) {
             if preparedProductLease == lease { preparedProductLease = nil }
+            // Onboarding distinguishes an explicit rejection from temporary admission unavailability.
+            if case .onboarding = purpose, http.statusCode == 401 { return result }
             throw URLError(.userAuthenticationRequired)
         }
         return result
