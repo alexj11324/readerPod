@@ -112,36 +112,45 @@ struct PlayingArticleThumbnail: View {
     }
 }
 
-/// Browsing the private library must not send its list of domains to a favicon provider.
+/// Source marks use the publisher's own favicon without calling a public favicon service.
 struct LibrarySourceIcon: View {
     let source: LibrarySource
     let size: CGFloat
+    @State private var resolution: Resolution?
 
-    private var cachedIcon: UIImage? {
-        let urls = [EditorialBrandMetadataCache.iconURL(for: source.domain),
-                    EditorialBrandColorExtractor.faviconURL(for: source.domain)]
-        for case let url? in urls {
-            if let icon = RemoteImageCache.shared.cachedImage(for: url, maxPixelSize: 256) {
-                return icon
-            }
-        }
-        return nil
+    private struct Resolution {
+        let domain: String
+        let image: UIImage?
+    }
+
+    private var bundledAsset: String? {
+        SourceFaviconView.bundledBrandAssetName(for: source.domain)
     }
 
     var body: some View {
         Group {
-            if let asset = SourceFaviconView.bundledBrandAssetName(for: source.domain) {
-                Image(asset).resizable().scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: size / 4))
-            } else if let cachedIcon {
-                Image(uiImage: cachedIcon).resizable().scaledToFit()
-                    .clipShape(RoundedRectangle(cornerRadius: size / 4))
-            } else {
+            if let bundledAsset {
+                Image(bundledAsset).resizable().scaledToFit()
+            } else if let icon = RemoteImageCache.shared.cachedPublisherIcon(for: source.domain)
+                        ?? (resolution?.domain == source.domain ? resolution?.image : nil) {
+                Image(uiImage: icon).resizable().scaledToFit()
+            } else if resolution?.domain == source.domain {
                 Image(systemName: "globe").resizable().scaledToFit()
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
+            } else {
+                RoundedRectangle(cornerRadius: size / 4)
+                    .fill(Color.primary.opacity(0.08))
             }
         }
         .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size / 4))
         .accessibilityHidden(true)
+        .task(id: source.domain) {
+            guard bundledAsset == nil else { return }
+            let domain = source.domain
+            let image = await PublisherFaviconLoader.shared.image(for: domain)
+            guard !Task.isCancelled else { return }
+            resolution = Resolution(domain: domain, image: image)
+        }
     }
 }

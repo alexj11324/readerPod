@@ -1,4 +1,5 @@
 import Foundation
+import os
 import ReaderPodCore
 import Testing
 @testable import ReaderPod
@@ -310,4 +311,110 @@ struct AuthorIdentityAndIATests {
         #expect(OnboardingTopicOption.defaultSelectedSlugs == Set(["ai", "tech", "science"]))
         #expect(OnboardingTopicOption.allTopics.allSatisfy { !$0.systemImage.isEmpty && $0.systemImage != "sparkles" })
     }
+}
+
+@Suite("Saved publisher icons")
+struct PublisherFaviconLoaderTests {
+    @Test("Cold lookup downloads the declared publisher icon once and warm disk never contacts the site")
+    func coldAndWarm() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let domain = "publisher.example.org"
+        let cache = RemoteImageCache(diskDirectory: directory)
+        let loader = loader(cache: cache)
+        #expect(cache.cachedPublisherIcon(for: domain) == nil)
+        async let first = loader.image(for: domain)
+        async let second = loader.image(for: domain)
+        let (one, two) = await (first, second)
+        #expect(one?.cgImage != nil)
+        #expect(two?.cgImage != nil)
+        let requests = PublisherIconStub.requests(for: domain)
+        #expect(requests.compactMap(\.url?.path) == ["/", "/actual-mark.png"])
+        #expect(requests.allSatisfy {
+            $0.value(forHTTPHeaderField: "Authorization") == nil
+                && $0.value(forHTTPHeaderField: "Cookie") == nil
+                && $0.value(forHTTPHeaderField: "Referer") == nil
+                && !$0.httpShouldHandleCookies && $0.url?.query == nil
+        })
+        cache.clearMemoryCache()
+        #expect(cache.cachedPublisherIcon(for: domain) == nil)
+        let reopened = self.loader(cache: RemoteImageCache(diskDirectory: directory))
+        #expect(await reopened.image(for: domain)?.cgImage != nil)
+        #expect(PublisherIconStub.requests(for: domain).count == 2)
+    }
+
+    @Test("No icon on a non-image response, response over the limit, or private source")
+    func missesAndBoundaries() async {
+        let loader = loader(cache: RemoteImageCache())
+        for domain in ["invalid-icon.example.org", "oversize.example.org", "redirect-icon.example.org"] {
+            #expect(await loader.image(for: domain) == nil)
+            #expect(await loader.image(for: domain) == nil)
+            #expect(PublisherIconStub.requests(for: domain).compactMap(\.url?.path) == ["/", "/favicon.ico"])
+        }
+        #expect(await loader.image(for: "intranet.example.org") == nil)
+        #expect(PublisherIconStub.requests(for: "intranet.example.org").isEmpty)
+        #expect(PublisherIconStub.requests(for: "do-not-contact.example.org").isEmpty)
+
+        for blocked in ["10.1.2.3", "localhost", "server.local", "host.internal", "127.0.0.1",
+                        "user@publisher.org", "publisher.org:8443", "local.home.arpa"] {
+            #expect(PublisherFaviconLoader.origin(for: blocked) == nil)
+        }
+    }
+
+    private func loader(cache: RemoteImageCache) -> PublisherFaviconLoader {
+        let configuration = ReaderPodURLSessions.publisherIcons.configuration
+        configuration.protocolClasses = [PublisherIconStub.self]
+        return PublisherFaviconLoader(
+            session: URLSession(configuration: configuration),
+            cache: cache,
+            isPublicHost: { $0 != "intranet.example.org" }
+        )
+    }
+}
+
+private final class PublisherIconStub: URLProtocol, @unchecked Sendable {
+    private static let state = OSAllocatedUnfairLock(initialState: [URLRequest]())
+
+    static func requests(for host: String) -> [URLRequest] {
+        state.withLock { $0.filter { $0.url?.host == host } }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        Self.state.withLock { $0.append(request) }
+        var status = 200
+        var mime = "text/html"
+        var body = Data()
+        var extra: [String: String] = [:]
+        if url.path == "/" {
+            // A cross-origin declaration must not be contacted, even if listed before the actual favicon.
+            let thirdParty = #"<link rel="icon" href="https://do-not-contact.example.org/asset.png">"#
+            let own = url.host == "publisher.example.org"
+                ? #"<link rel="shortcut ICON" href="/actual-mark.png">"# : ""
+            body = Data("<html><head>\(thirdParty)\(own)</head></html>".utf8)
+        } else if url.host == "publisher.example.org", url.path == "/actual-mark.png" {
+            mime = "image/png"
+            // A decodable PNG, not relying on any app brand asset or publisher network.
+            body = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGOQ8iqCIwbiOABWgw1hoPvIxAAAAABJRU5ErkJggg==") ?? Data()
+        } else if url.host == "oversize.example.org" {
+            mime = "image/png"
+            body = Data(repeating: 0, count: 262_145)
+        } else if url.host == "redirect-icon.example.org" {
+            status = 302
+            extra["Location"] = "https://do-not-contact.example.org/asset.png"
+        } else {
+            body = Data("That image does not exist.".utf8)
+        }
+        extra["Content-Type"] = mime
+        extra["Content-Length"] = String(body.count)
+        guard let reply = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: extra) else { return }
+        client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

@@ -70,3 +70,10 @@ the existing empty, retry and cached states are still distinct.
 ### Returning account launch (#666)
 
 With a still-active Clerk session, complete onboarding online and relaunch with a slow or unavailable onboarding endpoint. The previously confirmed account enters without an account-sync loading screen; a successful background lookup still replaces that confirmation. An explicit authorization rejection drops the confirmation and offers Retry or Sign Out. Use a different account, session, or service endpoint and verify it cannot inherit the confirmation; a signed-out launch still shows sign-in.
+
+
+#### Search source icons (#678)
+
+- A previously uncached public, non-bundled publisher loads the icon it advertises, alongside the same source row.
+- Reopening uses memory/disk without re-querying the publisher; failures keep the globe and briefly back off. Off-origin links/redirects, local hosts, oversized or non-image responses never yield icons.
+- Requests go to the publisher's root and icon (or the app's known public asset) without credentials, referrers or article URLs. Browsing Sources does not use Google, Brandfetch or Firecrawl.

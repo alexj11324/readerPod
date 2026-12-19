@@ -183,3 +183,8 @@ Initial content loads use inert placeholders in the same layout components as th
 Keep back/navigation available. Do not display a raw import identifier, enable actions on
 unloaded content, or replace cached content during a background refresh. Empty, offline,
 and failed results must not be mistaken for an active load.
+
+
+### Search source artwork (#678)
+
+Keep the Sources rows and names unchanged. Show the verified publisher favicon: reuse bundled or previously cached artwork; on a cold miss, contact only the named public publisher's HTTPS origin for its favicon, then cache the real image. Do not send private library domains to a favicon aggregator or trigger cold brand enrichment; do not send article paths, cookies, credentials or referrers to the publisher. A true miss or failed safe fetch uses the globe. Never synthesize an icon.
