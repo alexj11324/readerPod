@@ -134,6 +134,33 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testQueueShareSetupShowsNativeShareSheet() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        let setup = app.buttons["queue.shareSetup.open"]
+        XCTAssertTrue(setup.waitForExistence(timeout: 12))
+        snap("queue_share_setup_card")
+        setup.tap()
+
+        let open = app.buttons["queue.shareSetup.nativeSheet"]
+        XCTAssertTrue(open.waitForExistence(timeout: 6))
+        XCTAssertFalse(app.staticTexts["AirDrop"].exists, "The guide must not render a fake app picker")
+        snap("queue_share_setup_guide")
+        open.tap()
+
+        let copyAction = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == 'Copy' OR label == 'Copy Link'")
+        ).firstMatch
+        XCTAssertTrue(copyAction.waitForExistence(timeout: 8), "The native activity sheet exposes Copy")
+        snap("queue_share_setup_system_share_sheet")
+    }
+
     // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
 
     @MainActor

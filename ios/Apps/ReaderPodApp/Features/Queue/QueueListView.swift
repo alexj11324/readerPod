@@ -228,12 +228,7 @@ public struct QueueListView: View {
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
             case .phoneSetup:
-                SetUpLinkSavingSheet(
-                    onCompleted: {
-                        store.hasEnabledSaveFromPhone = true
-                        activeSheet = nil
-                    }
-                )
+                SetUpLinkSavingSheet(onClose: { activeSheet = nil })
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
             }
@@ -302,9 +297,10 @@ public struct QueueListView: View {
                     .selectionDisabled(true)
             }
 
-            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
-                GetStartedChecklistCard(
-                    phoneCompleted: store.hasEnabledSaveFromPhone,
+            if !store.isGetStartedDismissed && !store.hasEnabledSaveFromPhone
+                && !store.items.contains(where: { $0.savedVia == .shareExtension })
+                && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
+                QueueShareSetupCard(
                     onEnablePhone: { activeSheet = .phoneSetup },
                     onDismiss: {
                         withAnimation(.easeOut(duration: 0.2)) {
@@ -604,90 +600,56 @@ public struct QueueListView: View {
     }
 }
 
-// MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
+// MARK: - Save from the iOS Share Sheet
 
-struct GetStartedChecklistCard: View {
-    let phoneCompleted: Bool
+struct QueueShareSetupCard: View {
     let onEnablePhone: () -> Void
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Get Started")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button(action: onDismiss) {
-                    Image(systemName: "xmark")
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+            Button(action: onEnablePhone) {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    Image(systemName: "square.and.arrow.up")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 36, height: 36)
+                        .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Save from other apps")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("Add to Queue from the iOS share sheet.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44, alignment: .trailing)
-                        .contentShape(Rectangle())
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Get Started card")
+                .padding(.vertical, DesignTokens.Spacing.sm)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("queue.shareSetup.open")
 
-            checklistRow(
-                icon: "iphone",
-                iconBackground: Color(red: 0.24, green: 0.72, blue: 0.36),
-                title: "Save from your phone",
-                isCompleted: phoneCompleted,
-                action: onEnablePhone
-            )
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-        )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.04), radius: 8, y: 2)
-    }
-
-    private func checklistRow(
-        icon: String,
-        iconBackground: Color,
-        title: String,
-        isCompleted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(iconBackground)
-                    .frame(width: 28, height: 28)
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            if isCompleted {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            } else {
-                Button("Set Up", action: action)
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
                     .font(.footnote.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    .tint(.blue)
-                    .frame(minHeight: 44)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Dismiss save tip")
         }
+        .padding(.leading, DesignTokens.Spacing.md)
+        .padding(.trailing, DesignTokens.Spacing.xs)
+        .background(Color(uiColor: .secondarySystemGroupedBackground),
+                    in: RoundedRectangle(cornerRadius: 16))
     }
 }
-

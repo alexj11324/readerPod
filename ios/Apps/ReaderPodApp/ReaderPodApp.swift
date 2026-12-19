@@ -77,9 +77,13 @@ struct ReaderPodApp: App {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
         EditorialBrandMetadataCache.preloadFromDiskAsync()
-        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
+        let isQueueShareSetupAcceptance = launchArguments.firstIndex(of: "--acceptance-screen")
+            .flatMap { launchArguments.dropFirst($0 + 1).first } == "queue_share_setup"
+        let initialStore = isQueueShareSetupAcceptance
+            ? ReaderPodAppStore.previewStore()
+            : ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         if launchArguments.contains("--marketing-mode") {
             initialStore.isDebugProOverrideEnabled = true
             initialStore.markOnboardedForPreview()
@@ -127,7 +131,7 @@ struct ReaderPodApp: App {
         if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
            screenIdx + 1 < launchArguments.count {
             let screen = launchArguments[screenIdx + 1]
-            if screen == "queue" {
+            if screen == "queue" || screen == "queue_share_setup" {
                 initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
             } else if screen == "inbox" || screen == "discover" {
                 initialStore.isDebugProOverrideEnabled = true
@@ -137,6 +141,8 @@ struct ReaderPodApp: App {
                 initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
             }
         }
+        #else
+        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #endif
         _store = State(initialValue: initialStore)
     }
@@ -1247,7 +1253,7 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 DiscoverView(store: store)
             }
-        case "queue", "discover", "inbox", "feeds", "search", "profile":
+        case "queue", "queue_share_setup", "discover", "inbox", "feeds", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)

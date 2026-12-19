@@ -256,125 +256,59 @@ struct ImportLibrarySheet: View {
     }
 }
 
-// MARK: - Set Up Link Saving Modal (Figma 30:2044)
+// MARK: - Native Share Sheet setup
 
 struct SetUpLinkSavingSheet: View {
-    let onCompleted: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
+    let onClose: () -> Void
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 20) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Apps")
-                            .font(.caption.weight(.semibold))
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.title.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .accessibilityHidden(true)
+                        Text("Save links to your Queue")
+                            .font(.title2.bold())
+                            .accessibilityAddTraits(.isHeader)
+                        Text("In Safari or another app, tap Share and choose ReaderPod.")
                             .foregroundStyle(.secondary)
-                        ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
-                            HStack(spacing: 10) {
-                                sharePreviewIcon(for: app)
-                                Text(app)
-                                    .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if app == "ReaderPod" {
-                                    Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(.green)
-                                }
-                            }
+                        Text("If ReaderPod isn’t visible, scroll through the apps and tap More.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    if let sampleShareURL = URL(string: "https://getreaderpod.app/") {
+                        ShareLink(item: sampleShareURL) {
+                            Label("Open Share Sheet", systemImage: "square.and.arrow.up")
+                                .font(.headline)
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                                .padding(.vertical, DesignTokens.Spacing.sm)
+                                .frame(maxWidth: .infinity, minHeight: 44)
+                                .background(Color.primary, in: Capsule())
+                                .contentShape(Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("queue.shareSetup.nativeSheet")
+                        .accessibilityHint("Opens the system share sheet with an example link.")
                     }
-                    .padding(18)
-                    .frame(width: 220)
-                    .background(
-                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 14, y: 6)
-                    .padding(.vertical, 8)
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        stepItem(1, "Open the share menu")
-                        stepItem(2, "Scroll to the right and tap \"More\"")
-                        stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    setupBottomActionsRow
-                        .padding(.top, 10)
                 }
-                .padding(24)
+                .frame(maxWidth: 520, alignment: .leading)
+                .padding(DesignTokens.Spacing.xxl)
+                .frame(maxWidth: .infinity)
             }
-            .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
-            .navigationTitle("Set Up Link Saving")
+            .navigationTitle("Share to ReaderPod")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        onCompleted()
-                    }
+                    Button("Done", action: onClose)
                 }
             }
-        }
-    }
-
-    @ViewBuilder
-    private var setupBottomActionsRow: some View {
-        if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
-            ShareLink(item: sampleShareURL) {
-                Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                    .font(.headline)
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 50)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    @ViewBuilder
-    private func sharePreviewIcon(for app: String) -> some View {
-        switch app {
-        case "ReaderPod":
-            Image("BrandAppIcon")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        case "Messages":
-            Image("BrandMessages")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        default:
-            ZStack {
-                Circle()
-                    .fill(Color(red: 0.0, green: 0.48, blue: 1.0))
-                    .frame(width: 24, height: 24)
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-
-    private func stepItem(_ number: Int, _ text: String) -> some View {
-        HStack(spacing: 12) {
-            Text("\(number)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.08), in: Circle())
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
         }
     }
 }
