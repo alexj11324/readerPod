@@ -14,6 +14,7 @@ public struct EntityLeadingArtworkView: View {
     public let descriptor: EntityRowImageDescriptor
     public let size: CGFloat
     public let cornerRadius: CGFloat
+    @Environment(\.redactionReasons) private var redactionReasons
 
     public init(
         descriptor: EntityRowImageDescriptor,
@@ -26,6 +27,18 @@ public struct EntityLeadingArtworkView: View {
     }
 
     public var body: some View {
+        if redactionReasons.contains(.placeholder) {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        } else {
+            artwork
+        }
+    }
+
+    @ViewBuilder
+    private var artwork: some View {
         switch descriptor {
         case .articleArtwork(let url):
             SourceFaviconView(

@@ -130,6 +130,7 @@ public struct DiscoverEditorialCardView: View {
     public let onShowSimilar: () -> Void
     public let onNotInterested: (NotInterestedTarget) -> Void
     public let onCoverFailed: (() -> Void)?
+    private let isLoading: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -144,7 +145,8 @@ public struct DiscoverEditorialCardView: View {
         onLike: (() -> Void)? = nil,
         onShowSimilar: @escaping () -> Void = {},
         onNotInterested: @escaping (NotInterestedTarget) -> Void,
-        onCoverFailed: (() -> Void)? = nil
+        onCoverFailed: (() -> Void)? = nil,
+        isLoading: Bool = false
     ) {
         self.card = card
         self.style = style
@@ -156,6 +158,7 @@ public struct DiscoverEditorialCardView: View {
         self.onShowSimilar = onShowSimilar
         self.onNotInterested = onNotInterested
         self.onCoverFailed = onCoverFailed
+        self.isLoading = isLoading
     }
 
     private var isWideFeature: Bool {
@@ -234,19 +237,27 @@ public struct DiscoverEditorialCardView: View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             // 1. Unobstructed artwork framed cleanly to its natural orientation
             Button(action: onOpen) {
-                FixedAspectImage(
-                    url: card.coverImageURL.flatMap(URL.init(string:)),
-                    aspectRatio: artworkAspectRatio,
-                    cornerRadius: artworkCornerRadius,
-                    contentMode: .fill,
-                    onFailure: onCoverFailed,
-                    placeholder: {
-                        DiscoverImageSkeletonView()
-                    },
-                    failure: {
-                        DesignTokens.Colors.groupedSurface
+                Group {
+                    if isLoading {
+                        RoundedRectangle(cornerRadius: artworkCornerRadius)
+                            .fill(Color.primary.opacity(0.08))
+                            .aspectRatio(artworkAspectRatio, contentMode: .fit)
+                    } else {
+                        FixedAspectImage(
+                            url: card.coverImageURL.flatMap(URL.init(string:)),
+                            aspectRatio: artworkAspectRatio,
+                            cornerRadius: artworkCornerRadius,
+                            contentMode: .fill,
+                            onFailure: onCoverFailed,
+                            placeholder: {
+                                DiscoverImageSkeletonView()
+                            },
+                            failure: {
+                                DesignTokens.Colors.groupedSurface
+                            }
+                        )
                     }
-                )
+                }
                 .overlay(
                     RoundedRectangle(cornerRadius: artworkCornerRadius, style: .continuous)
                         .strokeBorder(
@@ -291,16 +302,22 @@ public struct DiscoverEditorialCardView: View {
 
                 // Publication identity, reading time, and actions
                 HStack(spacing: 4) {
-                    SourceFaviconView(
-                        domain: card.sourceDomain,
-                        fallbackTitle: compactSourceLabel,
-                        artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
-                            ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
-                        size: 16,
-                        cornerRadius: 4,
-                        preferSiteIconOnly: false
-                    )
-                    .padding(.trailing, 2)
+                    if isLoading {
+                        RoundedRectangle(cornerRadius: 4)
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 16, height: 16)
+                    } else {
+                        SourceFaviconView(
+                            domain: card.sourceDomain,
+                            fallbackTitle: compactSourceLabel,
+                            artworkURL: card.publisherIconURL.flatMap(AuthorDirectory.validHTTPURL)
+                                ?? card.publisherLogoURL.flatMap(AuthorDirectory.validHTTPURL),
+                            size: 16,
+                            cornerRadius: 4,
+                            preferSiteIconOnly: false
+                        )
+                        .padding(.trailing, 2)
+                    }
 
                     Text(compactSourceLabel)
                         .font(.caption)

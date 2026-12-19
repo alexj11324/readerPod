@@ -949,8 +949,13 @@ public final class ReaderPodAppStore {
         return FileImportSummary(itemsAdded: saved.newlySaved ? 1 : 0, highlightsAdded: 0)
     }
 
+    private var libraryRefreshCount = 0
+    var isLoadingEmptyLibrary: Bool { libraryRefreshCount > 0 && items.isEmpty }
+
     public func refreshFromCloud() async {
         guard let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission() else { return }
+        libraryRefreshCount += 1
+        defer { libraryRefreshCount -= 1 }
         reconcilePrivateDocuments(with: fileOwnerLease)
         await fetchDiscoverFromCloud()
         guard let apiClient, LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }

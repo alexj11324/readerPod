@@ -259,34 +259,28 @@ public struct DiscoverView: View {
     // MARK: - Loading Skeleton (Layout-Matched Redacted Placeholders)
 
     private var discoverLoadingSkeleton: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xxl) {
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                Text("Top Stories")
-                    .font(.title2.weight(.bold))
-                RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
-                    .aspectRatio(1.85, contentMode: .fit)
-                HStack(spacing: DesignTokens.Spacing.md) {
-                    ForEach(0..<2, id: \.self) { _ in
-                        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                            RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
-                                .fill(Color.primary.opacity(0.08))
-                                .aspectRatio(1.0, contentMode: .fit)
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.primary.opacity(0.08))
-                                .frame(height: 16)
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.primary.opacity(0.06))
-                                .frame(width: 96, height: 12)
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, DesignTokens.Spacing.lg)
-        }
+        adaptiveSectionView(
+            title: "Top Stories", sectionSlug: "top_picks",
+            cards: Array(Self.loadingCards.prefix(isRegularWidth ? 4 : 3)), isLoading: true
+        )
         .redacted(reason: .placeholder)
+        .disabled(true)
+        .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Loading Discover")
+        .accessibilityIdentifier("discover.loading")
+    }
+
+    private static let loadingCards = (0..<4).map { index in
+        DiscoverCardItem(
+            id: "placeholder-\(index)", articleID: "", canonicalURL: "",
+            sourceName: "Publication", sourceDomain: "", authors: [],
+            title: "Article title goes here", summary: "Article description will appear here.",
+            detectedLanguage: "en", translatedTitle: nil, translatedSummary: nil,
+            readingTimeMinutes: 0, coverImageURL: nil, editorialTone: .slate,
+            topics: [], reasonKind: .editorialPick, reasonLabel: "",
+            publishedAt: .distantPast, blocks: []
+        )
     }
 
     // MARK: - Adaptive editorial section with wide cards and two- or three-column grids
@@ -294,7 +288,8 @@ public struct DiscoverView: View {
     private func adaptiveSectionView(
         title: String,
         sectionSlug: String,
-        cards: [DiscoverCardItem]
+        cards: [DiscoverCardItem],
+        isLoading: Bool = false
     ) -> some View {
         let rows = DiscoverAdaptiveLayoutPlanner.planRows(
             cards: cards,
@@ -317,7 +312,7 @@ public struct DiscoverView: View {
                         cardView(
                             for: card,
                             style: .wideFeature(aspectRatio: aspectRatio, isLeadHero: isLeadHero),
-                            sectionSlug: sectionSlug
+                            sectionSlug: sectionSlug, isLoading: isLoading
                         )
 
                     case .editorialPair(let left, let right, let tileAspectRatio):
@@ -325,12 +320,12 @@ public struct DiscoverView: View {
                             cardView(
                                 for: left,
                                 style: .gridTile(aspectRatio: tileAspectRatio),
-                                sectionSlug: sectionSlug
+                                sectionSlug: sectionSlug, isLoading: isLoading
                             )
                             cardView(
                                 for: right,
                                 style: .gridTile(aspectRatio: tileAspectRatio),
-                                sectionSlug: sectionSlug
+                                sectionSlug: sectionSlug, isLoading: isLoading
                             )
                         }
 
@@ -339,17 +334,17 @@ public struct DiscoverView: View {
                             cardView(
                                 for: first,
                                 style: .gridTile(aspectRatio: tileAspectRatio),
-                                sectionSlug: sectionSlug
+                                sectionSlug: sectionSlug, isLoading: isLoading
                             )
                             cardView(
                                 for: second,
                                 style: .gridTile(aspectRatio: tileAspectRatio),
-                                sectionSlug: sectionSlug
+                                sectionSlug: sectionSlug, isLoading: isLoading
                             )
                             cardView(
                                 for: third,
                                 style: .gridTile(aspectRatio: tileAspectRatio),
-                                sectionSlug: sectionSlug
+                                sectionSlug: sectionSlug, isLoading: isLoading
                             )
                         }
                     }
@@ -362,13 +357,14 @@ public struct DiscoverView: View {
     private func cardView(
         for card: DiscoverCardItem,
         style: DiscoverEditorialCardView.PresentationStyle,
-        sectionSlug: String
+        sectionSlug: String,
+        isLoading: Bool
     ) -> some View {
         DiscoverEditorialCardView(
             card: card,
             style: style,
             sectionSlug: sectionSlug,
-            isSaved: store.isDiscoverCardSaved(card),
+            isSaved: !isLoading && store.isDiscoverCardSaved(card),
             onOpen: { openCard(card, section: sectionSlug) },
             onSave: {
                 let saved = store.toggleDiscoverCardInQueue(card, section: sectionSlug, suppressBanner: true)
@@ -384,7 +380,8 @@ public struct DiscoverView: View {
             },
             onCoverFailed: {
                 failedCoverCardIDs.insert(card.id)
-            }
+            },
+            isLoading: isLoading
         )
     }
 

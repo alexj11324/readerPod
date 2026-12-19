@@ -176,3 +176,10 @@ A successful submission is not proof of a saved article. The existing import rec
 ### Library Search field (#624)
 
 On iPhone, the Library Search home follows the [approved Search Home frame](https://www.figma.com/design/JS5EViwJvH8J0uUVNWff23?node-id=33-2854): a compact 2×2 shortcut grid, Content Types, Tags, and an always-visible bottom Search field next to the navigation control. Light and dark modes use the same layout. Already supported search results, collections, sorting, reading and audio actions keep their behavior. iPad retains its native split-view search placement.
+
+### Loading-state parity (#664)
+
+Initial content loads use inert placeholders in the same layout components as the ready state.
+Keep back/navigation available. Do not display a raw import identifier, enable actions on
+unloaded content, or replace cached content during a background refresh. Empty, offline,
+and failed results must not be mistaken for an active load.

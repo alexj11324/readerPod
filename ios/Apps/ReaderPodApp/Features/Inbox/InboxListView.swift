@@ -130,14 +130,22 @@ public struct InboxListView: View {
             Group {
                 if visibleItems.isEmpty && !store.inboxFilter.isActive {
                     ScrollView(.vertical) {
-                        VStack(spacing: 0) {
-                            if gmailHealth == .sessionExpired {
-                                gmailSessionExpiredBanner
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 8)
+                        if store.isLoadingEmptyLibrary || isRefreshingInbox || store.isRefreshingFeeds {
+                            LibraryLoadingRows(label: "Loading Feeds") {
+                                InboxArticleRowView(item: $0, previewStyle: store.previewStyle)
                             }
-                            minimalEmptyState
-                                .containerRelativeFrame(.vertical)
+                            .padding(.horizontal, 16)
+                            .padding(.vertical, 9)
+                        } else {
+                            VStack(spacing: 0) {
+                                if gmailHealth == .sessionExpired {
+                                    gmailSessionExpiredBanner
+                                        .padding(.horizontal, 16)
+                                        .padding(.top, 8)
+                                }
+                                minimalEmptyState
+                                    .containerRelativeFrame(.vertical)
+                            }
                         }
                     }
                     .refreshable {

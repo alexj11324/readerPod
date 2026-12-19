@@ -56,3 +56,13 @@ Separately on an eligible native candidate, exercise two signed test owners, no 
 ### Search home visual regression (#624)
 
 Open Search on an iPhone at default and accessibility text sizes in light and dark appearance. The four shortcuts precede the Content Types and Tags sections, and the Search field and context menu are visible together near the bottom before keyboard input. Type a real saved-article query, confirm its result opens, and navigate out via the context menu. On iPad, verify native split view and search still work. Compare the iPhone screenshot to Figma 33:2854 rather than to the previous app layout.
+
+### #664 loading-state parity
+
+Exercise the cold-reader fixture on iPhone and iPad: assert the loading accessibility
+element exists and raw import IDs, More options, and More like this are absent.
+Check cold Discover against its compact/regular editorial grid; the real cards and
+placeholder cards use the same row planner. For Feeds, Queue and a typed Search, check
+that an empty library during a known sync shows placeholder rows, and a loaded or
+cached library is not replaced by them. Refresh completion must end the skeleton;
+the existing empty, retry and cached states are still distinct.

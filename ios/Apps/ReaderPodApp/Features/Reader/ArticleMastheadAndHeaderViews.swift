@@ -499,6 +499,7 @@ struct ArticleReaderHeaderView: View {
     var showReadingTime: Bool = true
     var isSummaryExpanded: Bool = false
     var isTranslating: Bool = false
+    var isLoading: Bool = false
     let onTapAuthor: () -> Void
     var onTapSummary: (() -> Void)? = nil
     var onToggleTranslate: (() -> Void)? = nil
@@ -507,6 +508,16 @@ struct ArticleReaderHeaderView: View {
     @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
+
+    static func displayTitle(for item: LibraryItemViewModel) -> String {
+        let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if item.sourceType == .xPost || item.sourceType == .xArticle,
+           title.allSatisfy({ $0.isASCII && $0.isNumber }),
+           title == URL(string: item.canonicalURL)?.lastPathComponent {
+            return item.sourceType == .xPost ? "X Post" : "X Article"
+        }
+        return item.title
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -519,22 +530,28 @@ struct ArticleReaderHeaderView: View {
                         ?? item.authorAvatarURL.flatMap(URL.init(string:))
                         ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
                         ?? AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: effectiveDomain)
-                    AuthorPortraitAvatarView(
-                        authorName: authorDisplayName,
-                        domain: effectiveDomain,
-                        avatarURL: resolvedAvatarURL,
-                        isPersonalSite: authorProfile?.isPersonalSite ?? false,
-                        size: 48,
-                        cornerRadius: 12
-                    )
+                    if isLoading {
+                        RoundedRectangle(cornerRadius: 12)
+                            .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                            .frame(width: 48, height: 48)
+                    } else {
+                        AuthorPortraitAvatarView(
+                            authorName: authorDisplayName,
+                            domain: effectiveDomain,
+                            avatarURL: resolvedAvatarURL,
+                            isPersonalSite: authorProfile?.isPersonalSite ?? false,
+                            size: 48,
+                            cornerRadius: 12
+                        )
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(authorDisplayName)
+                        Text(isLoading ? "Article author" : authorDisplayName)
                             .font(.headline)
                             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
                         Text(
-                            showReadingTime
+                            isLoading ? "Article metadata" : showReadingTime
                                 ? "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read"
                                 : formattedPublishDate
                         )
@@ -554,6 +571,7 @@ struct ArticleReaderHeaderView: View {
                     : "Publisher: \(authorDisplayName), \(formattedPublishDate)"
             )
             .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(authorDisplayName)") {
+                guard !isLoading else { return }
                 remotePortraitURL = nil
                 let effectiveDomain = item.effectivePublisherDomain
                 let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
@@ -590,7 +608,9 @@ struct ArticleReaderHeaderView: View {
                     targetLanguage: targetLanguage
                 ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
 
-                let primaryTitle = languageMode == .fullTranslation ? translatedTitle : item.title
+                let articleTitle = Self.displayTitle(for: item)
+                let primaryTitle = isLoading ? "Article title loading"
+                    : (languageMode == .fullTranslation && articleTitle == item.title ? translatedTitle : articleTitle)
                 Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .multilineTextAlignment(.center)
@@ -599,9 +619,9 @@ struct ArticleReaderHeaderView: View {
                     .frame(maxWidth: .infinity)
                     .accessibilityAddTraits(.isHeader)
 
-                if languageMode == .bilingual
+                if !isLoading && languageMode == .bilingual
                     && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
-                    && translatedTitle != item.title {
+                    && articleTitle == item.title && translatedTitle != item.title {
                     Text(appearance.pairedTitleAttributed(translatedTitle, size: 21))
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .multilineTextAlignment(.center)

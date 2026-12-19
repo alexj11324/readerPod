@@ -170,3 +170,16 @@ struct LibrarySearchTitle: View {
             .accessibilityAddTraits(.isHeader)
     }
 }
+
+struct LibrarySearchLoadingResults<Row: View>: View {
+    @ViewBuilder let row: (LibraryItemViewModel) -> Row
+
+    var body: some View {
+        ScrollView {
+            LibraryLoadingRows(label: "Loading Search", row: row)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 9)
+        }
+        .scrollDismissesKeyboard(.interactively)
+    }
+}

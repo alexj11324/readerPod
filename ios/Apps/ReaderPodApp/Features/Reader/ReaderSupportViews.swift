@@ -126,50 +126,31 @@ public struct AccessStateBannerView: View {
 
 // MARK: - Article Reader Header & Hero Artwork
 
-struct ArticleLoadingSkeletonView: View {
-    let theme: ReaderTheme
+enum ReaderLoadingFixture {
+    static var isActive: Bool {
+        #if DEBUG
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.firstIndex(of: "--acceptance-screen").map {
+            arguments.dropFirst($0 + 1).first == "reader_loading"
+        } ?? false
+        #else
+        return false
+        #endif
+    }
+}
 
-    @Environment(\.colorScheme) private var systemColorScheme
+struct ArticleLoadingSkeletonView: View {
+    let appearance: ReaderAppearanceSettings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                    .frame(width: 48, height: 48)
-                VStack(alignment: .leading, spacing: 6) {
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                        .frame(width: 140, height: 14)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                        .frame(width: 100, height: 12)
-                }
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(0..<3, id: \.self) { _ in
+                Text("Article content is loading. The text and layout will be available once the reader has the article.")
+                    .font(appearance.fontFamily.bodyFont(size: CGFloat(appearance.fontSize)))
+                    .lineLimit(3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-
-            VStack(spacing: 10) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                    .frame(height: 28)
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                    .frame(width: 220, height: 28)
-            }
-            .frame(maxWidth: .infinity)
-
-            VStack(alignment: .leading, spacing: 12) {
-                ForEach(0..<6, id: \.self) { idx in
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                        .frame(maxWidth: idx % 3 == 2 ? 230 : .infinity)
-                        .frame(height: 15)
-                }
-            }
-            .padding(.top, 8)
         }
-        .redacted(reason: .placeholder)
-        .padding(.top, 12)
-        .accessibilityLabel("Loading article")
     }
 }
 
