@@ -19,8 +19,8 @@ public enum SourceAddTab: String, CaseIterable, Identifiable, Codable, Hashable,
 
     public var title: String {
         switch self {
-        case .feedsAndWriters: return "Feeds"
-        case .newsletters: return "Newsletters"
+        case .feedsAndWriters: return String(localized: "Feeds", bundle: .module)
+        case .newsletters: return String(localized: "Newsletters", bundle: .module)
         }
     }
 }
@@ -34,7 +34,7 @@ public enum SourceAddNewsletterSubmode: String, CaseIterable, Identifiable, Coda
     public var title: String {
         switch self {
         case .gmail: return "Gmail"
-        case .forwarding: return "Forwarding"
+        case .forwarding: return String(localized: "Forwarding", bundle: .module)
         }
     }
 }
