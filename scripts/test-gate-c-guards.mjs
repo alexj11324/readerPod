@@ -305,6 +305,20 @@ console.log("Running ReaderPod Gate C Positive & Negative Violation Proof Suite.
 // 0. Baseline clean fixture passes both guards
 runCase("gate-c:clean-baseline", "Clean synthetic fixture passes both iOS & supply-chain guards (exit 0)", () => {
   withFixture((root) => {
+    // Harmless whitespace and UIKit's default sizing are not layout failures.
+    writeRel(root, "ios/Apps/ReaderPodApp/Features/Probe/StableLayout.swift", `import SwiftUI
+struct StableLayout: View {
+    var body: some View {
+        Image("fixture").resizable()
+            ${"\n".repeat(9)}.scaledToFill()
+            ${"\n".repeat(5)}.frame(width: 80, height: 80).clipped()
+    }
+}
+struct NativeControl: UIViewRepresentable {
+    func makeUIView(context: Context) -> UISwitch { UISwitch() }
+    func updateUIView(_ view: UISwitch, context: Context) {}
+}
+`);
     const iosRes = runGuard(IOS_GUARD, root);
     assert.equal(iosRes.status, 0, `Expected clean fixture iOS guard exit 0, got ${iosRes.status}:\n${iosRes.output}`);
     const supRes = runGuard(SUPPLY_GUARD, root);
