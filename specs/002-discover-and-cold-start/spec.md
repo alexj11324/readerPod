@@ -338,3 +338,7 @@ Inspect one exact UTC partition and canonical publisher from the existing comple
 The Worker selects Worth Reading (Top Picks) from the current published recommendation catalog. Django no longer selects the old Top Picks or Timeless Classics shelves; generic requests for those old Django sections return `section_not_found`. Preserve historical editorial records and normally eligible catalog works. Keep Django's signed bodyless Top Picks completion response, personalized projections, other shelves, and current ranking unchanged.
 
 Verify against seeded historical records and a separate current publication, using two signed isolated readers. A completed article must disappear only for the reader who completed it. Normal protected publication and post-release verification stay separate; do not use production user activity or add a release gate to prove this change.
+
+### Typed nonattempt reasons
+
+When the ordinary intake producer records why an enrolled source was not attempted, preserve that enumeration through its existing authenticated, final settlement. Known reasons are withdrawn, paused, policy hold, unverified, budget deferred, and unknown. A nonattempt remains incomplete and is never evidence of zero. Earlier receipts with no reason stay readable and retain their exact digests; do not infer a historical reason from a current flag. The operator readback emits only reason aggregates already present in the bound receipt. See the [source settlement readback contract](contracts/source-settlement-readback.md).

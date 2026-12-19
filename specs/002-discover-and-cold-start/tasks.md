@@ -206,3 +206,6 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
 - [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.
+
+- [x] Add typed nonattempt reason preservation and cover exact legacy digest omission, Worker intake outcomes, and authenticated Django final acknowledgement. Separate Linux tests: 121 PostgreSQL 17.12 tests and the focused Worker capture fixture passed on the exact candidate; draft/merge/release are separate.
+- [ ] Execute the matched, opt-in Worker-to-Django-to-PostgreSQL loopback fixture in an approved isolated network with external egress blocked. Record an actual fresh natural batch under the released pair; no manual replay or authorization changes.

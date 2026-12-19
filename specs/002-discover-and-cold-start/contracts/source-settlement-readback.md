@@ -1,0 +1,8 @@
+# Exact source settlement readback
+
+Related: [#298](https://github.com/alexj11324/readerPod/issues/298).
+
+- The ordinary Worker records a private reason only for `not_attempted`: `withdrawn`, `paused`, `policy_hold`, `unverified`, `budget_deferred`, or `unknown`. Other dispositions reject this property; absence does not invent a reason for legacy data. The property has no source-policy effect.
+- The optional value travels in the existing authenticated, UTC-partitioned, final ledger receipt. Its bytes participate in the canonical settlement digest. Exact legacy payloads omit the property, retain the same digest, and stay acceptable to the new backend. A new reason-bearing payload must not be acknowledged by an old backend that cannot reproduce the new digest; use a reviewed matched Worker and Django pair.
+- The read-only command returns reason counts only when a bound receipt contains typed reason evidence. Missing reasons among those nonattempts are tallied as unknown. Nonattempt, failed requests, invalid feeds and conditional responses cannot establish verified zero. Editorial eligibility and publication remain separate; no administrative source action is implied.
+- Accept first with separate exact Worker and PostgreSQL component evidence. The joined test requires a platform-isolated environment with external egress denied, plus the existing explicit loopback-only guard. It must capture synthetic rows, receive Django's exact final acknowledgement through the Worker, avoid a second final submission on replay, and verify PostgreSQL retains paused/incomplete separately from a truly empty source. Stock CI without the approved guard does not count joined test coverage.
