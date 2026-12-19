@@ -535,7 +535,7 @@ public struct AddSourcesView: View {
                                 withAnimation(.snappy) {
                                     store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
                                 }
-                                showStatusBanner("Unfollowed \(sub.title)")
+                                showStatusBanner(String(localized: "Unfollowed \(sub.title)"))
                             },
                             onShowToast: { showStatusBanner($0) }
                         )
@@ -567,7 +567,7 @@ public struct AddSourcesView: View {
     }
 
     private func directorySection(
-        title: String?,
+        title: LocalizedStringKey?,
         items: [FeedDirectoryItemDTO]
     ) -> some View {
         FeedDirectoryListSection(
@@ -724,18 +724,18 @@ public struct AddSourcesView: View {
         switch gmailHealth {
         case .some(.connected):
             if let email = gmailAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Connected as \(email)"
+                return String(localized: "Connected as \(email)")
             }
-            return "Connected"
+            return String(localized: "Connected")
         case .some(.sessionExpired):
             if let email = gmailAccountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Session expired for \(email) — reconnect to sync"
+                return String(localized: "Session expired for \(email) — reconnect to sync")
             }
-            return "Session expired — reconnect to resume syncing"
+            return String(localized: "Session expired — reconnect to resume syncing")
         case .some(.disconnected):
-            return "Not connected · Sync newsletters straight to Feeds"
+            return String(localized: "Not connected · Sync newsletters straight to Feeds")
         case nil:
-            return "Checking Gmail connection…"
+            return String(localized: "Checking Gmail connection…")
         }
     }
 
@@ -759,7 +759,7 @@ public struct AddSourcesView: View {
             withAnimation(.snappy) {
                 store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             }
-            showStatusBanner("Unfollowed \(item.title)")
+            showStatusBanner(String(localized: "Unfollowed \(item.title)"))
             return
         }
 
@@ -789,10 +789,10 @@ public struct AddSourcesView: View {
         resolvingFeedKeys.remove(key)
         if subscribed {
             store.sourceAddCoordinator.notifySourceAdded(title: item.title, kind: kind)
-            showStatusBanner("Following \(item.title)")
+            showStatusBanner(String(localized: "Following \(item.title)"))
         } else {
-            alertTitle = "Couldn't Follow \(item.title)"
-            alertMessage = "We couldn't subscribe to \"\(item.title)\". Please verify the feed route and try again."
+            alertTitle = String(localized: "Couldn't Follow \(item.title)")
+            alertMessage = String(localized: "We couldn't subscribe to \"\(item.title)\". Please verify the feed route and try again.")
             alertAction = .none
         }
     }
@@ -813,7 +813,7 @@ public struct AddSourcesView: View {
             withAnimation(.snappy) {
                 store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             }
-            showStatusBanner("Unfollowed \(writer.name)")
+            showStatusBanner(String(localized: "Unfollowed \(writer.name)"))
             return
         }
 
@@ -849,10 +849,10 @@ public struct AddSourcesView: View {
                     telemetryTimer: timer
                 ) {
                     store.sourceAddCoordinator.notifySourceAdded(title: writer.name, kind: .writer)
-                    showStatusBanner("Following \(writer.name)")
+                    showStatusBanner(String(localized: "Following \(writer.name)"))
                 } else {
-                    alertTitle = "Couldn't Follow \(writer.name)"
-                    alertMessage = "We couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+                    alertTitle = String(localized: "Couldn't Follow \(writer.name)")
+                    alertMessage = String(localized: "We couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
                     alertAction = .none
                 }
             } catch {
@@ -863,7 +863,7 @@ public struct AddSourcesView: View {
                     durationMS: timer.elapsedMilliseconds(),
                     networkState: networkState
                 )
-                alertTitle = "Couldn't Follow \(writer.name)"
+                alertTitle = String(localized: "Couldn't Follow \(writer.name)")
                 alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
                 alertAction = .none
             }
@@ -905,10 +905,10 @@ public struct AddSourcesView: View {
                     telemetryTimer: timer
                 ) {
                     store.sourceAddCoordinator.notifySourceAdded(title: resolvedTitle, kind: inferredKind)
-                    showStatusBanner("Subscribed to \(resolvedTitle)")
+                    showStatusBanner(String(localized: "Subscribed to \(resolvedTitle)"))
                 } else {
-                    alertTitle = "Couldn't Add Feed"
-                    alertMessage = "We couldn't subscribe to \"\(resolvedTitle)\". Please check the feed URL and try again."
+                    alertTitle = String(localized: "Couldn't Add Feed")
+                    alertMessage = String(localized: "We couldn't subscribe to \"\(resolvedTitle)\". Please check the feed URL and try again.")
                     alertAction = .none
                 }
             } catch {
@@ -919,7 +919,7 @@ public struct AddSourcesView: View {
                     durationMS: timer.elapsedMilliseconds(),
                     networkState: networkState
                 )
-                alertTitle = "Couldn't Add Feed"
+                alertTitle = String(localized: "Couldn't Add Feed")
                 alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
                 alertAction = .none
             }
@@ -967,7 +967,7 @@ public struct AddSourcesView: View {
             if !store.newsletterForwardingAddress.isEmpty {
                 store.newsletterForwardingAddress = ""
             }
-            forwardingAliasStatusMessage = "Your forwarding address is currently disabled."
+            forwardingAliasStatusMessage = String(localized: "Your forwarding address is currently disabled.")
         case .signedOut:
             isForwardingAliasDisabled = false
             fetchedForwardingAddress = nil
@@ -1001,8 +1001,8 @@ public struct AddSourcesView: View {
                         durationMS: timer.elapsedMilliseconds(),
                         networkState: networkState
                     )
-                    alertTitle = "Gmail Sync Unavailable"
-                    alertMessage = "Gmail OAuth isn't available right now. Use Email Forwarding below to receive your newsletters in Feeds."
+                    alertTitle = String(localized: "Gmail Sync Unavailable")
+                    alertMessage = String(localized: "Gmail OAuth isn't available right now. Use Email Forwarding below to receive your newsletters in Feeds.")
                     alertAction = .none
                     return
                 }
@@ -1034,8 +1034,8 @@ public struct AddSourcesView: View {
                             durationMS: timer.elapsedMilliseconds(),
                             networkState: networkState
                         )
-                        alertTitle = "Couldn't Connect Gmail"
-                        alertMessage = "Google authorization didn't finish. Please try again."
+                        alertTitle = String(localized: "Couldn't Connect Gmail")
+                        alertMessage = String(localized: "Google authorization didn't finish. Please try again.")
                         alertAction = .retryConnectGmail
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
@@ -1058,8 +1058,8 @@ public struct AddSourcesView: View {
                     durationMS: timer.elapsedMilliseconds(),
                     networkState: networkState
                 )
-                alertTitle = "Couldn't Connect Gmail"
-                alertMessage = "We couldn't reach Gmail right now. Please check your connection and try again."
+                alertTitle = String(localized: "Couldn't Connect Gmail")
+                alertMessage = String(localized: "We couldn't reach Gmail right now. Please check your connection and try again.")
                 alertAction = .retryConnectGmail
             }
         }
@@ -1109,12 +1109,12 @@ public struct AddSourcesView: View {
                 )
                 if forwarded.isEmpty {
                     forwardingStatusIsNeutral = true
-                    forwardingStatusMessage = "No new forwarded issues yet."
+                    forwardingStatusMessage = String(localized: "No new forwarded issues yet.")
                 } else {
                     forwardingStatusIsNeutral = (added == 0)
                     forwardingStatusMessage = added > 0
-                        ? "Added \(added) new forwarded \(added == 1 ? "issue" : "issues") to Feeds."
-                        : "All forwarded issues are already in your Feeds."
+                        ? String(localized: "Added \(added) new forwarded issues to Feeds.")
+                        : String(localized: "All forwarded issues are already in your Feeds.")
                 }
             } catch {
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
@@ -1124,8 +1124,8 @@ public struct AddSourcesView: View {
                     durationMS: timer.elapsedMilliseconds(),
                     networkState: networkState
                 )
-                alertTitle = "Couldn't Check Forwarded Issues"
-                alertMessage = "We couldn't reach your forwarding inbox right now. Please try again."
+                alertTitle = String(localized: "Couldn't Check Forwarded Issues")
+                alertMessage = String(localized: "We couldn't reach your forwarding inbox right now. Please try again.")
                 alertAction = .retryForwardingCheck
             }
         }

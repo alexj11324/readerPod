@@ -110,7 +110,7 @@ struct DiscoverWritersView: View {
             if let localToastMessage {
                 DiscoverDarkToastBar(
                     message: localToastMessage,
-                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: localToastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: localToastUndoAction.map { undo in
                         {
                             self.localToastDismissTask?.cancel()
@@ -262,7 +262,7 @@ struct DiscoverWritersView: View {
             Button {
                 if let existing {
                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                    showLocalToast("Unfollowed \(domain)") { store.restoreSubscription(existing) }
+                    showLocalToast(String(localized: "Unfollowed \(domain)")) { store.restoreSubscription(existing) }
                 } else {
                     Task { @MainActor in await followCustomURL(domain: domain, inputURL: feedURL) }
                 }
@@ -284,7 +284,7 @@ struct DiscoverWritersView: View {
         switch await store.validateAndSubscribeFeed(urlString: candidateURL, title: domain) {
         case .success(let subscription):
             discoveredFeedURLByInput[inputURL] = subscription.feedURL
-            showLocalToast("Following \(subscription.title)")
+            showLocalToast(String(localized: "Following \(subscription.title)"))
         case .failure(let error):
             feedErrorAlertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
         }
@@ -333,11 +333,11 @@ struct DiscoverWritersView: View {
     private func toggleFollow(_ writer: SuggestedWriter) {
         if let existing = matchingSubscription(for: writer) {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-            showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
+            showLocalToast(String(localized: "Unfollowed \(writer.name)")) { store.restoreSubscription(existing) }
         } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
-            showLocalToast("Following \(writer.name)")
+            showLocalToast(String(localized: "Following \(writer.name)"))
         } else {
-            feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+            feedErrorAlertMessage = String(localized: "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
         }
     }
 
@@ -412,11 +412,11 @@ struct WriterCategoryListView: View {
                             Button {
                                 if let existing {
                                     store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-                                    showLocalToast("Unfollowed \(writer.name)") { store.restoreSubscription(existing) }
+                                    showLocalToast(String(localized: "Unfollowed \(writer.name)")) { store.restoreSubscription(existing) }
                                 } else if store.subscribeFeed(urlString: writer.feedURL, title: writer.name, sourceKind: .writer, authorID: writer.canonicalAuthorID, authorAvatarURL: AuthorAvatarCache.url(authorID: writer.canonicalAuthorID, authorName: writer.name, domain: writer.domain)?.absoluteString) {
-                                    showLocalToast("Following \(writer.name)")
+                                    showLocalToast(String(localized: "Following \(writer.name)"))
                                 } else {
-                                    feedErrorAlertMessage = "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again."
+                                    feedErrorAlertMessage = String(localized: "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
                                 }
                             } label: {
                                 SoftBlueFollowPill(isFollowing: existing != nil)
@@ -435,7 +435,7 @@ struct WriterCategoryListView: View {
             if let localToastMessage {
                 DiscoverDarkToastBar(
                     message: localToastMessage,
-                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: localToastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: localToastUndoAction.map { undo in
                         {
                             self.localToastDismissTask?.cancel()
@@ -705,7 +705,7 @@ struct FeedDetailView: View {
             return nil
         }
         if let errMsg = feedState.lastError?.feedUserFacingMessage {
-            return feedState.phase == .stale ? "Showing cached posts · \(errMsg)" : errMsg
+            return feedState.phase == .stale ? String(localized: "Showing cached posts · \(errMsg)") : errMsg
         }
         guard let sub = activeSubscription,
               sub.status == .error || sub.consecutiveFailures > 0,
@@ -763,7 +763,7 @@ struct FeedDetailView: View {
                     Button {
                         if let sub = activeSubscription {
                             store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
-                            showLocalToast("Unfollowed \(effectiveTitle)") { store.restoreSubscription(sub) }
+                            showLocalToast(String(localized: "Unfollowed \(effectiveTitle)")) { store.restoreSubscription(sub) }
                         } else if let directoryItem {
                             if store.subscribeFeed(
                                 urlString: effectiveFeedURL,
@@ -773,16 +773,16 @@ struct FeedDetailView: View {
                                 siteDomainOverride: directoryItem.siteDomain,
                                 fallbackFeedURL: directoryItem.fallbackFeedURL
                             ) {
-                                showLocalToast("Following \(directoryItem.title)")
+                                showLocalToast(String(localized: "Following \(directoryItem.title)"))
                             } else {
-                                feedErrorAlertMessage = "Couldn't subscribe to \"\(directoryItem.title)\". Please verify the feed URL and try again."
+                                feedErrorAlertMessage = String(localized: "Couldn't subscribe to \"\(directoryItem.title)\". Please verify the feed URL and try again.")
                             }
                         } else if case .customURL = target {
                             Task { @MainActor in await followCustomFeedWithDiscovery() }
                         } else if store.subscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
-                            showLocalToast("Following \(effectiveTitle)")
+                            showLocalToast(String(localized: "Following \(effectiveTitle)"))
                         } else {
-                            feedErrorAlertMessage = "Couldn't subscribe to \"\(effectiveTitle)\". Please verify the feed URL and try again."
+                            feedErrorAlertMessage = String(localized: "Couldn't subscribe to \"\(effectiveTitle)\". Please verify the feed URL and try again.")
                         }
                     } label: {
                         Group {
@@ -926,7 +926,7 @@ struct FeedDetailView: View {
             if let localToastMessage {
                 DiscoverDarkToastBar(
                     message: localToastMessage,
-                    undoTitle: localToastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: localToastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: localToastUndoAction.map { undo in
                         {
                             self.localToastDismissTask?.cancel()
@@ -979,7 +979,7 @@ struct FeedDetailView: View {
         case .success(let subscription):
             resolvedFeedURL = subscription.feedURL
             resolvedFeedTitle = subscription.title
-            showLocalToast("Following \(subscription.title)")
+            showLocalToast(String(localized: "Following \(subscription.title)"))
         case .failure(let error):
             feedErrorAlertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
         }
@@ -1092,7 +1092,7 @@ struct FeedDetailView: View {
         }
         let mins = estimatedPreviewMinutes(for: entry)
         if mins > 0 {
-            parts.append("\(mins) min")
+            parts.append(String(localized: "\(mins) min"))
         }
         return parts.joined(separator: " · ")
     }
@@ -1127,7 +1127,7 @@ struct FeedDetailView: View {
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,
-            reasonLabel: "From \(effectiveTitle)",
+            reasonLabel: String(localized: "From \(effectiveTitle)"),
             publishedAt: entry.publishedAt ?? .distantPast,
             blocks: blocks,
             bodyCompleteness: entry.bodyCompleteness,
@@ -1138,7 +1138,7 @@ struct FeedDetailView: View {
     private func quickSavePreviewEntry(_ entry: RSSFeedEntry, index: Int) {
         let card = makePreviewCard(for: entry, index: index)
         let saved = store.toggleDiscoverCardInQueue(card)
-        showLocalToast(saved ? "Saved to Queue" : "Removed from Queue")
+        showLocalToast(saved ? String(localized: "Saved to Queue") : String(localized: "Removed from Queue"))
     }
 
     private func openPreviewEntry(_ entry: RSSFeedEntry, index: Int) {

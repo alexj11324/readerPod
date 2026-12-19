@@ -45,7 +45,7 @@ public struct ProFeatureGateOverlay: View {
             let surface = String(trimmed.dropLast(legacySuffix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !surface.isEmpty {
-                return "\(surface) requires Plus or Pro"
+                return String(localized: "\(surface) requires Plus or Pro")
             }
         }
         return trimmed

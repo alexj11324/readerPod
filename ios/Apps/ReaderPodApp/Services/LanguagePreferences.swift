@@ -216,7 +216,7 @@ public final class LanguagePreferences {
     /// Compact label for the 1-tap language pill in `AddSourcesView` and `InboxListView` Trending header.
     public var feedDiscoveryPillLabel: String {
         if feedDiscoveryShowAllLanguages || feedDiscoveryLanguages.isEmpty {
-            return "All"
+            return String(localized: "All")
         }
         let shortNames = feedDiscoveryLanguages.prefix(2).map(Self.shortDisplayName(for:))
         if feedDiscoveryLanguages.count > 2 {

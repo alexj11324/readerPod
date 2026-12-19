@@ -18,6 +18,13 @@ public struct QueueListView: View {
         case read = "Read"
 
         var id: String { rawValue }
+
+        var localizedLabel: String {
+            switch self {
+            case .unread: return String(localized: "Unread")
+            case .read: return String(localized: "Read")
+            }
+        }
     }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -108,7 +115,7 @@ public struct QueueListView: View {
                         onDismiss: { store.dismissUndo() }
                     )
                 } else if store.isAddingArticleToastVisible {
-                    DarkStatusToast(message: "Saving to Queue…")
+                    DarkStatusToast(message: String(localized: "Saving to Queue…"))
                 }
 
                 if isBulkSelecting {
@@ -134,7 +141,7 @@ public struct QueueListView: View {
             .padding(.top, 6)
             .padding(.bottom, 12)
         }
-        .navigationTitle(isBulkSelecting ? headerTitle : "Queue")
+        .navigationTitle(isBulkSelecting ? headerTitle : String(localized: "Queue"))
         .navigationBarTitleDisplayMode(isBulkSelecting ? .inline : .large)
         .toolbarVisibility(isBulkSelecting ? .hidden : .automatic, for: .tabBar)
         .toolbar {
@@ -163,7 +170,7 @@ public struct QueueListView: View {
                 ToolbarItem(placement: .principal) {
                     Picker("Queue View", selection: $selectedSegment) {
                         ForEach(QueueSegment.allCases) { segment in
-                            Text(segment.rawValue).tag(segment)
+                            Text(segment.localizedLabel).tag(segment)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -255,11 +262,11 @@ public struct QueueListView: View {
             }
         }
         .confirmationDialog(
-            "Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "item" : "items")?",
+            "Delete \(selectedIDs.count) items?",
             isPresented: $isConfirmingBulkDelete,
             titleVisibility: .visible
         ) {
-            Button("Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "Item" : "Items")", role: .destructive) {
+            Button("Delete \(selectedIDs.count) Items", role: .destructive) {
                 store.bulkDelete(selectedIDs)
                 exitBulkSelect()
             }
@@ -274,18 +281,20 @@ public struct QueueListView: View {
 
     private var headerTitle: String {
         if isBulkSelecting {
-            return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
+            return selectedIDs.isEmpty
+                ? String(localized: "Select items")
+                : String(localized: "\(selectedIDs.count) selected")
         }
-        return selectedSegment.rawValue
+        return selectedSegment.localizedLabel
     }
 
     private var emptyStateTitle: String {
         if store.queueFilter.isActive {
-            return "No items match your filters"
+            return String(localized: "No items match your filters")
         }
         switch selectedSegment {
-        case .unread: return "You're all caught up"
-        case .read: return "No read articles yet"
+        case .unread: return String(localized: "You're all caught up")
+        case .read: return String(localized: "No read articles yet")
         }
     }
 
@@ -458,22 +467,22 @@ public struct QueueListView: View {
                     }
                 }
                 if store.queueFilter.readStatus != .all {
-                    removableChip(store.queueFilter.readStatus == .read ? "Read" : store.queueFilter.readStatus.label) {
+                    removableChip(store.queueFilter.readStatus == .read ? String(localized: "Read") : store.queueFilter.readStatus.label) {
                         store.queueFilter.readStatus = .all
                     }
                 }
                 if let maxMin = store.queueFilter.maxMinutes {
-                    removableChip(maxMin <= 5 ? "Under 5 Min" : "Under \(maxMin) Min") {
+                    removableChip(maxMin <= 5 ? String(localized: "Under 5 Min") : String(localized: "Under \(maxMin) Min")) {
                         store.queueFilter.maxMinutes = nil
                     }
                 }
                 if store.queueFilter.oldieOnly {
-                    removableChip("Older Saves") {
+                    removableChip(String(localized: "Older Saves")) {
                         store.queueFilter.oldieOnly = false
                     }
                 }
                 if store.queueFilter.noTagsOnly {
-                    removableChip("Untagged") {
+                    removableChip(String(localized: "Untagged")) {
                         store.queueFilter.noTagsOnly = false
                     }
                 }
@@ -488,7 +497,7 @@ public struct QueueListView: View {
                     }
                 }
                 if store.queueFilter.favoritesOnly {
-                    removableChip("Favorites") {
+                    removableChip(String(localized: "Favorites")) {
                         store.queueFilter.favoritesOnly = false
                     }
                 }
@@ -498,14 +507,14 @@ public struct QueueListView: View {
 
     private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
         switch sourceType {
-        case .web: return "Web Articles"
-        case .xPost: return "X Posts"
-        case .xArticle: return "X Articles"
-        case .wechat: return "WeChat"
-        case .youtube: return "YouTube"
-        case .podcast: return "Podcasts"
-        case .pdf: return "PDFs"
-        case .epub: return "EPUBs"
+        case .web: return String(localized: "Web Articles")
+        case .xPost: return String(localized: "X Posts")
+        case .xArticle: return String(localized: "X Articles")
+        case .wechat: return String(localized: "WeChat")
+        case .youtube: return String(localized: "YouTube")
+        case .podcast: return String(localized: "Podcasts")
+        case .pdf: return String(localized: "PDFs")
+        case .epub: return String(localized: "EPUBs")
         }
     }
 
@@ -540,11 +549,7 @@ public struct QueueListView: View {
                 Circle()
                     .fill(Color(red: 0.62, green: 0.36, blue: 0.94))
                     .frame(width: 7, height: 7)
-                Text(
-                    store.trialDaysRemaining == 1
-                        ? "1 day left in Pro trial"
-                        : "\(store.trialDaysRemaining) days left in Pro trial"
-                )
+                Text("\(store.trialDaysRemaining) days left in Pro trial")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary.opacity(0.85))
             }
@@ -655,7 +660,7 @@ struct GetStartedChecklistCard: View {
     private func checklistRow(
         icon: String,
         iconBackground: Color,
-        title: String,
+        title: LocalizedStringKey,
         isCompleted: Bool,
         action: @escaping () -> Void
     ) -> some View {

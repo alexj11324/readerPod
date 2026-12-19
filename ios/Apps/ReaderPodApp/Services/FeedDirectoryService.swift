@@ -21,16 +21,16 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
 
     public var title: String {
         switch self {
-        case .popular: return "Popular"
-        case .aiTech: return "AI & Tech"
-        case .engineering: return "Engineering"
-        case .science: return "Science"
-        case .finance: return "Finance"
-        case .design: return "Design"
-        case .news: return "News"
-        case .culture: return "Culture"
-        case .podcasts: return "Podcasts"
-        case .writers: return "Writers"
+        case .popular: return String(localized: "Popular")
+        case .aiTech: return String(localized: "AI & Tech")
+        case .engineering: return String(localized: "Engineering")
+        case .science: return String(localized: "Science")
+        case .finance: return String(localized: "Finance")
+        case .design: return String(localized: "Design")
+        case .news: return String(localized: "News")
+        case .culture: return String(localized: "Culture")
+        case .podcasts: return String(localized: "Podcasts")
+        case .writers: return String(localized: "Writers")
         }
     }
 

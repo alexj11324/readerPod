@@ -14,11 +14,11 @@ public struct iPadRootSplitView: View {
     }
 
     private var subscriptionButtonTitle: String {
-        if store.paidSubscriptionTier == .pro { return "ReaderPod Pro Active" }
-        if !store.canCheckOutSubscription { return "View Plans" }
-        if store.paidSubscriptionTier == .plus { return "Plus · Upgrade to Pro" }
-        if store.isReverseTrialActive { return "Trial · \(store.trialDaysRemaining)d left" }
-        return "Upgrade to Plus or Pro"
+        if store.paidSubscriptionTier == .pro { return String(localized: "ReaderPod Pro Active") }
+        if !store.canCheckOutSubscription { return String(localized: "View Plans") }
+        if store.paidSubscriptionTier == .plus { return String(localized: "Plus · Upgrade to Pro") }
+        if store.isReverseTrialActive { return String(localized: "Trial · \(store.trialDaysRemaining)d left") }
+        return String(localized: "Upgrade to Plus or Pro")
     }
 
     public var body: some View {
@@ -59,7 +59,7 @@ public struct iPadRootSplitView: View {
                     }
                 }
             }
-            .navigationTitle("ReaderPod")
+            .navigationTitle(Text(verbatim: "ReaderPod"))
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button {

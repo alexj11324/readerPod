@@ -210,25 +210,25 @@ public struct DiscoverEditorialCardView: View {
         let host = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
 
         if AuthorIdentityMatcher.isXHost(host) {
-            return ("flame", "Trending on X", .indigo)
+            return ("flame", String(localized: "Trending on X"), .indigo)
         }
         if host == "podcasts.apple.com" || host == "open.spotify.com" {
-            return ("headphones", "Podcast Episode", .purple)
+            return ("headphones", String(localized: "Podcast Episode"), .purple)
         }
         if sectionSlug == "deep_reads" || card.reasonKind == .timelessClassic {
-            return ("book.pages", "Deep Read", .teal)
+            return ("book.pages", String(localized: "Deep Read"), .teal)
         }
         if sectionSlug == "five_min_reads" || lower.contains("5-min") {
-            return ("bolt", "5-Min Read", .orange)
+            return ("bolt", String(localized: "5-Min Read"), .orange)
         }
         if sectionSlug == "rising" || card.reasonKind == .externalTrending {
-            return ("flame.fill", "Fresh Pick", .orange)
+            return ("flame.fill", String(localized: "Fresh Pick"), .orange)
         }
-        if lower.hasPrefix("matches ") || lower.hasPrefix("in ") {
+        if (card.reasonKind == .topicMatch && !trimmed.isEmpty) || lower.hasPrefix("matches ") || lower.hasPrefix("in ") {
             return ("sparkle", trimmed, .purple)
         }
         if sectionSlug == "top_picks" && isLeadHero {
-            return ("star.fill", "Top Story", .purple)
+            return ("star.fill", String(localized: "Top Story"), .purple)
         }
         return nil
     }
@@ -326,7 +326,12 @@ public struct DiscoverEditorialCardView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    Text("· \(max(1, card.readingTimeMinutes)) min")
+                    Text(verbatim: "·")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+
+                    Text("\(max(1, card.readingTimeMinutes)) min")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)

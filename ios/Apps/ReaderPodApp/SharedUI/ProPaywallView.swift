@@ -18,8 +18,8 @@ public struct ProPaywallView: View {
 
         var title: String {
             switch self {
-            case .annual: return "Yearly"
-            case .monthly: return "Monthly"
+            case .annual: return String(localized: "Yearly")
+            case .monthly: return String(localized: "Monthly")
             }
         }
     }
@@ -32,8 +32,8 @@ public struct ProPaywallView: View {
 
         var title: String {
             switch self {
-            case .plus: return "Plus"
-            case .pro: return "Pro"
+            case .plus: return String(localized: "Plus")
+            case .pro: return String(localized: "Pro")
             }
         }
 
@@ -113,8 +113,8 @@ public struct ProPaywallView: View {
         case restoreExisting
 
         var buttonTitle: String {
-            if case .restoreExisting = self { return "Restore Purchases" }
-            return "Try Again"
+            if case .restoreExisting = self { return String(localized: "Restore Purchases") }
+            return String(localized: "Try Again")
         }
     }
 
@@ -247,9 +247,9 @@ public struct ProPaywallView: View {
 
     private var headlineTitle: String {
         if isSelectedTierAlreadyActive {
-            return selectedTier == .pro ? "ReaderPod Pro Active" : "ReaderPod Plus Active"
+            return selectedTier == .pro ? String(localized: "ReaderPod Pro Active") : String(localized: "ReaderPod Plus Active")
         }
-        return selectedTier == .pro ? "Unlock ReaderPod Pro" : "Unlock ReaderPod Plus"
+        return selectedTier == .pro ? String(localized: "Unlock ReaderPod Pro") : String(localized: "Unlock ReaderPod Plus")
     }
 
     private var pressMarqueeHeader: some View {
@@ -408,7 +408,7 @@ public struct ProPaywallView: View {
                 )
                 .accessibilityHidden(true)
 
-            Text("ReaderPod")
+            Text(verbatim: "ReaderPod")
                 .font(DesignTokens.Typography.sectionHeader)
                 .foregroundStyle(.white)
 
@@ -659,18 +659,18 @@ public struct ProPaywallView: View {
     private func ctaTitle(for plan: LoadedPlan) -> String {
         // Always the real purchase action; status verification happens inline when tapped.
         if isSelectedTierAlreadyActive {
-            return "ReaderPod \(plan.tier.title) Active"
+            return String(localized: "ReaderPod \(plan.tier.title) Active")
         }
         if currentPaidTier == .plus && plan.tier == .pro {
-            return "Upgrade to Pro · \(plan.headlinePrice)\(plan.periodSuffix)"
+            return String(localized: "Upgrade to Pro · \(plan.headlinePrice)\(plan.periodSuffix)")
         }
         if currentPaidTier == .pro && plan.tier == .plus {
-            return "Switch to Plus · \(plan.headlinePrice)\(plan.periodSuffix)"
+            return String(localized: "Switch to Plus · \(plan.headlinePrice)\(plan.periodSuffix)")
         }
         if plan.trialNote != nil {
-            return "Start Free Trial"
+            return String(localized: "Start Free Trial")
         }
-        return "Subscribe to \(plan.tier.title) · \(plan.headlinePrice)\(plan.periodSuffix)"
+        return String(localized: "Subscribe to \(plan.tier.title) · \(plan.headlinePrice)\(plan.periodSuffix)")
     }
 
     // MARK: - Pinned Bottom Dock
@@ -722,8 +722,8 @@ public struct ProPaywallView: View {
             }
 
             Text(
-                activeLoadedPlan.map { "Renews at \($0.headlinePrice)\($0.periodSuffix). Cancel anytime in App Store Settings." }
-                    ?? "Auto-renews until canceled. Cancel anytime in App Store Settings."
+                activeLoadedPlan.map { String(localized: "Renews at \($0.headlinePrice)\($0.periodSuffix). Cancel anytime in App Store Settings.") }
+                    ?? String(localized: "Auto-renews until canceled. Cancel anytime in App Store Settings.")
             )
             .font(DesignTokens.Typography.footnote)
             .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
@@ -857,14 +857,14 @@ public struct ProPaywallView: View {
         LiveServicesManager.configureIfNeeded()
 
         guard Purchases.isConfigured else {
-            offeringState = .unavailable("Check your connection and try again.")
+            offeringState = .unavailable(String(localized: "Check your connection and try again."))
             return
         }
 
         do {
             let offerings = try await Purchases.shared.offerings()
             guard let current = LiveServicesManager.subscriptionOffering(from: offerings) else {
-                offeringState = .unavailable("Check your connection and try again.")
+                offeringState = .unavailable(String(localized: "Check your connection and try again."))
                 return
             }
 
@@ -921,7 +921,7 @@ public struct ProPaywallView: View {
             }
 
             if plansByTier.isEmpty {
-                offeringState = .unavailable("Check your connection and try again.")
+                offeringState = .unavailable(String(localized: "Check your connection and try again."))
             } else {
                 if plansByTier[selectedTier] == nil, let fallbackTier = plansByTier.keys.first {
                     selectedTier = fallbackTier
@@ -933,7 +933,7 @@ public struct ProPaywallView: View {
             offeringState = .unavailable(
                 presentation.shouldShowAlert
                     ? presentation.message
-                    : "Check your connection and try again."
+                    : String(localized: "Check your connection and try again.")
             )
         }
     }
@@ -952,13 +952,13 @@ public struct ProPaywallView: View {
         case .annual:
             let monthlyEquivalent = Self.formattedMonthlyEquivalent(for: product)
             let savingsBadge = Self.formattedSavingsBadge(annual: product, monthly: monthlyReference?.storeProduct)
-            let caption = monthlyEquivalent.map { "\($0)/mo" } ?? "Billed yearly"
+            let caption = monthlyEquivalent.map { String(localized: "\($0)/mo") } ?? String(localized: "Billed yearly")
             return LoadedPlan(
                 tier: tier,
                 option: .annual,
                 package: package,
                 headlinePrice: package.localizedPriceString,
-                periodSuffix: "/yr",
+                periodSuffix: String(localized: "/yr"),
                 subCaption: caption,
                 savingsBadge: savingsBadge,
                 trialNote: trialNote
@@ -970,8 +970,8 @@ public struct ProPaywallView: View {
                 option: .monthly,
                 package: package,
                 headlinePrice: package.localizedPriceString,
-                periodSuffix: "/mo",
-                subCaption: "Billed monthly",
+                periodSuffix: String(localized: "/mo"),
+                subCaption: String(localized: "Billed monthly"),
                 savingsBadge: nil,
                 trialNote: trialNote
             )
@@ -995,7 +995,7 @@ public struct ProPaywallView: View {
         guard yearlyMonthlyCost > 0, annualCost > 0, annualCost < yearlyMonthlyCost else { return nil }
         let percentSaved = Int(((1.0 - (annualCost / yearlyMonthlyCost)) * 100.0).rounded())
         guard percentSaved >= 5 else { return nil }
-        return "Save \(percentSaved)%"
+        return String(localized: "Save \(percentSaved)%")
     }
 
     private static func formattedTrialNote(for product: StoreProduct) -> String? {
@@ -1006,15 +1006,13 @@ public struct ProPaywallView: View {
         }
         let unit = intro.subscriptionPeriod.unit
         let value = intro.subscriptionPeriod.value
-        let unitLabel: String
         switch unit {
-        case .day: unitLabel = value == 1 ? "day" : "days"
-        case .week: unitLabel = value == 1 ? "week" : "weeks"
-        case .month: unitLabel = value == 1 ? "month" : "months"
-        case .year: unitLabel = value == 1 ? "year" : "years"
-        @unknown default: unitLabel = "days"
+        case .day: return String(localized: "Try free for \(value) days")
+        case .week: return String(localized: "Try free for \(value) weeks")
+        case .month: return String(localized: "Try free for \(value) months")
+        case .year: return String(localized: "Try free for \(value) years")
+        @unknown default: return String(localized: "Try free for \(value) days")
         }
-        return "Try free for \(value) \(unitLabel)"
     }
 
     /// Primary CTA entrypoint: verifies status inline when needed, then proceeds straight into checkout.
@@ -1054,8 +1052,8 @@ public struct ProPaywallView: View {
                 onActivateTier(resolvedTier)
             case .pendingApproval:
                 pendingRetryAction = nil
-                feedbackAlertTitle = "Purchase Pending"
-                feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
+                feedbackAlertTitle = String(localized: "Purchase Pending")
+                feedbackAlertMessage = String(localized: "Your App Store purchase is awaiting approval or confirmation.")
                 isPresentingFeedbackAlert = true
             case .cancelled:
                 pendingRetryAction = nil
@@ -1084,8 +1082,8 @@ public struct ProPaywallView: View {
             if restoredTier.isPaid {
                 onActivateTier(restoredTier)
             } else {
-                feedbackAlertTitle = "No Active Subscription"
-                feedbackAlertMessage = "No active ReaderPod Plus or Pro subscription was found for this Apple Account."
+                feedbackAlertTitle = String(localized: "No Active Subscription")
+                feedbackAlertMessage = String(localized: "No active ReaderPod Plus or Pro subscription was found for this Apple Account.")
                 isPresentingFeedbackAlert = true
             }
         } catch {
@@ -1124,7 +1122,7 @@ public struct ProPaywallView: View {
                 ]
             )
             pendingConfirmation = (resolvedTier, account)
-            redemptionToastMessage = "Offer code redeemed · ReaderPod \(resolvedTier.displayName) is active."
+            redemptionToastMessage = String(localized: "Offer code redeemed · ReaderPod \(resolvedTier.displayName) is active.")
             redemptionSuccessTrigger &+= 1
 
             dismissAfterRedemptionTask?.cancel()
@@ -1145,8 +1143,8 @@ public struct ProPaywallView: View {
                     )
                 ]
             )
-            feedbackAlertTitle = "Redemption Unavailable"
-            feedbackAlertMessage = "Couldn’t open the App Store offer code sheet right now. Please try again later."
+            feedbackAlertTitle = String(localized: "Redemption Unavailable")
+            feedbackAlertMessage = String(localized: "Couldn’t open the App Store offer code sheet right now. Please try again later.")
             isPresentingFeedbackAlert = true
         }
     }

@@ -388,7 +388,7 @@ public struct RSSHubRouteBuilderSheet: View {
             switch await store.validateAndSubscribeFeed(urlString: feedURL, title: displayTitle) {
             case .success(let sub):
                 store.sourceAddCoordinator.notifySourceAdded(title: sub.title, kind: sub.sourceKind)
-                onFollowed("Following \(sub.title)")
+                onFollowed(String(localized: "Following \(sub.title)"))
                 dismiss()
             case .failure(let error):
                 errorMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
@@ -446,7 +446,7 @@ struct FeedDirectoryCategoryBar: View {
 }
 
 struct FeedDirectoryListSection: View {
-    let title: String?
+    let title: LocalizedStringKey?
     let emptyCategoryTitle: String
     let items: [FeedDirectoryItemDTO]
     let isLoading: Bool
@@ -461,7 +461,7 @@ struct FeedDirectoryListSection: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            if let title, !title.isEmpty {
+            if let title {
                 HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
                     Text(title)
                         .font(DesignTokens.Typography.sectionHeader)
@@ -693,7 +693,7 @@ struct FeedsEmptyPopularSection: View {
             withAnimation(.snappy) {
                 store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             }
-            onFollowSuccess("Unfollowed \(item.title)")
+            onFollowSuccess(String(localized: "Unfollowed \(item.title)"))
             return
         }
         let targetURL = item.effectiveFeedURL(rsshubEnabled: directory.rsshubEnabled)
@@ -712,9 +712,9 @@ struct FeedsEmptyPopularSection: View {
         )
         if subscribed {
             store.sourceAddCoordinator.notifySourceAdded(title: item.title, kind: item.resolvedFollowedSourceKind)
-            onFollowSuccess("Following \(item.title)")
+            onFollowSuccess(String(localized: "Following \(item.title)"))
         } else {
-            onFollowError("Couldn't subscribe to \"\(item.title)\". Please verify the feed URL and try again.")
+            onFollowError(String(localized: "Couldn't subscribe to \"\(item.title)\". Please verify the feed URL and try again."))
         }
     }
 }
@@ -734,16 +734,16 @@ struct FeedsZeroSubscriptionsEmptyView: View {
     private var introTitle: String {
         let count = store.subscriptions.count
         if count > 0 {
-            return "Following \(count) \(count == 1 ? "Source" : "Sources")"
+            return String(localized: "Following \(count) Sources")
         }
-        return "No Feed Updates"
+        return String(localized: "No Feed Updates")
     }
 
     private var introSubtitle: String {
         if !store.subscriptions.isEmpty {
-            return "Fetching your followed feeds — keep picking below while new articles load."
+            return String(localized: "Fetching your followed feeds — keep picking below while new articles load.")
         }
-        return "Follow writers, newsletters, or RSS feeds to receive new issues here."
+        return String(localized: "Follow writers, newsletters, or RSS feeds to receive new issues here.")
     }
 
     var body: some View {
