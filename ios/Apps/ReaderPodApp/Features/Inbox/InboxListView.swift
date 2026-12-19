@@ -39,6 +39,7 @@ public struct InboxListView: View {
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var isConfirmingMarkAllRead: Bool = false
     @State private var isRefreshingInbox: Bool = false
+    @State private var keepStarterDiscoveryVisible: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "InboxListView")
@@ -148,7 +149,7 @@ public struct InboxListView: View {
                                         .padding(.horizontal, 16)
                                         .padding(.top, 8)
                                 }
-                                if !isInboxLocked && store.subscriptions.isEmpty {
+                                if !isInboxLocked && (store.subscriptions.isEmpty || keepStarterDiscoveryVisible) {
                                     FeedsZeroSubscriptionsEmptyView(
                                         store: store,
                                         preferences: languagePreferences,
@@ -221,14 +222,14 @@ public struct InboxListView: View {
                                                 Button {
                                                     store.moveItem(item.id, to: .queue)
                                                 } label: {
-                                                    Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                    Label("Move to Queue", systemImage: "bookmark")
                                                 }
                                                 Button {
                                                     store.setReadStatus(itemID: item.id, isRead: !isRead)
                                                 } label: {
                                                     Label(
                                                         isRead ? "Mark as Unread" : "Mark as Read",
-                                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                                        systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                                     )
                                                 }
                                                 Button {
@@ -248,7 +249,7 @@ public struct InboxListView: View {
                                                 Button {
                                                     store.moveItem(item.id, to: .queue)
                                                 } label: {
-                                                    Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                    Label("Queue", systemImage: "bookmark")
                                                 }
                                                 .tint(.blue)
                                             }
@@ -398,64 +399,69 @@ public struct InboxListView: View {
                 }
             } else {
                 if !isInboxLocked {
+                    let isEmptyOnboardingState = store.subscriptions.isEmpty && visibleItems.isEmpty && !store.inboxFilter.isActive
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            if usesSplitDetailSelection {
-                                store.selectedSidebarDestination = .subscriptions
-                            } else {
-                                isPushingFollowing = true
-                            }
-                        } label: {
-                            Label("Following", systemImage: "dot.radiowaves.up.forward")
-                        }
-                        .accessibilityLabel("Following")
-                        .accessibilityIdentifier("inbox.toolbar.followingButton")
-
-                    Button {
-                        store.sourceAddCoordinator.presentAddSources(
-                            tab: .feedsAndWriters,
-                            from: .inboxToolbar
-                        )
-                    } label: {
-                        Label("Add Sources", systemImage: "plus")
-                    }
-                    .accessibilityLabel("Add Sources")
-                    .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
-
-                    Menu {
-                        Button {
-                            activeSheet = .filterPopover
-                        } label: {
-                            Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
-                        }
-
-                        if store.inboxFilter.isActive {
+                        if !isEmptyOnboardingState {
                             Button {
-                                store.inboxFilter.reset()
+                                if usesSplitDetailSelection {
+                                    store.selectedSidebarDestination = .subscriptions
+                                } else {
+                                    isPushingFollowing = true
+                                }
                             } label: {
-                                Label("Clear Filters", systemImage: "xmark.circle")
+                                Label("Following", systemImage: "person.2")
                             }
+                            .accessibilityLabel("Following")
+                            .accessibilityIdentifier("inbox.toolbar.followingButton")
                         }
 
                         Button {
-                            editMode = .active
+                            store.sourceAddCoordinator.presentAddSources(
+                                tab: .feedsAndWriters,
+                                from: .inboxToolbar
+                            )
                         } label: {
-                            Label("Select Items", systemImage: "checkmark.circle")
+                            Label("Add Sources", systemImage: "plus")
                         }
-                        .disabled(visibleItems.isEmpty)
+                        .accessibilityLabel("Add Sources")
+                        .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
 
-                        Button {
-                            isConfirmingMarkAllRead = true
-                        } label: {
-                            Label("Mark All as Read", systemImage: "envelope.open")
+                        if !isEmptyOnboardingState {
+                            Menu {
+                                Button {
+                                    activeSheet = .filterPopover
+                                } label: {
+                                    Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
+                                }
+
+                                if store.inboxFilter.isActive {
+                                    Button {
+                                        store.inboxFilter.reset()
+                                    } label: {
+                                        Label("Clear Filters", systemImage: "xmark.circle")
+                                    }
+                                }
+
+                                Button {
+                                    editMode = .active
+                                } label: {
+                                    Label("Select Items", systemImage: "checkmark.circle")
+                                }
+                                .disabled(visibleItems.isEmpty)
+
+                                Button {
+                                    isConfirmingMarkAllRead = true
+                                } label: {
+                                    Label("Mark All as Read", systemImage: "checklist.checked")
+                                }
+                                .disabled(unreadInboxItems.isEmpty)
+                            } label: {
+                                Label("More", systemImage: "ellipsis")
+                            }
+                            .accessibilityLabel("Feeds filter and selection options")
+                            .accessibilityIdentifier("inbox.toolbar.moreButton")
                         }
-                        .disabled(unreadInboxItems.isEmpty)
-                    } label: {
-                        Label("More", systemImage: "ellipsis")
                     }
-                    .accessibilityLabel("Feeds filter and selection options")
-                    .accessibilityIdentifier("inbox.toolbar.moreButton")
-                }
 
                     if #available(iOS 26.0, *) {
                         ToolbarSpacer(.fixed, placement: .topBarTrailing)
@@ -493,6 +499,21 @@ public struct InboxListView: View {
         }
         .onAppear {
             gmailHealth = IntegrationsService.gmailConnectionHealth
+            if store.subscriptions.isEmpty && visibleItems.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
+        }
+        .onChange(of: visibleItems.isEmpty) { _, isEmpty in
+            if !isEmpty {
+                keepStarterDiscoveryVisible = false
+            } else if store.subscriptions.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
+        }
+        .onChange(of: store.subscriptions.isEmpty) { _, isSubsEmpty in
+            if isSubsEmpty && visibleItems.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
             gmailHealth = IntegrationsService.gmailConnectionHealth
@@ -617,15 +638,27 @@ public struct InboxListView: View {
 
     // MARK: - Minimal Empty State (Figma 32:4120)
 
+    private var minimalEmptyStateCopy: (title: String, subtitle: String) {
+        if store.inboxFilter.isActive { return ("No Matching Items", "") }
+        if !store.subscriptions.isEmpty {
+            let isFetching = isRefreshingInbox || store.isRefreshingFeeds || store.sourceAddCoordinator.lastAddedBanner != nil
+            return isFetching
+                ? ("Fetching your followed feeds…", "New posts from your followed sources will appear here shortly.")
+                : ("All Caught Up", "New posts from your followed feeds, writers, and newsletters will appear here.")
+        }
+        return ("No Feed Updates", "Follow writers, newsletters, or RSS feeds to receive new issues here.")
+    }
+
     private var minimalEmptyState: some View {
-        VStack(spacing: DesignTokens.Spacing.lg) {
+        let copy = minimalEmptyStateCopy
+        return VStack(spacing: DesignTokens.Spacing.lg) {
             VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(store.inboxFilter.isActive ? "No Matching Items" : "No Feed Updates")
+                Text(copy.title)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
 
                 if !store.inboxFilter.isActive {
-                    Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
+                    Text(copy.subtitle)
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
@@ -654,7 +687,7 @@ public struct InboxListView: View {
                             from: .inboxEmptyState
                         )
                     } label: {
-                        Text("Add Feeds & Writers")
+                        Text("Add Feeds")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(uiColor: .systemBackground))
                             .padding(.horizontal, 20)
@@ -717,7 +750,7 @@ public struct InboxListView: View {
                         let ids = Set(bucket.items.map(\.id))
                         store.bulkMoveToQueue(ids)
                     } label: {
-                        Label("Move All to Queue", systemImage: "square.3.layers.3d.top.filled")
+                        Label("Move All to Queue", systemImage: "bookmark")
                     }
 
                     Button {
@@ -812,19 +845,6 @@ public struct InboxListView: View {
             return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
         }
         return "Feeds"
-    }
-
-    private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
-        switch sourceType {
-        case .web: return "Web Articles"
-        case .xPost: return "X Posts"
-        case .xArticle: return "X Articles"
-        case .wechat: return "WeChat"
-        case .youtube: return "YouTube"
-        case .podcast: return "Podcasts"
-        case .pdf: return "PDFs"
-        case .epub: return "EPUBs"
-        }
     }
 
     private func markAllVisibleUnreadAsRead(archiveAfter: Bool) {

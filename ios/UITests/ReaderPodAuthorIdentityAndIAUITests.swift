@@ -33,10 +33,8 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         #endif
         app.launch()
 
-        let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
         let addBtn = app.buttons["inbox.toolbar.addSourcesButton"].firstMatch
-        XCTAssertTrue(followingBtn.waitForExistence(timeout: 8), "Inbox toolbar must expose direct Following entry")
-        XCTAssertTrue(addBtn.waitForExistence(timeout: 6), "Inbox toolbar must expose direct 1-tap + Add Sources button")
+        XCTAssertTrue(addBtn.waitForExistence(timeout: 8), "Inbox toolbar must expose direct 1-tap + Add Sources button")
 
         // 1-tap + directly enters unified Add Sources without forcing detour through Following
         addBtn.tap()
@@ -59,8 +57,8 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         let copyForwardingBtn = app.buttons["addSources.newsletters.copyForwardingButton"].firstMatch
         XCTAssertTrue(copyForwardingBtn.waitForExistence(timeout: 5), "Email Forwarding controls must appear inside Newsletters tab")
 
-        // Switch back to Feeds & Writers and dismiss cleanly back to Inbox
-        let feedsSegment = tabPicker.buttons["Feeds & Writers"]
+        // Switch back to Feeds and dismiss cleanly back to Inbox
+        let feedsSegment = tabPicker.buttons["Feeds"]
         XCTAssertTrue(feedsSegment.waitForExistence(timeout: 4))
         feedsSegment.tap()
 
@@ -80,7 +78,16 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         app.launch()
 
         let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
-        XCTAssertTrue(followingBtn.waitForExistence(timeout: 8))
+        if !followingBtn.waitForExistence(timeout: 4) {
+            // Empty Feeds hides the empty Following button until at least one source is followed;
+            // following a starter feed must also keep the Popular list visible (P0-1) and reveal Following.
+            let starterFollow = app.buttons.matching(
+                NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
+            ).firstMatch
+            XCTAssertTrue(starterFollow.waitForExistence(timeout: 6), "Empty Feeds must show starter Popular feeds")
+            starterFollow.tap()
+        }
+        XCTAssertTrue(followingBtn.waitForExistence(timeout: 6), "Following toolbar button must appear once a source is followed")
         followingBtn.tap()
 
         let followingAddBtn = app.buttons["following.toolbar.addSourcesButton"].firstMatch

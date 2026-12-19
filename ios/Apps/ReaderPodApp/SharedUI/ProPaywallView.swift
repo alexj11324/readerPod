@@ -137,25 +137,25 @@ public struct ProPaywallView: View {
             id: "discover_inbox_following",
             icon: "tray.full",
             title: "Discover, Feeds & Following",
-            subtitle: "Curated discovery, RSS feeds & newsletters."
+            subtitle: "Curated editorial picks and your unified subscription stream."
+        ),
+        PaywallTierBenefit(
+            id: "rss_newsletters",
+            icon: "envelope.badge",
+            title: "RSS & Newsletter Forwarding",
+            subtitle: "Follow RSS feeds and forward newsletters straight to Feeds."
         ),
         PaywallTierBenefit(
             id: "translate",
             icon: "globe",
-            title: "Bilingual Translation",
-            subtitle: "Original and translation, side by side."
+            title: "Expanded Bilingual Translation",
+            subtitle: "Higher limits for side-by-side original and translated reading."
         ),
         PaywallTierBenefit(
             id: "ai",
             icon: "text.alignleft",
-            title: "Folio AI Assistant",
-            subtitle: "Summaries, cited Q&A & instant passage jumps."
-        ),
-        PaywallTierBenefit(
-            id: "tts_standard",
-            icon: "waveform",
-            title: "Unlimited Standard AI Voices",
-            subtitle: "Neural voices in 75+ languages, synced text."
+            title: "Expanded Folio AI Assistant",
+            subtitle: "Higher limits for summaries, cited Q&A & passage jumps."
         )
     ]
 
@@ -170,19 +170,19 @@ public struct ProPaywallView: View {
             id: "discover_inbox_following",
             icon: "tray.full",
             title: "Everything in Plus",
-            subtitle: "Discover, Feeds, RSS & newsletter forwarding."
+            subtitle: "Discover, Feeds, Following, RSS & newsletter forwarding."
         ),
         PaywallTierBenefit(
             id: "ai_and_translation",
             icon: "text.alignleft",
-            title: "Highest AI & Translation Limits",
-            subtitle: "Our largest Folio AI & translation allowance."
+            title: "Highest Folio AI & Translation Limits",
+            subtitle: "Our largest daily and monthly allowance for Folio AI & translation."
         ),
         PaywallTierBenefit(
-            id: "tts_standard",
-            icon: "waveform",
-            title: "Unlimited Standard AI Voices",
-            subtitle: "Neural voices, offline reading & REST API."
+            id: "daily_listening",
+            icon: "headphones",
+            title: "Built for Daily Listening",
+            subtitle: "Switch seamlessly between Frontier and Standard voices anytime."
         )
     ]
 
@@ -245,6 +245,13 @@ public struct ProPaywallView: View {
         currentPaidTier == selectedTier.subscriptionTier
     }
 
+    private var headlineTitle: String {
+        if isSelectedTierAlreadyActive {
+            return selectedTier == .pro ? "ReaderPod Pro Active" : "ReaderPod Plus Active"
+        }
+        return selectedTier == .pro ? "Unlock ReaderPod Pro" : "Unlock ReaderPod Plus"
+    }
+
     private var pressMarqueeHeader: some View {
         VStack(spacing: DesignTokens.Spacing.xs) {
             Text("Read and listen to articles you save from")
@@ -268,7 +275,7 @@ public struct ProPaywallView: View {
                     pressMarqueeHeader
 
                     VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text(selectedTier == .pro ? "Unlock ReaderPod Pro" : "Unlock ReaderPod Plus")
+                        Text(headlineTitle)
                             .font(DesignTokens.Typography.editorialTitle(size: 26))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
@@ -456,7 +463,7 @@ public struct ProPaywallView: View {
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
 
-                        Text(tier == .pro ? "Frontier TTS" : "Standard TTS")
+                        Text(tier == .pro ? "Frontier TTS" : "Feeds & AI")
                             .font(DesignTokens.Typography.captionSemibold)
                             .foregroundStyle(isSelected ? .black : DesignTokens.Colors.obsidianSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
@@ -677,7 +684,11 @@ public struct ProPaywallView: View {
                     Task { await startCheckout(activePlan) }
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isCheckingSubscription || purchasingPlan != nil {
+                        if isSelectedTierAlreadyActive {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                                .accessibilityHidden(true)
+                        } else if isCheckingSubscription || purchasingPlan != nil {
                             ProgressView()
                                 .tint(.black)
                         }
@@ -685,11 +696,21 @@ public struct ProPaywallView: View {
                             .font(DesignTokens.Typography.cardTitle)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .foregroundStyle(.black)
+                    .foregroundStyle(isSelectedTierAlreadyActive ? .white.opacity(0.88) : .black)
                     .frame(maxWidth: .infinity)
                     .frame(minHeight: 50)
                     .padding(.horizontal, DesignTokens.Spacing.md)
-                    .background(.white, in: Capsule())
+                    .background(
+                        isSelectedTierAlreadyActive ? DesignTokens.Colors.obsidianSurface : Color.white,
+                        in: Capsule()
+                    )
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(
+                                isSelectedTierAlreadyActive ? DesignTokens.Colors.obsidianBorder : Color.clear,
+                                lineWidth: DesignTokens.Border.hairline
+                            )
+                    )
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -697,7 +718,6 @@ public struct ProPaywallView: View {
                     isSelectedTierAlreadyActive || isCheckingSubscription || purchasingPlan != nil
                         || isRestoring || isSyncingOfferCode
                 )
-                .opacity(isSelectedTierAlreadyActive ? 0.72 : 1.0)
                 .accessibilityIdentifier("paywall.purchase_button")
             }
 
@@ -813,15 +833,20 @@ public struct ProPaywallView: View {
         Button {
             isShowingComparisonSheet = true
         } label: {
-            Text("Compare Free, Plus & Pro")
-                .font(DesignTokens.Typography.captionSemibold)
-                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .frame(minHeight: 44)
-                .background(Color.white.opacity(0.08), in: Capsule())
-                .contentShape(Capsule())
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Text("Compare Free, Plus & Pro")
+                    .font(DesignTokens.Typography.footnote.weight(.semibold))
+                Image(systemName: "chevron.right")
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .accessibilityHidden(true)
+            }
+            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("paywall.compare_plans_button")
     }
 
     // MARK: - RevenueCat Offerings & Purchase Flow

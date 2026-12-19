@@ -49,6 +49,7 @@ public struct AddSourcesView: View {
     @State private var resolvingFeedKeys: Set<String> = []
     @State private var activeModalSheet: AddSourcesModalSheet? = nil
     @State private var pushedDirectoryItem: FeedDirectoryItemDTO? = nil
+    @State private var pushedCustomFeedTarget: FeedDetailTarget? = nil
     @State private var resolvedRemoteResponse: FeedResolveResponseDTO? = nil
     @State private var isResolvingSearch: Bool = false
     @State private var languagePreferences = LanguagePreferences.shared
@@ -127,12 +128,39 @@ public struct AddSourcesView: View {
         languagePreferences.activeFeedDiscoveryFilterCodes
     }
 
+    private var includesEnglishWritersCatalog: Bool {
+        guard let langs = activeLanguageFilter else { return true }
+        return langs.contains { LanguagePreferences.normalizeLanguageCode($0) == "en" }
+    }
+
     private var categoryDirectoryItems: [FeedDirectoryItemDTO] {
         feedDirectory.filteredItems(
             languages: activeLanguageFilter,
             category: selectedCategory,
             query: ""
         )
+    }
+
+    private var writersDirectoryItems: [FeedDirectoryItemDTO] {
+        let base = categoryDirectoryItems
+        guard includesEnglishWritersCatalog else { return base }
+        let catalogFeedKeys = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        let catalogNames = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedAuthorName($0.name) })
+        let catalogDomains = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedDomain(from: $0.domain) })
+        return base.filter { item in
+            let feedKey = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
+            if catalogFeedKeys.contains(feedKey) { return false }
+            let normalizedTitle = AuthorIdentityMatcher.normalizedAuthorName(item.title)
+            if catalogNames.contains(normalizedTitle) { return false }
+            let itemDomain = AuthorIdentityMatcher.normalizedDomain(from: item.siteDomain)
+            if !itemDomain.isEmpty,
+               !AuthorIdentityMatcher.isSharedHostingDomain(itemDomain),
+               catalogDomains.contains(itemDomain),
+               catalogNames.contains(where: { !normalizedTitle.isEmpty && normalizedTitle.contains($0) }) {
+                return false
+            }
+            return true
+        }
     }
 
     private var visibleRouteBuilders: [PlatformRouteBuilderDTO] {
@@ -151,13 +179,17 @@ public struct AddSourcesView: View {
 
     private var remoteResolveCandidates: [FeedResolveCandidateDTO] {
         guard let response = resolvedRemoteResponse else { return [] }
-        let localKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        var excludedKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        if looksLikeURLInput, !normalizedEnteredFeedURL.isEmpty {
+            excludedKeys.insert(AuthorIdentityMatcher.normalizedFeedURL(normalizedEnteredFeedURL))
+        }
+        var seenKeys = Set<String>()
         return response.candidates.filter { candidate in
             if candidate.isRssHub && !feedDirectory.rsshubEnabled && (candidate.fallbackFeedURL?.isEmpty ?? true) {
                 return false
             }
             let key = AuthorIdentityMatcher.normalizedFeedURL(candidate.feedURL)
-            return !localKeys.contains(key)
+            return !key.isEmpty && !excludedKeys.contains(key) && seenKeys.insert(key).inserted
         }
     }
 
@@ -195,7 +227,7 @@ public struct AddSourcesView: View {
         if !trimmedQuery.isEmpty {
             return matchingSuggestedWriters.prefix(25).map(\.batchLookupItem)
         }
-        guard selectedCategory == .writers else { return [] }
+        guard selectedCategory == .writers, includesEnglishWritersCatalog else { return [] }
         return DiscoverWritersCatalog.all.prefix(25).map(\.batchLookupItem)
     }
 
@@ -256,8 +288,8 @@ public struct AddSourcesView: View {
                 }
 
                 if selectedTab == .feedsAndWriters {
-                    ToolbarItemGroup(placement: .topBarTrailing) {
-                        if visibleRouteBuilders.count > 1 {
+                    if !visibleRouteBuilders.isEmpty {
+                        ToolbarItem(placement: .topBarTrailing) {
                             Menu {
                                 ForEach(visibleRouteBuilders) { builder in
                                     Button {
@@ -272,11 +304,22 @@ public struct AddSourcesView: View {
                             .accessibilityLabel("Add platform channel")
                             .accessibilityIdentifier("addSources.routeBuilder.menu")
                         }
+                    }
 
+                    ToolbarItem(placement: .topBarTrailing) {
                         Button {
                             activeModalSheet = .languagePicker
                         } label: {
-                            Label("Feed Languages", systemImage: "globe")
+                            HStack(spacing: DesignTokens.Spacing.xs) {
+                                Image(systemName: "globe")
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                Text(languagePreferences.feedDiscoveryPillLabel)
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                    .fixedSize()
+                                Image(systemName: "chevron.down")
+                                    .font(DesignTokens.Typography.badge)
+                            }
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
                         }
                         .accessibilityLabel("Filter feed languages: \(languagePreferences.feedDiscoveryPillLabel)")
                         .accessibilityIdentifier("add_sources.language_picker")
@@ -294,6 +337,13 @@ public struct AddSourcesView: View {
                     store: store,
                     directoryItem: item,
                     rsshubEnabled: feedDirectory.rsshubEnabled,
+                    onToast: { showStatusBanner($0) }
+                )
+            }
+            .navigationDestination(item: $pushedCustomFeedTarget) { target in
+                FeedDetailView(
+                    store: store,
+                    target: target,
                     onToast: { showStatusBanner($0) }
                 )
             }
@@ -434,24 +484,31 @@ public struct AddSourcesView: View {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     if trimmedQuery.isEmpty {
                         if selectedCategory == .writers {
-                            ForEach(WriterCategory.allCases) { category in
-                                AddSourcesWriterCarouselSection(
-                                    category: category,
-                                    store: store,
-                                    resolvingFeedKeys: resolvingFeedKeys,
-                                    matchingSubscription: { matchingSubscription(for: $0) },
-                                    onToggleFollow: { toggleFollowWriter($0, existing: $1) }
-                                )
-                            }
-                            if !categoryDirectoryItems.isEmpty {
+                            if includesEnglishWritersCatalog {
+                                ForEach(WriterCategory.allCases) { category in
+                                    AddSourcesWriterCarouselSection(
+                                        category: category,
+                                        store: store,
+                                        resolvingFeedKeys: resolvingFeedKeys,
+                                        matchingSubscription: { matchingSubscription(for: $0) },
+                                        onToggleFollow: { toggleFollowWriter($0, existing: $1) }
+                                    )
+                                }
+                                if !writersDirectoryItems.isEmpty {
+                                    directorySection(
+                                        title: "More Curated Writers",
+                                        items: writersDirectoryItems
+                                    )
+                                }
+                            } else {
                                 directorySection(
-                                    title: "Curated Writers & Blogs",
-                                    items: categoryDirectoryItems
+                                    title: nil,
+                                    items: writersDirectoryItems
                                 )
                             }
                         } else {
                             directorySection(
-                                title: selectedCategory.title,
+                                title: nil,
                                 items: categoryDirectoryItems
                             )
                         }
@@ -498,8 +555,11 @@ public struct AddSourcesView: View {
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
         .onSubmit(of: .search) {
-            if looksLikeURLInput {
-                followCustomFeedURL(normalizedEnteredFeedURL, host: enteredHostDisplay)
+            if looksLikeURLInput, !normalizedEnteredFeedURL.isEmpty {
+                pushedCustomFeedTarget = .customURL(
+                    domain: enteredHostDisplay.isEmpty ? normalizedEnteredFeedURL : enteredHostDisplay,
+                    feedURL: normalizedEnteredFeedURL
+                )
             } else if let firstMatch = matchingDirectoryItems.first {
                 pushedDirectoryItem = firstMatch
             }
@@ -507,13 +567,12 @@ public struct AddSourcesView: View {
     }
 
     private func directorySection(
-        title: String,
+        title: String?,
         items: [FeedDirectoryItemDTO]
     ) -> some View {
         FeedDirectoryListSection(
             title: title,
             emptyCategoryTitle: selectedCategory.title,
-            languageLabel: languagePreferences.feedDiscoveryPillLabel,
             items: items,
             isLoading: feedDirectory.isLoadingDirectory,
             rsshubEnabled: feedDirectory.rsshubEnabled,
@@ -526,7 +585,6 @@ public struct AddSourcesView: View {
                 toggleFollowDirectoryItem(item, existing: matchingSubscription(for: item))
             },
             onTapRow: { pushedDirectoryItem = $0 },
-            onTapLanguageFilter: { activeModalSheet = .languagePicker },
             onShowAllLanguages: { languagePreferences.feedDiscoveryShowAllLanguages = true }
         )
     }

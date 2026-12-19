@@ -9,7 +9,7 @@ import SwiftUI
 /// - Displays ONLY real localized StoreKit 2 / RevenueCat prices (zero hardcoded currency literals or fake discounts).
 /// - Clearly discloses promotional/trial duration, regular renewal price, billing cadence, and 24h cancellation terms.
 /// - Retains Restore Purchases, native StoreKit 2 Offer Code Redemption, Privacy Policy, and Terms of Service links.
-/// - Provides unobscured close (`xmark`) and "Not Now" dismissal actions (zero dark patterns or fake countdown timers).
+/// - Provides an unobscured close (`xmark`) dismissal action (zero dark patterns or fake countdown timers).
 public struct PromotionalOfferPopupView: View {
     private struct HighlightRow: Identifiable {
         let id: String
@@ -52,21 +52,21 @@ public struct PromotionalOfferPopupView: View {
     private let highlights: [HighlightRow] = [
         HighlightRow(
             id: "tts",
-            icon: "waveform",
-            title: "Unlimited Text-to-Speech",
-            subtitle: "Unlimited standard voices plus access to frontier TTS models."
+            icon: "waveform.badge.mic",
+            title: "Frontier AI Voices",
+            subtitle: "Lifelike frontier models for immersive long-form listening."
         ),
         HighlightRow(
             id: "translate",
             icon: "globe",
-            title: "Side-by-Side Translation",
-            subtitle: "Read original and translated text together as you scroll."
+            title: "Highest Translation Limits",
+            subtitle: "Read original and translated text side by side without friction."
         ),
         HighlightRow(
             id: "ai",
             icon: "text.alignleft",
             title: "Folio AI, Discover & Feeds",
-            subtitle: "Cited Q&A, personalized picks, newsletters, and feeds."
+            subtitle: "Our largest Folio AI allowance plus Discover, RSS & newsletters."
         )
     ]
 
@@ -347,14 +347,9 @@ public struct PromotionalOfferPopupView: View {
     private var offerPriceCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(presentation.planTitle)
-                        .font(DesignTokens.Typography.cardTitle)
-                        .foregroundStyle(.white)
-                    Text(presentation.billingPeriodLabel)
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
-                }
+                Text(presentation.planTitle)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(.white)
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
@@ -398,11 +393,6 @@ public struct PromotionalOfferPopupView: View {
                         .lineLimit(1)
                 }
             }
-
-            Text(presentation.offerTermSummary)
-                .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.md)
@@ -468,7 +458,11 @@ public struct PromotionalOfferPopupView: View {
                 Task { await startClaim() }
             } label: {
                 HStack(spacing: DesignTokens.Spacing.sm) {
-                    if isPurchasing || isCheckingSubscription {
+                    if isProEntitled {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(DesignTokens.Typography.subheadlineSemibold)
+                            .accessibilityHidden(true)
+                    } else if isPurchasing || isCheckingSubscription {
                         ProgressView()
                             .tint(.black)
                     }
@@ -477,32 +471,30 @@ public struct PromotionalOfferPopupView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
                 }
-                .foregroundStyle(.black)
+                .foregroundStyle(isProEntitled ? .white.opacity(0.88) : .black)
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 52)
-                .background(.white, in: Capsule())
+                .background(
+                    isProEntitled ? DesignTokens.Colors.obsidianSurface : Color.white,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isProEntitled ? DesignTokens.Colors.obsidianBorder : Color.clear,
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                )
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .disabled(isProEntitled || isPurchasing || isCheckingSubscription || isRestoring || isSyncingOfferCode)
-            .opacity(isProEntitled ? 0.72 : 1.0)
             .sensoryFeedback(.impact(weight: .medium), trigger: ctaTapCount)
             .accessibilityIdentifier("promoPopupClaimButton")
 
-            Button(action: closePopup) {
-                Text("Not Now")
-                    .font(DesignTokens.Typography.subheadlineMedium)
-                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isPurchasing || isRestoring || isSyncingOfferCode)
-            .accessibilityIdentifier("promoPopupDismissButton")
-
             Text(presentation.renewalDisclosureText)
-                .font(.caption2)
+                .font(DesignTokens.Typography.footnote)
                 .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
@@ -719,7 +711,7 @@ extension ResolvedStoreKitPromoOffer {
     /// (zero hardcoded currency string literals).
     static func debugPreviewFixture() -> ResolvedStoreKitPromoOffer {
         let currencyCode = Locale.current.currency?.identifier ?? "USD"
-        let regularDecimal = Decimal(string: "89.99") ?? 89.99
+        let regularDecimal = Decimal(string: "143.99") ?? 143.99
         let promoDecimal = Decimal(string: "59.99") ?? 59.99
         let product = PromoStoreProductSnapshot(
             productID: ReaderPodSubscriptionCatalog.proAnnualProductID,

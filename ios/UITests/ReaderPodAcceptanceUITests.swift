@@ -312,7 +312,11 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
         let popularChip = app.buttons["addSources.categoryChip.popular"].firstMatch
         XCTAssertTrue(popularChip.waitForExistence(timeout: 5), "Popular category chip must appear in Add Sources")
-        XCTAssertTrue(app.staticTexts["Popular"].firstMatch.waitForExistence(timeout: 5), "Popular section header must appear")
+        XCTAssertTrue(popularChip.isSelected, "Popular category chip must be selected by default")
+        let firstDirectoryFollow = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
+        ).firstMatch
+        XCTAssertTrue(firstDirectoryFollow.waitForExistence(timeout: 6), "Curated Popular feeds must appear directly below category chips")
         XCTAssertFalse(app.staticTexts["Trending Feeds"].exists, "Legacy 'Trending Feeds' header must not appear")
         XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
@@ -341,6 +345,8 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(popularHeader.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular section")
         XCTAssertFalse(app.staticTexts["Trending"].exists, "Legacy 'Trending' header must not appear in Feeds empty state")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Feeds empty state")
+        XCTAssertFalse(app.buttons["inbox.toolbar.followingButton"].exists, "Empty Feeds must hide dead Following toolbar button")
+        XCTAssertFalse(app.buttons["inbox.toolbar.moreButton"].exists, "Empty Feeds must hide disabled More toolbar button")
 
         let languageTrigger = app.buttons["feeds.empty.trending.language_picker"].firstMatch
         XCTAssertTrue(languageTrigger.waitForExistence(timeout: 4), "Quiet language filter trigger must appear beside Popular")

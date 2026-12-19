@@ -79,13 +79,17 @@ struct FeedDirectoryRow: View {
                             .fixedSize()
                     }
                 }
-                .foregroundStyle(isFollowing ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
+                .foregroundStyle(
+                    isFollowing
+                        ? DesignTokens.Colors.textPrimary
+                        : DesignTokens.Colors.readableLink(for: colorScheme)
+                )
                 .padding(.horizontal, DesignTokens.Spacing.md)
                 .frame(minWidth: 74, minHeight: 32)
                 .background(
                     isFollowing
                         ? Color(.tertiarySystemFill)
-                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
                     in: Capsule()
                 )
                 .frame(minHeight: 44)
@@ -132,15 +136,15 @@ struct FeedDirectoryRow: View {
                 domain: item.siteDomain,
                 authorID: resolvedAuthorID,
                 size: 40,
-                cornerRadius: 20,
-                isCircular: true
+                cornerRadius: 10,
+                isCircular: false
             )
         } else {
             SourceFaviconView(
                 domain: item.siteDomain,
                 fallbackTitle: item.title,
                 size: 40,
-                cornerRadius: DesignTokens.Radius.sm,
+                cornerRadius: 10,
                 preferSiteIconOnly: true
             )
         }
@@ -184,7 +188,23 @@ public struct RSSHubRouteBuilderSheet: View {
 
     private var builtFeedURL: String? {
         guard let builder = selectedBuilder else { return nil }
-        return builder.buildRouteURL(from: handleInput)
+        var normalizedInput = handleInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if builder.id == "reddit-subreddit" {
+            if let parsed = URL(string: normalizedInput),
+               let host = parsed.host?.lowercased(),
+               host.contains("reddit.com") {
+                let parts = parsed.path.split(separator: "/").map(String.init)
+                if let rIdx = parts.firstIndex(where: { $0.lowercased() == "r" }), rIdx + 1 < parts.count {
+                    normalizedInput = parts[rIdx + 1]
+                }
+            }
+            if normalizedInput.lowercased().hasPrefix("/r/") {
+                normalizedInput = String(normalizedInput.dropFirst(3))
+            } else if normalizedInput.lowercased().hasPrefix("r/") {
+                normalizedInput = String(normalizedInput.dropFirst(2))
+            }
+        }
+        return builder.buildRouteURL(from: normalizedInput)
     }
 
     private var isAlreadyFollowed: Bool {
@@ -426,9 +446,8 @@ struct FeedDirectoryCategoryBar: View {
 }
 
 struct FeedDirectoryListSection: View {
-    let title: String
+    let title: String?
     let emptyCategoryTitle: String
-    let languageLabel: String
     let items: [FeedDirectoryItemDTO]
     let isLoading: Bool
     let rsshubEnabled: Bool
@@ -436,40 +455,38 @@ struct FeedDirectoryListSection: View {
     let isResolving: (FeedDirectoryItemDTO) -> Bool
     let onToggleFollow: (FeedDirectoryItemDTO) -> Void
     let onTapRow: (FeedDirectoryItemDTO) -> Void
-    let onTapLanguageFilter: () -> Void
     let onShowAllLanguages: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-                Text(title)
-                    .font(DesignTokens.Typography.sectionHeader)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .fixedSize(horizontal: false, vertical: true)
+            if let title, !title.isEmpty {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+                    Text(title)
+                        .font(DesignTokens.Typography.sectionHeader)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
 
-                Spacer(minLength: DesignTokens.Spacing.xs)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
 
-                if isLoading && items.isEmpty {
-                    ProgressView().controlSize(.small)
-                } else {
-                    Button(action: onTapLanguageFilter) {
-                        Text(languageLabel)
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .fixedSize()
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
+                    if isLoading && items.isEmpty {
+                        ProgressView().controlSize(.small)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Filter feed languages: \(languageLabel)")
-                    .accessibilityIdentifier("addSources.section.languageCaption")
                 }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            } else if isLoading && items.isEmpty {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading feeds…")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.sm)
             }
-            .padding(.horizontal, DesignTokens.Spacing.lg)
 
-            if items.isEmpty {
+            if items.isEmpty && !isLoading {
                 VStack(spacing: DesignTokens.Spacing.md) {
                     Text("No curated feeds match the selected languages in \(emptyCategoryTitle).")
                         .font(DesignTokens.Typography.subheadline)
@@ -480,12 +497,12 @@ struct FeedDirectoryListSection: View {
                     Button(action: onShowAllLanguages) {
                         Text("Show All Languages")
                             .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(DesignTokens.Colors.accent)
+                            .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
                             .fixedSize()
                             .padding(.horizontal, DesignTokens.Spacing.lg)
                             .frame(minHeight: 44)
                             .background(
-                                DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                                DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
                                 in: Capsule()
                             )
                             .contentShape(Capsule())
@@ -495,7 +512,7 @@ struct FeedDirectoryListSection: View {
                 .frame(maxWidth: .infinity)
                 .padding(.horizontal, DesignTokens.Spacing.xl)
                 .padding(.vertical, DesignTokens.Spacing.xl)
-            } else {
+            } else if !items.isEmpty {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         FeedDirectoryRow(
@@ -515,19 +532,6 @@ struct FeedDirectoryListSection: View {
                         }
                     }
                 }
-                .padding(.vertical, DesignTokens.Spacing.xs)
-                .background(
-                    DesignTokens.Colors.groupedSurface,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                        .strokeBorder(
-                            DesignTokens.Colors.hairlineBorder(for: colorScheme),
-                            lineWidth: DesignTokens.Border.hairline
-                        )
-                )
-                .padding(.horizontal, DesignTokens.Spacing.lg)
             }
         }
     }
@@ -551,8 +555,12 @@ struct FeedsEmptyPopularSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var resolvingKeys: Set<String> = []
 
+    private var popularResult: FeedDirectoryService.PopularFeedResult {
+        directory.popularResult(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
+    }
+
     private var popularItems: [FeedDirectoryItemDTO] {
-        directory.popularItems(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
+        popularResult.items
     }
 
     var body: some View {
@@ -568,10 +576,15 @@ struct FeedsEmptyPopularSection: View {
                         Image(systemName: "globe")
                             .font(DesignTokens.Typography.caption)
                         Text(preferences.feedDiscoveryPillLabel)
-                            .font(DesignTokens.Typography.footnote)
+                            .font(DesignTokens.Typography.footnote.weight(.medium))
                             .fixedSize()
+                        Image(systemName: "chevron.down")
+                            .font(DesignTokens.Typography.badge)
                     }
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .padding(.horizontal, DesignTokens.Spacing.sm + 2)
+                    .frame(minHeight: 30)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
@@ -584,7 +597,7 @@ struct FeedsEmptyPopularSection: View {
                 Button(action: onTapSeeAll) {
                     Text("See All")
                         .font(DesignTokens.Typography.subheadlineSemibold)
-                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
                         .fixedSize()
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -593,6 +606,31 @@ struct FeedsEmptyPopularSection: View {
                 .accessibilityIdentifier("feeds.empty.trending.see_all")
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
+
+            if popularResult.isGlobalFallback {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text("No \(preferences.feedDiscoveryPillLabel) feeds yet · Global Picks")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+
+                    Button {
+                        preferences.feedDiscoveryShowAllLanguages = true
+                    } label: {
+                        Text("Show All Languages")
+                            .font(DesignTokens.Typography.footnote.weight(.semibold))
+                            .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
+                            .fixedSize()
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("feeds.empty.popular.show_all_languages")
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            }
 
             if popularItems.isEmpty && directory.isLoadingDirectory {
                 HStack(spacing: DesignTokens.Spacing.sm) {
@@ -630,19 +668,6 @@ struct FeedsEmptyPopularSection: View {
                         }
                     }
                 }
-                .padding(.vertical, DesignTokens.Spacing.xs)
-                .background(
-                    DesignTokens.Colors.groupedSurface,
-                    in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                        .strokeBorder(
-                            DesignTokens.Colors.hairlineBorder(for: colorScheme),
-                            lineWidth: DesignTokens.Border.hairline
-                        )
-                )
-                .padding(.horizontal, DesignTokens.Spacing.lg)
             }
         }
         .accessibilityElement(children: .contain)
@@ -706,16 +731,31 @@ struct FeedsZeroSubscriptionsEmptyView: View {
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
 
+    private var introTitle: String {
+        let count = store.subscriptions.count
+        if count > 0 {
+            return "Following \(count) \(count == 1 ? "Source" : "Sources")"
+        }
+        return "No Feed Updates"
+    }
+
+    private var introSubtitle: String {
+        if !store.subscriptions.isEmpty {
+            return "Fetching your followed feeds — keep picking below while new articles load."
+        }
+        return "Follow writers, newsletters, or RSS feeds to receive new issues here."
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
             VStack(spacing: DesignTokens.Spacing.md) {
                 VStack(spacing: DesignTokens.Spacing.xs) {
-                    Text("No Feed Updates")
+                    Text(introTitle)
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
+                    Text(introSubtitle)
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .multilineTextAlignment(.center)
@@ -730,7 +770,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                             from: .inboxEmptyState
                         )
                     } label: {
-                        Text("Add Feeds")
+                        Text("Add Source")
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .fixedSize()
                             .foregroundStyle(DesignTokens.Colors.systemBackground)

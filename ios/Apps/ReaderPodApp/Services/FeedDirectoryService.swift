@@ -356,14 +356,25 @@ public final class FeedDirectoryService {
         return ordered
     }
 
-    /// Convenience helper for Popular feeds (used by both `AddSourcesView` and `InboxListView` empty state).
-    public func popularItems(languages: [String]?, limit: Int = 6) -> [FeedDirectoryItemDTO] {
+    /// Result returned by `popularResult(languages:limit:)` so callers never mislabel
+    /// global fallback feeds beneath an unrelated language code.
+    public struct PopularFeedResult: Sendable {
+        public let items: [FeedDirectoryItemDTO]
+        public let isGlobalFallback: Bool
+
+        public init(items: [FeedDirectoryItemDTO], isGlobalFallback: Bool) {
+            self.items = items
+            self.isGlobalFallback = isGlobalFallback
+        }
+    }
+
+    /// Returns Popular feeds matching `languages`, or global Popular feeds flagged with
+    /// `isGlobalFallback == true` when the selected languages currently have zero curated feeds.
+    public func popularResult(languages: [String]?, limit: Int = 6) -> PopularFeedResult {
         let primary = filteredItems(languages: languages, category: .popular, limit: limit)
         if !primary.isEmpty {
-            return primary
+            return PopularFeedResult(items: primary, isGlobalFallback: false)
         }
-        // If the user picked a niche ISO-639 language with 0 popular entries, fall back to all items
-        // in that language (fairly interleaved), and finally to global Popular so it is never blank.
         if let languages, !languages.isEmpty {
             let langSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
             let anyInLang = items.filter {
@@ -376,10 +387,23 @@ public final class FeedDirectoryService {
                     preferredLanguages: languages,
                     normalizeLanguage: LanguagePreferences.normalizeLanguageCode
                 )
-                return Array(interleaved.prefix(limit))
+                return PopularFeedResult(
+                    items: Array(interleaved.prefix(limit)),
+                    isGlobalFallback: false
+                )
             }
+            let global = filteredItems(languages: nil, category: .popular, limit: limit)
+            return PopularFeedResult(items: global, isGlobalFallback: !global.isEmpty)
         }
-        return filteredItems(languages: nil, category: .popular, limit: limit)
+        return PopularFeedResult(items: [], isGlobalFallback: false)
+    }
+
+    /// Convenience helper for Popular feeds matching `languages` (never silently returns
+    /// unrelated global feeds under a language filter; use `popularResult(languages:limit:)`
+    /// to render explicit Global Picks disclosure UI).
+    public func popularItems(languages: [String]?, limit: Int = 6) -> [FeedDirectoryItemDTO] {
+        let result = popularResult(languages: languages, limit: limit)
+        return result.isGlobalFallback ? [] : result.items
     }
 
     /// Backward-compatible alias for `popularItems(languages:limit:)`.

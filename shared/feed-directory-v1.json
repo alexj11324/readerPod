@@ -16,7 +16,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 1,
+      "featured_rank": 4,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -37,7 +37,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 2,
+      "featured_rank": 6,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -57,7 +57,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 3,
+      "featured_rank": 11,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -78,7 +78,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 4,
+      "featured_rank": 9,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -98,7 +98,7 @@
       ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 5,
+      "featured_rank": 12,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -118,7 +118,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 6,
+      "featured_rank": 2,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -159,7 +159,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 8,
+      "featured_rank": 14,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -179,7 +179,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 9,
+      "featured_rank": 15,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -198,7 +198,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 10,
+      "featured_rank": 1,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -219,7 +219,7 @@
       ],
       "source_kind": "podcast",
       "transport": "direct_rss",
-      "featured_rank": 11,
+      "featured_rank": 13,
       "subscriber_count": null,
       "origin_source": "apple_podcasts_top"
     },
@@ -239,7 +239,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 12,
+      "featured_rank": 10,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -259,7 +259,7 @@
       ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 13,
+      "featured_rank": 17,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -279,7 +279,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 14,
+      "featured_rank": 18,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -299,7 +299,7 @@
       ],
       "source_kind": "video",
       "transport": "rsshub",
-      "featured_rank": 15,
+      "featured_rank": 19,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -319,7 +319,7 @@
       ],
       "source_kind": "video",
       "transport": "rsshub",
-      "featured_rank": 16,
+      "featured_rank": 20,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -340,7 +340,7 @@
       ],
       "source_kind": "podcast",
       "transport": "direct_rss",
-      "featured_rank": 17,
+      "featured_rank": 16,
       "subscriber_count": null,
       "origin_source": "apple_podcasts_top"
     },
@@ -360,7 +360,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 18,
+      "featured_rank": 21,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -380,7 +380,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 19,
+      "featured_rank": 22,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -400,7 +400,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 20,
+      "featured_rank": 23,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -419,7 +419,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 21,
+      "featured_rank": 25,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -438,7 +438,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 22,
+      "featured_rank": 26,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -459,7 +459,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 23,
+      "featured_rank": 24,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -477,7 +477,7 @@
       ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 24,
+      "featured_rank": 27,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -496,7 +496,7 @@
       ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 25,
+      "featured_rank": 28,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -515,7 +515,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 26,
+      "featured_rank": 29,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -535,7 +535,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 27,
+      "featured_rank": 30,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -554,7 +554,7 @@
       ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 28,
+      "featured_rank": 31,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -568,12 +568,13 @@
       "site_domain": "aeon.co",
       "language": "en",
       "categories": [
+        "popular",
         "culture",
         "science"
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 29,
+      "featured_rank": 3,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -592,7 +593,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 30,
+      "featured_rank": 32,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -612,7 +613,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 31,
+      "featured_rank": 33,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -631,7 +632,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 32,
+      "featured_rank": 34,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -650,7 +651,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 33,
+      "featured_rank": 35,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -669,7 +670,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 34,
+      "featured_rank": 36,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -688,7 +689,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 35,
+      "featured_rank": 37,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -708,7 +709,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 36,
+      "featured_rank": 38,
       "subscriber_count": null,
       "origin_source": "kagi_smallweb"
     },
@@ -728,7 +729,7 @@
       ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 37,
+      "featured_rank": 39,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -742,13 +743,14 @@
       "site_domain": "restofworld.org",
       "language": "en",
       "categories": [
+        "popular",
         "news",
         "ai-tech",
         "culture"
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 38,
+      "featured_rank": 8,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -768,7 +770,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 39,
+      "featured_rank": 40,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -787,7 +789,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 40,
+      "featured_rank": 41,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -806,7 +808,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 41,
+      "featured_rank": 42,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -825,7 +827,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 42,
+      "featured_rank": 43,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -843,7 +845,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 43,
+      "featured_rank": 44,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -862,7 +864,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 44,
+      "featured_rank": 45,
       "subscriber_count": null,
       "origin_source": "hn_popular_blogs"
     },
@@ -881,7 +883,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 45,
+      "featured_rank": 46,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -895,12 +897,13 @@
       "site_domain": "theguardian.com",
       "language": "en",
       "categories": [
+        "popular",
         "news",
         "culture"
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 46,
+      "featured_rank": 5,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1036,7 +1039,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 1,
+      "featured_rank": 5,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1056,7 +1059,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 2,
+      "featured_rank": 3,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1075,7 +1078,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 3,
+      "featured_rank": 9,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1095,7 +1098,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 4,
+      "featured_rank": 2,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1115,7 +1118,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 5,
+      "featured_rank": 10,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1156,7 +1159,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 7,
+      "featured_rank": 11,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1176,7 +1179,7 @@
       ],
       "source_kind": "podcast",
       "transport": "direct_rss",
-      "featured_rank": 8,
+      "featured_rank": 1,
       "subscriber_count": null,
       "origin_source": "apple_podcasts_top"
     },
@@ -1197,7 +1200,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 9,
+      "featured_rank": 12,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1217,7 +1220,7 @@
       ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 10,
+      "featured_rank": 13,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1238,7 +1241,7 @@
       ],
       "source_kind": "podcast",
       "transport": "direct_rss",
-      "featured_rank": 11,
+      "featured_rank": 7,
       "subscriber_count": null,
       "origin_source": "apple_podcasts_top"
     },
@@ -1258,7 +1261,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 12,
+      "featured_rank": 14,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1278,7 +1281,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 13,
+      "featured_rank": 4,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1298,7 +1301,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 14,
+      "featured_rank": 15,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1318,7 +1321,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 15,
+      "featured_rank": 16,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1338,7 +1341,7 @@
       ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 16,
+      "featured_rank": 17,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1358,7 +1361,7 @@
       ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 17,
+      "featured_rank": 18,
       "subscriber_count": null,
       "origin_source": "chinese_indie_blogs_isc"
     },
@@ -1378,7 +1381,7 @@
       ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 18,
+      "featured_rank": 19,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1398,7 +1401,7 @@
       ],
       "source_kind": "video",
       "transport": "rsshub",
-      "featured_rank": 19,
+      "featured_rank": 20,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1417,7 +1420,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 20,
+      "featured_rank": 21,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1437,7 +1440,7 @@
       ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 21,
+      "featured_rank": 22,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1456,7 +1459,7 @@
       ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 22,
+      "featured_rank": 23,
       "subscriber_count": null,
       "origin_source": "rsshub"
     },
@@ -1476,7 +1479,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 23,
+      "featured_rank": 24,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1495,7 +1498,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 24,
+      "featured_rank": 25,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1515,7 +1518,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 25,
+      "featured_rank": 26,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1534,7 +1537,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 26,
+      "featured_rank": 27,
       "subscriber_count": null,
       "origin_source": "awesome_rss_cc0"
     },
@@ -1553,7 +1556,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 27,
+      "featured_rank": 28,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1572,7 +1575,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 28,
+      "featured_rank": 29,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1590,7 +1593,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 29,
+      "featured_rank": 30,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1608,7 +1611,7 @@
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 30,
+      "featured_rank": 31,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -1622,12 +1625,13 @@
       "site_domain": "toodaylab.com",
       "language": "zh-Hans",
       "categories": [
+        "popular",
         "design",
         "culture"
       ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 31,
+      "featured_rank": 8,
       "subscriber_count": null,
       "origin_source": "editorial"
     },
@@ -3237,7 +3241,7 @@
       "placeholder": "owner/repo",
       "example": "swiftlang/swift",
       "hint": "Repository owner/repo",
-      "route_template": "rsshub://github/release/{input}",
+      "route_template": "https://github.com/{input}/releases.atom",
       "site_domain": "github.com",
       "languages": [
         "en",
@@ -3352,7 +3356,7 @@
       "placeholder": "MachineLearning",
       "example": "swift",
       "hint": "Subreddit name (without r/)",
-      "route_template": "rsshub://reddit/subreddit/{input}",
+      "route_template": "https://www.reddit.com/r/{input}/.rss",
       "site_domain": "reddit.com",
       "languages": [
         "en",

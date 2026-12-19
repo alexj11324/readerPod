@@ -19,7 +19,7 @@ public enum SourceAddTab: String, CaseIterable, Identifiable, Codable, Hashable,
 
     public var title: String {
         switch self {
-        case .feedsAndWriters: return "Feeds & Writers"
+        case .feedsAndWriters: return "Feeds"
         case .newsletters: return "Newsletters"
         }
     }
