@@ -88,6 +88,10 @@ struct ImportLibrarySheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var isPresentingFileImporter: Bool = false
+    @State private var isPresentingSupportedApps: Bool = false
+    @State private var isAnalyzingFile: Bool = false
+    @State private var isCommittingImport: Bool = false
+    @State private var pendingPreview: FileImportPreview?
     @State private var importAlertTitle: String = ""
     @State private var importAlertMessage: String = ""
     @State private var canChooseAnotherFileInAlert: Bool = false
@@ -97,24 +101,47 @@ struct ImportLibrarySheet: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Import from Pocket, Instapaper, Readwise, Omnivore, Kindle Clippings, or browser bookmarks. Supports CSV, HTML, OPML, JSON, PDF, EPUB, TXT, and Markdown files.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                    Text("Auto-detects Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, browser bookmarks, ZIP bundles, PDF, EPUB, and Markdown.")
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    VStack(alignment: .leading, spacing: 12) {
-                        stepRow(1, "Export your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or Kindle Clippings")
-                        stepRow(2, "Choose the exported file—or a local PDF, EPUB, TXT, or Markdown file—from your device")
-                        stepRow(3, "Articles, highlights, and OPML feeds are added directly to your library")
+                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                        stepRow(1, "Export your library as a ZIP bundle, CSV, HTML, JSON, OPML, Markdown, or Kindle Clippings")
+                        stepRow(2, "Choose the file to preview detected articles, highlights, feeds, and skipped duplicates")
+                        stepRow(3, "Confirm to add everything with tags, archived status, notes, and highlights preserved")
                     }
                     .padding(.top, 2)
 
                     importButtonsRow
-                        .padding(.top, 6)
+                        .padding(.top, DesignTokens.Spacing.xs)
+
+                    Button {
+                        isPresentingSupportedApps = true
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            Image(systemName: "square.grid.2x2")
+                                .font(DesignTokens.Typography.subheadline)
+                            Text("Supported Apps (16+)")
+                                .font(DesignTokens.Typography.subheadlineMedium)
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(DesignTokens.Typography.captionSemibold)
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .padding(.vertical, DesignTokens.Spacing.md)
+                        .frame(minHeight: 44)
+                        .readerPodGroupedSurface(cornerRadius: DesignTokens.Radius.md)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("queue.import.supportedApps")
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 20)
+                .padding(.horizontal, DesignTokens.Spacing.xl)
+                .padding(.vertical, DesignTokens.Spacing.xl)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .navigationTitle("Import a Library")
@@ -135,46 +162,40 @@ struct ImportLibrarySheet: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                activeImportTask?.cancel()
-                activeImportTask = Task {
-                    defer {
-                        if !Task.isCancelled {
-                            activeImportTask = nil
-                        }
-                    }
-                    do {
-                        let summary = try await store.importSelectedFile(at: url)
-                        guard !Task.isCancelled else { return }
-                        if summary.totalAdded == 0 {
-                            importAlertTitle = String(localized: "Nothing Imported")
-                            importAlertMessage = String(localized: "No new articles, highlights, or feeds were found in this file.")
-                            canChooseAnotherFileInAlert = true
-                        } else {
-                            importAlertTitle = String(localized: "Import Complete")
-                            importAlertMessage = Self.formattedImportSummary(summary)
-                            canChooseAnotherFileInAlert = false
-                        }
-                        isPresentingImportAlert = true
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        importAlertTitle = String(localized: "Couldn't Import File")
-                        importAlertMessage = Self.friendlyImportErrorMessage(for: error)
-                        canChooseAnotherFileInAlert = true
-                        isPresentingImportAlert = true
-                    }
-                }
+                startInspectingFile(at: url)
             case .failure(let error):
                 importAlertTitle = String(localized: "Couldn't Open File")
-                importAlertMessage = Self.friendlyImportErrorMessage(for: error)
+                importAlertMessage = ImportFlowPresentationHelpers.friendlyErrorMessage(for: error)
                 canChooseAnotherFileInAlert = true
                 isPresentingImportAlert = true
             }
         }
+        .sheet(item: $pendingPreview) { preview in
+            ImportPreviewConfirmationSheet(
+                preview: preview,
+                isImporting: isCommittingImport,
+                onConfirm: {
+                    commitPreview(preview)
+                },
+                onCancel: {
+                    preview.cleanupStagedFile()
+                    pendingPreview = nil
+                }
+            )
+            .onDisappear {
+                if !isCommittingImport {
+                    preview.cleanupStagedFile()
+                }
+            }
+        }
+        .sheet(isPresented: $isPresentingSupportedApps) {
+            SupportedImportAppsSheet()
+        }
         .onDisappear {
             activeImportTask?.cancel()
             activeImportTask = nil
+            pendingPreview?.cleanupStagedFile()
+            pendingPreview = nil
         }
         .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
             if canChooseAnotherFileInAlert {
@@ -190,69 +211,111 @@ struct ImportLibrarySheet: View {
         }
     }
 
-    private static func formattedImportSummary(_ summary: FileImportSummary) -> String {
-        if summary.feedsAdded > 0 && summary.itemsAdded == 0 && summary.highlightsAdded == 0 {
-            return String(localized: "Subscribed to \(summary.feedsAdded) feeds.")
+    private func startInspectingFile(at url: URL) {
+        activeImportTask?.cancel()
+        pendingPreview?.cleanupStagedFile()
+        pendingPreview = nil
+        isAnalyzingFile = true
+
+        activeImportTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    isAnalyzingFile = false
+                    activeImportTask = nil
+                }
+            }
+            do {
+                let preview = try await store.prepareFileImportPreview(at: url)
+                guard !Task.isCancelled else {
+                    preview.cleanupStagedFile()
+                    return
+                }
+                pendingPreview = preview
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                importAlertTitle = String(localized: "Couldn't Import File")
+                importAlertMessage = ImportFlowPresentationHelpers.friendlyErrorMessage(for: error)
+                canChooseAnotherFileInAlert = true
+                isPresentingImportAlert = true
+            }
         }
-        var parts: [String] = []
-        if summary.itemsAdded > 0 {
-            parts.append(String(localized: "\(summary.itemsAdded) items"))
-        }
-        if summary.highlightsAdded > 0 {
-            parts.append(String(localized: "\(summary.highlightsAdded) highlights"))
-        }
-        if summary.feedsAdded > 0 {
-            parts.append(String(localized: "\(summary.feedsAdded) feeds"))
-        }
-        guard !parts.isEmpty else {
-            return String(localized: "No new articles, highlights, or feeds were found in this file.")
-        }
-        let summaryList = parts.formatted(.list(type: .and))
-        return String(localized: "Imported \(summaryList) into your library.")
     }
 
-    private static func friendlyImportErrorMessage(for error: Error) -> String {
-        if let importError = error as? FileImportError, let description = importError.errorDescription {
-            return description
+    private func commitPreview(_ preview: FileImportPreview) {
+        guard !isCommittingImport else { return }
+        activeImportTask?.cancel()
+        isCommittingImport = true
+
+        activeImportTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    isCommittingImport = false
+                    activeImportTask = nil
+                }
+            }
+            do {
+                let summary = try await store.commitImportPreview(preview)
+                guard !Task.isCancelled else { return }
+                pendingPreview = nil
+                if summary.totalAdded == 0 {
+                    importAlertTitle = String(localized: "Nothing Imported")
+                    importAlertMessage = ImportFlowPresentationHelpers.formattedCompletionMessage(for: summary)
+                    canChooseAnotherFileInAlert = summary.duplicatesSkipped == 0
+                } else {
+                    importAlertTitle = String(localized: "Import Complete")
+                    importAlertMessage = ImportFlowPresentationHelpers.formattedCompletionMessage(for: summary)
+                    canChooseAnotherFileInAlert = false
+                }
+                isPresentingImportAlert = true
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                pendingPreview = nil
+                importAlertTitle = String(localized: "Couldn't Import File")
+                importAlertMessage = ImportFlowPresentationHelpers.friendlyErrorMessage(for: error)
+                canChooseAnotherFileInAlert = true
+                isPresentingImportAlert = true
+            }
         }
-        let lower = error.localizedDescription.lowercased()
-        if lower.contains("drm") || lower.contains("encrypted") {
-            return String(localized: "This book is DRM-protected and can't be imported into ReaderPod.")
-        }
-        if lower.contains("permission") || lower.contains("access") || lower.contains("denied") {
-            return String(localized: "ReaderPod couldn't access that file. Try copying it to Files and importing again.")
-        }
-        if lower.contains("empty") || lower.contains("no readable") || lower.contains("unsupported") {
-            return String(localized: "This file format isn't supported or doesn't contain readable articles.")
-        }
-        return String(localized: "We couldn't read that file. Make sure it's a valid CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown export and try again.")
     }
 
     private var importButtonsRow: some View {
         Button {
             isPresentingFileImporter = true
         } label: {
-            Text("Choose File")
-                .font(.headline)
-                .foregroundStyle(Color(uiColor: .systemBackground))
-                .frame(maxWidth: .infinity)
-                .frame(minHeight: 50)
-                .background(Color.primary, in: Capsule())
-                .contentShape(Capsule())
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                if isAnalyzingFile {
+                    ProgressView()
+                        .tint(DesignTokens.Colors.systemBackground)
+                    Text("Analyzing File…")
+                } else {
+                    Text("Choose File")
+                }
+            }
+            .font(DesignTokens.Typography.cardTitle)
+            .foregroundStyle(DesignTokens.Colors.systemBackground)
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: 50)
+            .background(DesignTokens.Colors.textPrimary, in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
+        .disabled(isAnalyzingFile || isCommittingImport)
     }
 
     private func stepRow(_ number: Int, _ text: LocalizedStringKey) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: DesignTokens.Spacing.md) {
             Text(verbatim: "\(number)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.badge)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.08), in: Circle())
+                .background(DesignTokens.Colors.textPrimary.opacity(0.08), in: Circle())
             Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
         }
     }
 }

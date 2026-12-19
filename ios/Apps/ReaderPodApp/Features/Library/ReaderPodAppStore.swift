@@ -938,9 +938,9 @@ public final class ReaderPodAppStore {
 
     func importSelectedFile(at url: URL) async throws -> FileImportSummary {
         guard let format = PrivateFileTransfer.format(for: url) else {
-            let entries = try await FileImportService.importFileAsync(at: url)
+            let inspection = try await FileImportService.inspectFileAsync(at: url)
             try Task.checkCancellation()
-            return importParsedEntries(entries)
+            return importParsedEntries(inspection.entries, detectedSource: inspection.detectedSource)
         }
         let lease = try await LiveServicesManager.requireProductAdmission()
         let saved = try await PrivateFileTransfer.save(url, format: format, lease: lease)

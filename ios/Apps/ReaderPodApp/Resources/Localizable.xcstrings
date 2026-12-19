@@ -50,6 +50,52 @@
         }
       }
     },
+    "\"%@\" is not a valid ZIP archive.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\"%@\" is not a valid ZIP archive."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%@» no es un archivo ZIP válido."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %@ » n’est pas une archive ZIP valide."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」は有効な ZIP アーカイブではありません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\"%@\" 파일은 유효한 ZIP 압축 파일이 아닙니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@”不是有效的 ZIP 压缩包。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」不是有效的 ZIP 壓縮檔。"
+          }
+        }
+      }
+    },
     "\"%@\" is password-protected and cannot be imported until unlocked.": {
       "localizations": {
         "en": {
@@ -92,6 +138,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "「%@」受密碼保護，解鎖後才能匯入。"
+          }
+        }
+      }
+    },
+    "\"%@\" is password-protected or encrypted and cannot be imported until unlocked.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\"%@\" is password-protected or encrypted and cannot be imported until unlocked."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "«%@» está protegido con contraseña o cifrado y no se puede importar hasta desbloquearlo."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "« %@ » est protégé par mot de passe ou chiffré et ne peut pas être importé tant qu’il n’est pas déverrouillé."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」はパスワード保護または暗号化されているため、ロック解除するまで読み込めません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "\"%@\" 파일은 암호로 보호되었거나 암호화되어 있어 잠금을 해제한 후 가져올 수 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "“%@”已加密或受密码保护，解锁后才能导入。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「%@」已加密或受密碼保護，解鎖後才能匯入。"
           }
         }
       }
@@ -7955,6 +8047,52 @@
         }
       }
     },
+    "Already in Library": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Already in Library"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ya en la biblioteca"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Déjà dans la bibliothèque"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ライブラリに保存済み"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이미 라이브러리에 있음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在资料库中"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已在資料庫中"
+          }
+        }
+      }
+    },
     "Already in your Queue.": {
       "localizations": {
         "en": {
@@ -8227,6 +8365,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "此方案的 App Store 購買正在處理中。請稍候片刻再檢查你的訂閱狀態。（代碼：%@）"
+          }
+        }
+      }
+    },
+    "Analyzing File…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analyzing File…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analizando archivo…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Analyse du fichier…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを解析中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 분석 중…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在解析文件…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在解析檔案…"
           }
         }
       }
@@ -9993,6 +10177,52 @@
         }
       }
     },
+    "Articles, archive state, stars, and annotations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Articles, archive state, stars, and annotations"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Artículos, estado de archivo, destacados y anotaciones"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Articles, état d’archivage, favoris et annotations"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "記事、アーカイブ状態、スター、注釈"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "아티클, 보관 상태, 별표 및 주석"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文章、归档状态、星标与批注"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文章、封存狀態、星號與註記"
+          }
+        }
+      }
+    },
     "Articles, highlights, and OPML feeds are added directly to your library": {
       "localizations": {
         "en": {
@@ -10959,6 +11189,98 @@
         }
       }
     },
+    "Auto-detects Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, browser bookmarks, ZIP bundles, PDF, EPUB, and Markdown.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-detects Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, browser bookmarks, ZIP bundles, PDF, EPUB, and Markdown."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detecta automáticamente Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, marcadores de navegador, paquetes ZIP, PDF, EPUB y Markdown."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Détecte automatiquement Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, les signets de navigateur, les archives ZIP, PDF, EPUB et Markdown."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter、Raindrop.io、Wallabag、GoodLinks、Pinboard、Kindle、OPML、ブラウザのブックマーク、ZIP アーカイブ、PDF、EPUB、Markdown を自動判別します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, 브라우저 북마크, ZIP 묶음, PDF, EPUB 및 Markdown을 자동으로 감지합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动识别 Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter、Raindrop.io、Wallabag、GoodLinks、Pinboard、Kindle、OPML、浏览器书签、ZIP 导出包、PDF、EPUB 与 Markdown。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動偵測 Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter、Raindrop.io、Wallabag、GoodLinks、Pinboard、Kindle、OPML、瀏覽器書籤、ZIP 匯出壓縮檔、PDF、EPUB 與 Markdown。"
+          }
+        }
+      }
+    },
+    "Auto-extracts Omnivore, Readwise, Pocket, Cubox, and Matter ZIPs": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Auto-extracts Omnivore, Readwise, Pocket, Cubox, and Matter ZIPs"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extrae automáticamente archivos ZIP de Omnivore, Readwise, Pocket, Cubox y Matter"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extrait automatiquement les archives ZIP d’Omnivore, Readwise, Pocket, Cubox et Matter"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore、Readwise、Pocket、Cubox、Matter の ZIP を自動展開"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore, Readwise, Pocket, Cubox 및 Matter ZIP 자동 압축 해제"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自动解压并解析 Omnivore、Readwise、Pocket、Cubox 与 Matter 压缩包"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "自動解壓並解析 Omnivore、Readwise、Pocket、Cubox 與 Matter 壓縮檔"
+          }
+        }
+      }
+    },
     "Auto-renews until canceled. Cancel anytime in App Store Settings.": {
       "localizations": {
         "en": {
@@ -11695,6 +12017,190 @@
         }
       }
     },
+    "Book and article highlights, notes, and locations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Book and article highlights, notes, and locations"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subrayados, notas y ubicaciones de libros y artículos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Surlignements, notes et emplacements de livres et d’articles"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籍や記事のハイライト、メモ、位置情報"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도서 및 아티클 하이라이트, 메모, 위치 정보"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "书籍与文章高亮、笔记和位置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籍與文章劃線、筆記與位置"
+          }
+        }
+      }
+    },
+    "Bookmarks, collections, tags, and annotations": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bookmarks, collections, tags, and annotations"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Marcadores, colecciones, etiquetas y anotaciones"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signets, collections, tags et annotations"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブックマーク、コレクション、タグ、注釈"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "북마크, 컬렉션, 태그 및 주석"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "书签、收藏夹、标签与标注"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籤、收藏夾、標籤與註記"
+          }
+        }
+      }
+    },
+    "Bookmarks, to-read state, notes, and tags": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bookmarks, to-read state, notes, and tags"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Marcadores, estado por leer, notas y etiquetas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signets, état « à lire », notes et tags"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブックマーク、未読状態、メモ、タグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "북마크, 읽을 목록 상태, 메모 및 태그"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "书签、待读状态、笔记与标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籤、待讀狀態、筆記與標籤"
+          }
+        }
+      }
+    },
+    "Books & Highlights": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Books & Highlights"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Libros y subrayados"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Livres et surlignements"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籍とハイライト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "도서 및 하이라이트"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "书籍与高亮"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "書籍與劃線"
+          }
+        }
+      }
+    },
     "Bring saved articles and highlights into ReaderPod.": {
       "localizations": {
         "en": {
@@ -11741,6 +12247,52 @@
         }
       }
     },
+    "Bring saved articles, highlights, and feeds from 16+ apps into ReaderPod.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bring saved articles, highlights, and feeds from 16+ apps into ReaderPod."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trae tus artículos guardados, subrayados y feeds desde más de 16 apps a ReaderPod."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importez vos articles enregistrés, surlignements et flux depuis plus de 16 applications vers ReaderPod."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "16 種類以上のアプリから保存した記事、ハイライト、フィードを ReaderPod へ移行します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "16개 이상의 앱에서 저장한 아티클, 하이라이트, 피드를 ReaderPod로 가져오세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 16+ 款应用中的收藏文章、高亮笔记和订阅源一键迁入 ReaderPod。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將 16+ 款 App 中的收藏文章、劃線筆記與訂閱源一鍵匯入 ReaderPod。"
+          }
+        }
+      }
+    },
     "Browse Similar Articles": {
       "localizations": {
         "en": {
@@ -11783,6 +12335,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "瀏覽類似文章"
+          }
+        }
+      }
+    },
+    "Browser Bookmarks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browser Bookmarks"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Marcadores del navegador"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signets du navigateur"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザのブックマーク"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "브라우저 북마크"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器书签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瀏覽器書籤"
+          }
+        }
+      }
+    },
+    "Browsers & Files": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browsers & Files"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navegadores y archivos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Navigateurs et fichiers"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ブラウザとファイル"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "브라우저 및 파일"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "浏览器与本地文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "瀏覽器與本機檔案"
           }
         }
       }
@@ -12013,6 +12657,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "繼續即表示你同意[服務條款](https://getreaderpod.app/terms)與[隱私權政策](https://getreaderpod.app/privacy)。"
+          }
+        }
+      }
+    },
+    "CSV Export": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV Export"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportación CSV"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export CSV"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV エクスポート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV 내보내기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV 导出文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "CSV 匯出檔案"
           }
         }
       }
@@ -13826,6 +14516,52 @@
         }
       }
     },
+    "Choose the file from Files. ReaderPod inspects it locally on this device and shows exact article, highlight, feed, and duplicate counts before importing.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose the file from Files. ReaderPod inspects it locally on this device and shows exact article, highlight, feed, and duplicate counts before importing."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elige el archivo desde Archivos. ReaderPod lo analiza localmente en este dispositivo y muestra el conteo exacto de artículos, subrayados, feeds y duplicados antes de importar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisissez le fichier dans Fichiers. ReaderPod l’analyse localement sur cet appareil et affiche le nombre exact d’articles, de surlignements, de flux et de doublons avant l’importation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "「ファイル」から選択すると、ReaderPod が端末内でローカル解析し、読み込み前に記事・ハイライト・フィード・重複の件数を正確にプレビューします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일 앱에서 내보낸 파일을 선택하세요. ReaderPod가 기기에서 로컬로 분석해 가져오기 전 아티클, 하이라이트, 피드 및 중복 항목 수를 정확히 보여줍니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在“文件”中选择导出文件。ReaderPod 会在本机离线解析，并在导入前展示准确的文章、高亮、订阅源和重复项数量。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在「檔案」中選擇匯出檔案。ReaderPod 會在本機離線解析，並在匯入前顯示準確的文章、劃線、訂閱源與重複項目數量。"
+          }
+        }
+      }
+    },
     "Choose the file in ReaderPod": {
       "localizations": {
         "en": {
@@ -13868,6 +14604,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "在 ReaderPod 中選擇檔案"
+          }
+        }
+      }
+    },
+    "Choose the file to preview detected articles, highlights, feeds, and skipped duplicates": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose the file to preview detected articles, highlights, feeds, and skipped duplicates"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elige el archivo para previsualizar artículos, subrayados, feeds y duplicados omitidos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choisissez le fichier pour prévisualiser les articles, surlignements, flux et doublons ignorés"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ファイルを選択し、検出された記事・ハイライト・フィード・スキップされる重複をプレビュー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "파일을 선택해 감지된 아티클, 하이라이트, 피드 및 건너뛸 중복 항목을 미리 확인하세요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择文件以预览识别出的文章、高亮、订阅源及跳过的重复项"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "選擇檔案以預覽偵測到的文章、劃線、訂閱源及略過的重複項目"
           }
         }
       }
@@ -14144,6 +14926,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "選擇單鍵翻譯的偏好版面，或開啟「自動顯示譯文」，以自動重新開啟已完整儲存的譯文。"
+          }
+        }
+      }
+    },
+    "Chrome, Safari, Firefox, and Arc Netscape HTML": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome, Safari, Firefox, and Arc Netscape HTML"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML Netscape de Chrome, Safari, Firefox y Arc"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML Netscape de Chrome, Safari, Firefox et Arc"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome、Safari、Firefox、Arc の Netscape HTML"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome, Safari, Firefox 및 Arc Netscape HTML"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome、Safari、Firefox 与 Arc 的 Netscape HTML 书签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chrome、Safari、Firefox 與 Arc 的 Netscape HTML 書籤"
           }
         }
       }
@@ -15206,6 +16034,52 @@
         }
       }
     },
+    "Collections, excerpts, highlights, and favorites": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collections, excerpts, highlights, and favorites"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Colecciones, extractos, subrayados y favoritos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collections, extraits, surlignements et favoris"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コレクション、抜粋、ハイライト、お気に入り"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "컬렉션, 발췌, 하이라이트 및 즐겨찾기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏集、摘录、高亮与星标"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏集、摘錄、劃線與最愛"
+          }
+        }
+      }
+    },
     "Color": {
       "localizations": {
         "en": {
@@ -15736,6 +16610,52 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "Confirm to add everything with tags, archived status, notes, and highlights preserved": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirm to add everything with tags, archived status, notes, and highlights preserved"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirma para añadir todo conservando etiquetas, estado archivado, notas y subrayados"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Confirmez pour tout ajouter en conservant les tags, l’état archivé, les notes et les surlignements"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タグ・アーカイブ状態・メモ・ハイライトを保持したまま取り込みを確定"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "태그, 보관 상태, 메모, 하이라이트를 그대로 유지하며 가져오기를 확정하세요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认导入并完整保留标签、归档状态、笔记和高亮"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "確認匯入並完整保留標籤、封存狀態、筆記與劃線"
           }
         }
       }
@@ -21674,6 +22594,52 @@
         }
       }
     },
+    "Cubox": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cubox"
+          }
+        }
+      }
+    },
     "Culture": {
       "localizations": {
         "en": {
@@ -22038,6 +23004,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "無 DRM 的 PDF，支援 PDFKit 與重排文字模式"
+          }
+        }
+      }
+    },
+    "DRM-free books with chapter navigation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "DRM-free books with chapter navigation"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Libros sin DRM con navegación por capítulos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Livres sans DRM avec navigation par chapitres"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "章ナビゲーション対応の DRM フリー電子書籍"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "챕터 탐색을 지원하는 DRM 프리 전자책"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持章节目录导航的无 DRM 电子书"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援章節目錄導覽的無 DRM 電子書"
           }
         }
       }
@@ -23368,6 +24380,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "設計"
+          }
+        }
+      }
+    },
+    "Detected Source": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Detected Source"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Fuente detectada"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Source détectée"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検出されたソース"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "감지된 출처"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "识别来源"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "偵測來源"
           }
         }
       }
@@ -25442,6 +26500,144 @@
         }
       }
     },
+    "Duplicates Skipped": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicates Skipped"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Duplicados omitidos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Doublons ignorés"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重複スキップ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "건너뛴 중복 항목"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已跳过重复项"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已略過重複項目"
+          }
+        }
+      }
+    },
+    "EPUB Book": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB Book"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Libro EPUB"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Livre EPUB"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB ブック"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 도서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 电子书"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 電子書"
+          }
+        }
+      }
+    },
+    "EPUB Books": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB Books"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Libros EPUB"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Livres EPUB"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB ブック"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 도서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 电子书"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "EPUB 電子書"
+          }
+        }
+      }
+    },
     "EPUBs": {
       "localizations": {
         "en": {
@@ -26363,6 +27559,52 @@
         }
       }
     },
+    "English and Chinese Kindle highlights and notes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "English and Chinese Kindle highlights and notes"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subrayados y notas de Kindle en inglés y chino"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Surlignements et notes Kindle en anglais et en chinois"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "英語・中国語の Kindle ハイライトとメモ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "영어 및 중국어 Kindle 하이라이트와 메모"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持中英文 Kindle 标注与笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援中英文 Kindle 標註與筆記"
+          }
+        }
+      }
+    },
     "Enhance Dialogue": {
       "localizations": {
         "en": {
@@ -27191,6 +28433,52 @@
         }
       }
     },
+    "Everything in this file is already in your library.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Everything in this file is already in your library."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Todo el contenido de este archivo ya está en tu biblioteca."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tout le contenu de ce fichier figure déjà dans votre bibliothèque."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このファイルの内容はすべてライブラリに保存済みです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 파일의 모든 항목이 이미 라이브러리에 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此文件中的所有内容均已在你的资料库中。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此檔案中的所有內容皆已在你的資料庫中。"
+          }
+        }
+      }
+    },
     "Example": {
       "localizations": {
         "en": {
@@ -27417,6 +28705,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "找到現有訂閱"
+          }
+        }
+      }
+    },
+    "Existing items are kept as-is. Any new tags or highlights will be merged cleanly.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Existing items are kept as-is. Any new tags or highlights will be merged cleanly."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Los elementos existentes se conservan intactos. Las nuevas etiquetas o subrayados se combinarán limpiamente."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les éléments existants sont conservés tels quels. Les nouveaux tags et surlignements seront fusionnés proprement."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "既存の項目はそのまま保持され、新しいタグやハイライトのみ統合されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "기존 항목은 그대로 유지되며 새 태그와 하이라이트만 깔끔하게 병합됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有条目将保持原样，新的标签与高亮会自动合并。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現有項目將維持原狀，新的標籤與劃線會自動合併。"
           }
         }
       }
@@ -28061,6 +29395,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "將你的重點標記匯出為 %@ 專用格式。"
+          }
+        }
+      }
+    },
+    "Export your library as a ZIP archive, CSV, HTML, JSON, OPML, Markdown, or Kindle My Clippings.txt from any supported reading or RSS app.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export your library as a ZIP archive, CSV, HTML, JSON, OPML, Markdown, or Kindle My Clippings.txt from any supported reading or RSS app."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporta tu biblioteca como archivo ZIP, CSV, HTML, JSON, OPML, Markdown o Kindle My Clippings.txt desde cualquier app de lectura o RSS compatible."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportez votre bibliothèque au format archive ZIP, CSV, HTML, JSON, OPML, Markdown ou Kindle My Clippings.txt depuis toute application de lecture ou RSS prise en charge."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応するリーダーや RSS アプリから、ZIP アーカイブ、CSV、HTML、JSON、OPML、Markdown、または Kindle の My Clippings.txt として書き出します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원되는 읽기 또는 RSS 앱에서 라이브러리를 ZIP 압축 파일, CSV, HTML, JSON, OPML, Markdown 또는 Kindle My Clippings.txt로 내보내세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "从支持的阅读或 RSS 应用中将内容导出为 ZIP 压缩包、CSV、HTML、JSON、OPML、Markdown 或 Kindle My Clippings.txt。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "從支援的閱讀或 RSS App 中將內容匯出為 ZIP 壓縮檔、CSV、HTML、JSON、OPML、Markdown 或 Kindle My Clippings.txt。"
+          }
+        }
+      }
+    },
+    "Export your library as a ZIP bundle, CSV, HTML, JSON, OPML, Markdown, or Kindle Clippings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export your library as a ZIP bundle, CSV, HTML, JSON, OPML, Markdown, or Kindle Clippings"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exporta tu biblioteca como ZIP, CSV, HTML, JSON, OPML, Markdown o Kindle Clippings"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportez votre bibliothèque en ZIP, CSV, HTML, JSON, OPML, Markdown ou Kindle Clippings"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP、CSV、HTML、JSON、OPML、Markdown、または Kindle Clippings 形式で書き出す"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리를 ZIP 묶음, CSV, HTML, JSON, OPML, Markdown 또는 Kindle Clippings로 내보내기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将资料库导出为 ZIP 包、CSV、HTML、JSON、OPML、Markdown 或 Kindle 剪贴簿"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將資料庫匯出為 ZIP 封存檔、CSV、HTML、JSON、OPML、Markdown 或 Kindle 剪輯"
           }
         }
       }
@@ -28843,6 +30269,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "訂閱來源 · %@"
+          }
+        }
+      }
+    },
+    "Feedly, Inoreader, Reeder, NetNewsWire, Folo, Miniflux, FreshRSS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly, Inoreader, Reeder, NetNewsWire, Folo, Miniflux, FreshRSS"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly, Inoreader, Reeder, NetNewsWire, Folo, Miniflux, FreshRSS"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly, Inoreader, Reeder, NetNewsWire, Folo, Miniflux, FreshRSS"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly、Inoreader、Reeder、NetNewsWire、Folo、Miniflux、FreshRSS"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly, Inoreader, Reeder, NetNewsWire, Folo, Miniflux, FreshRSS"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly、Inoreader、Reeder、NetNewsWire、Folo、Miniflux、FreshRSS"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Feedly、Inoreader、Reeder、NetNewsWire、Folo、Miniflux、FreshRSS"
           }
         }
       }
@@ -29731,6 +31203,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "聚焦於電子郵件地址欄位"
+          }
+        }
+      }
+    },
+    "Folders, highlights, starred items, and tags": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folders, highlights, starred items, and tags"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Carpetas, subrayados, destacados y etiquetas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dossiers, surlignements, favoris et tags"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "フォルダ、ハイライト、スター付き項目、タグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "폴더, 하이라이트, 별표 항목 및 태그"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件夹、高亮、星标条目与标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "資料夾、劃線、星號項目與標籤"
           }
         }
       }
@@ -34087,6 +35605,52 @@
         }
       }
     },
+    "GoodLinks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "GoodLinks"
+          }
+        }
+      }
+    },
     "Google authorization didn't finish. Please try again.": {
       "localizations": {
         "en": {
@@ -34359,6 +35923,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "綠色"
+          }
+        }
+      }
+    },
+    "HTML Document": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML Document"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Documento HTML"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Document HTML"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML ドキュメント"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML 문서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML 文档"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "HTML 文件"
           }
         }
       }
@@ -35973,6 +37583,98 @@
         }
       }
     },
+    "Import Now": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Now"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importar ahora"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importer maintenant"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今すぐ読み込む"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지금 가져오기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即导入"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "立即匯入"
+          }
+        }
+      }
+    },
+    "Import Preview": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Import Preview"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vista previa de importación"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aperçu de l’importation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み込みプレビュー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "가져오기 미리보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入预览"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入預覽"
+          }
+        }
+      }
+    },
     "Import a Library": {
       "localizations": {
         "en": {
@@ -36153,6 +37855,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "已將 %1$@「%2$@」匯入佇列。"
+          }
+        }
+      }
+    },
+    "Imported %@ into your library (%lld duplicates skipped).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Imported %@ into your library (%lld duplicates skipped)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se importaron %@ a tu biblioteca (%lld duplicados omitidos)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ importés dans votre bibliothèque (%lld doublons ignorés)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ をライブラリに読み込みました（重複 %lld 件をスキップ）。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "라이브러리에 %@ 항목을 가져왔습니다(중복 %lld건 건너뜀)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已将 %@ 导入你的资料库（跳过 %lld 个重复项）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已將 %@ 匯入你的資料庫（略過 %lld 個重複項目）。"
           }
         }
       }
@@ -36807,6 +38555,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "已從 Readwise 匯入。"
+          }
+        }
+      }
+    },
+    "Importing…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importing…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importando…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Importation…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み込み中…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "가져오는 중…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在导入…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在匯入…"
           }
         }
       }
@@ -37607,6 +39401,52 @@
         }
       }
     },
+    "Instapaper": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Instapaper"
+          }
+        }
+      }
+    },
     "Instapaper, Readwise, Kindle, and files": {
       "localizations": {
         "en": {
@@ -38109,6 +39949,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "你從「%@」儲存的項目會顯示於此。"
+          }
+        }
+      }
+    },
+    "JSON Export": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON Export"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Exportación JSON"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Export JSON"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON エクスポート"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 내보내기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 导出文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "JSON 匯出檔案"
           }
         }
       }
@@ -38711,6 +40597,52 @@
         }
       }
     },
+    "Kindle Clippings": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kindle Clippings"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recortes de Kindle"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Extraits Kindle"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kindle クリッピング"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kindle 클리핑"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kindle 标注"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kindle 標註"
+          }
+        }
+      }
+    },
     "Korean": {
       "localizations": {
         "en": {
@@ -39305,6 +41237,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "行距"
+          }
+        }
+      }
+    },
+    "Links, read state, summaries, stars, and tags": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Links, read state, summaries, stars, and tags"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enlaces, estado de lectura, resúmenes, destacados y etiquetas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liens, état de lecture, résumés, favoris et tags"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "リンク、既読状態、要約、スター、タグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "링크, 읽음 상태, 요약, 별표 및 태그"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接、已读状态、摘要、星标与标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連結、已讀狀態、摘要、星號與標籤"
           }
         }
       }
@@ -41347,6 +43325,52 @@
         }
       }
     },
+    "Markdown & Frontmatter": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown & Frontmatter"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown y Frontmatter"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown et Frontmatter"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown とフロントマター"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown 및 Frontmatter"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown 与 Frontmatter"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Markdown 與 Frontmatter"
+          }
+        }
+      }
+    },
     "Marked %lld items as read": {
       "localizations": {
         "en": {
@@ -41821,6 +43845,52 @@
         }
       }
     },
+    "Matter": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Matter"
+          }
+        }
+      }
+    },
     "Memory Entry": {
       "localizations": {
         "en": {
@@ -42093,6 +44163,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "訊息"
+          }
+        }
+      }
+    },
+    "Metadata, labels, highlights, and full articles": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metadata, labels, highlights, and full articles"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Metadatos, etiquetas, subrayados y artículos completos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Métadonnées, étiquettes, surlignements et articles complets"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メタデータ、ラベル、ハイライト、記事本文"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "메타데이터, 라벨, 하이라이트 및 아티클 본문"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元数据、标签、高亮与完整正文"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "中繼資料、標籤、劃線與完整內文"
           }
         }
       }
@@ -47387,6 +49503,52 @@
         }
       }
     },
+    "Notes and essays with YAML frontmatter metadata": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes and essays with YAML frontmatter metadata"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notas y ensayos con metadatos YAML frontmatter"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Notes et essais avec métadonnées YAML frontmatter"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YAML フロントマター付きメモ・記事"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "YAML 프런트매터 메타데이터가 포함된 노트와 글"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "带 YAML Frontmatter 元数据的笔记与长文"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "含 YAML Frontmatter 中繼資料的筆記與文章"
+          }
+        }
+      }
+    },
     "Nothing Imported": {
       "localizations": {
         "en": {
@@ -47985,6 +50147,98 @@
         }
       }
     },
+    "OPML 1.0 / 2.0": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 1.0 / 2.0"
+          }
+        }
+      }
+    },
+    "OPML Subscriptions": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML Subscriptions"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Suscripciones OPML"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abonnements OPML"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 購読リスト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 구독 목록"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 订阅源"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "OPML 訂閱源"
+          }
+        }
+      }
+    },
     "Off": {
       "localizations": {
         "en": {
@@ -48349,6 +50603,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "較早儲存"
+          }
+        }
+      }
+    },
+    "Omnivore": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Omnivore"
           }
         }
       }
@@ -49917,6 +52217,52 @@
         }
       }
     },
+    "Original layout and on-device text extraction": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Original layout and on-device text extraction"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Diseño original y extracción de texto en el dispositivo"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mise en page d’origine et extraction de texte sur l’appareil"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元のレイアウト表示と端末内テキスト抽出"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원본 레이아웃 보기 및 기기 내 텍스트 추출"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原版排版阅读与端侧正文提取"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原版版面閱讀與本機內文擷取"
+          }
+        }
+      }
+    },
     "Original link unavailable": {
       "localizations": {
         "en": {
@@ -50235,6 +52581,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "討論概覽"
+          }
+        }
+      }
+    },
+    "PDF Document": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF Document"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Documento PDF"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Document PDF"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF ドキュメント"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 문서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 文档"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 文件"
+          }
+        }
+      }
+    },
+    "PDF Documents": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF Documents"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Documentos PDF"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Documents PDF"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF ドキュメント"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 문서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 文档"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PDF 文件"
           }
         }
       }
@@ -51527,6 +53965,52 @@
         }
       }
     },
+    "Pinboard": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pinboard"
+          }
+        }
+      }
+    },
     "PingFang": {
       "localizations": {
         "en": {
@@ -51711,6 +54195,52 @@
         }
       }
     },
+    "Plain Text": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plain Text"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texto sin formato"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Texte brut"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレーンテキスト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일반 텍스트"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纯文本"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "純文字"
+          }
+        }
+      }
+    },
     "Plain UTF-8 Markdown synced to your private cloud memory.": {
       "localizations": {
         "en": {
@@ -51753,6 +54283,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "純 UTF-8 Markdown，自動同步至你的私人雲端記憶。"
+          }
+        }
+      }
+    },
+    "Plain-text link lists and generic structured exports": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plain-text link lists and generic structured exports"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listas de enlaces en texto plano y exportaciones estructuradas genéricas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listes de liens en texte brut et exports structurés génériques"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "プレーンテキストのリンク一覧と汎用構造化データ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일반 텍스트 링크 목록 및 범용 구조화 내보내기 파일"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "纯文本链接列表与通用结构化导出文件"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "純文字連結清單與通用結構化匯出檔案"
           }
         }
       }
@@ -52953,6 +55529,52 @@
         }
       }
     },
+    "Pocket": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pocket"
+          }
+        }
+      }
+    },
     "Podcast": {
       "localizations": {
         "en": {
@@ -53639,6 +56261,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "預覽更新後的 Markdown"
+          }
+        }
+      }
+    },
+    "Preview detected items": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Preview detected items"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Previsualiza los elementos detectados"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prévisualiser les éléments détectés"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "検出された項目をプレビュー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "감지된 항목 미리보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "预览识别结果"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "預覽偵測項目"
           }
         }
       }
@@ -54761,6 +57429,52 @@
         }
       }
     },
+    "RSS & News Readers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS & News Readers"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lectores RSS y de noticias"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lecteurs RSS et d’actualités"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS・ニュースリーダー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 및 뉴스 리더"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 与资讯阅读器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 與資訊閱讀器"
+          }
+        }
+      }
+    },
     "RSS & Newsletter Forwarding": {
       "localizations": {
         "en": {
@@ -54849,6 +57563,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "RSS 與電子報郵件轉寄"
+          }
+        }
+      }
+    },
+    "Raindrop.io": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Raindrop.io"
           }
         }
       }
@@ -55263,6 +58023,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "以原始版面閱讀 PDF。"
+          }
+        }
+      }
+    },
+    "Read-It-Later Apps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Read-It-Later Apps"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apps para leer después"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applications de lecture différée"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あとで読むアプリ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "나중에 읽기 앱"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍后阅读应用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "稍後閱讀 App"
           }
         }
       }
@@ -56785,6 +59591,52 @@
         }
       }
     },
+    "Readwise Highlights": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Highlights"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subrayados de Readwise"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Surlignements Readwise"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise ハイライト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise 하이라이트"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise 高亮"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise 劃線"
+          }
+        }
+      }
+    },
     "Readwise Not Connected": {
       "localizations": {
         "en": {
@@ -56827,6 +59679,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "尚未連結 Readwise"
+          }
+        }
+      }
+    },
+    "Readwise Reader": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise Reader"
           }
         }
       }
@@ -57011,6 +59909,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "Readwise 同步失敗。"
+          }
+        }
+      }
+    },
+    "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, and more": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, and more"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter y más"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, etc."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter など"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter 등"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter 等"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Readwise、Pocket、Instapaper、Omnivore、Cubox、Matter 等"
           }
         }
       }
@@ -61169,6 +64113,98 @@
         }
       }
     },
+    "Saved articles, highlights, notes, and tags": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved articles, highlights, notes, and tags"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Artículos guardados, subrayados, notas y etiquetas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Articles enregistrés, surlignements, notes et tags"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済み記事、ハイライト、メモ、タグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장된 아티클, 하이라이트, 메모 및 태그"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏文章、高亮、笔记与标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏文章、劃線、筆記與標籤"
+          }
+        }
+      }
+    },
+    "Saved articles, tags, locations, and notes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saved articles, tags, locations, and notes"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Artículos guardados, etiquetas, ubicaciones y notas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Articles enregistrés, tags, emplacements et notes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保存済み記事、タグ、場所、メモ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "저장된 아티클, 태그, 위치 및 메모"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏文章、标签、分类位置与笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "收藏文章、標籤、分類位置與筆記"
+          }
+        }
+      }
+    },
     "Saved items from %@": {
       "localizations": {
         "en": {
@@ -61993,6 +65029,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "搜尋追蹤中"
+          }
+        }
+      }
+    },
+    "Search apps or formats": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search apps or formats"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Buscar apps o formatos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rechercher une app ou un format"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "アプリや形式を検索"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "앱 또는 형식 검색"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜索应用或格式"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "搜尋 App 或格式"
           }
         }
       }
@@ -69725,6 +72807,52 @@
         }
       }
     },
+    "Subscribed to %lld feeds (%lld duplicates skipped).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subscribed to %lld feeds (%lld duplicates skipped)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Te suscribiste a %lld feeds (%lld duplicados omitidos)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abonné à %lld flux (%lld doublons ignorés)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld 件のフィードを購読しました（重複 %lld 件をスキップ）。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "피드 %lld개를 구독했습니다(중복 %lld건 건너뜀)."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已订阅 %lld 个订阅源（跳过 %lld 个重复项）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已訂閱 %lld 個訂閱源（略過 %lld 個重複項目）。"
+          }
+        }
+      }
+    },
     "Subscribed to %lld feeds.": {
       "localizations": {
         "en": {
@@ -70701,6 +73829,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "摘要"
+          }
+        }
+      }
+    },
+    "Supported Apps": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supported Apps"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apps compatibles"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applications prises en charge"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応アプリ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원 앱"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持的应用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援的 App"
+          }
+        }
+      }
+    },
+    "Supported Apps (16+)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supported Apps (16+)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apps compatibles (16+)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Applications prises en charge (16+)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応アプリ (16+)"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원 앱 (16+)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持的应用 (16+)"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援的 App (16+)"
           }
         }
       }
@@ -72183,6 +75403,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "你為已儲存項目新增的標籤會顯示於此。"
+          }
+        }
+      }
+    },
+    "Tags, archived state, notes, highlights, PDFs, EPUBs, and OPML subscriptions are preserved cleanly in your Queue, Archive, Notebook, and Feeds.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags, archived state, notes, highlights, PDFs, EPUBs, and OPML subscriptions are preserved cleanly in your Queue, Archive, Notebook, and Feeds."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las etiquetas, el estado archivado, las notas, los subrayados, los PDF, los EPUB y las suscripciones OPML se conservan intactos en tu Cola, Archivo, Cuaderno y Feeds."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les tags, l’état archivé, les notes, les surlignements, les PDF, les EPUB et les abonnements OPML sont conservés proprement dans votre File, vos Archives, votre Carnet et vos Flux."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タグ、アーカイブ状態、メモ、ハイライト、PDF、EPUB、OPML 購読は、キュー・アーカイブ・ノートブック・フィードにそのまま保持されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "태그, 보관 상태, 메모, 하이라이트, PDF, EPUB 및 OPML 구독이 대기열, 보관함, 노트북 및 피드에 깔끔하게 보존됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标签、归档状态、笔记、高亮、PDF、EPUB 和 OPML 订阅源将完整保留在你的队列、归档、笔记本和订阅中。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標籤、封存狀態、筆記、劃線、PDF、EPUB 與 OPML 訂閱源將完整保留在你的待讀佇列、封存、筆記本與訂閱中。"
+          }
+        }
+      }
+    },
+    "Tags, archived status, notes, and highlights are preserved during import.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tags, archived status, notes, and highlights are preserved during import."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las etiquetas, el estado archivado, las notas y los subrayados se conservan durante la importación."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les tags, l’état archivé, les notes et les surlignements sont conservés lors de l’importation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "読み込み時にタグ・アーカイブ状態・メモ・ハイライトが保持されます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "가져오기 중 태그, 보관 상태, 메모 및 하이라이트가 그대로 유지됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导入时会完整保留标签、归档状态、笔记和高亮。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "匯入時會完整保留標籤、封存狀態、筆記與劃線。"
           }
         }
       }
@@ -78665,6 +81977,98 @@
         }
       }
     },
+    "URL List": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL List"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lista de URL"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Liste d’URL"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL リスト"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL 목록"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接列表"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連結清單"
+          }
+        }
+      }
+    },
+    "URL Lists, JSON & CSV": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL Lists, JSON & CSV"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listas de URL, JSON y CSV"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listes d’URL, JSON et CSV"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL リスト・JSON・CSV"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "URL 목록, JSON 및 CSV"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "链接列表、JSON 与 CSV"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連結清單、JSON 與 CSV"
+          }
+        }
+      }
+    },
     "Unable to Follow Feed": {
       "localizations": {
         "en": {
@@ -80873,6 +84277,52 @@
         }
       }
     },
+    "Unread queue, archive, and tags": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unread queue, archive, and tags"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cola sin leer, archivo y etiquetas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "File non lue, archives et tags"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未読キュー、アーカイブ、タグ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "읽지 않은 대기열, 보관함 및 태그"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未读列表、已归档文章与标签"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "未讀清單、已封存文章與標籤"
+          }
+        }
+      }
+    },
     "Unresolved location": {
       "localizations": {
         "en": {
@@ -81007,6 +84457,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "不支援的檔案格式（%@）。請選擇 Kindle My Clippings.txt、CSV、HTML、OPML、JSON、PDF、EPUB、TXT 或 Markdown 檔案。"
+          }
+        }
+      }
+    },
+    "Unsupported file format (%@). Choose a ZIP bundle, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unsupported file format (%@). Choose a ZIP bundle, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formato de archivo no compatible (%@). Elige un paquete ZIP, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT o Markdown."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Format de fichier non pris en charge (%@). Choisissez une archive ZIP, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT ou Markdown."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "対応していないファイル形式（%@）です。ZIP アーカイブ、Kindle My Clippings.txt、CSV、HTML、OPML、JSON、PDF、EPUB、TXT、または Markdown ファイルを選択してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "지원되지 않는 파일 형식(%@)입니다. ZIP 묶음, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT 또는 Markdown 파일을 선택하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支持的文件格式（%@）。请选择 ZIP 压缩包、Kindle My Clippings.txt、CSV、HTML、OPML、JSON、PDF、EPUB、TXT 或 Markdown 文件。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不支援的檔案格式（%@）。請選擇 ZIP 壓縮檔、Kindle My Clippings.txt、CSV、HTML、OPML、JSON、PDF、EPUB、TXT 或 Markdown 檔案。"
           }
         }
       }
@@ -82939,6 +86435,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "語音：%@"
+          }
+        }
+      }
+    },
+    "Wallabag": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wallabag"
           }
         }
       }
@@ -87747,6 +91289,144 @@
           "stringUnit": {
             "state": "translated",
             "value": "你已全部讀完"
+          }
+        }
+      }
+    },
+    "ZIP": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP"
+          }
+        }
+      }
+    },
+    "ZIP Archive": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP Archive"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archivo ZIP"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archive ZIP"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP アーカイブ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 압축 파일"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 压缩包"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 壓縮檔"
+          }
+        }
+      }
+    },
+    "ZIP Export Bundles": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP Export Bundles"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Paquetes de exportación ZIP"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Archives ZIP d’export"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP エクスポートアーカイブ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 내보내기 묶음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 导出包"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ZIP 匯出封存檔"
           }
         }
       }
