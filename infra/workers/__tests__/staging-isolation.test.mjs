@@ -268,13 +268,11 @@ test("staging worker scheduled() is a guaranteed no-op and /health reports stagi
 
   await worker.scheduled({ cron: "*/15 * * * *", scheduledTime: Date.parse("2026-12-19T05:00:00Z") }, env, {
     waitUntil() {},
-    passThroughOnException() {},
   });
   assert.equal(rssSendCalls, 0, "Staging scheduled() must never enqueue RSS/Discover scraping jobs");
 
   const healthRes = await worker.fetch(new Request("https://readerpod-staging.orvilo-preview.workers.dev/health"), env, {
     waitUntil() {},
-    passThroughOnException() {},
   });
   assert.equal(healthRes.status, 200);
   const body = await healthRes.json();
