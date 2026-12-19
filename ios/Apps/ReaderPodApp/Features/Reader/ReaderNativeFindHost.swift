@@ -103,7 +103,6 @@ public final class ReaderDocumentFindController {
             displayMode: displayMode,
             translatedTextForBlock: { block in
                 LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
-                    ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
             }
         )
         updateSnapshot(nextSnapshot)

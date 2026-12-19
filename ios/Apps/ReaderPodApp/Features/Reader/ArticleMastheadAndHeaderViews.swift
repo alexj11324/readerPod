@@ -606,7 +606,7 @@ struct ArticleReaderHeaderView: View {
                     for: item.articleID,
                     originalTitle: item.title,
                     targetLanguage: targetLanguage
-                ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
+                ) ?? item.title
 
                 let articleTitle = Self.displayTitle(for: item)
                 let primaryTitle = isLoading ? "Article title loading"

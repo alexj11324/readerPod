@@ -117,10 +117,7 @@ struct ReaderContentBlockView: View {
     private var translatedText: String {
         // Keep the visible translation attached to the spoken snapshot until this passage ends.
         if isAudioPlayingBlock, let spoken = audioTickState?.spokenText(on: .translation) { return spoken }
-        if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
-            return live
-        }
-        return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
+        return LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) ?? block.plainText
     }
 
     private var showCenteredAudioPreview: Bool {
@@ -882,7 +879,6 @@ struct ReaderTranslationUnavailableBanner: View {
         let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
         let hasCachedTranslations = displayBlocks.contains { block in
             LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
         }
         let isUnavailable = !isTranslating && !hasCachedTranslations
             && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)

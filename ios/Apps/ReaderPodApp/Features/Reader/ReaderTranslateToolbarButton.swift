@@ -141,7 +141,6 @@ public enum ReaderTranslationPolicy {
         guard !translatableBlocks.isEmpty else { return false }
         let allBlocksCached = translatableBlocks.allSatisfy { block in
             cache.committedTranslatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
         }
         guard allBlocksCached else { return false }
 
@@ -150,9 +149,9 @@ public enum ReaderTranslationPolicy {
         return cache.translatedTitle(
             for: articleID,
             originalTitle: trimmedTitle,
-            targetLanguage: targetLanguage
+            targetLanguage: targetLanguage,
+            includeStreaming: false
         ) != nil
-            || ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) != trimmedTitle
     }
 
     public static func initialDisplayMode(
