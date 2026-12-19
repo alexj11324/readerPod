@@ -66,3 +66,7 @@ placeholder cards use the same row planner. For Feeds, Queue and a typed Search,
 that an empty library during a known sync shows placeholder rows, and a loaded or
 cached library is not replaced by them. Refresh completion must end the skeleton;
 the existing empty, retry and cached states are still distinct.
+
+### Returning account launch (#666)
+
+With a still-active Clerk session, complete onboarding online and relaunch with a slow or unavailable onboarding endpoint. The previously confirmed account enters without an account-sync loading screen; a successful background lookup still replaces that confirmation. An explicit authorization rejection drops the confirmation and offers Retry or Sign Out. Use a different account, session, or service endpoint and verify it cannot inherit the confirmation; a signed-out launch still shows sign-in.

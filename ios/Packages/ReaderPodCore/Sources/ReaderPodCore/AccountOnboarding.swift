@@ -3,7 +3,7 @@ import Foundation
 /// Account onboarding is a cloud preference, independent of billing and installation.
 public struct AccountOnboarding<Account: Equatable & Sendable>: Sendable {
     public enum Route: Equatable, Sendable {
-        case signedOut, checking, required, completed, offlineCompleted, saving, lookupUnavailable, saveUnavailable
+        case signedOut, checking, required, completed, cachedCompleted, saving, lookupUnavailable, saveUnavailable
     }
 
     public private(set) var owner: Account?
@@ -15,10 +15,10 @@ public struct AccountOnboarding<Account: Equatable & Sendable>: Sendable {
         return liveOwner == owner ? state : .checking
     }
 
-    public mutating func select(_ account: Account?) {
+    public mutating func select(_ account: Account?, cachedCompletion: Bool = false) {
         guard owner != account else { return }
         owner = account
-        state = account == nil ? .signedOut : .checking
+        state = account == nil ? .signedOut : (cachedCompletion ? .cachedCompleted : .checking)
     }
 
     public mutating func begin(for account: Account, completing: Bool) -> Bool {
@@ -27,18 +27,16 @@ public struct AccountOnboarding<Account: Equatable & Sendable>: Sendable {
             guard state == .required || state == .saveUnavailable else { return false }
             state = .saving
         } else {
-            guard state == .checking || state == .lookupUnavailable || state == .offlineCompleted else { return false }
-            if state != .offlineCompleted { state = .checking }
+            guard state == .checking || state == .lookupUnavailable || state == .cachedCompleted else { return false }
+            if state != .cachedCompleted { state = .checking }
         }
         return true
     }
 
-    public mutating func receive(required: Bool?, for account: Account, completing: Bool, offlineReceipt: Bool = false) {
-        guard owner == account, completing ? state == .saving : (state == .checking || state == .offlineCompleted) else { return }
-        if required == nil, !completing, offlineReceipt {
-            state = .offlineCompleted
-            return
-        }
+    public mutating func receive(required: Bool?, for account: Account, completing: Bool, authorizationRejected: Bool = false) {
+        guard owner == account, completing ? state == .saving : (state == .checking || state == .cachedCompleted) else { return }
+        // A transient refresh failure cannot undo an already-confirmed preference.
+        if required == nil, state == .cachedCompleted, !authorizationRejected { return }
         switch required {
         case false: state = .completed
         case true where !completing: state = .required
@@ -48,7 +46,7 @@ public struct AccountOnboarding<Account: Equatable & Sendable>: Sendable {
 }
 
 
-/// A previous cloud completion is only useful for offline reading in the same still-valid session.
+/// A previous cloud completion may open the app while the same still-valid session refreshes it.
 /// This is neither a login token nor a billing entitlement.
 public struct CloudOnboardingCompletion: Sendable {
     private static let key = "readerpod.lastCloudOnboardingCompletion.v1"
