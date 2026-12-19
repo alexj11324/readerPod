@@ -1096,18 +1096,10 @@ public struct ProPaywallView: View {
             isSyncingOfferCode = true
             defer { isSyncingOfferCode = false }
 
-            guard let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account),
+            guard let resolvedTier = await LiveServicesManager.refreshSubscriptionTierAfterOfferCodeRedemption(for: account, since: offerCodeSheetOpenedAt),
                   resolvedTier.isPaid else { return }
 
-            let didActivateOrUpgrade = resolvedTier > currentPaidTier
-            let didRedeemSameTierCode: Bool
-            if didActivateOrUpgrade {
-                didRedeemSameTierCode = false
-            } else {
-                didRedeemSameTierCode = await LiveServicesManager.hasVerifiedOfferCodeTransaction(since: offerCodeSheetOpenedAt)
-            }
-            guard LiveServicesManager.productReadLease == account,
-                  didActivateOrUpgrade || didRedeemSameTierCode else { return }
+            guard LiveServicesManager.productReadLease == account else { return }
 
             pendingRetryAction = nil
             LiveServicesManager.track(

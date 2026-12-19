@@ -282,7 +282,7 @@ for path in swift_files:
         if re.search(r"ForEach\([^)]*\.indices\s*,\s*id:\s*\\\.self", line):
             emit("NO_FOREACH_INDICES", path, i + 1, f"Avoid ForEach(.indices, id: \\.self): {s}")
 
-# R28: RevenueCat Billing Security Gates (Reinstall Sync + Fail-Closed Trial Eligibility + Restore + Live Stream)
+# R28: RevenueCat Billing Security Gates (Account-bound reinstall recovery + Fail-Closed Trial Eligibility + Restore + Live Stream)
 paywall_path = os.path.join(app_dir, "SharedUI", "ProPaywallView.swift")
 if os.path.exists(paywall_path):
     ptxt = open(paywall_path, encoding="utf-8").read()
@@ -300,8 +300,8 @@ if os.path.exists(promo_popup_path):
 services_path = os.path.join(app_dir, "Services", "LiveServicesManager.swift")
 if os.path.exists(services_path):
     stxt = open(services_path, encoding="utf-8").read()
-    if "Transaction.currentEntitlements" not in stxt or "syncPurchases" not in stxt:
-        emit("REQUIRE_REVENUECAT_REINSTALL_SYNC", services_path, 1, "LiveServicesManager must check StoreKit 2 Transaction.currentEntitlements and call syncPurchases() to prevent reinstall paywall bug")
+    if "Purchases.shared.customerInfo(" not in stxt or "Purchases.shared.restorePurchases()" not in stxt:
+        emit("REQUIRE_REVENUECAT_REINSTALL_SYNC", services_path, 1, "Read RevenueCat CustomerInfo for the identified user and preserve explicit purchase restoration after reinstall")
     if "customerInfoStream" not in stxt:
         emit("REQUIRE_LIVE_ENTITLEMENT_STREAM", services_path, 1, "LiveServicesManager must observe Purchases.shared.customerInfoStream for Ask-to-Buy/renewal/refund updates")
 
