@@ -60,44 +60,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
-    // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
+    // MARK: - Page 1: Save Link (invalid input stays editable; valid URL enters Queue)
 
     @MainActor
-    func testPage01_SaveLink_InvalidAlert_And_RealURL() throws {
-        app.launchArguments = ["--acceptance-screen", "save_link"]
+    func testPage01_SaveLink_InlineValidation_And_RealURL() throws {
+        app.launchArguments = ["--acceptance-screen", "queue_share_setup", "--empty-queue"]
         app.launch()
+        app.buttons["Enter or paste a link"].tap()
+        let field = app.textFields["queue.saveLink.url"]
+        let submit = app.buttons["queue.saveLink.submit"]
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+        field.tap()
+        field.typeText("https://")
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["queue.saveLink.error"].waitForExistence(timeout: 4))
+        XCTAssertEqual(field.value as? String, "https://")
 
-        let saveAlert = app.alerts["Save a link to your Queue"]
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 8), "Native Save Link alert should appear")
-
-        let urlField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(urlField.waitForExistence(timeout: 5), "Save Link URL field should appear")
-        urlField.tap()
-        urlField.typeText("not-a-url")
-        saveAlert.buttons["Save Link"].tap()
-
-        let invalidAlert = app.alerts["Invalid Link"]
-        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 6), "Invalid URL should trigger native 'Invalid Link' alert")
-        snap("p01_invalid_alert")
-        let dismissInvalidBtn = invalidAlert.buttons["Edit Link"].exists
-            ? invalidAlert.buttons["Edit Link"]
-            : invalidAlert.buttons["OK"]
-        dismissInvalidBtn.tap()
-        waitForElementToDisappear(invalidAlert, timeout: 4)
-
-        // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 5), "Save Link alert should reopen after dismissing Invalid Link")
-        let retryField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(retryField.waitForExistence(timeout: 4), "Save Link URL field should reappear")
-        retryField.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-        let existingLength = (retryField.value as? String)?.count ?? 15
-        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: max(15, existingLength + 5)))
-        retryField.typeText("https://paulgraham.com/read.html")
-        snap("p01_valid_url_typed")
-
-        saveAlert.buttons["Save Link"].tap()
-        waitForElementToDisappear(saveAlert, timeout: 6)
-        snap("p01_after_save")
+        field.tap()
+        field.typeText("example.org/readerpod-save")
+        XCTAssertFalse(app.staticTexts["queue.saveLink.error"].exists)
+        snap("05_candidate_entry_typed")
+        submit.tap()
+        XCTAssertEqual(waitForElementToDisappear(field), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.waitForExistence(timeout: 6))
     }
 
     // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
@@ -132,6 +118,84 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
                 app.swipeDown()
             }
         }
+    }
+
+    @MainActor
+    func testQueueShowsDismissibleSafariSavingHintWithoutShareAction() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        let hint = app.descendants(matching: .any)["queue.incomingSave.hint"].firstMatch
+        XCTAssertTrue(hint.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["queue.shareSetup.open"].exists)
+        XCTAssertFalse(app.buttons["queue.shareSetup.nativeSheet"].exists)
+        XCTAssertTrue(hint.label.contains("In Safari, tap Share, then choose ReaderPod."))
+        XCTAssertFalse(app.buttons["queue.incomingSave.hint"].exists)
+        let dismiss = app.buttons["queue.incomingSave.dismiss"]
+        XCTAssertGreaterThanOrEqual(dismiss.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(dismiss.frame.height, 44)
+        snap("01_candidate_queue")
+
+        let guide = app.buttons["queue.saveGuide.open"]
+        XCTAssertTrue(guide.isHittable)
+        guide.tap()
+        let guideBar = app.navigationBars["Save from Safari"]
+        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["queue.saveGuide.destination"].firstMatch.exists)
+        XCTAssertTrue(app.staticTexts["queue.saveGuide.note"].exists)
+        XCTAssertFalse(app.buttons["Copy"].exists, "The pictured iOS actions are not controls")
+        XCTAssertFalse(app.buttons["View More"].exists)
+        snap("05_candidate_safari_guide")
+        guideBar.buttons.firstMatch.tap()
+        XCTAssertEqual(waitForElementToDisappear(guideBar), .completed)
+
+        dismiss.tap()
+        XCTAssertEqual(waitForElementToDisappear(hint), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.exists)
+        snap("02_candidate_dismissed")
+
+        let overflow = app.buttons["More actions, sort, and filters"]
+        XCTAssertTrue(overflow.isHittable)
+        overflow.tap()
+        let help = app.buttons["How to save from Safari"].firstMatch
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        help.tap()
+        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testQueueEmptyExplainsIncomingSaveAndOffersRealPaste() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup", "--empty-queue",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["No saved articles yet"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["In Safari, tap Share, then choose ReaderPod."].exists)
+        XCTAssertFalse(app.buttons["queue.incomingSave.dismiss"].exists)
+        XCTAssertTrue(app.buttons["queue.saveGuide.open"].exists)
+        snap("03_candidate_empty")
+
+        app.buttons["Enter or paste a link"].tap()
+        let input = app.textFields["queue.saveLink.url"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(input.isHittable)
+        let keyboard = app.keyboards.firstMatch
+        let cancel = app.buttons["queue.saveLink.cancel"]
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Web address"].exists)
+        XCTAssertTrue(cancel.isHittable)
+        XCTAssertLessThan(cancel.frame.maxY, keyboard.frame.minY)
+        snap("04_candidate_manual_entry")
+        cancel.tap()
+        XCTAssertEqual(waitForElementToDisappear(input), .completed)
+        try app.performAccessibilityAudit(for: .textClipped)
     }
 
     // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
@@ -191,26 +255,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
     @MainActor
     func testPage05_Search_RealQuery() throws {
-        app.launchArguments = ["--acceptance-screen", "search"]
+        // Populate the QA library explicitly; offline, empty installs must not invent results.
+        app.launchArguments = ["--marketing-mode", "--acceptance-screen", "search"]
         app.launch()
 
-        let dock = app.buttons["readerpod.search.navigation"].firstMatch
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let field = isPhone ? app.textFields["readerpod.search.field"].firstMatch : app.searchFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 8), "Search must be visible without a reveal gesture")
-        if isPhone {
-            XCTAssertTrue(dock.exists, "The layout includes a context button beside the search field")
-            XCTAssertTrue(app.staticTexts["Content Types"].exists)
-            XCTAssertTrue(app.buttons["Recents"].exists || app.staticTexts["Recents"].exists)
-            XCTAssertGreaterThan(field.frame.midY, app.windows.firstMatch.frame.midY)
-            XCTAssertEqual(field.frame.midY, dock.frame.midY, accuracy: 8)
-            snap("p05_figma_search_home")
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8), "Native search must appear without a reveal gesture")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let titles = ["All Library", "Favorites", "Highlights", "Archive"]
+            let rows = titles.map { app.buttons[$0].firstMatch }
+            XCTAssertTrue(rows.allSatisfy { $0.exists })
+            XCTAssertLessThan(field.frame.maxY, rows[0].frame.minY)
+            for (above, below) in zip(rows, rows.dropFirst()) {
+                XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY + 1)
+                XCTAssertEqual(above.frame.minX, below.frame.minX, accuracy: 1)
+            }
+            XCTAssertTrue(app.buttons["search.sources"].exists)
+            XCTAssertTrue(app.tabBars.buttons["Search"].exists)
+            snap("p05_native_search_directory")
         }
         field.tap()
-        field.typeText("river")
+        field.typeText("Why Books")
 
-        let riverMatch = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch
-        XCTAssertTrue(riverMatch.waitForExistence(timeout: 6), "Search should return matching 'river' article")
+        let match = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Why Books Don't Work")).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 6), "A saved article should match its actual title")
         snap("p05_search_results")
     }
 

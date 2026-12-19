@@ -141,6 +141,8 @@ public struct SourceFaviconView: View {
         ("youtube.com", "BrandYouTube"),
         ("youtu.be", "BrandYouTube"),
         ("nytimes.com", "BrandNYT"),
+        ("bbc.com", "BrandBBC"),
+        ("bbc.co.uk", "BrandBBC"),
         ("podcasts.apple.com", "BrandPodcasts"),
         ("wordpress.com", "BrandWordPress"),
         ("wsj.com", "BrandWSJ"),
@@ -966,7 +968,7 @@ public enum EditorialBrandColorExtractor {
         _ = cacheLock.withLock { $0.removeValue(forKey: domain) }
     }
 
-    private static func faviconURL(for cleanDomain: String) -> URL? {
+    static func faviconURL(for cleanDomain: String) -> URL? {
         guard !cleanDomain.isEmpty,
               let encoded = cleanDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return nil

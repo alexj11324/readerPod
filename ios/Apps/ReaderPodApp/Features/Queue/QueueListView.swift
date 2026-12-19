@@ -4,11 +4,12 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Reading queue (Figma 02A, 02B, and 02C):
-/// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
-/// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
-/// Tags half-sheet, Import a library sheet, Phone save modal,
-/// and Bulk Select mode.
+// The Share menu's app row uses the containing app name (including a side-by-side Dev build).
+private let queueShareDestinationName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+    ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+    ?? "ReaderPod"
+
+/// A reading list with native URL import. Incoming Share Extension saves originate in the source app.
 public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -30,6 +31,7 @@ public struct QueueListView: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSegment: QueueSegment = .unread
     @State private var isShowingArchive: Bool = false
+    @State private var isShowingSaveGuide: Bool = false
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
@@ -37,7 +39,6 @@ public struct QueueListView: View {
         case tags
         case editTags(LibraryItemViewModel)
         case importLibrary
-        case phoneSetup
 
         var id: String {
             switch self {
@@ -47,8 +48,6 @@ public struct QueueListView: View {
                 return "editTags-\(item.id)"
             case .importLibrary:
                 return "importLibrary"
-            case .phoneSetup:
-                return "phoneSetup"
             }
         }
     }
@@ -105,6 +104,10 @@ public struct QueueListView: View {
         }
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
+        }
+        .navigationDestination(isPresented: $isShowingSaveGuide) {
+            QueueSafariSaveGuide()
+                .toolbarVisibility(.hidden, for: .tabBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
@@ -187,10 +190,10 @@ public struct QueueListView: View {
                         showSortOptions: true,
                         showReadStatusFilters: false,
                         canSelectItems: !items.isEmpty,
-                        onOpenFromPhone: { activeSheet = .phoneSetup },
                         onOpenTags: { activeSheet = .tags },
                         onOpenImport: { activeSheet = .importLibrary },
                         onOpenArchive: { isShowingArchive = true },
+                        onOpenSaveGuide: { isShowingSaveGuide = true },
                         onStartSelect: { editMode = .active }
                     )
                 }
@@ -234,15 +237,6 @@ public struct QueueListView: View {
                 ImportLibrarySheet(store: store)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-            case .phoneSetup:
-                SetUpLinkSavingSheet(
-                    onCompleted: {
-                        store.hasEnabledSaveFromPhone = true
-                        activeSheet = nil
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
             }
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
@@ -288,12 +282,22 @@ public struct QueueListView: View {
         return selectedSegment.localizedLabel
     }
 
+    private var canShowIncomingSaveTip: Bool {
+        !isBulkSelecting && selectedSegment == .unread && !hasActiveChips
+            && !store.isLoadingEmptyLibrary
+            && !store.isGetStartedDismissed && !store.hasEnabledSaveFromPhone
+            && !store.items.contains { $0.savedVia == .shareExtension }
+    }
+
     private var emptyStateTitle: String {
         if store.queueFilter.isActive {
             return String(localized: "No items match your filters")
         }
         switch selectedSegment {
-        case .unread: return String(localized: "You're all caught up")
+        case .unread:
+            return store.items.contains { $0.state == .queue }
+                ? String(localized: "You’re all caught up")
+                : String(localized: "No saved articles yet")
         case .read: return String(localized: "No read articles yet")
         }
     }
@@ -311,19 +315,15 @@ public struct QueueListView: View {
                     .selectionDisabled(true)
             }
 
-            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
-                GetStartedChecklistCard(
-                    phoneCompleted: store.hasEnabledSaveFromPhone,
-                    onEnablePhone: { activeSheet = .phoneSetup },
-                    onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            store.isGetStartedDismissed = true
-                        }
+            if !items.isEmpty && canShowIncomingSaveTip {
+                QueueIncomingSaveTip(onShowGuide: { isShowingSaveGuide = true }) {
+                    withAnimation {
+                        store.isGetStartedDismissed = true
                     }
-                )
+                }
                 .listRowBackground(surfaceBackground)
                 .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 10, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
                 .selectionDisabled(true)
             }
 
@@ -339,7 +339,17 @@ public struct QueueListView: View {
                 VStack(spacing: 12) {
                     Text(emptyStateTitle)
                         .font(.headline)
-                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(.primary)
+                        .accessibilityAddTraits(.isHeader)
+                    if canShowIncomingSaveTip {
+                        QueueIncomingSaveInstruction()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                    }
                     if store.queueFilter.isActive {
                         Button("Clear Filters") {
                             store.queueFilter.reset()
@@ -349,7 +359,9 @@ public struct QueueListView: View {
                         Button {
                             store.isPresentingSaveLinkSheet = true
                         } label: {
-                            Text("Save a Link")
+                            Text("Enter or paste a link")
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBackground))
                                 .padding(.horizontal, 22)
@@ -358,6 +370,9 @@ public struct QueueListView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        if canShowIncomingSaveTip {
+                            QueueSaveGuideLink { isShowingSaveGuide = true }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -610,90 +625,119 @@ public struct QueueListView: View {
     }
 }
 
-// MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
+// MARK: - Incoming saves
 
-struct GetStartedChecklistCard: View {
-    let phoneCompleted: Bool
-    let onEnablePhone: () -> Void
+private struct QueueIncomingSaveInstruction: View {
+    var body: some View {
+        Text("In Safari, tap \(Image(systemName: "square.and.arrow.up")) Share, then choose \(queueShareDestinationName).")
+            .accessibilityLabel("In Safari, tap Share, then choose \(queueShareDestinationName).")
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+    }
+}
+
+private struct QueueIncomingSaveTip: View {
+    let onShowGuide: () -> Void
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Get Started")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Save from other apps")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    QueueIncomingSaveInstruction()
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("queue.incomingSave.hint")
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44, alignment: .trailing)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Get Started card")
+                .accessibilityLabel("Dismiss save tip")
+                .accessibilityIdentifier("queue.incomingSave.dismiss")
             }
-
-            checklistRow(
-                icon: "iphone",
-                iconBackground: Color(red: 0.24, green: 0.72, blue: 0.36),
-                title: "Save from your phone",
-                isCompleted: phoneCompleted,
-                action: onEnablePhone
-            )
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-        )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.04), radius: 8, y: 2)
-    }
-
-    private func checklistRow(
-        icon: String,
-        iconBackground: Color,
-        title: LocalizedStringKey,
-        isCompleted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(iconBackground)
-                    .frame(width: 28, height: 28)
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            if isCompleted {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            } else {
-                Button("Set Up", action: action)
-                    .font(.footnote.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    .tint(.blue)
-                    .frame(minHeight: 44)
-            }
+            QueueSaveGuideLink(action: onShowGuide)
+            Divider()
         }
     }
 }
 
+private struct QueueSaveGuideLink: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("See how")
+                .font(.subheadline.weight(.semibold))
+                .underline()
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.primary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("See how to save from Safari")
+        .accessibilityIdentifier("queue.saveGuide.open")
+    }
+}
+
+private struct QueueSafariSaveGuide: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    Text("Save a page to your Queue")
+                        .font(.title2.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("On the page you want to save in Safari, tap Share.")
+                    Label {
+                        Text("Choose \(queueShareDestinationName) in the row of apps.")
+                    } icon: {
+                        Image("BrandAppIcon")
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: DesignTokens.Spacing.xxl, height: DesignTokens.Spacing.xxl)
+                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
+                            .accessibilityHidden(true)
+                    }
+                    .accessibilityIdentifier("queue.saveGuide.destination")
+                }
+                .font(.body)
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("iOS Share sheet example")
+                        .font(.subheadline.weight(.semibold))
+                        .accessibilityAddTraits(.isHeader)
+                    Text("Screenshot only. Your apps may be in a different order.")
+                        .font(.subheadline)
+                        .accessibilityIdentifier("queue.saveGuide.note")
+                    Image("QueueSafariShareExample")
+                        .resizable()
+                        .scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg))
+                        .padding(.top, DesignTokens.Spacing.xs)
+                        .accessibilityHidden(true)
+                        .allowsHitTesting(false)
+                }
+                Text("Don’t see \(queueShareDestinationName)? Swipe the row of apps, then tap More at the end of that row.")
+                    .font(.subheadline)
+            }
+            .foregroundStyle(.primary)
+            .frame(maxWidth: 480, alignment: .leading)
+            .padding(DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity)
+        }
+        .navigationTitle("Save from Safari")
+        .navigationBarTitleDisplayMode(.inline)
+        .accessibilityIdentifier("queue.saveGuide")
+    }
+}
