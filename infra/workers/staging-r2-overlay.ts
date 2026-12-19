@@ -16,12 +16,18 @@ const PUBLIC_ZONE_A_EXACT_KEYS = new Set<string>([
   "discover/source-state/v1.json",
   "discover/rss-only/v1.json",
   "discover/policy/v1/operating-policy.json",
+  "feeds/rsshub-routes-popular/v1.json",
 ]);
 
 const PUBLIC_ZONE_A_PREFIXES: readonly string[] = [
   "discover/publication/v1/",
   "cache/discover-public/v1/",
+  "cache/extract/v6/",
+  "cache/url-resolve/v1/",
+  "cache/classify/v1/",
   "cache/voice-previews/v1/",
+  "feeds/apple-podcasts-top/v1/",
+  "feeds/rsshub-cache/v1/",
   "authors/",
   "publishers/by-domain/",
   "publishers/assets/",

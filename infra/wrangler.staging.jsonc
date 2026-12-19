@@ -25,7 +25,7 @@
     "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
     "DISCOVER_PUBLIC_READING": "true",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "false",
-    "DISCOVER_AUTOMATIC_READING": "false",
+    "DISCOVER_AUTOMATIC_READING": "true",
     "DISCOVER_DAILY_AUTHOR_RSS": "false",
     "DISCOVER_MANUAL_COLLECTION_ENABLED": "false",
     "FIRECRAWL_DAILY_ENABLED": "false",

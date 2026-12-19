@@ -9,6 +9,7 @@ import {
   createStagingReadOnlyOverlayBucket,
   isPublicZoneAReadThroughKey,
 } from "../staging-r2-overlay.ts";
+import { verifiedRevenueCatMembership } from "../revenuecat-membership.ts";
 import worker from "../index.ts";
 
 function stripJsoncComments(raw) {
@@ -114,7 +115,8 @@ test("wrangler.staging.jsonc enforces zero scraping crons, sandbox billing, and 
   assert.equal(cfg.vars.READERPOD_ENVIRONMENT, "staging");
   assert.equal(cfg.vars.STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING, "11y9icfa49xj");
   assert.equal(cfg.vars.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT, "sandbox");
-  assert.equal(cfg.vars.DISCOVER_AUTOMATIC_READING, "false");
+  assert.equal(cfg.vars.DISCOVER_PUBLIC_READING, "true");
+  assert.equal(cfg.vars.DISCOVER_AUTOMATIC_READING, "true");
   assert.equal(cfg.vars.DISCOVER_DAILY_AUTHOR_RSS, "false");
   assert.equal(cfg.vars.DISCOVER_MANUAL_COLLECTION_ENABLED, "false");
   assert.equal(cfg.vars.FIRECRAWL_DAILY_ENABLED, "false");
@@ -281,4 +283,51 @@ test("staging worker scheduled() is a guaranteed no-op and /health reports stagi
   // Production env passes through untouched
   const prodEnv = { CONTENT_BUCKET: makeMemoryR2(), PROD_PUBLIC_CONTENT_BUCKET: makeMemoryR2() };
   assert.equal(applyStagingEnvironmentIsolation(prodEnv), prodEnv);
+});
+
+test("verifiedRevenueCatMembership accepts dev_pro/dev_plus Test Store entitlements ONLY in sandbox", async () => {
+  const testStorePayload = {
+    items: [
+      {
+        environment: "sandbox",
+        gives_access: true,
+        status: "active",
+        product_id: "prodcd510f0b67",
+        current_period_ends_at: Date.parse("2027-12-19T00:00:00Z"),
+        entitlements: {
+          items: [{ lookup_key: "dev_pro" }],
+        },
+      },
+    ],
+    next_page: null,
+  };
+
+  const sandboxMembership = await verifiedRevenueCatMembership(
+    "user_dev_123",
+    "sk_read_only_fixture",
+    "sandbox",
+    async () => new Response(JSON.stringify(testStorePayload), { status: 200 })
+  );
+  assert.equal(sandboxMembership?.tier, "pro");
+  assert.equal(sandboxMembership?.status, "active");
+  assert.equal(sandboxMembership?.product_id, "app.readerpod.ios.dev.pro.annual");
+
+  // Production MUST fail closed against dev_pro / dev_plus even if mislabeled as production
+  const prodMislabelled = {
+    items: [
+      {
+        ...testStorePayload.items[0],
+        environment: "production",
+      },
+    ],
+    next_page: null,
+  };
+  const prodMembership = await verifiedRevenueCatMembership(
+    "user_dev_123",
+    "sk_read_only_fixture",
+    "production",
+    async () => new Response(JSON.stringify(prodMislabelled), { status: 200 })
+  );
+  assert.equal(prodMembership?.tier, "free");
+  assert.equal(prodMembership?.product_id, null);
 });
