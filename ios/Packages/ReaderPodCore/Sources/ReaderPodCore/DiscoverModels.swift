@@ -59,20 +59,32 @@ public struct DiscoverReasonLabel: Codable, Equatable, Hashable, Sendable {
     }
 
     public static var editorialPick: DiscoverReasonLabel {
-        DiscoverReasonLabel(reasonType: .editorialPick, label: "Editorial Pick", isExternalSignal: false)
+        DiscoverReasonLabel(
+            reasonType: .editorialPick,
+            label: String(localized: "Editorial Pick", bundle: .module, comment: "Discover card recommendation reason for editorial picks"),
+            isExternalSignal: false
+        )
     }
 
     public static func externalTrending(source: String? = nil) -> DiscoverReasonLabel {
-        let text = source.map { "External Trending · \($0)" } ?? "External Trending"
+        let text = source.map {
+            String(localized: "External Trending · \($0)", bundle: .module, comment: "Discover card recommendation reason for externally trending content with source")
+        } ?? String(localized: "External Trending", bundle: .module, comment: "Discover card recommendation reason for externally trending content")
         return DiscoverReasonLabel(reasonType: .externalTrending, label: text, isExternalSignal: true)
     }
 
     public static var platformTrending: DiscoverReasonLabel {
-        DiscoverReasonLabel(reasonType: .platformTrending, label: "Trending on ReaderPod", isExternalSignal: false)
+        DiscoverReasonLabel(
+            reasonType: .platformTrending,
+            label: String(localized: "Trending on ReaderPod", bundle: .module, comment: "Discover card recommendation reason for trending content on ReaderPod"),
+            isExternalSignal: false
+        )
     }
 
     public static func becauseYouRead(articleTitle: String? = nil, anchorArticleID: String? = nil) -> DiscoverReasonLabel {
-        let text = articleTitle.map { "Because you read \($0)" } ?? "Because you read..."
+        let text = articleTitle.map {
+            String(localized: "Because you read \($0)", bundle: .module, comment: "Discover card recommendation reason referencing a previously read article")
+        } ?? String(localized: "Because you read...", bundle: .module, comment: "Discover card recommendation reason fallback for related reading")
         return DiscoverReasonLabel(
             reasonType: .becauseYouRead,
             label: text,
@@ -82,17 +94,25 @@ public struct DiscoverReasonLabel: Codable, Equatable, Hashable, Sendable {
     }
 
     public static func favoriteAuthor(name: String? = nil) -> DiscoverReasonLabel {
-        let text = name.map { "Favorite Author · \($0)" } ?? "Favorite Author"
+        let text = name.map {
+            String(localized: "Favorite Author · \($0)", bundle: .module, comment: "Discover card recommendation reason for a favorite author with name")
+        } ?? String(localized: "Favorite Author", bundle: .module, comment: "Discover card recommendation reason for a favorite author")
         return DiscoverReasonLabel(reasonType: .favoriteAuthor, label: text, isExternalSignal: false)
     }
 
     public static func topicMatch(topic: String? = nil) -> DiscoverReasonLabel {
-        let text = topic.map { "Topic · \($0)" } ?? "Topic Match"
+        let text = topic.map {
+            String(localized: "Topic · \($0)", bundle: .module, comment: "Discover card recommendation reason for a matched topic with name")
+        } ?? String(localized: "Topic Match", bundle: .module, comment: "Discover card recommendation reason for a matched topic")
         return DiscoverReasonLabel(reasonType: .topicMatch, label: text, isExternalSignal: false)
     }
 
     public static var timelessClassic: DiscoverReasonLabel {
-        DiscoverReasonLabel(reasonType: .timelessClassic, label: "Timeless Classic", isExternalSignal: false)
+        DiscoverReasonLabel(
+            reasonType: .timelessClassic,
+            label: String(localized: "Timeless Classic", bundle: .module, comment: "Discover card recommendation reason for a timeless classic"),
+            isExternalSignal: false
+        )
     }
 }
 

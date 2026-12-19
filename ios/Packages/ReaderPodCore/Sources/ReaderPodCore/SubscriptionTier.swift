@@ -25,17 +25,23 @@ public enum SubscriptionTier: String, Codable, Equatable, Hashable, CaseIterable
 
     public var displayName: String {
         switch self {
-        case .free: return "Free"
-        case .plus: return "Plus"
-        case .pro: return "Pro"
+        case .free:
+            return String(localized: "Free", bundle: .module, comment: "Subscription tier name for the free plan")
+        case .plus:
+            return "Plus"
+        case .pro:
+            return "Pro"
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .free: return "FREE"
-        case .plus: return "PLUS"
-        case .pro: return "PRO"
+        case .free:
+            return String(localized: "FREE", bundle: .module, comment: "Short uppercase badge label for the free plan")
+        case .plus:
+            return "PLUS"
+        case .pro:
+            return "PRO"
         }
     }
 

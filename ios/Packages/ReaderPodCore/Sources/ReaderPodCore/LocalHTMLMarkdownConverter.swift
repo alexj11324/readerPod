@@ -40,11 +40,11 @@ public enum LocalHTMLParseError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .emptyInput:
-            return "The HTML or XHTML document is empty."
+            return String(localized: "The HTML or XHTML document is empty.", bundle: .module, comment: "HTML parser error for empty document")
         case .malformedXHTML(let reason):
-            return "Malformed XHTML content: \(reason)"
+            return String(localized: "Malformed XHTML content: \(reason)", bundle: .module, comment: "HTML parser error for malformed XHTML with parser detail")
         case .nestingDepthExceeded(let maxDepth):
-            return "Document element nesting exceeded the safe depth limit (\(maxDepth))."
+            return String(localized: "Document element nesting exceeded the safe depth limit (\(maxDepth)).", bundle: .module, comment: "HTML parser error when DOM nesting exceeds safe limit")
         }
     }
 }

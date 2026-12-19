@@ -143,34 +143,76 @@ public struct PDFOCRDocumentReport: Equatable, Hashable, Sendable {
 
     /// Concise, user-honest status notice for UI presentation when OCR ran or degraded.
     public var userFacingStatusNotice: String? {
+        let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         if wasCancelled {
-            return "On-device OCR was cancelled before finishing all scanned pages. Switch to Original PDF to view every page intact."
+            return String(
+                localized: "On-device OCR was cancelled before finishing all scanned pages. Switch to Original PDF to view every page intact.",
+                bundle: .module,
+                locale: bundleLocale,
+                comment: "PDF OCR status notice when user cancelled OCR early"
+            )
         }
         var segments: [String] = []
         if ocrProcessedPages > 0 {
-            let plural = ocrProcessedPages == 1 ? "" : "s"
-            segments.append("On-device OCR processed \(ocrProcessedPages) scanned page\(plural).")
+            segments.append(
+                String(
+                    localized: "On-device OCR processed \(ocrProcessedPages) scanned pages.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR status notice reporting number of OCR-processed pages"
+                )
+            )
         }
         if !lowConfidencePages.isEmpty {
-            let plural = lowConfidencePages.count == 1 ? "" : "s"
-            segments.append("\(lowConfidencePages.count) page\(plural) had low recognition confidence.")
+            segments.append(
+                String(
+                    localized: "\(lowConfidencePages.count) pages had low recognition confidence.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR status notice reporting pages with low OCR confidence"
+                )
+            )
         }
         if !failedPages.isEmpty {
-            let plural = failedPages.count == 1 ? "" : "s"
-            segments.append("\(failedPages.count) scanned page\(plural) contained no recognizable text.")
+            segments.append(
+                String(
+                    localized: "\(failedPages.count) scanned pages contained no recognizable text.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR status notice reporting pages with no recognizable text"
+                )
+            )
         }
         if !skippedOverBudgetPages.isEmpty {
-            let plural = skippedOverBudgetPages.count == 1 ? "" : "s"
-            segments.append("\(skippedOverBudgetPages.count) additional scanned page\(plural) exceeded the on-device OCR page budget.")
+            segments.append(
+                String(
+                    localized: "\(skippedOverBudgetPages.count) additional scanned pages exceeded the on-device OCR page budget.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR status notice reporting skipped pages over OCR budget"
+                )
+            )
         }
         if segments.isEmpty {
             if totalPages > 0 && nativeTextPages == 0 && ocrProcessedPages == 0 {
-                return "No selectable or recognizable text was found in this PDF. Switch to Original PDF to inspect the document."
+                return String(
+                    localized: "No selectable or recognizable text was found in this PDF. Switch to Original PDF to inspect the document.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR status notice when no selectable or recognizable text was found"
+                )
             }
             return nil
         }
         if hasHonestQualityWarning {
-            segments.append("Switch to Original PDF to verify the original layout.")
+            segments.append(
+                String(
+                    localized: "Switch to Original PDF to verify the original layout.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "PDF OCR guidance recommending Original PDF view"
+                )
+            )
         }
         return segments.joined(separator: " ")
     }
@@ -442,14 +484,15 @@ public enum PDFTextLayerPolicy: Sendable {
             hasExtractedText = true
 
             if report.totalPages > 1 {
+                let pageNumber = page.pageIndex + 1
                 let pageHeading: String
                 switch page.source {
                 case .lowConfidenceOCR:
-                    pageHeading = "Page \(page.pageIndex + 1) (OCR — Low Confidence)"
+                    pageHeading = String(localized: "Page \(pageNumber) (OCR — Low Confidence)", bundle: .module, comment: "Markdown section heading for a low-confidence OCR PDF page")
                 case .onDeviceVisionOCR:
-                    pageHeading = "Page \(page.pageIndex + 1) (OCR)"
+                    pageHeading = String(localized: "Page \(pageNumber) (OCR)", bundle: .module, comment: "Markdown section heading for an OCR PDF page")
                 default:
-                    pageHeading = "Page \(page.pageIndex + 1)"
+                    pageHeading = String(localized: "Page \(pageNumber)", bundle: .module, comment: "Markdown section heading for a PDF page")
                 }
                 markdownSections.append("## \(pageHeading)")
             }
@@ -461,8 +504,13 @@ public enum PDFTextLayerPolicy: Sendable {
         }
 
         if !hasExtractedText && markdownSections.isEmpty {
-            let plural = report.totalPages == 1 ? "" : "s"
-            let notice = "Imported PDF \"\(filename)\" (\(report.totalPages) page\(plural)). No selectable or recognizable text was detected."
+            let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
+            let notice = String(
+                localized: "Imported PDF \"\(filename)\" (\(report.totalPages) pages). No selectable or recognizable text was detected.",
+                bundle: .module,
+                locale: bundleLocale,
+                comment: "Fallback notice when an imported PDF contains no recognizable text"
+            )
             markdownSections.append(notice)
         }
 

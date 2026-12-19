@@ -209,29 +209,60 @@ public struct PromoBillingPeriod: Equatable, Sendable {
     }
 
     public var localizedPhrase: String {
+        let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         switch unit {
-        case .day: return value == 1 ? "1 day" : "\(value) days"
-        case .week: return value == 1 ? "1 week" : "\(value) weeks"
-        case .month: return value == 1 ? "1 month" : "\(value) months"
-        case .year: return value == 1 ? "1 year" : "\(value) years"
+        case .day:
+            return String(localized: "\(value) days", bundle: .module, locale: bundleLocale, comment: "Subscription period duration in days")
+        case .week:
+            return String(localized: "\(value) weeks", bundle: .module, locale: bundleLocale, comment: "Subscription period duration in weeks")
+        case .month:
+            return String(localized: "\(value) months", bundle: .module, locale: bundleLocale, comment: "Subscription period duration in months")
+        case .year:
+            return String(localized: "\(value) years", bundle: .module, locale: bundleLocale, comment: "Subscription period duration in years")
         }
     }
 
     public var shortSuffix: String {
+        let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         switch unit {
-        case .day: return value == 1 ? "/day" : "/\(value)d"
-        case .week: return value == 1 ? "/wk" : "/\(value)wk"
-        case .month: return value == 1 ? "/mo" : "/\(value)mo"
-        case .year: return value == 1 ? "/yr" : "/\(value)yr"
+        case .day:
+            return value == 1
+                ? String(localized: "/day", bundle: .module, locale: bundleLocale, comment: "Compact per-day billing price suffix")
+                : String(localized: "/\(value)d", bundle: .module, locale: bundleLocale, comment: "Compact multi-day billing price suffix")
+        case .week:
+            return value == 1
+                ? String(localized: "/wk", bundle: .module, locale: bundleLocale, comment: "Compact per-week billing price suffix")
+                : String(localized: "/\(value)wk", bundle: .module, locale: bundleLocale, comment: "Compact multi-week billing price suffix")
+        case .month:
+            return value == 1
+                ? String(localized: "/mo", bundle: .module, locale: bundleLocale, comment: "Compact per-month billing price suffix")
+                : String(localized: "/\(value)mo", bundle: .module, locale: bundleLocale, comment: "Compact multi-month billing price suffix")
+        case .year:
+            return value == 1
+                ? String(localized: "/yr", bundle: .module, locale: bundleLocale, comment: "Compact per-year billing price suffix")
+                : String(localized: "/\(value)yr", bundle: .module, locale: bundleLocale, comment: "Compact multi-year billing price suffix")
         }
     }
 
     public var billingLabel: String {
+        let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         switch unit {
-        case .day: return value == 1 ? "Daily" : "Every \(value) days"
-        case .week: return value == 1 ? "Weekly" : "Every \(value) weeks"
-        case .month: return value == 1 ? "Monthly" : "Every \(value) months"
-        case .year: return value == 1 ? "Yearly" : "Every \(value) years"
+        case .day:
+            return value == 1
+                ? String(localized: "Daily", bundle: .module, locale: bundleLocale, comment: "Daily billing cadence label")
+                : String(localized: "Every \(value) days", bundle: .module, locale: bundleLocale, comment: "Multi-day billing cadence label")
+        case .week:
+            return value == 1
+                ? String(localized: "Weekly", bundle: .module, locale: bundleLocale, comment: "Weekly billing cadence label")
+                : String(localized: "Every \(value) weeks", bundle: .module, locale: bundleLocale, comment: "Multi-week billing cadence label")
+        case .month:
+            return value == 1
+                ? String(localized: "Monthly", bundle: .module, locale: bundleLocale, comment: "Monthly billing cadence label")
+                : String(localized: "Every \(value) months", bundle: .module, locale: bundleLocale, comment: "Multi-month billing cadence label")
+        case .year:
+            return value == 1
+                ? String(localized: "Yearly", bundle: .module, locale: bundleLocale, comment: "Yearly billing cadence label")
+                : String(localized: "Every \(value) years", bundle: .module, locale: bundleLocale, comment: "Multi-year billing cadence label")
         }
     }
 }
@@ -567,28 +598,42 @@ public enum PromoPopupPolicyEngine: Sendable {
         let defaultHeadline: String
         switch kind {
         case .winBack:
-            defaultBadge = "Welcome Back Offer"
-            defaultHeadline = "Welcome back to ReaderPod Pro"
+            defaultBadge = String(localized: "Welcome Back Offer", bundle: .module, comment: "Badge label for win-back subscription offer")
+            defaultHeadline = String(localized: "Welcome back to ReaderPod Pro", bundle: .module, comment: "Headline for win-back subscription offer")
         case .promotional:
-            defaultBadge = "Member Offer"
-            defaultHeadline = "Special savings on ReaderPod Pro"
+            defaultBadge = String(localized: "Member Offer", bundle: .module, comment: "Badge label for member promotional offer")
+            defaultHeadline = String(localized: "Special savings on ReaderPod Pro", bundle: .module, comment: "Headline for member promotional offer")
         case .discountedOffering:
-            defaultBadge = "Special Offer"
-            defaultHeadline = "Unlock ReaderPod Pro for less"
+            defaultBadge = String(localized: "Special Offer", bundle: .module, comment: "Badge label for special discounted offer")
+            defaultHeadline = String(localized: "Unlock ReaderPod Pro for less", bundle: .module, comment: "Headline for special discounted offer")
         case .introductory:
-            defaultBadge = discount.paymentMode == .freeTrial ? "Free Trial Offer" : "Introductory Offer"
+            defaultBadge = discount.paymentMode == .freeTrial
+                ? String(localized: "Free Trial Offer", bundle: .module, comment: "Badge label for free trial introductory offer")
+                : String(localized: "Introductory Offer", bundle: .module, comment: "Badge label for introductory discount offer")
             defaultHeadline = discount.paymentMode == .freeTrial
-                ? "Try ReaderPod Pro free"
-                : "Unlock ReaderPod Pro for less"
+                ? String(localized: "Try ReaderPod Pro free", bundle: .module, comment: "Headline for free trial offer")
+                : String(localized: "Unlock ReaderPod Pro for less", bundle: .module, comment: "Headline for special discounted offer")
         }
 
-        let defaultSubheadline = "Natural voices, instant translation, and Folio AI on every article."
+        let defaultSubheadline = String(
+            localized: "Natural voices, instant translation, and Folio AI on every article.",
+            bundle: .module,
+            comment: "Default promotional offer subheadline"
+        )
 
         switch discount.paymentMode {
         case .freeTrial:
             let duration = discount.totalDurationPhrase
-            let termSummary = "Free for \(duration), then \(regularWithSuffix)"
-            let disclosure = "Free for \(duration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before the trial ends. Manage or cancel anytime in App Store Settings."
+            let termSummary = String(
+                localized: "Free for \(duration), then \(regularWithSuffix)",
+                bundle: .module,
+                comment: "Free trial billing term summary"
+            )
+            let disclosure = String(
+                localized: "Free for \(duration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before the trial ends. Manage or cancel anytime in App Store Settings.",
+                bundle: .module,
+                comment: "App Store auto-renewal disclosure for a free trial"
+            )
             return PromoOfferPresentationModel(
                 campaignID: config.campaignID,
                 offerKind: kind,
@@ -599,12 +644,12 @@ public enum PromoPopupPolicyEngine: Sendable {
                 subheadline: config.subheadline ?? defaultSubheadline,
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
-                primaryPriceDisplay: "Free",
-                primaryPriceSuffix: "for \(duration)",
+                primaryPriceDisplay: String(localized: "Free", bundle: .module, comment: "Free trial price display"),
+                primaryPriceSuffix: String(localized: "for \(duration)", bundle: .module, comment: "Duration suffix after offer price"),
                 struckThroughRegularPrice: nil,
                 savingsBadgeText: nil,
                 offerTermSummary: termSummary,
-                ctaTitle: "Start \(duration) Free Trial",
+                ctaTitle: String(localized: "Start \(duration) Free Trial", bundle: .module, comment: "Primary CTA for starting a free trial"),
                 renewalDisclosureText: disclosure,
                 campaignEndDate: activeEndDate,
                 allowsOfferCodeRedemption: config.allowOfferCodeRedemption
@@ -618,12 +663,20 @@ public enum PromoPopupPolicyEngine: Sendable {
                 regularPrice: product.price,
                 regularDays: product.period.approximateDays
             )
-            let savingsBadge = savings.map { "Save \($0)%" }
+            let savingsBadge = savings.map { String(localized: "Save \($0)%", bundle: .module, comment: "Percentage savings badge on promotional offer") }
             let struckThrough: String? = (savings != nil && abs(discount.totalApproximateDays - product.period.approximateDays) <= 35)
                 ? regularWithSuffix
                 : nil
-            let termSummary = "\(discount.localizedPriceString) for \(duration), then \(regularWithSuffix)"
-            let disclosure = "\(discount.localizedPriceString) upfront for \(duration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings."
+            let termSummary = String(
+                localized: "\(discount.localizedPriceString) for \(duration), then \(regularWithSuffix)",
+                bundle: .module,
+                comment: "Pay-up-front promotional billing term summary"
+            )
+            let disclosure = String(
+                localized: "\(discount.localizedPriceString) upfront for \(duration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.",
+                bundle: .module,
+                comment: "App Store auto-renewal disclosure for a pay-up-front promotional offer"
+            )
             return PromoOfferPresentationModel(
                 campaignID: config.campaignID,
                 offerKind: kind,
@@ -635,11 +688,11 @@ public enum PromoPopupPolicyEngine: Sendable {
                 planTitle: product.displayName,
                 billingPeriodLabel: product.period.billingLabel,
                 primaryPriceDisplay: discount.localizedPriceString,
-                primaryPriceSuffix: "for \(duration)",
+                primaryPriceSuffix: String(localized: "for \(duration)", bundle: .module, comment: "Duration suffix after offer price"),
                 struckThroughRegularPrice: struckThrough,
                 savingsBadgeText: savingsBadge,
                 offerTermSummary: termSummary,
-                ctaTitle: "Claim Offer · \(discount.localizedPriceString)",
+                ctaTitle: String(localized: "Claim Offer · \(discount.localizedPriceString)", bundle: .module, comment: "Primary CTA to claim a promotional offer with price"),
                 renewalDisclosureText: disclosure,
                 campaignEndDate: activeEndDate,
                 allowsOfferCodeRedemption: config.allowOfferCodeRedemption
@@ -654,13 +707,21 @@ public enum PromoPopupPolicyEngine: Sendable {
                 regularPrice: product.price,
                 regularDays: product.period.approximateDays
             )
-            let savingsBadge = savings.map { "Save \($0)%" }
+            let savingsBadge = savings.map { String(localized: "Save \($0)%", bundle: .module, comment: "Percentage savings badge on promotional offer") }
             let struckThrough: String? = (savings != nil && discount.period.unit == product.period.unit && discount.period.value == product.period.value)
                 ? regularWithSuffix
                 : nil
             let offerPerPeriod = "\(discount.localizedPriceString)\(discount.period.shortSuffix)"
-            let termSummary = "\(offerPerPeriod) for \(totalDuration), then \(regularWithSuffix)"
-            let disclosure = "\(offerPerPeriod) for \(totalDuration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings."
+            let termSummary = String(
+                localized: "\(offerPerPeriod) for \(totalDuration), then \(regularWithSuffix)",
+                bundle: .module,
+                comment: "Pay-as-you-go promotional billing term summary"
+            )
+            let disclosure = String(
+                localized: "\(offerPerPeriod) for \(totalDuration), then automatically renews at \(regularWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.",
+                bundle: .module,
+                comment: "App Store auto-renewal disclosure for a pay-as-you-go promotional offer"
+            )
             return PromoOfferPresentationModel(
                 campaignID: config.campaignID,
                 offerKind: kind,
@@ -676,7 +737,7 @@ public enum PromoPopupPolicyEngine: Sendable {
                 struckThroughRegularPrice: struckThrough,
                 savingsBadgeText: savingsBadge,
                 offerTermSummary: termSummary,
-                ctaTitle: "Claim Offer · \(offerPerPeriod)",
+                ctaTitle: String(localized: "Claim Offer · \(offerPerPeriod)", bundle: .module, comment: "Primary CTA to claim a promotional offer with recurring price"),
                 renewalDisclosureText: disclosure,
                 campaignEndDate: activeEndDate,
                 allowsOfferCodeRedemption: config.allowOfferCodeRedemption
@@ -717,26 +778,30 @@ public enum PromoPopupPolicyEngine: Sendable {
         let standardWithSuffix = "\(standardReferenceProduct.localizedPriceString)\(standardReferenceProduct.period.shortSuffix)"
         let samePeriod = promoProduct.period == standardReferenceProduct.period
 
-        let disclosure = "Billed at \(promoWithSuffix). Automatically renews at \(promoWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings."
+        let disclosure = String(
+            localized: "Billed at \(promoWithSuffix). Automatically renews at \(promoWithSuffix) unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.",
+            bundle: .module,
+            comment: "App Store auto-renewal disclosure for a discounted offering SKU"
+        )
 
         return PromoOfferPresentationModel(
             campaignID: config.campaignID,
             offerKind: .discountedOffering,
             offerIdentifier: config.offeringID,
             productID: promoProduct.productID,
-            badgeTitle: config.badgeTitle ?? "Special Offer",
-            headline: config.headline ?? "Unlock ReaderPod Pro for less",
-            subheadline: config.subheadline ?? "Natural voices, instant translation, and Folio AI on every article.",
+            badgeTitle: config.badgeTitle ?? String(localized: "Special Offer", bundle: .module, comment: "Badge label for special discounted offer"),
+            headline: config.headline ?? String(localized: "Unlock ReaderPod Pro for less", bundle: .module, comment: "Headline for special discounted offer"),
+            subheadline: config.subheadline ?? String(localized: "Natural voices, instant translation, and Folio AI on every article.", bundle: .module, comment: "Default promotional offer subheadline"),
             planTitle: promoProduct.displayName,
             billingPeriodLabel: promoProduct.period.billingLabel,
             primaryPriceDisplay: promoProduct.localizedPriceString,
             primaryPriceSuffix: promoProduct.period.shortSuffix,
             struckThroughRegularPrice: samePeriod ? standardWithSuffix : nil,
-            savingsBadgeText: "Save \(savingsPercent)%",
+            savingsBadgeText: String(localized: "Save \(savingsPercent)%", bundle: .module, comment: "Percentage savings badge on promotional offer"),
             offerTermSummary: samePeriod
-                ? "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))"
-                : "Special rate \(promoWithSuffix)",
-            ctaTitle: "Claim Offer · \(promoWithSuffix)",
+                ? String(localized: "Special rate \(promoWithSuffix) (regularly \(standardWithSuffix))", bundle: .module, comment: "Discounted offering term summary comparing regular rate")
+                : String(localized: "Special rate \(promoWithSuffix)", bundle: .module, comment: "Discounted offering term summary"),
+            ctaTitle: String(localized: "Claim Offer · \(promoWithSuffix)", bundle: .module, comment: "Primary CTA to claim a promotional offer with recurring price"),
             renewalDisclosureText: disclosure,
             campaignEndDate: activeEndDate,
             allowsOfferCodeRedemption: config.allowOfferCodeRedemption

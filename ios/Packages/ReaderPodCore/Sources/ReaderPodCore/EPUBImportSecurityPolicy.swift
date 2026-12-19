@@ -68,36 +68,36 @@ public enum EPUBSecurityError: Error, LocalizedError, Equatable, Hashable, Senda
     public var errorDescription: String? {
         switch self {
         case .emptyArchive:
-            return "This EPUB archive is empty."
+            return String(localized: "This EPUB archive is empty.", bundle: .module, comment: "EPUB import error for an empty archive")
         case .archiveTooLarge(_, let maxBytes):
             let maxMB = max(1, maxBytes / (1024 * 1024))
-            return "This EPUB file exceeds the maximum supported size (\(maxMB) MB)."
+            return String(localized: "This EPUB file exceeds the maximum supported size (\(maxMB) MB).", bundle: .module, comment: "EPUB import error when file exceeds maximum size in MB")
         case .corruptArchive:
-            return "This file is not a valid or readable EPUB archive."
+            return String(localized: "This file is not a valid or readable EPUB archive.", bundle: .module, comment: "EPUB import error for corrupt archive")
         case .tooManyEntries(_, let maxCount):
-            return "This EPUB archive contains too many entries (limit \(maxCount)) and was rejected for safety."
+            return String(localized: "This EPUB archive contains too many entries (limit \(maxCount)) and was rejected for safety.", bundle: .module, comment: "EPUB import error when archive has too many entries")
         case .symlinkEntryForbidden:
-            return "This EPUB archive contains an unsafe symbolic link entry and was rejected."
+            return String(localized: "This EPUB archive contains an unsafe symbolic link entry and was rejected.", bundle: .module, comment: "EPUB import security error for symlink entry")
         case .pathTraversalDetected:
-            return "This EPUB archive contains an unsafe path traversal entry and was rejected."
+            return String(localized: "This EPUB archive contains an unsafe path traversal entry and was rejected.", bundle: .module, comment: "EPUB import security error for path traversal entry")
         case .invalidEntryPath(_, let reason):
-            return "This EPUB archive contains an invalid entry path (\(reason)) and was rejected."
+            return String(localized: "This EPUB archive contains an invalid entry path (\(reason)) and was rejected.", bundle: .module, comment: "EPUB import security error for invalid entry path")
         case .duplicateNormalizedPath:
-            return "This EPUB archive contains colliding duplicate entry paths and was rejected."
+            return String(localized: "This EPUB archive contains colliding duplicate entry paths and was rejected.", bundle: .module, comment: "EPUB import security error for colliding paths")
         case .entryTooLarge:
-            return "An entry inside this EPUB archive exceeds the safe decompression size limit."
+            return String(localized: "An entry inside this EPUB archive exceeds the safe decompression size limit.", bundle: .module, comment: "EPUB import security error for oversized entry")
         case .totalUncompressedSizeExceeded:
-            return "This EPUB archive exceeds the total safe uncompressed size limit."
+            return String(localized: "This EPUB archive exceeds the total safe uncompressed size limit.", bundle: .module, comment: "EPUB import security error for total uncompressed size")
         case .suspiciousCompressionRatio:
-            return "This EPUB archive exhibits an unsafe compression ratio and was rejected."
+            return String(localized: "This EPUB archive exhibits an unsafe compression ratio and was rejected.", bundle: .module, comment: "EPUB import security error for zip-bomb ratio")
         case .encryptedEntryForbidden, .drmProtected:
-            return "This EPUB is DRM-protected or encrypted and cannot be imported. Use a DRM-free EPUB instead."
+            return String(localized: "This EPUB is DRM-protected or encrypted and cannot be imported. Use a DRM-free EPUB instead.", bundle: .module, comment: "EPUB import error for DRM-protected files")
         case .missingContainerManifest, .invalidContainerManifest:
-            return "This EPUB archive is missing a valid META-INF/container.xml manifest."
+            return String(localized: "This EPUB archive is missing a valid META-INF/container.xml manifest.", bundle: .module, comment: "EPUB import error for missing container.xml")
         case .invalidOPFPackage:
-            return "This EPUB archive does not contain a valid OPF package document."
+            return String(localized: "This EPUB archive does not contain a valid OPF package document.", bundle: .module, comment: "EPUB import error for invalid OPF package")
         case .emptySpineOrContent:
-            return "No readable chapters were found inside this EPUB archive."
+            return String(localized: "No readable chapters were found inside this EPUB archive.", bundle: .module, comment: "EPUB import error when archive has no readable chapters")
         }
     }
 }

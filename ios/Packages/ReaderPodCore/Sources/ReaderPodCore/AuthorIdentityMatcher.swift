@@ -10,17 +10,23 @@ public enum FollowedSourceKind: String, Codable, Hashable, CaseIterable, Sendabl
 
     public var singularLabel: String {
         switch self {
-        case .writer: return "Writer"
-        case .feed: return "Feed"
-        case .newsletter: return "Newsletter"
+        case .writer:
+            return String(localized: "Writer", bundle: .module, comment: "Singular label for a followed writer source")
+        case .feed:
+            return String(localized: "Feed", bundle: .module, comment: "Singular label for a followed RSS/Atom feed source")
+        case .newsletter:
+            return String(localized: "Newsletter", bundle: .module, comment: "Singular label for a followed newsletter source")
         }
     }
 
     public var pluralFilterLabel: String {
         switch self {
-        case .writer: return "Writers"
-        case .feed: return "Feeds"
-        case .newsletter: return "Newsletters"
+        case .writer:
+            return String(localized: "Writers", bundle: .module, comment: "Plural filter label for followed writers")
+        case .feed:
+            return String(localized: "Feeds", bundle: .module, comment: "Plural filter label for followed feeds")
+        case .newsletter:
+            return String(localized: "Newsletters", bundle: .module, comment: "Plural filter label for followed newsletters")
         }
     }
 }
