@@ -53,6 +53,10 @@ Run `backend/apps/library/tests/test_library_api.py` and `backend/apps/library/t
 
 Separately on an eligible native candidate, exercise two signed test owners, no confirmed Saved state or link-only fallback save on denial/storage failure, unchanged existing `LibraryItem` fields (`state`, `is_favorite`, `is_pinned`, `tags`, `note`, `progress_ratio`, `progress_locator_id`, `read_completed`) and `Highlight` annotations (`highlight`, `note`, `bookmark`), actual reopened article bytes, and an authorized offline cache reopen without an extra origin request or Library insert solely from reading.
 
+### Search home visual regression (#624)
+
+Open Search on an iPhone at default and accessibility text sizes in light and dark appearance. The four shortcuts precede the Content Types and Tags sections, and the Search field and context menu are visible together near the bottom before keyboard input. Type a real saved-article query, confirm its result opens, and navigate out via the context menu. On iPad, verify native split view and search still work. Compare the iPhone screenshot to Figma 33:2854 rather than to the previous app layout.
+
 ### #664 loading-state parity
 
 Exercise the cold-reader fixture on iPhone and iPad: assert the loading accessibility

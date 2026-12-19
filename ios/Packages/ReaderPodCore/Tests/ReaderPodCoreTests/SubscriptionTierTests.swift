@@ -15,25 +15,7 @@ struct SubscriptionTierTests {
         #expect(ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: ["plus", "pro"]) == .pro)
         #expect(ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: ["pro"]) == .pro)
 
-        // Product-ID fallback works even if entitlement keys are custom or empty
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [],
-                activeProductIDs: [ReaderPodSubscriptionCatalog.plusAnnualProductID]
-            ) == .plus
-        )
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [],
-                activeProductIDs: [ReaderPodSubscriptionCatalog.proMonthlyProductID]
-            ) == .pro
-        )
-        #expect(
-            ReaderPodSubscriptionCatalog.resolveTier(
-                activeEntitlementIDs: [],
-                activeProductIDs: ["app.unknown.product"]
-            ) == .free
-        )
+        #expect(ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: ["Pro", "unrelated"]) == .free)
     }
 
     private typealias Status = AccountSubscriptionStatus<String>

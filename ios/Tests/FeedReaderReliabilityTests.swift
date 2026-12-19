@@ -53,6 +53,36 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertLessThan(afterProgress.progressRatio, 0.95)
     }
 
+    func testFeedImportKeepsSourceDateSeparateFromSavedTime() throws {
+        let subscription = FeedSubscriptionItem(
+            feedURL: "https://writer.example/feed", title: "Fixture", siteDomain: "writer.example"
+        )
+        let dated = Date(timeIntervalSince1970: 1_577_836_800)
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(), subscriptions: [subscription], apiBaseURL: nil
+        )
+        let entries = [("undated", nil as Date?), ("dated", dated)].map { slug, date in
+            RSSFeedEntry(
+                title: slug, link: "https://writer.example/\(slug)", summary: "Text",
+                paragraphs: [], author: nil, publishedAt: date
+            )
+        }
+        let receivedAt = Date()
+        XCTAssertEqual(
+            store.ingestAlreadyParsedFeed(
+                ParsedRSSFeed(feedTitle: nil, siteURL: nil, entries: entries),
+                subscriptionID: subscription.id
+            ),
+            2
+        )
+
+        let undated = try XCTUnwrap(store.items.first { $0.title == "undated" })
+        let datedItem = try XCTUnwrap(store.items.first { $0.title == "dated" })
+        XCTAssertNil(undated.publishedAt)
+        XCTAssertGreaterThanOrEqual(undated.savedAt, receivedAt)
+        XCTAssertEqual(datedItem.publishedAt, dated)
+    }
+
     func testWebSyncRetryKeepsInstalledEditionAndDoesNotBorrowAnotherArticle() {
         let first = LocalLibraryRecord(
             id: "same-item", articleID: "article", canonicalURL: "https://publisher.example/story", title: "Old",

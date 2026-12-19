@@ -175,7 +175,7 @@ A successful submission is not proof of a saved article. The existing import rec
 
 ### Library Search field (#624)
 
-Opening the Library Search screen shows the native search field immediately, without pulling down or entering another mode. Its English placeholder is `Search your library`. This change does not replace the existing results or change Queue badges.
+On iPhone, the Library Search home follows the [approved Search Home frame](https://www.figma.com/design/JS5EViwJvH8J0uUVNWff23?node-id=33-2854): a compact 2×2 shortcut grid, Content Types, Tags, and an always-visible bottom Search field next to the navigation control. Light and dark modes use the same layout. Already supported search results, collections, sorting, reading and audio actions keep their behavior. iPad retains its native split-view search placement.
 
 ### Loading-state parity (#664)
 

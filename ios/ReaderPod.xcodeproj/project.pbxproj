@@ -51,6 +51,7 @@
 		348900E0A2AAEEE4981CCD63 /* TranscriptReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56CE0CCDD0EA08250F6E600C /* TranscriptReaderView.swift */; };
 		34BADC38FC0052124F38F05A /* edge_ko_sunhi.png in Resources */ = {isa = PBXBuildFile; fileRef = 402400C715A7A3A5C0758C06 /* edge_ko_sunhi.png */; };
 		36B55C175F496CE0EF7322F9 /* EditorialBrandServices.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30F651BDA509C0BF54FC4083 /* EditorialBrandServices.swift */; };
+		37A9502E6D1019681F09F51F /* LibrarySearchChrome.swift in Sources */ = {isa = PBXBuildFile; fileRef = C426756D527D9EE79E1813AC /* LibrarySearchChrome.swift */; };
 		37E7F9F24BCA91A00BC9C016 /* ReaderPodAcceptanceUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */; };
 		3A5E6F7476AECDF9014DB571 /* SourceAddCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19FFE53EFD00886B6B09C61 /* SourceAddCoordinator.swift */; };
 		3B3D1588A365C2B823EC85C7 /* FolioModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45E5CA2BD69BE9E2DBE49AB7 /* FolioModels.swift */; };
@@ -391,6 +392,7 @@
 		BF8F0963E2C4B2FE50D08A77 /* InboxListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxListView.swift; sourceTree = "<group>"; };
 		C111F57F9FAB447E3F39730C /* AuthorIdentityAndIATests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthorIdentityAndIATests.swift; sourceTree = "<group>"; };
 		C388707C2A6E1753661DFA4B /* Vollkorn-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Vollkorn-Regular.ttf"; sourceTree = "<group>"; };
+		C426756D527D9EE79E1813AC /* LibrarySearchChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearchChrome.swift; sourceTree = "<group>"; };
 		C7AE296333E5B1E6C6E37D8F /* fish_en_ethan.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_ethan.png; sourceTree = "<group>"; };
 		C88B9FA3356D324C2E35CAD9 /* EBGaramond-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "EBGaramond-Regular.ttf"; sourceTree = "<group>"; };
 		C92608690AFE15F146D53C0A /* ReaderPodLayoutStabilityUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodLayoutStabilityUITests.swift; sourceTree = "<group>"; };
@@ -858,6 +860,7 @@
 				30F651BDA509C0BF54FC4083 /* EditorialBrandServices.swift */,
 				87B2B2F255FC8B4E052A1CC4 /* EntityLeadingArtworkView.swift */,
 				39D22123FF73BA159049CD0C /* FolioSheetView.swift */,
+				C426756D527D9EE79E1813AC /* LibrarySearchChrome.swift */,
 				0175953B593BC2167E55A1DE /* LibrarySearchView.swift */,
 				BB6A8BCD6F6C2A237D8AF714 /* NotebookView.swift */,
 				8A2FD8F7B6698473AB0DA1AC /* ProFeatureGateOverlay.swift */,
@@ -1207,6 +1210,7 @@
 				91E3AB3634127D6D088AECDC /* IntegrationsService.swift in Sources */,
 				0C9E9677C32D5628FD2BDEEF /* LanguagePreferences.swift in Sources */,
 				CA72C7464F1D4684604F2A15 /* LibraryModels.swift in Sources */,
+				37A9502E6D1019681F09F51F /* LibrarySearchChrome.swift in Sources */,
 				BA9E0F9E8BEFA72BD5AFD524 /* LibrarySearchView.swift in Sources */,
 				B2FF7E0A9AB60643FFB9527F /* LibrarySeedCatalog.swift in Sources */,
 				FA702D0BAB66B5462E85B775 /* LiquidGlassModifiers.swift in Sources */,
