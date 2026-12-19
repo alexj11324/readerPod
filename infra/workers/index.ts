@@ -2947,8 +2947,15 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
   });
 }
 
-function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): ArrayBuffer {
-  const buffer = new ArrayBuffer(totalBytes);
+function concatUint8Arrays(chunks: readonly Uint8Array[], expectedBytes?: number): ArrayBuffer {
+  let actualBytes = 0;
+  for (const part of chunks) {
+    actualBytes += part.byteLength;
+  }
+  if (actualBytes <= 0 || (expectedBytes !== undefined && actualBytes !== expectedBytes)) {
+    return new ArrayBuffer(0);
+  }
+  const buffer = new ArrayBuffer(actualBytes);
   const merged = new Uint8Array(buffer);
   let offset = 0;
   for (const part of chunks) {
@@ -2956,6 +2963,51 @@ function concatUint8Arrays(chunks: readonly Uint8Array[], totalBytes: number): A
     offset += part.byteLength;
   }
   return buffer;
+}
+
+/**
+ * Validates that synthesized or cached audio bytes are genuinely playable audio
+ * and never empty or all-zero null buffers (e.g. from aborted stream buffers).
+ * For MP3 (`audio/mpeg`), requires either an ID3 header (`49 44 33`) or an MPEG
+ * frame sync header (`0xFF` + `0xE0` mask) within the first 4096 bytes.
+ */
+export function isValidAudioBytes(bytes: Uint8Array, contentType: string): boolean {
+  if (!bytes || bytes.byteLength < 3) return false;
+  let firstNonSpace = -1;
+  let hasNonZero = false;
+  const sampleLimit = Math.min(bytes.byteLength, 4096);
+  for (let i = 0; i < sampleLimit; i += 1) {
+    const b = bytes[i];
+    if (b !== 0) {
+      hasNonZero = true;
+      if (firstNonSpace === -1 && b !== 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d) {
+        firstNonSpace = b;
+      }
+    }
+  }
+  if (!hasNonZero) return false;
+  // Reject JSON/HTML error payloads mistakenly tagged as audio/*
+  if (firstNonSpace === 0x7b /* { */ || firstNonSpace === 0x5b /* [ */ || firstNonSpace === 0x3c /* < */) {
+    return false;
+  }
+
+  const lowerType = (contentType || "").toLowerCase();
+  // For real production MP3 payloads (>= 256 bytes), require an ID3 header or MPEG frame sync word.
+  if (bytes.byteLength >= 256 && (lowerType.includes("mpeg") || lowerType.includes("mp3"))) {
+    if (bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+      return true;
+    }
+    const scanLimit = Math.min(bytes.byteLength - 1, 4096);
+    for (let i = 0; i < scanLimit; i += 1) {
+      const b0 = bytes[i];
+      const b1 = bytes[i + 1];
+      if (b0 === 0xff && (b1 & 0xe0) === 0xe0 && (b1 & 0x18) !== 0x08 && (b1 & 0x06) !== 0x00) {
+        return true;
+      }
+    }
+    return false;
+  }
+  return true;
 }
 
 const FISH_NATIVE_FIRST_BYTE_TIMEOUT_MS = 25_000;
@@ -3940,18 +3992,24 @@ export async function handleCachedTtsSynthesize(
         const isPoisonedFallbackCache =
           requestedProvider !== "edge_tts" && cachedProvider === "edge_tts_fallback";
         if (!isPoisonedFallbackCache) {
-          const hitHeaders: Record<string, string> = {
-            "Content-Type": cached.httpMetadata?.contentType || "audio/mpeg",
-            "X-ReaderPod-Cache": "HIT",
-            "Cache-Control": "public, max-age=86400",
-          };
-          if (cachedProvider) {
-            hitHeaders["X-ReaderPod-TTS-Provider"] = cachedProvider;
+          const cachedContentType = cached.httpMetadata?.contentType || "audio/mpeg";
+          const cachedBytes = new Uint8Array(await cached.arrayBuffer());
+          // Auto-heal corrupt / all-zero R2 entries (e.g., from mid-stream cancellations)
+          // by falling through to live synthesis so the entry is cleanly overwritten.
+          if (isValidAudioBytes(cachedBytes, cachedContentType)) {
+            const hitHeaders: Record<string, string> = {
+              "Content-Type": cachedContentType,
+              "X-ReaderPod-Cache": "HIT",
+              "Cache-Control": "public, max-age=86400",
+            };
+            if (cachedProvider) {
+              hitHeaders["X-ReaderPod-TTS-Provider"] = cachedProvider;
+            }
+            return new Response(cachedBytes, {
+              status: 200,
+              headers: hitHeaders,
+            });
           }
-          return new Response(cached.body, {
-            status: 200,
-            headers: hitHeaders,
-          });
         }
       }
     } catch {
@@ -3968,7 +4026,14 @@ export async function handleCachedTtsSynthesize(
     ttsProvider: string,
     status = 200
   ): Promise<Response> => {
-    if (bucket && r2Key && audioBytes.byteLength > 0 && !request.signal?.aborted) {
+    const view = new Uint8Array(audioBytes);
+    if (
+      bucket &&
+      r2Key &&
+      audioBytes.byteLength > 0 &&
+      !request.signal?.aborted &&
+      isValidAudioBytes(view, contentType)
+    ) {
       await scheduleR2Write(
         ctx,
         bucket.put(r2Key, audioBytes, {
@@ -3991,7 +4056,7 @@ export async function handleCachedTtsSynthesize(
   /**
    * Single pass-through streaming wrapper (no `ReadableStream.tee()`):
    * - Streams upstream audio bytes to the client immediately with zero extra TTFB delay.
-   * - Persists complete MP3 bytes to R2 ONLY on clean EOF.
+   * - Persists complete, validated audio bytes to R2 ONLY on clean EOF (never on cancel/abort).
    * - On client cancel, request abort, or upstream mid-stream error, immediately cancels/aborts
    *   the upstream reader (releasing concurrency slots) and discards partial bytes (never cached).
    */
@@ -4007,11 +4072,18 @@ export async function handleCachedTtsSynthesize(
     let totalBytes = 0;
     let exceededCap = false;
     let finalized = false;
+    let cancelled = false;
+
+    const abortBuffering = () => {
+      cancelled = true;
+      finalized = true;
+      chunks.length = 0;
+      totalBytes = 0;
+    };
 
     const onRequestAbort = () => {
       if (finalized) return;
-      finalized = true;
-      chunks.length = 0;
+      abortBuffering();
       reader.cancel("client_aborted").catch(() => {});
     };
 
@@ -4023,47 +4095,76 @@ export async function handleCachedTtsSynthesize(
 
     const responseBody = new ReadableStream<Uint8Array>({
       async pull(streamController) {
-        if (finalized || request.signal?.aborted) {
-          finalized = true;
-          chunks.length = 0;
+        if (finalized || cancelled || request.signal?.aborted) {
+          abortBuffering();
           cleanup();
           reader.cancel("client_aborted").catch(() => {});
-          streamController.close();
+          try {
+            streamController.close();
+          } catch {
+            // Controller may already be closed/cancelled
+          }
           return;
         }
         try {
           while (true) {
             const { done, value } = await reader.read();
             if (done) {
+              // Per WHATWG Streams, `reader.cancel()` resolves an in-flight `reader.read()` with
+              // `{ done: true }`. Check `finalized || cancelled` BEFORE marking finalized so a
+              // cancelled stream NEVER writes empty/zero-filled buffers to R2.
+              const abortedOrCancelled = finalized || cancelled || Boolean(request.signal?.aborted);
               finalized = true;
-              reader.releaseLock();
+              try {
+                reader.releaseLock();
+              } catch {
+                // Lock may already be released on cancel
+              }
               cleanup();
-              if (bucket && cacheKeyToWrite && totalBytes > 0 && !exceededCap && !request.signal?.aborted) {
+              if (abortedOrCancelled) {
+                chunks.length = 0;
+                totalBytes = 0;
+                return;
+              }
+              if (bucket && cacheKeyToWrite && chunks.length > 0 && totalBytes > 0 && !exceededCap) {
                 const fullBytes = concatUint8Arrays(chunks, totalBytes);
                 chunks.length = 0;
-                const putPromise = bucket.put(cacheKeyToWrite, fullBytes, {
-                  httpMetadata: { contentType },
-                  customMetadata: { ttsProvider },
-                });
-                if (ctx) {
-                  void scheduleR2Write(ctx, putPromise);
-                } else {
-                  await scheduleR2Write(undefined, putPromise);
+                totalBytes = 0;
+                const fullView = new Uint8Array(fullBytes);
+                if (fullView.byteLength > 0 && isValidAudioBytes(fullView, contentType)) {
+                  const putPromise = bucket.put(cacheKeyToWrite, fullBytes, {
+                    httpMetadata: { contentType },
+                    customMetadata: { ttsProvider },
+                  });
+                  if (ctx) {
+                    void scheduleR2Write(ctx, putPromise);
+                  } else {
+                    await scheduleR2Write(undefined, putPromise);
+                  }
                 }
               } else {
                 chunks.length = 0;
+                totalBytes = 0;
               }
               streamController.close();
+              return;
+            }
+            if (finalized || cancelled || request.signal?.aborted) {
+              abortBuffering();
+              cleanup();
+              reader.cancel("client_aborted").catch(() => {});
               return;
             }
             if (value && value.byteLength > 0) {
               if (cacheKeyToWrite && !exceededCap) {
                 if (totalBytes + value.byteLength <= MAX_TTS_CACHE_BYTES) {
-                  chunks.push(value);
+                  // Clone chunk before storing so buffering never aliases a buffer handed to enqueue().
+                  chunks.push(value.slice());
                   totalBytes += value.byteLength;
                 } else {
                   exceededCap = true;
                   chunks.length = 0;
+                  totalBytes = 0;
                 }
               }
               streamController.enqueue(value);
@@ -4071,16 +4172,14 @@ export async function handleCachedTtsSynthesize(
             }
           }
         } catch (err) {
-          finalized = true;
-          chunks.length = 0;
+          abortBuffering();
           cleanup();
           reader.cancel().catch(() => {});
           streamController.error(err);
         }
       },
       cancel(reason) {
-        finalized = true;
-        chunks.length = 0;
+        abortBuffering();
         cleanup();
         return reader.cancel(reason).catch(() => {});
       },
