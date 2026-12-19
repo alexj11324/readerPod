@@ -12,16 +12,19 @@ public enum EntityRowImageDescriptor: Equatable, Sendable {
 /// Strict 4-Class renderer dispatching each article/source row to its exact semantic image class.
 public struct EntityLeadingArtworkView: View {
     public let descriptor: EntityRowImageDescriptor
+    public let artworkRefererURL: URL?
     public let size: CGFloat
     public let cornerRadius: CGFloat
     @Environment(\.redactionReasons) private var redactionReasons
 
     public init(
         descriptor: EntityRowImageDescriptor,
+        artworkRefererURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10
     ) {
         self.descriptor = descriptor
+        self.artworkRefererURL = artworkRefererURL
         self.size = size
         self.cornerRadius = cornerRadius
     }
@@ -45,6 +48,7 @@ public struct EntityLeadingArtworkView: View {
                 domain: "",
                 fallbackTitle: "",
                 artworkURL: url,
+                artworkRefererURL: artworkRefererURL,
                 size: size,
                 cornerRadius: cornerRadius,
                 isCircular: false
@@ -91,7 +95,9 @@ struct PlayingArticleThumbnail: View {
         Group {
             if let imageURL = ArticleEditorialMetadata.heroImageURL(for: item) {
                 FixedAspectImage(
-                    url: imageURL, fillsParentFrame: true,
+                    url: imageURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
+                    fillsParentFrame: true,
                     cornerRadius: cornerRadius, contentMode: .fill,
                     placeholder: { Color.secondary.opacity(0.12) },
                     failure: { publicationMark }

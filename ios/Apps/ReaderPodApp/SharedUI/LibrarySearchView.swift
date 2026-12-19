@@ -657,11 +657,7 @@ private struct SearchResultRowView: View {
             : "\(safeMinutes) min"
 
         HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(
-                descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
-                size: 40,
-                cornerRadius: 10
-            )
+            EntityLeadingArtworkView(descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item), artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL), size: 40, cornerRadius: 10)
 
             VStack(alignment: .leading, spacing: 5) {
                 Text(highlightedText(item.title, matching: query))
@@ -1084,11 +1080,7 @@ private struct CollectionArticleRowView: View {
         let excerpt = previewStyle == .summary ? ArticleEditorialMetadata.displayExcerpt(for: item) : ""
 
         HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(
-                descriptor: imageDescriptor,
-                size: 40,
-                cornerRadius: 10
-            )
+            EntityLeadingArtworkView(descriptor: imageDescriptor, artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL), size: 40, cornerRadius: 10)
 
             VStack(alignment: .leading, spacing: 4) {
                 Text(item.title)

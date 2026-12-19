@@ -142,4 +142,93 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertNil(RemoteImageCache.shared.cachedImage(for: probeURL))
         XCTAssertNil(RemoteImageCache.shared.memoryImage(for: probeURL))
     }
+
+    func testRssHubFullHtmlDescriptionPromotesToFullBodyAndPersistsCoverArtwork() throws {
+        // Golden RSSHub /sspai/index pattern: full article HTML inside <description> (no <content:encoded>)
+        // with cover image + inline cdnfile.sspai.com image and NO truncation suffix.
+        let rssHubSspaiXML = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0">
+          <channel>
+            <title>少数派</title>
+            <link>https://sspai.com</link>
+            <item>
+              <title>少数派完整正文测试：从 RSSHub 提取完整排版与内联配图</title>
+              <link>https://sspai.com/post/121048</link>
+              <author>少数派编辑部</author>
+              <description><![CDATA[
+                <img src="https://cdnfile.sspai.com/2026/12/18/cover-hero.jpeg?imageView2/2/w/1120/format/webp" alt="头图" />
+                <p>这是一篇通过 RSSHub 路由返回的完整长文正文，不包含任何截断省略号或查看全文提示，涵盖了从内容解析、图片防盗链 Referer 策略到多语言订阅体验的完整工程实践。我们希望每一张正文配图与文章头图在 Feeds 列表和阅读器内部都能一次加载成功。</p>
+                <h2>完整正文与图片保留</h2>
+                <p>在第二段中我们进一步验证了当 RSS 2.0 源没有提供 content:encoded 标签，但 description 包含完整富文本 HTML 时，本地解析器也会自动将其提升为完整正文并保留全部内联图片块。</p>
+                <figure><img data-original="https://cdnfile.sspai.com/2026/12/18/inline-figure.png" alt="配图" /></figure>
+              ]]></description>
+            </item>
+          </channel>
+        </rss>
+        """
+        let fetcher = RSSFeedFetcher()
+        let baseURL = try XCTUnwrap(URL(string: "https://sspai.com/"))
+        let parsed = try fetcher.parse(data: Data(rssHubSspaiXML.utf8), baseURL: baseURL, maxEntries: 10)
+        XCTAssertEqual(parsed.entries.count, 1)
+
+        let entry = try XCTUnwrap(parsed.entries.first)
+        XCTAssertEqual(entry.bodyCompleteness, .full)
+        XCTAssertEqual(
+            entry.coverImageURL,
+            "https://cdnfile.sspai.com/2026/12/18/cover-hero.jpeg?imageView2/2/w/1120/format/webp"
+        )
+        let imageBlocks = entry.blocks.filter { $0.blockType == "image" }
+        XCTAssertEqual(imageBlocks.count, 2)
+        XCTAssertEqual(imageBlocks.last?.mediaRef, "https://cdnfile.sspai.com/2026/12/18/inline-figure.png")
+
+        // Ingesting into ReaderPodAppStore via rsshub:// subscription must succeed and persist cover artwork
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), subscriptions: [], apiBaseURL: nil)
+        XCTAssertTrue(store.subscribeFeed(urlString: "rsshub://sspai/index", title: "少数派", siteDomainOverride: "sspai.com"))
+        let sub = try XCTUnwrap(store.subscriptions.first(where: { $0.feedURL == "rsshub://sspai/index" }))
+        XCTAssertEqual(sub.siteDomain, "sspai.com")
+
+        let inserted = store.ingestAlreadyParsedFeed(parsed, subscriptionID: sub.id)
+        XCTAssertEqual(inserted, 1)
+
+        let savedItem = try XCTUnwrap(store.items.first(where: { $0.canonicalURL == "https://sspai.com/post/121048" }))
+        XCTAssertEqual(savedItem.bodyCompleteness, .full)
+        XCTAssertEqual(savedItem.importStatus, "ready")
+        XCTAssertEqual(
+            savedItem.discoveryCoverURL?.absoluteString,
+            "https://cdnfile.sspai.com/2026/12/18/cover-hero.jpeg?imageView2/2/w/1120/format/webp"
+        )
+        XCTAssertEqual(
+            PodcastArtworkCache.url(itemID: savedItem.id, canonicalURL: savedItem.canonicalURL, title: savedItem.title)?.absoluteString,
+            "https://cdnfile.sspai.com/2026/12/18/cover-hero.jpeg?imageView2/2/w/1120/format/webp"
+        )
+    }
+
+    func testLanguagePreferencesDiscoveryLanguagesSmartDefaultsAndPersistence() {
+        let suiteName = "app.readerpod.tests.lang.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["zh-Hans-CN"]), ["zh-Hans", "en"])
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["en-US"]), ["en"])
+        XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["ja-JP", "en-US"]), ["ja", "en"])
+
+        let prefs = LanguagePreferences(defaults: defaults)
+        prefs.feedDiscoveryShowAllLanguages = false
+        prefs.feedDiscoveryLanguages = ["zh-Hans", "en"]
+        XCTAssertEqual(prefs.feedDiscoveryPillLabel, "简体中文 · EN")
+
+        prefs.addFeedDiscoveryLanguage("ja")
+        XCTAssertEqual(prefs.feedDiscoveryLanguages, ["zh-Hans", "en", "ja"])
+        XCTAssertEqual(prefs.feedDiscoveryPillLabel, "简体中文 · EN +1")
+
+        prefs.feedDiscoveryShowAllLanguages = true
+        XCTAssertEqual(prefs.feedDiscoveryPillLabel, "All")
+        XCTAssertNil(prefs.activeFeedDiscoveryFilterCodes)
+
+        // Verify persistence across instances
+        let reloaded = LanguagePreferences(defaults: defaults)
+        XCTAssertEqual(reloaded.feedDiscoveryLanguages, ["zh-Hans", "en", "ja"])
+        XCTAssertTrue(reloaded.feedDiscoveryShowAllLanguages)
+    }
 }

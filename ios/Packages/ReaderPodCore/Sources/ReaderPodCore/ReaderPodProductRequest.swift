@@ -19,7 +19,11 @@ public struct ReaderPodProductRequest: Sendable {
                     return path.count == 3 || (path.count == 4 && path[3] == "download")
                 }
                 return method == "POST" && path.count == 4 && path[3] == "complete"
-            case .feed: return method == "POST" && path == ["feeds", "fetch"]
+            case .feed:
+                if method == "POST" {
+                    return path == ["feeds", "fetch"] || path == ["feeds", "resolve"]
+                }
+                return method == "GET" && path == ["feeds", "directory"]
             case .extract: return method == "POST" && path == ["extract"]
             case .synthesis: return method == "POST" && path == ["reader-audio", "audio", "synthesize"]
             case .publisher: return method == "GET" && path == ["publishers", "brand"]
@@ -30,7 +34,9 @@ public struct ReaderPodProductRequest: Sendable {
                       !["batch", "cold-start", "enrich", "upsert", "avatar"].contains(path[1]) else { return false }
                 return path.count == 2 || (path.count == 3 && path[2] == "articles")
             case .artwork:
-                guard method == "GET", path.count == 3 else { return false }
+                guard method == "GET" else { return false }
+                if path == ["media", "image"] { return true }
+                guard path.count == 3 else { return false }
                 return Array(path.prefix(2)) == ["authors", "avatar"] || Array(path.prefix(2)) == ["publishers", "asset"]
             }
         }

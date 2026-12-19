@@ -193,12 +193,17 @@ public final class RSSFeedFetcher: Sendable {
         self.transport = transport
     }
 
-    public func fetchFeed(from urlString: String, maxEntries: Int = 15) async throws -> ParsedRSSFeed {
+    public func fetchFeed(
+        from urlString: String,
+        maxEntries: Int = 15,
+        fallbackFeedURL: String? = nil
+    ) async throws -> ParsedRSSFeed {
         if self === Self.shared {
             let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
                 from: urlString,
                 maxEntries: maxEntries,
-                discover: false
+                discover: false,
+                fallbackFeedURL: fallbackFeedURL
             )
             return result.feed
         }
@@ -228,13 +233,15 @@ public final class RSSFeedFetcher: Sendable {
     /// falling back cleanly to local direct XML/discovery parsing only if Edge is unavailable.
     public func fetchFeedWithDiscovery(
         from urlString: String,
-        maxEntries: Int = 15
+        maxEntries: Int = 15,
+        fallbackFeedURL: String? = nil
     ) async throws -> (feed: ParsedRSSFeed, resolvedFeedURL: URL) {
         if self === Self.shared {
             let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
                 from: urlString,
                 maxEntries: maxEntries,
-                discover: true
+                discover: true,
+                fallbackFeedURL: fallbackFeedURL
             )
             return (result.feed, result.resolvedFeedURL)
         }
@@ -366,7 +373,16 @@ public final class RSSFeedFetcher: Sendable {
     }
 
     private func validatedHTTPURL(from urlString: String) throws -> URL {
-        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if FeedURLValidator.isRssHubScheme(trimmed) {
+            throw RSSFeedFetcherError.categorized(
+                category: .http5xx,
+                upstreamStatus: 503,
+                retryAfterSeconds: nil,
+                requestID: nil
+            )
+        }
+        guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             throw RSSFeedFetcherError.invalidURL
@@ -880,11 +896,12 @@ enum RSSHTMLContentParser {
         baseURL: URL?,
         seenImages: inout Set<String>
     ) -> RSSFeedBlock? {
-        let rawSrc = RSSFeedFetcher.extractHTMLAttribute("src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-original", from: imgTag)
-        guard let rawSrc,
-              let resolved = RSSFeedFetcher.resolveHTTPURL(rawSrc, relativeTo: baseURL) else {
+        let srcCandidates = [
+            RSSFeedFetcher.extractHTMLAttribute("src", from: imgTag),
+            RSSFeedFetcher.extractHTMLAttribute("data-original", from: imgTag),
+            RSSFeedFetcher.extractHTMLAttribute("data-src", from: imgTag)
+        ].compactMap { $0 }
+        guard let resolved = srcCandidates.compactMap({ RSSFeedFetcher.resolveHTTPURL($0, relativeTo: baseURL) }).first else {
             return nil
         }
 
@@ -1180,9 +1197,45 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         guard !cleanTitle.isEmpty, !cleanLink.isEmpty else { return }
 
         let entryBaseURL = URL(string: cleanLink) ?? baseURL
-        let contentBlocks = entryContent.isEmpty
+        let rawContentBlocks = entryContent.isEmpty
             ? []
             : RSSHTMLContentParser.extractBlocks(fromHTML: entryContent, baseURL: entryBaseURL)
+        let summaryBlocks = entrySummary.isEmpty
+            ? []
+            : RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
+
+        let summaryFullPlainText = summaryBlocks
+            .filter { $0.blockType != "image" && $0.blockType != "divider" }
+            .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        // RSS 2.0 full-HTML <description> promotion (matches Edge feed-parser.ts & Django service.py):
+        // RSSHub routes (e.g. rsshub://sspai/index) emit full HTML bodies inside <description> with no <content:encoded>.
+        // Promote when non-truncated AND rich (>= 240 chars OR multiple block/image tags with >= 120 chars),
+        // while keeping truncated teasers (e.g. sspai.com/feed ending with `...查看全文`) strictly `.summaryOnly`.
+        let promotedDescriptionAsContent: Bool = {
+            guard entryContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  !entrySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return false
+            }
+            guard !BodyCompletenessPolicy.hasTruncationSignal(rawHTML: entrySummary, plainText: summaryFullPlainText) else {
+                return false
+            }
+            if summaryFullPlainText.count >= 240 {
+                return true
+            }
+            let hasRichBlocksOrImages = summaryBlocks.count >= 2
+                || summaryBlocks.contains(where: { $0.blockType == "image" })
+                || Self.hasMultipleStructuralBlockTags(in: entrySummary)
+            return hasRichBlocksOrImages && summaryFullPlainText.count >= 120
+        }()
+
+        let effectiveContentHTML: String? = {
+            if !entryContent.isEmpty { return entryContent }
+            return promotedDescriptionAsContent ? entrySummary : nil
+        }()
+        let contentBlocks = promotedDescriptionAsContent ? summaryBlocks : rawContentBlocks
         let contentPlainText = contentBlocks
             .filter { $0.blockType != "image" && $0.blockType != "divider" }
             .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1190,7 +1243,6 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             .joined(separator: "\n")
 
         let summaryText: String = {
-            let summaryBlocks = RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
             if let firstSummary = summaryBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText {
                 return firstSummary
             }
@@ -1198,7 +1250,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         }()
 
         let completeness = BodyCompletenessPolicy.classifyFeedEntry(
-            contentHTML: entryContent.isEmpty ? nil : entryContent,
+            contentHTML: effectiveContentHTML,
             contentText: contentPlainText.isEmpty ? nil : contentPlainText,
             summaryText: summaryText.isEmpty ? nil : summaryText
         )
@@ -1215,7 +1267,10 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             if !entryBestMediaURL.isEmpty {
                 return entryBestMediaURL
             }
-            return contentBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
+            if let contentImg = contentBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef {
+                return contentImg
+            }
+            return summaryBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
         }()
         let entry = RSSFeedEntry(
             title: cleanTitle,
@@ -1230,6 +1285,11 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             contentVersion: 1
         )
         entries.append(entry)
+    }
+
+    private static func hasMultipleStructuralBlockTags(in html: String) -> Bool {
+        let matches = html.matches(of: #/<(?:p|img|h[1-6]|figure|blockquote|ul|ol|pre|table)\b/#.ignoresCase())
+        return matches.count >= 2
     }
 
     private static func normalizedCoverURL(_ raw: String) -> String {

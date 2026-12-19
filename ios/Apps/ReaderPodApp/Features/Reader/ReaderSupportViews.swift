@@ -294,6 +294,7 @@ struct EmbeddedTweetCardView: View {
                         if let imgURL = URL(string: imgStr) {
                             NaturalFitRemoteImage(
                                 url: imgURL,
+                                refererURL: ImageRefererPolicy.originReferer(forArticleURLString: payload.tweetURL),
                                 cornerRadius: 10,
                                 maxHeight: 420,
                                 surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
@@ -369,6 +370,7 @@ struct EmbeddedTweetCardView: View {
                         if let coverStr = quoted.articleCoverURL, let coverURL = URL(string: coverStr) {
                             FixedAspectImage(
                                 url: coverURL,
+                                refererURL: ImageRefererPolicy.originReferer(forArticleURLString: quoted.tweetURL),
                                 height: 150,
                                 cornerRadius: 0,
                                 contentMode: .fill,
@@ -442,6 +444,7 @@ struct EmbeddedTweetCardView: View {
             } else if let firstImg = quoted.imageURLs.first, let imgURL = URL(string: firstImg) {
                 NaturalFitRemoteImage(
                     url: imgURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: quoted.tweetURL),
                     cornerRadius: 8,
                     maxHeight: 280,
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
@@ -819,6 +822,7 @@ public struct PaywallDirectHandoffView: View {
             if let heroCoverURL {
                 FixedAspectImage(
                     url: heroCoverURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                     aspectRatio: 1.5,
                     cornerRadius: DesignTokens.Radius.md,
                     placeholder: {

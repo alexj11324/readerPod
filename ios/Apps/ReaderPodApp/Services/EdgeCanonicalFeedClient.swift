@@ -27,36 +27,39 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
     private var inFlight: [String: InFlightEntry] = [:]
 
     /// Fetches a feed through Edge `POST /v1/feeds/fetch` (single-flight deduplicated),
-    /// falling back to local `RSSFeedFetcher` ONLY if the Edge gateway itself is unreachable.
+    /// supporting both standard `http(s)://` feeds and `rsshub://<namespace>/<path>` routes.
+    /// Falls back to local `RSSFeedFetcher` ONLY for `http(s)://` feeds (or an explicit HTTP `fallbackFeedURL`)
+    /// if the Edge gateway itself is unreachable or hasn't enabled RSSHub yet.
     public func fetchCanonicalFeed(
         from rawURL: String,
         maxEntries: Int = 15,
         etag: String? = nil,
         lastModified: String? = nil,
         discover: Bool = true,
-        operationID: String? = nil
+        operationID: String? = nil,
+        fallbackFeedURL: String? = nil
     ) async throws -> CanonicalFeedResult {
-        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let validatedURL = URL(string: trimmed),
-              let scheme = validatedURL.scheme?.lowercased(),
-              scheme == "http" || scheme == "https" else {
+        guard let normalized = FeedURLValidator.normalizedFeedURL(rawURL, allowBareDomain: false),
+              let validatedURL = URL(string: normalized) else {
             throw RSSFeedFetcherError.invalidURL
         }
+        let normalizedFallback = fallbackFeedURL.flatMap { FeedURLValidator.normalizedFeedURL($0, allowBareDomain: false) }
 
         guard let lease = await LiveServicesManager.productReadLease else {
             throw URLError(.userAuthenticationRequired)
         }
-        let key = "\(lease.session)|\(lease.generation)|\(trimmed.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")"
+        let key = "\(lease.session)|\(lease.generation)|\(normalized.lowercased())|\(maxEntries)|\(discover ? 1 : 0)|\(etag ?? "")|\(lastModified ?? "")|\(normalizedFallback ?? "")"
         let task = acquireTask(
             key: key,
             lease: lease,
-            feedURL: trimmed,
+            feedURL: normalized,
             validatedURL: validatedURL,
             maxEntries: maxEntries,
             etag: etag,
             lastModified: lastModified,
             discover: discover,
-            operationID: operationID
+            operationID: operationID,
+            fallbackFeedURL: normalizedFallback
         )
 
         let releaseOnce = OSAllocatedUnfairLock<Bool>(initialState: false)
@@ -95,7 +98,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         etag: String?,
         lastModified: String?,
         discover: Bool,
-        operationID: String?
+        operationID: String?,
+        fallbackFeedURL: String?
     ) -> Task<CanonicalFeedResult, Error> {
         lock.lock()
         defer { lock.unlock() }
@@ -117,7 +121,8 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 etag: etag,
                 lastModified: lastModified,
                 discover: discover,
-                operationID: operationID
+                operationID: operationID,
+                fallbackFeedURL: fallbackFeedURL
             )
         }
         inFlight[key] = InFlightEntry(task: task, waiterCount: 1)
@@ -154,8 +159,10 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         etag: String?,
         lastModified: String?,
         discover: Bool,
-        operationID: String?
+        operationID: String?,
+        fallbackFeedURL: String?
     ) async throws -> CanonicalFeedResult {
+        let isRssHub = FeedURLValidator.isRssHubScheme(feedURL)
         let apiBase = LiveServicesManager.apiBaseURL
         let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
         let edgeEndpoint = versionedBase.appendingPathComponent("feeds/fetch")
@@ -189,9 +196,31 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 throw error
             }
             Self.logger.debug("Edge /v1/feeds/fetch unreachable for an admitted session")
+            if isRssHub {
+                if let fallbackFeedURL, !FeedURLValidator.isRssHubScheme(fallbackFeedURL) {
+                    return try await admittedFallback(lease: lease, urlString: fallbackFeedURL, maxEntries: maxEntries, discover: discover)
+                }
+                throw RSSFeedFetcherError.categorized(
+                    category: .http5xx,
+                    upstreamStatus: 503,
+                    retryAfterSeconds: nil,
+                    requestID: reqID
+                )
+            }
             return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
         }
         guard let http = response as? HTTPURLResponse else {
+            if isRssHub {
+                if let fallbackFeedURL, !FeedURLValidator.isRssHubScheme(fallbackFeedURL) {
+                    return try await admittedFallback(lease: lease, urlString: fallbackFeedURL, maxEntries: maxEntries, discover: discover)
+                }
+                throw RSSFeedFetcherError.categorized(
+                    category: .http5xx,
+                    upstreamStatus: 503,
+                    retryAfterSeconds: nil,
+                    requestID: reqID
+                )
+            }
             return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
         }
         let responseReqID = ReliabilityPrivacySanitizer.sanitizeRequestID(
@@ -201,13 +230,36 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         if http.statusCode == 200,
            let decoded = try? JSONDecoder().decode(EdgeFeedFetchResponseDTO.self, from: data) {
             let resolvedURL = URL(string: decoded.resolvedFeedURL) ?? validatedURL
-            let parsed = Self.mapToParsedRSSFeed(decoded, fallbackBaseURL: resolvedURL)
+            let upstreamBaseURL = decoded.siteURL.flatMap(URL.init(string:))
+                ?? FeedURLValidator.upstreamSiteURL(forRssHubRoute: decoded.resolvedFeedURL)
+                ?? resolvedURL
+            let parsed = Self.mapToParsedRSSFeed(decoded, fallbackBaseURL: upstreamBaseURL)
             return CanonicalFeedResult(
                 feed: parsed,
                 resolvedFeedURL: resolvedURL,
                 parserPath: "edge_canonical",
                 upstreamStatus: decoded.upstreamStatus,
                 requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(decoded.requestID) ?? responseReqID
+            )
+        }
+
+        // If Edge returned 404/503/422 for an rsshub:// route (e.g. pre-deploy Edge or RSSHub temporarily down)
+        // and the caller supplied an explicit HTTP fallbackFeedURL, try that fallback via Edge first.
+        if isRssHub,
+           (http.statusCode == 404 || http.statusCode == 503 || http.statusCode == 422),
+           let fallbackFeedURL,
+           !FeedURLValidator.isRssHubScheme(fallbackFeedURL),
+           let fallbackValidated = URL(string: fallbackFeedURL) {
+            return try await executeEdgeFirstFetch(
+                lease: lease,
+                feedURL: fallbackFeedURL,
+                validatedURL: fallbackValidated,
+                maxEntries: maxEntries,
+                etag: etag,
+                lastModified: lastModified,
+                discover: discover,
+                operationID: operationID,
+                fallbackFeedURL: nil
             )
         }
 
@@ -223,6 +275,18 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                     requestID: ReliabilityPrivacySanitizer.sanitizeRequestID(errDTO.requestID) ?? responseReqID
                 )
             }
+        }
+
+        // Never attempt direct on-device XML fetch for rsshub:// routes — fail closed cleanly.
+        if isRssHub {
+            throw RSSFeedFetcherError.categorized(
+                category: (http.statusCode == 503 || http.statusCode == 404)
+                    ? .http5xx
+                    : FeedRefreshErrorCategory.fromHTTPStatus(http.statusCode),
+                upstreamStatus: http.statusCode,
+                retryAfterSeconds: nil,
+                requestID: responseReqID
+            )
         }
 
         // Preserve the prior fallback only for an already admitted, unchanged account.
