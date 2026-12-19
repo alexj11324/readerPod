@@ -809,7 +809,7 @@ enum ReaderAnnotationMatcher {
 
 enum ReaderActiveSheet: Identifiable {
     case folio(selectedBlock: ContentBlock?, selectedQuote: String?, initialPrompt: String?)
-    case audioPlayer, notebook, similar, editTags, appearance
+    case audioPlayer, notebook, similar, editTags, appearance, relatedNotes
     case annotationEditor(block: ContentBlock, anchor: HighlightAnchor?, selectedQuote: String?)
     case safari(URL)
 
@@ -821,6 +821,7 @@ enum ReaderActiveSheet: Identifiable {
         case .similar: return "similar"
         case .editTags: return "editTags"
         case .appearance: return "appearance"
+        case .relatedNotes: return "relatedNotes"
         case .annotationEditor(let b, let anchor, _):
             let offsetKey = anchor?.utf16Start.map(String.init) ?? "block"
             return "annotationEditor-\(b.locatorID)-\(offsetKey)"
