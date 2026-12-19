@@ -15,6 +15,7 @@
     "CF_AI_GATEWAY_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
     "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
     "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
+    "VERTEX_PROJECT_ID": "crucial-robot-487704-q4",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "true",
     "DISCOVER_PUBLIC_READING": "true",
     "JEV_MONTHLY_BUDGET_USD": "5.0",
