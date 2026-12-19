@@ -51,7 +51,8 @@ import Testing
     var restored = AccountOnboarding<String>()
     restored.select("A:S", cachedCompletion: owner.matches(in: afterRelaunch))
     #expect(restored.route(for: "A:S") == .cachedCompleted)
-    #expect(restored.begin(for: "A:S", completing: false))
+    let refresh = restored.begin(for: "A:S", completing: false)
+    #expect(refresh)
     #expect(restored.route(for: "A:S") == .cachedCompleted) // Slow cloud request never blocks entry.
     restored.select("A:S") // Foreground reconciliation for the same lease is a no-op.
     restored.receive(required: nil, for: "A:S", completing: false)
@@ -73,10 +74,12 @@ import Testing
 @Test func cachedOnboardingCannotMaskAnExplicitAuthorizationRejection() {
     var routing = AccountOnboarding<String>()
     routing.select("A:S", cachedCompletion: true)
-    #expect(routing.begin(for: "A:S", completing: false))
+    let refresh = routing.begin(for: "A:S", completing: false)
+    #expect(refresh)
     routing.receive(required: nil, for: "A:S", completing: false, authorizationRejected: true)
     #expect(routing.route(for: "A:S") == .lookupUnavailable)
-    #expect(routing.begin(for: "A:S", completing: false))
+    let retry = routing.begin(for: "A:S", completing: false)
+    #expect(retry)
     routing.receive(required: false, for: "A:S", completing: false)
     #expect(routing.route(for: "A:S") == .completed)
     routing.select("B:T")
