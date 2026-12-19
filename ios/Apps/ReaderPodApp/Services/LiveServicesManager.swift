@@ -449,6 +449,14 @@ public enum LiveServicesManager {
         )
     }
 
+    /// Always request RevenueCat server-signed responses explicitly rather than relying on SDK defaults.
+    /// `subscriptionVerification(from:allowingFree:)` requires `.verified` and rejects `.notRequested`.
+    static func makeRevenueCatConfiguration(apiKey: String) -> Configuration {
+        Configuration.Builder(withAPIKey: apiKey)
+            .with(entitlementVerificationMode: .informational)
+            .build()
+    }
+
     public static func configureIfNeeded() {
         guard !isConfigured else { return }
         isConfigured = true
@@ -492,7 +500,7 @@ public enum LiveServicesManager {
         if let rcKey = Bundle.main.object(forInfoDictionaryKey: "REVENUECAT_PUBLIC_API_KEY") as? String,
            !rcKey.isEmpty
         {
-            Purchases.configure(withAPIKey: rcKey)
+            Purchases.configure(with: makeRevenueCatConfiguration(apiKey: rcKey))
         }
 
         if isFreshInstallPurge {

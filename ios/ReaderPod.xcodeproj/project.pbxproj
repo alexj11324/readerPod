@@ -1894,7 +1894,7 @@
 			repositoryURL = "https://github.com/RevenueCat/purchases-ios-spm";
 			requirement = {
 				kind = upToNextMajorVersion;
-				minimumVersion = 5.0.0;
+				minimumVersion = 5.100.0;
 			};
 		};
 		E07F1FF4100B13125130C926 /* XCRemoteSwiftPackageReference "ZIPFoundation" */ = {

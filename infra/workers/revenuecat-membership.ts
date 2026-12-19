@@ -1,6 +1,15 @@
 export const DJANGO_MEMBERSHIP_HEADER = "X-ReaderPod-Membership";
 // ReaderPod's public RevenueCat project ID. Never select a billing project from a request.
 const READERPOD_REVENUECAT_PROJECT_ID = "proj8db184ba";
+// Canonical RevenueCat internal product ID -> App Store store_identifier map for proj8db184ba.
+// Live RevenueCat V2 /customers/{id}/subscriptions returns entitlement objects without embedded
+// product arrays; map known ReaderPod SKUs without requiring extra project-config key scopes.
+const READERPOD_REVENUECAT_STORE_IDENTIFIERS: Readonly<Record<string, string>> = {
+  prod8bad01ace2: "app.readerpod.plus.monthly",
+  prodc4022326c7: "app.readerpod.plus.annual",
+  prodf55253bdbf: "app.readerpod.pro.monthly",
+  prodccf07e272d: "app.readerpod.pro.annual",
+};
 
 export type PurchaseEnvironment = "production" | "sandbox";
 export interface RevenueCatMembershipEnv {
@@ -84,13 +93,23 @@ export async function verifiedRevenueCatMembership(
           const product = subscription.product_id && Array.isArray(products)
             ? products.map(record).find(item => item?.id === subscription.product_id)
             : null;
-          // Keep the existing public App Store identifier, not RevenueCat's internal ID.
-          const productId = typeof product?.store_identifier === "string" ? product.store_identifier : null;
+          // Keep the existing public App Store identifier, never RevenueCat's internal ID.
+          const mappedProductId = typeof subscription.product_id === "string"
+            ? READERPOD_REVENUECAT_STORE_IDENTIFIERS[subscription.product_id] ?? null
+            : null;
+          const productId = typeof product?.store_identifier === "string"
+            ? product.store_identifier
+            : mappedProductId;
+          const rawExpiresAt = typeof subscription.ends_at === "number"
+            ? subscription.ends_at
+            : typeof subscription.current_period_ends_at === "number"
+              ? subscription.current_period_ends_at
+              : null;
           best = {
             tier,
             status: subscription.status === "in_grace_period" ? "grace_period" : "active",
             product_id: productId,
-            expires_at: typeof subscription.ends_at === "number" ? new Date(subscription.ends_at).toISOString() : null,
+            expires_at: rawExpiresAt !== null ? new Date(rawExpiresAt).toISOString() : null,
             // V2 does not return a separately authenticated grace deadline.
             grace_period_expires_at: null,
           };

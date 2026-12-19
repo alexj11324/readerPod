@@ -36,7 +36,7 @@ packages:
     from: 1.0.0
   RevenueCat:
     url: https://github.com/RevenueCat/purchases-ios-spm
-    from: 5.0.0
+    from: 5.100.0
   PostHog:
     url: https://github.com/PostHog/posthog-ios
     from: 3.0.0
