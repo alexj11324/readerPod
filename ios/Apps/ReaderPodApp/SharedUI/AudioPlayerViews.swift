@@ -138,7 +138,7 @@ private struct MiniPlayerRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                failure.map { "\(item.title). \($0.message)" } ?? "Open audio player for \(item.title)"
+                failure.map { "\(item.title). \($0.message)" } ?? String(localized: "Open audio player for \(item.title)")
             )
             .accessibilityHint(failure?.canRetry == true ? "Retries playback." : "Opens the audio player.")
 
@@ -266,17 +266,17 @@ public struct FullAudioPlayerSheet: View {
 
     private var sleepTimerAccessibilityValue: String {
         switch controller.sleepTimerOption {
-        case .off:
-            return "Off"
-        case .endOfSection:
-            return "When chapter ends"
+        case .off: return String(localized: "Off")
+        case .endOfSection: return String(localized: "When chapter ends")
         case .endOfArticle:
-            return controller.isPlayingRemoteStream ? "When episode ends" : "When article ends"
+            return controller.isPlayingRemoteStream
+                ? String(localized: "When episode ends")
+                : String(localized: "When article ends")
         case .minutes(let mins):
             if let remaining = controller.sleepTimerRemainingLabel {
-                return "\(remaining) remaining"
+                return String(localized: "\(remaining) remaining")
             }
-            return mins == 60 ? "1 hour" : "\(mins) minutes"
+            return mins == 60 ? String(localized: "1 hour") : String(localized: "\(mins) minutes")
         }
     }
 
@@ -454,7 +454,7 @@ public struct FullAudioPlayerSheet: View {
                             HStack {
                                 Text(formatTime(isScrubbing ? scrubbedSeconds : controller.elapsedSeconds))
                                 Spacer()
-                                Text("-\(formatTime(max(0, controller.totalSeconds - (isScrubbing ? scrubbedSeconds : controller.elapsedSeconds))))")
+                                Text(verbatim: "-\(formatTime(max(0, controller.totalSeconds - (isScrubbing ? scrubbedSeconds : controller.elapsedSeconds))))")
                             }
                             .font(DesignTokens.Typography.caption.monospacedDigit())
                             .foregroundStyle(secondaryInk)
@@ -497,7 +497,9 @@ public struct FullAudioPlayerSheet: View {
                             }
                             .accessibilityLabel("Playback speed")
                             .accessibilityValue(
-                                "\(AudioPlayerController.formattedPlaybackRate(controller.playbackRate))\(controller.enhanceDialogue ? ", Enhance Dialogue on" : "")"
+                                controller.enhanceDialogue
+                                    ? String(localized: "\(AudioPlayerController.formattedPlaybackRate(controller.playbackRate)), Enhance Dialogue on")
+                                    : AudioPlayerController.formattedPlaybackRate(controller.playbackRate)
                             )
 
                             Spacer()
@@ -568,7 +570,11 @@ public struct FullAudioPlayerSheet: View {
                                 )
                                 Divider()
                                 ForEach(AudioPlayerController.availableSleepTimers.reversed(), id: \.self) { mins in
-                                    sleepTimerMenuButton(mins == 60 ? "1 hour" : "\(mins) minutes", option: .minutes(mins))
+                                    if mins == 60 {
+                                        sleepTimerMenuButton("1 hour", option: .minutes(mins))
+                                    } else {
+                                        sleepTimerMenuButton("\(mins) minutes", option: .minutes(mins))
+                                    }
                                 }
                                 Divider()
                                 sleepTimerMenuButton("Off", option: .off)
@@ -729,7 +735,7 @@ public struct FullAudioPlayerSheet: View {
     }
 
     @ViewBuilder
-    private func sleepTimerMenuButton(_ title: String, option: SleepTimerOption) -> some View {
+    private func sleepTimerMenuButton(_ title: LocalizedStringKey, option: SleepTimerOption) -> some View {
         Button {
             controller.setSleepTimer(option: option)
         } label: {
@@ -869,7 +875,7 @@ public struct FullAudioPlayerSheet: View {
                 }
             } label: {
                 HStack {
-                    Text(isChaptersExpanded ? "Chapters" : (controller.currentChapter?.title ?? "Chapters"))
+                    Text(isChaptersExpanded ? String(localized: "Chapters") : (controller.currentChapter?.title ?? String(localized: "Chapters")))
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(primaryInk)
                         .lineLimit(1)
@@ -885,7 +891,7 @@ public struct FullAudioPlayerSheet: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Chapters")
-            .accessibilityValue(isChaptersExpanded ? "Expanded" : (controller.currentChapter?.title ?? "Collapsed"))
+            .accessibilityValue(isChaptersExpanded ? String(localized: "Expanded") : (controller.currentChapter?.title ?? String(localized: "Collapsed")))
             .accessibilityHint(isChaptersExpanded ? "Collapses chapter list" : "Expands chapter list")
 
             if isChaptersExpanded {
@@ -903,7 +909,7 @@ public struct FullAudioPlayerSheet: View {
                                 }
                             } label: {
                                 HStack(spacing: 12) {
-                                    Text("\(chapter.index)")
+                                    Text(verbatim: "\(chapter.index)")
                                         .font(.subheadline.monospacedDigit())
                                         .foregroundStyle(isCurrent ? primaryInk : secondaryInk)
                                         .frame(width: 22, alignment: .leading)
@@ -986,7 +992,7 @@ public struct FullAudioPlayerSheet: View {
                                 }
                                 .buttonStyle(.plain)
                                 .accessibilityLabel(
-                                    "\(formatTime(Double(max(0, segment.startMS)) / 1000.0)). \(segment.text)"
+                                    Text(verbatim: "\(formatTime(Double(max(0, segment.startMS)) / 1000.0)). \(segment.text)")
                                 )
                                 .accessibilityAddTraits(isCurrent ? .isSelected : [])
                                 .id(segment.locatorID)

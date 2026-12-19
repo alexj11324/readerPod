@@ -163,7 +163,7 @@ struct AddTagsSheetView: View {
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     ForEach(committedTags, id: \.self) { tag in
                         HStack(spacing: DesignTokens.Spacing.xs) {
-                            Text("#\(tag)")
+                            Text(verbatim: "#\(tag)")
                                 .font(DesignTokens.Typography.subheadlineMedium)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
 
@@ -203,7 +203,7 @@ struct AddTagsSheetView: View {
                                 Image(systemName: "plus")
                                     .font(DesignTokens.Typography.badge)
                                     .foregroundStyle(DesignTokens.Colors.accent)
-                                Text("#\(tag)")
+                                Text(verbatim: "#\(tag)")
                                     .font(DesignTokens.Typography.subheadlineMedium)
                                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                             }

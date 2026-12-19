@@ -49,10 +49,6 @@ struct InlineArticleSummaryCard: View {
         languagePreferences.preferredReadingLanguage
     }
 
-    private var isChineseOutput: Bool {
-        targetLanguage == .zhHans
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
@@ -185,9 +181,7 @@ struct InlineArticleSummaryCard: View {
             }
         }
         if store.isOfflineMode {
-            errorMessage = isChineseOutput
-                ? "请联网后生成文章摘要。"
-                : "Connect to the internet to generate a summary."
+            errorMessage = String(localized: "Connect to the internet to generate a summary.")
             isLoading = false
             return
         }
@@ -201,7 +195,6 @@ struct InlineArticleSummaryCard: View {
 
         let targetItem = item
         let lang = targetLanguage
-        let chinese = isChineseOutput
 
         activeTask = Task { @MainActor in
             // Summary mode is server-authoritative; this compatibility string is ignored by the Edge handler.
@@ -247,14 +240,12 @@ struct InlineArticleSummaryCard: View {
                         language: lang
                     )
                 } else {
-                    errorMessage = chinese
-                        ? "暂时无法生成摘要，请重试。"
-                        : "Could not generate summary right now."
+                    errorMessage = String(localized: "Could not generate summary right now.")
                 }
             case .failure(let error):
                 if error != .cancelled {
                     summaryText = nil
-                    errorMessage = error.userFacingMessage(isChineseUI: chinese)
+                    errorMessage = error.userFacingMessage
                 }
             }
         }

@@ -238,7 +238,7 @@ public struct PDFOriginalDocumentView: View {
                 ContentUnavailableView(
                     "Original PDF Unavailable",
                     systemImage: "doc.questionmark",
-                    description: Text(loadErrorMessage ?? "The original PDF binary is not cached on this device.")
+                    description: Text(loadErrorMessage ?? String(localized: "The original PDF binary is not cached on this device."))
                 )
                 .accessibilityIdentifier("pdf.originalView.unavailable")
             }
@@ -251,7 +251,7 @@ public struct PDFOriginalDocumentView: View {
             if !Task.isCancelled {
                 loadedPayload = payload
                 if payload == nil {
-                    loadErrorMessage = "Could not open the saved local PDF file."
+                    loadErrorMessage = String(localized: "Could not open the saved local PDF file.")
                 }
                 isLoading = false
             }
@@ -303,7 +303,7 @@ public struct PDFOriginalDocumentView: View {
                         .accessibilityIdentifier("pdf.originalView.pageIndicator")
 
                     if !originalAnnotations.isEmpty {
-                        Text("• \(originalAnnotations.count) PDF note\(originalAnnotations.count == 1 ? "" : "s")")
+                        Text("• \(originalAnnotations.count) PDF notes")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .accessibilityIdentifier("pdf.annotationSpace.notice")

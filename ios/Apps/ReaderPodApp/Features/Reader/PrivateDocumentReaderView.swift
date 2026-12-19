@@ -60,7 +60,9 @@ private struct PrivateDocumentReaderView<Content: View>: View {
                     }
                 } else if item.importStatus == "fallback" || loadFailed {
                     ContentUnavailableView(
-                        item.importStatus == "fallback" ? "No readable text is available" : "Couldn’t open this document",
+                        item.importStatus == "fallback"
+                            ? String(localized: "No readable text is available")
+                            : String(localized: "Couldn’t open this document"),
                         systemImage: "book.closed"
                     )
                 } else {

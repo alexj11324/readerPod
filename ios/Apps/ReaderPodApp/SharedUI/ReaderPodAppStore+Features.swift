@@ -445,7 +445,7 @@ public extension ReaderPodAppStore {
         )
         persist(newItem, includeContent: !newItem.blocks.isEmpty)
         if !suppressBanner {
-            bannerMessage = "Saved \"\(newItem.title)\" to Queue."
+            bannerMessage = String(localized: "Saved \"\(newItem.title)\" to Queue.")
         }
         return newItem
     }
@@ -651,7 +651,7 @@ public extension ReaderPodAppStore {
                 moveItem(existing.id, to: .queue)
             }
             if !suppressBanner {
-                bannerMessage = "Already in your Queue."
+                bannerMessage = String(localized: "Already in your Queue.")
             }
             return existing
         }
@@ -721,7 +721,7 @@ public extension ReaderPodAppStore {
             }
         }
         if !suppressBanner {
-            bannerMessage = "Saved \"\(card.title)\" to Queue."
+            bannerMessage = String(localized: "Saved \"\(card.title)\" to Queue.")
         }
         return newItem
     }
@@ -757,7 +757,7 @@ public extension ReaderPodAppStore {
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
-        bannerMessage = "Personalization history and dismissals reset."
+        bannerMessage = String(localized: "Personalization history and dismissals reset.")
     }
 
     // MARK: - 004 Highlights, Notes & Notebook
@@ -1237,7 +1237,7 @@ public extension ReaderPodAppStore {
             object: nil
         )
 
-        bannerMessage = "Account deletion scheduled and local data cleared."
+        bannerMessage = String(localized: "Account deletion scheduled and local data cleared.")
     }
 
     // MARK: - 007 P1 Newsletter & EPUB/PDF Import
@@ -1314,7 +1314,7 @@ public extension ReaderPodAppStore {
             let cleanSnippet = dto.snippet.trimmingCharacters(in: .whitespacesAndNewlines)
             let firstParagraph = blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
             let summary = cleanSnippet.isEmpty ? (firstParagraph ?? blocks.first?.plainText ?? "") : cleanSnippet
-            let resolvedTitle = cleanTitle.isEmpty ? "Untitled Newsletter" : cleanTitle
+            let resolvedTitle = cleanTitle.isEmpty ? String(localized: "Untitled Newsletter") : cleanTitle
             let resolvedAuthor = cleanSender.isEmpty ? sourceDomain : cleanSender
 
             // Zone B/C private dedup: authorized email newsletter takes precedence over an unread public RSS duplicate in Inbox,
@@ -1408,7 +1408,7 @@ public extension ReaderPodAppStore {
             persist(item, includeContent: true)
         }
         let added = sortedNewestFirst.count
-        bannerMessage = "Synced \(added) new newsletter\(added == 1 ? "" : "s") to Feeds"
+        bannerMessage = String(localized: "Synced \(added) new newsletters to Feeds")
         return added
     }
 
@@ -1514,12 +1514,12 @@ public extension ReaderPodAppStore {
     @discardableResult
     func importP1Document(title: String, kind: P1DocumentKind, fileURL: URL? = nil) -> LibraryItemViewModel {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "Untitled \(kind.rawValue) Document"
+            ? String(localized: "Untitled \(kind.rawValue) Document")
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
         let articleID = "p1-\(kind.rawValue.lowercased())-\(UUID().uuidString.prefix(8))"
         let introText = kind == .epub
-            ? "Imported EPUB into your private library."
-            : "Imported PDF into your private library."
+            ? String(localized: "Imported EPUB into your private library.")
+            : String(localized: "Imported PDF into your private library.")
         let locatorPrefix = kind == .epub ? "epub_v1_00_0000" : "pdf_v1_p1_0000"
         let blocks = [
             ContentBlock(
@@ -1545,7 +1545,7 @@ public extension ReaderPodAppStore {
             canonicalURL: fileURL?.absoluteString ?? "https://local.getreaderpod.app/\(articleID)",
             sourceDomain: kind == .epub ? "epub.local" : "pdf.local",
             title: cleanTitle,
-            authors: ["Personal Import"],
+            authors: [String(localized: "Personal Import")],
             summary: introText,
             state: .queue,
             queueOrder: topOrder,
@@ -1566,7 +1566,7 @@ public extension ReaderPodAppStore {
             transcriptSegments: []
         )
         items.insert(newItem, at: 0)
-        bannerMessage = "Imported \(kind.rawValue) \"\(cleanTitle)\" to Queue."
+        bannerMessage = String(localized: "Imported \(kind.rawValue) \"\(cleanTitle)\" to Queue.")
         return newItem
     }
 }
@@ -1620,20 +1620,20 @@ extension LiveServicesManager {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
                 return AccountErrorPresentation(
-                    title: "You're Offline",
-                    message: "Connect to the internet and try again.",
+                    title: String(localized: "You're Offline"),
+                    message: String(localized: "Connect to the internet and try again."),
                     recovery: .retry
                 )
             case .timedOut:
                 return AccountErrorPresentation(
                     title: defaultTitle,
-                    message: "The request timed out. Check your connection and try again.",
+                    message: String(localized: "The request timed out. Check your connection and try again."),
                     recovery: .retry
                 )
             default:
                 return AccountErrorPresentation(
                     title: defaultTitle,
-                    message: "Couldn't reach ReaderPod right now. Check your connection and try again.",
+                    message: String(localized: "Couldn't reach ReaderPod right now. Check your connection and try again."),
                     recovery: .retry
                 )
             }
@@ -1642,14 +1642,14 @@ extension LiveServicesManager {
             switch accountError {
             case .notConfigured:
                 return AccountErrorPresentation(
-                    title: "Sign-In Unavailable",
+                    title: String(localized: "Sign-In Unavailable"),
                     message: accountError.localizedDescription,
                     recovery: .retry
                 )
             case .notSignedIn:
                 return AccountErrorPresentation(
-                    title: "Sign In Required",
-                    message: "Your session has expired. Sign in again to continue.",
+                    title: String(localized: "Sign In Required"),
+                    message: String(localized: "Your session has expired. Sign in again to continue."),
                     recovery: .signInAgain
                 )
             }
@@ -1659,13 +1659,13 @@ extension LiveServicesManager {
             case .incompleteSignUp(let status, _, _, let provider):
                 if status == "abandoned" {
                     return AccountErrorPresentation(
-                        title: "Sign-Up Expired",
+                        title: String(localized: "Sign-Up Expired"),
                         message: authError.localizedDescription,
                         recovery: provider == "Email" ? .resendCode : .retry
                     )
                 }
                 return AccountErrorPresentation(
-                    title: "Sign-Up Incomplete",
+                    title: String(localized: "Sign-Up Incomplete"),
                     message: authError.localizedDescription,
                     recovery: .retry
                 )
@@ -1674,16 +1674,16 @@ extension LiveServicesManager {
                 let recovery: AccountErrorRecovery
                 switch status {
                 case "needs_identifier":
-                    title = "Email Required"
+                    title = String(localized: "Email Required")
                     recovery = .editEmail
                 case "needs_second_factor":
-                    title = "Two-Factor Verification Required"
+                    title = String(localized: "Two-Factor Verification Required")
                     recovery = .retry
                 case "needs_new_password":
-                    title = "Password Reset Required"
+                    title = String(localized: "Password Reset Required")
                     recovery = .retry
                 default:
-                    title = "Additional Verification Required"
+                    title = String(localized: "Additional Verification Required")
                     recovery = .retry
                 }
                 return AccountErrorPresentation(
@@ -1693,13 +1693,13 @@ extension LiveServicesManager {
                 )
             case .sessionNotEstablished:
                 return AccountErrorPresentation(
-                    title: "Session Not Activated",
+                    title: String(localized: "Session Not Activated"),
                     message: authError.localizedDescription,
                     recovery: .retry
                 )
             case .sessionPendingTasks:
                 return AccountErrorPresentation(
-                    title: "Additional Setup Required",
+                    title: String(localized: "Additional Setup Required"),
                     message: authError.localizedDescription,
                     recovery: .retry
                 )
@@ -1709,7 +1709,7 @@ extension LiveServicesManager {
             switch deletionError {
             case .missingAuthToken:
                 return AccountErrorPresentation(
-                    title: "Sign In Required",
+                    title: String(localized: "Sign In Required"),
                     message: deletionError.localizedDescription,
                     recovery: .signInAgain
                 )
@@ -1725,20 +1725,20 @@ extension LiveServicesManager {
             switch appleAuthError.code {
             case .unknown:
                 return AccountErrorPresentation(
-                    title: "Apple Sign-In Unavailable",
-                    message: "Unable to sign in with Apple. Make sure you're signed in to your Apple Account in Settings, then try again.",
+                    title: String(localized: "Apple Sign-In Unavailable"),
+                    message: String(localized: "Unable to sign in with Apple. Make sure you're signed in to your Apple Account in Settings, then try again."),
                     recovery: .retry
                 )
             case .failed, .invalidResponse, .notHandled, .notInteractive:
                 return AccountErrorPresentation(
-                    title: "Apple Sign-In Failed",
-                    message: "Sign in with Apple couldn't be completed right now. Please try again or continue with Email.",
+                    title: String(localized: "Apple Sign-In Failed"),
+                    message: String(localized: "Sign in with Apple couldn't be completed right now. Please try again or continue with Email."),
                     recovery: .retry
                 )
             default:
                 return AccountErrorPresentation(
-                    title: "Apple Sign-In Failed",
-                    message: "Sign in with Apple couldn't be completed right now. Please try again.",
+                    title: String(localized: "Apple Sign-In Failed"),
+                    message: String(localized: "Sign in with Apple couldn't be completed right now. Please try again."),
                     recovery: .retry
                 )
             }
@@ -1746,29 +1746,29 @@ extension LiveServicesManager {
         let raw = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
         if raw.contains("missing_requirements") || raw.contains("form_param_nil") || raw.contains("form_param_missing") {
             return AccountErrorPresentation(
-                title: "Sign-Up Incomplete",
-                message: "Account creation requires additional information that isn't available through this sign-in method. Please try signing in with Email.",
+                title: String(localized: "Sign-Up Incomplete"),
+                message: String(localized: "Account creation requires additional information that isn't available through this sign-in method. Please try signing in with Email."),
                 recovery: .retry
             )
         }
         if raw.contains("sign_up_mode_restricted") || raw.contains("sign_up_restricted_waitlist") {
             return AccountErrorPresentation(
-                title: "Sign-Up Restricted",
-                message: "New account sign-ups are currently restricted for this sign-in method. Please try again later.",
+                title: String(localized: "Sign-Up Restricted"),
+                message: String(localized: "New account sign-ups are currently restricted for this sign-in method. Please try again later."),
                 recovery: .retry
             )
         }
         if raw.contains("external_account_exists") || raw.contains("oauth_account_already_connected") {
             return AccountErrorPresentation(
-                title: "Account Already Linked",
-                message: "This account is already linked to another ReaderPod sign-in method. Try signing in with your original method.",
+                title: String(localized: "Account Already Linked"),
+                message: String(localized: "This account is already linked to another ReaderPod sign-in method. Try signing in with your original method."),
                 recovery: .retry
             )
         }
         if raw.contains("too_many_requests") || raw.contains("rate_limit") || raw.contains("too many") {
             return AccountErrorPresentation(
-                title: "Too Many Attempts",
-                message: "You've made too many attempts in a short time. Please wait a moment and try again.",
+                title: String(localized: "Too Many Attempts"),
+                message: String(localized: "You've made too many attempts in a short time. Please wait a moment and try again."),
                 recovery: .retry
             )
         }
@@ -1776,36 +1776,36 @@ extension LiveServicesManager {
             || raw.contains("unauthorized") || raw.contains("401") || raw.contains("signed out")
         {
             return AccountErrorPresentation(
-                title: "Recent Sign-In Required",
-                message: "For your security, please sign in again before making this account change.",
+                title: String(localized: "Recent Sign-In Required"),
+                message: String(localized: "For your security, please sign in again before making this account change."),
                 recovery: .signInAgain
             )
         }
         if raw.contains("already") && (raw.contains("taken") || raw.contains("exists") || raw.contains("in use")) {
             return AccountErrorPresentation(
-                title: "Email Already in Use",
-                message: "That email address is already linked to another ReaderPod account. Try a different email.",
+                title: String(localized: "Email Already in Use"),
+                message: String(localized: "That email address is already linked to another ReaderPod account. Try a different email."),
                 recovery: .editEmail
             )
         }
         if raw.contains("invalid") && raw.contains("email") {
             return AccountErrorPresentation(
-                title: "Invalid Email Address",
-                message: "Please check the email format and try again.",
+                title: String(localized: "Invalid Email Address"),
+                message: String(localized: "Please check the email format and try again."),
                 recovery: .editEmail
             )
         }
         if raw.contains("expired") || raw.contains("verification_expired") {
             return AccountErrorPresentation(
-                title: "Verification Code Expired",
-                message: "That code has expired. Send a new verification code and try again.",
+                title: String(localized: "Verification Code Expired"),
+                message: String(localized: "That code has expired. Send a new verification code and try again."),
                 recovery: .resendCode
             )
         }
         if raw.contains("incorrect") || raw.contains("invalid_code") || raw.contains("form_code_incorrect") {
             return AccountErrorPresentation(
-                title: "Incorrect Code",
-                message: "That verification code didn't match. Please double-check it and try again.",
+                title: String(localized: "Incorrect Code"),
+                message: String(localized: "That verification code didn't match. Please double-check it and try again."),
                 recovery: .retry
             )
         }
@@ -1814,14 +1814,14 @@ extension LiveServicesManager {
                 || raw.contains("id_token") || raw.contains("oauth_token_retrieval_error")
         ) {
             return AccountErrorPresentation(
-                title: "Apple Sign-In Failed",
-                message: "Couldn't verify your Apple Account right now. Make sure you're signed in to your Apple Account in Settings, or continue with Email.",
+                title: String(localized: "Apple Sign-In Failed"),
+                message: String(localized: "Couldn't verify your Apple Account right now. Make sure you're signed in to your Apple Account in Settings, or continue with Email."),
                 recovery: .retry
             )
         }
         return AccountErrorPresentation(
             title: defaultTitle,
-            message: "We couldn't complete that request right now. Check your connection and try again.",
+            message: String(localized: "We couldn't complete that request right now. Check your connection and try again."),
             recovery: .retry
         )
     }

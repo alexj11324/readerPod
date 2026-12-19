@@ -242,7 +242,7 @@ public enum TextKit2SelectionMenuBuilder {
         if let onHighlight = handlers.onHighlight {
             customActions.append(
                 UIAction(
-                    title: "Highlight",
+                    title: String(localized: "Highlight"),
                     image: UIImage(systemName: "highlighter")
                 ) { _ in
                     onHighlight(defaultColor, .highlight)
@@ -262,7 +262,7 @@ public enum TextKit2SelectionMenuBuilder {
             }
             customActions.append(
                 UIMenu(
-                    title: "Highlight Color",
+                    title: String(localized: "Highlight Color"),
                     image: UIImage(systemName: "paintpalette"),
                     children: colorActions
                 )
@@ -270,7 +270,7 @@ public enum TextKit2SelectionMenuBuilder {
 
             customActions.append(
                 UIAction(
-                    title: "Underline",
+                    title: String(localized: "Underline"),
                     image: UIImage(systemName: "underline")
                 ) { _ in
                     onHighlight(defaultColor, .underline)
@@ -281,7 +281,7 @@ public enum TextKit2SelectionMenuBuilder {
         if let onNote = handlers.onNote {
             customActions.append(
                 UIAction(
-                    title: "Note",
+                    title: String(localized: "Note"),
                     image: UIImage(systemName: "square.and.pencil")
                 ) { _ in
                     onNote()
@@ -292,7 +292,7 @@ public enum TextKit2SelectionMenuBuilder {
         if let onAsk = handlers.onAskFolio {
             customActions.append(
                 UIAction(
-                    title: "Ask",
+                    title: String(localized: "Ask"),
                     image: UIImage(systemName: "bubble.left")
                 ) { _ in
                     onAsk()
@@ -303,7 +303,7 @@ public enum TextKit2SelectionMenuBuilder {
         if let onListen = handlers.onListenFromHere {
             customActions.append(
                 UIAction(
-                    title: "Play from here",
+                    title: String(localized: "Play from here"),
                     image: UIImage(systemName: "speaker.wave.2")
                 ) { _ in
                     onListen()
@@ -312,7 +312,7 @@ public enum TextKit2SelectionMenuBuilder {
         }
 
         let copyAction = UIAction(
-            title: "Copy",
+            title: String(localized: "Copy"),
             image: UIImage(systemName: "doc.on.doc")
         ) { _ in
             handlers.onCopy?()
@@ -336,7 +336,7 @@ public enum TextKit2SelectionMenuBuilder {
 
         if let onNote = handlers.onNote {
             actions.append(
-                UIAction(title: "Note", image: UIImage(systemName: "square.and.pencil")) { _ in
+                UIAction(title: String(localized: "Note"), image: UIImage(systemName: "square.and.pencil")) { _ in
                     onNote()
                 }
             )
@@ -356,7 +356,7 @@ public enum TextKit2SelectionMenuBuilder {
             }
             actions.append(
                 UIMenu(
-                    title: "Color",
+                    title: String(localized: "Color"),
                     image: UIImage(systemName: "paintpalette"),
                     children: colorActions
                 )
@@ -365,7 +365,9 @@ public enum TextKit2SelectionMenuBuilder {
 
         if let onToggleStyle = handlers.onToggleStyle {
             let nextStyle: HighlightPresentationStyle = handlers.currentStyle == .highlight ? .underline : .highlight
-            let title = nextStyle == .underline ? "Switch to Underline" : "Switch to Highlight"
+            let title = nextStyle == .underline
+                ? String(localized: "Switch to Underline")
+                : String(localized: "Switch to Highlight")
             let icon = nextStyle == .underline ? "underline" : "highlighter"
             actions.append(
                 UIAction(title: title, image: UIImage(systemName: icon)) { _ in
@@ -376,7 +378,7 @@ public enum TextKit2SelectionMenuBuilder {
 
         if let onCopy = handlers.onCopy {
             actions.append(
-                UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
+                UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in
                     onCopy()
                 }
             )
@@ -384,7 +386,7 @@ public enum TextKit2SelectionMenuBuilder {
 
         if let onAsk = handlers.onAskFolio {
             actions.append(
-                UIAction(title: "Ask", image: UIImage(systemName: "bubble.left")) { _ in
+                UIAction(title: String(localized: "Ask"), image: UIImage(systemName: "bubble.left")) { _ in
                     onAsk()
                 }
             )
@@ -393,7 +395,7 @@ public enum TextKit2SelectionMenuBuilder {
         if let onRemove = handlers.onRemove {
             actions.append(
                 UIAction(
-                    title: "Remove",
+                    title: String(localized: "Remove"),
                     image: UIImage(systemName: "trash"),
                     attributes: .destructive
                 ) { _ in

@@ -124,16 +124,16 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 
     public static func defaultTitle(for key: String) -> String {
         switch key {
-        case "top_picks": return "Top Stories"
-        case "for_you": return "For You"
-        case "deep_reads": return "Deep Reads"
-        case "five_min_reads": return "5-Min Reads"
-        case "rising": return "Rising"
-        case "topics": return "Topics"
-        case "because_you_read": return "Because You Read"
-        case "trending": return "Trending"
-        case "favorite_authors": return "Favorite Authors"
-        case "timeless_classics": return "Timeless Classics"
+        case "top_picks": return String(localized: "Top Stories")
+        case "for_you": return String(localized: "For You")
+        case "deep_reads": return String(localized: "Deep Reads")
+        case "five_min_reads": return String(localized: "5-Min Reads")
+        case "rising": return String(localized: "Rising")
+        case "topics": return String(localized: "Topics")
+        case "because_you_read": return String(localized: "Because You Read")
+        case "trending": return String(localized: "Trending")
+        case "favorite_authors": return String(localized: "Favorite Authors")
+        case "timeless_classics": return String(localized: "Timeless Classics")
         default:
             return key
                 .replacingOccurrences(of: "_", with: " ")
@@ -328,7 +328,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.catalogItemID = resolvedID.isEmpty ? UUID().uuidString : resolvedID
         self.articleID = Self.firstString(in: container, keys: [.articleID]) ?? self.catalogItemID
         self.canonicalURL = resolvedURL
-        self.title = Self.firstString(in: container, keys: [.title]) ?? "Untitled Article"
+        self.title = Self.firstString(in: container, keys: [.title]) ?? String(localized: "Untitled Article")
         self.summary = Self.firstString(in: container, keys: [.summary, .excerpt, .description]) ?? ""
         self.detectedLanguage = Self.firstString(in: container, keys: [.detectedLanguage, .language]) ?? "en"
         self.translatedTitle = Self.firstString(in: container, keys: [.translatedTitle])

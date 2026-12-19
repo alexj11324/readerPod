@@ -247,7 +247,7 @@ public struct ReaderTranslateToolbarButton: View {
                         preferences.preferredReadingLanguage = systemLang
                         onSelectTargetLanguage?(systemLang)
                     } label: {
-                        let title = "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))"
+                        let title = String(localized: "System (\(LanguagePreferences.defaultPreferredLanguage().displayName))")
                         if preferences.followsSystemLanguage {
                             Label(title, systemImage: "checkmark")
                         } else {
@@ -287,7 +287,7 @@ public struct ReaderTranslateToolbarButton: View {
     }
 
     @ViewBuilder
-    private func modeButton(_ mode: ReaderLanguageMode, title: String) -> some View {
+    private func modeButton(_ mode: ReaderLanguageMode, title: LocalizedStringKey) -> some View {
         Button {
             onSelectMode(mode)
         } label: {

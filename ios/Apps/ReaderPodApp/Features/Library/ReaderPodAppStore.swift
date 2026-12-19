@@ -1259,9 +1259,9 @@ public final class ReaderPodAppStore {
 
         // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
         if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
-            discoverErrorMessage = "Unable to reach Discover right now. Pull down to retry."
+            discoverErrorMessage = String(localized: "Unable to reach Discover right now. Pull down to retry.")
         } else if forceRefresh {
-            discoverErrorMessage = "Offline — showing cached Discover feed."
+            discoverErrorMessage = String(localized: "Offline — showing cached Discover feed.")
         }
     }
 
@@ -1531,7 +1531,7 @@ public final class ReaderPodAppStore {
         guard let parsed = normalizedWebURL(from: rawURL),
               let host = parsed.host?.lowercased(),
               !host.isEmpty else {
-            bannerMessage = "Enter a valid web URL (e.g. https://example.com/article)."
+            bannerMessage = String(localized: "Enter a valid web URL (e.g. https://example.com/article).")
             return nil
         }
 
@@ -1591,11 +1591,11 @@ public final class ReaderPodAppStore {
             }
             if !silentDuplicateBanner {
                 if needsReExtract {
-                    bannerMessage = "Re-extracting article in Queue…"
+                    bannerMessage = String(localized: "Re-extracting article in Queue…")
                 } else if wasInQueue {
-                    bannerMessage = "Already in your Queue."
+                    bannerMessage = String(localized: "Already in your Queue.")
                 } else {
-                    bannerMessage = "Already in your library — moved back to Queue."
+                    bannerMessage = String(localized: "Already in your library — moved back to Queue.")
                 }
             }
             return (updated, true)
@@ -1732,7 +1732,7 @@ public final class ReaderPodAppStore {
                         self.scheduleSpotlightDelete(canonicalIDs: replacedSpotlightIDs)
                     }
                     self.persist(synced, includeContent: true)
-                    self.bannerMessage = "Saved: \(synced.title)"
+                    self.bannerMessage = String(localized: "Saved: \(synced.title)")
 
                     let backendHasCover = backendBlocks.contains(where: { $0.blockType == "cover" || $0.blockType == "video" })
                     let backendImageCount = backendBlocks.filter { $0.blockType == "image" || $0.blockType == "cover" }.count
@@ -1796,7 +1796,7 @@ public final class ReaderPodAppStore {
             }
         }
         let resolvedItem = items.first(where: { $0.id == localID }) ?? newItem
-        bannerMessage = "Saved to your Queue."
+        bannerMessage = String(localized: "Saved to your Queue.")
         return (resolvedItem, false)
     }
 
@@ -2378,7 +2378,7 @@ public final class ReaderPodAppStore {
             || (updated.blocks.count <= 1 && (updated.blocks.first?.plainText.hasPrefix("Queued for extraction") == true || updated.blocks.first?.plainText.hasPrefix("Extraction failed") == true))
         guard hasOnlyPlaceholder || updated.importStatus != "ready" else {
             if showBanner {
-                bannerMessage = "Couldn't extract article: \(reason)"
+                bannerMessage = String(localized: "Couldn't extract article: \(reason)")
             }
             return
         }
@@ -2399,7 +2399,7 @@ public final class ReaderPodAppStore {
         items[idx] = updated
         persist(updated, includeContent: true)
         if showBanner {
-            bannerMessage = "Couldn't extract article: \(reason)"
+            bannerMessage = String(localized: "Couldn't extract article: \(reason)")
         }
     }
 
@@ -2662,7 +2662,7 @@ public final class ReaderPodAppStore {
         persist(updated, includeContent: true)
         deduplicateLibraryItems()
         if showSavedBanner {
-            bannerMessage = "Saved: \(updated.title)"
+            bannerMessage = String(localized: "Saved: \(updated.title)")
         }
     }
 
@@ -2823,7 +2823,12 @@ public final class ReaderPodAppStore {
     }
 
     public func moveItem(_ id: String, to newState: LibraryState) {
-        recordUndo(actionLabel: "Moved to \(newState.rawValue.capitalized)")
+        let moveLabel: String = switch newState {
+        case .inbox: String(localized: "Moved to Feeds")
+        case .queue: String(localized: "Moved to Queue")
+        case .archive: String(localized: "Moved to Archive")
+        }
+        recordUndo(actionLabel: moveLabel)
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].state = newState
         var updatedQueueOrder: Double?
@@ -2858,7 +2863,7 @@ public final class ReaderPodAppStore {
     }
 
     public func deleteItem(_ id: String) {
-        recordUndo(actionLabel: "Deleted item")
+        recordUndo(actionLabel: String(localized: "Deleted item"))
         pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
         pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
         let removedArticleID = items.first(where: { $0.id == id })?.articleID
@@ -2944,7 +2949,7 @@ public final class ReaderPodAppStore {
     public func setReadStatus(itemID: String, isRead: Bool) {
         guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
         let wasAlreadyRead = items[index].progressRatio >= 0.90
-        recordUndo(actionLabel: isRead ? "Marked as read" : "Marked as unread")
+        recordUndo(actionLabel: isRead ? String(localized: "Marked as read") : String(localized: "Marked as unread"))
         let newRatio = isRead ? 1.0 : 0.0
         let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
         items[index].progressRatio = newRatio
@@ -3000,8 +3005,7 @@ public final class ReaderPodAppStore {
 
     public func bulkArchive(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
-        recordUndo(actionLabel: "Archived \(label)")
+        recordUndo(actionLabel: String(localized: "Archived \(ids.count) items"))
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .archive
         }
@@ -3011,8 +3015,7 @@ public final class ReaderPodAppStore {
 
     public func bulkMoveToQueue(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
-        recordUndo(actionLabel: "Queued \(label)")
+        recordUndo(actionLabel: String(localized: "Queued \(ids.count) items"))
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].state = .queue
         }
@@ -3025,8 +3028,7 @@ public final class ReaderPodAppStore {
         while clean.hasPrefix("#") { clean.removeFirst() }
         let normalized = clean.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !ids.isEmpty, !normalized.isEmpty else { return }
-        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
-        recordUndo(actionLabel: "Tagged \(label) with #\(normalized)")
+        recordUndo(actionLabel: String(localized: "Tagged \(ids.count) items with #\(normalized)"))
         for idx in items.indices where ids.contains(items[idx].id) {
             items[idx].tags.removeAll { $0.caseInsensitiveCompare(normalized) == .orderedSame }
             items[idx].tags.insert(normalized, at: 0)
@@ -3038,8 +3040,7 @@ public final class ReaderPodAppStore {
 
     public func bulkDelete(_ ids: Set<String>) {
         guard !ids.isEmpty else { return }
-        let label = ids.count == 1 ? "1 item" : "\(ids.count) items"
-        recordUndo(actionLabel: "Deleted \(label)")
+        recordUndo(actionLabel: String(localized: "Deleted \(ids.count) items"))
         for id in ids {
             pendingProgressSyncTasks.removeValue(forKey: id)?.cancel()
             pendingNoteSyncTasks.removeValue(forKey: id)?.cancel()
@@ -3135,11 +3136,11 @@ public final class ReaderPodAppStore {
     public static func friendlyFeedErrorMessage(for error: Error) -> String {
         if let feedError = error as? RSSFeedFetcherError {
             return feedError.errorCategory.feedUserFacingMessage
-                ?? "Couldn't refresh this feed right now. Tap Retry to try again."
+                ?? String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.")
         }
         let category = FeedRefreshErrorCategory.classify(error)
         return category.feedUserFacingMessage
-            ?? "Couldn't refresh this feed right now. Tap Retry to try again."
+            ?? String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.")
     }
 
     public func validateAndSubscribeFeed(
@@ -3211,7 +3212,7 @@ public final class ReaderPodAppStore {
                 allowTitleUpdate: false
             )
             if inserted > 0 {
-                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Feeds from \(resolvedTitle)."
+                bannerMessage = String(localized: "Added \(inserted) articles to Feeds from \(resolvedTitle).")
             }
             if let apiClient {
                 Task {
@@ -3249,7 +3250,7 @@ public final class ReaderPodAppStore {
     @discardableResult
     public func refreshRSSFeed(id: String) async -> String? {
         guard let sub = subscriptions.first(where: { $0.id == id }) else {
-            return "This subscription could not be found."
+            return String(localized: "This subscription could not be found.")
         }
         do {
             let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
@@ -3270,7 +3271,7 @@ public final class ReaderPodAppStore {
                 allowTitleUpdate: false
             )
             if inserted > 0 {
-                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") from \(sub.title)."
+                bannerMessage = String(localized: "Added \(inserted) articles from \(sub.title).")
             }
             return nil
         } catch {
@@ -3325,7 +3326,7 @@ public final class ReaderPodAppStore {
                 durationMS: timer.elapsedMilliseconds(),
                 networkState: networkState
             )
-            bannerMessage = "Enter a valid feed URL."
+            bannerMessage = String(localized: "Enter a valid feed URL.")
             return false
         }
         let normalizedFeedKey = AuthorIdentityMatcher.normalizedFeedURL(normalizedFeedURL)
@@ -3451,7 +3452,7 @@ public final class ReaderPodAppStore {
         }
 
         if totalInserted > 0 {
-            bannerMessage = "Fetched \(totalInserted) new \(totalInserted == 1 ? "article" : "articles") from your feeds."
+            bannerMessage = String(localized: "Fetched \(totalInserted) new articles from your feeds.")
         }
         return totalInserted
     }
@@ -3478,7 +3479,7 @@ public final class ReaderPodAppStore {
                 allowTitleUpdate: allowTitleUpdate
             )
             if inserted > 0 {
-                bannerMessage = "Added \(inserted) \(inserted == 1 ? "article" : "articles") to Feeds from \(parsed.feedTitle ?? fallbackTitle)."
+                bannerMessage = String(localized: "Added \(inserted) articles to Feeds from \(parsed.feedTitle ?? fallbackTitle).")
             }
         } catch {
             let friendly = Self.friendlyFeedErrorMessage(for: error)

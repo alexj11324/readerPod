@@ -95,20 +95,20 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "This link is not a valid web address."
+            return String(localized: "This link is not a valid web address.")
         case .networkFailure(let detail):
-            return "Couldn't reach the page (\(detail))."
+            return String(localized: "Couldn't reach the page (\(detail)).")
         case .httpStatus(let code):
             if code == 404 {
-                return "Page not found (HTTP 404)."
+                return String(localized: "Page not found (HTTP 404).")
             } else if code == 401 || code == 403 {
-                return "This page requires sign-in or blocked access (HTTP \(code))."
+                return String(localized: "This page requires sign-in or blocked access (HTTP \(code)).")
             }
-            return "Server returned HTTP \(code)."
+            return String(localized: "Server returned HTTP \(code).")
         case .emptyResponse:
-            return "The page returned an empty response."
+            return String(localized: "The page returned an empty response.")
         case .unreadableContent:
-            return "Couldn't extract readable article text from this page."
+            return String(localized: "Couldn't extract readable article text from this page.")
         }
     }
 }
@@ -1305,7 +1305,7 @@ public enum LiveWebArticleExtractor {
         }
         guard !blocks.isEmpty else { return nil }
 
-        let titleCandidate = paragraphs.first ?? "Post by \(authorName)"
+        let titleCandidate = paragraphs.first ?? String(localized: "Post by \(authorName)")
         let cleanTitle = titleCandidate.count > 90
             ? String(titleCandidate.prefix(87)) + "…"
             : titleCandidate
@@ -2530,7 +2530,7 @@ public enum LiveWebArticleExtractor {
             return cleanedFilename
         }()
 
-        let summary = "Direct audio stream from \(cleanHost). Play audio or generate a synced AI transcript."
+        let summary = String(localized: "Direct audio stream from \(cleanHost). Play audio or generate a synced AI transcript.")
         let block = ContentBlock(
             locatorID: LocatorBuilder.blockLocator(position: 0, plainText: summary),
             position: 0,
@@ -2608,7 +2608,7 @@ public enum LiveWebArticleExtractor {
 
         if rawBlocks.filter({ $0.type != "image" }).isEmpty {
             let fallbackText = delegate.enclosureURL != nil
-                ? "Podcast episode from \(delegate.feedTitle ?? cleanHost). Press Play to stream audio."
+                ? String(localized: "Podcast episode from \(delegate.feedTitle ?? cleanHost). Press Play to stream audio.")
                 : episodeTitle
             rawBlocks.append(("paragraph", nil, fallbackText, nil))
         }

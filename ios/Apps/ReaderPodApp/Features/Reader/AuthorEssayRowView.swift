@@ -42,7 +42,11 @@ struct AuthorEssayRowView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isSaved ? "Remove \(row.essay.title) from Queue" : "Save \(row.essay.title) to Queue")
+            .accessibilityLabel(
+                isSaved
+                    ? String(localized: "Remove \(row.essay.title) from Queue")
+                    : String(localized: "Save \(row.essay.title) to Queue")
+            )
         }
         .contextMenu {
             Button(action: onToggleSaved) {

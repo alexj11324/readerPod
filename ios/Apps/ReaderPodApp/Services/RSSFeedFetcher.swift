@@ -169,13 +169,13 @@ public enum RSSFeedFetcherError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Invalid RSS or Atom feed URL."
+            return String(localized: "Invalid RSS or Atom feed URL.")
         case .httpError(let status):
-            return "Feed returned HTTP \(status)."
+            return String(localized: "Feed returned HTTP \(status).")
         case .parseFailed(let detail):
-            return "Could not parse feed XML: \(detail)"
+            return String(localized: "Could not parse feed XML: \(detail)")
         case .categorized(let category, _, _, _):
-            return category.feedUserFacingMessage ?? "Feed refresh failed."
+            return category.feedUserFacingMessage ?? String(localized: "Feed refresh failed.")
         }
     }
 }
@@ -278,7 +278,7 @@ public final class RSSFeedFetcher: Sendable {
             return (parsed, discovered)
         }
 
-        throw RSSFeedFetcherError.parseFailed("No RSS or Atom feed found for this site.")
+        throw RSSFeedFetcherError.parseFailed(String(localized: "No RSS or Atom feed found for this site."))
     }
 
     /// Discovers a valid RSS or Atom feed URL from a website URL by inspecting HTML
@@ -416,11 +416,11 @@ public final class RSSFeedFetcher: Sendable {
         parser.shouldResolveExternalEntities = false
         let ok = parser.parse()
         if !ok && delegate.entries.isEmpty {
-            let reason = parser.parserError?.localizedDescription ?? "Malformed XML"
+            let reason = parser.parserError?.localizedDescription ?? String(localized: "Malformed XML")
             throw RSSFeedFetcherError.parseFailed(reason)
         }
         if !delegate.recognizedFeedRoot && delegate.entries.isEmpty {
-            throw RSSFeedFetcherError.parseFailed("Document is not an RSS or Atom feed")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Document is not an RSS or Atom feed"))
         }
         let sortedEntries = Array(
             delegate.entries
