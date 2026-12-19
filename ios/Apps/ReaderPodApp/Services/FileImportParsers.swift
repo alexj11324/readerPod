@@ -44,6 +44,8 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
     public let canonicalMarkdown: String?
     public let epubLocatorBridge: EPUBLocatorBridge?
     public let pdfOCRReport: PDFOCRDocumentReport?
+    public let isArchived: Bool
+    public let isStarred: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -59,7 +61,9 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
         isFeedSubscription: Bool = false,
         canonicalMarkdown: String? = nil,
         epubLocatorBridge: EPUBLocatorBridge? = nil,
-        pdfOCRReport: PDFOCRDocumentReport? = nil
+        pdfOCRReport: PDFOCRDocumentReport? = nil,
+        isArchived: Bool = false,
+        isStarred: Bool = false
     ) {
         self.id = id
         self.title = title
@@ -75,6 +79,8 @@ public struct ImportedLibraryEntry: Identifiable, Equatable, Sendable {
         self.canonicalMarkdown = canonicalMarkdown
         self.epubLocatorBridge = epubLocatorBridge
         self.pdfOCRReport = pdfOCRReport
+        self.isArchived = isArchived
+        self.isStarred = isStarred
     }
 }
 
@@ -87,6 +93,9 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
     case invalidEPUB(String)
     case drmProtectedEPUB(String)
     case unsafeEPUB(String, reason: String)
+    case invalidArchive(String)
+    case encryptedArchive(String)
+    case unsafeArchive(String, reason: String)
 
     public var errorDescription: String? {
         switch self {
@@ -95,7 +104,7 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
         case .emptyFile(let name):
             return String(localized: "No importable articles, bookmarks, or highlights were found in \"\(name)\".")
         case .unsupportedFileType(let ext):
-            return String(localized: "Unsupported file format (\(ext)). Choose a Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file.")
+            return String(localized: "Unsupported file format (\(ext)). Choose a ZIP bundle, Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file.")
         case .invalidPDF(let name):
             return String(localized: "Could not open \"\(name)\" as a PDF document.")
         case .lockedPDF(let name):
@@ -106,6 +115,12 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
             return String(localized: "This EPUB is DRM-protected and cannot be imported. Use a DRM-free EPUB instead.")
         case .unsafeEPUB(_, let reason):
             return reason
+        case .invalidArchive(let name):
+            return String(localized: "\"\(name)\" is not a valid ZIP archive.")
+        case .encryptedArchive(let name):
+            return String(localized: "\"\(name)\" is password-protected or encrypted and cannot be imported until unlocked.")
+        case .unsafeArchive(_, let reason):
+            return reason
         }
     }
 }
@@ -114,11 +129,21 @@ public struct FileImportSummary: Equatable, Sendable {
     public let itemsAdded: Int
     public let highlightsAdded: Int
     public let feedsAdded: Int
+    public let duplicatesSkipped: Int
+    public let detectedSource: DetectedImportSource?
 
-    public init(itemsAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0) {
+    public init(
+        itemsAdded: Int,
+        highlightsAdded: Int,
+        feedsAdded: Int = 0,
+        duplicatesSkipped: Int = 0,
+        detectedSource: DetectedImportSource? = nil
+    ) {
         self.itemsAdded = itemsAdded
         self.highlightsAdded = highlightsAdded
         self.feedsAdded = feedsAdded
+        self.duplicatesSkipped = duplicatesSkipped
+        self.detectedSource = detectedSource
     }
 
     public var totalAdded: Int {
@@ -144,7 +169,7 @@ public enum KindleClippingsParser {
         let body: String
     }
 
-    /// Returns true if the text matches Amazon Kindle's `My Clippings.txt` format.
+    /// Returns true if the text matches Amazon Kindle's `My Clippings.txt` format (English & Chinese locales).
     public static func isKindleClippings(_ text: String) -> Bool {
         let normalized = normalizeNewlines(stripBOM(text))
         guard normalized.contains("==========") else { return false }
@@ -155,7 +180,15 @@ public enum KindleClippingsParser {
             || lower.contains("| location ")
             || lower.contains("| added on ")
             || normalized.contains("| 位置")
+            || normalized.contains("您在位置")
             || normalized.contains("您在第")
+            || normalized.contains("的标注")
+            || normalized.contains("的笔记")
+            || normalized.contains("的书签")
+            || normalized.contains("的標註")
+            || normalized.contains("的筆記")
+            || normalized.contains("添加于")
+            || normalized.contains("新增於")
     }
 
     /// Parses Amazon Kindle `My Clippings.txt` into one `ImportedLibraryEntry` per book.
@@ -374,9 +407,9 @@ public enum KindleClippingsParser {
         let lower = cleaned.lowercased()
 
         let kind: ClippingKind
-        if lower.contains("note") || cleaned.contains("笔记") {
+        if lower.contains("note") || cleaned.contains("笔记") || cleaned.contains("筆記") {
             kind = .note
-        } else if lower.contains("bookmark") || cleaned.contains("书签") {
+        } else if lower.contains("bookmark") || cleaned.contains("书签") || cleaned.contains("書籤") {
             kind = .bookmark
         } else {
             kind = .highlight
@@ -394,12 +427,31 @@ public enum KindleClippingsParser {
             if segLower.hasPrefix("added on ") {
                 let dateText = String(segment.dropFirst("Added on ".count)).trimmingCharacters(in: .whitespaces)
                 addedDate = parseKindleDate(dateText)
-            } else if segment.hasPrefix("添加于 ") {
-                let dateText = String(segment.dropFirst("添加于 ".count)).trimmingCharacters(in: .whitespaces)
+            } else if segment.hasPrefix("添加于") {
+                let dateText = String(segment.dropFirst("添加于".count)).trimmingCharacters(in: .whitespaces)
                 addedDate = parseKindleDate(dateText)
-            } else if segLower.contains("location") || segment.contains("位置") {
-                locationParts.append(segment)
-            } else if segLower.contains("page ") || segment.contains("页") {
+            } else if segment.hasPrefix("新增於") {
+                let dateText = String(segment.dropFirst("新增於".count)).trimmingCharacters(in: .whitespaces)
+                addedDate = parseKindleDate(dateText)
+            } else if segLower.contains("location") {
+                if let range = segment.range(of: "location ", options: .caseInsensitive) {
+                    let locValue = segment[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                    if !locValue.isEmpty {
+                        locationParts.append("Location \(locValue)")
+                    }
+                } else {
+                    locationParts.append(segment)
+                }
+            } else if segment.contains("位置") || segment.contains("页") || segment.contains("頁") {
+                if let pageMatch = segment.firstMatch(of: #/第\s*([0-9]+(?:-[0-9]+)?)\s*[页頁]/#) {
+                    locationParts.append("第 \(pageMatch.output.1) 页")
+                }
+                if let locMatch = segment.firstMatch(of: #/位置\s*(#?[0-9]+(?:-[0-9]+)?)/#) {
+                    locationParts.append("位置 \(locMatch.output.1)")
+                } else if locationParts.isEmpty {
+                    locationParts.append(segment)
+                }
+            } else if segLower.contains("page ") {
                 if let range = segment.range(of: "on page ", options: .caseInsensitive) {
                     locationParts.append("Page \(segment[range.upperBound...].trimmingCharacters(in: .whitespaces))")
                 } else if let range = segment.range(of: "page ", options: .caseInsensitive) {
@@ -415,6 +467,7 @@ public enum KindleClippingsParser {
     private static func parseKindleDate(_ raw: String) -> Date? {
         let posixLocale = Locale(identifier: "en_US_POSIX")
         let zhLocale = Locale(identifier: "zh_CN")
+        let zhHantLocale = Locale(identifier: "zh_TW")
         let strategies: [Date.ParseStrategy] = [
             Date.ParseStrategy(
                 format: "\(weekday: .wide), \(month: .wide) \(day: .defaultDigits), \(year: .defaultDigits) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits) \(dayPeriod: .standard(.abbreviated))",
@@ -438,6 +491,21 @@ public enum KindleClippingsParser {
             ),
             Date.ParseStrategy(
                 format: "\(year: .defaultDigits)年\(month: .defaultDigits)月\(day: .defaultDigits)日\(weekday: .wide) \(dayPeriod: .standard(.abbreviated)) \(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: zhLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)年\(month: .defaultDigits)月\(day: .defaultDigits)日\(weekday: .wide) \(dayPeriod: .standard(.abbreviated))\(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: zhLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)年\(month: .defaultDigits)月\(day: .defaultDigits)日\(weekday: .wide) \(dayPeriod: .standard(.abbreviated))\(hour: .defaultDigits(clock: .twelveHour, hourCycle: .oneBased)):\(minute: .twoDigits):\(second: .twoDigits)",
+                locale: zhHantLocale,
+                timeZone: .current
+            ),
+            Date.ParseStrategy(
+                format: "\(year: .defaultDigits)年\(month: .defaultDigits)月\(day: .defaultDigits)日 \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits)",
                 locale: zhLocale,
                 timeZone: .current
             ),
@@ -1042,14 +1110,49 @@ public enum OPMLParser {
                 ?? (attrs["text"]?.isEmpty == false ? attrs["text"] : nil)
                 ?? ""
             let description = attrs["description"] ?? ""
+            let categoryAttr = attrs["category"] ?? ""
+            let categoryTags = categoryAttr.isEmpty
+                ? []
+                : categoryAttr
+                    .components(separatedBy: CharacterSet(charactersIn: ",;/"))
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { !$0.isEmpty }
 
-            if isHTTPURL(xmlURL), let parsedURL = URL(string: xmlURL), let host = parsedURL.host?.lowercased() {
+            if let rssHubRoute = FeedURLValidator.parseRssHubRoute(xmlURL) {
+                pushedFolderStack.append(false)
+                let dedupKey = "feed:\(rssHubRoute.canonicalURL.lowercased())"
+                guard seenURLs.insert(dedupKey).inserted else { return }
+
+                var tags = ["opml", "feed", "rsshub"]
+                for folder in folderStack + categoryTags {
+                    let normalizedTag = folder.lowercased()
+                    if !normalizedTag.isEmpty && !tags.contains(normalizedTag) {
+                        tags.append(normalizedTag)
+                    }
+                }
+                let host = rssHubRoute.siteDomain ?? "rsshub.app"
+                let title = rawTitle.isEmpty ? "\(rssHubRoute.namespace)\(rssHubRoute.path)" : rawTitle
+                entries.append(
+                    ImportedLibraryEntry(
+                        title: title,
+                        author: nil,
+                        domain: host,
+                        sourceURL: rssHubRoute.canonicalURL,
+                        tags: tags,
+                        note: description.isEmpty ? htmlURL : description,
+                        blocks: [],
+                        highlights: [],
+                        publishedAt: nil,
+                        isFeedSubscription: true
+                    )
+                )
+            } else if isHTTPURL(xmlURL), let parsedURL = URL(string: xmlURL), let host = parsedURL.host?.lowercased() {
                 pushedFolderStack.append(false)
                 let dedupKey = "feed:\(xmlURL.lowercased())"
                 guard seenURLs.insert(dedupKey).inserted else { return }
 
                 var tags = ["opml", "feed"]
-                for folder in folderStack {
+                for folder in folderStack + categoryTags {
                     let normalizedTag = folder.lowercased()
                     if !normalizedTag.isEmpty && !tags.contains(normalizedTag) {
                         tags.append(normalizedTag)
@@ -1076,7 +1179,7 @@ public enum OPMLParser {
                 guard seenURLs.insert(dedupKey).inserted else { return }
 
                 var tags = ["opml"]
-                for folder in folderStack {
+                for folder in folderStack + categoryTags {
                     let normalizedTag = folder.lowercased()
                     if !normalizedTag.isEmpty && !tags.contains(normalizedTag) {
                         tags.append(normalizedTag)
@@ -1135,7 +1238,23 @@ public enum OPMLParser {
                 .map(decodeHTMLEntities)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
-            if isHTTPURL(xmlURL), let parsedURL = URL(string: xmlURL), let host = parsedURL.host?.lowercased() {
+            if let rssHubRoute = FeedURLValidator.parseRssHubRoute(xmlURL) {
+                guard seenURLs.insert("feed:\(rssHubRoute.canonicalURL.lowercased())").inserted else { continue }
+                entries.append(
+                    ImportedLibraryEntry(
+                        title: rawTitle.isEmpty ? "\(rssHubRoute.namespace)\(rssHubRoute.path)" : rawTitle,
+                        author: nil,
+                        domain: rssHubRoute.siteDomain ?? "rsshub.app",
+                        sourceURL: rssHubRoute.canonicalURL,
+                        tags: ["opml", "feed", "rsshub"],
+                        note: htmlURL,
+                        blocks: [],
+                        highlights: [],
+                        publishedAt: nil,
+                        isFeedSubscription: true
+                    )
+                )
+            } else if isHTTPURL(xmlURL), let parsedURL = URL(string: xmlURL), let host = parsedURL.host?.lowercased() {
                 guard seenURLs.insert("feed:\(xmlURL.lowercased())").inserted else { continue }
                 entries.append(
                     ImportedLibraryEntry(
@@ -1585,19 +1704,36 @@ public enum LocalDocumentParser {
     /// (`markdown_v1` / `MarkdownBlockProjector`), preserves the original PDF binary for native
     /// `PDFOriginalDocumentView`, and emits a `.pdf`-suffixed canonical URL.
     public static func parsePDF(at url: URL) throws -> ImportedLibraryEntry {
-        let filename = url.deletingPathExtension().lastPathComponent
         let rawData = try? Data(contentsOf: url, options: .mappedIfSafe)
-        let document: PDFDocument
-        if let rawData, let parsedFromData = PDFDocument(data: rawData) {
-            document = parsedFromData
-        } else if let parsedFromURL = PDFDocument(url: url) {
-            document = parsedFromURL
-        } else {
+        if let rawData {
+            return try parsePDF(data: rawData, filename: url.lastPathComponent)
+        }
+        guard let document = PDFDocument(url: url) else {
             throw FileImportError.invalidPDF(url.lastPathComponent)
         }
-        guard !document.isLocked else {
-            throw FileImportError.lockedPDF(url.lastPathComponent)
+        return try parsePDFDocument(document, rawData: nil, filename: url.lastPathComponent)
+    }
+
+    /// Parses an in-memory PDF buffer (for example from a ZIP export bundle) via `PDFKit.PDFDocument`.
+    public static func parsePDF(data rawData: Data, filename: String) throws -> ImportedLibraryEntry {
+        guard !rawData.isEmpty else {
+            throw FileImportError.emptyFile(filename)
         }
+        guard let document = PDFDocument(data: rawData) else {
+            throw FileImportError.invalidPDF(filename)
+        }
+        return try parsePDFDocument(document, rawData: rawData, filename: filename)
+    }
+
+    private static func parsePDFDocument(
+        _ document: PDFDocument,
+        rawData: Data?,
+        filename fullFilename: String
+    ) throws -> ImportedLibraryEntry {
+        guard !document.isLocked else {
+            throw FileImportError.lockedPDF(fullFilename)
+        }
+        let filename = URL(fileURLWithPath: fullFilename).deletingPathExtension().lastPathComponent
 
         let attrs = document.documentAttributes
         let metaTitle = (attrs?[PDFDocumentAttribute.titleAttribute] as? String)?
@@ -1636,7 +1772,7 @@ public enum LocalDocumentParser {
 
         let report = PDFTextLayerPolicy.buildReport(totalPages: pageCount, pages: pages, wasCancelled: false)
         let assembled = PDFTextLayerPolicy.buildCanonicalMarkdownAndBlocks(
-            filename: url.lastPathComponent,
+            filename: fullFilename,
             pages: pages,
             report: report
         )
@@ -2171,7 +2307,7 @@ private func decodeUTF8OrLatin1(_ data: Data) -> String? {
 
 public enum FileImportService {
     public static var supportedContentTypes: [UTType] {
-        var types: [UTType] = [.plainText, .commaSeparatedText, .html, .pdf, .epub, .json, .xml]
+        var types: [UTType] = [.zip, .plainText, .commaSeparatedText, .html, .pdf, .epub, .json, .xml]
         if let opmlType = UTType(filenameExtension: "opml"), !types.contains(opmlType) {
             types.append(opmlType)
         }
@@ -2181,14 +2317,13 @@ public enum FileImportService {
         return types
     }
 
-    /// Async off-MainActor file importer supporting hybrid `PDFKit` + on-device `Vision` OCR
-    /// for scanned PDF pages alongside hardened `ZIPFoundation` EPUB and `SwiftSoup` HTML imports.
-    public static func importFileAsync(
+    /// Async off-MainActor inspection returning detected source platform, structured counts, and parsed entries.
+    public static func inspectFileAsync(
         at url: URL,
         pdfOCRConfiguration: PDFOCRConfiguration = .default,
         pdfOCREngine: any PDFPageOCREngine = AppleVisionPDFOCREngine(),
-        epubLimits: EPUBSecurityLimits = .default
-    ) async throws -> [ImportedLibraryEntry] {
+        archiveLimits: EPUBSecurityLimits = .default
+    ) async throws -> FileImportInspectionResult {
         try Task.checkCancellation()
         let ext = url.pathExtension.lowercased()
         if ext == "pdf" {
@@ -2203,7 +2338,12 @@ public enum FileImportService {
                 configuration: pdfOCRConfiguration,
                 ocrEngine: pdfOCREngine
             )
-            return [entry]
+            let source = DetectedImportSource.make(
+                format: .pdfDocument,
+                fileName: url.lastPathComponent,
+                entries: [entry]
+            )
+            return FileImportInspectionResult(detectedSource: source, entries: [entry])
         }
         if ext == "epub" {
             let accessed = url.startAccessingSecurityScopedResource()
@@ -2212,14 +2352,90 @@ public enum FileImportService {
                     url.stopAccessingSecurityScopedResource()
                 }
             }
-            let entry = try LocalDocumentParser.parseEPUB(at: url, limits: epubLimits)
-            return [entry]
+            let entry = try LocalDocumentParser.parseEPUB(at: url, limits: archiveLimits)
+            let source = DetectedImportSource.make(
+                format: .epubBook,
+                fileName: url.lastPathComponent,
+                entries: [entry]
+            )
+            return FileImportInspectionResult(detectedSource: source, entries: [entry])
         }
-        return try importFile(at: url)
+        return try inspectFile(at: url, archiveLimits: archiveLimits)
     }
 
-    /// Imports a user-selected file from the iOS Files picker with proper security-scoped resource access.
-    public static func importFile(at url: URL) throws -> [ImportedLibraryEntry] {
+    /// Stages a private PDF/EPUB into a temporary directory off-MainActor while validating headers/DRM
+    /// so the Pre-Import Preview sheet can confirm before invoking `PrivateFileTransfer`.
+    public static func stageAndInspectPrivateDocumentAsync(
+        at url: URL,
+        format: LibraryFileDocument.Format,
+        archiveLimits: EPUBSecurityLimits = .default
+    ) async throws -> (stagedURL: URL, inspection: FileImportInspectionResult) {
+        try Task.checkCancellation()
+        let filename = url.lastPathComponent
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+
+        let rawData: Data
+        do {
+            rawData = try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw FileImportError.unreadableFile(filename)
+        }
+        guard !rawData.isEmpty else {
+            throw FileImportError.emptyFile(filename)
+        }
+
+        let entry: ImportedLibraryEntry
+        let detectedFormat: ImportSourceFormat
+        switch format {
+        case .epub:
+            entry = try LocalDocumentParser.parseEPUB(data: rawData, filename: filename, limits: archiveLimits)
+            detectedFormat = .epubBook
+        case .pdf:
+            entry = try LocalDocumentParser.parsePDF(data: rawData, filename: filename)
+            detectedFormat = .pdfDocument
+        }
+
+        let stageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-import-stage-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        let stagedURL = stageDir.appendingPathComponent(filename)
+        try rawData.write(to: stagedURL, options: .atomic)
+
+        let source = DetectedImportSource.make(
+            format: detectedFormat,
+            fileName: filename,
+            entries: [entry]
+        )
+        return (stagedURL, FileImportInspectionResult(detectedSource: source, entries: [entry]))
+    }
+
+    /// Async off-MainActor file importer supporting all 16+ migration formats, ZIP auto-extraction,
+    /// hybrid `PDFKit` + on-device `Vision` OCR, hardened `ZIPFoundation` EPUB, and `SwiftSoup` HTML imports.
+    public static func importFileAsync(
+        at url: URL,
+        pdfOCRConfiguration: PDFOCRConfiguration = .default,
+        pdfOCREngine: any PDFPageOCREngine = AppleVisionPDFOCREngine(),
+        epubLimits: EPUBSecurityLimits = .default
+    ) async throws -> [ImportedLibraryEntry] {
+        let inspection = try await inspectFileAsync(
+            at: url,
+            pdfOCRConfiguration: pdfOCRConfiguration,
+            pdfOCREngine: pdfOCREngine,
+            archiveLimits: epubLimits
+        )
+        return inspection.entries
+    }
+
+    /// Inspects and parses a user-selected file synchronously with security-scoped resource access.
+    public static func inspectFile(
+        at url: URL,
+        archiveLimits: EPUBSecurityLimits = .default
+    ) throws -> FileImportInspectionResult {
         let accessed = url.startAccessingSecurityScopedResource()
         defer {
             if accessed {
@@ -2228,67 +2444,141 @@ public enum FileImportService {
         }
 
         let ext = url.pathExtension.lowercased()
+        if ext == "pdf" {
+            let entry = try LocalDocumentParser.parsePDF(at: url)
+            let source = DetectedImportSource.make(
+                format: .pdfDocument,
+                fileName: url.lastPathComponent,
+                entries: [entry]
+            )
+            return FileImportInspectionResult(detectedSource: source, entries: [entry])
+        }
+        if ext == "epub" {
+            let entry = try LocalDocumentParser.parseEPUB(at: url, limits: archiveLimits)
+            let source = DetectedImportSource.make(
+                format: .epubBook,
+                fileName: url.lastPathComponent,
+                entries: [entry]
+            )
+            return FileImportInspectionResult(detectedSource: source, entries: [entry])
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: url, options: .mappedIfSafe)
+        } catch {
+            throw FileImportError.unreadableFile(url.lastPathComponent)
+        }
+        return try inspectData(data, filename: url.lastPathComponent, archiveLimits: archiveLimits)
+    }
+
+    /// Inspects and auto-detects any of the 16+ supported migration formats directly from in-memory bytes.
+    public static func inspectData(
+        _ data: Data,
+        filename: String,
+        archiveLimits: EPUBSecurityLimits = .default
+    ) throws -> FileImportInspectionResult {
+        guard !data.isEmpty else {
+            throw FileImportError.emptyFile(filename)
+        }
+
+        let url = URL(fileURLWithPath: filename)
+        let ext = url.pathExtension.lowercased()
         let fallbackTitle = url.deletingPathExtension().lastPathComponent
 
+        // Magic-byte sniff for ZIP/EPUB or PDF when extension is missing or generic
+        let isPKZipMagic = data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B
+        let isPDFMagic = data.count >= 4 && data[0] == 0x25 && data[1] == 0x50 && data[2] == 0x44 && data[3] == 0x46
+
+        let resolvedFormat: ImportSourceFormat
         let entries: [ImportedLibraryEntry]
+
         switch ext {
-        case "pdf":
-            entries = [try LocalDocumentParser.parsePDF(at: url)]
+        case "zip":
+            return try LibraryMigrationZIPImporter.inspectZIP(
+                data: data,
+                filename: filename,
+                limits: archiveLimits
+            )
 
         case "epub":
-            entries = [try LocalDocumentParser.parseEPUB(at: url)]
+            let entry = try LocalDocumentParser.parseEPUB(data: data, filename: filename, limits: archiveLimits)
+            resolvedFormat = .epubBook
+            entries = [entry]
+
+        case "pdf":
+            let entry = try LocalDocumentParser.parsePDF(data: data, filename: filename)
+            resolvedFormat = .pdfDocument
+            entries = [entry]
 
         case "csv":
-            let text = try readTextFile(at: url)
-            entries = BookmarkCSVParser.parseCSV(text)
+            let text = try decodeTextData(data, filename: filename)
+            let parsed = LibraryMigrationCSVParser.detectAndParse(text)
+            resolvedFormat = parsed.format
+            entries = parsed.entries
 
         case "opml":
-            let text = try readTextFile(at: url)
+            let text = try decodeTextData(data, filename: filename)
+            resolvedFormat = .opml
             entries = OPMLParser.parse(text)
 
         case "xml":
-            let text = try readTextFile(at: url)
+            let text = try decodeTextData(data, filename: filename)
             if OPMLParser.isOPML(text) {
+                resolvedFormat = .opml
                 entries = OPMLParser.parse(text)
             } else if BookmarkCSVParser.isHTMLBookmarks(text) {
-                entries = BookmarkCSVParser.parseHTMLBookmarks(text)
+                let parsed = LibraryMigrationHTMLParser.detectAndParse(text, fallbackTitle: fallbackTitle)
+                resolvedFormat = parsed.format
+                entries = parsed.entries
             } else {
+                resolvedFormat = .opml
                 entries = OPMLParser.parse(text)
             }
 
         case "json":
-            guard let data = try? Data(contentsOf: url) else {
-                throw FileImportError.unreadableFile(url.lastPathComponent)
-            }
-            entries = JSONBookmarkParser.parse(data)
+            let parsed = LibraryMigrationJSONParser.detectAndParse(data)
+            resolvedFormat = parsed.format
+            entries = parsed.entries
 
         case "html", "htm":
-            let text = try readTextFile(at: url)
-            if BookmarkCSVParser.isHTMLBookmarks(text) {
-                entries = BookmarkCSVParser.parseHTMLBookmarks(text)
-            } else {
-                entries = [LocalDocumentParser.parseHTML(text, fallbackTitle: fallbackTitle)]
-            }
+            let text = try decodeTextData(data, filename: filename)
+            let parsed = LibraryMigrationHTMLParser.detectAndParse(text, fallbackTitle: fallbackTitle)
+            resolvedFormat = parsed.format
+            entries = parsed.entries
 
         case "md", "markdown":
-            let text = try readTextFile(at: url)
-            entries = [LocalDocumentParser.parseMarkdown(text, fallbackTitle: fallbackTitle)]
+            let text = try decodeTextData(data, filename: filename)
+            let parsed = LibraryMigrationMarkdownParser.detectAndParse(text, fallbackTitle: fallbackTitle)
+            resolvedFormat = parsed.format
+            entries = parsed.entries
 
         case "txt", "text", "":
-            let text = try readTextFile(at: url)
-            if KindleClippingsParser.isKindleClippings(text) {
-                entries = KindleClippingsParser.parse(text)
+            if isPDFMagic {
+                let entry = try LocalDocumentParser.parsePDF(data: data, filename: filename)
+                resolvedFormat = .pdfDocument
+                entries = [entry]
+            } else if isPKZipMagic {
+                return try LibraryMigrationZIPImporter.inspectZIP(
+                    data: data,
+                    filename: filename,
+                    limits: archiveLimits
+                )
             } else {
-                let nonEmptyLineCount = text
-                    .components(separatedBy: .newlines)
-                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                    .count
-                let csvCandidate = BookmarkCSVParser.parseCSV(text)
-                if csvCandidate.count >= 2 && nonEmptyLineCount > 0 && (csvCandidate.count * 2 >= nonEmptyLineCount) {
-                    entries = csvCandidate
+                let text = try decodeTextData(data, filename: filename)
+                let trimmed = stripBOM(text).trimmingCharacters(in: .whitespacesAndNewlines)
+                if OPMLParser.isOPML(trimmed) {
+                    resolvedFormat = .opml
+                    entries = OPMLParser.parse(trimmed)
+                } else if (trimmed.hasPrefix("[") || trimmed.hasPrefix("{")),
+                          let jsonResult = Optional(LibraryMigrationJSONParser.detectAndParse(data)),
+                          !jsonResult.entries.isEmpty {
+                    resolvedFormat = jsonResult.format
+                    entries = jsonResult.entries
                 } else {
-                    let doc = LocalDocumentParser.parsePlainText(text, fallbackTitle: fallbackTitle)
-                    entries = doc.blocks.isEmpty ? [] : [doc]
+                    let parsed = LibraryMigrationTextParser.detectAndParse(text, fallbackTitle: fallbackTitle)
+                    resolvedFormat = parsed.format
+                    entries = parsed.entries
                 }
             }
 
@@ -2296,16 +2586,25 @@ public enum FileImportService {
             throw FileImportError.unsupportedFileType(ext)
         }
 
-        guard !entries.isEmpty else {
-            throw FileImportError.emptyFile(url.lastPathComponent)
+        let deduplicated = LibraryMigrationCanonicalizer.deduplicateAndMergeEntries(entries)
+        guard !deduplicated.isEmpty else {
+            throw FileImportError.emptyFile(filename)
         }
-        return entries
+
+        let source = DetectedImportSource.make(
+            format: resolvedFormat,
+            fileName: filename,
+            entries: deduplicated
+        )
+        return FileImportInspectionResult(detectedSource: source, entries: deduplicated)
     }
 
-    private static func readTextFile(at url: URL) throws -> String {
-        guard let data = try? Data(contentsOf: url) else {
-            throw FileImportError.unreadableFile(url.lastPathComponent)
-        }
+    /// Imports a user-selected file from the iOS Files picker with proper security-scoped resource access.
+    public static func importFile(at url: URL) throws -> [ImportedLibraryEntry] {
+        try inspectFile(at: url).entries
+    }
+
+    private static func decodeTextData(_ data: Data, filename: String) throws -> String {
         if let utf8 = String(data: data, encoding: .utf8) {
             return utf8
         }
@@ -2315,7 +2614,7 @@ public enum FileImportService {
         if let latin1 = String(data: data, encoding: .isoLatin1) {
             return latin1
         }
-        throw FileImportError.unreadableFile(url.lastPathComponent)
+        throw FileImportError.unreadableFile(filename)
     }
 }
 
@@ -2323,22 +2622,172 @@ public enum FileImportService {
 
 @MainActor
 public extension ReaderPodAppStore {
-    /// Inserts parsed file import entries (Kindle Clippings, CSV/HTML bookmarks, PDF/EPUB/TXT/MD)
-    /// into the Queue and attaches all extracted highlights as `ReaderAnnotation`s.
+    /// Parses a selected file off-MainActor and computes deduplication preview counts against the live library
+    /// without mutating store state.
+    func prepareFileImportPreview(at url: URL) async throws -> FileImportPreview {
+        if let privateFormat = PrivateFileTransfer.format(for: url) {
+            let staged = try await FileImportService.stageAndInspectPrivateDocumentAsync(
+                at: url,
+                format: privateFormat
+            )
+            try Task.checkCancellation()
+            return buildFileImportPreview(
+                from: staged.inspection,
+                sourceURL: url,
+                stagedPrivateFileURL: staged.stagedURL
+            )
+        }
+        let inspection = try await FileImportService.inspectFileAsync(at: url)
+        try Task.checkCancellation()
+        return buildFileImportPreview(from: inspection, sourceURL: url)
+    }
+
+    /// Computes exact deduplication and new-item counts for an inspected file against current library state.
+    func buildFileImportPreview(
+        from inspection: FileImportInspectionResult,
+        sourceURL: URL,
+        stagedPrivateFileURL: URL? = nil
+    ) -> FileImportPreview {
+        var existingItemKeys = Set<String>()
+        var itemKeyByID: [String: String] = [:]
+        var itemKeyByArticleID: [String: String] = [:]
+        for item in items {
+            let key = LibraryMigrationCanonicalizer.dedupKey(for: item.canonicalURL)
+            if !key.isEmpty {
+                existingItemKeys.insert(key)
+                itemKeyByID[item.id] = key
+                if !item.articleID.isEmpty {
+                    itemKeyByArticleID[item.articleID] = key
+                }
+            }
+        }
+
+        let existingFeedKeys = Set(subscriptions.map { LibraryMigrationCanonicalizer.dedupKey(for: $0.feedURL) })
+
+        var existingQuotesByItemKey: [String: Set<String>] = [:]
+        for annotation in annotations {
+            let itemKey = itemKeyByID[annotation.itemID] ?? itemKeyByArticleID[annotation.articleID]
+            guard let itemKey else { continue }
+            let normalizedQuote = annotation.quotedText
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if !normalizedQuote.isEmpty {
+                existingQuotesByItemKey[itemKey, default: []].insert(normalizedQuote)
+            }
+        }
+
+        var duplicateCount = 0
+        var newArticlesCount = 0
+        var newFeedsCount = 0
+        var newHighlightsCount = 0
+
+        for entry in inspection.entries {
+            let key = LibraryMigrationCanonicalizer.dedupKey(for: entry.sourceURL)
+            if entry.isFeedSubscription {
+                if existingFeedKeys.contains(key) {
+                    duplicateCount += 1
+                } else {
+                    newFeedsCount += 1
+                }
+            } else {
+                if existingItemKeys.contains(key) {
+                    duplicateCount += 1
+                    let existingQuotes = existingQuotesByItemKey[key] ?? []
+                    for highlight in entry.highlights {
+                        let norm = highlight.quotedText
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                            .lowercased()
+                        if !norm.isEmpty && !existingQuotes.contains(norm) {
+                            newHighlightsCount += 1
+                        }
+                    }
+                } else {
+                    newArticlesCount += 1
+                    newHighlightsCount += entry.highlights.count
+                }
+            }
+        }
+
+        let updatedSource = inspection.detectedSource.withDuplicateCount(duplicateCount)
+        return FileImportPreview(
+            sourceURL: sourceURL,
+            stagedPrivateFileURL: stagedPrivateFileURL,
+            detectedSource: updatedSource,
+            entries: inspection.entries,
+            newArticlesCount: newArticlesCount,
+            newHighlightsCount: newHighlightsCount,
+            newFeedsCount: newFeedsCount
+        )
+    }
+
+    /// Commits a previously previewed import into the library store and cleans up any staged temporary files.
     @discardableResult
-    func importParsedEntries(_ entries: [ImportedLibraryEntry]) -> FileImportSummary {
+    func commitImportPreview(_ preview: FileImportPreview) async throws -> FileImportSummary {
+        defer { preview.cleanupStagedFile() }
+        if let stagedURL = preview.stagedPrivateFileURL {
+            let rawSummary = try await importSelectedFile(at: stagedURL)
+            return FileImportSummary(
+                itemsAdded: rawSummary.itemsAdded,
+                highlightsAdded: rawSummary.highlightsAdded,
+                feedsAdded: rawSummary.feedsAdded,
+                duplicatesSkipped: rawSummary.itemsAdded == 0 ? 1 : 0,
+                detectedSource: preview.detectedSource
+            )
+        }
+        return importParsedEntries(preview.entries, detectedSource: preview.detectedSource)
+    }
+
+    /// Inserts parsed file import entries (16+ formats, ZIP bundles, Kindle Clippings, OPML, PDF/EPUB/TXT/MD)
+    /// into the Queue or Archive while preserving tags, starred state, notes, highlights, and skipping duplicates cleanly.
+    @discardableResult
+    func importParsedEntries(
+        _ entries: [ImportedLibraryEntry],
+        detectedSource: DetectedImportSource? = nil
+    ) -> FileImportSummary {
         var itemsAdded = 0
         var feedsAdded = 0
         var highlightsAdded = 0
+        var duplicatesSkipped = 0
 
         for entry in entries {
+            let entryKey = LibraryMigrationCanonicalizer.dedupKey(for: entry.sourceURL)
+
             if entry.isFeedSubscription {
                 let alreadySubscribed = subscriptions.contains(where: {
-                    $0.feedURL.caseInsensitiveCompare(entry.sourceURL) == .orderedSame
+                    LibraryMigrationCanonicalizer.dedupKey(for: $0.feedURL) == entryKey
                 })
-                if !alreadySubscribed && subscribeFeed(urlString: entry.sourceURL, title: entry.title) {
+                if alreadySubscribed {
+                    duplicatesSkipped += 1
+                } else if subscribeFeed(urlString: entry.sourceURL, title: entry.title) {
                     feedsAdded += 1
                 }
+                continue
+            }
+
+            // Skip already-existing library items without clobbering their archive/queue state,
+            // while still merging any new tags, missing note, starred state, and new highlights.
+            if let existingIdx = items.firstIndex(where: {
+                LibraryMigrationCanonicalizer.dedupKey(for: $0.canonicalURL) == entryKey
+            }) {
+                duplicatesSkipped += 1
+                var didMutate = false
+                for tag in entry.tags where !items[existingIdx].tags.contains(tag) {
+                    items[existingIdx].tags.append(tag)
+                    didMutate = true
+                }
+                if items[existingIdx].note.isEmpty && !entry.note.isEmpty {
+                    items[existingIdx].note = entry.note
+                    didMutate = true
+                }
+                if entry.isStarred && !items[existingIdx].isFavorite {
+                    items[existingIdx].isFavorite = true
+                    didMutate = true
+                }
+                if didMutate {
+                    persistImportedItem(items[existingIdx], includeContent: false)
+                }
+                let targetItem = items[existingIdx]
+                highlightsAdded += attachImportedHighlights(entry.highlights, to: targetItem)
                 continue
             }
 
@@ -2352,7 +2801,9 @@ public extension ReaderPodAppStore {
                     silentDuplicateBanner: true
                 ) {
                     var targetItem = result.item
-                    if !result.deduplicated {
+                    if result.deduplicated {
+                        duplicatesSkipped += 1
+                    } else {
                         itemsAdded += 1
                         if let idx = items.firstIndex(where: { $0.id == targetItem.id }) {
                             var didMutate = false
@@ -2364,99 +2815,71 @@ public extension ReaderPodAppStore {
                                 items[idx].authors = [author]
                                 didMutate = true
                             }
+                            if entry.isArchived && items[idx].state != .archive {
+                                items[idx].state = .archive
+                                didMutate = true
+                            }
+                            if entry.isStarred && !items[idx].isFavorite {
+                                items[idx].isFavorite = true
+                                didMutate = true
+                            }
+                            if let publishedAt = entry.publishedAt, items[idx].publishedAt == nil {
+                                items[idx].publishedAt = publishedAt
+                                didMutate = true
+                            }
                             if didMutate {
                                 targetItem = items[idx]
                                 persistImportedItem(targetItem, includeContent: false)
                             }
                         }
                     }
-
-                    for (hIdx, highlight) in entry.highlights.enumerated() {
-                        let locator = highlight.blockLocatorID
-                            ?? LocatorBuilder.blockLocator(position: hIdx, plainText: highlight.quotedText)
-                        let beforeCount = annotations.count
-                        upsertAnnotation(
-                            item: targetItem,
-                            locatorID: locator,
-                            quotedText: highlight.quotedText,
-                            noteBody: highlight.noteBody,
-                            color: .yellow,
-                            viewLanguage: "en"
-                        )
-                        if annotations.count > beforeCount {
-                            highlightsAdded += 1
-                        }
-                    }
+                    highlightsAdded += attachImportedHighlights(entry.highlights, to: targetItem)
                 }
                 continue
             }
 
-            // Local document or Kindle/Readwise highlights with extracted content blocks.
-            let targetItem: LibraryItemViewModel
-            if let existing = items.first(where: {
-                $0.canonicalURL.caseInsensitiveCompare(entry.sourceURL) == .orderedSame
-            }) {
-                targetItem = existing
-            } else {
-                let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-                let totalWords = entry.blocks.reduce(0) { partial, block in
-                    partial + block.plainText.split(whereSeparator: \.isWhitespace).count
-                }
-                let estimatedMinutes = max(1, totalWords / 225)
-                let summaryText = entry.blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
-                    ?? entry.blocks.first(where: { !$0.plainText.isEmpty })?.plainText
-                    ?? entry.note
-                let authorsList: [String] = entry.author.map { [$0] } ?? []
-
-                let created = LibraryItemViewModel(
-                    id: UUID().uuidString,
-                    articleID: UUID().uuidString,
-                    sourceType: .web,
-                    canonicalURL: entry.sourceURL,
-                    sourceDomain: entry.domain,
-                    title: entry.title,
-                    authors: authorsList,
-                    summary: summaryText,
-                    state: .queue,
-                    queueOrder: topOrder,
-                    isPinned: false,
-                    isFavorite: false,
-                    tags: entry.tags,
-                    note: entry.note,
-                    accessState: .publicFull,
-                    fallbackReason: nil,
-                    importStatus: "ready",
-                    estimatedMinutes: estimatedMinutes,
-                    publishedAt: entry.publishedAt ?? Date(),
-                    savedAt: Date(),
-                    progressLocatorID: nil,
-                    progressRatio: 0,
-                    blocks: entry.blocks,
-                    transcriptMetadata: nil,
-                    transcriptSegments: []
-                )
-                items.insert(created, at: 0)
-                persistImportedItem(created, includeContent: true)
-                itemsAdded += 1
-                targetItem = created
+            // Local document, Kindle/Readwise highlights, or Omnivore ZIP full article with content blocks.
+            let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
+            let totalWords = entry.blocks.reduce(0) { partial, block in
+                partial + block.plainText.split(whereSeparator: \.isWhitespace).count
             }
+            let estimatedMinutes = max(1, totalWords / 225)
+            let summaryText = entry.blocks.first(where: { $0.blockType == "paragraph" && !$0.plainText.isEmpty })?.plainText
+                ?? entry.blocks.first(where: { !$0.plainText.isEmpty })?.plainText
+                ?? entry.note
+            let authorsList: [String] = entry.author.map { [$0] } ?? []
 
-            for (hIdx, highlight) in entry.highlights.enumerated() {
-                let locator = highlight.blockLocatorID
-                    ?? LocatorBuilder.blockLocator(position: hIdx, plainText: highlight.quotedText)
-                let beforeCount = annotations.count
-                upsertAnnotation(
-                    item: targetItem,
-                    locatorID: locator,
-                    quotedText: highlight.quotedText,
-                    noteBody: highlight.noteBody,
-                    color: .yellow,
-                    viewLanguage: "en"
-                )
-                if annotations.count > beforeCount {
-                    highlightsAdded += 1
-                }
-            }
+            let created = LibraryItemViewModel(
+                id: UUID().uuidString,
+                articleID: UUID().uuidString,
+                sourceType: .web,
+                canonicalURL: entry.sourceURL,
+                sourceDomain: entry.domain,
+                title: entry.title,
+                authors: authorsList,
+                summary: summaryText,
+                state: entry.isArchived ? .archive : .queue,
+                queueOrder: topOrder,
+                isPinned: false,
+                isFavorite: entry.isStarred,
+                tags: entry.tags,
+                note: entry.note,
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: estimatedMinutes,
+                publishedAt: entry.publishedAt ?? Date(),
+                savedAt: Date(),
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: entry.blocks,
+                transcriptMetadata: nil,
+                transcriptSegments: []
+            )
+            items.insert(created, at: 0)
+            persistImportedItem(created, includeContent: true)
+            itemsAdded += 1
+            highlightsAdded += attachImportedHighlights(entry.highlights, to: created)
         }
 
         if feedsAdded > 0 && itemsAdded == 0 && highlightsAdded == 0 {
@@ -2480,8 +2903,34 @@ public extension ReaderPodAppStore {
         return FileImportSummary(
             itemsAdded: itemsAdded,
             highlightsAdded: highlightsAdded,
-            feedsAdded: feedsAdded
+            feedsAdded: feedsAdded,
+            duplicatesSkipped: duplicatesSkipped,
+            detectedSource: detectedSource
         )
+    }
+
+    private func attachImportedHighlights(
+        _ highlights: [ImportedHighlight],
+        to targetItem: LibraryItemViewModel
+    ) -> Int {
+        var added = 0
+        for (hIdx, highlight) in highlights.enumerated() {
+            let locator = highlight.blockLocatorID
+                ?? LocatorBuilder.blockLocator(position: hIdx, plainText: highlight.quotedText)
+            let beforeCount = annotations.count
+            upsertAnnotation(
+                item: targetItem,
+                locatorID: locator,
+                quotedText: highlight.quotedText,
+                noteBody: highlight.noteBody,
+                color: .yellow,
+                viewLanguage: "en"
+            )
+            if annotations.count > beforeCount {
+                added += 1
+            }
+        }
+        return added
     }
 }
 
