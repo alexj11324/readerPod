@@ -34,7 +34,7 @@ public struct SubscriptionsView: View {
     @State private var toastMessage: String?
     @State private var toastUndoAction: (() -> Void)?
     @State private var toastDismissTask: Task<Void, Never>?
-    @State private var feedErrorAlertTitle: String = "Couldn't Refresh Feed"
+    @State private var feedErrorAlertTitle: String = String(localized: "Couldn't Refresh Feed")
     @State private var feedErrorAlertMessage: String?
     @State private var canRetryFeedRefresh: Bool = false
     @State private var pendingUnfollowSubscription: FeedSubscriptionItem? = nil
@@ -94,7 +94,7 @@ public struct SubscriptionsView: View {
             let kind = sub.sourceKind
             let subtitle: String
             if sub.status == .error || sub.consecutiveFailures > 0 {
-                subtitle = "\(kind.singularLabel) · Couldn't refresh"
+                subtitle = String(localized: "\(kind.singularLabel) · Couldn't refresh")
             } else if let latest {
                 subtitle = "\(kind.singularLabel) · \(EditorialDateFormatter.shortLabel(for: latest))"
             } else {
@@ -242,7 +242,7 @@ public struct SubscriptionsView: View {
             if let toastMessage {
                 DiscoverDarkToastBar(
                     message: toastMessage,
-                    undoTitle: toastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: toastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: toastUndoAction.map { undoAction in
                         {
                             self.toastDismissTask?.cancel()
@@ -261,10 +261,11 @@ public struct SubscriptionsView: View {
         }
         .proFeatureGate(
             isLocked: !store.hasProAccess,
-            title: "Following is a Pro feature",
-            subtitle: "Follow writers, newsletters, and RSS feeds\nin one place.",
+            title: String(localized: "Following requires Plus or Pro"),
+            subtitle: String(localized: "Follow writers, newsletters, and RSS feeds\nin one place."),
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
+                store.isPresentingSubscriptions = false
                 store.selectedPrimaryTab = .queue
                 store.selectedSidebarDestination = .primary(.queue)
             }
@@ -274,13 +275,12 @@ public struct SubscriptionsView: View {
         .modifier(ConditionalSearchableModifier(isEnabled: store.hasProAccess && hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-        .confirmationDialog(
-            "Unfollow \(pendingUnfollowSubscription?.title ?? "Source")?",
+        .alert(
+            "Unfollow \(pendingUnfollowSubscription?.title ?? String(localized: "Source"))?",
             isPresented: Binding(
                 get: { pendingUnfollowSubscription != nil },
                 set: { if !$0 { pendingUnfollowSubscription = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("Unfollow", role: .destructive) {
                 if let sub = pendingUnfollowSubscription {
@@ -294,7 +294,7 @@ public struct SubscriptionsView: View {
                             feedURL: sub.feedURL
                         )
                     }
-                    showToast("Unfollowed \(sub.title)") {
+                    showToast(String(localized: "Unfollowed \(sub.title)")) {
                         withAnimation(.easeInOut(duration: 0.2)) {
                             store.restoreSubscription(sub)
                         }
@@ -447,7 +447,7 @@ public struct SubscriptionsView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 filterChipButton(
-                    title: "All",
+                    title: String(localized: "All"),
                     isSelected: activeFilter == nil,
                     identifier: "following.filter.all"
                 ) {
@@ -566,7 +566,7 @@ public struct SubscriptionsView: View {
     @MainActor
     private func refreshFollowingFeeds() async {
         if store.isRefreshingFeeds {
-            showToast("Already refreshing feeds…")
+            showToast(String(localized: "Already refreshing feeds…"))
             return
         }
         if store.isAuthenticated && LiveServicesManager.isSignedIn {
@@ -578,18 +578,18 @@ public struct SubscriptionsView: View {
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
         if added > 0 {
-            showToast("\(added) new \(added == 1 ? "article" : "articles") added")
+            showToast(String(localized: "\(added) new articles added"))
         }
         if let firstFailed = newlyFailed.first {
             canRetryFeedRefresh = true
-            feedErrorAlertTitle = "Couldn't Refresh Feed"
+            feedErrorAlertTitle = String(localized: "Couldn't Refresh Feed")
             if newlyFailed.count == 1 {
-                feedErrorAlertMessage = "We couldn't reach \(firstFailed.title) right now. Check your connection and try again."
+                feedErrorAlertMessage = String(localized: "We couldn't reach \(firstFailed.title) right now. Check your connection and try again.")
             } else {
-                feedErrorAlertMessage = "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again."
+                feedErrorAlertMessage = String(localized: "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again.")
             }
         } else if added == 0 {
-            showToast("Up to date")
+            showToast(String(localized: "Up to date"))
         }
     }
 
@@ -602,7 +602,7 @@ public struct SubscriptionsView: View {
         cachedMetricsKey = key
     }
 
-    private func primaryCapsuleButton(_ title: String, action: @escaping () -> Void) -> some View {
+    private func primaryCapsuleButton(_ title: LocalizedStringKey, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.subheadline.weight(.semibold))
@@ -694,13 +694,21 @@ struct SuggestedWriter: Identifiable, Hashable, Sendable {
 }
 
 enum WriterCategory: String, CaseIterable, Identifiable, Sendable {
-    case popular = "Popular on ReaderPod"
+    case suggested = "Suggested Writers"
     case theAtlantic = "The Atlantic"
     case techCommentators = "Tech Commentators"
     case nytimes = "The New York Times"
 
     var id: String { rawValue }
-    var title: String { rawValue }
+    var localizedLabel: String {
+        switch self {
+        case .suggested: return String(localized: "Suggested Writers")
+        case .theAtlantic: return String(localized: "The Atlantic")
+        case .techCommentators: return String(localized: "Tech Commentators")
+        case .nytimes: return String(localized: "The New York Times")
+        }
+    }
+    var title: String { localizedLabel }
 }
 
 enum FeedDetailTarget: Hashable, Sendable {
@@ -735,19 +743,19 @@ enum FeedDetailTarget: Hashable, Sendable {
 
 enum DiscoverWritersCatalog {
     static let all: [SuggestedWriter] = [
-        // Popular on ReaderPod (Figma 32:1454 & 32:1785)
-        SuggestedWriter(id: "pop-1", name: "Tim Urban", domain: "waitbutwhy.com", feedURL: "https://waitbutwhy.com/feed", category: .popular),
-        SuggestedWriter(id: "pop-2", name: "Stephen Wolfram", domain: "writings.stephenwolfram.com", feedURL: "https://writings.stephenwolfram.com/feed/", category: .popular),
-        SuggestedWriter(id: "pop-3", name: "Morgan Housel", domain: "collabfund.com", feedURL: "https://collabfund.com/blog/rss/", category: .popular),
-        SuggestedWriter(id: "pop-4", name: "Agnes Callard", domain: "thepointmag.com", feedURL: "https://thepointmag.com/feed/", category: .popular),
-        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss", category: .popular),
-        SuggestedWriter(id: "pop-6", name: "Zeynep Tufekci", domain: "insight.substack.com", feedURL: "https://www.theinsight.org/feed", category: .popular),
-        SuggestedWriter(id: "pop-7", name: "Tyler Cowen", domain: "marginalrevolution.com", feedURL: "https://marginalrevolution.com/feed", category: .popular),
-        SuggestedWriter(id: "pop-8", name: "Scott Alexander", domain: "astralcodexten.com", feedURL: "https://www.astralcodexten.com/feed", category: .popular),
-        SuggestedWriter(id: "pop-9", name: "David Perell", domain: "perell.com", feedURL: "https://perell.com/feed/", category: .popular),
-        SuggestedWriter(id: "pop-10", name: "Nadia Asparouhova", domain: "nadia.xyz", feedURL: "https://nadia.xyz/rss.xml", category: .popular),
-        SuggestedWriter(id: "pop-11", name: "Sam Altman", domain: "blog.samaltman.com", feedURL: "https://blog.samaltman.com/posts.atom", category: .popular),
-        SuggestedWriter(id: "pop-12", name: "Simon Sarris", domain: "simonsarris.com", feedURL: "https://simonsarris.substack.com/feed", category: .popular),
+        // Suggested Writers (Figma 32:1454 & 32:1785)
+        SuggestedWriter(id: "pop-1", name: "Tim Urban", domain: "waitbutwhy.com", feedURL: "https://waitbutwhy.com/feed", category: .suggested),
+        SuggestedWriter(id: "pop-2", name: "Stephen Wolfram", domain: "writings.stephenwolfram.com", feedURL: "https://writings.stephenwolfram.com/feed/", category: .suggested),
+        SuggestedWriter(id: "pop-3", name: "Morgan Housel", domain: "collabfund.com", feedURL: "https://collabfund.com/blog/rss/", category: .suggested),
+        SuggestedWriter(id: "pop-4", name: "Agnes Callard", domain: "thepointmag.com", feedURL: "https://thepointmag.com/feed/", category: .suggested),
+        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss", category: .suggested),
+        SuggestedWriter(id: "pop-6", name: "Zeynep Tufekci", domain: "insight.substack.com", feedURL: "https://www.theinsight.org/feed", category: .suggested),
+        SuggestedWriter(id: "pop-7", name: "Tyler Cowen", domain: "marginalrevolution.com", feedURL: "https://marginalrevolution.com/feed", category: .suggested),
+        SuggestedWriter(id: "pop-8", name: "Scott Alexander", domain: "astralcodexten.com", feedURL: "https://www.astralcodexten.com/feed", category: .suggested),
+        SuggestedWriter(id: "pop-9", name: "David Perell", domain: "perell.com", feedURL: "https://perell.com/feed/", category: .suggested),
+        SuggestedWriter(id: "pop-10", name: "Nadia Asparouhova", domain: "nadia.xyz", feedURL: "https://nadia.xyz/rss.xml", category: .suggested),
+        SuggestedWriter(id: "pop-11", name: "Sam Altman", domain: "blog.samaltman.com", feedURL: "https://blog.samaltman.com/posts.atom", category: .suggested),
+        SuggestedWriter(id: "pop-12", name: "Simon Sarris", domain: "simonsarris.com", feedURL: "https://simonsarris.substack.com/feed", category: .suggested),
 
         // The Atlantic (Figma 32:1454)
         SuggestedWriter(id: "atl-1", name: "Annie Lowrey", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/annie-lowrey/", category: .theAtlantic),
@@ -871,7 +879,7 @@ struct FollowingFeedLinkContent: View {
 private struct ConditionalSearchableModifier: ViewModifier {
     let isEnabled: Bool
     @Binding var text: String
-    let prompt: String
+    let prompt: LocalizedStringKey
 
     @ViewBuilder
     func body(content: Content) -> some View {

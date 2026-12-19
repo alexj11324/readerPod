@@ -21,7 +21,6 @@ public struct FolioSheetView: View {
     public let onJumpToLocator: (String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.locale) private var locale
     @ScaledMetric(relativeTo: .body) private var markdownBaseFontSize: CGFloat = 16
     private let articleLanguage: ArticleLanguageCode
     private let languagePreferences: LanguagePreferences
@@ -68,13 +67,6 @@ public struct FolioSheetView: View {
         languagePreferences.resolvedSummaryLanguage(articleLanguage: articleLanguage)
     }
 
-    /// Follows the user's app UI locale (never the AI answer output language) so toolbar menus,
-    /// confirmation dialogs, section headers, buttons, placeholders, and banners stay consistent.
-    private var isChineseUI: Bool {
-        let code = locale.language.languageCode?.identifier.lowercased() ?? ""
-        return code.hasPrefix("zh")
-    }
-
     private var messages: [FolioMessage] {
         store.folioMessages(for: item.id)
     }
@@ -88,11 +80,7 @@ public struct FolioSheetView: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "wifi.slash")
                                     .foregroundStyle(.orange)
-                                Text(
-                                    isChineseUI
-                                        ? "当前处于离线状态，联网后可继续向 Folio 提问。"
-                                        : "Connect to the internet to ask Folio about this article."
-                                )
+                                Text("Connect to the internet to ask Folio about this article.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -147,7 +135,7 @@ public struct FolioSheetView: View {
                     } label: {
                         Image(systemName: "xmark")
                     }
-                    .accessibilityLabel(isChineseUI ? "关闭" : "Close")
+                    .accessibilityLabel("Close")
                 }
                 ToolbarItem(placement: .principal) {
                     Text(navigationHeaderTitle)
@@ -163,9 +151,7 @@ public struct FolioSheetView: View {
                                 languagePreferences.folioSummaryLanguageMode = .myLanguage
                             } label: {
                                 responseLanguageMenuLabel(
-                                    title: isChineseUI
-                                        ? "阅读语言（\(languagePreferences.preferredReadingLanguage.displayName)）"
-                                        : "Reading Language (\(languagePreferences.preferredReadingLanguage.displayName))",
+                                    title: String(localized: "Reading Language (\(languagePreferences.preferredReadingLanguage.displayName))"),
                                     isSelected: languagePreferences.folioSummaryLanguageMode == .myLanguage
                                 )
                             }
@@ -174,9 +160,7 @@ public struct FolioSheetView: View {
                                 languagePreferences.folioSummaryLanguageMode = .matchArticle
                             } label: {
                                 responseLanguageMenuLabel(
-                                    title: isChineseUI
-                                        ? "原文语言（\(LanguagePreferences.displayName(for: articleLanguage))）"
-                                        : "Article Language (\(LanguagePreferences.displayName(for: articleLanguage)))",
+                                    title: String(localized: "Article Language (\(LanguagePreferences.displayName(for: articleLanguage)))"),
                                     isSelected: languagePreferences.folioSummaryLanguageMode == .matchArticle
                                 )
                             }
@@ -194,7 +178,7 @@ public struct FolioSheetView: View {
                                 }
                             }
                         } label: {
-                            Label(isChineseUI ? "回答语言" : "Answer Language", systemImage: "globe")
+                            Label("Answer Language", systemImage: "globe")
                         }
 
                         if !messages.isEmpty {
@@ -202,14 +186,14 @@ public struct FolioSheetView: View {
                             Button(role: .destructive) {
                                 isConfirmingClearConversation = true
                             } label: {
-                                Label(isChineseUI ? "清空对话" : "Clear Conversation", systemImage: "trash")
+                                Label("Clear Conversation", systemImage: "trash")
                             }
                             .disabled(isSending)
                         }
                     } label: {
                         Image(systemName: "ellipsis")
                     }
-                    .accessibilityLabel(isChineseUI ? "Folio 选项" : "Folio options")
+                    .accessibilityLabel("Folio options")
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -240,9 +224,7 @@ public struct FolioSheetView: View {
                !didDispatchInitialPrompt {
                 didDispatchInitialPrompt = true
                 if store.isOfflineMode {
-                    errorMessage = isChineseUI
-                        ? "离线状态下无法发送问题，请联网后重试。"
-                        : "You're offline. Connect to the internet to ask Folio about this article."
+                    errorMessage = String(localized: "You're offline. Connect to the internet to ask Folio about this article.")
                     failedPrompt = initialPrompt
                 } else {
                     submit(initialPrompt)
@@ -252,25 +234,20 @@ public struct FolioSheetView: View {
         .onDisappear {
             cancelActiveSend()
         }
-        .confirmationDialog(
-            isChineseUI ? "清空对话？" : "Clear conversation?",
-            isPresented: $isConfirmingClearConversation,
-            titleVisibility: .visible
+        .alert(
+            "Clear conversation?",
+            isPresented: $isConfirmingClearConversation
         ) {
-            Button(isChineseUI ? "清空对话" : "Clear Conversation", role: .destructive) {
+            Button("Clear Conversation", role: .destructive) {
                 cancelActiveSend()
                 store.clearFolioThread(for: item.id)
                 activeBackendThreadID = nil
                 errorMessage = nil
                 failedPrompt = nil
             }
-            Button(isChineseUI ? "取消" : "Cancel", role: .cancel) {}
+            Button("Cancel", role: .cancel) {}
         } message: {
-            Text(
-                isChineseUI
-                    ? "这将清除当前文章的所有 Folio 问答记录。"
-                    : "This clears all Folio questions and answers for this article."
-            )
+            Text("This clears all Folio questions and answers for this article.")
         }
     }
 
@@ -283,15 +260,11 @@ public struct FolioSheetView: View {
                 .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
 
-            Text(isChineseUI ? "向 Folio 提问" : "Ask Folio")
+            Text("Ask Folio")
                 .font(.headline)
                 .foregroundStyle(.primary)
 
-            Text(
-                isChineseUI
-                    ? "可以追问本文核心论点、具体细节，或结合背景深入理解。"
-                    : "Ask Folio about this article, its arguments, or related context."
-            )
+            Text("Ask Folio about this article, its arguments, or related context.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -324,7 +297,7 @@ public struct FolioSheetView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isChineseUI ? "清除选中段落" : "Clear selected passage")
+            .accessibilityLabel("Clear selected passage")
         }
         .padding(.leading, 12)
         .padding(.trailing, 4)
@@ -396,7 +369,7 @@ public struct FolioSheetView: View {
 
             if isSending && streamingMessageID == nil {
                 HStack(alignment: .center, spacing: 0) {
-                    FolioThinkingDots(isChineseUI: isChineseUI)
+                    FolioThinkingDots()
                         .padding(.vertical, 6)
                     Spacer(minLength: 0)
                 }
@@ -414,7 +387,7 @@ public struct FolioSheetView: View {
                         Button {
                             retryFailedPrompt()
                         } label: {
-                            Text(isChineseUI ? "重试" : "Retry")
+                            Text("Retry")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBlue))
                                 .padding(.horizontal, 12)
@@ -423,7 +396,7 @@ public struct FolioSheetView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel(isChineseUI ? "重试提问" : "Retry question")
+                        .accessibilityLabel("Retry question")
                     }
                 }
                 .padding(12)
@@ -445,12 +418,10 @@ public struct FolioSheetView: View {
                         .replacing(/\s+/, with: " ")
                     let chipTitle: String = {
                         if snippet.isEmpty {
-                            return isChineseUI
-                                ? "\(citation.index) · 跳转原文"
-                                : "\(citation.index) · Jump to passage"
+                            return String(localized: "\(citation.index) · Jump to passage")
                         }
                         let preview = snippet.count > 44 ? "\(snippet.prefix(44))…" : snippet
-                        return "\(citation.index) · “\(preview)”"
+                        return String(localized: "\(citation.index) · “\(preview)”")
                     }()
 
                     Button {
@@ -482,19 +453,11 @@ public struct FolioSheetView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(
-                        isChineseUI
-                            ? (snippet.isEmpty
-                                ? "跳转到引用段落 \(citation.index)"
-                                : "跳转到引用段落 \(citation.index)：\(snippet)")
-                            : (snippet.isEmpty
-                                ? "Jump to cited passage \(citation.index)"
-                                : "Jump to cited passage \(citation.index): \(snippet)")
+                        snippet.isEmpty
+                            ? String(localized: "Jump to cited passage \(citation.index)")
+                            : String(localized: "Jump to cited passage \(citation.index): \(snippet)")
                     )
-                    .accessibilityHint(
-                        isChineseUI
-                            ? "关闭 Folio 并跳转到文章中的此段落"
-                            : "Closes Folio and jumps to this paragraph in the article"
-                    )
+                    .accessibilityHint("Closes Folio and jumps to this paragraph in the article")
                 }
             }
             .padding(.vertical, 2)
@@ -549,7 +512,7 @@ public struct FolioSheetView: View {
         let webSources = verifiedExternalSources(from: sources)
         if !webSources.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
-                Text(isChineseUI ? "网页来源" : "Web Sources")
+                Text("Web Sources")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
                 ForEach(webSources) { source in
@@ -588,9 +551,7 @@ public struct FolioSheetView: View {
             let rawDisclaimer = source.disclaimer.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedDisclaimer: String
             if rawDisclaimer.isEmpty || rawDisclaimer == defaultEnglishDisclaimer {
-                resolvedDisclaimer = isChineseUI
-                    ? "外部背景信息——原文未提及。"
-                    : defaultEnglishDisclaimer
+                resolvedDisclaimer = String(localized: "External background — not stated in the article.")
             } else {
                 resolvedDisclaimer = rawDisclaimer
             }
@@ -731,8 +692,8 @@ public struct FolioSheetView: View {
         return HStack(alignment: .bottom, spacing: 8) {
             TextField(
                 store.isOfflineMode
-                    ? (isChineseUI ? "联网后可用" : "Available when online")
-                    : (isChineseUI ? "向 Folio 提问…" : "Ask Folio..."),
+                    ? String(localized: "Available when online")
+                    : String(localized: "Ask Folio..."),
                 text: $promptText,
                 axis: .vertical
             )
@@ -767,14 +728,15 @@ public struct FolioSheetView: View {
             .disabled(!isSending && !canSend)
             .accessibilityLabel(
                 isSending
-                    ? (isChineseUI ? "停止生成回答" : "Stop generating answer")
-                    : (isChineseUI ? "发送问题" : "Send question")
+                    ? String(localized: "Stop generating answer")
+                    : String(localized: "Send question")
             )
         }
         .padding(.leading, 18)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .readerPodGlassRoundedRect(cornerRadius: 26, interactive: true)
+        // Multi-control container (TextField + Send Button): keep glass non-interactive so it never steals touches (Rule 70).
+        .readerPodGlassRoundedRect(cornerRadius: 26, interactive: false)
     }
 
     // MARK: - Live Q&A Submission & Retry
@@ -848,7 +810,6 @@ public struct FolioSheetView: View {
         let targetBlock = selectedBlock
         let responseLanguage = targetLanguage
         let existingThreadID = activeBackendThreadID
-        let useChineseUI = isChineseUI
 
         activeSendTask = Task { @MainActor in
             let result = await FolioLiveClient.sendPrompt(
@@ -933,7 +894,7 @@ public struct FolioSheetView: View {
                     }
                 }
                 if error != .cancelled {
-                    errorMessage = error.userFacingMessage(isChineseUI: useChineseUI)
+                    errorMessage = error.userFacingMessage
                     failedPrompt = prompt
                 }
             }
@@ -947,7 +908,6 @@ public struct FolioSheetView: View {
 
 /// Subtle 3-dot pulsing indicator while waiting for a reply.
 private struct FolioThinkingDots: View {
-    let isChineseUI: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isAnimating: Bool = false
 
@@ -970,6 +930,6 @@ private struct FolioThinkingDots: View {
                 isAnimating = true
             }
         }
-        .accessibilityLabel(isChineseUI ? "思考中" : "Thinking")
+        .accessibilityLabel("Thinking")
     }
 }

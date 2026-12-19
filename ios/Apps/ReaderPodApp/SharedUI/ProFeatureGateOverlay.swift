@@ -45,7 +45,7 @@ public struct ProFeatureGateOverlay: View {
             let surface = String(trimmed.dropLast(legacySuffix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             if !surface.isEmpty {
-                return "\(surface) requires Plus or Pro"
+                return String(localized: "\(surface) requires Plus or Pro")
             }
         }
         return trimmed
@@ -133,10 +133,11 @@ public struct ProFeatureGateOverlay: View {
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .frame(minWidth: 132, minHeight: 48)
                             .padding(.horizontal, DesignTokens.Spacing.lg)
-                            .readerPodGlassCapsule(prominent: false)
                             .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    // Non-interactive glass + press feedback at the ButtonStyle level (Rule 70):
+                    // interactive glass inside a `.plain` label steals the tap on iOS 26/27.
+                    .buttonStyle(.readerPodGlassCapsule)
                     .accessibilityIdentifier("pro_gate_go_to_queue_button")
                 }
                 .padding(.top, DesignTokens.Spacing.sm)

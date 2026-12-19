@@ -135,7 +135,7 @@ struct AddSourcesWriterCategoryView: View {
                     authorName: writer.name,
                     domain: writer.domain
                 )?.absoluteString
-                _ = store.subscribeFeed(
+                let subscribed = store.subscribeFeed(
                     urlString: resolvedURL.absoluteString,
                     title: writer.name,
                     sourceKind: .writer,
@@ -143,6 +143,9 @@ struct AddSourcesWriterCategoryView: View {
                     authorAvatarURL: cachedAvatar,
                     telemetryTimer: timer
                 )
+                if !subscribed {
+                    alertMessage = String(localized: "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
+                }
             } catch {
                 LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
                     operationID: timer.operationID,
@@ -174,7 +177,7 @@ struct AddSourcesEmailForwardingSection: View {
     let onCheckForwarded: () -> Void
 
     private var instructionTarget: String {
-        forwardingAddress ?? "your personal ReaderPod email"
+        forwardingAddress ?? String(localized: "your personal ReaderPod email")
     }
 
     var body: some View {
@@ -205,7 +208,7 @@ struct AddSourcesEmailForwardingSection: View {
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text(addressStatusMessage ?? "Forwarding email unavailable right now.")
+                        Text(addressStatusMessage ?? String(localized: "Forwarding email unavailable right now."))
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -322,7 +325,7 @@ struct AddSourcesEmailForwardingSection: View {
         }
     }
 
-    private func forwardingInstructionRow(provider: String, steps: String) -> some View {
+    private func forwardingInstructionRow(provider: LocalizedStringKey, steps: LocalizedStringKey) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(provider)
                 .font(DesignTokens.Typography.footnote.weight(.semibold))
@@ -331,6 +334,507 @@ struct AddSourcesEmailForwardingSection: View {
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+// MARK: - Extracted Add Sources Search & Writer Carousel Subviews (Rule 6 Decomposition)
+
+struct AddSourcesWriterCarouselSection: View {
+    let category: WriterCategory
+    @Bindable var store: ReaderPodAppStore
+    let resolvingFeedKeys: Set<String>
+    let matchingSubscription: (SuggestedWriter) -> FeedSubscriptionItem?
+    let onToggleFollow: (SuggestedWriter, FeedSubscriptionItem?) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let categoryWriters = DiscoverWritersCatalog.writers(in: category)
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+            NavigationLink {
+                AddSourcesWriterCategoryView(category: category, store: store)
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Text(category.title)
+                        .font(DesignTokens.Typography.sectionHeader)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    Image(systemName: "chevron.right")
+                        .font(DesignTokens.Typography.footnote.weight(.bold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("addSources.category.\(category.id)")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+                    ForEach(categoryWriters) { writer in
+                        writerCard(writer)
+                    }
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            }
+        }
+    }
+
+    private func writerCard(_ writer: SuggestedWriter) -> some View {
+        let matchedSub = matchingSubscription(writer)
+        let isFollowed = matchedSub != nil
+        let isResolving = resolvingFeedKeys.contains(writer.canonicalAuthorID)
+
+        return VStack(spacing: DesignTokens.Spacing.xs) {
+            NavigationLink {
+                AuthorDetailView(
+                    authorName: writer.name,
+                    sourceDomain: writer.domain,
+                    authorID: writer.canonicalAuthorID,
+                    feedURLHint: writer.feedURL,
+                    store: store
+                )
+            } label: {
+                VStack(spacing: DesignTokens.Spacing.xs) {
+                    AuthorPortraitAvatarView(
+                        authorName: writer.name,
+                        domain: writer.domain,
+                        authorID: writer.canonicalAuthorID,
+                        size: 86,
+                        cornerRadius: 43,
+                        isCircular: true
+                    )
+
+                    Text(writer.name)
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .lineLimit(1)
+                        .frame(width: 108)
+
+                    Text(writer.domain)
+                        .font(.caption2)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .lineLimit(1)
+                        .frame(width: 108)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("addSources.writerCard.\(writer.canonicalAuthorID)")
+
+            Button {
+                onToggleFollow(writer, matchedSub)
+            } label: {
+                Group {
+                    if isResolving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(isFollowed ? "Following" : "Follow")
+                            .font(DesignTokens.Typography.caption.weight(.semibold))
+                    }
+                }
+                .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .frame(minWidth: 84, minHeight: 34)
+                .background(
+                    isFollowed
+                        ? Color(.tertiarySystemFill)
+                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                    in: Capsule()
+                )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isResolving)
+            .accessibilityLabel(isFollowed ? "Unfollow \(writer.name)" : "Follow \(writer.name)")
+        }
+        .frame(width: 110)
+    }
+}
+
+struct AddSourcesSearchResultsView: View {
+    @Bindable var store: ReaderPodAppStore
+    let looksLikeURLInput: Bool
+    let normalizedEnteredFeedURL: String
+    let enteredHostDisplay: String
+    let isResolvingSearch: Bool
+    let rsshubEnabled: Bool
+    let resolvingFeedKeys: Set<String>
+    let remoteResolveCandidates: [FeedResolveCandidateDTO]
+    let matchingDirectoryItems: [FeedDirectoryItemDTO]
+    let matchingSuggestedWriters: [SuggestedWriter]
+    let matchingFollowedSources: [FeedSubscriptionItem]
+    let matchingDirectorySubscription: (FeedDirectoryItemDTO) -> FeedSubscriptionItem?
+    let matchingWriterSubscription: (SuggestedWriter) -> FeedSubscriptionItem?
+    let onFollowCustomURL: (String, String) -> Void
+    let onToggleDirectoryItem: (FeedDirectoryItemDTO, FeedSubscriptionItem?) -> Void
+    let onOpenDirectoryItem: (FeedDirectoryItemDTO) -> Void
+    let onToggleWriter: (SuggestedWriter, FeedSubscriptionItem?) -> Void
+    let onUnfollowSubscription: (FeedSubscriptionItem) -> Void
+    let onShowToast: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+            if looksLikeURLInput {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    Text(FeedURLValidator.isRssHubScheme(normalizedEnteredFeedURL) ? "Direct RSSHub Route" : "Direct Feed / Website URL")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+
+                    directURLFeedRow(urlString: normalizedEnteredFeedURL, host: enteredHostDisplay)
+                }
+            }
+
+            if isResolvingSearch {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    ProgressView().controlSize(.small)
+                    Text("Discovering feeds…")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            }
+
+            if !remoteResolveCandidates.isEmpty {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("Discovered Feeds")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+
+                    ForEach(remoteResolveCandidates) { candidate in
+                        let dirItem = candidate.toDirectoryItemDTO()
+                        let existing = matchingDirectorySubscription(dirItem)
+                        let effectiveURL = dirItem.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+                        let key = AuthorIdentityMatcher.normalizedFeedURL(effectiveURL)
+                        FeedDirectoryRow(
+                            item: dirItem,
+                            rank: nil,
+                            showLanguageBadge: candidate.language != nil,
+                            isFollowing: existing != nil,
+                            isResolving: resolvingFeedKeys.contains(key),
+                            rsshubEnabled: rsshubEnabled,
+                            onToggleFollow: { onToggleDirectoryItem(dirItem, existing) },
+                            onTapRow: { onOpenDirectoryItem(dirItem) }
+                        )
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                    }
+                }
+            }
+
+            if !matchingDirectoryItems.isEmpty {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("Feeds")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+
+                    ForEach(matchingDirectoryItems) { item in
+                        let existing = matchingDirectorySubscription(item)
+                        let effectiveURL = item.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+                        let key = AuthorIdentityMatcher.normalizedFeedURL(effectiveURL)
+                        FeedDirectoryRow(
+                            item: item,
+                            rank: nil,
+                            showLanguageBadge: true,
+                            isFollowing: existing != nil,
+                            isResolving: resolvingFeedKeys.contains(key),
+                            rsshubEnabled: rsshubEnabled,
+                            onToggleFollow: { onToggleDirectoryItem(item, existing) },
+                            onTapRow: { onOpenDirectoryItem(item) }
+                        )
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                    }
+                }
+            }
+
+            if !matchingSuggestedWriters.isEmpty {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("Writers")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+
+                    ForEach(matchingSuggestedWriters) { writer in
+                        writerSearchRow(writer)
+                    }
+                }
+            }
+
+            if !matchingFollowedSources.isEmpty {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text("Your Followed Sources")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+
+                    ForEach(matchingFollowedSources) { sub in
+                        followedSourceSearchRow(sub)
+                    }
+                }
+            }
+
+            if !looksLikeURLInput
+                && !isResolvingSearch
+                && remoteResolveCandidates.isEmpty
+                && matchingDirectoryItems.isEmpty
+                && matchingSuggestedWriters.isEmpty
+                && matchingFollowedSources.isEmpty {
+                ContentUnavailableView {
+                    Label("No Matching Feeds or Writers", systemImage: "magnifyingglass")
+                } description: {
+                    Text("Paste any blog, RSS/Atom URL, or rsshub:// route (for example, sspai.com/feed or rsshub://github/trending/daily/any) to subscribe directly.")
+                }
+                .padding(.top, DesignTokens.Spacing.xxxl)
+            }
+        }
+    }
+
+    private func directURLFeedRow(urlString: String, host: String) -> some View {
+        let normalizedTarget = AuthorIdentityMatcher.normalizedFeedURL(urlString)
+        let existing = store.subscriptions.first {
+            AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) == normalizedTarget
+        }
+        let isFollowed = existing != nil
+        let isResolving = resolvingFeedKeys.contains(normalizedTarget)
+
+        return HStack(spacing: DesignTokens.Spacing.md) {
+            NavigationLink {
+                FeedDetailView(
+                    store: store,
+                    target: .customURL(domain: host.isEmpty ? urlString : host, feedURL: urlString),
+                    onToast: onShowToast
+                )
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    SourceFaviconView(
+                        domain: host,
+                        fallbackTitle: host,
+                        size: 44,
+                        cornerRadius: DesignTokens.Radius.md,
+                        preferSiteIconOnly: true
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(host.isEmpty ? urlString : host)
+                            .font(DesignTokens.Typography.body.weight(.semibold))
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .lineLimit(1)
+
+                        Text("Feed · \(urlString)")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("addSources.directURLRow")
+
+            Button {
+                if let existing {
+                    onUnfollowSubscription(existing)
+                } else {
+                    onFollowCustomURL(urlString, host)
+                }
+            } label: {
+                Group {
+                    if isResolving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(isFollowed ? "Following" : "Follow")
+                            .font(DesignTokens.Typography.subheadlineSemibold)
+                    }
+                }
+                .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .frame(minWidth: 82, minHeight: 34)
+                .background(
+                    isFollowed
+                        ? Color(.tertiarySystemFill)
+                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                    in: Capsule()
+                )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isResolving)
+            .accessibilityIdentifier("addSources.directURLFollowButton")
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+
+    private func writerSearchRow(_ writer: SuggestedWriter) -> some View {
+        let existing = matchingWriterSubscription(writer)
+        let isFollowed = existing != nil
+        let isResolving = resolvingFeedKeys.contains(writer.canonicalAuthorID)
+
+        return HStack(spacing: DesignTokens.Spacing.md) {
+            NavigationLink {
+                AuthorDetailView(
+                    authorName: writer.name,
+                    sourceDomain: writer.domain,
+                    authorID: writer.canonicalAuthorID,
+                    feedURLHint: writer.feedURL,
+                    store: store
+                )
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    AuthorPortraitAvatarView(
+                        authorName: writer.name,
+                        domain: writer.domain,
+                        authorID: writer.canonicalAuthorID,
+                        size: 44,
+                        cornerRadius: 22,
+                        isCircular: true
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(writer.name)
+                            .font(DesignTokens.Typography.body.weight(.semibold))
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .lineLimit(1)
+
+                        Text("Writer · \(writer.domain)")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onToggleWriter(writer, existing)
+            } label: {
+                Group {
+                    if isResolving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text(isFollowed ? "Following" : "Follow")
+                            .font(DesignTokens.Typography.subheadlineSemibold)
+                    }
+                }
+                .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .frame(minWidth: 82, minHeight: 34)
+                .background(
+                    isFollowed
+                        ? Color(.tertiarySystemFill)
+                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
+                    in: Capsule()
+                )
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isResolving)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+
+    private func followedSourceSearchRow(_ sub: FeedSubscriptionItem) -> some View {
+        HStack(spacing: DesignTokens.Spacing.md) {
+            NavigationLink {
+                if sub.sourceKind == .writer {
+                    AuthorDetailView(
+                        authorName: sub.title,
+                        sourceDomain: sub.siteDomain,
+                        authorID: sub.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(domain: sub.siteDomain, authorName: sub.title),
+                        authorAvatarURL: sub.authorAvatarURL,
+                        feedURLHint: sub.feedURL,
+                        store: store
+                    )
+                } else {
+                    FeedDetailView(
+                        store: store,
+                        target: .subscription(sub),
+                        onToast: onShowToast
+                    )
+                }
+            } label: {
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    followedSourceIcon(for: sub)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sub.title)
+                            .font(DesignTokens.Typography.body.weight(.semibold))
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .lineLimit(1)
+
+                        Text(verbatim: "\(sub.sourceKind.singularLabel) · \(sub.siteDomain)")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                onUnfollowSubscription(sub)
+            } label: {
+                Text("Following")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .frame(minWidth: 82, minHeight: 34)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Unfollow \(sub.title)")
+            .accessibilityIdentifier("addSources.followedSource.unfollowButton.\(sub.id)")
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+
+    @ViewBuilder
+    private func followedSourceIcon(for sub: FeedSubscriptionItem) -> some View {
+        switch sub.sourceKind {
+        case .writer:
+            AuthorPortraitAvatarView(
+                authorName: sub.title,
+                domain: sub.siteDomain,
+                avatarURL: sub.authorAvatarURL.flatMap(URL.init(string:)),
+                authorID: sub.authorID,
+                size: 44,
+                cornerRadius: 22,
+                isCircular: true
+            )
+        case .newsletter:
+            NewsletterSenderBadgeView(
+                senderName: sub.title,
+                domain: sub.siteDomain,
+                size: 44,
+                cornerRadius: DesignTokens.Radius.md
+            )
+        case .feed:
+            SourceFaviconView(
+                domain: sub.siteDomain,
+                fallbackTitle: sub.title,
+                size: 44,
+                cornerRadius: DesignTokens.Radius.md,
+                preferSiteIconOnly: true
+            )
         }
     }
 }

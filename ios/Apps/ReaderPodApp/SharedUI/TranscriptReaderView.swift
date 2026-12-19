@@ -70,10 +70,10 @@ public struct TranscriptReaderView: View {
 
         var title: String {
             switch self {
-            case .authRequired: return "Sign In Required"
-            case .sttFailed: return "Transcription Failed"
-            case .untranscribable: return "Transcript Unavailable"
-            case .unableToOpenPage: return "Unable to Open Page"
+            case .authRequired: return String(localized: "Sign In Required")
+            case .sttFailed: return String(localized: "Transcription Failed")
+            case .untranscribable: return String(localized: "Transcript Unavailable")
+            case .unableToOpenPage: return String(localized: "Unable to Open Page")
             }
         }
 
@@ -278,7 +278,9 @@ public struct TranscriptReaderView: View {
                     store.toggleFavorite(liveItem.id)
                     showToast(
                         icon: willFavorite ? "star.fill" : "star.slash",
-                        message: willFavorite ? "Favorited" : "Removed from Favorites"
+                        message: willFavorite
+                            ? String(localized: "Favorited")
+                            : String(localized: "Removed from Favorites")
                     )
                 } label: {
                     Label(
@@ -292,7 +294,7 @@ public struct TranscriptReaderView: View {
                 } label: {
                     Label(
                         liveItem.state == .archive ? "Move to Queue" : "Archive",
-                        systemImage: liveItem.state == .archive ? "books.vertical" : "archivebox"
+                        systemImage: liveItem.state == .archive ? "bookmark" : "archivebox"
                     )
                 }
 
@@ -411,10 +413,9 @@ public struct TranscriptReaderView: View {
         } message: { alert in
             Text(alert.message)
         }
-        .confirmationDialog(
+        .alert(
             "Delete item?",
-            isPresented: $isConfirmingDelete,
-            titleVisibility: .visible
+            isPresented: $isConfirmingDelete
         ) {
             Button("Delete", role: .destructive) {
                 store.deleteItem(liveItem.id)
@@ -441,7 +442,7 @@ public struct TranscriptReaderView: View {
 
                     Text(
                         untranscribableReason
-                            ?? "This source doesn't provide captions or a direct audio stream."
+                            ?? String(localized: "This source doesn't provide captions or a direct audio stream.")
                     )
                     .font(.footnote)
                     .foregroundStyle(.secondary)
@@ -476,8 +477,8 @@ public struct TranscriptReaderView: View {
         store.moveItem(liveItem.id, to: targetState)
         showToast(
             icon: "archivebox.fill",
-            message: targetState == .archive ? "Archived" : "Moved to Queue",
-            undoTitle: "Undo",
+            message: targetState == .archive ? String(localized: "Archived") : String(localized: "Moved to Queue"),
+            undoTitle: String(localized: "Undo"),
             restoresState: true
         )
     }
@@ -512,7 +513,7 @@ public struct TranscriptReaderView: View {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            activeAlert = .unableToOpenPage("Original link unavailable.")
+            activeAlert = .unableToOpenPage(String(localized: "Original link unavailable."))
             return
         }
         activeSheet = .safari(url)
@@ -528,9 +529,11 @@ public struct TranscriptReaderView: View {
 
             HStack(spacing: 8) {
                 Text(liveItem.authorsDisplay)
-                Text("·")
-                    .accessibilityHidden(true)
-                Text("\(liveItem.estimatedMinutes) min")
+                if liveItem.shouldDisplayReadingTime {
+                    Text(verbatim: "·")
+                        .accessibilityHidden(true)
+                    Text("\(liveItem.estimatedMinutes) min")
+                }
             }
             .font(.subheadline)
             .foregroundStyle(.secondary)
@@ -539,7 +542,7 @@ public struct TranscriptReaderView: View {
                 let audioLangName = LanguagePreferences.displayName(for: metadata.audioLanguage)
                 let transcriptLangName = LanguagePreferences.displayName(for: metadata.transcriptLanguage)
                 let captionText = metadata.isTranslatedTrack
-                    ? "\(metadata.sourceKind.badgeLabel) · \(transcriptLangName) (from \(audioLangName))"
+                    ? String(localized: "\(metadata.sourceKind.badgeLabel) · \(transcriptLangName) (from \(audioLangName))")
                     : "\(metadata.sourceKind.badgeLabel) · \(transcriptLangName)"
                 Label(captionText, systemImage: "captions.bubble")
                     .font(.caption.weight(.medium))
@@ -574,7 +577,7 @@ public struct TranscriptReaderView: View {
     }
 
     @ViewBuilder
-    private func transcribeButton(title: String, prominent: Bool) -> some View {
+    private func transcribeButton(title: LocalizedStringKey, prominent: Bool) -> some View {
         HStack(spacing: 8) {
             Button {
                 startTranscription()
@@ -585,13 +588,17 @@ public struct TranscriptReaderView: View {
                             ProgressView()
                                 .controlSize(.small)
                                 .tint(prominent ? Color(uiColor: .systemBackground) : Color.primary)
+                            Text(transcribingStatusMessage ?? String(localized: "Transcribing…"))
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         } else {
                             Image(systemName: "waveform.and.magnifyingglass")
+                            Text(title)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
-                        Text(isTranscribing ? (transcribingStatusMessage ?? "Transcribing…") : title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                            .truncationMode(.tail)
                     }
                     .padding(.horizontal, 16)
                     .frame(minHeight: 44)
@@ -734,13 +741,13 @@ public struct TranscriptReaderView: View {
               let scheme = parsedURL.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             isSourceUntranscribable = true
-            untranscribableReason = "This source doesn't have a playable audio URL."
-            activeAlert = .untranscribable("This source doesn't have a valid audio URL for transcription.")
+            untranscribableReason = String(localized: "This source doesn't have a playable audio URL.")
+            activeAlert = .untranscribable(String(localized: "This source doesn't have a valid audio URL for transcription."))
             return
         }
 
         isTranscribing = true
-        transcribingStatusMessage = "Fetching episode audio…"
+        transcribingStatusMessage = String(localized: "Fetching episode audio…")
         hasReceivedStreamedSegment = false
         defer {
             isTranscribing = false
@@ -750,7 +757,7 @@ public struct TranscriptReaderView: View {
 
         // Never send a YouTube HTML watch page to Fish Audio ASR; fetch captions instead.
         if Self.isYouTubeURL(parsedURL) || (liveItem.sourceType == .youtube && !LiveWebArticleExtractor.isDirectAudioURL(parsedURL)) {
-            transcribingStatusMessage = "Loading YouTube captions…"
+            transcribingStatusMessage = String(localized: "Loading YouTube captions…")
             var captionSegments: [TranscriptSegment] = []
             if case .success(let extracted) = await LiveWebArticleExtractor.fetchAndExtractResult(url: parsedURL) {
                 if Task.isCancelled { return }
@@ -761,7 +768,7 @@ public struct TranscriptReaderView: View {
                 captionSegments = Self.parseCaptionBlocksToSegments(liveItem.blocks)
             }
             guard !captionSegments.isEmpty else {
-                let reason = "Captions aren't available for this YouTube video. Cloud audio transcription requires a direct audio stream (such as a podcast MP3 or M4A) rather than a YouTube webpage."
+                let reason = String(localized: "Captions aren't available for this YouTube video. Cloud audio transcription requires a direct audio stream (such as a podcast MP3 or M4A) rather than a YouTube webpage.")
                 isSourceUntranscribable = true
                 untranscribableReason = reason
                 activeAlert = .untranscribable(reason)
@@ -792,7 +799,7 @@ public struct TranscriptReaderView: View {
             resolvedAudioURL = extracted.audioStreamURL
         }
         guard let directAudioURL = resolvedAudioURL else {
-            let reason = "This link isn't a direct audio file. Cloud audio transcription requires a direct podcast or audio stream URL (such as MP3 or M4A)."
+            let reason = String(localized: "This link isn't a direct audio file. Cloud audio transcription requires a direct podcast or audio stream URL (such as MP3 or M4A).")
             isSourceUntranscribable = true
             untranscribableReason = reason
             activeAlert = .untranscribable(reason)
@@ -802,12 +809,12 @@ public struct TranscriptReaderView: View {
         let bearerToken: String
         do {
             guard let token = try await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
-                activeAlert = .authRequired("Please sign in to transcribe audio.")
+                activeAlert = .authRequired(String(localized: "Please sign in to transcribe audio."))
                 return
             }
             bearerToken = token
         } catch {
-            activeAlert = .authRequired("Please sign in to transcribe audio.")
+            activeAlert = .authRequired(String(localized: "Please sign in to transcribe audio."))
             return
         }
 
@@ -821,7 +828,7 @@ public struct TranscriptReaderView: View {
             bearerToken: bearerToken,
             onStatus: { update in
                 if let elapsed = update.elapsedSeconds, elapsed >= 5 {
-                    transcribingStatusMessage = "\(update.message) (\(Int(elapsed))s)"
+                    transcribingStatusMessage = String(localized: "\(update.message) (\(Int(elapsed))s)")
                 } else {
                     transcribingStatusMessage = update.message
                 }
@@ -858,27 +865,27 @@ public struct TranscriptReaderView: View {
             case .cancelled:
                 return
             case .authRequired:
-                activeAlert = .authRequired("Your session expired. Please sign in to transcribe audio.")
+                activeAlert = .authRequired(String(localized: "Your session expired. Please sign in to transcribe audio."))
             case .audioTooLong:
                 activeAlert = .untranscribable(
-                    "This recording exceeds the 60-minute single-file transcription limit."
+                    String(localized: "This recording exceeds the 60-minute single-file transcription limit.")
                 )
             case .requestTooLarge:
                 activeAlert = .untranscribable(
-                    "This audio file exceeds the 60 MB single-file transcription limit."
+                    String(localized: "This audio file exceeds the 60 MB single-file transcription limit.")
                 )
             case .invalidAudio:
                 activeAlert = .sttFailed(
-                    "This audio stream couldn't be decoded for transcription. Please open the original source."
+                    String(localized: "This audio stream couldn't be decoded for transcription. Please open the original source.")
                 )
             case .emptyTranscript:
-                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+                activeAlert = .sttFailed(String(localized: "No speech was detected in this audio. Please try again."))
             case .networkFailed:
-                activeAlert = .sttFailed("Couldn't transcribe this audio. Check your connection and try again.")
+                activeAlert = .sttFailed(String(localized: "Couldn't transcribe this audio. Check your connection and try again."))
             case .serverError(_, let message):
                 let detail = message?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let resolvedMessage = detail.flatMap { $0.isEmpty ? nil : $0 }
-                    ?? "Couldn't transcribe this audio. Please try again."
+                    ?? String(localized: "Couldn't transcribe this audio. Please try again.")
                 activeAlert = .sttFailed(resolvedMessage)
             }
             return
@@ -917,7 +924,7 @@ public struct TranscriptReaderView: View {
 
             guard !parsedSegments.isEmpty else {
                 transcribedSegments = previousSegments
-                activeAlert = .sttFailed("No speech was detected in this audio. Please try again.")
+                activeAlert = .sttFailed(String(localized: "No speech was detected in this audio. Please try again."))
                 return
             }
 

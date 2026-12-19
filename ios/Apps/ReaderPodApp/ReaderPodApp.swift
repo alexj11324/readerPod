@@ -21,21 +21,10 @@ struct ReaderPodApp: App {
     @State private var pendingCoverAfterDismiss: RootFullScreenCover? = nil
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
-    @State private var saveLinkInput: String = ""
-    @State private var invalidLinkErrorMessage: String?
-    @State private var isPendingInvalidLinkAlert: Bool = false
-    @State private var invalidLinkAlertTask: Task<Void, Never>?
     @State private var isSheetContentMounted: Bool = false
     @State private var sheetWatchdogTask: Task<Void, Never>?
     @State private var signInPresentationTask: Task<Void, Never>?
     @State private var isSceneActive: Bool = true
-
-    private var isShowingInvalidLinkAlert: Binding<Bool> {
-        Binding(
-            get: { invalidLinkErrorMessage != nil },
-            set: { if !$0 { invalidLinkErrorMessage = nil } }
-        )
-    }
 
     private enum RootSheet: Identifiable, Equatable {
         case paywallNotice(LibraryItemViewModel)
@@ -43,6 +32,7 @@ struct ReaderPodApp: App {
         case proPaywall
         case promoOffer(ResolvedStoreKitPromoOffer)
         case subscriptions
+        case saveLink
         case addSources(SourceAddRoute)
         case signIn(reauthenticate: Bool)
 
@@ -56,6 +46,8 @@ struct ReaderPodApp: App {
                 return "proPaywall"
             case .promoOffer(let offer):
                 return "promoOffer-\(offer.id)"
+            case .saveLink:
+                return "saveLink"
             case .subscriptions:
                 return "subscriptions"
             case .addSources(let route):
@@ -77,9 +69,13 @@ struct ReaderPodApp: App {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
         EditorialBrandMetadataCache.preloadFromDiskAsync()
-        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
+        let isQueueShareSetupAcceptance = launchArguments.firstIndex(of: "--acceptance-screen")
+            .flatMap { launchArguments.dropFirst($0 + 1).first } == "queue_share_setup"
+        let initialStore = isQueueShareSetupAcceptance
+            ? ReaderPodAppStore.previewStore()
+            : ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         if launchArguments.contains("--marketing-mode") {
             initialStore.isDebugProOverrideEnabled = true
             initialStore.markOnboardedForPreview()
@@ -127,7 +123,7 @@ struct ReaderPodApp: App {
         if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
            screenIdx + 1 < launchArguments.count {
             let screen = launchArguments[screenIdx + 1]
-            if screen == "queue" {
+            if screen == "queue" || (screen == "queue_share_setup" && !launchArguments.contains("--empty-queue")) {
                 initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
             } else if screen == "inbox" || screen == "discover" {
                 initialStore.isDebugProOverrideEnabled = true
@@ -137,6 +133,8 @@ struct ReaderPodApp: App {
                 initialStore.subscriptions = ReaderPodAppStore.sampleSubscriptions
             }
         }
+        #else
+        let initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
         #endif
         _store = State(initialValue: initialStore)
     }
@@ -262,50 +260,16 @@ struct ReaderPodApp: App {
             .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                 handleSpotlightUserActivity(userActivity)
             }
-            .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
-                TextField("Enter or paste a URL", text: $saveLinkInput)
-                    .keyboardType(.URL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Cancel", role: .cancel) {
-                    invalidLinkAlertTask?.cancel()
-                    isPendingInvalidLinkAlert = false
-                    saveLinkInput = ""
-                }
-                Button("Save Link") {
-                    attemptSaveLink(saveLinkInput)
-                }
-            }
-            .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
-                Button("Edit Link") {
-                    isPendingInvalidLinkAlert = true
-                    invalidLinkErrorMessage = nil
-                    invalidLinkAlertTask?.cancel()
-                    invalidLinkAlertTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(500))
-                        guard !Task.isCancelled else { return }
-                        isPendingInvalidLinkAlert = false
-                        store.isPresentingSaveLinkSheet = true
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    invalidLinkAlertTask?.cancel()
-                    isPendingInvalidLinkAlert = false
-                    invalidLinkErrorMessage = nil
-                    saveLinkInput = ""
-                }
-            } message: {
-                Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
-            }
     }
 
     @ViewBuilder
     private var rootModalHostView: some View {
         rootLifecycleView
             .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
-                    if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
-                        saveLinkInput = ""
+                    if isPresented {
+                        presentSheet(.saveLink)
+                    } else if activeSheet == .saveLink {
+                        activeSheet = nil
                     }
                 }
                 .onChange(of: store.pendingPaywallNoticeItem) { _, newItem in
@@ -416,6 +380,8 @@ struct ReaderPodApp: App {
                 .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
                     Group {
                         switch sheet {
+                        case .saveLink:
+                            QueueSaveLinkForm(onSave: attemptSaveLink)
                         case .paywallNotice(let paywallItem):
                             PaywallSavedNoticeSheet(
                                 item: paywallItem,
@@ -450,7 +416,7 @@ struct ReaderPodApp: App {
                                     store.applyPaidSubscriptionTier(tier)
                                     store.isPresentingProPaywall = false
                                     activeSheet = nil
-                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
+                                    store.bannerMessage = String(localized: "ReaderPod \(tier.displayName) is now active.")
                                 },
                                 onDismiss: {
                                     store.isPresentingProPaywall = false
@@ -463,7 +429,7 @@ struct ReaderPodApp: App {
                                 isProEntitled: store.paidSubscriptionTier == .pro,
                                 onActivateTier: { tier in
                                     store.applyPaidSubscriptionTier(tier)
-                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
+                                    store.bannerMessage = String(localized: "ReaderPod \(tier.displayName) is now active.")
                                     store.growthCoordinator.handlePromoPurchased(offer: promoOffer)
                                     activeSheet = nil
                                 },
@@ -544,7 +510,7 @@ struct ReaderPodApp: App {
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
               !targetURL.isEmpty else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
         let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
@@ -581,7 +547,7 @@ struct ReaderPodApp: App {
             if store.hasCompletedOnboarding {
                 store.selectedArticleID = saved.id
             } else {
-                store.bannerMessage = "Saved to your Queue — finish signing in to read."
+                store.bannerMessage = String(localized: "Saved to your Queue — finish signing in to read.")
             }
         }
     }
@@ -601,6 +567,8 @@ struct ReaderPodApp: App {
             presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
+        } else if store.isPresentingSaveLinkSheet {
+            presentSheet(.saveLink)
         }
     }
 
@@ -619,7 +587,6 @@ struct ReaderPodApp: App {
             && !store.isPresentingOnboardingReplay
             && !store.isPresentingRootAudioSheet
             && store.pendingPaywallNoticeItem == nil
-            && invalidLinkErrorMessage == nil
     }
 
     private func scheduleCalmGrowthEvaluation(delayMilliseconds: Int) {
@@ -703,8 +670,35 @@ struct ReaderPodApp: App {
                 guard !Task.isCancelled, activeSheet == nil, lastPresentedSheet == nil else { return }
                 presentSheet(sheet, allowRetryOnDrop: false)
             } else {
-                syncModalsFromStore()
+                // Retry already failed (e.g., a child modal stayed presented); clear the corresponding
+                // store flag instead of calling syncModalsFromStore() which would re-arm an infinite loop.
+                clearStoreFlagForDroppedSheet(sheet)
             }
+        }
+    }
+
+    private func clearStoreFlagForDroppedSheet(_ sheet: RootSheet) {
+        switch sheet {
+        case .paywallNotice(let item):
+            if store.pendingPaywallNoticeItem?.id == item.id {
+                store.pendingPaywallNoticeItem = nil
+            }
+        case .paywallSafari:
+            break
+        case .proPaywall:
+            store.isPresentingProPaywall = false
+        case .promoOffer(let offer):
+            if store.growthCoordinator.pendingPromoOffer?.id == offer.id {
+                store.growthCoordinator.pendingPromoOffer = nil
+            }
+        case .subscriptions:
+            store.isPresentingSubscriptions = false
+        case .saveLink:
+            store.isPresentingSaveLinkSheet = false
+        case .addSources:
+            store.sourceAddCoordinator.dismiss()
+        case .signIn:
+            break
         }
     }
 
@@ -745,6 +739,10 @@ struct ReaderPodApp: App {
         lastPresentedSheet = nil
 
         switch dismissedSheet {
+        case .saveLink:
+            if pendingSheetAfterDismiss != .saveLink {
+                store.isPresentingSaveLinkSheet = false
+            }
         case .paywallNotice(let item):
             if store.pendingPaywallNoticeItem?.id == item.id {
                 store.pendingPaywallNoticeItem = nil
@@ -831,7 +829,7 @@ struct ReaderPodApp: App {
             .filter { $0 != "/" }
             .map { $0.lowercased() }
         guard pathComponents.isEmpty || pathComponents.first == "gmail" else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
 
@@ -848,9 +846,9 @@ struct ReaderPodApp: App {
                 object: nil
             )
             if let email = payload?.accountEmail, !email.isEmpty {
-                store.bannerMessage = "Connected Gmail (\(email))."
+                store.bannerMessage = String(localized: "Connected Gmail (\(email)).")
             } else {
-                store.bannerMessage = "Gmail connected."
+                store.bannerMessage = String(localized: "Gmail connected.")
                 let accessToken = payload?.accessToken ?? token
                 Task { @MainActor in
                     if let fetchedEmail = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: accessToken) {
@@ -865,19 +863,16 @@ struct ReaderPodApp: App {
         case .error(let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             store.bannerMessage = trimmed.isEmpty
-                ? "Gmail sign-in didn’t complete. Please try again."
-                : "Gmail sign-in failed: \(trimmed)"
+                ? String(localized: "Gmail sign-in didn’t complete. Please try again.")
+                : String(localized: "Gmail sign-in failed: \(trimmed)")
         case .missingToken:
-            store.bannerMessage = "Gmail sign-in didn’t complete. Please try again."
+            store.bannerMessage = String(localized: "Gmail sign-in didn’t complete. Please try again.")
         }
     }
 
     private func dismissTransientOverlaysForNavigation() {
-        invalidLinkAlertTask?.cancel()
         signInPresentationTask?.cancel()
         sheetWatchdogTask?.cancel()
-        invalidLinkErrorMessage = nil
-        isPendingInvalidLinkAlert = false
         pendingSheetAfterDismiss = nil
         pendingCoverAfterDismiss = nil
         pendingSheetAfterCoverDismiss = nil
@@ -902,7 +897,7 @@ struct ReaderPodApp: App {
     private func handleSpotlightUserActivity(_ userActivity: NSUserActivity) {
         // Extract Sendable identifier synchronously before entering async Task (Swift 6 strict concurrency).
         guard let identifier = SpotlightActivityRouter.extractSpotlightIdentifier(from: userActivity) else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
         store.reconcileAuthenticationState()
@@ -930,30 +925,15 @@ struct ReaderPodApp: App {
         #endif
     }
 
-    private func attemptSaveLink(_ raw: String) {
+    private func attemptSaveLink(_ raw: String) -> Bool {
         var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else {
-            saveLinkInput = ""
-            return
-        }
-        if !candidate.contains("://") {
-            candidate = "https://\(candidate)"
-        }
-        if store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil {
-            invalidLinkAlertTask?.cancel()
-            isPendingInvalidLinkAlert = false
-            saveLinkInput = ""
-        } else {
+        guard !candidate.isEmpty else { return false }
+        if !candidate.contains("://") { candidate = "https://\(candidate)" }
+        guard store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil else {
             store.bannerMessage = nil
-            isPendingInvalidLinkAlert = true
-            invalidLinkAlertTask?.cancel()
-            invalidLinkAlertTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(550))
-                guard !Task.isCancelled else { return }
-                invalidLinkErrorMessage = "Please enter a valid web address."
-                isPendingInvalidLinkAlert = false
-            }
+            return false
         }
+        return true
     }
 
     private static func networkOfflineStream() -> AsyncStream<Bool> {
@@ -1084,10 +1064,12 @@ private struct AdaptiveRootView: View {
             )
         case .required:
             let owner = store.onboardingOwner
-            OnboardingPostCarouselFlow(mode: .getStarted, initialStep: .pickTopics,
-                onDismissToCarousel: nil, onComplete: { store.finishAccountOnboarding(for: owner) }, onExplorePro: {},
-                onImportFile: { url in try await store.importSelectedFile(at: url) })
-                .id(owner?.session)
+            NavigationStack {
+                OnboardingPostCarouselFlow(mode: .getStarted, initialStep: .pickTopics,
+                    onDismissToCarousel: nil, onComplete: { store.finishAccountOnboarding(for: owner) }, onExplorePro: {},
+                    onImportFile: { url in try await store.importSelectedFile(at: url) })
+            }
+            .id(owner?.session)
         case .checking, .saving:
             ProgressView("Syncing your account…")
         case .lookupUnavailable, .saveUnavailable:
@@ -1252,7 +1234,7 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 DiscoverView(store: store)
             }
-        case "queue", "discover", "inbox", "feeds", "search", "profile":
+        case "queue", "queue_share_setup", "discover", "inbox", "feeds", "search", "profile":
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
@@ -1425,14 +1407,14 @@ private struct AdaptiveRootView: View {
                 currentPaidTier: store.paidSubscriptionTier,
                 initialTier: .pro,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "paywall_plus":
             ProPaywallView(
                 currentPaidTier: store.paidSubscriptionTier,
                 initialTier: .plus,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "paywall_compare":
             ProPaywallView(
@@ -1440,18 +1422,28 @@ private struct AdaptiveRootView: View {
                 initialTier: .pro,
                 initialShowComparison: true,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "promo_popup":
             PromotionalOfferPopupView(
                 offer: ResolvedStoreKitPromoOffer.debugPreviewFixture(),
                 isProEntitled: store.paidSubscriptionTier == .pro,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "inbox_locked":
             NavigationStack {
                 InboxListView(store: store, forceProGatePreview: true)
+            }
+        case "feeds_empty":
+            NavigationStack {
+                InboxListView(store: store)
+            }
+            .onAppear {
+                store.isDebugProOverrideEnabled = true
+                store.applyPaidSubscriptionTier(.pro)
+                store.subscriptions = []
+                store.items.removeAll { $0.state == .inbox }
             }
         case "discover_locked":
             NavigationStack {

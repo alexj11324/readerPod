@@ -4,8 +4,8 @@ import SwiftUI
 struct PaywallTierBenefit: Identifiable, Sendable {
     let id: String
     let icon: String
-    let title: String
-    let subtitle: String
+    let title: LocalizedStringResource
+    let subtitle: LocalizedStringResource
 }
 
 struct PaywallBackdropView: View {
@@ -61,29 +61,30 @@ struct PaywallBenefitsCardView: View {
     let benefits: [PaywallTierBenefit]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm + 2) {
             ForEach(benefits) { benefit in
                 HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
                     ZStack {
                         Circle()
                             .fill(Color.white.opacity(0.08))
-                            .frame(width: 34, height: 34)
+                            .frame(width: 32, height: 32)
                         Image(systemName: benefit.icon)
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white.opacity(0.92))
                     }
                     .accessibilityHidden(true)
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(benefit.title)
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(.white)
                         Text(benefit.subtitle)
-                            .font(DesignTokens.Typography.footnote)
+                            .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+                .accessibilityElement(children: .combine)
             }
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -109,8 +110,10 @@ struct PaywallPlanTileContentView: View {
     let savingsBadge: String?
     let isSelected: Bool
 
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: DesignTokens.Spacing.xs) {
                 Text(title)
                     .font(DesignTokens.Typography.subheadlineSemibold)
@@ -128,7 +131,7 @@ struct PaywallPlanTileContentView: View {
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
                         .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .padding(.vertical, 2)
                         .background(
                             LinearGradient(
                                 colors: [.white, .white.opacity(0.82)],
@@ -155,12 +158,14 @@ struct PaywallPlanTileContentView: View {
             }
 
             Text(subCaption)
-                .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                .minimumScaleFactor(dynamicTypeSize.isAccessibilitySize ? 1 : 0.85)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, DesignTokens.Spacing.md)
-        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.vertical, DesignTokens.Spacing.xs + 2)
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous))
     }
@@ -208,16 +213,16 @@ enum PaywallTierAvailability: Equatable, Sendable {
 
     var accessibilityDescription: String {
         switch self {
-        case .included: return "Included"
-        case .limited: return "Limited"
-        case .unavailable: return "Not included"
+        case .included: return String(localized: "Included")
+        case .limited: return String(localized: "Limited")
+        case .unavailable: return String(localized: "Not included")
         }
     }
 }
 
 struct PaywallComparisonRow: Identifiable, Sendable {
     let id = UUID()
-    let feature: String
+    let feature: LocalizedStringResource
     let free: PaywallTierAvailability
     let plus: PaywallTierAvailability
     let pro: PaywallTierAvailability
@@ -256,11 +261,11 @@ struct ProComparisonSheetView: View {
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                                 .frame(width: tierColumnWidth)
-                            Text("Plus")
+                            Text(verbatim: "Plus")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white.opacity(0.88))
                                 .frame(width: tierColumnWidth)
-                            Text("Pro")
+                            Text(verbatim: "Pro")
                                 .font(DesignTokens.Typography.captionSemibold)
                                 .foregroundStyle(.white)
                                 .frame(width: tierColumnWidth)
@@ -283,7 +288,7 @@ struct ProComparisonSheetView: View {
                             .padding(.vertical, DesignTokens.Spacing.sm + 1)
                             .accessibilityElement(children: .combine)
                             .accessibilityLabel(
-                                "\(row.feature): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
+                                "\(String(localized: row.feature)): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
                             )
                         }
                     }
@@ -326,11 +331,87 @@ struct ProComparisonSheetView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             case .unavailable:
-                Text("—")
+                Text(verbatim: "—")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
         }
         .frame(width: tierColumnWidth)
+    }
+}
+
+struct PaywallFooterDot: View {
+    var body: some View {
+        Text(verbatim: "·")
+            .font(DesignTokens.Typography.caption)
+            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
+            .accessibilityHidden(true)
+    }
+}
+
+/// Seamless 60fps auto-scrolling publication wordmark strip (32 pt/s) with a horizontal edge fade.
+/// Two identical tracks are laid side by side and offset modulo one measured track width, so the
+/// loop never jumps; animation pauses entirely when Reduce Motion is enabled.
+struct ContinuousPressMarquee: View {
+    let wordmarks: [(asset: String, height: CGFloat)]
+    let isAnimated: Bool
+
+    @State private var singleTrackWidth: CGFloat = 0
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isAnimated)) { context in
+            let speed: CGFloat = 32.0
+            let elapsed = context.date.timeIntervalSinceReferenceDate
+            let offset: CGFloat = {
+                guard isAnimated, singleTrackWidth > 1 else { return 0 }
+                let raw = CGFloat(elapsed) * speed
+                return -raw.truncatingRemainder(dividingBy: singleTrackWidth)
+            }()
+
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .frame(height: 28)
+                .overlay(alignment: .leading) {
+                    HStack(spacing: 0) {
+                        wordmarkRow
+                            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
+                                if width > 1 { singleTrackWidth = width }
+                            }
+                        wordmarkRow
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .offset(x: offset)
+                }
+                .clipped()
+        }
+        .frame(height: 28)
+        .mask(
+            LinearGradient(
+                stops: [
+                    .init(color: .clear, location: 0.0),
+                    .init(color: .white, location: 0.10),
+                    .init(color: .white, location: 0.90),
+                    .init(color: .clear, location: 1.0)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+        )
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+
+    private var wordmarkRow: some View {
+        HStack(spacing: DesignTokens.Spacing.xxxl) {
+            ForEach(Array(wordmarks.enumerated()), id: \.offset) { _, mark in
+                Image(mark.asset)
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(height: mark.height)
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText.opacity(0.78))
+            }
+        }
+        .padding(.trailing, DesignTokens.Spacing.xxxl)
     }
 }

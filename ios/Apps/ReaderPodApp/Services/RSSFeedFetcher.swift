@@ -59,6 +59,21 @@ public struct RSSFeedEntry: Sendable, Hashable {
         self.contentVersion = max(1, contentVersion)
     }
 
+    /// A title or feed teaser is not evidence of the length of the whole article.
+    public nonisolated var estimatedReadingMinutes: Int {
+        guard bodyCompleteness == .full else { return 0 }
+        let words: Int
+        if blocks.isEmpty {
+            words = paragraphs.reduce(0) { $0 + $1.split(whereSeparator: \.isWhitespace).count }
+        } else {
+            words = blocks.reduce(0) { count, block in
+                guard block.blockType != "image", block.blockType != "video" else { return count }
+                return count + block.plainText.split(whereSeparator: \.isWhitespace).count
+            }
+        }
+        return Int(ceil(Double(words) / 220))
+    }
+
     /// Converts verified full RSS/Atom blocks into canonical `ContentBlock` values for the Reader.
     /// Summary-only / partial / empty entries return `[]` so Reader never mistakes a summary for a full article.
     public func contentBlocks(idPrefix: String) -> [ContentBlock] {
@@ -169,13 +184,13 @@ public enum RSSFeedFetcherError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidURL:
-            return "Invalid RSS or Atom feed URL."
+            return String(localized: "Invalid RSS or Atom feed URL.")
         case .httpError(let status):
-            return "Feed returned HTTP \(status)."
+            return String(localized: "Feed returned HTTP \(status).")
         case .parseFailed(let detail):
-            return "Could not parse feed XML: \(detail)"
+            return String(localized: "Could not parse feed XML: \(detail)")
         case .categorized(let category, _, _, _):
-            return category.feedUserFacingMessage ?? "Feed refresh failed."
+            return category.feedUserFacingMessage ?? String(localized: "Feed refresh failed.")
         }
     }
 }
@@ -193,12 +208,17 @@ public final class RSSFeedFetcher: Sendable {
         self.transport = transport
     }
 
-    public func fetchFeed(from urlString: String, maxEntries: Int = 15) async throws -> ParsedRSSFeed {
+    public func fetchFeed(
+        from urlString: String,
+        maxEntries: Int = 15,
+        fallbackFeedURL: String? = nil
+    ) async throws -> ParsedRSSFeed {
         if self === Self.shared {
             let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
                 from: urlString,
                 maxEntries: maxEntries,
-                discover: false
+                discover: false,
+                fallbackFeedURL: fallbackFeedURL
             )
             return result.feed
         }
@@ -228,13 +248,15 @@ public final class RSSFeedFetcher: Sendable {
     /// falling back cleanly to local direct XML/discovery parsing only if Edge is unavailable.
     public func fetchFeedWithDiscovery(
         from urlString: String,
-        maxEntries: Int = 15
+        maxEntries: Int = 15,
+        fallbackFeedURL: String? = nil
     ) async throws -> (feed: ParsedRSSFeed, resolvedFeedURL: URL) {
         if self === Self.shared {
             let result = try await EdgeCanonicalFeedClient.shared.fetchCanonicalFeed(
                 from: urlString,
                 maxEntries: maxEntries,
-                discover: true
+                discover: true,
+                fallbackFeedURL: fallbackFeedURL
             )
             return (result.feed, result.resolvedFeedURL)
         }
@@ -271,7 +293,7 @@ public final class RSSFeedFetcher: Sendable {
             return (parsed, discovered)
         }
 
-        throw RSSFeedFetcherError.parseFailed("No RSS or Atom feed found for this site.")
+        throw RSSFeedFetcherError.parseFailed(String(localized: "No RSS or Atom feed found for this site."))
     }
 
     /// Discovers a valid RSS or Atom feed URL from a website URL by inspecting HTML
@@ -366,7 +388,16 @@ public final class RSSFeedFetcher: Sendable {
     }
 
     private func validatedHTTPURL(from urlString: String) throws -> URL {
-        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        if FeedURLValidator.isRssHubScheme(trimmed) {
+            throw RSSFeedFetcherError.categorized(
+                category: .http5xx,
+                upstreamStatus: 503,
+                retryAfterSeconds: nil,
+                requestID: nil
+            )
+        }
+        guard let url = URL(string: trimmed),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
             throw RSSFeedFetcherError.invalidURL
@@ -400,11 +431,11 @@ public final class RSSFeedFetcher: Sendable {
         parser.shouldResolveExternalEntities = false
         let ok = parser.parse()
         if !ok && delegate.entries.isEmpty {
-            let reason = parser.parserError?.localizedDescription ?? "Malformed XML"
+            let reason = parser.parserError?.localizedDescription ?? String(localized: "Malformed XML")
             throw RSSFeedFetcherError.parseFailed(reason)
         }
         if !delegate.recognizedFeedRoot && delegate.entries.isEmpty {
-            throw RSSFeedFetcherError.parseFailed("Document is not an RSS or Atom feed")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Document is not an RSS or Atom feed"))
         }
         let sortedEntries = Array(
             delegate.entries
@@ -880,11 +911,12 @@ enum RSSHTMLContentParser {
         baseURL: URL?,
         seenImages: inout Set<String>
     ) -> RSSFeedBlock? {
-        let rawSrc = RSSFeedFetcher.extractHTMLAttribute("src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-src", from: imgTag)
-            ?? RSSFeedFetcher.extractHTMLAttribute("data-original", from: imgTag)
-        guard let rawSrc,
-              let resolved = RSSFeedFetcher.resolveHTTPURL(rawSrc, relativeTo: baseURL) else {
+        let srcCandidates = [
+            RSSFeedFetcher.extractHTMLAttribute("src", from: imgTag),
+            RSSFeedFetcher.extractHTMLAttribute("data-original", from: imgTag),
+            RSSFeedFetcher.extractHTMLAttribute("data-src", from: imgTag)
+        ].compactMap { $0 }
+        guard let resolved = srcCandidates.compactMap({ RSSFeedFetcher.resolveHTTPURL($0, relativeTo: baseURL) }).first else {
             return nil
         }
 
@@ -1180,9 +1212,32 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         guard !cleanTitle.isEmpty, !cleanLink.isEmpty else { return }
 
         let entryBaseURL = URL(string: cleanLink) ?? baseURL
-        let contentBlocks = entryContent.isEmpty
+        let rawContentBlocks = entryContent.isEmpty
             ? []
             : RSSHTMLContentParser.extractBlocks(fromHTML: entryContent, baseURL: entryBaseURL)
+        let summaryBlocks = entrySummary.isEmpty
+            ? []
+            : RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
+
+        let summaryFullPlainText = summaryBlocks
+            .filter { $0.blockType != "image" && $0.blockType != "divider" }
+            .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+
+        // RSS 2.0 full-HTML <description> promotion (SSOT in BodyCompletenessPolicy, matching Edge & Django).
+        let promotedDescriptionAsContent: Bool =
+            entryContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: entrySummary,
+                summaryText: summaryFullPlainText
+            )
+
+        let effectiveContentHTML: String? = {
+            if !entryContent.isEmpty { return entryContent }
+            return promotedDescriptionAsContent ? entrySummary : nil
+        }()
+        let contentBlocks = promotedDescriptionAsContent ? summaryBlocks : rawContentBlocks
         let contentPlainText = contentBlocks
             .filter { $0.blockType != "image" && $0.blockType != "divider" }
             .map { $0.plainText.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -1190,7 +1245,6 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             .joined(separator: "\n")
 
         let summaryText: String = {
-            let summaryBlocks = RSSHTMLContentParser.extractBlocks(fromHTML: entrySummary, baseURL: entryBaseURL)
             if let firstSummary = summaryBlocks.first(where: { $0.blockType != "image" && $0.blockType != "divider" && !$0.plainText.isEmpty })?.plainText {
                 return firstSummary
             }
@@ -1198,7 +1252,7 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
         }()
 
         let completeness = BodyCompletenessPolicy.classifyFeedEntry(
-            contentHTML: entryContent.isEmpty ? nil : entryContent,
+            contentHTML: effectiveContentHTML,
             contentText: contentPlainText.isEmpty ? nil : contentPlainText,
             summaryText: summaryText.isEmpty ? nil : summaryText
         )
@@ -1215,7 +1269,10 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             if !entryBestMediaURL.isEmpty {
                 return entryBestMediaURL
             }
-            return contentBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
+            if let contentImg = contentBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef {
+                return contentImg
+            }
+            return summaryBlocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef
         }()
         let entry = RSSFeedEntry(
             title: cleanTitle,

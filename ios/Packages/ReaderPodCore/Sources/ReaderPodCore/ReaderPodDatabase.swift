@@ -197,7 +197,7 @@ public struct LocalLibraryRecord: Codable, FetchableRecord, PersistableRecord, E
         if let durationSeconds, durationSeconds > 0 {
             return max(1, Int(ceil(Double(durationSeconds) / 60.0)))
         }
-        guard wordCount > 0 else { return 1 }
+        guard wordCount > 0 else { return 0 }
         return max(1, Int(ceil(Double(wordCount) / 220.0)))
     }
 

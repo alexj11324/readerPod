@@ -58,21 +58,31 @@ public struct OnboardingView: View {
         self.resolveAccountAfterSignIn = false
     }
 
-    private let welcomePillars: [(icon: String, title: String, subtitle: String)] = [
-        (
-            "safari",
-            "Discover Great Reads",
-            "Explore curated essays and long-form picks tailored to what you read."
+    private struct WelcomePillar: Identifiable {
+        let id: String
+        let icon: String
+        let title: LocalizedStringKey
+        let subtitle: LocalizedStringKey
+    }
+
+    private let welcomePillars: [WelcomePillar] = [
+        WelcomePillar(
+            id: "discover",
+            icon: "safari",
+            title: "Discover Great Reads",
+            subtitle: "Explore curated essays and long-form picks tailored to what you read."
         ),
-        (
-            "dot.radiowaves.up.forward",
-            "Follow RSS & Writers",
-            "Subscribe to RSS feeds, newsletters, and authors together in Feeds."
+        WelcomePillar(
+            id: "feeds",
+            icon: "dot.radiowaves.up.forward",
+            title: "Follow RSS & Writers",
+            subtitle: "Subscribe to RSS feeds, newsletters, and authors together in Feeds."
         ),
-        (
-            "books.vertical",
-            "Your Reading Library",
-            "Save articles, PDFs, posts, and podcasts from any app to read offline, translate, or listen."
+        WelcomePillar(
+            id: "library",
+            icon: "books.vertical",
+            title: "Your Reading Library",
+            subtitle: "Save articles, PDFs, posts, and podcasts from any app to read offline, translate, or listen."
         )
     ]
 
@@ -91,7 +101,6 @@ public struct OnboardingView: View {
                         onExplorePro: onExplorePro,
                         onImportFile: onImportFile
                     )
-                    .toolbar(.hidden, for: .navigationBar)
                 }
         }
         .onAppear {
@@ -152,7 +161,7 @@ public struct OnboardingView: View {
                         .accessibilityIdentifier("onboarding.welcome.title")
 
                     VStack(alignment: .leading, spacing: 28) {
-                        ForEach(welcomePillars, id: \.title) { pillar in
+                        ForEach(welcomePillars) { pillar in
                             HStack(alignment: .top, spacing: DesignTokens.Spacing.lg) {
                                 Image(systemName: pillar.icon)
                                     .font(.title2.weight(.medium))
@@ -272,7 +281,7 @@ struct OnboardingAppIconBadge: View {
 }
 
 struct OnboardingPrimaryCapsuleButton: View {
-    let title: String
+    let title: LocalizedStringKey
     var systemImage: String? = nil
     var isLoading: Bool = false
     var isDisabled: Bool = false
@@ -344,22 +353,24 @@ struct OnboardingTopicOption: Identifiable, Hashable, Sendable {
     var id: String { slug }
 
     /// Canonical topics aligned with `backend/apps/discovery/supply.py` taxonomies.
-    static let allTopics: [OnboardingTopicOption] = [
-        OnboardingTopicOption(slug: "ai", title: "AI", systemImage: "brain", defaultSelected: true),
-        OnboardingTopicOption(slug: "tech", title: "Technology", systemImage: "cpu", defaultSelected: true),
-        OnboardingTopicOption(slug: "design", title: "Design", systemImage: "paintbrush.pointed", defaultSelected: false),
-        OnboardingTopicOption(slug: "science", title: "Science", systemImage: "atom", defaultSelected: true),
-        OnboardingTopicOption(slug: "business", title: "Business", systemImage: "chart.line.uptrend.xyaxis", defaultSelected: false),
-        OnboardingTopicOption(slug: "classic-longform", title: "Essays", systemImage: "text.quote", defaultSelected: false),
-        OnboardingTopicOption(slug: "software-engineering", title: "Engineering", systemImage: "chevron.left.forwardslash.chevron.right", defaultSelected: false),
-        OnboardingTopicOption(slug: "history", title: "History", systemImage: "building.columns", defaultSelected: false),
-        OnboardingTopicOption(slug: "philosophy", title: "Philosophy", systemImage: "lightbulb", defaultSelected: false),
-        OnboardingTopicOption(slug: "culture", title: "Culture", systemImage: "globe", defaultSelected: false),
-        OnboardingTopicOption(slug: "finance", title: "Finance", systemImage: "banknote", defaultSelected: false),
-        OnboardingTopicOption(slug: "health", title: "Health", systemImage: "heart", defaultSelected: false)
-    ]
+    static var allTopics: [OnboardingTopicOption] {
+        [
+            OnboardingTopicOption(slug: "ai", title: String(localized: "AI"), systemImage: "brain", defaultSelected: true),
+            OnboardingTopicOption(slug: "tech", title: String(localized: "Technology"), systemImage: "cpu", defaultSelected: true),
+            OnboardingTopicOption(slug: "design", title: String(localized: "Design"), systemImage: "paintbrush.pointed", defaultSelected: false),
+            OnboardingTopicOption(slug: "science", title: String(localized: "Science"), systemImage: "atom", defaultSelected: true),
+            OnboardingTopicOption(slug: "business", title: String(localized: "Business"), systemImage: "chart.line.uptrend.xyaxis", defaultSelected: false),
+            OnboardingTopicOption(slug: "classic-longform", title: String(localized: "Essays"), systemImage: "text.quote", defaultSelected: false),
+            OnboardingTopicOption(slug: "software-engineering", title: String(localized: "Engineering"), systemImage: "chevron.left.forwardslash.chevron.right", defaultSelected: false),
+            OnboardingTopicOption(slug: "history", title: String(localized: "History"), systemImage: "building.columns", defaultSelected: false),
+            OnboardingTopicOption(slug: "philosophy", title: String(localized: "Philosophy"), systemImage: "lightbulb", defaultSelected: false),
+            OnboardingTopicOption(slug: "culture", title: String(localized: "Culture"), systemImage: "globe", defaultSelected: false),
+            OnboardingTopicOption(slug: "finance", title: String(localized: "Finance"), systemImage: "banknote", defaultSelected: false),
+            OnboardingTopicOption(slug: "health", title: String(localized: "Health"), systemImage: "heart", defaultSelected: false)
+        ]
+    }
 
-    static let defaultSelectedSlugs: Set<String> = Set(allTopics.filter(\.defaultSelected).map(\.slug))
+    static let defaultSelectedSlugs: Set<String> = ["ai", "tech", "science"]
 }
 
 // MARK: - Friendly Error Mapping (P0-9 — Zero Raw Technical Strings)
@@ -368,80 +379,89 @@ enum OnboardingErrorMapper {
     static func friendlyAuthMessage(
         for error: Error,
         provider: String
-    ) -> (title: String, message: String, isExpiredCode: Bool) {
+    ) -> (title: String, message: String, isExpiredCode: Bool, isFallback: Bool) {
         if let accountError = error as? LiveServicesManager.AccountActionError {
             switch accountError {
             case .notConfigured:
                 return (
-                    "Sign-In Unavailable",
-                    "Sign-in isn’t configured in this build yet. Please try again later.",
+                    String(localized: "Sign-In Unavailable"),
+                    String(localized: "Sign-in isn’t configured in this build yet. Please try again later."),
+                    false,
                     false
                 )
             case .notSignedIn:
                 return (
-                    "Sign In Required",
-                    "Please sign in to continue.",
+                    String(localized: "Sign In Required"),
+                    String(localized: "Please sign in to continue."),
+                    false,
                     false
                 )
             }
         }
         if let authError = error as? LiveServicesManager.AccountAuthError {
             return (
-                "Sign-In Incomplete",
-                authError.errorDescription ?? "Sign-in wasn’t completed. Please try again.",
+                String(localized: "Sign-In Incomplete"),
+                authError.errorDescription ?? String(localized: "Sign-in wasn’t completed. Please try again."),
+                false,
                 false
             )
         }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return ("No Internet Connection", "Check your internet connection and try again.", false)
+                return (String(localized: "No Internet Connection"), String(localized: "Check your internet connection and try again."), false, false)
             case .timedOut:
-                return ("Request Timed Out", "The connection timed out. Please try again.", false)
+                return (String(localized: "Request Timed Out"), String(localized: "The connection timed out. Please try again."), false, false)
             default:
-                return ("Connection Problem", "We couldn’t reach ReaderPod right now. Check your connection and try again.", false)
+                return (String(localized: "Connection Problem"), String(localized: "We couldn’t reach ReaderPod right now. Check your connection and try again."), false, false)
             }
         }
         let combined = "\(String(describing: error)) \(error.localizedDescription)".lowercased()
         if combined.contains("expired") || combined.contains("code_expired") || combined.contains("verification_expired") {
             return (
-                "Code Expired",
-                "Your verification code has expired. Request a new 6-digit code to continue.",
-                true
+                String(localized: "Code Expired"),
+                String(localized: "Your verification code has expired. Request a new 6-digit code to continue."),
+                true,
+                false
             )
         }
         if combined.contains("incorrect") || combined.contains("form_code_incorrect") || combined.contains("invalid_code") || combined.contains("verification failed") {
             return (
-                "Incorrect Code",
-                "That 6-digit code didn’t match. Double-check your email or request a new code.",
+                String(localized: "Incorrect Code"),
+                String(localized: "That 6-digit code didn’t match. Double-check your email or request a new code."),
+                false,
                 false
             )
         }
         if combined.contains("too_many") || combined.contains("rate_limit") || combined.contains("too many") {
             return (
-                "Too Many Attempts",
-                "Please wait a moment before trying again.",
+                String(localized: "Too Many Attempts"),
+                String(localized: "Please wait a moment before trying again."),
+                false,
                 false
             )
         }
         if combined.contains("invalid_email") || combined.contains("form_param_format_invalid") || combined.contains("email address") && combined.contains("invalid") {
             return (
-                "Invalid Email",
-                "Enter a valid email address and try again.",
+                String(localized: "Invalid Email"),
+                String(localized: "Enter a valid email address and try again."),
+                false,
                 false
             )
         }
         if combined.contains("offline") || combined.contains("network") || combined.contains("timed out") || combined.contains("cannot connect") {
             return (
-                "No Internet Connection",
-                "Check your internet connection and try again.",
+                String(localized: "No Internet Connection"),
+                String(localized: "Check your internet connection and try again."),
+                false,
                 false
             )
         }
         return (
-            "\(provider) Sign In Failed",
-            "We couldn’t complete \(provider) sign-in right now. Please try again.",
-            false
+            String(localized: "\(provider) Sign In Failed"),
+            String(localized: "We couldn’t complete \(provider) sign-in right now. Please try again."),
+            false,
+            true
         )
     }
 
@@ -453,16 +473,16 @@ enum OnboardingErrorMapper {
         if nsError.domain == NSCocoaErrorDomain {
             switch nsError.code {
             case NSFileReadNoPermissionError:
-                return "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again."
+                return String(localized: "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again.")
             case NSFileReadNoSuchFileError:
-                return "The selected file couldn’t be found. Make sure it’s downloaded to this device and try again."
+                return String(localized: "The selected file couldn’t be found. Make sure it’s downloaded to this device and try again.")
             case NSFileReadCorruptFileError:
-                return "This file appears damaged or unreadable. Try exporting a fresh copy and importing again."
+                return String(localized: "This file appears damaged or unreadable. Try exporting a fresh copy and importing again.")
             default:
                 break
             }
         }
-        return "ReaderPod couldn’t read this file. Choose a supported export format and try again."
+        return String(localized: "ReaderPod couldn’t read this file. Choose a supported export format and try again.")
     }
 }
 

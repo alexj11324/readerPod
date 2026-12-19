@@ -12,16 +12,19 @@ public enum EntityRowImageDescriptor: Equatable, Sendable {
 /// Strict 4-Class renderer dispatching each article/source row to its exact semantic image class.
 public struct EntityLeadingArtworkView: View {
     public let descriptor: EntityRowImageDescriptor
+    public let artworkRefererURL: URL?
     public let size: CGFloat
     public let cornerRadius: CGFloat
     @Environment(\.redactionReasons) private var redactionReasons
 
     public init(
         descriptor: EntityRowImageDescriptor,
+        artworkRefererURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10
     ) {
         self.descriptor = descriptor
+        self.artworkRefererURL = artworkRefererURL
         self.size = size
         self.cornerRadius = cornerRadius
     }
@@ -45,6 +48,7 @@ public struct EntityLeadingArtworkView: View {
                 domain: "",
                 fallbackTitle: "",
                 artworkURL: url,
+                artworkRefererURL: artworkRefererURL,
                 size: size,
                 cornerRadius: cornerRadius,
                 isCircular: false
@@ -91,7 +95,9 @@ struct PlayingArticleThumbnail: View {
         Group {
             if let imageURL = ArticleEditorialMetadata.heroImageURL(for: item) {
                 FixedAspectImage(
-                    url: imageURL, fillsParentFrame: true,
+                    url: imageURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
+                    fillsParentFrame: true,
                     cornerRadius: cornerRadius, contentMode: .fill,
                     placeholder: { Color.secondary.opacity(0.12) },
                     failure: { publicationMark }
@@ -109,5 +115,48 @@ struct PlayingArticleThumbnail: View {
             domain: item.sourceDomain, fallbackTitle: item.sourceDomain,
             size: size, cornerRadius: cornerRadius
         )
+    }
+}
+
+/// Source marks use the publisher's own favicon without calling a public favicon service.
+struct LibrarySourceIcon: View {
+    let source: LibrarySource
+    let size: CGFloat
+    @State private var resolution: Resolution?
+
+    private struct Resolution {
+        let domain: String
+        let image: UIImage?
+    }
+
+    private var bundledAsset: String? {
+        SourceFaviconView.bundledBrandAssetName(for: source.domain)
+    }
+
+    var body: some View {
+        Group {
+            if let bundledAsset {
+                Image(bundledAsset).resizable().scaledToFit()
+            } else if let icon = RemoteImageCache.shared.cachedPublisherIcon(for: source.domain)
+                        ?? (resolution?.domain == source.domain ? resolution?.image : nil) {
+                Image(uiImage: icon).resizable().scaledToFit()
+            } else if resolution?.domain == source.domain {
+                Image(systemName: "globe").resizable().scaledToFit()
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            } else {
+                RoundedRectangle(cornerRadius: size / 4)
+                    .fill(Color.primary.opacity(0.08))
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size / 4))
+        .accessibilityHidden(true)
+        .task(id: source.domain) {
+            guard bundledAsset == nil else { return }
+            let domain = source.domain
+            let image = await PublisherFaviconLoader.shared.image(for: domain)
+            guard !Task.isCancelled else { return }
+            resolution = Resolution(domain: domain, image: image)
+        }
     }
 }

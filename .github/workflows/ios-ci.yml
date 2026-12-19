@@ -98,7 +98,14 @@ jobs:
             ${{ runner.os }}-spm-core-
       - name: Run SwiftPM unit tests with Thread Sanitizer
         working-directory: ios/Packages/ReaderPodCore
-        run: swift test --sanitize=thread
+        run: |
+          set -euo pipefail
+          swift build --build-tests --sanitize=thread
+          BUNDLE="$(swift build --show-bin-path --sanitize=thread)/ReaderPodCore_ReaderPodCore.bundle"
+          if [ -f "$BUNDLE/Localizable.xcstrings" ]; then
+            xcrun xcstringstool compile Sources/ReaderPodCore/Resources/Localizable.xcstrings --output-directory "$BUNDLE"
+          fi
+          swift test --sanitize=thread --skip-build
       - name: Measure Markdown latency without sanitizer instrumentation
         if: github.event_name == 'push' || needs.changes.outputs.benchmark == 'true'
         working-directory: ios/Packages/ReaderPodCore

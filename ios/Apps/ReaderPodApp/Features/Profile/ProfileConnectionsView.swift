@@ -140,7 +140,7 @@ struct ConnectionsSettingsView: View {
                         HStack(spacing: DesignTokens.Spacing.md) {
                             ConnectionBrandIcon(assetName: "BrandGmail", fallbackSymbol: "envelope")
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("Gmail")
+                                Text(verbatim: "Gmail")
                                     .font(DesignTokens.Typography.body)
                                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                                 if gmailHealth != .disconnected, let gmailAccountEmail, !gmailAccountEmail.isEmpty {
@@ -187,8 +187,8 @@ struct ConnectionsSettingsView: View {
             } footer: {
                 Text(
                     isGmailSyncEnabled
-                        ? "Connect Gmail or forward issues to your personal ReaderPod email."
-                        : "Forward newsletter issues to your personal ReaderPod email to read them in your Feeds."
+                        ? String(localized: "Connect Gmail or forward issues to your personal ReaderPod email.")
+                        : String(localized: "Forward newsletter issues to your personal ReaderPod email to read them in your Feeds.")
                 )
             }
 
@@ -209,7 +209,7 @@ struct ConnectionsSettingsView: View {
                                 fallbackSymbol: provider.fallbackSymbol
                             )
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(provider.name)
+                                Text(verbatim: provider.name)
                                     .font(DesignTokens.Typography.body)
                                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                                 if case .markdown = provider.kind {
@@ -282,7 +282,11 @@ struct ConnectionsSettingsView: View {
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(DesignTokens.Spacing.md)
-        .navigationTitle(isExternalAppImportEnabled ? "Imports & Connections" : "Connections")
+        .navigationTitle(
+            isExternalAppImportEnabled
+                ? String(localized: "Imports & Connections")
+                : String(localized: "Connections")
+        )
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             refreshConnectionBadges()
@@ -369,8 +373,8 @@ struct ConnectionsSettingsView: View {
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                         Text(
                             forwardingAddressLoadFailed
-                                ? "Couldn’t load forwarding address. Tap to refresh."
-                                : "Tap to load your personal forwarding address"
+                                ? String(localized: "Couldn’t load forwarding address. Tap to refresh.")
+                                : String(localized: "Tap to load your personal forwarding address")
                         )
                         .font(DesignTokens.Typography.caption)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -494,7 +498,7 @@ struct ConnectionsSettingsView: View {
 }
 
 private struct ConnectionStatusIndicator: View {
-    var label: String = "Connected"
+    var label: LocalizedStringKey = "Connected"
     var dotColor: Color = DesignTokens.Colors.success
     var textColor: Color = DesignTokens.Colors.textSecondary
 
@@ -519,7 +523,7 @@ enum HighlightProviderKind: Equatable {
 }
 
 struct CopyableAddressRow: View {
-    var title: String? = nil
+    var title: LocalizedStringKey? = nil
     var leadingSymbol: String? = nil
     let address: String
     let isCopied: Bool
@@ -537,13 +541,13 @@ struct CopyableAddressRow: View {
                         Text(title)
                             .font(DesignTokens.Typography.body)
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
-                        Text(address)
+                        Text(verbatim: address)
                             .font(DesignTokens.Typography.caption.monospaced())
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
-                        Text(address)
+                        Text(verbatim: address)
                             .font(DesignTokens.Typography.subheadline.monospaced())
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .multilineTextAlignment(.leading)
@@ -575,7 +579,7 @@ struct CopyableAddressRow: View {
             .animation(.easeInOut(duration: 0.18), value: isCopied)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Copy \(address)")
+        .accessibilityLabel(String(localized: "Copy \(address)"))
     }
 }
 
@@ -718,12 +722,14 @@ struct HighlightSyncProviderView: View {
                 preparedMarkdownFileURL = nil
             }
         }
-        .confirmationDialog("Disconnect \(providerName)?", isPresented: $isConfirmingDisconnect, titleVisibility: .visible) {
-            Button("Disconnect \(providerName)", role: .destructive) { disconnectCurrentProvider() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("ReaderPod will stop syncing with \(providerName). Your highlights in ReaderPod won’t be affected.")
-        }
+        .background(
+            Color.clear.alert("Disconnect \(providerName)?", isPresented: $isConfirmingDisconnect) {
+                Button("Disconnect \(providerName)", role: .destructive) { disconnectCurrentProvider() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("ReaderPod will stop syncing with \(providerName). Your highlights in ReaderPod won’t be affected.")
+            }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
             case .signIn:
@@ -778,9 +784,9 @@ struct HighlightSyncProviderView: View {
                 assetName: brandAsset,
                 fallbackSymbol: "book.closed",
                 title: "Readwise",
-                subtitle: "Keep highlights and margin notes synced with Readwise.",
+                subtitle: String(localized: "Keep highlights and margin notes synced with Readwise."),
                 isConnected: isProviderConnected ? true : nil,
-                connectedLabel: isAuthInvalid ? "Credentials Invalid" : "Connected",
+                connectedLabel: isAuthInvalid ? String(localized: "Credentials Invalid") : String(localized: "Connected"),
                 badgeTint: isAuthInvalid ? DesignTokens.Colors.warning : nil
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
@@ -824,7 +830,7 @@ struct HighlightSyncProviderView: View {
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
                         if isValidatingCredentials { ProgressView() }
-                        Text(isValidatingCredentials ? "Verifying Readwise..." : "Save & Connect")
+                        Text(isValidatingCredentials ? String(localized: "Verifying Readwise...") : String(localized: "Save & Connect"))
                     }
                 }
                 .buttonStyle(IntegrationPrimaryButtonStyle())
@@ -843,14 +849,17 @@ struct HighlightSyncProviderView: View {
                         syncToReadwise()
                     } label: {
                         let highlightCount = store.annotations.count
-                        let highlightLabel = highlightCount == 1 ? "1 Highlight" : "\(highlightCount) Highlights"
                         HStack(spacing: DesignTokens.Spacing.sm) {
                             if isSyncing {
                                 ProgressView()
                             } else {
                                 Image(systemName: "arrow.triangle.2.circlepath")
                             }
-                            Text(isSyncing ? "Syncing to Readwise..." : "Sync \(highlightLabel)")
+                            Text(
+                                isSyncing
+                                    ? String(localized: "Syncing to Readwise...")
+                                    : String(localized: "Sync \(highlightCount) Highlights")
+                            )
                         }
                     }
                     .disabled(isSyncing || isValidatingCredentials)
@@ -873,7 +882,7 @@ struct HighlightSyncProviderView: View {
                     } label: {
                         HStack(spacing: DesignTokens.Spacing.sm) {
                             if isValidatingCredentials { ProgressView().controlSize(.small) }
-                            Text(isValidatingCredentials ? "Verifying..." : "Save Changes")
+                            Text(isValidatingCredentials ? String(localized: "Verifying...") : String(localized: "Save Changes"))
                         }
                     }
                     .font(DesignTokens.Typography.subheadlineSemibold)
@@ -910,14 +919,14 @@ struct HighlightSyncProviderView: View {
                 isShowingSetupForm = false
                 if collapseDisclosure { isCredentialsExpanded = false }
                 syncStatusIsNeutral = false
-                syncStatusMessage = "Readwise connection verified."
+                syncStatusMessage = String(localized: "Readwise connection verified.")
             } catch {
                 let authFailed = isAuthFailure(error)
                 presentAlert(
-                    title: authFailed ? "Invalid Readwise Token" : "Couldn’t Verify Readwise",
+                    title: authFailed ? String(localized: "Invalid Readwise Token") : String(localized: "Couldn’t Verify Readwise"),
                     message: authFailed
-                        ? "Readwise rejected this access token. Check your token at readwise.io/access_token and try again."
-                        : "We couldn’t reach Readwise right now. Check your internet connection and try again.",
+                        ? String(localized: "Readwise rejected this access token. Check your token at readwise.io/access_token and try again.")
+                        : String(localized: "We couldn’t reach Readwise right now. Check your internet connection and try again."),
                     action: .retry(.readwiseValidate(collapseDisclosure: collapseDisclosure))
                 )
             }
@@ -951,7 +960,7 @@ struct HighlightSyncProviderView: View {
                 assetName: brandAsset,
                 fallbackSymbol: "doc.richtext",
                 title: providerName,
-                subtitle: "Export your highlights formatted for \(providerName)."
+                subtitle: String(localized: "Export your highlights formatted for \(providerName).")
             )
             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
             .listRowBackground(Color.clear)
@@ -995,7 +1004,7 @@ struct HighlightSyncProviderView: View {
                     }
                 } label: {
                     Label(
-                        copiedMarkdown ? "Copied" : "Copy as Markdown",
+                        copiedMarkdown ? String(localized: "Copied") : String(localized: "Copy as Markdown"),
                         systemImage: copiedMarkdown ? "checkmark" : "doc.on.doc"
                     )
                 }
@@ -1019,15 +1028,19 @@ struct HighlightSyncProviderView: View {
     private func syncToReadwise() {
         guard LiveServicesManager.currentUserID != nil else {
             presentAlert(
-                title: "Sign In Required",
-                message: "Sign in to your ReaderPod account before syncing highlights to Readwise.",
+                title: String(localized: "Sign In Required"),
+                message: String(localized: "Sign in to your ReaderPod account before syncing highlights to Readwise."),
                 action: .signIn
             )
             return
         }
         guard let token = IntegrationCredentialStore.load(.readwiseToken)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !token.isEmpty else {
-            presentAlert(title: "Readwise Not Connected", message: "Save your Readwise access token in Connection Settings first.", action: .editCredentialsAndRetry(.readwiseSync))
+            presentAlert(
+                title: String(localized: "Readwise Not Connected"),
+                message: String(localized: "Save your Readwise access token in Connection Settings first."),
+                action: .editCredentialsAndRetry(.readwiseSync)
+            )
             return
         }
 
@@ -1053,7 +1066,10 @@ struct HighlightSyncProviderView: View {
             )
         }
         guard !payloads.isEmpty else {
-            presentAlert(title: "No Highlights to Sync", message: "Highlight at least one passage in any article before syncing to Readwise.")
+            presentAlert(
+                title: String(localized: "No Highlights to Sync"),
+                message: String(localized: "Highlight at least one passage in any article before syncing to Readwise.")
+            )
             return
         }
 
@@ -1065,28 +1081,27 @@ struct HighlightSyncProviderView: View {
             do {
                 let result = try await IntegrationsService.shared.syncToReadwise(token: token, highlights: payloads)
                 isAuthInvalid = false
-                let noun = result.syncedCount == 1 ? "highlight" : "highlights"
                 syncStatusIsNeutral = false
-                syncStatusMessage = "Synced \(result.syncedCount) \(noun) to Readwise."
+                syncStatusMessage = String(localized: "Synced \(result.syncedCount) highlights to Readwise.")
             } catch {
                 if isReaderPodSignInFailure(error) {
                     presentAlert(
-                        title: "Sign In Required",
-                        message: "Sign in to your ReaderPod account to sync highlights with Readwise.",
+                        title: String(localized: "Sign In Required"),
+                        message: String(localized: "Sign in to your ReaderPod account to sync highlights with Readwise."),
                         action: .signIn
                     )
                 } else if isAuthFailure(error) {
                     IntegrationsService.setReadwiseAuthInvalid(true)
                     isAuthInvalid = true
                     presentAlert(
-                        title: "Readwise Authorization Failed",
-                        message: "Your Readwise access token was rejected. Update your credentials or try again.",
+                        title: String(localized: "Readwise Authorization Failed"),
+                        message: String(localized: "Your Readwise access token was rejected. Update your credentials or try again."),
                         action: .editCredentialsAndRetry(.readwiseSync)
                     )
                 } else {
                     presentAlert(
-                        title: "Couldn’t Sync to Readwise",
-                        message: "We couldn’t reach Readwise right now. Check your internet connection and try again.",
+                        title: String(localized: "Couldn’t Sync to Readwise"),
+                        message: String(localized: "We couldn’t reach Readwise right now. Check your internet connection and try again."),
                         action: .retry(.readwiseSync)
                     )
                 }

@@ -50,6 +50,9 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
               !raw.isEmpty else {
             return .unknown
         }
+        if raw == "rsshub_unavailable" {
+            return .http5xx
+        }
         return FeedRefreshErrorCategory(rawValue: raw) ?? .unknown
     }
 
@@ -85,29 +88,30 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
         case .cancelled:
             return nil
         case .offline:
-            return "You're offline. Connect to the internet to refresh this feed."
+            return String(localized: "You're offline. Connect to the internet to refresh this feed.", bundle: .module, comment: "Feed refresh error when device is offline")
         case .timeout:
-            return "This feed took too long to respond. Tap Retry to try again."
+            return String(localized: "This feed took too long to respond. Tap Retry to try again.", bundle: .module, comment: "Feed refresh error on timeout")
         case .http401, .http403:
-            return "The publisher denied access to this feed (HTTP \(self == .http401 ? 401 : 403))."
+            let statusCode = self == .http401 ? 401 : 403
+            return String(localized: "The publisher denied access to this feed (HTTP \(statusCode)).", bundle: .module, comment: "Feed refresh error when publisher returns HTTP 401 or 403")
         case .http404:
-            return "This feed address wasn't found on the publisher's site (HTTP 404)."
+            return String(localized: "This feed address wasn't found on the publisher's site (HTTP 404).", bundle: .module, comment: "Feed refresh error when feed URL returns HTTP 404")
         case .http429:
-            return "This feed is temporarily rate-limited. Wait a moment and tap Retry."
+            return String(localized: "This feed is temporarily rate-limited. Wait a moment and tap Retry.", bundle: .module, comment: "Feed refresh error when feed is rate-limited")
         case .http5xx:
-            return "The publisher's server is temporarily unavailable. Try again shortly."
+            return String(localized: "The publisher's server is temporarily unavailable. Try again shortly.", bundle: .module, comment: "Feed refresh error on publisher 5xx server failure")
         case .httpOther:
-            return "The feed server returned an unexpected error. Try again later."
+            return String(localized: "The feed server returned an unexpected error. Try again later.", bundle: .module, comment: "Feed refresh error on unexpected HTTP status")
         case .parseFailed, .decodeFailed, .invalidMIME:
-            return "The feed returned malformed data and couldn't be parsed."
+            return String(localized: "The feed returned malformed data and couldn't be parsed.", bundle: .module, comment: "Feed refresh error when feed XML or JSON cannot be parsed")
         case .invalidURL, .unsafeURL:
-            return "This feed address isn't valid. Check the URL and try again."
+            return String(localized: "This feed address isn't valid. Check the URL and try again.", bundle: .module, comment: "Feed refresh error when feed URL is invalid")
         case .noFeedFound:
-            return "No readable RSS, Atom, or JSON feed was found at this site."
+            return String(localized: "No readable RSS, Atom, or JSON feed was found at this site.", bundle: .module, comment: "Feed discovery error when no feed is found")
         case .payloadTooLarge:
-            return "This feed response was too large to load."
+            return String(localized: "This feed response was too large to load.", bundle: .module, comment: "Feed refresh error when payload exceeds size limit")
         case .unknown:
-            return "Couldn't refresh this feed right now. Tap Retry to try again."
+            return String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.", bundle: .module, comment: "Generic feed refresh error")
         }
     }
 
@@ -115,25 +119,25 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
     public var imageUserFacingMessage: String {
         switch self {
         case .offline:
-            return "Image unavailable offline"
+            return String(localized: "Image unavailable offline", bundle: .module, comment: "Inline image placeholder caption when offline")
         case .timeout:
-            return "Image timed out"
+            return String(localized: "Image timed out", bundle: .module, comment: "Inline image placeholder caption on timeout")
         case .http401, .http403:
-            return "Image blocked by host"
+            return String(localized: "Image blocked by host", bundle: .module, comment: "Inline image placeholder caption on HTTP 401/403")
         case .http404:
-            return "Image no longer available"
+            return String(localized: "Image no longer available", bundle: .module, comment: "Inline image placeholder caption on HTTP 404")
         case .http429:
-            return "Image rate-limited"
+            return String(localized: "Image rate-limited", bundle: .module, comment: "Inline image placeholder caption on HTTP 429")
         case .http5xx:
-            return "Image host unavailable"
+            return String(localized: "Image host unavailable", bundle: .module, comment: "Inline image placeholder caption on HTTP 5xx")
         case .decodeFailed, .invalidMIME:
-            return "Couldn't display image"
+            return String(localized: "Couldn't display image", bundle: .module, comment: "Inline image placeholder caption when image cannot be decoded")
         case .invalidURL, .unsafeURL:
-            return "Invalid image address"
+            return String(localized: "Invalid image address", bundle: .module, comment: "Inline image placeholder caption for invalid URL")
         case .cancelled:
-            return "Image loading cancelled"
+            return String(localized: "Image loading cancelled", bundle: .module, comment: "Inline image placeholder caption when cancelled")
         case .httpOther, .parseFailed, .noFeedFound, .payloadTooLarge, .unknown:
-            return "Couldn't load image"
+            return String(localized: "Couldn't load image", bundle: .module, comment: "Generic inline image placeholder caption")
         }
     }
 }
@@ -343,6 +347,7 @@ public struct EdgeFeedFetchResponseDTO: Codable, Equatable, Sendable {
     public let upstreamStatus: Int
     public let fetchedAt: String
     public let requestID: String?
+    public let discoveredVia: String?
     public let entries: [EdgeFeedEntryDTO]
 
     enum CodingKeys: String, CodingKey {
@@ -365,7 +370,516 @@ public struct EdgeFeedFetchResponseDTO: Codable, Equatable, Sendable {
         case upstreamStatus = "upstream_status"
         case fetchedAt = "fetched_at"
         case requestID = "request_id"
+        case discoveredVia = "discovered_via"
         case entries
+    }
+}
+
+// MARK: - Multi-Language Feed Directory & Auto-Discovery Resolve Wire DTOs (`/v1/feeds/directory`, `/v1/feeds/resolve`)
+
+public struct FeedDirectoryCapabilitiesDTO: Codable, Equatable, Hashable, Sendable {
+    public let rsshubEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rsshubEnabled = "rsshub_enabled"
+    }
+
+    public init(rsshubEnabled: Bool) {
+        self.rsshubEnabled = rsshubEnabled
+    }
+}
+
+public struct FeedDirectoryLanguageCountDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let code: String
+    public let count: Int
+
+    public var id: String { code }
+
+    public init(code: String, count: Int) {
+        self.code = code
+        self.count = count
+    }
+}
+
+public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let feedURL: String
+    public let fallbackFeedURL: String?
+    public let siteURL: String
+    public let siteDomain: String
+    public let language: String
+    public let categories: [String]
+    public let sourceKind: String
+    public let transport: String
+    public let authorID: String?
+    public let featuredRank: Int?
+    public let subscriberCount: Int?
+    public let originSource: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case subtitle
+        case feedURL = "feed_url"
+        case fallbackFeedURL = "fallback_feed_url"
+        case siteURL = "site_url"
+        case siteDomain = "site_domain"
+        case language
+        case categories
+        case sourceKind = "source_kind"
+        case transport
+        case authorID = "author_id"
+        case featuredRank = "featured_rank"
+        case subscriberCount = "subscriber_count"
+        case originSource = "origin_source"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        feedURL: String,
+        fallbackFeedURL: String? = nil,
+        siteURL: String,
+        siteDomain: String,
+        language: String,
+        categories: [String],
+        sourceKind: String = "feed",
+        transport: String = "direct_rss",
+        authorID: String? = nil,
+        featuredRank: Int? = nil,
+        subscriberCount: Int? = nil,
+        originSource: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.feedURL = feedURL
+        self.fallbackFeedURL = fallbackFeedURL
+        self.siteURL = siteURL
+        self.siteDomain = siteDomain
+        self.language = language
+        self.categories = categories
+        self.sourceKind = sourceKind
+        self.transport = transport
+        self.authorID = authorID
+        self.featuredRank = featuredRank
+        self.subscriberCount = subscriberCount
+        self.originSource = originSource
+    }
+
+    public var isRssHub: Bool {
+        transport == "rsshub" || FeedURLValidator.isRssHubScheme(feedURL)
+    }
+
+    /// Returns the feed URL to subscribe/preview given Edge's live `rsshub_enabled` capability.
+    /// When `rsshub_enabled == false`, seamlessly falls back to `fallbackFeedURL` if provided.
+    public func effectiveFeedURL(rsshubEnabled: Bool) -> String {
+        if isRssHub, !rsshubEnabled, let fallback = fallbackFeedURL, !fallback.isEmpty {
+            return fallback
+        }
+        return feedURL
+    }
+
+    /// Whether this item can be fetched right now given Edge's `rsshub_enabled` capability.
+    public func isAvailable(rsshubEnabled: Bool) -> Bool {
+        if !isRssHub || rsshubEnabled {
+            return true
+        }
+        return fallbackFeedURL?.isEmpty == false
+    }
+
+    public var resolvedFollowedSourceKind: FollowedSourceKind {
+        switch sourceKind.lowercased() {
+        case "writer": return .writer
+        case "newsletter": return .newsletter
+        default: return .feed
+        }
+    }
+
+    /// Clean human-readable URL/route label for Folo-style directory rows.
+    public var displayRouteSubtitle: String {
+        if isRssHub {
+            return feedURL
+        }
+        let cleaned = feedURL
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "www.", with: "")
+        return cleaned.hasSuffix("/") ? String(cleaned.dropLast()) : cleaned
+    }
+
+    /// Compact single-line domain or short `rsshub://` route for minimalist directory rows.
+    /// - Direct HTTP(S) feeds show the clean host (e.g. `openai.com`, `sspai.com`, `sebastianraschka.com`).
+    /// - Active `rsshub://` routes show a crisp short route (e.g. `rsshub://github/trending`, `rsshub://sspai/index`).
+    public func cleanDisplayDomain(rsshubEnabled: Bool) -> String {
+        let effective = effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+        if FeedURLValidator.isRssHubScheme(effective) {
+            return Self.compactRssHubDisplayRoute(effective)
+        }
+        let trimmedDomain = siteDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmedDomain.isEmpty
+            ? (FeedURLValidator.siteDomain(forFeedURL: effective) ?? effective)
+            : trimmedDomain
+        return Self.compactSiteDomain(resolved)
+    }
+
+    /// Round-robin interleaves items across normalized language buckets so no single language
+    /// dominates the top of multi-language discovery lists (`Popular`, category views, etc.).
+    public static func interleavedByLanguage(
+        _ items: [FeedDirectoryItemDTO],
+        preferredLanguages: [String]?,
+        normalizeLanguage: (String) -> String
+    ) -> [FeedDirectoryItemDTO] {
+        guard items.count > 1 else { return items }
+
+        var buckets: [String: [FeedDirectoryItemDTO]] = [:]
+        for item in items {
+            let code = normalizeLanguage(item.language)
+            buckets[code, default: []].append(item)
+        }
+
+        for key in buckets.keys {
+            buckets[key]?.sort { lhs, rhs in
+                let lRank = lhs.featuredRank ?? 999
+                let rRank = rhs.featuredRank ?? 999
+                if lRank != rRank { return lRank < rRank }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+        }
+
+        guard buckets.count > 1 else {
+            return buckets.values.first ?? items
+        }
+
+        var orderedKeys: [String] = []
+        var seenKeys = Set<String>()
+        if let preferredLanguages {
+            for raw in preferredLanguages {
+                let normalized = normalizeLanguage(raw)
+                if buckets[normalized] != nil, seenKeys.insert(normalized).inserted {
+                    orderedKeys.append(normalized)
+                }
+            }
+        }
+
+        let remainingKeys = buckets.keys
+            .filter { !seenKeys.contains($0) }
+            .sorted { lhs, rhs in
+                let lItems = buckets[lhs] ?? []
+                let rItems = buckets[rhs] ?? []
+                let lBest = lItems.first?.featuredRank ?? 999
+                let rBest = rItems.first?.featuredRank ?? 999
+                if lBest != rBest { return lBest < rBest }
+                if lItems.count != rItems.count { return lItems.count > rItems.count }
+                return lhs < rhs
+            }
+        orderedKeys.append(contentsOf: remainingKeys)
+
+        var result: [FeedDirectoryItemDTO] = []
+        result.reserveCapacity(items.count)
+        var round = 0
+        var addedAny = true
+        while addedAny {
+            addedAny = false
+            for key in orderedKeys {
+                if let bucket = buckets[key], round < bucket.count {
+                    result.append(bucket[round])
+                    addedAny = true
+                }
+            }
+            round += 1
+        }
+        return result
+    }
+
+    private static func compactSiteDomain(_ raw: String) -> String {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("https://") {
+            host = String(host.dropFirst("https://".count))
+        } else if host.hasPrefix("http://") {
+            host = String(host.dropFirst("http://".count))
+        }
+        if let slashIndex = host.firstIndex(of: "/") {
+            host = String(host[..<slashIndex])
+        }
+        for prefix in ["www.", "m.", "feeds.", "feed.", "rss."] where host.hasPrefix(prefix) {
+            let candidate = String(host.dropFirst(prefix.count))
+            if candidate.contains(".") {
+                host = candidate
+            }
+        }
+        let labels = host.split(separator: ".").map(String.init)
+        if labels.count >= 3, host.count > 24,
+           ["magazine", "newsletter", "articles"].contains(labels[0]) {
+            return labels.dropFirst().joined(separator: ".")
+        }
+        return host
+    }
+
+    private static func compactRssHubDisplayRoute(_ raw: String) -> String {
+        guard let parsed = FeedURLValidator.parseRssHubRoute(raw) else {
+            let stripped = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+            return stripped.hasSuffix("/") ? String(stripped.dropLast()) : stripped
+        }
+        let pathOnly = parsed.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? parsed.path
+        let segments = pathOnly.split(separator: "/").map(String.init)
+        guard !segments.isEmpty else {
+            return "rsshub://\(parsed.namespace)"
+        }
+        if segments.count == 1 {
+            return "rsshub://\(parsed.namespace)/\(segments[0])"
+        }
+        let entityContainers: Set<String> = [
+            "user", "channel", "board", "release", "subreddit", "space", "tag", "u", "c"
+        ]
+        if entityContainers.contains(segments[0].lowercased()) {
+            return "rsshub://\(parsed.namespace)/\(segments[0])/\(segments[1])"
+        }
+        if segments.count == 2 {
+            let twoSegment = "rsshub://\(parsed.namespace)/\(segments[0])/\(segments[1])"
+            let trailingQualifiers: Set<String> = [
+                "24h", "daily", "weekly", "monthly", "any", "all", "global", "latest"
+            ]
+            if twoSegment.count <= 24 && !trailingQualifiers.contains(segments[1].lowercased()) {
+                return twoSegment
+            }
+        }
+        return "rsshub://\(parsed.namespace)/\(segments[0])"
+    }
+}
+
+public struct PlatformRouteBuilderDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let platform: String
+    public let icon: String
+    public let placeholder: String
+    public let example: String
+    public let hint: String
+    public let routeTemplate: String
+    public let siteDomain: String
+    public let languages: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case platform
+        case icon
+        case placeholder
+        case example
+        case hint
+        case routeTemplate = "route_template"
+        case siteDomain = "site_domain"
+        case languages
+    }
+
+    public init(
+        id: String,
+        platform: String,
+        icon: String,
+        placeholder: String,
+        example: String,
+        hint: String,
+        routeTemplate: String,
+        siteDomain: String,
+        languages: [String]
+    ) {
+        self.id = id
+        self.platform = platform
+        self.icon = icon
+        self.placeholder = placeholder
+        self.example = example
+        self.hint = hint
+        self.routeTemplate = routeTemplate
+        self.siteDomain = siteDomain
+        self.languages = languages
+    }
+
+    public var isRssHubTemplate: Bool {
+        FeedURLValidator.isRssHubScheme(routeTemplate)
+    }
+
+    public func buildRouteURL(from rawInput: String) -> String? {
+        FeedURLValidator.buildRouteURL(
+            template: routeTemplate,
+            rawInput: rawInput,
+            siteDomain: siteDomain
+        )
+    }
+}
+
+/// Bundled SSOT JSON file payload (`shared/feed-directory-v1.json` / `feed-directory-v1.json`).
+public struct FeedDirectoryBundleDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let items: [FeedDirectoryItemDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case items
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        items: [FeedDirectoryItemDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.items = items
+        self.routeBuilders = routeBuilders
+    }
+}
+
+/// Live Edge `GET /v1/feeds/directory` wire response DTO.
+public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let capabilities: FeedDirectoryCapabilitiesDTO
+    public let availableLanguages: [FeedDirectoryLanguageCountDTO]
+    public let availableCategories: [String]
+    public let items: [FeedDirectoryItemDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case capabilities
+        case availableLanguages = "available_languages"
+        case availableCategories = "available_categories"
+        case items
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        capabilities: FeedDirectoryCapabilitiesDTO,
+        availableLanguages: [FeedDirectoryLanguageCountDTO],
+        availableCategories: [String],
+        items: [FeedDirectoryItemDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.capabilities = capabilities
+        self.availableLanguages = availableLanguages
+        self.availableCategories = availableCategories
+        self.items = items
+        self.routeBuilders = routeBuilders
+    }
+}
+
+/// Live Edge `POST /v1/feeds/resolve` request payload.
+public struct FeedResolveRequestDTO: Codable, Equatable, Sendable {
+    public let input: String
+    public let langs: [String]?
+
+    public init(input: String, langs: [String]? = nil) {
+        self.input = input
+        self.langs = langs
+    }
+}
+
+public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let feedURL: String
+    public let fallbackFeedURL: String?
+    public let siteURL: String
+    public let siteDomain: String
+    public let language: String?
+    public let categories: [String]
+    public let sourceKind: String
+    public let transport: String
+    public let discoveredVia: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case subtitle
+        case feedURL = "feed_url"
+        case fallbackFeedURL = "fallback_feed_url"
+        case siteURL = "site_url"
+        case siteDomain = "site_domain"
+        case language
+        case categories
+        case sourceKind = "source_kind"
+        case transport
+        case discoveredVia = "discovered_via"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        feedURL: String,
+        fallbackFeedURL: String? = nil,
+        siteURL: String,
+        siteDomain: String,
+        language: String? = nil,
+        categories: [String] = [],
+        sourceKind: String = "feed",
+        transport: String = "direct_rss",
+        discoveredVia: String = "directory"
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.feedURL = feedURL
+        self.fallbackFeedURL = fallbackFeedURL
+        self.siteURL = siteURL
+        self.siteDomain = siteDomain
+        self.language = language
+        self.categories = categories
+        self.sourceKind = sourceKind
+        self.transport = transport
+        self.discoveredVia = discoveredVia
+    }
+
+    public var isRssHub: Bool {
+        transport == "rsshub" || FeedURLValidator.isRssHubScheme(feedURL)
+    }
+
+    public func toDirectoryItemDTO() -> FeedDirectoryItemDTO {
+        FeedDirectoryItemDTO(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            feedURL: feedURL,
+            fallbackFeedURL: fallbackFeedURL,
+            siteURL: siteURL,
+            siteDomain: siteDomain,
+            language: language ?? "en",
+            categories: categories,
+            sourceKind: sourceKind,
+            transport: transport
+        )
+    }
+}
+
+/// Live Edge `POST /v1/feeds/resolve` wire response DTO.
+public struct FeedResolveResponseDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let queryKind: String
+    public let candidates: [FeedResolveCandidateDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case queryKind = "query_kind"
+        case candidates
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        queryKind: String,
+        candidates: [FeedResolveCandidateDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.queryKind = queryKind
+        self.candidates = candidates
+        self.routeBuilders = routeBuilders
     }
 }
 

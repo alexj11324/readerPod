@@ -10,6 +10,23 @@ import UIKit
 #endif
 
 #if canImport(UIKit)
+/// Descriptor for a single background image lookahead prefetch request.
+public struct RemoteImagePrefetchRequest: Hashable, Sendable {
+    public let url: URL
+    public let refererURL: URL?
+    public let maxPixelSize: Int
+
+    public init(
+        url: URL,
+        refererURL: URL? = nil,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) {
+        self.url = url
+        self.refererURL = refererURL
+        self.maxPixelSize = maxPixelSize
+    }
+}
+
 /// Industry-standard two-tier (Memory `NSCache` + Persistent Disk) remote image cache with
 /// strictly memory-only synchronous lookup for Frame-0 rendering, in-flight request deduplication,
 /// and off-MainActor disk reads + ImageIO downsampling (`CGImageSourceCreateThumbnailAtIndex`).
@@ -84,10 +101,10 @@ public final class RemoteImageCache: @unchecked Sendable {
     private let session: URLSession
     private var memoryWarningObserver: Any?
 
-    private init() {
+    init(diskDirectory: URL? = nil) {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        diskDirectory = caches
+        self.diskDirectory = diskDirectory ?? caches
             .appendingPathComponent("ReaderPod", isDirectory: true)
             .appendingPathComponent("remote_images_v1", isDirectory: true)
 
@@ -151,6 +168,76 @@ public final class RemoteImageCache: @unchecked Sendable {
         return nil
     }
 
+    /// Synchronous Tier-1 memory lookup that also falls back to `defaultMaxPixelSize` for
+    /// higher-resolution callers (e.g. 2400px lightbox reusing an already-decoded 1600px inline image
+    /// on Frame 0 while the HD decode finishes in the background).
+    public func bestAvailableMemoryImage(
+        for url: URL,
+        maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
+    ) -> UIImage? {
+        if let exact = memoryImage(for: url, maxPixelSize: maxPixelSize) {
+            return exact
+        }
+        if maxPixelSize > Self.defaultMaxPixelSize {
+            return memoryImage(for: url, maxPixelSize: Self.defaultMaxPixelSize)
+        }
+        return nil
+    }
+
+    /// Bounded, deduplicated lookahead prefetch that warms Tier-1 memory & Tier-2 disk cache
+    /// before scrolling brings upcoming images into the viewport. Shares `inFlightTasks` with
+    /// on-screen `CachedRemoteImage` views so zero duplicate network requests are issued.
+    public func prefetch(
+        _ requests: [RemoteImagePrefetchRequest],
+        maxConcurrent: Int = 3
+    ) async {
+        guard !requests.isEmpty, !Task.isCancelled else { return }
+        var seen: Set<RemoteImagePrefetchRequest> = []
+        var pending: [RemoteImagePrefetchRequest] = []
+        pending.reserveCapacity(requests.count)
+        for request in requests where seen.insert(request).inserted {
+            guard !LiveServicesManager.isFirstPartyAPILocation(request.url) else { continue }
+            guard memoryImage(for: request.url, maxPixelSize: request.maxPixelSize) == nil else { continue }
+            pending.append(request)
+        }
+        guard !pending.isEmpty else { return }
+
+        let adaptiveLimit = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(maxConcurrent, 2) : maxConcurrent
+        let concurrencyLimit = max(1, min(adaptiveLimit, pending.count))
+        var nextIndex = 0
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<concurrencyLimit {
+                let request = pending[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .utility) { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    _ = await self.loadImageOutcome(
+                        for: request.url,
+                        refererURL: request.refererURL,
+                        maxPixelSize: request.maxPixelSize,
+                        bypassCache: false
+                    )
+                }
+            }
+
+            while await group.next() != nil {
+                guard !Task.isCancelled, nextIndex < pending.count else { continue }
+                let request = pending[nextIndex]
+                nextIndex += 1
+                group.addTask(priority: .utility) { [weak self] in
+                    guard let self, !Task.isCancelled else { return }
+                    _ = await self.loadImageOutcome(
+                        for: request.url,
+                        refererURL: request.refererURL,
+                        maxPixelSize: request.maxPixelSize,
+                        bypassCache: false
+                    )
+                }
+            }
+        }
+    }
+
     /// Strictly memory-only synchronous cache lookup (`NSCache`) safe for SwiftUI `init`/`body`.
     /// Disk reads and ImageIO downsampling are performed asynchronously off MainActor via `image(for:)`.
     public func cachedImage(
@@ -158,6 +245,27 @@ public final class RemoteImageCache: @unchecked Sendable {
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
     ) -> UIImage? {
         memoryImage(for: url, maxPixelSize: maxPixelSize)
+    }
+
+    // Publisher icons have a separate logical key. A URL previously loaded by the general
+    // image path (with different redirect/credential rules) cannot prime this cache.
+    func cachedPublisherIcon(for domain: String) -> UIImage? {
+        memoryCache.object(forKey: CacheKeyBox(cacheKey(for: "publisher-icon:" + domain)))
+    }
+
+    @concurrent
+    func readPublisherIcon(for domain: String) async -> UIImage? {
+        let key = cacheKey(for: "publisher-icon:" + domain)
+        return cachedPublisherIcon(for: domain)
+            ?? loadDiskImage(diskKey: key, memoryKey: key, maxPixelSize: 128)
+    }
+
+    @concurrent
+    func storePublisherIcon(_ data: Data, for domain: String) async -> UIImage? {
+        let key = cacheKey(for: "publisher-icon:" + domain)
+        guard let image = Self.decodeDownsampledImage(from: data, maxPixelSize: 128) else { return nil }
+        store(data, image: image, diskKey: key, memoryKey: key)
+        return image
     }
 
     /// Loads an image through Memory -> Disk -> Network with waiter-aware cancellation,
@@ -288,33 +396,23 @@ public final class RemoteImageCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static let imageUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1 ReaderPod/1.0 (+https://getreaderpod.app)"
+
     private func makeImageRequest(
         fetchURL: URL,
         refererURL: URL?,
         bypassCache: Bool
     ) -> URLRequest {
-        let lowerHost = fetchURL.host?.lowercased() ?? ""
         var request = URLRequest(
             url: fetchURL,
             cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
             timeoutInterval: 15
         )
         request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
-            request.setValue(
-                "ReaderPod/1.0 (https://getreaderpod.app; ios)",
-                forHTTPHeaderField: "User-Agent"
-            )
-        } else {
-            request.setValue(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
-                forHTTPHeaderField: "User-Agent"
-            )
-        }
+        request.setValue(Self.imageUserAgent, forHTTPHeaderField: "User-Agent")
         if let refererURL {
             request.setValue(refererURL.absoluteString, forHTTPHeaderField: "Referer")
-        } else if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
-            request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
         }
         return request
     }
@@ -352,12 +450,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled, detailedErrorCategory: .cancelled)
         }
 
-        let fileURL = diskDirectory.appendingPathComponent(diskKey)
-        if !bypassCache,
-           let data = try? Data(contentsOf: fileURL),
-           let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
-            storeInMemory(image, forKey: memoryKey)
-            touchDiskFile(at: fileURL)
+        if !bypassCache, let image = loadDiskImage(diskKey: diskKey, memoryKey: memoryKey, maxPixelSize: maxPixelSize) {
             return ImageLoadOutcome(image: image, cacheSource: .disk, errorCategory: nil)
         }
 
@@ -376,6 +469,8 @@ public final class RemoteImageCache: @unchecked Sendable {
         var activeReferer = refererURL
         var usedArticleReferer = (refererURL != nil)
         var retriedWithReferer = false
+        var terminalDirectOutcome: ImageLoadOutcome?
+        var shouldAttemptEdgeProxy = false
 
         for attempt in 0...1 {
             if Task.isCancelled {
@@ -400,7 +495,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             } catch {
                 let relCat = ReliabilityErrorCategory.classify(error)
                 let detCat = FeedRefreshErrorCategory.classify(error)
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: relCat,
@@ -408,10 +503,13 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                // Only rescue via Edge proxy on timeouts or upstream network/TLS drops — never when device is offline or cancelled.
+                shouldAttemptEdgeProxy = (detCat != .offline && detCat != .cancelled)
+                break
             }
 
             guard let http = response as? HTTPURLResponse else {
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: .network,
@@ -419,6 +517,8 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = true
+                break
             }
 
             if !(200...299).contains(http.statusCode) {
@@ -435,7 +535,7 @@ public final class RemoteImageCache: @unchecked Sendable {
                     retriedWithReferer = true
                     continue
                 }
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: ReliabilityErrorCategory.fromHTTPStatus(http.statusCode),
@@ -444,11 +544,13 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = (http.statusCode == 403 || http.statusCode == 401)
+                break
             }
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type")
             guard ImageRefererPolicy.isAcceptableImageMIME(contentType) else {
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: .invalidMIME,
@@ -457,6 +559,8 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = true
+                break
             }
 
             guard !Task.isCancelled else {
@@ -495,7 +599,22 @@ public final class RemoteImageCache: @unchecked Sendable {
             )
         }
 
-        return ImageLoadOutcome(
+        // Defense-in-depth fallback: ONLY after direct fetch + Referer retry fail with 403/401/timeout/invalidMIME,
+        // attempt a single authenticated Edge media proxy fetch (`GET /v1/media/image?url=...&ref=...`).
+        if shouldAttemptEdgeProxy,
+           !Task.isCancelled,
+           let rescued = await loadViaEdgeMediaProxy(
+               imageURL: fetchURL,
+               refererURL: activeReferer ?? refererURL,
+               diskKey: diskKey,
+               memoryKey: memoryKey,
+               maxPixelSize: maxPixelSize,
+               usedArticleReferer: usedArticleReferer
+           ) {
+            return rescued
+        }
+
+        return terminalDirectOutcome ?? ImageLoadOutcome(
             image: nil,
             cacheSource: .network,
             errorCategory: .unknown,
@@ -503,6 +622,63 @@ public final class RemoteImageCache: @unchecked Sendable {
             usedArticleReferer: usedArticleReferer,
             retriedWithReferer: retriedWithReferer
         )
+    }
+
+    /// Single-attempt authenticated Edge image proxy fallback (`GET /v1/media/image?url=<encoded>&ref=<encoded>`)
+    /// routed through `LiveServicesManager.dataForProductRead(..., purpose: .artwork)` (AGENTS.md D6 compliant).
+    private func loadViaEdgeMediaProxy(
+        imageURL: URL,
+        refererURL: URL?,
+        diskKey: String,
+        memoryKey: String,
+        maxPixelSize: Int,
+        usedArticleReferer: Bool
+    ) async -> ImageLoadOutcome? {
+        guard !Task.isCancelled,
+              !LiveServicesManager.isFirstPartyAPILocation(imageURL),
+              let lease = await LiveServicesManager.productReadLease else {
+            return nil
+        }
+        guard let endpoint = LiveServicesManager.v1Endpoint("media/image"),
+              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var queryItems = [URLQueryItem(name: "url", value: imageURL.absoluteString)]
+        if let ref = refererURL ?? ImageRefererPolicy.apexOriginFallback(forImageURL: imageURL) {
+            queryItems.append(URLQueryItem(name: "ref", value: ref.absoluteString))
+        }
+        comps.queryItems = queryItems
+        guard let proxyURL = comps.url else { return nil }
+
+        var request = URLRequest(url: proxyURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
+        request.httpMethod = "GET"
+        request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request,
+                purpose: .artwork,
+                expectedLease: lease
+            )
+            guard !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  ImageRefererPolicy.isAcceptableImageMIME(http.value(forHTTPHeaderField: "Content-Type")),
+                  let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+            return ImageLoadOutcome(
+                image: image,
+                cacheSource: .network,
+                errorCategory: nil,
+                detailedErrorCategory: nil,
+                httpStatus: http.statusCode,
+                usedArticleReferer: usedArticleReferer || (refererURL != nil),
+                retriedWithReferer: true
+            )
+        } catch {
+            return nil
+        }
     }
 
     /// Off-MainActor ImageIO downsampling & immediate pixel buffer decode so Core Animation
@@ -531,8 +707,21 @@ public final class RemoteImageCache: @unchecked Sendable {
         return UIImage(data: data)
     }
 
+    private func loadDiskImage(diskKey: String, memoryKey: String, maxPixelSize: Int) -> UIImage? {
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
+        guard let data = try? Data(contentsOf: fileURL),
+              let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+        storeInMemory(image, forKey: memoryKey)
+        touchDiskFile(at: fileURL)
+        return image
+    }
+
     private func cacheKey(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        cacheKey(for: url.absoluteString)
+    }
+
+    private func cacheKey(for rawKey: String) -> String {
+        let digest = SHA256.hash(data: Data(rawKey.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
@@ -636,6 +825,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
     private struct LoadTaskID: Equatable {
         let url: URL
+        let refererURL: URL?
         let retryID: Int
     }
 
@@ -709,7 +899,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 Color.clear
             }
         }
-        .task(id: LoadTaskID(url: url, retryID: retryID)) {
+        .task(id: LoadTaskID(url: url, refererURL: refererURL, retryID: retryID)) {
             let isManualRetry = retryID > 0
             // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
             if !isManualRetry && loadedURL == url && loadedImage != nil {
@@ -816,6 +1006,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let failure: () -> Failure
 
     @State private var isShowingFullScreen: Bool = false
+    @Environment(\.readerMediaZoomNamespace) private var sharedZoomNamespace
     @Namespace private var imageZoomNamespace
 
     public init(
@@ -935,11 +1126,20 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
 
         if enableFullScreenTap, let url {
             if let onOpenFullScreen {
-                baseImage
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onOpenFullScreen(url)
-                    }
+                if let sharedZoomNamespace {
+                    baseImage
+                        .matchedTransitionSource(id: "reader-img-\(url.absoluteString)", in: sharedZoomNamespace)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onOpenFullScreen(url)
+                        }
+                } else {
+                    baseImage
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onOpenFullScreen(url)
+                        }
+                }
             } else {
                 baseImage
                     .matchedTransitionSource(id: "zoom-\(url.absoluteString)", in: imageZoomNamespace)
@@ -948,7 +1148,11 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
                         isShowingFullScreen = true
                     }
                     .fullScreenCover(isPresented: $isShowingFullScreen) {
-                        FullScreenImageViewer(url: url, refererURL: refererURL)
+                        FullScreenImageViewer(
+                            url: url,
+                            refererURL: refererURL,
+                            enableCustomSwipeToDismiss: false
+                        )
                             .navigationTransition(.zoom(sourceID: "zoom-\(url.absoluteString)", in: imageZoomNamespace))
                     }
             }

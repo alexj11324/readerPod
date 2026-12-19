@@ -124,16 +124,16 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
 
     public static func defaultTitle(for key: String) -> String {
         switch key {
-        case "top_picks": return "Top Stories"
-        case "for_you": return "For You"
-        case "deep_reads": return "Deep Reads"
-        case "five_min_reads": return "5-Min Reads"
-        case "rising": return "Rising"
-        case "topics": return "Topics"
-        case "because_you_read": return "Because You Read"
-        case "trending": return "Trending"
-        case "favorite_authors": return "Favorite Authors"
-        case "timeless_classics": return "Timeless Classics"
+        case "top_picks": return String(localized: "Top Stories")
+        case "for_you": return String(localized: "For You")
+        case "deep_reads": return String(localized: "Deep Reads")
+        case "five_min_reads": return String(localized: "5-Min Reads")
+        case "rising": return String(localized: "Rising")
+        case "topics": return String(localized: "Topics")
+        case "because_you_read": return String(localized: "Because You Read")
+        case "trending": return String(localized: "Trending")
+        case "favorite_authors": return String(localized: "Favorite Authors")
+        case "timeless_classics": return String(localized: "Timeless Classics")
         default:
             return key
                 .replacingOccurrences(of: "_", with: " ")
@@ -272,7 +272,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         coverImageHeight: Int? = nil,
         coverImageAspectRatio: Double? = nil,
         topics: [String] = [],
-        readingTimeMinutes: Int = 5,
+        readingTimeMinutes: Int = 0,
         publishedAt: String? = nil,
         contentKind: String = "article",
         audioEnclosureURL: String? = nil,
@@ -305,7 +305,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.coverImageHeight = coverImageHeight
         self.coverImageAspectRatio = coverImageAspectRatio
         self.topics = topics
-        self.readingTimeMinutes = max(1, readingTimeMinutes)
+        self.readingTimeMinutes = max(0, readingTimeMinutes)
         self.publishedAt = Self.parsePublicationDate(publishedAt)
         self.contentKind = contentKind
         self.audioEnclosureURL = audioEnclosureURL
@@ -328,7 +328,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         self.catalogItemID = resolvedID.isEmpty ? UUID().uuidString : resolvedID
         self.articleID = Self.firstString(in: container, keys: [.articleID]) ?? self.catalogItemID
         self.canonicalURL = resolvedURL
-        self.title = Self.firstString(in: container, keys: [.title]) ?? "Untitled Article"
+        self.title = Self.firstString(in: container, keys: [.title]) ?? String(localized: "Untitled Article")
         self.summary = Self.firstString(in: container, keys: [.summary, .excerpt, .description]) ?? ""
         self.detectedLanguage = Self.firstString(in: container, keys: [.detectedLanguage, .language]) ?? "en"
         self.translatedTitle = Self.firstString(in: container, keys: [.translatedTitle])
@@ -370,8 +370,8 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
         } else {
             self.topics = []
         }
-        let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 5
-        self.readingTimeMinutes = max(1, minutes)
+        let minutes = Self.firstInt(in: container, keys: [.readingTimeMinutes, .estimatedMinutes, .readingMinutes]) ?? 0
+        self.readingTimeMinutes = max(0, minutes)
         self.publishedAt = Self.parsePublicationDate(Self.firstString(in: container, keys: [.publishedAt]))
         self.contentKind = Self.firstString(in: container, keys: [.contentKind]) ?? "article"
         self.audioEnclosureURL = Self.firstString(in: container, keys: [.audioEnclosureURL])
@@ -505,7 +505,7 @@ public struct LiveDiscoverCard: Codable, Equatable, Sendable, Identifiable {
             detectedLanguage: detectedLanguage,
             translatedTitle: translatedTitle,
             translatedSummary: translatedSummary,
-            readingTimeMinutes: max(1, readingTimeMinutes),
+            readingTimeMinutes: readingTimeMinutes > 0 ? readingTimeMinutes : Int(ceil(Double(max(0, durationSeconds ?? 0)) / 60)),
             coverImageURL: coverImageURL,
             coverImageWidth: coverImageWidth,
             coverImageHeight: coverImageHeight,
@@ -872,8 +872,9 @@ public actor LiveDiscoverService {
         var catalogOrder: [DiscoverSectionKey] = []
 
         for (sectionIndex, section) in response.sections.enumerated() {
-            let cards = section.cards.enumerated().map { idx, card in
-                card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
+            let cards = section.cards.enumerated().compactMap { idx, card -> DiscoverCardItem? in
+                let item = card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
+                return section.sectionKey == "five_min_reads" && !item.qualifiesForFiveMinuteReads ? nil : item
             }
             guard !cards.isEmpty else { continue }
             liveSections.append(

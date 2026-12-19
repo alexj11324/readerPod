@@ -53,6 +53,8 @@ public final class LanguagePreferences {
     private static let preferredReadingLanguageKey = "readerpod.lang.preferredReadingLanguage.v1"
     private static let followsSystemLanguageKey = "readerpod.lang.followsSystemLanguage.v1"
     private static let folioSummaryLanguageModeKey = "readerpod.lang.folioSummaryLanguageMode.v1"
+    private static let feedDiscoveryLanguagesKey = "readerpod.feeds.discoveryLanguages.v1"
+    private static let feedDiscoveryShowAllKey = "readerpod.feeds.discoveryShowAllLanguages.v1"
     private nonisolated static let autoTranslateKeyPrefix = "readerpod.lang.autoTranslate."
 
     private let defaults: UserDefaults
@@ -85,6 +87,28 @@ public final class LanguagePreferences {
         }
     }
 
+    /// Multi-select ordered BCP-47 language codes used to filter RSS & RSSHub discovery
+    /// (stored as a compact scalar CSV < 200 bytes in UserDefaults — AGENTS.md D3 compliant).
+    public var feedDiscoveryLanguages: [String] {
+        didSet {
+            let normalized = Self.sanitizeDiscoveryLanguages(feedDiscoveryLanguages)
+            if normalized != feedDiscoveryLanguages {
+                feedDiscoveryLanguages = normalized
+                return
+            }
+            guard normalized != oldValue else { return }
+            defaults.set(normalized.joined(separator: ","), forKey: Self.feedDiscoveryLanguagesKey)
+        }
+    }
+
+    /// When `true`, feed discovery shows feeds across all languages regardless of `feedDiscoveryLanguages`.
+    public var feedDiscoveryShowAllLanguages: Bool {
+        didSet {
+            guard feedDiscoveryShowAllLanguages != oldValue else { return }
+            defaults.set(feedDiscoveryShowAllLanguages, forKey: Self.feedDiscoveryShowAllKey)
+        }
+    }
+
     /// Lightweight observation counter bumped whenever any per-source-language Auto-Translate
     /// scalar key changes so SwiftUI views update immediately.
     private var autoTranslateVersion: Int = 0
@@ -108,6 +132,111 @@ public final class LanguagePreferences {
         } else {
             self.folioSummaryLanguageMode = .myLanguage
         }
+
+        if let storedCSV = defaults.string(forKey: Self.feedDiscoveryLanguagesKey) {
+            let parsed = Self.sanitizeDiscoveryLanguages(
+                storedCSV.split(separator: ",").map(String.init)
+            )
+            self.feedDiscoveryLanguages = parsed.isEmpty ? Self.defaultFeedDiscoveryLanguages() : parsed
+        } else {
+            self.feedDiscoveryLanguages = Self.defaultFeedDiscoveryLanguages()
+        }
+        self.feedDiscoveryShowAllLanguages = defaults.bool(forKey: Self.feedDiscoveryShowAllKey)
+    }
+
+    // MARK: - Multi-Language Feed Discovery Selection
+
+    /// Smart default feed discovery language derived from the device's primary preferred language.
+    /// Defaults to a single clean language so discovery never mixes multiple scripts unprompted;
+    /// users can still add extra languages or switch to All Languages inside Add Sources.
+    public nonisolated static func defaultFeedDiscoveryLanguages(
+        from preferredLocales: [String] = Locale.preferredLanguages
+    ) -> [String] {
+        for identifier in preferredLocales {
+            let code = normalizeLanguageCode(identifier)
+            if !code.isEmpty && code != "und" {
+                return [code]
+            }
+        }
+        return ["en"]
+    }
+
+    public nonisolated static func sanitizeDiscoveryLanguages(_ raw: [String]) -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let code = normalizeLanguageCode(trimmed)
+            guard !code.isEmpty, code != "und", seen.insert(code).inserted else { continue }
+            result.append(code)
+            if result.count >= 24 { break }
+        }
+        return result
+    }
+
+    /// Toggles a language in `feedDiscoveryLanguages`. Automatically exits "All Languages" mode.
+    public func toggleFeedDiscoveryLanguage(_ code: String) {
+        let normalized = Self.normalizeLanguageCode(code)
+        guard !normalized.isEmpty else { return }
+        if feedDiscoveryShowAllLanguages {
+            feedDiscoveryShowAllLanguages = false
+            feedDiscoveryLanguages = [normalized]
+            return
+        }
+        if let idx = feedDiscoveryLanguages.firstIndex(of: normalized) {
+            if feedDiscoveryLanguages.count > 1 {
+                feedDiscoveryLanguages.remove(at: idx)
+            } else {
+                // Deselecting the last active language falls back to All Languages.
+                feedDiscoveryShowAllLanguages = true
+            }
+        } else {
+            feedDiscoveryLanguages.append(normalized)
+        }
+    }
+
+    /// Adds a custom ISO-639 language code and ensures it is active in discovery filtering.
+    public func addFeedDiscoveryLanguage(_ code: String) {
+        let normalized = Self.normalizeLanguageCode(code)
+        guard !normalized.isEmpty else { return }
+        feedDiscoveryShowAllLanguages = false
+        if !feedDiscoveryLanguages.contains(normalized) {
+            feedDiscoveryLanguages.append(normalized)
+        }
+    }
+
+    /// Compact label for the 1-tap language pill in `AddSourcesView` and `InboxListView` Trending header.
+    public var feedDiscoveryPillLabel: String {
+        if feedDiscoveryShowAllLanguages || feedDiscoveryLanguages.isEmpty {
+            return String(localized: "All")
+        }
+        let shortNames = feedDiscoveryLanguages.prefix(2).map(Self.shortDisplayName(for:))
+        if feedDiscoveryLanguages.count > 2 {
+            return "\(shortNames.joined(separator: " · ")) +\(feedDiscoveryLanguages.count - 2)"
+        }
+        return shortNames.joined(separator: " · ")
+    }
+
+    /// Active language filter list passed to `FeedDirectoryService` (`nil` means all languages).
+    public var activeFeedDiscoveryFilterCodes: [String]? {
+        if feedDiscoveryShowAllLanguages || feedDiscoveryLanguages.isEmpty {
+            return nil
+        }
+        return feedDiscoveryLanguages
+    }
+
+    /// Compact native badge label for language pills & multi-language feed rows.
+    /// Non-Latin/non-Cyrillic scripts (e.g. Han, Japanese, Korean, Arabic) render in their
+    /// native script via Apple Foundation `Locale`; Latin/Cyrillic codes render uppercased (`EN`, `FR`, `RU`).
+    public nonisolated static func shortDisplayName(for code: ArticleLanguageCode) -> String {
+        let normalized = normalizeLanguageCode(code)
+        guard let script = Locale.Language(identifier: normalized).script,
+              script != .latin,
+              script != .cyrillic else {
+            return normalized.uppercased()
+        }
+        return displayName(for: normalized)
     }
 
     // MARK: - Offline Article Language Detection (~1ms via NaturalLanguage)
@@ -260,24 +389,21 @@ public final class LanguagePreferences {
         }
     }
 
-    /// Returns a clean native display name for an `ArticleLanguageCode` (e.g., `"English"`, `"简体中文"`, `"Deutsch"`).
+    /// Returns a clean native display name for an `ArticleLanguageCode` (e.g., `"English"`, `"简体中文"`, `"Deutsch"`)
+    /// dynamically via Apple Foundation `Locale`.
     public nonisolated static func displayName(for code: ArticleLanguageCode) -> String {
         let normalized = normalizeLanguageCode(code)
-        switch normalized {
-        case "zh-Hans": return "简体中文"
-        case "zh-Hant": return "繁體中文"
-        case "en": return "English"
-        case "ja": return "日本語"
-        case "ko": return "한국어"
-        case "fr": return "Français"
-        case "de": return "Deutsch"
-        case "es": return "Español"
-        default:
-            return Locale.current.localizedString(forIdentifier: normalized)?.capitalized ?? normalized.uppercased()
+        if let native = Locale(identifier: normalized).localizedString(forIdentifier: normalized), !native.isEmpty {
+            return native.localizedCapitalized
         }
+        if let fallback = Locale.current.localizedString(forIdentifier: normalized), !fallback.isEmpty {
+            return fallback.localizedCapitalized
+        }
+        return normalized.uppercased()
     }
 
-    /// Normalizes BCP-47 locale/language tags into canonical `ArticleLanguageCode` values.
+    /// Normalizes BCP-47 locale/language tags into canonical `ArticleLanguageCode` values
+    /// (parity with Edge `infra/workers/feed-directory.ts`).
     public nonisolated static func normalizeLanguageCode(_ raw: String) -> ArticleLanguageCode {
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -285,20 +411,15 @@ public final class LanguagePreferences {
         guard !cleaned.isEmpty else { return "en" }
 
         let lower = cleaned.lowercased()
-        if lower.hasPrefix("zh") {
-            if lower.contains("hant") || lower.contains("-tw") || lower.contains("-hk") || lower.contains("-mo") {
+        let parts = lower.split(separator: "-").map(String.init)
+        guard let primary = parts.first, !primary.isEmpty else { return "en" }
+        if primary == "zh" || primary == "cmn" {
+            if parts.contains("hant") || parts.contains("tw") || parts.contains("hk") || parts.contains("mo") {
                 return "zh-Hant"
             }
             return "zh-Hans"
         }
-
-        let primary = lower.split(separator: "-").first.map(String.init) ?? lower
-        switch primary {
-        case "en", "ja", "ko", "fr", "de", "es", "pt", "it", "ru", "ar", "hi", "nl", "sv", "tr", "vi", "th":
-            return primary
-        default:
-            return primary
-        }
+        return primary
     }
 
     private nonisolated static func mapNLLanguage(_ language: NLLanguage) -> ArticleLanguageCode {

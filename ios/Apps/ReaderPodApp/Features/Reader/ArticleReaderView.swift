@@ -27,19 +27,20 @@ public struct ArticleReaderView: View {
     @State private var previewItem: LibraryItemViewModel? = nil
     @State var pushedReaderArticle: LibraryItemViewModel? = nil
 
-    @State private var languageMode: ReaderLanguageMode = .original
+    @State var languageMode: ReaderLanguageMode = .original
     @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
     @State private var hasUserDisabledTranslation: Bool = false
-    @State private var detectedArticleLanguage: ArticleLanguageCode = "en"
+    @State var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var citationFlashLocatorID: String?
 
-    @State private var findController = ReaderDocumentFindController()
+    @State var findController = ReaderDocumentFindController()
 
     @State private var toastState: ReaderToastState? = nil
-    @State private var scrollMetrics = ReaderScrollMetrics()
-    @State private var followsAudioPlayback = true
+    @State var scrollMetrics = ReaderScrollMetrics()
+    @State var followsAudioPlayback = true
+    @State var audioFollowOverlayState = ReaderAudioFollowOverlayState()
     @State private var bottomPillState = ReaderBottomPillState()
-    @State private var centeredBlockLocatorID: String? = nil
+    @State var centeredBlockLocatorID: String? = nil
     @State private var firstVisibleBlockLocatorID: String? = nil
     @State private var didApplyDefaultReaderMode: Bool = false
     @State private var isConfirmingDelete: Bool = false
@@ -50,10 +51,12 @@ public struct ArticleReaderView: View {
     @State private var resolvedMastheadIsDarkSurface: Bool? = nil
     @State private var depthLease = ReaderDepthLease()
     @State private var completedExtractionTaskKey: String? = nil
-    @State private var authorAvatarRefreshToken: Int = 0
-    @State private var cachedAuthorProfile: AuthorEntityProfile? = nil
-    @State private var cachedAuthorAvatarURL: URL? = nil
-    @State private var openTracker = ReaderOpenTelemetryTracker()
+    @State var authorAvatarRefreshToken: Int = 0
+    @State var cachedAuthorProfile: AuthorEntityProfile? = nil
+    @State var cachedAuthorAvatarURL: URL? = nil
+    @State var openTracker = ReaderOpenTelemetryTracker()
+    @State var imagePrefetchCoordinator = ImagePrefetchCoordinator()
+    @Namespace var mediaZoomNamespace
 
     public init(
         item: LibraryItemViewModel,
@@ -75,47 +78,42 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private var isAudioActiveOnThisArticle: Bool { store.audioPlayer.hasActiveSession && store.audioPlayer.activeItem?.id == liveItem.id }
-    private var activeAudioLocatorID: String? { isAudioActiveOnThisArticle ? store.audioPlayer.activeLocatorID : nil }
-    private var isScrolledAwayFromAudio: Bool {
-        guard isAudioActiveOnThisArticle,
-              let activeID = activeAudioLocatorID,
-              scrollMetrics.viewportHeight > 0,
-              displayBlocks.contains(where: { $0.locatorID == activeID }) else { return false }
-        guard let midY = scrollMetrics.blockFrames[activeID]?.midY else { return true }
-        return !(0..<Double(scrollMetrics.viewportHeight)).contains(midY)
-    }
-    private var isActiveAudioAboveViewportCenter: Bool {
-        guard let activeID = activeAudioLocatorID,
-              let centeredID = centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID,
-              let activeIdx = displayBlocks.firstIndex(where: { $0.locatorID == activeID }),
-              let centeredIdx = displayBlocks.firstIndex(where: { $0.locatorID == centeredID }) else { return true }
-        return activeIdx < centeredIdx
-    }
-
     private func updateVisibleBlocks(_ visibleIDs: [String]) {
-        guard !isShowingAuthorDetail && pushedReaderArticle == nil, !visibleIDs.isEmpty else { return }
+        guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
         let visibleSet = Set(visibleIDs)
-        guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
+        scrollMetrics.hasReportedVisibility = true
+        let visibilityChanged = visibleSet != scrollMetrics.visibleLocatorIDs
+        scrollMetrics.visibleLocatorIDs = visibleSet
+        guard !visibleIDs.isEmpty else {
+            if visibilityChanged && isAudioActiveOnThisArticle { syncAudioFollowOverlayState() }
+            return
+        }
         let blocks = displayBlocks
         guard !blocks.isEmpty else { return }
-        let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
-        guard !orderedVisible.isEmpty else { return }
-        let proseVisible = orderedVisible.filter {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if visibleSet != Set(scrollMetrics.blockFrames.keys) {
+            let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
+            if !orderedVisible.isEmpty {
+                let proseVisible = orderedVisible.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                let tracked = proseVisible.isEmpty ? orderedVisible : proseVisible
+                let viewportH = Double(max(scrollMetrics.viewportHeight, 600))
+                let step = viewportH / Double(tracked.count)
+                var nextFrames: [String: ReaderBlockVerticalFrame] = Dictionary(minimumCapacity: tracked.count)
+                for (idx, block) in tracked.enumerated() {
+                    let minY = Double(idx) * step + 1.0
+                    let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
+                    nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
+                }
+                scrollMetrics.blockFrames = nextFrames
+                recomputeViewportAnchors(blocks: blocks)
+            }
         }
-        let tracked = proseVisible.isEmpty ? orderedVisible : proseVisible
-        let viewportH = Double(max(scrollMetrics.viewportHeight, 600))
-        let step = viewportH / Double(tracked.count)
-        var nextFrames: [String: ReaderBlockVerticalFrame] = Dictionary(minimumCapacity: tracked.count)
-        for (idx, block) in tracked.enumerated() {
-            let minY = Double(idx) * step + 1.0
-            let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
-            nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
+        if visibilityChanged && isAudioActiveOnThisArticle {
+            syncAudioFollowOverlayState(blocks: blocks)
         }
-        scrollMetrics.blockFrames = nextFrames
-        recomputeViewportAnchors(blocks: blocks)
+        if visibilityChanged { prefetchUpcomingArticleImages(blocks: blocks) }
     }
 
     private func preserveReadingAnchor(proxy: ScrollViewProxy) {
@@ -172,7 +170,7 @@ public struct ArticleReaderView: View {
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
-    private var displayBlocks: [ContentBlock] {
+    var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -192,7 +190,7 @@ public struct ArticleReaderView: View {
         return enriched
     }
 
-    private func activeDisplayText(for block: ContentBlock) -> String {
+    func activeDisplayText(for block: ContentBlock) -> String {
         let translated = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage)
             ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
         switch languageMode {
@@ -209,7 +207,7 @@ public struct ArticleReaderView: View {
         let tCount = languageMode == .original ? 0 : LiveTranslationCache.shared.translations.count
         return "\(aid)|v\(ver)|b\(displayBlocks.count)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|t\(tCount)"
     }
-    private func refreshFindSnapshot() {
+    func refreshFindSnapshot() {
         findController.updateArticleSnapshot(signature: findSnapshotKey, blocks: displayBlocks, languageMode: languageMode, targetLanguage: targetLanguage)
     }
 
@@ -231,35 +229,73 @@ public struct ArticleReaderView: View {
         let isAwaitingExtraction = openAction == .showSkeletonAndFetchFull
             && (isExtractingContent || !hasCompletedExtractionCheck)
         return ScrollViewReader { proxy in
-            ZStack(alignment: .bottom) {
-                theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
+            let scrollLayer = readerScrollContainer(
+                proxy: proxy,
+                currentItem: currentItem,
+                blocks: blocks,
+                previewTextBlocks: previewTextBlocks,
+                effectiveBodyCompleteness: effectiveBodyCompleteness,
+                articleRefererURL: articleRefererURL,
+                isPaywallHandoff: isPaywallHandoff,
+                isAwaitingExtraction: isAwaitingExtraction
+            )
+            let trackedLayer = applyReaderLifecycleModifiers(to: scrollLayer, proxy: proxy)
+            applyReaderPresentationModifiers(
+                to: trackedLayer,
+                proxy: proxy,
+                isAwaitingExtraction: isAwaitingExtraction
+            )
+        }
+        .environment(\.colorScheme, effectiveThemeColorScheme)
+        .preferredColorScheme(theme.preferredColorScheme)
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbarVisibility(.hidden, for: .tabBar)
+        .alert("Delete article?", isPresented: $isConfirmingDelete) {
+            Button("Delete Article", role: .destructive) { deleteCurrentArticle() }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text("This permanently removes the article from your library.") }
+    }
 
-                let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
-                let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
-                    ? nil
-                    : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
-                let mastheadDomain = currentItem.effectivePublisherDomain
-                let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
-                let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
-                let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
-                let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
-                let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
-                    LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
-                }
-                ScrollView {
-                    VStack(spacing: 0) {
-                        if showBrandMasthead {
-                            ArticlePublicationMastheadView(
-                                domain: mastheadDomain,
-                                sourceType: currentItem.sourceType,
-                                publicationTitle: mastheadTitle,
-                                theme: theme,
-                                onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
-                            )
-                        }
-                        LazyVStack(alignment: .leading, spacing: 18) {
-                            if isAwaitingExtraction {
-                                VStack(alignment: .leading, spacing: 18) {
+    private func readerScrollContainer(
+        proxy: ScrollViewProxy,
+        currentItem: LibraryItemViewModel,
+        blocks: [ContentBlock],
+        previewTextBlocks: [ContentBlock],
+        effectiveBodyCompleteness: BodyCompleteness,
+        articleRefererURL: URL?,
+        isPaywallHandoff: Bool,
+        isAwaitingExtraction: Bool
+    ) -> some View {
+        let heroVideo: ArticleHeroVideoDescriptor? = (isAwaitingExtraction || isPaywallHandoff) ? nil : ArticleHeroVideoDescriptor.resolve(for: currentItem)
+        let heroBannerURL: URL? = (isAwaitingExtraction || heroVideo != nil)
+            ? nil
+            : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
+        let mastheadDomain = currentItem.effectivePublisherDomain
+        let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
+        let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
+        let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
+        let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
+        let annotationsByLocator = Dictionary(grouping: store.annotations(for: currentItem.id)) { ann in
+            LocatorBuilder.resolveLocator(ann.locatorID, aliases: locatorAliases)
+        }
+        return ZStack(alignment: .bottom) {
+            theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
+
+            ScrollView {
+                VStack(spacing: 0) {
+                    if showBrandMasthead {
+                        ArticlePublicationMastheadView(
+                            domain: mastheadDomain,
+                            sourceType: currentItem.sourceType,
+                            publicationTitle: mastheadTitle,
+                            theme: theme,
+                            onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
+                        )
+                    }
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if isAwaitingExtraction {
+                            VStack(alignment: .leading, spacing: 18) {
                                     articleHeader(isPaywallHandoff: false, isLoading: true)
                                     ArticleLoadingSkeletonView(appearance: store.appearance)
                                 }
@@ -271,11 +307,11 @@ public struct ArticleReaderView: View {
                             } else if isPaywallHandoff {
                                 articleHeader(isPaywallHandoff: true)
                                 ArticleReaderHeroMediaSection(
-                                    heroVideo: nil, heroBannerURL: heroBannerURL, heroLoadFailed: heroLoadFailed,
+                                    heroVideo: nil, heroBannerURL: heroBannerURL, articleRefererURL: articleRefererURL, heroLoadFailed: heroLoadFailed,
                                     caption: ArticleEditorialMetadata.heroCaption(for: currentItem), theme: theme,
                                     onPlayVideo: { activeFullScreenMedia = .video($0) },
                                     onImageLoadFailed: { heroLoadFailed = true },
-                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0) }
+                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0, referer: articleRefererURL) }
                                 )
                                 PaywallPreviewHandoffSection(
                                     item: currentItem, previewBlocks: previewTextBlocks, appearance: store.appearance, theme: theme,
@@ -343,11 +379,12 @@ public struct ArticleReaderView: View {
                                     )
                                 } else if !blocks.isEmpty {
                             let paragraphStyleContext = ReaderParagraphStyleContext(appearance: store.appearance, systemColorScheme: systemColorScheme)
-                            let scrolledAwayFromAudio = isScrolledAwayFromAudio
+                            let resolvedAudioLocator = resolvedAudioLocatorID(in: blocks, aliases: locatorAliases)
+                            let scrolledAwayFromAudio = isAudioActiveOnThisArticle && audioFollowOverlayState.isScrolledAway
                             ForEach(blocks) { block in
                                 let blockAnnotations = annotationsByLocator[block.locatorID] ?? []
                                 let annotation = blockAnnotations.first
-                                let isAudioActive = store.audioPlayer.activeItem?.id == currentItem.id && store.audioPlayer.activeLocatorID == block.locatorID
+                                let isAudioActive = resolvedAudioLocator == block.locatorID
                                 let isCenteredAudioPreview = scrolledAwayFromAudio && (centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID) == block.locatorID && !isAudioActive
                                 ReaderContentBlockView(
                                     block: block, languageMode: languageMode, targetLanguage: targetLanguage,
@@ -372,7 +409,7 @@ public struct ArticleReaderView: View {
                                         let quoted = annotation?.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                                         UIPasteboard.general.string = quoted.isEmpty ? activeDisplayText(for: block) : quoted
                                         #endif
-                                        showToast(icon: "doc.on.doc", message: "Copied passage")
+                                        showToast(icon: "doc.on.doc", message: String(localized: "Copied passage"))
                                     },
                                     onAskFolio: { activeSheet = .folio(selectedBlock: block, selectedQuote: $0, initialPrompt: nil) },
                                     onRemoveHighlight: { if let annotation { removeHighlightWithUndo(annotation) } },
@@ -466,7 +503,10 @@ public struct ArticleReaderView: View {
                     scrollMetrics.isDraggingScroll = (newPhase == .interacting)
                     scrollMetrics.isScrolling = (newPhase != .idle)
                     if newPhase == .idle { flushPendingReadingProgress() }
-                    if newPhase == .interacting, isAudioActiveOnThisArticle { followsAudioPlayback = false }
+                    if newPhase == .interacting, isAudioActiveOnThisArticle {
+                        followsAudioPlayback = false
+                        syncAudioFollowOverlayState()
+                    }
                     guard oldPhase == .interacting && newPhase != .interacting else { return }
                     if bottomPillState.isArmedForNextArticle && !store.audioPlayer.hasActiveSession {
                         bottomPillState.isArmedForNextArticle = false; bottomPillState.bottomOverscroll = 0
@@ -502,15 +542,11 @@ public struct ArticleReaderView: View {
 
                     if !findController.isNavigatorVisible {
                         if store.audioPlayer.hasActiveSession {
-                            if isScrolledAwayFromAudio || !followsAudioPlayback, let activeID = activeAudioLocatorID {
-                                ReaderJumpToPlayingButton(isAboveViewportCenter: isActiveAudioAboveViewportCenter) {
-                                    followsAudioPlayback = true
-                                    if scrollMetrics.blockFrames[activeID] == nil {
-                                        withAnimation(.easeInOut(duration: 0.3)) {
-                                            proxy.scrollTo(activeID, anchor: .top)
-                                        }
-                                    }
-                                }
+                            ReaderJumpToPlayingOverlay(
+                                state: audioFollowOverlayState,
+                                activeAudioLocatorID: activeAudioLocatorID
+                            ) { activeID in
+                                jumpToPlayingBlock(activeID, proxy: proxy)
                             }
                             AudioMiniPlayerView(controller: store.audioPlayer) {
                                 store.audioPlayer.isExpandedPlayerPresented = true
@@ -525,6 +561,13 @@ public struct ArticleReaderView: View {
                 }
                 .padding(.bottom, 10)
             }
+    }
+
+    private func applyReaderLifecycleModifiers<Content: View>(
+        to content: Content,
+        proxy: ScrollViewProxy
+    ) -> some View {
+        content
             .readerNativeFindHost(controller: findController)
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: readerArticleTaskKey) {
@@ -537,6 +580,7 @@ public struct ArticleReaderView: View {
             .onAppear {
                 depthLease.acquire(store: store)
                 refreshAuthorIdentityState()
+                prefetchUpcomingArticleImages()
                 findController.preferredStartLocatorProvider = {
                     scrollMetrics.centeredLocatorID ?? scrollMetrics.firstVisibleLocatorID ?? scrollMetrics.activeLocatorID
                 }
@@ -548,16 +592,21 @@ public struct ArticleReaderView: View {
                     if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
                         applyInitialTranslationMode()
                     }
-                    if store.pendingJumpLocatorID == nil,
-                       let savedLocator = liveItem.progressLocatorID,
-                       let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
-                       savedIdx >= 4 {
-                        scrollMetrics.activeLocatorID = savedLocator
-                        scrollMetrics.firstVisibleLocatorID = savedLocator
-                        scrollMetrics.scrollOffsetY = 64
-                        proxy.scrollTo(savedLocator, anchor: .center)
+                    if store.pendingJumpLocatorID == nil {
+                        if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
+                            scrollMetrics.activeLocatorID = activeID
+                            proxy.scrollTo(activeID, anchor: .center)
+                        } else if let savedLocator = liveItem.progressLocatorID,
+                                  let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
+                                  savedIdx >= 4 {
+                            scrollMetrics.activeLocatorID = savedLocator
+                            scrollMetrics.firstVisibleLocatorID = savedLocator
+                            scrollMetrics.scrollOffsetY = 64
+                            proxy.scrollTo(savedLocator, anchor: .center)
+                        }
                     }
                 }
+                syncAudioFollowOverlayState()
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
                     jumpAndFlash(locatorID: pending, proxy: proxy)
@@ -574,6 +623,7 @@ public struct ArticleReaderView: View {
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
+                    imagePrefetchCoordinator.reset()
                     findController.requestDismissFindNavigator()
                     if activeFullScreenMedia == nil { activeSheet = nil }
                 }
@@ -586,10 +636,11 @@ public struct ArticleReaderView: View {
                 previewItem = nil; completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
-                scrollMetrics.resetForNewArticle(); bottomPillState.reset()
+                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
-                refreshAuthorIdentityState()
+                refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
             }
+            .onChange(of: displayBlocks.count) { _, _ in prefetchUpcomingArticleImages() }
             .onChange(of: store.audioPlayer.isExpandedPlayerPresented) { _, isPresented in
                 if isPresented {
                     if case .audioPlayer = activeSheet {} else { activeSheet = .audioPlayer }
@@ -609,7 +660,7 @@ public struct ArticleReaderView: View {
                 } else {
                     Task { await requestLiveTranslationsIfNeeded() }
                 }
-                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
                 }
                 preserveReadingAnchor(proxy: proxy)
@@ -634,7 +685,7 @@ public struct ArticleReaderView: View {
                         )
                     }
                 }
-                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
                 }
                 preserveReadingAnchor(proxy: proxy)
@@ -642,16 +693,27 @@ public struct ArticleReaderView: View {
             .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy) }
             .onChange(of: isAudioActiveOnThisArticle) { _, isActive in
                 if isActive { followsAudioPlayback = true }
+                syncAudioFollowOverlayState()
             }
-            .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
+            .onChange(of: followsAudioPlayback) { _, _ in syncAudioFollowOverlayState() }
+            .onChange(of: store.audioPlayer.activeLocatorID) { _, _ in
+                syncAudioFollowOverlayState()
                 guard followsAudioPlayback, !findController.isNavigatorVisible,
-                      let newAudioLocator, isAudioActiveOnThisArticle,
-                      scrollMetrics.blockFrames[newAudioLocator] == nil else { return }
+                      let resolvedAudioLocator = activeAudioLocatorID,
+                      !scrollMetrics.visibleLocatorIDs.contains(resolvedAudioLocator) else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
-                    proxy.scrollTo(newAudioLocator, anchor: .top)
+                    proxy.scrollTo(resolvedAudioLocator, anchor: .top)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
+    }
+
+    private func applyReaderPresentationModifiers<Content: View>(
+        to content: Content,
+        proxy: ScrollViewProxy,
+        isAwaitingExtraction: Bool
+    ) -> some View {
+        content
             .toolbar {
                 if !isAwaitingExtraction && canRunFullArticleFeatures {
                     ToolbarItem(placement: .topBarTrailing) {
@@ -677,100 +739,33 @@ public struct ArticleReaderView: View {
                 }
             }
             .navigationDestination(isPresented: $isShowingAuthorDetail) {
-                AuthorDetailView(
-                    authorName: resolvedAuthorDisplayName, sourceDomain: liveItem.effectivePublisherDomain,
-                    sourceArticleURL: liveItem.canonicalURL, authorID: resolvedAuthorID,
-                    authorAvatarURL: resolvedAuthorAvatarURL?.absoluteString, store: store,
-                    onAvatarResolved: { resolvedURL in
-                        if cachedAuthorAvatarURL != resolvedURL {
-                            cachedAuthorAvatarURL = resolvedURL
-                            authorAvatarRefreshToken += 1
-                        }
-                        openTracker.recordAvatarResolution(hasAvatarURL: true, isCached: false, isPersonalSite: cachedAuthorProfile?.isPersonalSite == true, isOffline: store.isOfflineMode)
-                        refreshAuthorIdentityState()
-                    }
-                )
+                readerAuthorDetailDestination()
             }
             .navigationDestination(item: $pushedReaderArticle) { article in
                 ArticleReaderView(item: article, store: store)
             }
-            .sheet(item: $activeSheet, onDismiss: {
-                if store.audioPlayer.isExpandedPlayerPresented { store.audioPlayer.isExpandedPlayerPresented = false }
-            }) { sheet in
-                switch sheet {
-                case .folio(let selectedBlock, let selectedQuote, let initialPrompt):
-                    let effectiveFolioBlock = selectedBlock.map { block in
-                        (selectedQuote?.isEmpty == false)
-                            ? ContentBlock(locatorID: block.locatorID, position: block.position, blockType: block.blockType, plainText: selectedQuote!, mediaRef: block.mediaRef)
-                            : block
-                    }
-                    FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
-                case .audioPlayer:
-                    audioPlayerSheet(in: proxy)
-                case .notebook:
-                    ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
-                case .similar:
-                    SimilarArticlesSheet(
-                        seedTitle: liveItem.title, seedURL: liveItem.canonicalURL, candidates: similarCandidates, store: store,
-                        onOpen: { card in activeSheet = nil; pushedReaderArticle = store.makePreviewItem(from: card) }
-                    )
-                    .presentationDetents([.medium, .large])
-                    .presentationDragIndicator(.visible)
-                case .editTags:
-                    AddTagsSheetView(itemTitle: liveItem.title, existingTags: liveItem.tags, suggestedTags: store.allTags, onSave: { store.setTags($0, for: liveItem.id) })
-                case .appearance:
-                    AppearanceSheetView(
-                        settings: $store.appearance,
-                        includesChineseScript: detectedArticleLanguage.hasPrefix("zh") || (languageMode != .original && targetLanguage == .zhHans),
-                        onActivateSearch: {
-                            activeSheet = nil
-                            Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }
-                        }
-                    )
-                case .annotationEditor(let block, let anchor, let selectedQuote):
-                    let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
-                    let activeText = selectedQuote.flatMap { $0.isEmpty ? nil : $0 }
-                        ?? existingAnnotation.flatMap { $0.quotedText.isEmpty ? nil : $0.quotedText }
-                        ?? activeDisplayText(for: block)
-                    let effectiveLanguage = anchor?.viewLanguage ?? (languageMode == .original ? detectedArticleLanguage : targetLanguage.rawValue)
-                    let effectiveTrack = anchor?.track ?? (languageMode == .fullTranslation ? .translation : .original)
-                    let effectiveVersion = anchor?.contentVersion ?? ArticleDocumentProjectionCache.shared.contentVersion(for: liveItem.articleID)
-                    BlockAnnotationEditorSheet(
-                        item: liveItem, block: block, quotedText: activeText, existing: existingAnnotation, viewLanguage: effectiveLanguage,
-                        onSave: { color, note in
-                            let targetItem = ensurePersistedLibraryItem()
-                            if let existing = existingAnnotation, existing.itemID == targetItem.id {
-                                store.updateAnnotationNote(id: existing.id, noteBody: note); store.updateAnnotationColor(id: existing.id, color: color)
-                            } else {
-                                _ = store.upsertAnnotation(item: targetItem, locatorID: block.locatorID, quotedText: activeText, noteBody: note, color: color, viewLanguage: effectiveLanguage, utf16Start: anchor?.utf16Start, utf16Length: anchor?.utf16Length, prefixContext: anchor?.prefixContext, suffixContext: anchor?.suffixContext, track: effectiveTrack, contentVersion: effectiveVersion)
-                            }
-                        },
-                        onDelete: { if let existing = existingAnnotation { removeHighlightWithUndo(existing) } }
-                    )
-                case .safari(let url):
-                    SafariFallbackView(url: url).ignoresSafeArea()
-                }
+            .sheet(item: $activeSheet, onDismiss: handleReaderSheetDismiss) { sheet in
+                readerSheetContent(for: sheet, proxy: proxy)
             }
-            .fullScreenCover(item: $activeFullScreenMedia) { ReaderFullScreenMediaView(media: $0) }
-        }
-        .environment(\.colorScheme, effectiveThemeColorScheme)
-        .preferredColorScheme(theme.preferredColorScheme)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbarVisibility(.hidden, for: .tabBar)
-        .confirmationDialog("Delete article?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
-            Button("Delete Article", role: .destructive) { deleteCurrentArticle() }
-            Button("Cancel", role: .cancel) {}
-        } message: { Text("This permanently removes the article from your library.") }
+            .environment(\.readerMediaZoomNamespace, mediaZoomNamespace)
+            .fullScreenCover(item: $activeFullScreenMedia) { media in
+                readerFullScreenMediaContent(for: media)
+            }
     }
 
-    // MARK: - Top-Right Liquid Glass Toolbar Group (▷ | 🌐 | 🔖 | •••)
+    // MARK: - Top-Right Liquid Glass Toolbar Group (A文 | 🔊 | 🔖 | •••)
 
     @ViewBuilder
     private var readerPlayButton: some View {
-        let isPlayingThisArticle = store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying
-        Button {
-            if store.audioPlayer.activeItem?.id == liveItem.id {
+        let isActiveOnArticle = isAudioActiveOnThisArticle
+        let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: liveItem)
+        ReaderListenToolbarButton(
+            isPlaying: isActiveOnArticle && store.audioPlayer.isPlaying,
+            isBuffering: isActiveOnArticle && store.audioPlayer.isBuffering,
+            isSessionActiveOnArticle: isActiveOnArticle,
+            isDarkSurface: isOverDarkMasthead || effectiveThemeColorScheme == .dark
+        ) {
+            if isActiveOnArticle {
                 store.audioPlayer.togglePlayPause()
             } else {
                 let startLocator = liveItem.progressRatio >= 0.95
@@ -778,11 +773,7 @@ public struct ArticleReaderView: View {
                     : (scrollMetrics.activeLocatorID ?? scrollMetrics.centeredLocatorID)
                 startAudio(startingAt: startLocator, expandPlayer: false)
             }
-        } label: {
-            Image(systemName: isPlayingThisArticle ? "pause" : "play")
-                .font(.subheadline.weight(.medium))
         }
-        .accessibilityLabel(isPlayingThisArticle ? "Pause audio" : "Listen to article")
     }
 
     private var isActivelyTranslatingThisArticle: Bool {
@@ -867,12 +858,13 @@ public struct ArticleReaderView: View {
             let saved = withAnimation(.snappy(duration: 0.2)) {
                 let item = store.savePreviewItemToQueue(liveItem, suppressBanner: true)
                 previewItem = item
+                if matchesAudioArticle(store.audioPlayer.activeItem) { store.audioPlayer.activeItem = item }
                 return item
             }
             showToast(
                 icon: "bookmark.fill",
-                message: "Saved to Queue",
-                undoActionTitle: "Undo",
+                message: String(localized: "Saved to Queue"),
+                undoActionTitle: String(localized: "Undo"),
                 undoKind: wasAlreadyInLibrary ? .restoreState : .removeSavedItem(saved.id)
             )
         } label: {
@@ -897,7 +889,7 @@ public struct ArticleReaderView: View {
                 let targetItem = ensurePersistedLibraryItem()
                 let willFavorite = !targetItem.isFavorite
                 store.toggleFavorite(targetItem.id)
-                showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? "Favorited" : "Removed from Favorites")
+                showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? String(localized: "Favorited") : String(localized: "Removed from Favorites"))
             },
             onEditTags: { activeSheet = .editTags },
             onToggleArchive: { archiveCurrentArticle() },
@@ -918,20 +910,20 @@ public struct ArticleReaderView: View {
     // MARK: - Article Header & Hero Editorial Artwork (Figma `03A_reader_top`)
 
     private var resolvedAuthorProfile: AuthorEntityProfile? { cachedAuthorProfile }
-    private var resolvedAuthorID: String? { liveItem.authorID ?? cachedAuthorProfile?.authorID }
-    private var resolvedAuthorAvatarURL: URL? {
+    var resolvedAuthorID: String? { liveItem.authorID ?? cachedAuthorProfile?.authorID }
+    var resolvedAuthorAvatarURL: URL? {
         _ = authorAvatarRefreshToken
         return cachedAuthorAvatarURL
             ?? liveItem.authorAvatarURL.flatMap(URL.init(string:))
             ?? cachedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
     }
-    private var resolvedAuthorDisplayName: String {
+    var resolvedAuthorDisplayName: String {
         let raw = liveItem.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
         let domain = liveItem.effectivePublisherDomain
         if let profile = cachedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(domain) == .orderedSame { return profile.displayName }
         return raw.isEmpty ? liveItem.effectivePublisherDisplayName : raw
     }
-    private func refreshAuthorIdentityState() {
+    func refreshAuthorIdentityState() {
         let current = liveItem
         let effectiveDomain = current.effectivePublisherDomain
         let nextProfile = AuthorDirectory.profile(forAuthorID: current.authorID, authorName: current.effectiveBylineDisplay, domain: effectiveDomain)
@@ -959,7 +951,7 @@ public struct ArticleReaderView: View {
             authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile,
             authorID: resolvedAuthorID, preResolvedAvatarURL: resolvedAuthorAvatarURL,
             formattedPublishDate: formattedPublishDate,
-            showReadingTime: !isPaywallHandoff,
+            showReadingTime: !isPaywallHandoff && liveItem.shouldDisplayReadingTime,
             isSummaryExpanded: isSummaryExpanded,
             isTranslating: isActivelyTranslatingThisArticle,
             isLoading: isLoading,
@@ -997,13 +989,13 @@ public struct ArticleReaderView: View {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            showToast(icon: "exclamationmark.triangle", message: "Original link unavailable")
+            showToast(icon: "exclamationmark.triangle", message: String(localized: "Original link unavailable"))
             return
         }
         activeSheet = .safari(url)
     }
 
-    private func ensurePersistedLibraryItem() -> LibraryItemViewModel {
+    func ensurePersistedLibraryItem() -> LibraryItemViewModel {
         if store.items.contains(where: { $0.id == liveItem.id }) { return liveItem }
         let previousID = liveItem.id
         let saved = store.savePreviewItemToQueue(liveItem, suppressBanner: true)
@@ -1018,8 +1010,8 @@ public struct ArticleReaderView: View {
         store.moveItem(targetItem.id, to: targetState)
         showToast(
             icon: "archivebox.fill",
-            message: targetState == .archive ? "Archived" : "Moved to Queue",
-            undoActionTitle: "Undo",
+            message: targetState == .archive ? String(localized: "Archived") : String(localized: "Moved to Queue"),
+            undoActionTitle: String(localized: "Undo"),
             undoKind: .restoreState
         )
     }
@@ -1057,7 +1049,7 @@ public struct ArticleReaderView: View {
         )
     }
 
-    private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
+    func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
         let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
@@ -1067,9 +1059,9 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private func removeHighlightWithUndo(_ annotation: ReaderAnnotation) {
+    func removeHighlightWithUndo(_ annotation: ReaderAnnotation) {
         store.deleteAnnotation(id: annotation.id)
-        showToast(icon: "trash", message: "Highlight removed", undoActionTitle: "Undo", undoKind: .restoreAnnotation(annotation))
+        showToast(icon: "trash", message: String(localized: "Highlight removed"), undoActionTitle: String(localized: "Undo"), undoKind: .restoreAnnotation(annotation))
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
@@ -1138,6 +1130,7 @@ public struct ArticleReaderView: View {
         if startedWithPlaceholder {
             scrollMetrics.resetForNewArticle(); centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
         }
+        syncAudioFollowOverlayState(blocks: resolvedBlocks)
         if !resolvedBlocks.isEmpty { applyInitialTranslationMode() }
         await openTracker.completeAfterExtraction(item: updatedItem, blocks: resolvedBlocks, hasPlaceholderOnly: hasPlaceholderOnlyBlocks, isOffline: store.isOfflineMode)
         if languageMode == .bilingual || languageMode == .fullTranslation { await requestLiveTranslationsIfNeeded() }
@@ -1147,33 +1140,6 @@ public struct ArticleReaderView: View {
         guard !isExtractingContent else { return }
         completedExtractionTaskKey = nil
         Task { @MainActor in await runContentExtraction(taskKey: readerArticleTaskKey, forceResetAnchors: true) }
-    }
-
-    private func handleHeadphoneHighlightNotification(_ notification: Notification) {
-        guard store.audioPlayer.activeItem?.id == liveItem.id,
-              let locatorID = (notification.userInfo?["locatorID"] as? String) ?? store.audioPlayer.activeLocatorID else { return }
-        if notification.userInfo?["alreadySaved"] as? Bool == true {
-            showToast(icon: "highlighter", message: "Highlighted spoken passage")
-            return
-        }
-        guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
-        let track: HighlightTrack = languageMode == .fullTranslation ? .translation : .original
-        let trackText = track == .translation
-            ? (LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage))
-            : block.plainText
-        let quote = trackText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !quote.isEmpty else { return }
-        let targetItem = ensurePersistedLibraryItem()
-        let existing = store.annotation(for: targetItem.id, locatorID: block.locatorID)
-        let anchor = HighlightAnchorResolver.makeAnchor(
-            locatorID: block.locatorID, in: trackText, selectedUTF16Range: UTF16TextRange(location: 0, length: trackText.utf16.count),
-            track: track, viewLanguage: track == .translation ? targetLanguage.rawValue : detectedArticleLanguage,
-            contentVersion: ArticleDocumentProjectionCache.shared.contentVersion(for: targetItem.articleID)
-        )
-        if let anchor {
-            _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: existing?.noteBody ?? "", color: existing?.color ?? .yellow, presentationStyle: existing?.presentationStyle ?? .highlight)
-        }
-        showToast(icon: "highlighter", message: "Highlighted spoken passage")
     }
 
     private func flushPendingReadingProgress(force: Bool = false) {

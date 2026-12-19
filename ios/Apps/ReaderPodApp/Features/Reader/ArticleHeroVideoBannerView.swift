@@ -70,12 +70,12 @@ public struct ArticleHeroVideoDescriptor: Sendable, Equatable, Identifiable {
     public var badgeLabel: String {
         if let durationSeconds, durationSeconds > 0 {
             if durationSeconds < 60 {
-                return "\(durationSeconds)s · Video"
+                return String(localized: "\(durationSeconds)s · Video")
             }
             let minutes = max(1, Int((Double(durationSeconds) / 60.0).rounded()))
-            return "\(minutes) min · Video"
+            return String(localized: "\(minutes) min · Video")
         }
-        return "Watch Video"
+        return String(localized: "Watch Video")
     }
 
     /// Client-side recognition for editorial video article URLs (Aeon Videos, Psyche Films, TED, Vimeo, etc.).
@@ -214,6 +214,7 @@ struct ArticleHeroVideoBannerView: View {
         if let posterURL = video.posterURL {
             CachedRemoteImage(
                 url: posterURL,
+                refererURL: ImageRefererPolicy.originReferer(forArticleURL: video.canonicalURL),
                 content: { image in
                     image
                         .resizable()
@@ -277,7 +278,9 @@ struct ArticleHeroVideoBannerView: View {
             .foregroundStyle(.white)
             .offset(x: 2)
             .frame(width: 60, height: 60)
-            .readerPodGlassCircle(interactive: true)
+            // Decorative badge inside the banner-wide Button label: glass must stay non-interactive (Rule 70).
+            .readerPodGlassCircle(interactive: false)
+            .contentShape(Circle())
             .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 4)
     }
 
@@ -352,8 +355,13 @@ struct DirectVideoPlayerSheet: View {
     var body: some View {
         ZStack {
             if let player {
+                #if canImport(UIKit)
+                NativeAVPlayerViewController(player: player, allowsPictureInPicture: true)
+                    .ignoresSafeArea(edges: .bottom)
+                #else
                 VideoPlayer(player: player)
                     .ignoresSafeArea(edges: .bottom)
+                #endif
             } else {
                 ProgressView()
                     .tint(.white)
@@ -372,10 +380,9 @@ struct DirectVideoPlayerSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .readerPodGlassCapsule(prominent: false, interactive: true)
                             .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.readerPodGlassCapsule)
                     .accessibilityIdentifier("reader.videoPlayer.openInSafari")
                 }
 
@@ -388,10 +395,9 @@ struct DirectVideoPlayerSheet: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close video player")
                 .accessibilityIdentifier("reader.videoPlayer.close")
             }
@@ -401,6 +407,7 @@ struct DirectVideoPlayerSheet: View {
         }
         .background {
             Color.black.ignoresSafeArea()
+                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -459,18 +466,11 @@ struct EmbeddedVideoPlayerSheet: View {
             }
 
             if let loadErrorMessage {
-                VStack(spacing: 16) {
-                    Image(systemName: "video.slash")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text("Unable to load embedded video")
-                        .font(.headline)
-                        .foregroundStyle(.white)
+                ContentUnavailableView {
+                    Label("Unable to load embedded video", systemImage: "video.slash")
+                } description: {
                     Text(loadErrorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                } actions: {
                     HStack(spacing: 12) {
                         Button {
                             self.loadErrorMessage = nil
@@ -488,22 +488,19 @@ struct EmbeddedVideoPlayerSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("reader.videoPlayer.retry")
 
-                        let targetURL = canonicalURL ?? embedURL
                         Button {
-                            openInSafari(targetURL)
+                            openInSafari(canonicalURL ?? embedURL)
                         } label: {
                             Label("Open in Safari", systemImage: "safari")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 18)
                                 .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: false, interactive: true)
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.readerPodGlassCapsule)
                     }
                 }
-                .padding(24)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -517,10 +514,9 @@ struct EmbeddedVideoPlayerSheet: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
-                        .readerPodGlassCapsule(prominent: false, interactive: true)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCapsule)
                 .accessibilityIdentifier("reader.videoPlayer.openInSafari")
 
                 Spacer(minLength: 8)
@@ -532,10 +528,9 @@ struct EmbeddedVideoPlayerSheet: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close video player")
                 .accessibilityIdentifier("reader.videoPlayer.close")
             }
@@ -545,6 +540,7 @@ struct EmbeddedVideoPlayerSheet: View {
         }
         .background {
             Color.black.ignoresSafeArea()
+                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
     }
@@ -682,14 +678,14 @@ private struct EmbeddedVideoWebView: UIViewRepresentable {
             if error.domain == NSURLErrorDomain {
                 switch error.code {
                 case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorDataNotAllowed:
-                    return "You appear to be offline. Check your connection and try again."
+                    return String(localized: "You appear to be offline. Check your connection and try again.")
                 case NSURLErrorTimedOut:
-                    return "The video took too long to load. Try again or open it in Safari."
+                    return String(localized: "The video took too long to load. Try again or open it in Safari.")
                 default:
                     break
                 }
             }
-            return "This video couldn't be played here right now. Try again or open it in Safari."
+            return String(localized: "This video couldn't be played here right now. Try again or open it in Safari.")
         }
     }
 }

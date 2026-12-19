@@ -1,5 +1,13 @@
 import { getContainer } from "@cloudflare/containers";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import { fetchRawRssHubRoute } from "../workers/feed-fetch";
+import type { RssHubContainerNamespace } from "../workers/rsshub-container";
+import {
+  RSSHUB_RAW_R2_CACHE_PREFIX,
+  isRssHubUrl,
+  parseSafeRssHubUrl,
+  sha256Hex,
+} from "../workers/rsshub-route";
 
 export const RSS_POLL_QUEUE_NAME = "readerpod-rss-poll";
 export const IMPORT_JOBS_QUEUE_NAME = "readerpod-import-jobs";
@@ -18,9 +26,18 @@ export interface IngestionEnv {
   INGESTION_DLQ: Queue<DeadLetterMessage>;
   RSS_INGESTION_WORKFLOW: Workflow<RssIngestionParams>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  RSSHUB_CONTAINER?: RssHubContainerNamespace;
+  RSSHUB_BASE_URL?: string;
+  RSSHUB_KEEP_WARM?: boolean;
   BACKEND_ORIGIN?: string;
   INTERNAL_WORKER_SECRET?: string;
   WORKER_SHARED_SECRET?: string;
+}
+
+export { RSSHUB_RAW_R2_CACHE_PREFIX };
+
+export async function buildRssHubRawCacheKey(canonicalRssHubUrl: string): Promise<string> {
+  return `${RSSHUB_RAW_R2_CACHE_PREFIX}${await sha256Hex(canonicalRssHubUrl.toLowerCase())}.xml`;
 }
 
 export interface RssPollQueueMessage {
@@ -432,6 +449,57 @@ export class RssIngestionWorkflow extends WorkflowEntrypoint<IngestionEnv, RssIn
             timeout: DJANGO_CONTAINER_STEP_TIMEOUT,
           },
           async (): Promise<PollFeedOutcome> => {
+            if (isRssHubUrl(feed.canonical_feed_url)) {
+              const parsedRoute = parseSafeRssHubUrl(feed.canonical_feed_url);
+              if (!parsedRoute) {
+                throw new NonRetryableIngestionError(
+                  `Invalid rsshub:// due feed URL: ${feed.canonical_feed_url}`,
+                  422
+                );
+              }
+              const rawResult = await fetchRawRssHubRoute(parsedRoute, {
+                CONTENT_BUCKET: this.env.CONTENT_BUCKET,
+                RSSHUB_CONTAINER: this.env.RSSHUB_CONTAINER,
+                RSSHUB_BASE_URL: this.env.RSSHUB_BASE_URL,
+                RSSHUB_KEEP_WARM: this.env.RSSHUB_KEEP_WARM,
+              });
+              if (!rawResult.ok) {
+                if (rawResult.status === 429 || rawResult.status >= 500) {
+                  throw new RetryableIngestionError(rawResult.message, rawResult.status);
+                }
+                throw new NonRetryableIngestionError(rawResult.message, rawResult.status);
+              }
+
+              // Persist raw XML in R2 under the deterministic key so Django `poll_feed_source`
+              // can read it without requiring any schema/internal_api change, while also keeping
+              // the internal poll request payload 100% compatible with existing Django schemas.
+              if (this.env.CONTENT_BUCKET) {
+                const rawKey = await buildRssHubRawCacheKey(parsedRoute.canonicalUrl);
+                await this.env.CONTENT_BUCKET.put(rawKey, rawResult.body, {
+                  httpMetadata: { contentType: rawResult.contentType || "application/xml; charset=utf-8" },
+                  customMetadata: {
+                    canonical_feed_url: parsedRoute.canonicalUrl,
+                    fetched_at: new Date().toISOString(),
+                    ...(rawResult.etag ? { etag: rawResult.etag } : {}),
+                    ...(rawResult.lastModified ? { last_modified: rawResult.lastModified } : {}),
+                  },
+                });
+              }
+
+              return postBackendJson<PollFeedOutcome>(
+                this.env,
+                `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,
+                {
+                  feed_id: feed.id,
+                  canonical_feed_url: feed.canonical_feed_url,
+                  etag: rawResult.etag ?? feed.etag,
+                  last_modified: rawResult.lastModified ?? feed.last_modified,
+                  triggered_at: params.triggeredAt,
+                },
+                feedIdempotencyKey
+              );
+            }
+
             return postBackendJson<PollFeedOutcome>(
               this.env,
               `/v1/internal/feeds/${encodeURIComponent(feed.id)}/poll`,

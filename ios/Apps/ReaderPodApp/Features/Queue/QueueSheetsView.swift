@@ -19,7 +19,7 @@ struct QueueTagsSheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            tagChip(title: "No tags", isSelected: noTagsOnly) {
+                            tagChip(title: String(localized: "No tags"), isSelected: noTagsOnly) {
                                 noTagsOnly.toggle()
                                 if noTagsOnly {
                                     selectedTag = nil
@@ -146,11 +146,11 @@ struct ImportLibrarySheet: View {
                         let summary = try await store.importSelectedFile(at: url)
                         guard !Task.isCancelled else { return }
                         if summary.totalAdded == 0 {
-                            importAlertTitle = "Nothing Imported"
-                            importAlertMessage = "No new articles, highlights, or feeds were found in this file."
+                            importAlertTitle = String(localized: "Nothing Imported")
+                            importAlertMessage = String(localized: "No new articles, highlights, or feeds were found in this file.")
                             canChooseAnotherFileInAlert = true
                         } else {
-                            importAlertTitle = "Import Complete"
+                            importAlertTitle = String(localized: "Import Complete")
                             importAlertMessage = Self.formattedImportSummary(summary)
                             canChooseAnotherFileInAlert = false
                         }
@@ -159,14 +159,14 @@ struct ImportLibrarySheet: View {
                         return
                     } catch {
                         guard !Task.isCancelled else { return }
-                        importAlertTitle = "Couldn't Import File"
+                        importAlertTitle = String(localized: "Couldn't Import File")
                         importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                         canChooseAnotherFileInAlert = true
                         isPresentingImportAlert = true
                     }
                 }
             case .failure(let error):
-                importAlertTitle = "Couldn't Open File"
+                importAlertTitle = String(localized: "Couldn't Open File")
                 importAlertMessage = Self.friendlyImportErrorMessage(for: error)
                 canChooseAnotherFileInAlert = true
                 isPresentingImportAlert = true
@@ -192,22 +192,23 @@ struct ImportLibrarySheet: View {
 
     private static func formattedImportSummary(_ summary: FileImportSummary) -> String {
         if summary.feedsAdded > 0 && summary.itemsAdded == 0 && summary.highlightsAdded == 0 {
-            return "Subscribed to \(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")."
+            return String(localized: "Subscribed to \(summary.feedsAdded) feeds.")
         }
         var parts: [String] = []
         if summary.itemsAdded > 0 {
-            parts.append("\(summary.itemsAdded) \(summary.itemsAdded == 1 ? "item" : "items")")
+            parts.append(String(localized: "\(summary.itemsAdded) items"))
         }
         if summary.highlightsAdded > 0 {
-            parts.append("\(summary.highlightsAdded) \(summary.highlightsAdded == 1 ? "highlight" : "highlights")")
+            parts.append(String(localized: "\(summary.highlightsAdded) highlights"))
         }
         if summary.feedsAdded > 0 {
-            parts.append("\(summary.feedsAdded) \(summary.feedsAdded == 1 ? "feed" : "feeds")")
+            parts.append(String(localized: "\(summary.feedsAdded) feeds"))
         }
         guard !parts.isEmpty else {
-            return "No new articles, highlights, or feeds were found in this file."
+            return String(localized: "No new articles, highlights, or feeds were found in this file.")
         }
-        return "Imported \(parts.joined(separator: ", ")) into your library."
+        let summaryList = parts.formatted(.list(type: .and))
+        return String(localized: "Imported \(summaryList) into your library.")
     }
 
     private static func friendlyImportErrorMessage(for error: Error) -> String {
@@ -216,15 +217,15 @@ struct ImportLibrarySheet: View {
         }
         let lower = error.localizedDescription.lowercased()
         if lower.contains("drm") || lower.contains("encrypted") {
-            return "This book is DRM-protected and can't be imported into ReaderPod."
+            return String(localized: "This book is DRM-protected and can't be imported into ReaderPod.")
         }
         if lower.contains("permission") || lower.contains("access") || lower.contains("denied") {
-            return "ReaderPod couldn't access that file. Try copying it to Files and importing again."
+            return String(localized: "ReaderPod couldn't access that file. Try copying it to Files and importing again.")
         }
         if lower.contains("empty") || lower.contains("no readable") || lower.contains("unsupported") {
-            return "This file format isn't supported or doesn't contain readable articles."
+            return String(localized: "This file format isn't supported or doesn't contain readable articles.")
         }
-        return "We couldn't read that file. Make sure it's a valid CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown export and try again."
+        return String(localized: "We couldn't read that file. Make sure it's a valid CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown export and try again.")
     }
 
     private var importButtonsRow: some View {
@@ -242,9 +243,9 @@ struct ImportLibrarySheet: View {
         .buttonStyle(.plain)
     }
 
-    private func stepRow(_ number: Int, _ text: String) -> some View {
+    private func stepRow(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(spacing: 12) {
-            Text("\(number)")
+            Text(verbatim: "\(number)")
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.secondary)
                 .frame(width: 24, height: 24)
@@ -256,126 +257,75 @@ struct ImportLibrarySheet: View {
     }
 }
 
-// MARK: - Set Up Link Saving Modal (Figma 30:2044)
-
-struct SetUpLinkSavingSheet: View {
-    let onCompleted: () -> Void
-    @Environment(\.colorScheme) private var colorScheme
+/// Incoming URLs are entered here, never sent to an outgoing share sheet.
+struct QueueSaveLinkForm: View {
+    let onSave: (String) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var invalid = false
+    @FocusState private var isEditing: Bool
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(spacing: 20) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("Apps")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        ForEach(["AirDrop", "Messages", "ReaderPod"], id: \.self) { app in
-                            HStack(spacing: 10) {
-                                sharePreviewIcon(for: app)
-                                Text(app)
-                                    .font(.subheadline.weight(app == "ReaderPod" ? .semibold : .regular))
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if app == "ReaderPod" {
-                                    Image(systemName: "plus.circle.fill")
-                                        .foregroundStyle(.green)
-                                }
+            Form {
+                Section {
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        TextField("", text: $input)
+                            .foregroundStyle(Color(uiColor: .label))
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("Web address")
+                            .accessibilityIdentifier("queue.saveLink.url")
+                            .focused($isEditing)
+                            .submitLabel(.done)
+                            .onSubmit(save)
+                            .onChange(of: input) { _, _ in invalid = false }
+
+                        PasteButton(payloadType: URL.self) { urls in
+                            if let pasted = urls.first {
+                                input = pasted.absoluteString
+                                invalid = false
                             }
                         }
+                        .labelStyle(.iconOnly)
+                        .buttonBorderShape(.capsule)
+                        .accessibilityIdentifier("queue.saveLink.paste")
                     }
-                    .padding(18)
-                    .frame(width: 220)
-                    .background(
-                        colorScheme == .dark ? Color(.secondarySystemGroupedBackground) : Color(.systemBackground),
-                        in: RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 20, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-                    .shadow(color: .black.opacity(colorScheme == .dark ? 0.25 : 0.08), radius: 14, y: 6)
-                    .padding(.vertical, 8)
-
-                    VStack(alignment: .leading, spacing: 12) {
-                        stepItem(1, "Open the share menu")
-                        stepItem(2, "Scroll to the right and tap \"More\"")
-                        stepItem(3, "Tap edit, find \"ReaderPod\", tap the + icon")
+                } header: {
+                    Text("Web address")
+                        .font(.headline)
+                        .foregroundStyle(Color(uiColor: .label))
+                        .textCase(nil)
+                } footer: {
+                    if invalid {
+                        Text("Enter a valid web address.")
+                            .foregroundStyle(.primary)
+                            .accessibilityIdentifier("queue.saveLink.error")
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    setupBottomActionsRow
-                        .padding(.top, 10)
                 }
-                .padding(24)
             }
-            .background(ReaderPodPalette.surfaceBackground(for: colorScheme).ignoresSafeArea())
-            .navigationTitle("Set Up Link Saving")
+            .navigationTitle("Save a link")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier("queue.saveLink.cancel")
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        onCompleted()
-                    }
+                    Button("Save", action: save)
+                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("queue.saveLink.submit")
                 }
             }
+            .onAppear { isEditing = true }
         }
+        .presentationDetents([.large])
     }
 
-    @ViewBuilder
-    private var setupBottomActionsRow: some View {
-        if let sampleShareURL = URL(string: "https://paulgraham.com/read.html") {
-            ShareLink(item: sampleShareURL) {
-                Label("Open Share Menu", systemImage: "square.and.arrow.up")
-                    .font(.headline)
-                    .foregroundStyle(Color(uiColor: .systemBackground))
-                    .frame(maxWidth: .infinity)
-                    .frame(minHeight: 50)
-                    .background(Color.primary, in: Capsule())
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    @ViewBuilder
-    private func sharePreviewIcon(for app: String) -> some View {
-        switch app {
-        case "ReaderPod":
-            Image("BrandAppIcon")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        case "Messages":
-            Image("BrandMessages")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 24, height: 24)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-        default:
-            ZStack {
-                Circle()
-                    .fill(Color(red: 0.0, green: 0.48, blue: 1.0))
-                    .frame(width: 24, height: 24)
-                Image(systemName: "dot.radiowaves.left.and.right")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-        }
-    }
-
-    private func stepItem(_ number: Int, _ text: String) -> some View {
-        HStack(spacing: 12) {
-            Text("\(number)")
-                .font(.caption.weight(.bold))
-                .foregroundStyle(.secondary)
-                .frame(width: 24, height: 24)
-                .background(Color.primary.opacity(0.08), in: Circle())
-            Text(text)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-        }
+    private func save() {
+        if onSave(input) { dismiss() } else { invalid = true }
     }
 }
 

@@ -27,23 +27,23 @@ public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .topPicks: return "Top Stories"
-        case .forYou: return "For You"
-        case .becauseYouRead: return "Because You Read"
-        case .trending: return "Trending"
-        case .favoriteAuthors: return "Favorite Authors"
-        case .timelessClassics: return "Timeless Classics"
+        case .topPicks: return String(localized: "Top Stories")
+        case .forYou: return String(localized: "For You")
+        case .becauseYouRead: return String(localized: "Because You Read")
+        case .trending: return String(localized: "Trending")
+        case .favoriteAuthors: return String(localized: "Favorite Authors")
+        case .timelessClassics: return String(localized: "Timeless Classics")
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .topPicks: return "Curated long-form essays from our editors"
-        case .forYou: return "Matched to your reading topics and saved authors"
-        case .becauseYouRead: return "Connected to articles you recently read"
-        case .trending: return "External hotlists and verified reader activity"
-        case .favoriteAuthors: return "Recent essays from writers you follow"
-        case .timelessClassics: return "Enduring essays worth revisiting"
+        case .topPicks: return String(localized: "Curated long-form essays from our editors")
+        case .forYou: return String(localized: "Matched to your reading topics and saved authors")
+        case .becauseYouRead: return String(localized: "Connected to articles you recently read")
+        case .trending: return String(localized: "External hotlists and verified reader activity")
+        case .favoriteAuthors: return String(localized: "Recent essays from writers you follow")
+        case .timelessClassics: return String(localized: "Enduring essays worth revisiting")
         }
     }
 
@@ -89,10 +89,10 @@ public enum NotInterestedTarget: Equatable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .article: return "This article"
-        case .author(let name): return "Author: \(name)"
-        case .source(let domain): return "Source: \(domain)"
-        case .topic(let topic): return "Topic: #\(topic)"
+        case .article: return String(localized: "This article")
+        case .author(let name): return String(localized: "Author: \(name)")
+        case .source(let domain): return String(localized: "Source: \(domain)")
+        case .topic(let topic): return String(localized: "Topic: #\(topic)")
         }
     }
 }
@@ -112,6 +112,7 @@ public struct DiscoverCardItem: Identifiable, Equatable, Hashable, Sendable {
     public let translatedTitle: String?
     public let translatedSummary: String?
     public let readingTimeMinutes: Int
+    var qualifiesForFiveMinuteReads: Bool { (1...5).contains(readingTimeMinutes) }
     public let coverImageURL: String?
     public let coverImageWidth: Int?
     public let coverImageHeight: Int?
@@ -363,9 +364,9 @@ public enum AuthorWorkFilter: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .all: return "All"
-        case .article: return "Articles"
-        case .podcast: return "Podcasts"
+        case .all: return String(localized: "All")
+        case .article: return String(localized: "Articles")
+        case .podcast: return String(localized: "Podcasts")
         }
     }
 
@@ -393,17 +394,17 @@ public enum ReaderLanguageMode: String, CaseIterable, Identifiable, Sendable {
 
     public var shortLabel: String {
         switch self {
-        case .original: return "Original"
-        case .fullTranslation: return "Translated"
-        case .bilingual: return "Bilingual"
+        case .original: return String(localized: "Original")
+        case .fullTranslation: return String(localized: "Translated")
+        case .bilingual: return String(localized: "Bilingual")
         }
     }
 
     public var fullLabel: String {
         switch self {
-        case .original: return "Original Text"
-        case .fullTranslation: return "Full Translation"
-        case .bilingual: return "Paragraph Bilingual"
+        case .original: return String(localized: "Original Text")
+        case .fullTranslation: return String(localized: "Full Translation")
+        case .bilingual: return String(localized: "Paragraph Bilingual")
         }
     }
 
@@ -439,12 +440,12 @@ public enum SupportedLanguage: String, CaseIterable, Identifiable, Sendable {
 
     public var humanName: String {
         switch self {
-        case .zhHans: return "Chinese"
-        case .en: return "English"
-        case .ja: return "Japanese"
-        case .ko: return "Korean"
-        case .es: return "Spanish"
-        case .fr: return "French"
+        case .zhHans: return String(localized: "Chinese")
+        case .en: return String(localized: "English")
+        case .ja: return String(localized: "Japanese")
+        case .ko: return String(localized: "Korean")
+        case .es: return String(localized: "Spanish")
+        case .fr: return String(localized: "French")
         }
     }
 
@@ -500,16 +501,16 @@ public enum ReaderTheme: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .matchSystem: return "Match System"
-        case .light: return "White"
-        case .sepia: return "Sepia"
-        case .dawn: return "Dawn"
-        case .paper: return "Paper"
-        case .carbon: return "Carbon"
-        case .dark: return "Dark"
-        case .pureBlack: return "Black"
-        case .winter: return "Winter"
-        case .forest: return "Forest"
+        case .matchSystem: return String(localized: "Match System")
+        case .light: return String(localized: "White")
+        case .sepia: return String(localized: "Sepia")
+        case .dawn: return String(localized: "Dawn")
+        case .paper: return String(localized: "Paper")
+        case .carbon: return String(localized: "Carbon")
+        case .dark: return String(localized: "Dark")
+        case .pureBlack: return String(localized: "Black")
+        case .winter: return String(localized: "Winter")
+        case .forest: return String(localized: "Forest")
         }
     }
 
@@ -663,12 +664,12 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
         case .avenirNext: return "Avenir Next"
         case .atkinson: return "Atkinson Hyperlegible"
         case .mono: return "SF Mono"
-        case .lxgwWenKai: return "霞鹜文楷"
-        case .notoSerifSC: return "思源宋体"
-        case .zhuqueFangsong: return "朱雀仿宋"
-        case .pingFang: return "PingFang SC"
-        case .shipporiMincho: return "しっぽり明朝"
-        case .gowunBatang: return "고운바탕"
+        case .lxgwWenKai: return String(localized: "LXGW WenKai")
+        case .notoSerifSC: return String(localized: "Noto Serif SC")
+        case .zhuqueFangsong: return String(localized: "Zhuque Fangsong")
+        case .pingFang: return String(localized: "PingFang SC")
+        case .shipporiMincho: return String(localized: "Shippori Mincho")
+        case .gowunBatang: return String(localized: "Gowun Batang")
         case .ebGaramond: return "EB Garamond"
         case .vollkorn: return "Vollkorn"
         }
@@ -676,9 +677,9 @@ public enum ReaderFontFamily: String, CaseIterable, Identifiable, Sendable {
 
     public var regionBadge: String? {
         switch self {
-        case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang: return "中文"
-        case .shipporiMincho: return "日本語"
-        case .gowunBatang: return "한국어"
+        case .lxgwWenKai, .notoSerifSC, .zhuqueFangsong, .pingFang: return String(localized: "Chinese")
+        case .shipporiMincho: return String(localized: "Japanese")
+        case .gowunBatang: return String(localized: "Korean")
         default: return nil
         }
     }
@@ -797,9 +798,9 @@ public enum ReaderMarginWidth: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .compact: return "Compact"
-        case .standard: return "Standard"
-        case .wide: return "Wide"
+        case .compact: return String(localized: "Compact")
+        case .standard: return String(localized: "Standard")
+        case .wide: return String(localized: "Wide")
         }
     }
 
@@ -822,19 +823,19 @@ public enum ReaderChineseFontFamily: String, CaseIterable, Identifiable, Sendabl
 
     public var label: String {
         switch self {
-        case .notoSerifSC: return "思源宋体"
-        case .lxgwWenKai: return "霞鹜文楷"
-        case .zhuqueFangsong: return "朱雀仿宋"
-        case .pingFang: return "苹方"
+        case .notoSerifSC: return String(localized: "Noto Serif SC")
+        case .lxgwWenKai: return String(localized: "LXGW WenKai")
+        case .zhuqueFangsong: return String(localized: "Zhuque Fangsong")
+        case .pingFang: return String(localized: "PingFang")
         }
     }
 
     public var styleDescriptor: String {
         switch self {
-        case .notoSerifSC: return "衬线 · 杂志长文"
-        case .lxgwWenKai: return "楷体 · 温和书卷"
-        case .zhuqueFangsong: return "仿宋 · 典雅清秀"
-        case .pingFang: return "无衬线 · 现代清晰"
+        case .notoSerifSC: return String(localized: "Serif · Editorial Long-Form")
+        case .lxgwWenKai: return String(localized: "Kai · Warm & Bookish")
+        case .zhuqueFangsong: return String(localized: "Fangsong · Classic & Refined")
+        case .pingFang: return String(localized: "Sans-Serif · Modern & Crisp")
         }
     }
 
@@ -1004,7 +1005,12 @@ public enum HighlightColor: String, CaseIterable, Identifiable, Sendable {
     public var id: String { rawValue }
 
     public var label: String {
-        rawValue.capitalized
+        switch self {
+        case .yellow: return String(localized: "Yellow")
+        case .blue: return String(localized: "Blue")
+        case .green: return String(localized: "Green")
+        case .pink: return String(localized: "Pink")
+        }
     }
 
     public var tintColor: Color {

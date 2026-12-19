@@ -22,10 +22,10 @@ public struct QueueOverflowMenu: View {
     public let showSortOptions: Bool
     public let showReadStatusFilters: Bool
     public let canSelectItems: Bool
-    public let onOpenFromPhone: () -> Void
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
     public let onOpenArchive: (() -> Void)?
+    public let onOpenSaveGuide: () -> Void
     public let onOpenMoreFilters: (() -> Void)?
     public let onStartSelect: () -> Void
 
@@ -36,10 +36,10 @@ public struct QueueOverflowMenu: View {
         showSortOptions: Bool,
         showReadStatusFilters: Bool = true,
         canSelectItems: Bool = true,
-        onOpenFromPhone: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
         onOpenArchive: (() -> Void)? = nil,
+        onOpenSaveGuide: @escaping () -> Void,
         onOpenMoreFilters: (() -> Void)? = nil,
         onStartSelect: @escaping () -> Void
     ) {
@@ -49,10 +49,10 @@ public struct QueueOverflowMenu: View {
         self.showSortOptions = showSortOptions
         self.showReadStatusFilters = showReadStatusFilters
         self.canSelectItems = canSelectItems
-        self.onOpenFromPhone = onOpenFromPhone
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
         self.onOpenArchive = onOpenArchive
+        self.onOpenSaveGuide = onOpenSaveGuide
         self.onOpenMoreFilters = onOpenMoreFilters
         self.onStartSelect = onStartSelect
     }
@@ -70,6 +70,10 @@ public struct QueueOverflowMenu: View {
                     Button(action: onOpenImport) {
                         Label("Import", systemImage: "square.and.arrow.down")
                     }
+                }
+
+                Button(action: onOpenSaveGuide) {
+                    Label("How to save from Safari", systemImage: "questionmark.circle")
                 }
             }
 
@@ -91,12 +95,6 @@ public struct QueueOverflowMenu: View {
                     Text(store.previewStyle.label)
                 } icon: {
                     Image(systemName: "list.bullet")
-                }
-            }
-
-            Section("Ways to Save") {
-                Button(action: onOpenFromPhone) {
-                    Label("From Phone", systemImage: "iphone")
                 }
             }
 
@@ -223,6 +221,7 @@ public struct PublicationMonogramView: View {
     public var body: some View {
         EntityLeadingArtworkView(
             descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
+            artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
             size: 40,
             cornerRadius: 10
         )
@@ -262,9 +261,9 @@ public struct LibraryRowView: View {
         let minutes = max(1, item.estimatedMinutes)
         if isInProgress {
             let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
-            return "\(remaining) min left"
+            return String(localized: "\(remaining) min left")
         }
-        return "\(minutes) min"
+        return String(localized: "\(minutes) min")
     }
 
     private var showsReadingTime: Bool {
@@ -277,6 +276,7 @@ public struct LibraryRowView: View {
         HStack(alignment: .top, spacing: 12) {
             EntityLeadingArtworkView(
                 descriptor: imageDescriptor,
+                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                 size: 40,
                 cornerRadius: 10
             )
@@ -309,7 +309,7 @@ public struct LibraryRowView: View {
                                     ? Color(red: 0.22, green: 0.66, blue: 0.36)
                                     : Color(red: 0.14, green: 0.54, blue: 0.27)
                             )
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     } else if isInProgress {
                         ZStack {
@@ -321,7 +321,7 @@ public struct LibraryRowView: View {
                                 .rotationEffect(.degrees(-90))
                         }
                         .frame(width: 12, height: 12)
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     }
 
@@ -343,7 +343,7 @@ public struct LibraryRowView: View {
                     if !publisherDisplay.isEmpty {
                         Text(publisherDisplay)
                             .lineLimit(1)
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     }
 
@@ -353,7 +353,7 @@ public struct LibraryRowView: View {
                         .fixedSize()
 
                     if showsReadingTime {
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
 
                         Text(readingTimeLabel)
@@ -383,7 +383,7 @@ public struct LibraryRowView: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "highlighter")
                                     .font(.system(size: 9, weight: .semibold))
-                                Text("\(highlightCount)")
+                                Text(verbatim: "\(highlightCount)")
                                     .font(.system(size: 11, weight: .semibold).monospacedDigit())
                             }
                             .foregroundStyle(
@@ -435,14 +435,14 @@ public struct LibraryRowView: View {
         }
         parts.append(formattedDateLabel)
         if showsReadingTime {
-            parts.append("\(max(1, item.estimatedMinutes)) minutes")
+            parts.append(String(localized: "\(max(1, item.estimatedMinutes)) minutes"))
         }
-        if item.isPinned { parts.insert("Pinned", at: 0) }
-        if item.isFavorite { parts.append("Favorited") }
+        if item.isPinned { parts.insert(String(localized: "Pinned"), at: 0) }
+        if item.isFavorite { parts.append(String(localized: "Favorited")) }
         if item.progressRatio >= 0.95 {
-            parts.append("Read")
+            parts.append(String(localized: "Read"))
         } else if isInProgress {
-            parts.append("\(Int(item.progressRatio * 100))% read")
+            parts.append(String(localized: "\(Int(item.progressRatio * 100))% read"))
         }
         return parts.joined(separator: ", ")
     }
@@ -451,7 +451,7 @@ public struct LibraryRowView: View {
 
 
 struct LibraryLoadingRows<Row: View>: View {
-    let label: String
+    let label: LocalizedStringKey
     @ViewBuilder let row: (LibraryItemViewModel) -> Row
 
     var body: some View {

@@ -90,13 +90,34 @@ jobs:
             ${{ runner.os }}-spm-core-diag-
       - name: Run ReaderPodCore under Thread Sanitizer (TSan — separate from ASan)
         working-directory: ios/Packages/ReaderPodCore
-        run: swift test --sanitize=thread
+        run: |
+          set -euo pipefail
+          swift build --build-tests --sanitize=thread
+          BUNDLE="$(swift build --show-bin-path --sanitize=thread)/ReaderPodCore_ReaderPodCore.bundle"
+          if [ -f "$BUNDLE/Localizable.xcstrings" ]; then
+            xcrun xcstringstool compile Sources/ReaderPodCore/Resources/Localizable.xcstrings --output-directory "$BUNDLE"
+          fi
+          swift test --sanitize=thread --skip-build
       - name: Run ReaderPodCore under Address Sanitizer (ASan — separate from TSan)
         working-directory: ios/Packages/ReaderPodCore
-        run: swift test --sanitize=address
+        run: |
+          set -euo pipefail
+          swift build --build-tests --sanitize=address
+          BUNDLE="$(swift build --show-bin-path --sanitize=address)/ReaderPodCore_ReaderPodCore.bundle"
+          if [ -f "$BUNDLE/Localizable.xcstrings" ]; then
+            xcrun xcstringstool compile Sources/ReaderPodCore/Resources/Localizable.xcstrings --output-directory "$BUNDLE"
+          fi
+          swift test --sanitize=address --skip-build
       - name: Run ReaderPodCore under Undefined Behavior Sanitizer (UBSan)
         working-directory: ios/Packages/ReaderPodCore
-        run: swift test --sanitize=undefined
+        run: |
+          set -euo pipefail
+          swift build --build-tests --sanitize=undefined
+          BUNDLE="$(swift build --show-bin-path --sanitize=undefined)/ReaderPodCore_ReaderPodCore.bundle"
+          if [ -f "$BUNDLE/Localizable.xcstrings" ]; then
+            xcrun xcstringstool compile Sources/ReaderPodCore/Resources/Localizable.xcstrings --output-directory "$BUNDLE"
+          fi
+          swift test --sanitize=undefined --skip-build
       - name: Prove Opt-In Negative TSan & ASan Probes Fail Non-Zero
         if: github.event_name == 'workflow_dispatch' && inputs.run_negative_probe_proof == true
         working-directory: ios/Packages/ReaderPodCore

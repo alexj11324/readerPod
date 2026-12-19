@@ -633,10 +633,12 @@ struct StoreKitPricingContractTests {
         #expect(followingSrc.contains(".proFeatureGate("))
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
 
-        // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
+        // Must keep Restore Purchases + Privacy + Terms via canonical ReaderPodLegalURLs (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))
-        #expect(src.contains("https://getreaderpod.app/privacy"))
-        #expect(src.contains("https://getreaderpod.app/terms"))
+        #expect(src.contains("ReaderPodLegalURLs.privacy"))
+        #expect(src.contains("ReaderPodLegalURLs.terms"))
+        #expect(ReaderPodLegalURLs.privacy?.absoluteString == "https://getreaderpod.app/privacy")
+        #expect(ReaderPodLegalURLs.terms?.absoluteString == "https://getreaderpod.app/terms")
 
         // Negative checks: ZERO hardcoded currency price literals or hardcoded discount percentages
         let hardcodedPricePattern = #""[^"\\\n]*[\$€£¥]\s*[0-9]+(?:\.[0-9]{1,2})?"#
@@ -726,6 +728,43 @@ struct StoreKitPricingContractTests {
         #expect(gateSrc.contains(#"requires Plus or Pro"#))
         #expect(gateSrc.contains("normalizedTitle(for:"))
         #expect(!gateSrc.contains("Co-Reader"))
+
+        // Primary purchase CTA must always be the real purchase action (never a status-check label),
+        // the publication marquee must stay restored, and both modal close buttons must be addressable.
+        let promoSrc = try String(
+            contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/SharedUI/PromotionalOfferPopupView.swift"),
+            encoding: .utf8
+        )
+        #expect(!paywallSrc.contains("Check subscription status"))
+        #expect(!paywallSrc.contains("Checking subscription…"))
+        #expect(!promoSrc.contains("Subscription status unverified"))
+        #expect(paywallSrc.contains("ContinuousPressMarquee("))
+        #expect(componentsSrc.contains("struct ContinuousPressMarquee: View"))
+        #expect(!paywallSrc.contains("supportedFormatsStrip"))
+        #expect(paywallSrc.contains("\"paywall.close_button\""))
+        #expect(promoSrc.contains("\"promo.close_button\""))
+        #expect(paywallSrc.contains(".readerPodGlassCircle(interactive: false)"))
+        #expect(promoSrc.contains(".readerPodGlassCircle(interactive: false)"))
+        #expect(!paywallSrc.contains(".readerPodGlassCircle()"))
+        #expect(!promoSrc.contains(".readerPodGlassCircle()"))
+        #expect(paywallSrc.contains("@Environment(\\.dismiss) private var dismiss"))
+        #expect(promoSrc.contains("@Environment(\\.dismiss) private var dismiss"))
+        #expect(paywallSrc.contains("LiveServicesManager.currentCheckoutBlock"))
+        #expect(promoSrc.contains("LiveServicesManager.currentCheckoutBlock"))
+        #expect(paywallSrc.contains("LiveServicesManager.offerCodeSignInRequiredMessage"))
+        #expect(promoSrc.contains("LiveServicesManager.offerCodeSignInRequiredMessage"))
+
+        // RevenueCat Test Store keys are Debug-only and must be rejected by the Release key validator.
+        let projectYml = try String(contentsOf: iosDir.appendingPathComponent("project.yml"), encoding: .utf8)
+        #expect(projectYml.contains("case \"${REVENUECAT_PUBLIC_API_KEY:-}\" in\n            *test_*)"))
+        let liveServicesSrc = try String(
+            contentsOf: iosDir.appendingPathComponent("Apps/ReaderPodApp/Services/LiveServicesManager.swift"),
+            encoding: .utf8
+        )
+        let testStoreStart = try #require(liveServicesSrc.range(of: "static var usesRevenueCatTestStore: Bool {"))
+        let testStoreBody = liveServicesSrc[testStoreStart.upperBound...].prefix(400)
+        #expect(testStoreBody.contains("#if DEBUG"))
+        #expect(testStoreBody.contains("#else\n        false"))
     }
 
     @Test func userFacingStringsContainZeroThirdPartyAIVendorNames() throws {
@@ -800,8 +839,8 @@ struct StoreKitPricingContractTests {
         // Must retain Restore Purchases, Offer Code Redemption, Privacy, Terms, and dynamic renewal disclosure
         #expect(promoSrc.contains("Restore Purchases"))
         #expect(promoSrc.contains("offerCodeRedemption"))
-        #expect(promoSrc.contains("https://getreaderpod.app/privacy"))
-        #expect(promoSrc.contains("https://getreaderpod.app/terms"))
+        #expect(promoSrc.contains("ReaderPodLegalURLs.privacy"))
+        #expect(promoSrc.contains("ReaderPodLegalURLs.terms"))
         #expect(promoSrc.contains("presentation.renewalDisclosureText"))
 
         // Zero hardcoded currency literals or hardcoded discount percentages

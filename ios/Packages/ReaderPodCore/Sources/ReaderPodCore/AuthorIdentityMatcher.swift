@@ -10,17 +10,23 @@ public enum FollowedSourceKind: String, Codable, Hashable, CaseIterable, Sendabl
 
     public var singularLabel: String {
         switch self {
-        case .writer: return "Writer"
-        case .feed: return "Feed"
-        case .newsletter: return "Newsletter"
+        case .writer:
+            return String(localized: "Writer", bundle: .module, comment: "Singular label for a followed writer source")
+        case .feed:
+            return String(localized: "Feed", bundle: .module, comment: "Singular label for a followed RSS/Atom feed source")
+        case .newsletter:
+            return String(localized: "Newsletter", bundle: .module, comment: "Singular label for a followed newsletter source")
         }
     }
 
     public var pluralFilterLabel: String {
         switch self {
-        case .writer: return "Writers"
-        case .feed: return "Feeds"
-        case .newsletter: return "Newsletters"
+        case .writer:
+            return String(localized: "Writers", bundle: .module, comment: "Plural filter label for followed writers")
+        case .feed:
+            return String(localized: "Feeds", bundle: .module, comment: "Plural filter label for followed feeds")
+        case .newsletter:
+            return String(localized: "Newsletters", bundle: .module, comment: "Plural filter label for followed newsletters")
         }
     }
 }
@@ -101,9 +107,14 @@ public enum AuthorIdentityMatcher {
     ]
 
     /// Normalizes a raw domain or URL string into a lowercase host without `www.`.
+    /// Also maps `rsshub://<namespace>/<path>` routes to their canonical upstream site domain.
     public static func normalizedDomain(from raw: String) -> String {
         var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !candidate.isEmpty else { return "" }
+
+        if FeedURLValidator.isRssHubScheme(candidate) {
+            return FeedURLValidator.siteDomain(forFeedURL: candidate) ?? ""
+        }
 
         if candidate.contains("://"),
            let url = URL(string: candidate),
@@ -148,9 +159,20 @@ public enum AuthorIdentityMatcher {
     }
 
     /// Normalizes a feed URL into a canonical lowercase identifier for deduplication and subscription matching.
+    /// Supports both `http(s)://` feed URLs and strict `rsshub://<namespace>/<path>` routes.
     public static func normalizedFeedURL(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
+        if FeedURLValidator.isRssHubScheme(trimmed) {
+            if let parsed = FeedURLValidator.parseRssHubRoute(trimmed) {
+                return parsed.canonicalURL.lowercased()
+            }
+            var fallback = trimmed.lowercased()
+            while fallback.count > 1 && fallback.hasSuffix("/") {
+                fallback.removeLast()
+            }
+            return fallback
+        }
         if var components = URLComponents(string: trimmed) {
             components.scheme = components.scheme?.lowercased()
             if let host = components.host?.lowercased() {

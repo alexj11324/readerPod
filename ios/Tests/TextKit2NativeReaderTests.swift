@@ -132,6 +132,124 @@ final class TextKit2NativeReaderTests: XCTestCase {
         XCTAssertEqual(renderedNativeText(for: reader(mode: .fullTranslation)).first?.text.string, newerTranslation)
     }
 
+    func testLiveObservableWordTickUpdatesAlreadyMountedReaderAndCaptionInPlace() throws {
+        let passage = "AI 10X acceleration reshapes software engineering faster than anyone predicted."
+        let block = ContentBlock(
+            locatorID: "blk_live_tick_test",
+            position: 0,
+            blockType: "paragraph",
+            plainText: passage
+        )
+        let progress = SpokenTextProgress(text: passage)
+        let tick = AudioPlaybackTickState()
+        tick.spokenTrack = .original
+        tick.spokenText = passage
+
+        let rootView = VStack(alignment: .leading, spacing: 16) {
+            ReaderContentBlockView(
+                block: block,
+                languageMode: .original,
+                targetLanguage: .zhHans,
+                appearance: ReaderAppearanceSettings(),
+                annotation: nil,
+                isAudioPlayingBlock: true,
+                isPlayingAudio: true,
+                audioTickState: tick,
+                isCenteredAudioPreview: false,
+                followsSpokenLine: false,
+                isCitationFlash: false,
+                onQuickHighlight: { _, _, _ in },
+                onEditNote: { _, _ in },
+                onCopyText: {},
+                onAskFolio: { _ in },
+                onRemoveHighlight: {},
+                onListenFromHere: {}
+            )
+            StableSpokenText(
+                plainText: passage,
+                baseColor: .primary,
+                spokenColor: .primary,
+                upcomingColor: .secondary,
+                tickState: tick,
+                followsSpokenLine: false
+            )
+        }
+
+        // Mount ONCE and keep the same UIHostingController alive across word ticks.
+        let host = UIHostingController(rootView: rootView)
+        let frame = CGRect(x: 0, y: 0, width: 353, height: 600)
+        let window = UIWindow(frame: frame)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+        host.view.frame = frame
+
+        func flushSwiftUI() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            _ = UIGraphicsImageRenderer(size: frame.size).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+        }
+
+        func findTextViews(in view: UIView) -> [UITextView] {
+            var found: [UITextView] = []
+            if let tv = view as? UITextView { found.append(tv) }
+            for sub in view.subviews { found.append(contentsOf: findTextViews(in: sub)) }
+            return found
+        }
+
+        flushSwiftUI()
+        let mountedViews = findTextViews(in: host.view)
+        let readerTextView = try XCTUnwrap(mountedViews.first { $0.isSelectable && $0.text == passage })
+        let captionTextView = try XCTUnwrap(mountedViews.first { !$0.isSelectable && $0.text == passage })
+
+        // Tick 1: early word ("AI") -> MUST update the already-mounted UITextView in place!
+        tick.updateSpokenRange(from: progress, position: 0.2, duration: 8.0)
+        flushSwiftUI()
+
+        let earlyReaderAttr = try XCTUnwrap(readerTextView.attributedText)
+        let earlySpokenColor = try XCTUnwrap(earlyReaderAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
+        let earlyUpcomingColor = try XCTUnwrap(earlyReaderAttr.attribute(.foregroundColor, at: passage.utf16.count - 1, effectiveRange: nil) as? UIColor)
+        XCTAssertNotEqual(earlySpokenColor, earlyUpcomingColor, "Live @Observable tick must split spoken vs upcoming ink on mounted reader UITextView")
+
+        let earlyCaptionAttr = try XCTUnwrap(captionTextView.attributedText)
+        let earlyCaptionSpoken = try XCTUnwrap(earlyCaptionAttr.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
+        let earlyCaptionUpcoming = try XCTUnwrap(earlyCaptionAttr.attribute(.foregroundColor, at: passage.utf16.count - 1, effectiveRange: nil) as? UIColor)
+        XCTAssertNotEqual(earlyCaptionSpoken, earlyCaptionUpcoming, "Live @Observable tick must update mounted full-player StableSpokenText")
+
+        let earlyBackdrop = readerTextView.layer.sublayers?.first { $0.name == "readerpod.spokenWordBackdrop" } as? CAShapeLayer
+        XCTAssertNotNil(earlyBackdrop, "Active word backdrop CAShapeLayer must render on mounted reader UITextView")
+        let earlyPathBounds = earlyBackdrop?.path?.boundingBox ?? .zero
+        XCTAssertGreaterThan(earlyPathBounds.width, 1, "Active word backdrop must have non-zero glyph bounds")
+
+        // Tick 2: advance further into the sentence -> previously upcoming midpoint must now be spoken AND backdrop must move!
+        let midOffset = passage.utf16.count / 2
+        let midBefore = try XCTUnwrap(earlyReaderAttr.attribute(.foregroundColor, at: midOffset, effectiveRange: nil) as? UIColor)
+        XCTAssertEqual(midBefore, earlyUpcomingColor)
+
+        tick.updateSpokenRange(from: progress, position: 5.0, duration: 8.0)
+        flushSwiftUI()
+
+        let midReaderAttr = try XCTUnwrap(readerTextView.attributedText)
+        let midAfter = try XCTUnwrap(midReaderAttr.attribute(.foregroundColor, at: midOffset, effectiveRange: nil) as? UIColor)
+        XCTAssertEqual(midAfter, earlySpokenColor, "Advancing word tick must flip midpoint from dimmed to spoken in place")
+
+        let movedBackdrop = readerTextView.layer.sublayers?.first { $0.name == "readerpod.spokenWordBackdrop" } as? CAShapeLayer
+        let movedPathBounds = movedBackdrop?.path?.boundingBox ?? .zero
+        XCTAssertNotEqual(earlyPathBounds, movedPathBounds, "Active word backdrop must move to the newly spoken word")
+
+        // Clear ranges -> backdrop cleans up cleanly.
+        tick.clearSpokenRanges()
+        flushSwiftUI()
+        let clearedBackdrop = readerTextView.layer.sublayers?.first { $0.name == "readerpod.spokenWordBackdrop" }
+        XCTAssertNil(clearedBackdrop, "Active word backdrop must be removed when spoken range clears")
+    }
+
     func testNativeAudioFollowRevealsAnOffscreenLineOnceWithinTheSameParagraph() {
         final class RecordingScrollView: UIScrollView {
             var didReveal: ((CGRect) -> Void)?

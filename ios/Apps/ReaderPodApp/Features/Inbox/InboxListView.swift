@@ -28,13 +28,19 @@ public struct InboxListView: View {
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: InboxActiveSheet? = nil
     @State private var isPushingFollowing: Bool = false
+    @State private var pushedPopularDirectoryItem: FeedDirectoryItemDTO? = nil
+    @State private var popularFollowAlertMessage: String? = nil
+    @State private var languagePreferences = LanguagePreferences.shared
+    @State private var feedDirectory = FeedDirectoryService.shared
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var isConfirmingMarkAllRead: Bool = false
     @State private var isRefreshingInbox: Bool = false
+    @State private var keepStarterDiscoveryVisible: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "InboxListView")
 
@@ -101,16 +107,16 @@ public struct InboxListView: View {
 
         var buckets: [DateBucket] = []
         if !today.isEmpty {
-            buckets.append(DateBucket(id: "today", title: "Today", items: today))
+            buckets.append(DateBucket(id: "today", title: String(localized: "Today"), items: today))
         }
         if !yesterday.isEmpty {
-            buckets.append(DateBucket(id: "yesterday", title: "Yesterday", items: yesterday))
+            buckets.append(DateBucket(id: "yesterday", title: String(localized: "Yesterday"), items: yesterday))
         }
         if !thisWeek.isEmpty {
-            buckets.append(DateBucket(id: "this-week", title: "This week", items: thisWeek))
+            buckets.append(DateBucket(id: "this-week", title: String(localized: "This week"), items: thisWeek))
         }
         if !earlier.isEmpty {
-            buckets.append(DateBucket(id: "earlier", title: "Earlier", items: earlier))
+            buckets.append(DateBucket(id: "earlier", title: String(localized: "Earlier"), items: earlier))
         }
         return buckets
     }
@@ -143,8 +149,20 @@ public struct InboxListView: View {
                                         .padding(.horizontal, 16)
                                         .padding(.top, 8)
                                 }
-                                minimalEmptyState
-                                    .containerRelativeFrame(.vertical)
+                                if !isInboxLocked && (store.subscriptions.isEmpty || keepStarterDiscoveryVisible) {
+                                    FeedsZeroSubscriptionsEmptyView(
+                                        store: store,
+                                        preferences: languagePreferences,
+                                        directory: feedDirectory,
+                                        gmailHealth: gmailHealth,
+                                        onSelectFeed: { pushedPopularDirectoryItem = $0 },
+                                        onFollowError: { popularFollowAlertMessage = $0 },
+                                        onFollowSuccess: { showStatusToast($0) }
+                                    )
+                                } else {
+                                    minimalEmptyState
+                                        .containerRelativeFrame(.vertical)
+                                }
                             }
                         }
                     }
@@ -196,6 +214,9 @@ public struct InboxListView: View {
                                     ForEach(bucket.items) { item in
                                         let isRead = item.progressRatio >= 0.95
                                         rowContainer(for: item)
+                                            .onAppear {
+                                                imagePrefetchCoordinator.scheduleLibraryLookahead(items: visibleItems, currentItemID: item.id)
+                                            }
                                             .listRowBackground(surfaceBackground)
                                             .listRowSeparator(.hidden)
                                             .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
@@ -203,14 +224,14 @@ public struct InboxListView: View {
                                                 Button {
                                                     store.moveItem(item.id, to: .queue)
                                                 } label: {
-                                                    Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                    Label("Move to Queue", systemImage: "bookmark")
                                                 }
                                                 Button {
                                                     store.setReadStatus(itemID: item.id, isRead: !isRead)
                                                 } label: {
                                                     Label(
                                                         isRead ? "Mark as Unread" : "Mark as Read",
-                                                        systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                                        systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                                     )
                                                 }
                                                 Button {
@@ -230,7 +251,7 @@ public struct InboxListView: View {
                                                 Button {
                                                     store.moveItem(item.id, to: .queue)
                                                 } label: {
-                                                    Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                                    Label("Queue", systemImage: "bookmark")
                                                 }
                                                 .tint(.blue)
                                             }
@@ -262,14 +283,16 @@ public struct InboxListView: View {
                     .refreshable {
                         await handlePullToRefresh()
                     }
+                    .onAppear { imagePrefetchCoordinator.scheduleLibraryLookahead(items: visibleItems, lookaheadCount: 12) }
+                    .onDisappear { imagePrefetchCoordinator.reset() }
                     .environment(\.editMode, $editMode)
                 }
             }
         }
         .proFeatureGate(
             isLocked: isInboxLocked,
-            title: "Feeds requires Plus or Pro",
-            subtitle: "New posts from the newsletters,\nwriters and feeds you follow.",
+            title: String(localized: "Feeds requires Plus or Pro"),
+            subtitle: String(localized: "New posts from the newsletters,\nwriters and feeds you follow."),
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
                 store.selectedPrimaryTab = .queue
@@ -288,6 +311,16 @@ public struct InboxListView: View {
         .navigationDestination(isPresented: $isPushingFollowing) {
             SubscriptionsView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
                 .toolbarVisibility(.hidden, for: .tabBar)
+        }
+        .navigationDestination(item: $pushedPopularDirectoryItem) { item in
+            FeedDetailView(
+                store: store,
+                directoryItem: item,
+                rsshubEnabled: feedDirectory.rsshubEnabled,
+                usesSplitDetailSelection: usesSplitDetailSelection,
+                onToast: { showStatusToast($0) }
+            )
+            .toolbarVisibility(.hidden, for: .tabBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -370,64 +403,69 @@ public struct InboxListView: View {
                 }
             } else {
                 if !isInboxLocked {
+                    let isEmptyOnboardingState = store.subscriptions.isEmpty && visibleItems.isEmpty && !store.inboxFilter.isActive
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        Button {
-                            if usesSplitDetailSelection {
-                                store.selectedSidebarDestination = .subscriptions
-                            } else {
-                                isPushingFollowing = true
-                            }
-                        } label: {
-                            Label("Following", systemImage: "dot.radiowaves.up.forward")
-                        }
-                        .accessibilityLabel("Following")
-                        .accessibilityIdentifier("inbox.toolbar.followingButton")
-
-                    Button {
-                        store.sourceAddCoordinator.presentAddSources(
-                            tab: .feedsAndWriters,
-                            from: .inboxToolbar
-                        )
-                    } label: {
-                        Label("Add Sources", systemImage: "plus")
-                    }
-                    .accessibilityLabel("Add Sources")
-                    .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
-
-                    Menu {
-                        Button {
-                            activeSheet = .filterPopover
-                        } label: {
-                            Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
-                        }
-
-                        if store.inboxFilter.isActive {
+                        if !isEmptyOnboardingState {
                             Button {
-                                store.inboxFilter.reset()
+                                if usesSplitDetailSelection {
+                                    store.selectedSidebarDestination = .subscriptions
+                                } else {
+                                    isPushingFollowing = true
+                                }
                             } label: {
-                                Label("Clear Filters", systemImage: "xmark.circle")
+                                Label("Following", systemImage: "person.2")
                             }
+                            .accessibilityLabel("Following")
+                            .accessibilityIdentifier("inbox.toolbar.followingButton")
                         }
 
                         Button {
-                            editMode = .active
+                            store.sourceAddCoordinator.presentAddSources(
+                                tab: .feedsAndWriters,
+                                from: .inboxToolbar
+                            )
                         } label: {
-                            Label("Select Items", systemImage: "checkmark.circle")
+                            Label("Add Sources", systemImage: "plus")
                         }
-                        .disabled(visibleItems.isEmpty)
+                        .accessibilityLabel("Add Sources")
+                        .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
 
-                        Button {
-                            isConfirmingMarkAllRead = true
-                        } label: {
-                            Label("Mark All as Read", systemImage: "envelope.open")
+                        if !isEmptyOnboardingState {
+                            Menu {
+                                Button {
+                                    activeSheet = .filterPopover
+                                } label: {
+                                    Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
+                                }
+
+                                if store.inboxFilter.isActive {
+                                    Button {
+                                        store.inboxFilter.reset()
+                                    } label: {
+                                        Label("Clear Filters", systemImage: "xmark.circle")
+                                    }
+                                }
+
+                                Button {
+                                    editMode = .active
+                                } label: {
+                                    Label("Select Items", systemImage: "checkmark.circle")
+                                }
+                                .disabled(visibleItems.isEmpty)
+
+                                Button {
+                                    isConfirmingMarkAllRead = true
+                                } label: {
+                                    Label("Mark All as Read", systemImage: "checklist.checked")
+                                }
+                                .disabled(unreadInboxItems.isEmpty)
+                            } label: {
+                                Label("More", systemImage: "ellipsis")
+                            }
+                            .accessibilityLabel("Feeds filter and selection options")
+                            .accessibilityIdentifier("inbox.toolbar.moreButton")
                         }
-                        .disabled(unreadInboxItems.isEmpty)
-                    } label: {
-                        Label("More", systemImage: "ellipsis")
                     }
-                    .accessibilityLabel("Feeds filter and selection options")
-                    .accessibilityIdentifier("inbox.toolbar.moreButton")
-                }
 
                     if #available(iOS 26.0, *) {
                         ToolbarSpacer(.fixed, placement: .topBarTrailing)
@@ -460,6 +498,21 @@ public struct InboxListView: View {
         }
         .onAppear {
             gmailHealth = IntegrationsService.gmailConnectionHealth
+            if store.subscriptions.isEmpty && visibleItems.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
+        }
+        .onChange(of: visibleItems.isEmpty) { _, isEmpty in
+            if !isEmpty {
+                keepStarterDiscoveryVisible = false
+            } else if store.subscriptions.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
+        }
+        .onChange(of: store.subscriptions.isEmpty) { _, isSubsEmpty in
+            if isSubsEmpty && visibleItems.isEmpty {
+                keepStarterDiscoveryVisible = true
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
             gmailHealth = IntegrationsService.gmailConnectionHealth
@@ -480,19 +533,17 @@ public struct InboxListView: View {
                 bulkTagInput = ""
             }
         }
-        .confirmationDialog(
-            "Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "item" : "items")?",
-            isPresented: $isConfirmingBulkDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "Item" : "Items")", role: .destructive) {
-                store.bulkDelete(selectedIDs)
-                exitBulkSelect()
+        .background(
+            Color.clear.alert("Delete \(selectedIDs.count) items?", isPresented: $isConfirmingBulkDelete) {
+                Button("Delete \(selectedIDs.count) Items", role: .destructive) {
+                    store.bulkDelete(selectedIDs)
+                    exitBulkSelect()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Selected items will be removed from your library. You can still undo immediately afterward.")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
-        }
+        )
         .alert("Mark All as Read?", isPresented: $isConfirmingMarkAllRead) {
             Button("Mark All as Read") {
                 markAllVisibleUnreadAsRead(archiveAfter: false)
@@ -503,7 +554,15 @@ public struct InboxListView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             let count = unreadInboxItems.count
-            Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Feeds as read?")
+            Text("Mark \(count) unread items in your Feeds as read?")
+        }
+        .alert(
+            "Couldn't Follow Feed",
+            isPresented: Binding(get: { popularFollowAlertMessage != nil }, set: { if !$0 { popularFollowAlertMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) { popularFollowAlertMessage = nil }
+        } message: {
+            Text(popularFollowAlertMessage ?? "")
         }
     }
 
@@ -513,22 +572,22 @@ public struct InboxListView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if store.inboxFilter.readStatus != .all {
-                    removableFilterChip(store.inboxFilter.readStatus == .read ? "Read" : store.inboxFilter.readStatus.label) {
+                    removableFilterChip(store.inboxFilter.readStatus == .read ? String(localized: "Read") : store.inboxFilter.readStatus.label) {
                         store.inboxFilter.readStatus = .all
                     }
                 }
                 if let maxMin = store.inboxFilter.maxMinutes {
-                    removableFilterChip(maxMin <= 5 ? "Quick read" : "Under \(maxMin) min") {
+                    removableFilterChip(maxMin <= 5 ? String(localized: "Quick read") : String(localized: "Under \(maxMin) min")) {
                         store.inboxFilter.maxMinutes = nil
                     }
                 }
                 if store.inboxFilter.oldieOnly {
-                    removableFilterChip("Older") {
+                    removableFilterChip(String(localized: "Older")) {
                         store.inboxFilter.oldieOnly = false
                     }
                 }
                 if store.inboxFilter.noTagsOnly {
-                    removableFilterChip("No tags") {
+                    removableFilterChip(String(localized: "No tags")) {
                         store.inboxFilter.noTagsOnly = false
                     }
                 }
@@ -543,7 +602,7 @@ public struct InboxListView: View {
                     }
                 }
                 if store.inboxFilter.favoritesOnly {
-                    removableFilterChip("Favorites") {
+                    removableFilterChip(String(localized: "Favorites")) {
                         store.inboxFilter.favoritesOnly = false
                     }
                 }
@@ -576,15 +635,27 @@ public struct InboxListView: View {
 
     // MARK: - Minimal Empty State (Figma 32:4120)
 
+    private var minimalEmptyStateCopy: (title: String, subtitle: String) {
+        if store.inboxFilter.isActive { return (String(localized: "No Matching Items"), "") }
+        if !store.subscriptions.isEmpty {
+            let isFetching = isRefreshingInbox || store.isRefreshingFeeds || store.sourceAddCoordinator.lastAddedBanner != nil
+            return isFetching
+                ? (String(localized: "Fetching your followed feeds…"), String(localized: "New posts from your followed sources will appear here shortly."))
+                : (String(localized: "All Caught Up"), String(localized: "New posts from your followed feeds, writers, and newsletters will appear here."))
+        }
+        return (String(localized: "No Feed Updates"), String(localized: "Follow writers, newsletters, or RSS feeds to receive new issues here."))
+    }
+
     private var minimalEmptyState: some View {
-        VStack(spacing: DesignTokens.Spacing.lg) {
+        let copy = minimalEmptyStateCopy
+        return VStack(spacing: DesignTokens.Spacing.lg) {
             VStack(spacing: DesignTokens.Spacing.xs) {
-                Text(store.inboxFilter.isActive ? "No Matching Items" : "No Feed Updates")
+                Text(copy.title)
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.primary)
 
                 if !store.inboxFilter.isActive {
-                    Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
+                    Text(copy.subtitle)
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textPrimary.opacity(0.74))
                         .multilineTextAlignment(.center)
@@ -613,7 +684,7 @@ public struct InboxListView: View {
                             from: .inboxEmptyState
                         )
                     } label: {
-                        Text("Add Feeds & Writers")
+                        Text("Add Feeds")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(Color(uiColor: .systemBackground))
                             .padding(.horizontal, 20)
@@ -661,7 +732,7 @@ public struct InboxListView: View {
                     .foregroundStyle(primarySectionColor)
                     .textCase(nil)
 
-                Text("\(bucket.items.count)")
+                Text(verbatim: "\(bucket.items.count)")
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -676,7 +747,7 @@ public struct InboxListView: View {
                         let ids = Set(bucket.items.map(\.id))
                         store.bulkMoveToQueue(ids)
                     } label: {
-                        Label("Move All to Queue", systemImage: "square.3.layers.3d.top.filled")
+                        Label("Move All to Queue", systemImage: "bookmark")
                     }
 
                     Button {
@@ -768,22 +839,11 @@ public struct InboxListView: View {
 
     private var inboxHeaderTitle: String {
         if isBulkSelecting {
-            return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
+            return selectedIDs.isEmpty
+                ? String(localized: "Select items")
+                : String(localized: "\(selectedIDs.count) selected")
         }
-        return "Feeds"
-    }
-
-    private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
-        switch sourceType {
-        case .web: return "Web Articles"
-        case .xPost: return "X Posts"
-        case .xArticle: return "X Articles"
-        case .wechat: return "WeChat"
-        case .youtube: return "YouTube"
-        case .podcast: return "Podcasts"
-        case .pdf: return "PDFs"
-        case .epub: return "EPUBs"
-        }
+        return String(localized: "Feeds")
     }
 
     private func markAllVisibleUnreadAsRead(archiveAfter: Bool) {
@@ -810,7 +870,7 @@ public struct InboxListView: View {
                     ratio: 1.0
                 )
             }
-            showStatusToast("Marked \(count) \(count == 1 ? "item" : "items") as read")
+            showStatusToast(String(localized: "Marked \(count) items as read"))
         }
     }
 
@@ -828,7 +888,7 @@ public struct InboxListView: View {
         let hasForwarding = !forwardingAddress.isEmpty
 
         guard hasRSS || hasGmail || hasForwarding else {
-            showStatusToast("Add a feed or connect newsletters to receive articles")
+            showStatusToast(String(localized: "Add a feed or connect newsletters to receive articles"))
             return
         }
 
@@ -908,37 +968,40 @@ public struct InboxListView: View {
         var failureNotes: [String] = []
         if !newlyFailedRSS.isEmpty {
             if newlyFailedRSS.count == 1, let firstFailed = newlyFailedRSS.first {
-                failureNotes.append("couldn't refresh \(firstFailed.title)")
+                failureNotes.append(String(localized: "couldn't refresh \(firstFailed.title)"))
             } else {
-                failureNotes.append("\(newlyFailedRSS.count) feeds failed")
+                failureNotes.append(String(localized: "\(newlyFailedRSS.count) feeds failed"))
             }
         }
         if gmailFailed {
-            failureNotes.append("Gmail sync failed")
+            failureNotes.append(String(localized: "Gmail sync failed"))
         }
         if forwardingFailed && !hasRSS && (!hasGmail || followedSenders.isEmpty) {
-            failureNotes.append("couldn't check forwarded newsletters")
+            failureNotes.append(String(localized: "couldn't check forwarded newsletters"))
         }
 
         if gmailSessionExpired {
             showStatusToast(
-                totalAdded > 0 ? "\(totalAdded) new added · Gmail session expired" : "Gmail session expired",
-                actionTitle: "Reconnect",
+                totalAdded > 0
+                    ? String(localized: "\(totalAdded) new added · Gmail session expired")
+                    : String(localized: "Gmail session expired"),
+                actionTitle: String(localized: "Reconnect"),
                 action: {
                     store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxExpiredBanner)
                 }
             )
         } else if totalAdded > 0 && !failureNotes.isEmpty {
-            showStatusToast("\(totalAdded) new \(totalAdded == 1 ? "article" : "articles") added · \(failureNotes.joined(separator: ", "))")
+            let failureSummary = failureNotes.formatted(.list(type: .and))
+            showStatusToast(String(localized: "\(totalAdded) new articles added · \(failureSummary)"))
         } else if totalAdded > 0 {
-            showStatusToast("\(totalAdded) new \(totalAdded == 1 ? "article" : "articles") added")
+            showStatusToast(String(localized: "\(totalAdded) new articles added"))
         } else if !failureNotes.isEmpty {
             let summary = failureNotes.joined(separator: " · ")
             showStatusToast(summary.prefix(1).uppercased() + summary.dropFirst())
         } else if hasGmail && followedSenders.isEmpty && !hasRSS {
-            showStatusToast("Up to date · Follow senders in Gmail Sync")
+            showStatusToast(String(localized: "Up to date · Follow senders in Gmail Sync"))
         } else {
-            showStatusToast("Up to date")
+            showStatusToast(String(localized: "Up to date"))
         }
     }
 
@@ -989,9 +1052,9 @@ private struct InboxArticleRowView: View {
         let minutes = max(1, item.estimatedMinutes)
         if isInProgress {
             let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
-            return "\(remaining) min left"
+            return String(localized: "\(remaining) min left")
         }
-        return "\(minutes) min"
+        return String(localized: "\(minutes) min")
     }
 
     var body: some View {
@@ -1000,6 +1063,7 @@ private struct InboxArticleRowView: View {
         HStack(alignment: .top, spacing: 12) {
             EntityLeadingArtworkView(
                 descriptor: imageDescriptor,
+                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                 size: 40,
                 cornerRadius: 8
             )
@@ -1036,7 +1100,7 @@ private struct InboxArticleRowView: View {
                             .font(.caption.weight(.bold))
                             .foregroundStyle(.green)
                             .accessibilityLabel("Read")
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     } else if isInProgress {
                         ZStack {
@@ -1049,7 +1113,7 @@ private struct InboxArticleRowView: View {
                         }
                         .frame(width: 12, height: 12)
                         .accessibilityLabel("\(Int(item.progressRatio * 100))% read")
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     }
 
@@ -1064,7 +1128,7 @@ private struct InboxArticleRowView: View {
                     if !publisherDisplay.isEmpty {
                         Text(publisherDisplay)
                             .lineLimit(1)
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                     }
                     Text(EditorialDateFormatter.inboxBucketLabel(for: item.publishedAt ?? item.savedAt))
@@ -1072,7 +1136,7 @@ private struct InboxArticleRowView: View {
                         .layoutPriority(1)
                         .fixedSize()
                     if item.shouldDisplayReadingTime {
-                        Text("·")
+                        Text(verbatim: "·")
                             .accessibilityHidden(true)
                         Text(readingTimeLabel)
                             .lineLimit(1)
@@ -1111,7 +1175,7 @@ struct TagOverflowBadge: View {
     let count: Int
 
     var body: some View {
-        Text("+\(count)")
+        Text(verbatim: "+\(count)")
             .font(.caption2.weight(.semibold).monospacedDigit())
             .foregroundStyle(.secondary)
             .padding(.horizontal, 7)

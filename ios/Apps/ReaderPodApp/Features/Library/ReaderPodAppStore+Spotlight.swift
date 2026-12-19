@@ -62,18 +62,18 @@ public extension ReaderPodAppStore {
 
         if !enabled {
             spotlightStatusMessage = report.isAvailable
-                ? "Spotlight index cleared."
-                : "Spotlight indexing is turned off."
+                ? String(localized: "Spotlight index cleared.")
+                : String(localized: "Spotlight indexing is turned off.")
         } else if !report.isAvailable {
-            spotlightStatusMessage = "Spotlight indexing is unavailable on this device."
+            spotlightStatusMessage = String(localized: "Spotlight indexing is unavailable on this device.")
         } else if !isAuthorizedForSpotlight {
-            spotlightStatusMessage = "Sign in to index eligible library articles in Spotlight."
+            spotlightStatusMessage = String(localized: "Sign in to index eligible library articles in Spotlight.")
         } else if report.indexedItemsCount > 0 {
-            spotlightStatusMessage = "Indexed \(report.indexedItemsCount) eligible \(report.indexedItemsCount == 1 ? "item" : "items") for Spotlight."
+            spotlightStatusMessage = String(localized: "Indexed \(report.indexedItemsCount) eligible items for Spotlight.")
         } else if report.deletedItemsCount > 0 {
-            spotlightStatusMessage = "Removed \(report.deletedItemsCount) private \(report.deletedItemsCount == 1 ? "item" : "items") from Spotlight."
+            spotlightStatusMessage = String(localized: "Removed \(report.deletedItemsCount) private items from Spotlight.")
         } else {
-            spotlightStatusMessage = "Spotlight indexing is enabled for eligible saved articles."
+            spotlightStatusMessage = String(localized: "Spotlight indexing is enabled for eligible saved articles.")
         }
         return report
     }
@@ -94,8 +94,8 @@ public extension ReaderPodAppStore {
             rebuildCandidates: []
         )
         spotlightStatusMessage = report.isAvailable
-            ? "Spotlight index cleared. In-app search is unchanged."
-            : "Spotlight indexing is unavailable on this device."
+            ? String(localized: "Spotlight index cleared. In-app search is unchanged.")
+            : String(localized: "Spotlight indexing is unavailable on this device.")
         return report
     }
 
@@ -303,7 +303,7 @@ public extension ReaderPodAppStore {
                 if let stale = fallbackStaleIdentifier ?? CoreSpotlightIndexingPolicy.itemIdentifier(for: articleID) {
                     await spotlightIndexService.pruneStaleSpotlightItem(identifier: stale)
                 }
-                bannerMessage = "This article is no longer available in your library."
+                bannerMessage = String(localized: "This article is no longer available in your library.")
                 return .denied(
                     reason: .articleNotAuthorizedOrMissing,
                     staleSpotlightIdentifier: fallbackStaleIdentifier
@@ -321,13 +321,13 @@ public extension ReaderPodAppStore {
             }
             switch reason {
             case .unauthenticated, .missingAccountIdentity:
-                bannerMessage = "Sign in to open saved articles from Spotlight."
+                bannerMessage = String(localized: "Sign in to open saved articles from Spotlight.")
             case .accountMismatch:
-                bannerMessage = "This Spotlight result belongs to a different account."
+                bannerMessage = String(localized: "This Spotlight result belongs to a different account.")
             case .articleNotAuthorizedOrMissing:
-                bannerMessage = "This article is no longer available in your library."
+                bannerMessage = String(localized: "This article is no longer available in your library.")
             case .invalidIdentifier:
-                bannerMessage = "Unsupported ReaderPod link."
+                bannerMessage = String(localized: "Unsupported ReaderPod link.")
             }
             return .denied(reason: reason, staleSpotlightIdentifier: fallbackStaleIdentifier)
         }

@@ -40,10 +40,12 @@ public struct AccessStateBannerView: View {
                     .foregroundStyle(.primary)
             }
 
-            Text(detailText)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let detailText {
+                Text(detailText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 10) {
                 Button {
@@ -98,7 +100,7 @@ public struct AccessStateBannerView: View {
         }
     }
 
-    private var titleText: String {
+    private var titleText: LocalizedStringKey {
         switch accessState {
         case .paywallPreview: return "Subscriber-Only Article"
         case .partialExtraction: return "Preview Only"
@@ -108,7 +110,7 @@ public struct AccessStateBannerView: View {
         }
     }
 
-    private var detailText: String {
+    private var detailText: LocalizedStringKey? {
         switch accessState {
         case .paywallPreview:
             return "Sign in on the publisher's site to read the full article with your subscription."
@@ -119,7 +121,7 @@ public struct AccessStateBannerView: View {
         case .unsupportedFormat:
             return "View this file directly in Safari."
         case .publicFull, .authorizedFull:
-            return ""
+            return nil
         }
     }
 }
@@ -145,7 +147,7 @@ struct ArticleLoadingSkeletonView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(0..<3, id: \.self) { _ in
-                Text("Article content is loading. The text and layout will be available once the reader has the article.")
+                Text(verbatim: "Article content is loading. The text and layout will be available once the reader has the article.")
                     .font(appearance.fontFamily.bodyFont(size: CGFloat(appearance.fontSize)))
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -161,18 +163,47 @@ struct EmbeddedTweetCardView: View {
     let translatedText: String?
     let showBilingual: Bool
     let theme: ReaderTheme
+    var isAudioPlayingBlock: Bool = false
+    var audioTickState: AudioPlaybackTickState? = nil
     var onOpenFullScreen: ((URL) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.openURL) private var openURL
     @State private var isExpanded: Bool = false
 
+    private var isDarkSurface: Bool {
+        switch theme {
+        case .dark, .carbon, .pureBlack: return true
+        case .matchSystem: return systemColorScheme == .dark
+        default: return false
+        }
+    }
+
+    private func spokenTweetText(_ text: String, track: HighlightTrack, baseColor: Color) -> AttributedString {
+        var attr = linkifiedText(text)
+        if isAudioPlayingBlock, let tick = audioTickState, tick.matches(text: text, track: track) {
+            let spokenRange = tick.activeSpokenRange
+            let wordRange = tick.activeWordRange
+                ?? SpokenTextProgress(text: text).wordRange(forSpokenRange: spokenRange)
+            SpokenTextHighlighter.apply(
+                to: &attr,
+                sourceText: text,
+                spokenRange: spokenRange,
+                activeWordRange: wordRange,
+                primaryColor: baseColor,
+                dimmedColor: baseColor.opacity(0.36),
+                activeWordBackgroundColor: Color(uiColor: .systemBlue).opacity(isDarkSurface ? 0.34 : 0.18)
+            )
+        }
+        return attr
+    }
+
     private var formattedPostedDate: String? {
         guard let ts = payload.createdTimestamp else { return nil }
         let date = Date(timeIntervalSince1970: ts)
         let datePart = date.formatted(date: .abbreviated, time: .omitted)
         let timePart = date.formatted(date: .omitted, time: .shortened)
-        return "Posted \(datePart) at \(timePart)"
+        return String(localized: "Posted \(datePart) at \(timePart)")
     }
 
     private func isLongTweetText(_ text: String) -> Bool {
@@ -212,7 +243,7 @@ struct EmbeddedTweetCardView: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                         .lineLimit(1)
-                    Text("@\(payload.screenName)")
+                    Text(verbatim: "@\(payload.screenName)")
                         .font(.footnote)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .lineLimit(1)
@@ -238,12 +269,14 @@ struct EmbeddedTweetCardView: View {
             }
 
             let primaryText = (!showBilingual ? translatedText : nil) ?? payload.text
+            let primaryTrack: HighlightTrack = (!showBilingual && translatedText != nil) ? .translation : .original
             let canCollapse = isLongTweetText(primaryText)
             if !primaryText.isEmpty {
+                let primaryColor = theme.primaryTextColor(for: systemColorScheme)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(linkifiedText(primaryText))
+                    Text(spokenTweetText(primaryText, track: primaryTrack, baseColor: primaryColor))
                         .font(.body)
-                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .foregroundStyle(primaryColor)
                         .tint(Color(uiColor: .systemBlue))
                         .lineSpacing(4)
                         .lineLimit(canCollapse && !isExpanded ? 10 : nil)
@@ -267,9 +300,10 @@ struct EmbeddedTweetCardView: View {
             }
 
             if showBilingual, let translatedText, !translatedText.isEmpty, translatedText != payload.text {
-                Text(translatedText)
+                let secondaryColor = theme.secondaryTextColor(for: systemColorScheme)
+                Text(spokenTweetText(translatedText, track: .translation, baseColor: secondaryColor))
                     .font(.subheadline)
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                    .foregroundStyle(secondaryColor)
                     .lineSpacing(4)
                     .lineLimit(canCollapse && !isExpanded ? 10 : nil)
                     .fixedSize(horizontal: false, vertical: true)
@@ -294,6 +328,7 @@ struct EmbeddedTweetCardView: View {
                         if let imgURL = URL(string: imgStr) {
                             NaturalFitRemoteImage(
                                 url: imgURL,
+                                refererURL: ImageRefererPolicy.originReferer(forArticleURLString: payload.tweetURL),
                                 cornerRadius: 10,
                                 maxHeight: 420,
                                 surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
@@ -345,13 +380,13 @@ struct EmbeddedTweetCardView: View {
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineLimit(1)
 
-                Text("@\(quoted.screenName)")
+                Text(verbatim: "@\(quoted.screenName)")
                     .font(.footnote)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineLimit(1)
 
                 if let ts = quoted.createdTimestamp {
-                    Text("· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
+                    Text(verbatim: "· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
                         .font(.caption)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .lineLimit(1)
@@ -369,6 +404,7 @@ struct EmbeddedTweetCardView: View {
                         if let coverStr = quoted.articleCoverURL, let coverURL = URL(string: coverStr) {
                             FixedAspectImage(
                                 url: coverURL,
+                                refererURL: ImageRefererPolicy.originReferer(forArticleURLString: quoted.tweetURL),
                                 height: 150,
                                 cornerRadius: 0,
                                 contentMode: .fill,
@@ -442,6 +478,7 @@ struct EmbeddedTweetCardView: View {
             } else if let firstImg = quoted.imageURLs.first, let imgURL = URL(string: firstImg) {
                 NaturalFitRemoteImage(
                     url: imgURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: quoted.tweetURL),
                     cornerRadius: 8,
                     maxHeight: 280,
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme),
@@ -819,6 +856,7 @@ public struct PaywallDirectHandoffView: View {
             if let heroCoverURL {
                 FixedAspectImage(
                     url: heroCoverURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                     aspectRatio: 1.5,
                     cornerRadius: DesignTokens.Radius.md,
                     placeholder: {
@@ -1000,23 +1038,101 @@ public struct SafariFallbackView: UIViewControllerRepresentable {
     }
 }
 
+/// Reader top-right listen button using semantic speaker iconography (`speaker.wave.2` idle,
+/// accent-tinted `speaker.wave.2.fill` with optional Reduce-Motion-safe variable-color waves
+/// while playing/buffering, and subtly tinted `speaker.wave.2` while paused on the current article).
+struct ReaderListenToolbarButton: View {
+    let isPlaying: Bool
+    let isBuffering: Bool
+    let isSessionActiveOnArticle: Bool
+    let isDarkSurface: Bool
+    let onTap: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isActivePlayback: Bool { isPlaying || isBuffering }
+
+    private var iconTint: Color {
+        guard isSessionActiveOnArticle else { return DesignTokens.Colors.textPrimary }
+        let activeColor = isDarkSurface
+            ? DesignTokens.Colors.readableLink(for: .dark)
+            : Color(uiColor: .systemBlue)
+        return isActivePlayback ? activeColor : activeColor.opacity(0.78)
+    }
+
+    var body: some View {
+        Button(action: onTap) {
+            Image(systemName: isActivePlayback ? "speaker.wave.2.fill" : "speaker.wave.2")
+                .font(.subheadline.weight(isSessionActiveOnArticle ? .semibold : .medium))
+                .foregroundStyle(iconTint)
+                .symbolEffect(
+                    .variableColor.iterative.dimInactiveLayers,
+                    options: .repeating,
+                    isActive: isActivePlayback && !reduceMotion
+                )
+        }
+        .accessibilityLabel(isPlaying ? "Pause audio" : "Listen to article")
+        .accessibilityValue(isActivePlayback ? "Playing" : (isSessionActiveOnArticle ? "Paused" : "Off"))
+        .accessibilityIdentifier("reader.toolbar.listen")
+    }
+}
+
 // MARK: - Article Reader Next-Article Navigation
 
 extension ArticleReaderView {
+    func matchesAudioArticle(_ candidate: LibraryItemViewModel?) -> Bool {
+        guard let candidate else { return false }
+        let current = liveItem
+        return ReaderAudioArticleIdentity.matches(
+            activeID: candidate.id,
+            activeArticleID: candidate.articleID,
+            activeCanonicalURL: candidate.canonicalURL,
+            currentID: current.id,
+            currentArticleID: current.articleID,
+            currentCanonicalURL: current.canonicalURL
+        )
+    }
+
+    func resolvedAudioLocatorID(in blocks: [ContentBlock], aliases: [String: String]?) -> String? {
+        guard isAudioActiveOnThisArticle else { return nil }
+        let ordered = blocks.map { (locatorID: $0.locatorID, plainText: $0.plainText) }
+        return ReaderAudioArticleIdentity.resolveActiveLocatorID(
+            rawLocatorID: store.audioPlayer.activeLocatorID,
+            spokenText: store.audioPlayer.tickState.spokenText,
+            orderedBlocks: ordered,
+            locatorAliases: aliases ?? [:]
+        )
+    }
+
     func audioPlayerSheet(in proxy: ScrollViewProxy) -> some View {
         FullAudioPlayerSheet(
             controller: store.audioPlayer,
             onSelectLocator: { locatorID in
-                guard let playing = store.audioPlayer.activeItem, playing.id == liveItem.id else { return }
-                jumpAndFlash(locatorID: locatorID, proxy: proxy)
+                guard let playing = store.audioPlayer.activeItem else { return }
+                if matchesAudioArticle(playing) {
+                    jumpAndFlash(locatorID: locatorID, proxy: proxy)
+                } else {
+                    store.pendingJumpLocatorID = locatorID
+                    openArticleFromPlayer(playing)
+                }
             },
-            onOpenArticle: openArticleFromPlayer
+            onOpenArticle: { playing in
+                openArticleFromPlayer(playing, proxy: proxy)
+            }
         )
     }
 
-    func openArticleFromPlayer(_ playing: LibraryItemViewModel) {
+    func openArticleFromPlayer(_ playing: LibraryItemViewModel, proxy: ScrollViewProxy? = nil) {
         activeSheet = nil
-        guard playing.id != liveItem.id else { return }
+        if matchesAudioArticle(playing) {
+            if let proxy, let activeID = activeAudioLocatorID {
+                jumpToPlayingBlock(activeID, proxy: proxy)
+            }
+            return
+        }
+        if store.pendingJumpLocatorID == nil {
+            store.pendingJumpLocatorID = store.audioPlayer.activeLocatorID
+        }
         pushedReaderArticle = store.resolvedLibraryItem(for: playing)
     }
 

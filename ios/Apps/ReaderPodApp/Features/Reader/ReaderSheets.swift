@@ -105,7 +105,7 @@ struct AddTagsSheetView: View {
                 }
             }
             .accessibilityIdentifier("add_tags_sheet")
-            .confirmationDialog("Discard tag changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            .alert("Discard tag changes?", isPresented: $isConfirmingDiscard) {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }
@@ -163,7 +163,7 @@ struct AddTagsSheetView: View {
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     ForEach(committedTags, id: \.self) { tag in
                         HStack(spacing: DesignTokens.Spacing.xs) {
-                            Text("#\(tag)")
+                            Text(verbatim: "#\(tag)")
                                 .font(DesignTokens.Typography.subheadlineMedium)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
 
@@ -203,7 +203,7 @@ struct AddTagsSheetView: View {
                                 Image(systemName: "plus")
                                     .font(DesignTokens.Typography.badge)
                                     .foregroundStyle(DesignTokens.Colors.accent)
-                                Text("#\(tag)")
+                                Text(verbatim: "#\(tag)")
                                     .font(DesignTokens.Typography.subheadlineMedium)
                                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                             }
@@ -489,21 +489,10 @@ struct BlockAnnotationEditorSheet: View {
                 }
 
                 Section("Note") {
-                    ZStack(alignment: .topLeading) {
-                        if noteText.isEmpty {
-                            Text("Add a note...")
-                                .font(.body)
-                                .foregroundStyle(.tertiary)
-                                .padding(.top, 8)
-                                .padding(.leading, 5)
-                                .allowsHitTesting(false)
-                        }
-                        TextEditor(text: $noteText)
-                            .font(.body)
-                            .frame(minHeight: 160)
-                            .scrollContentBackground(.hidden)
-                            .focused($isNoteFocused)
-                    }
+                    TextField("Add a note...", text: $noteText, axis: .vertical)
+                        .font(.body)
+                        .lineLimit(6...14)
+                        .focused($isNoteFocused)
                 }
 
                 if existing != nil {
@@ -537,7 +526,7 @@ struct BlockAnnotationEditorSheet: View {
                     .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("Discard changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            .alert("Discard changes?", isPresented: $isConfirmingDiscard) {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }

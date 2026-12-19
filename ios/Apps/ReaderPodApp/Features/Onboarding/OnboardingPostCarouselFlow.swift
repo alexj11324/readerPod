@@ -121,6 +121,27 @@ struct OnboardingPostCarouselFlow: View {
             }
         }
         .animation(.smooth(duration: 0.25), value: step)
+        .navigationBarTitleDisplayMode(.inline)
+        .navigationBarBackButtonHidden(step != .signIn || onDismissToCarousel == nil)
+        .toolbar {
+            if let inFlowBackAction {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button(action: inFlowBackAction) {
+                        Label("Back", systemImage: "chevron.left")
+                            .labelStyle(.iconOnly)
+                    }
+                    .accessibilityIdentifier("onboarding.nav.back")
+                }
+            }
+            if step == .pickTopics {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Skip") {
+                        completeTopicsSelection(skipped: true)
+                    }
+                    .accessibilityIdentifier("onboarding.topics.skip")
+                }
+            }
+        }
         .task(id: resendTrigger) {
             guard resendTrigger > 0 else { return }
             resendSeconds = 60
@@ -167,43 +188,39 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - 02 · Sign In
 
     private var signInScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar(onBack: onDismissToCarousel)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                Spacer(minLength: dynamicTypeSize.isAccessibilitySize ? DesignTokens.Spacing.sm : 48)
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    Spacer(minLength: dynamicTypeSize.isAccessibilitySize ? DesignTokens.Spacing.sm : 48)
+                OnboardingAppIconBadge(size: 64, cornerRadius: 15)
+                    .accessibilityHidden(true)
 
-                    OnboardingAppIconBadge(size: 64, cornerRadius: 15)
-                        .accessibilityHidden(true)
+                Text("Sign in to ReaderPod")
+                    .font(DesignTokens.Typography.screenTitle)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignTokens.Spacing.xl)
+                    .accessibilityAddTraits(.isHeader)
+                    .accessibilityIdentifier("onboarding.signin.title")
 
-                    Text("Sign in to ReaderPod")
-                        .font(DesignTokens.Typography.screenTitle)
-                        .foregroundStyle(.primary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, DesignTokens.Spacing.xl)
-                        .accessibilityAddTraits(.isHeader)
-                        .accessibilityIdentifier("onboarding.signin.title")
+                Text("Sync your saved reads, highlights, and listening progress across your devices.")
+                    .font(DesignTokens.Typography.body)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignTokens.Spacing.sm)
+                    .padding(.horizontal, DesignTokens.Spacing.md)
 
-                    Text("Sync your saved reads, highlights, and listening progress across your devices.")
-                        .font(DesignTokens.Typography.body)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, DesignTokens.Spacing.sm)
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-
-                    Spacer(minLength: DesignTokens.Spacing.xxl)
-                }
-                .padding(.horizontal, DesignTokens.Spacing.xxl)
-                .frame(maxWidth: 520)
-                .frame(maxWidth: .infinity)
-
-                if dynamicTypeSize.isAccessibilitySize { signInActions }
+                Spacer(minLength: DesignTokens.Spacing.xxl)
             }
-            .scrollBounceBehavior(.basedOnSize)
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity)
+
+            if dynamicTypeSize.isAccessibilitySize { signInActions }
         }
+        .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !dynamicTypeSize.isAccessibilitySize { signInActions }
         }
@@ -236,14 +253,9 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - 03 · Enter Your Email (Branch)
 
     private var emailEntryScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar {
-                step = .signIn
-            }
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Enter your email")
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Enter your email")
                         .font(DesignTokens.Typography.screenTitle)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -324,12 +336,11 @@ struct OnboardingPostCarouselFlow: View {
                         .foregroundStyle(.secondary)
                         .padding(.top, DesignTokens.Spacing.sm)
                 }
-                .padding(.horizontal, DesignTokens.Spacing.xxl)
-                .frame(maxWidth: 520, alignment: .leading)
-                .frame(maxWidth: .infinity)
-            }
-            .scrollBounceBehavior(.basedOnSize)
+            .padding(.horizontal, DesignTokens.Spacing.xxl)
+            .frame(maxWidth: 520, alignment: .leading)
+            .frame(maxWidth: .infinity)
         }
+        .scrollBounceBehavior(.basedOnSize)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             OnboardingPrimaryCapsuleButton(
                 title: "Continue",
@@ -354,14 +365,9 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - 04 · Check Your Email (6-Digit OTP Branch)
 
     private var otpScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar {
-                step = .email
-            }
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Check your email")
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Check your email")
                         .font(DesignTokens.Typography.screenTitle)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -369,11 +375,17 @@ struct OnboardingPostCarouselFlow: View {
                         .accessibilityAddTraits(.isHeader)
                         .accessibilityIdentifier("onboarding.otp.title")
 
-                    Text("Enter the 6-digit code sent to \(cleanEmail.isEmpty ? "your email" : cleanEmail).")
-                        .font(DesignTokens.Typography.body)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, DesignTokens.Spacing.sm)
+                    Group {
+                        if cleanEmail.isEmpty {
+                            Text("Enter the 6-digit code sent to your email.")
+                        } else {
+                            Text("Enter the 6-digit code sent to \(cleanEmail).")
+                        }
+                    }
+                    .font(DesignTokens.Typography.body)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, DesignTokens.Spacing.sm)
 
                     // 6 crisp native OTP boxes with hidden AutoFill TextField
                     ZStack {
@@ -383,7 +395,7 @@ struct OnboardingPostCarouselFlow: View {
                                 let digit = idx < chars.count ? String(chars[idx]) : ""
                                 let isActive = isOTPFocused && idx == min(chars.count, otpBoxCount - 1)
 
-                                Text(digit)
+                                Text(verbatim: digit)
                                     .font(.title2.weight(.semibold).monospacedDigit())
                                     .foregroundStyle(.primary)
                                     .frame(maxWidth: .infinity)
@@ -461,7 +473,6 @@ struct OnboardingPostCarouselFlow: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: DesignTokens.Spacing.xs) {
                 OnboardingPrimaryCapsuleButton(
@@ -517,17 +528,9 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - 05 · Choose Your Interests (Feeds Discover Cold-Start)
 
     private var pickTopicsScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar(
-                onBack: onDismissToCarousel == nil ? nil : { step = .signIn },
-                trailingTitle: "Skip",
-                trailingIdentifier: "onboarding.topics.skip",
-                onTrailing: { completeTopicsSelection(skipped: true) }
-            )
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Choose Your Interests")
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Choose Your Interests")
                         .font(DesignTokens.Typography.screenTitle)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -598,7 +601,6 @@ struct OnboardingPostCarouselFlow: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: DesignTokens.Spacing.md) {
                 Text(topicsSelectionCaption)
@@ -624,22 +626,17 @@ struct OnboardingPostCarouselFlow: View {
     private var topicsSelectionCaption: String {
         let count = selectedTopicSlugs.count
         if count == 0 {
-            return "Choose topics above, or tap Skip"
+            return String(localized: "Choose topics above, or tap Skip")
         }
-        return count == 1 ? "1 topic selected" : "\(count) topics selected"
+        return String(localized: "\(count) topics selected")
     }
 
     // MARK: - 06 · Save from Any App (iOS Share Sheet Setup)
 
     private var saveFromAnyAppScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar {
-                step = .pickTopics
-            }
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    // The mock sheet is decorative; at large type the full-size instructions
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                // The mock sheet is decorative; at large type the full-size instructions
                     // are more useful than a miniature whose labels no longer fit.
                     if !dynamicTypeSize.isAccessibilitySize {
                         shareSheetPreviewStage
@@ -680,7 +677,6 @@ struct OnboardingPostCarouselFlow: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: DesignTokens.Spacing.xs) {
                 if let sampleShareURL = URL(string: "https://getreaderpod.app") {
@@ -711,7 +707,7 @@ struct OnboardingPostCarouselFlow: View {
                 Button {
                     step = .notifications
                 } label: {
-                    Text(hasOpenedShareMenu ? "Continue" : "Not Now")
+                    Text(hasOpenedShareMenu ? String(localized: "Continue") : String(localized: "Not Now"))
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .frame(maxWidth: .infinity, minHeight: 44)
@@ -772,7 +768,7 @@ struct OnboardingPostCarouselFlow: View {
 
                 VStack(spacing: 5) {
                     OnboardingAppIconBadge(size: 48, cornerRadius: 12)
-                    Text("ReaderPod")
+                    Text(verbatim: "ReaderPod")
                         .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(.primary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -807,7 +803,7 @@ struct OnboardingPostCarouselFlow: View {
             // Pin to Favorites row
             HStack(spacing: 10) {
                 OnboardingAppIconBadge(size: 26, cornerRadius: 6)
-                Text("ReaderPod")
+                Text(verbatim: "ReaderPod")
                     .font(DesignTokens.Typography.subheadlineMedium)
                     .foregroundStyle(.primary)
                 Spacer()
@@ -852,9 +848,9 @@ struct OnboardingPostCarouselFlow: View {
         }
     }
 
-    private func numberedStepRow(_ number: Int, _ text: String) -> some View {
+    private func numberedStepRow(_ number: Int, _ text: LocalizedStringKey) -> some View {
         HStack(spacing: DesignTokens.Spacing.md) {
-            Text("\(number)")
+            Text(number, format: .number)
                 .font(.footnote.weight(.semibold).monospacedDigit())
                 .foregroundStyle(.primary)
                 .frame(width: 24, height: 24)
@@ -870,14 +866,9 @@ struct OnboardingPostCarouselFlow: View {
     // MARK: - 07 · Stay Up to Date (Apple Books / Music Notification Primer)
 
     private var notificationsScreen: some View {
-        VStack(spacing: 0) {
-            topNavigationBar {
-                step = .saveFromAnyApp
-            }
-
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 0) {
-                    lockScreenPreviewStage
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 0) {
+                lockScreenPreviewStage
                         .padding(.top, DesignTokens.Spacing.lg)
                         .accessibilityHidden(true)
 
@@ -905,7 +896,6 @@ struct OnboardingPostCarouselFlow: View {
                 .frame(maxWidth: .infinity)
             }
             .scrollBounceBehavior(.basedOnSize)
-        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: DesignTokens.Spacing.xs) {
                 OnboardingPrimaryCapsuleButton(
@@ -1018,58 +1008,26 @@ struct OnboardingPostCarouselFlow: View {
             }
     }
 
-    // MARK: - Top Navigation Bar
+    // MARK: - Native Toolbar Navigation
 
-    private func topNavigationBar(
-        onBack: (() -> Void)?,
-        trailingTitle: String? = nil,
-        trailingIdentifier: String? = nil,
-        onTrailing: (() -> Void)? = nil
-    ) -> some View {
-        HStack {
-            if let onBack {
-                Button(action: onBack) {
-                    Image(systemName: "chevron.left")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .background(secondarySurface, in: Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(
-                                    DesignTokens.Colors.hairlineBorder(
-                                        for: colorScheme,
-                                        contrast: colorSchemeContrast
-                                    ),
-                                    lineWidth: DesignTokens.Border.hairline
-                                )
-                        )
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Back")
-                .accessibilityIdentifier("onboarding.nav.back")
-
-            }
-            Spacer()
-
-            if let trailingTitle, let onTrailing {
-                Button(action: onTrailing) {
-                    Text(trailingTitle)
-                        .font(.body)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier(trailingIdentifier ?? "onboarding.nav.trailing")
-            }
+    /// In-flow back transitions for sub-steps inside `OnboardingPostCarouselFlow`.
+    /// When `step == .signIn` with `onDismissToCarousel != nil`, the native `NavigationStack`
+    /// system back button and interactive edge swipe-back handle popping to Welcome directly.
+    private var inFlowBackAction: (() -> Void)? {
+        switch step {
+        case .signIn, .verifying:
+            return nil
+        case .email:
+            return { step = .signIn }
+        case .otp:
+            return { step = .email }
+        case .pickTopics:
+            return onDismissToCarousel == nil ? nil : { step = .signIn }
+        case .saveFromAnyApp:
+            return { step = .pickTopics }
+        case .notifications:
+            return { step = .saveFromAnyApp }
         }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.top, DesignTokens.Spacing.sm)
-        .frame(maxWidth: 560)
-        .frame(maxWidth: .infinity)
     }
 
     // MARK: - Actions (Real Clerk Auth, Real Discover Topic Sync, Real UNUserNotificationCenter)
@@ -1089,11 +1047,11 @@ struct OnboardingPostCarouselFlow: View {
                 resendTrigger += 1
                 step = .otp
             } catch {
-                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: String(localized: "Email"))
                 alertAction = .retrySendEmail
-                alertTitle = mapped.title == "Email Sign In Failed" ? "Unable to Send Code" : mapped.title
-                alertMessage = mapped.title == "Email Sign In Failed"
-                    ? "We couldn’t send a verification code right now. Check your email address and connection, then try again."
+                alertTitle = mapped.isFallback ? String(localized: "Unable to Send Code") : mapped.title
+                alertMessage = mapped.isFallback
+                    ? String(localized: "We couldn’t send a verification code right now. Check your email address and connection, then try again.")
                     : mapped.message
                 isShowingAlert = true
             }
@@ -1105,8 +1063,8 @@ struct OnboardingPostCarouselFlow: View {
         guard !isLoading else { return }
         guard let flow = emailFlow else {
             alertAction = .sendNewCode
-            alertTitle = "Code Expired"
-            alertMessage = "Your verification session expired. Request a new 6-digit code to continue."
+            alertTitle = String(localized: "Code Expired")
+            alertMessage = String(localized: "Your verification session expired. Request a new 6-digit code to continue.")
             isShowingAlert = true
             return
         }
@@ -1118,11 +1076,11 @@ struct OnboardingPostCarouselFlow: View {
                 authenticationSucceeded()
             } catch {
                 otpCode = ""
-                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: "Email")
+                let mapped = OnboardingErrorMapper.friendlyAuthMessage(for: error, provider: String(localized: "Email"))
                 alertAction = mapped.isExpiredCode ? .sendNewCode : .retryOTPOrResend
-                alertTitle = mapped.title == "Email Sign In Failed" ? "Verification Failed" : mapped.title
-                alertMessage = mapped.title == "Email Sign In Failed"
-                    ? "We couldn’t verify that code. Check your email and try again, or send a new code."
+                alertTitle = mapped.isFallback ? String(localized: "Verification Failed") : mapped.title
+                alertMessage = mapped.isFallback
+                    ? String(localized: "We couldn’t verify that code. Check your email and try again, or send a new code.")
                     : mapped.message
                 isShowingAlert = true
                 step = .otp

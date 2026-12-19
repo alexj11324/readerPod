@@ -4,11 +4,12 @@ import SwiftUI
 import UIKit
 #endif
 
-/// Reading queue (Figma 02A, 02B, and 02C):
-/// Get Started checklist card, removable active sort/filter/tag chips, single-line rows with
-/// publish date / read checkmark / tag pills / star & highlight badges, native Save Link alert,
-/// Tags half-sheet, Import a library sheet, Phone save modal,
-/// and Bulk Select mode.
+// The Share menu's app row uses the containing app name (including a side-by-side Dev build).
+private let queueShareDestinationName = (Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+    ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleName") as? String)
+    ?? "ReaderPod"
+
+/// A reading list with native URL import. Incoming Share Extension saves originate in the source app.
 public struct QueueListView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -18,11 +19,19 @@ public struct QueueListView: View {
         case read = "Read"
 
         var id: String { rawValue }
+
+        var localizedLabel: String {
+            switch self {
+            case .unread: return String(localized: "Unread")
+            case .read: return String(localized: "Read")
+            }
+        }
     }
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSegment: QueueSegment = .unread
     @State private var isShowingArchive: Bool = false
+    @State private var isShowingSaveGuide: Bool = false
     @State private var editMode: EditMode = .inactive
     @State private var selectedIDs: Set<String> = []
 
@@ -30,7 +39,6 @@ public struct QueueListView: View {
         case tags
         case editTags(LibraryItemViewModel)
         case importLibrary
-        case phoneSetup
 
         var id: String {
             switch self {
@@ -40,8 +48,6 @@ public struct QueueListView: View {
                 return "editTags-\(item.id)"
             case .importLibrary:
                 return "importLibrary"
-            case .phoneSetup:
-                return "phoneSetup"
             }
         }
     }
@@ -52,6 +58,7 @@ public struct QueueListView: View {
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
         self.store = store
@@ -99,6 +106,11 @@ public struct QueueListView: View {
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
+        .sheet(isPresented: $isShowingSaveGuide) {
+            QueueShareGuideSheet(destinationName: queueShareDestinationName)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
                 if let undo = store.undoSnapshot {
@@ -108,7 +120,7 @@ public struct QueueListView: View {
                         onDismiss: { store.dismissUndo() }
                     )
                 } else if store.isAddingArticleToastVisible {
-                    DarkStatusToast(message: "Saving to Queue…")
+                    DarkStatusToast(message: String(localized: "Saving to Queue…"))
                 }
 
                 if isBulkSelecting {
@@ -134,7 +146,7 @@ public struct QueueListView: View {
             .padding(.top, 6)
             .padding(.bottom, 12)
         }
-        .navigationTitle(isBulkSelecting ? headerTitle : "Queue")
+        .navigationTitle(isBulkSelecting ? headerTitle : String(localized: "Queue"))
         .navigationBarTitleDisplayMode(isBulkSelecting ? .inline : .large)
         .toolbarVisibility(isBulkSelecting ? .hidden : .automatic, for: .tabBar)
         .toolbar {
@@ -163,7 +175,7 @@ public struct QueueListView: View {
                 ToolbarItem(placement: .principal) {
                     Picker("Queue View", selection: $selectedSegment) {
                         ForEach(QueueSegment.allCases) { segment in
-                            Text(segment.rawValue).tag(segment)
+                            Text(segment.localizedLabel).tag(segment)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -180,10 +192,10 @@ public struct QueueListView: View {
                         showSortOptions: true,
                         showReadStatusFilters: false,
                         canSelectItems: !items.isEmpty,
-                        onOpenFromPhone: { activeSheet = .phoneSetup },
                         onOpenTags: { activeSheet = .tags },
                         onOpenImport: { activeSheet = .importLibrary },
                         onOpenArchive: { isShowingArchive = true },
+                        onOpenSaveGuide: { isShowingSaveGuide = true },
                         onStartSelect: { editMode = .active }
                     )
                 }
@@ -227,15 +239,6 @@ public struct QueueListView: View {
                 ImportLibrarySheet(store: store)
                     .presentationDetents([.medium, .large])
                     .presentationDragIndicator(.visible)
-            case .phoneSetup:
-                SetUpLinkSavingSheet(
-                    onCompleted: {
-                        store.hasEnabledSaveFromPhone = true
-                        activeSheet = nil
-                    }
-                )
-                .presentationDetents([.medium, .large])
-                .presentationDragIndicator(.visible)
             }
         }
         .alert("Add Tag to Selected", isPresented: $isShowingBulkTagPrompt) {
@@ -254,38 +257,55 @@ public struct QueueListView: View {
                 bulkTagInput = ""
             }
         }
-        .confirmationDialog(
-            "Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "item" : "items")?",
-            isPresented: $isConfirmingBulkDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete \(selectedIDs.count) \(selectedIDs.count == 1 ? "Item" : "Items")", role: .destructive) {
-                store.bulkDelete(selectedIDs)
-                exitBulkSelect()
+        .background(
+            Color.clear.alert(
+                "Delete \(selectedIDs.count) items?",
+                isPresented: $isConfirmingBulkDelete
+            ) {
+                Button("Delete \(selectedIDs.count) Items", role: .destructive) {
+                    store.bulkDelete(selectedIDs)
+                    exitBulkSelect()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Selected items will be removed from your library. You can still undo immediately afterward.")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
-        }
+        )
         .task {
+            imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, lookaheadCount: 12)
             await store.backfillMissingAutoTagsIfNeeded()
+        }
+        .onDisappear {
+            imagePrefetchCoordinator.reset()
         }
     }
 
     private var headerTitle: String {
         if isBulkSelecting {
-            return selectedIDs.isEmpty ? "Select items" : "\(selectedIDs.count) selected"
+            return selectedIDs.isEmpty
+                ? String(localized: "Select items")
+                : String(localized: "\(selectedIDs.count) selected")
         }
-        return selectedSegment.rawValue
+        return selectedSegment.localizedLabel
+    }
+
+    private var canShowIncomingSaveTip: Bool {
+        !isBulkSelecting && selectedSegment == .unread && !hasActiveChips
+            && !store.isLoadingEmptyLibrary
+            && !store.isGetStartedDismissed && !store.hasEnabledSaveFromPhone
+            && !store.items.contains { $0.savedVia == .shareExtension }
     }
 
     private var emptyStateTitle: String {
         if store.queueFilter.isActive {
-            return "No items match your filters"
+            return String(localized: "No items match your filters")
         }
         switch selectedSegment {
-        case .unread: return "You're all caught up"
-        case .read: return "No read articles yet"
+        case .unread:
+            return store.items.contains { $0.state == .queue }
+                ? String(localized: "You’re all caught up")
+                : String(localized: "No saved articles yet")
+        case .read: return String(localized: "No read articles yet")
         }
     }
 
@@ -302,19 +322,15 @@ public struct QueueListView: View {
                     .selectionDisabled(true)
             }
 
-            if !store.isGetStartedDismissed && !isBulkSelecting && !hasActiveChips && selectedSegment == .unread {
-                GetStartedChecklistCard(
-                    phoneCompleted: store.hasEnabledSaveFromPhone,
-                    onEnablePhone: { activeSheet = .phoneSetup },
-                    onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            store.isGetStartedDismissed = true
-                        }
+            if !items.isEmpty && canShowIncomingSaveTip {
+                QueueIncomingSaveTip(onShowGuide: { isShowingSaveGuide = true }) {
+                    withAnimation {
+                        store.isGetStartedDismissed = true
                     }
-                )
+                }
                 .listRowBackground(surfaceBackground)
                 .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 10, trailing: 16))
+                .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 6, trailing: 16))
                 .selectionDisabled(true)
             }
 
@@ -330,7 +346,17 @@ public struct QueueListView: View {
                 VStack(spacing: 12) {
                     Text(emptyStateTitle)
                         .font(.headline)
-                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                        .foregroundStyle(.primary)
+                        .accessibilityAddTraits(.isHeader)
+                    if canShowIncomingSaveTip {
+                        QueueIncomingSaveInstruction()
+                            .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                    }
                     if store.queueFilter.isActive {
                         Button("Clear Filters") {
                             store.queueFilter.reset()
@@ -340,7 +366,9 @@ public struct QueueListView: View {
                         Button {
                             store.isPresentingSaveLinkSheet = true
                         } label: {
-                            Text("Save a Link")
+                            Text("Enter or paste a link")
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(Color(uiColor: .systemBackground))
                                 .padding(.horizontal, 22)
@@ -349,6 +377,9 @@ public struct QueueListView: View {
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
+                        if canShowIncomingSaveTip {
+                            QueueSaveGuideLink { isShowingSaveGuide = true }
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -359,6 +390,9 @@ public struct QueueListView: View {
             } else {
                 ForEach(items) { item in
                     rowContainer(for: item)
+                        .onAppear {
+                            imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, currentItemID: item.id)
+                        }
                         .listRowBackground(surfaceBackground)
                         .listRowSeparator(.hidden)
                         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
@@ -369,7 +403,7 @@ public struct QueueListView: View {
                             } label: {
                                 Label(
                                     isRead ? "Unread" : "Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             .tint(.blue)
@@ -388,7 +422,7 @@ public struct QueueListView: View {
                             } label: {
                                 Label(
                                     isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             Button {
@@ -458,22 +492,22 @@ public struct QueueListView: View {
                     }
                 }
                 if store.queueFilter.readStatus != .all {
-                    removableChip(store.queueFilter.readStatus == .read ? "Read" : store.queueFilter.readStatus.label) {
+                    removableChip(store.queueFilter.readStatus == .read ? String(localized: "Read") : store.queueFilter.readStatus.label) {
                         store.queueFilter.readStatus = .all
                     }
                 }
                 if let maxMin = store.queueFilter.maxMinutes {
-                    removableChip(maxMin <= 5 ? "Under 5 Min" : "Under \(maxMin) Min") {
+                    removableChip(maxMin <= 5 ? String(localized: "Under 5 Min") : String(localized: "Under \(maxMin) Min")) {
                         store.queueFilter.maxMinutes = nil
                     }
                 }
                 if store.queueFilter.oldieOnly {
-                    removableChip("Older Saves") {
+                    removableChip(String(localized: "Older Saves")) {
                         store.queueFilter.oldieOnly = false
                     }
                 }
                 if store.queueFilter.noTagsOnly {
-                    removableChip("Untagged") {
+                    removableChip(String(localized: "Untagged")) {
                         store.queueFilter.noTagsOnly = false
                     }
                 }
@@ -488,7 +522,7 @@ public struct QueueListView: View {
                     }
                 }
                 if store.queueFilter.favoritesOnly {
-                    removableChip("Favorites") {
+                    removableChip(String(localized: "Favorites")) {
                         store.queueFilter.favoritesOnly = false
                     }
                 }
@@ -498,14 +532,14 @@ public struct QueueListView: View {
 
     private func sourceTypeChipLabel(for sourceType: SourceType) -> String {
         switch sourceType {
-        case .web: return "Web Articles"
-        case .xPost: return "X Posts"
-        case .xArticle: return "X Articles"
-        case .wechat: return "WeChat"
-        case .youtube: return "YouTube"
-        case .podcast: return "Podcasts"
-        case .pdf: return "PDFs"
-        case .epub: return "EPUBs"
+        case .web: return String(localized: "Web Articles")
+        case .xPost: return String(localized: "X Posts")
+        case .xArticle: return String(localized: "X Articles")
+        case .wechat: return String(localized: "WeChat")
+        case .youtube: return String(localized: "YouTube")
+        case .podcast: return String(localized: "Podcasts")
+        case .pdf: return String(localized: "PDFs")
+        case .epub: return String(localized: "EPUBs")
         }
     }
 
@@ -540,21 +574,18 @@ public struct QueueListView: View {
                 Circle()
                     .fill(Color(red: 0.62, green: 0.36, blue: 0.94))
                     .frame(width: 7, height: 7)
-                Text(
-                    store.trialDaysRemaining == 1
-                        ? "1 day left in Pro trial"
-                        : "\(store.trialDaysRemaining) days left in Pro trial"
-                )
+                Text("\(store.trialDaysRemaining) days left in Pro trial")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.primary.opacity(0.85))
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .readerPodGlassCapsule(prominent: false)
+            .readerPodGlassCapsule(prominent: false, interactive: false)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("queue.pro_trial_pill")
     }
 
     @ViewBuilder
@@ -604,90 +635,67 @@ public struct QueueListView: View {
     }
 }
 
-// MARK: - Get Started Checklist Card (Figma 30:1661, 30:1733, 30:435)
+// MARK: - Incoming saves
 
-struct GetStartedChecklistCard: View {
-    let phoneCompleted: Bool
-    let onEnablePhone: () -> Void
+private struct QueueIncomingSaveInstruction: View {
+    var body: some View {
+        Text("In Safari, tap \(Image(systemName: "square.and.arrow.up")) Share, then choose \(queueShareDestinationName).")
+            .accessibilityLabel("In Safari, tap Share, then choose \(queueShareDestinationName).")
+            .font(.subheadline)
+            .foregroundStyle(.primary)
+    }
+}
+
+private struct QueueIncomingSaveTip: View {
+    let onShowGuide: () -> Void
     let onDismiss: () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Get Started")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                Spacer()
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Save from other apps")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    QueueIncomingSaveInstruction()
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("queue.incomingSave.hint")
+                .frame(maxWidth: .infinity, alignment: .leading)
+
                 Button(action: onDismiss) {
                     Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
+                        .font(.footnote.weight(.semibold))
                         .foregroundStyle(.secondary)
-                        .frame(width: 44, height: 44, alignment: .trailing)
+                        .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Dismiss Get Started card")
+                .accessibilityLabel("Dismiss save tip")
+                .accessibilityIdentifier("queue.incomingSave.dismiss")
             }
-
-            checklistRow(
-                icon: "iphone",
-                iconBackground: Color(red: 0.24, green: 0.72, blue: 0.36),
-                title: "Save from your phone",
-                isCompleted: phoneCompleted,
-                action: onEnablePhone
-            )
-        }
-        .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(colorScheme == .dark ? Color(red: 0.14, green: 0.14, blue: 0.16) : Color.white)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.75)
-        )
-        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.04), radius: 8, y: 2)
-    }
-
-    private func checklistRow(
-        icon: String,
-        iconBackground: Color,
-        title: String,
-        isCompleted: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(iconBackground)
-                    .frame(width: 28, height: 28)
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-
-            Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.primary)
-
-            Spacer()
-
-            if isCompleted {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.title3)
-                    .foregroundStyle(.primary)
-            } else {
-                Button("Set Up", action: action)
-                    .font(.footnote.weight(.semibold))
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
-                    .tint(.blue)
-                    .frame(minHeight: 44)
-            }
+            QueueSaveGuideLink(action: onShowGuide)
+            Divider()
         }
     }
 }
 
+private struct QueueSaveGuideLink: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Text("See how")
+                .font(.subheadline.weight(.semibold))
+                .underline()
+                .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.primary)
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("See how to save from Safari")
+        .accessibilityIdentifier("queue.saveGuide.open")
+    }
+}

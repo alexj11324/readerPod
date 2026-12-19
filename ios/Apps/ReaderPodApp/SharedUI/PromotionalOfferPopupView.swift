@@ -9,18 +9,17 @@ import SwiftUI
 /// - Displays ONLY real localized StoreKit 2 / RevenueCat prices (zero hardcoded currency literals or fake discounts).
 /// - Clearly discloses promotional/trial duration, regular renewal price, billing cadence, and 24h cancellation terms.
 /// - Retains Restore Purchases, native StoreKit 2 Offer Code Redemption, Privacy Policy, and Terms of Service links.
-/// - Provides unobscured close (`xmark`) and "Not Now" dismissal actions (zero dark patterns or fake countdown timers).
+/// - Provides an unobscured close (`xmark`) dismissal action (zero dark patterns or fake countdown timers).
 public struct PromotionalOfferPopupView: View {
-    private struct HighlightRow: Identifiable {
-        let id: String
-        let icon: String
-        let title: String
-        let subtitle: String
-    }
-
     private enum RetryAction {
         case purchase
         case restore
+        case restoreExisting
+
+        var buttonTitle: String {
+            if case .restoreExisting = self { return String(localized: "Restore Purchases") }
+            return String(localized: "Try Again")
+        }
     }
 
     public let offer: ResolvedStoreKitPromoOffer
@@ -29,7 +28,9 @@ public struct PromotionalOfferPopupView: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     @State private var isPurchasing: Bool = false
+    @State private var isCheckingSubscription: Bool = false
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
     @State private var offerCodeSheetOpenedAt = Date()
@@ -40,27 +41,6 @@ public struct PromotionalOfferPopupView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
     @State private var ctaTapCount: Int = 0
-
-    private let highlights: [HighlightRow] = [
-        HighlightRow(
-            id: "tts",
-            icon: "waveform",
-            title: "Unlimited Text-to-Speech",
-            subtitle: "Unlimited standard voices plus access to frontier TTS models."
-        ),
-        HighlightRow(
-            id: "translate",
-            icon: "globe",
-            title: "Side-by-Side Translation",
-            subtitle: "Read original and translated text together as you scroll."
-        ),
-        HighlightRow(
-            id: "ai",
-            icon: "text.alignleft",
-            title: "Folio AI, Discover & Feeds",
-            subtitle: "Cited Q&A, personalized picks, newsletters, and feeds."
-        )
-    ]
 
     public init(
         offer: ResolvedStoreKitPromoOffer,
@@ -145,18 +125,17 @@ public struct PromotionalOfferPopupView: View {
                             .multilineTextAlignment(.center)
                             .lineSpacing(1)
 
-                        Text(presentation.subheadline)
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white.opacity(0.76))
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !presentation.subheadline.isEmpty {
+                            Text(presentation.subheadline)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.horizontal, DesignTokens.Spacing.xl)
 
                     offerPriceCard
-                        .padding(.horizontal, DesignTokens.Spacing.xl)
-
-                    benefitsCard
                         .padding(.horizontal, DesignTokens.Spacing.xl)
                 }
                 .padding(.top, DesignTokens.Spacing.xs)
@@ -171,6 +150,12 @@ public struct PromotionalOfferPopupView: View {
         }
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(isPurchasing || isRestoring || isSyncingOfferCode)
+        .task {
+            // Verify status up front so the claim CTA can proceed straight into checkout when tapped.
+            if ReaderPodAppStore.current?.canCheckOutSubscription != true {
+                await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+            }
+        }
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
                 guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }
@@ -205,21 +190,21 @@ public struct PromotionalOfferPopupView: View {
                             )
                         ]
                     )
-                    feedbackAlertTitle = "Redemption Unavailable"
-                    feedbackAlertMessage = "Couldn’t open the App Store offer code sheet right now. Please try again later."
+                    feedbackAlertTitle = String(localized: "Redemption Unavailable")
+                    feedbackAlertMessage = String(localized: "Couldn’t open the App Store offer code sheet right now. Please try again later.")
                     isPresentingFeedbackAlert = true
                 }
             }
         }
         .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
             if let retryAction = pendingRetryAction {
-                Button("Try Again") {
+                Button(retryAction.buttonTitle) {
                     pendingRetryAction = nil
                     Task {
                         switch retryAction {
                         case .purchase:
-                            await claimOffer()
-                        case .restore:
+                            await startClaim()
+                        case .restore, .restoreExisting:
                             await restorePurchases()
                         }
                     }
@@ -252,7 +237,7 @@ public struct PromotionalOfferPopupView: View {
                     )
                     .accessibilityHidden(true)
 
-                Text("ReaderPod")
+                Text(verbatim: "ReaderPod")
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(.white)
 
@@ -261,23 +246,24 @@ public struct PromotionalOfferPopupView: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
-            Button(action: onDismiss) {
+            Button(action: closePopup) {
                 Image(systemName: "xmark")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(.white.opacity(0.90))
                     .frame(width: 36, height: 36)
-                    .readerPodGlassCircle()
+                    .readerPodGlassCircle(interactive: false)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isPurchasing || isRestoring || isSyncingOfferCode)
             .accessibilityLabel("Close offer")
-            .accessibilityIdentifier("promoPopupCloseButton")
+            .accessibilityIdentifier("promo.close_button")
         }
         .padding(.leading, DesignTokens.Spacing.xl)
         .padding(.trailing, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.top, DesignTokens.Spacing.md)
+        .padding(.bottom, DesignTokens.Spacing.sm)
         .background {
             LinearGradient(
                 stops: [
@@ -289,7 +275,13 @@ public struct PromotionalOfferPopupView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
         }
+    }
+
+    private func closePopup() {
+        onDismiss()
+        dismiss()
     }
 
     private var offerBadgePill: some View {
@@ -302,13 +294,13 @@ public struct PromotionalOfferPopupView: View {
                 .font(DesignTokens.Typography.captionSemibold)
 
             if let endDate = presentation.campaignEndDate {
-                Text("·")
+                Text(verbatim: "·")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                     .accessibilityHidden(true)
                 Text("Ends \(endDate.formatted(date: .abbreviated, time: .omitted))")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
         }
         .foregroundStyle(.white)
@@ -326,14 +318,9 @@ public struct PromotionalOfferPopupView: View {
     private var offerPriceCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
             HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(presentation.planTitle)
-                        .font(DesignTokens.Typography.cardTitle)
-                        .foregroundStyle(.white)
-                    Text(presentation.billingPeriodLabel)
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.white.opacity(0.68))
-                }
+                Text(presentation.planTitle)
+                    .font(DesignTokens.Typography.cardTitle)
+                    .foregroundStyle(.white)
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
 
@@ -365,23 +352,18 @@ public struct PromotionalOfferPopupView: View {
 
                 Text(presentation.primaryPriceSuffix)
                     .font(DesignTokens.Typography.subheadlineMedium)
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                     .lineLimit(1)
 
                 if let struckRegular = presentation.struckThroughRegularPrice {
                     Text(struckRegular)
                         .font(DesignTokens.Typography.subheadline)
-                        .strikethrough(true, color: .white.opacity(0.55))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .strikethrough(true, color: DesignTokens.Colors.obsidianMutedText)
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
             }
-
-            Text(presentation.offerTermSummary)
-                .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(.white.opacity(0.80))
-                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.md)
@@ -397,99 +379,53 @@ public struct PromotionalOfferPopupView: View {
         .accessibilityElement(children: .combine)
     }
 
-    // MARK: - Compact Pro Highlights
-
-    private var benefitsCard: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm + 2) {
-            ForEach(highlights) { row in
-                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: row.icon)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.title)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white)
-                        Text(row.subtitle)
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.74))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .fill(DesignTokens.Colors.obsidianSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-        )
-    }
-
     // MARK: - Pinned Bottom Dock (CTA + Guideline 3.1.2(c) Disclosure + Legal)
 
     private var pinnedBottomDock: some View {
         VStack(spacing: DesignTokens.Spacing.xs + 2) {
             Button {
                 ctaTapCount &+= 1
-                Task { await claimOffer() }
+                Task { await startClaim() }
             } label: {
                 HStack(spacing: DesignTokens.Spacing.sm) {
-                    if isPurchasing {
+                    if isProEntitled {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(DesignTokens.Typography.subheadlineSemibold)
+                            .accessibilityHidden(true)
+                    } else if isPurchasing || isCheckingSubscription {
                         ProgressView()
                             .tint(.black)
                     }
-                    Text(
-                        isProEntitled ? "ReaderPod Pro Active"
-                            : (ReaderPodAppStore.current?.canCheckOutSubscription == true
-                                ? presentation.ctaTitle : "Subscription status unverified")
-                    )
+                    Text(isProEntitled ? String(localized: "ReaderPod Pro Active") : presentation.ctaTitle)
                         .font(DesignTokens.Typography.cardTitle)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
                 }
-                .foregroundStyle(.black)
+                .foregroundStyle(isProEntitled ? .white.opacity(0.88) : .black)
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 52)
-                .background(.white, in: Capsule())
+                .background(
+                    isProEntitled ? DesignTokens.Colors.obsidianSurface : Color.white,
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule()
+                        .strokeBorder(
+                            isProEntitled ? DesignTokens.Colors.obsidianBorder : Color.clear,
+                            lineWidth: DesignTokens.Border.hairline
+                        )
+                )
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(
-                ReaderPodAppStore.current?.canCheckOutSubscription != true
-                    || isProEntitled || isPurchasing || isRestoring || isSyncingOfferCode
-            )
-            .opacity(isProEntitled ? 0.72 : 1.0)
+            .disabled(isProEntitled || isPurchasing || isCheckingSubscription || isRestoring || isSyncingOfferCode)
             .sensoryFeedback(.impact(weight: .medium), trigger: ctaTapCount)
             .accessibilityIdentifier("promoPopupClaimButton")
 
-            Button(action: onDismiss) {
-                Text("Not Now")
-                    .font(DesignTokens.Typography.subheadlineMedium)
-                    .foregroundStyle(.white.opacity(0.74))
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isPurchasing || isRestoring || isSyncingOfferCode)
-            .accessibilityIdentifier("promoPopupDismissButton")
-
             Text(presentation.renewalDisclosureText)
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.68))
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -499,7 +435,7 @@ public struct PromotionalOfferPopupView: View {
                 } label: {
                     Text(isRestoring ? "Restoring…" : "Restore Purchases")
                         .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.white.opacity(0.76))
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -509,7 +445,13 @@ public struct PromotionalOfferPopupView: View {
                 if presentation.allowsOfferCodeRedemption && LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     dotSeparator
                     Button {
-                        guard let account = LiveServicesManager.productReadLease else { return }
+                        guard let account = LiveServicesManager.productReadLease else {
+                            pendingRetryAction = nil
+                            feedbackAlertTitle = LiveServicesManager.CheckoutBlock.signInRequired.title
+                            feedbackAlertMessage = LiveServicesManager.offerCodeSignInRequiredMessage
+                            isPresentingFeedbackAlert = true
+                            return
+                        }
                         offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
@@ -527,7 +469,7 @@ public struct PromotionalOfferPopupView: View {
                     } label: {
                         Text(isSyncingOfferCode ? "Redeeming…" : "Redeem Code")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.78)
                             .frame(minHeight: 44)
@@ -539,11 +481,11 @@ public struct PromotionalOfferPopupView: View {
 
                 dotSeparator
 
-                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                if let privacyURL = ReaderPodLegalURLs.privacy {
                     Link(destination: privacyURL) {
                         Text("Privacy")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -551,11 +493,11 @@ public struct PromotionalOfferPopupView: View {
 
                 dotSeparator
 
-                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                if let termsURL = ReaderPodLegalURLs.terms {
                     Link(destination: termsURL) {
                         Text("Terms")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -581,13 +523,37 @@ public struct PromotionalOfferPopupView: View {
     }
 
     private var dotSeparator: some View {
-        Text("·")
+        Text(verbatim: "·")
             .font(DesignTokens.Typography.caption)
-            .foregroundStyle(.white.opacity(0.45))
+            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
             .accessibilityHidden(true)
     }
 
     // MARK: - Purchase & Restore Actions
+
+    /// Verifies subscription status inline when needed, then proceeds straight into the claim purchase.
+    @MainActor
+    private func startClaim() async {
+        guard !isPurchasing, !isCheckingSubscription else { return }
+        if ReaderPodAppStore.current?.canCheckOutSubscription != true {
+            isCheckingSubscription = true
+            await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+            isCheckingSubscription = false
+        }
+        guard ReaderPodAppStore.current?.canCheckOutSubscription == true else {
+            let block = LiveServicesManager.currentCheckoutBlock
+            switch block {
+            case .signInRequired: pendingRetryAction = nil
+            case .existingStoreKitSubscription: pendingRetryAction = .restoreExisting
+            case .unverified: pendingRetryAction = .purchase
+            }
+            feedbackAlertTitle = block.title
+            feedbackAlertMessage = block.message
+            isPresentingFeedbackAlert = true
+            return
+        }
+        await claimOffer()
+    }
 
     @MainActor
     private func claimOffer() async {
@@ -615,8 +581,8 @@ public struct PromotionalOfferPopupView: View {
                 onActivateTier(resolvedTier)
             case .pendingApproval:
                 pendingRetryAction = nil
-                feedbackAlertTitle = "Purchase Pending"
-                feedbackAlertMessage = "Your App Store purchase is awaiting approval or confirmation."
+                feedbackAlertTitle = String(localized: "Purchase Pending")
+                feedbackAlertMessage = String(localized: "Your App Store purchase is awaiting approval or confirmation.")
                 isPresentingFeedbackAlert = true
             case .cancelled:
                 pendingRetryAction = nil
@@ -651,8 +617,8 @@ public struct PromotionalOfferPopupView: View {
             if restoredTier.isPaid {
                 onActivateTier(restoredTier)
             } else {
-                feedbackAlertTitle = "No Active Subscription"
-                feedbackAlertMessage = "No active ReaderPod Plus or Pro subscription was found for this Apple Account."
+                feedbackAlertTitle = String(localized: "No Active Subscription")
+                feedbackAlertMessage = String(localized: "No active ReaderPod Plus or Pro subscription was found for this Apple Account.")
                 isPresentingFeedbackAlert = true
             }
         } catch {
@@ -675,10 +641,10 @@ extension ResolvedStoreKitPromoOffer {
     /// (zero hardcoded currency string literals).
     static func debugPreviewFixture() -> ResolvedStoreKitPromoOffer {
         let currencyCode = Locale.current.currency?.identifier ?? "USD"
-        let regularDecimal = Decimal(string: "89.99") ?? 89.99
+        let regularDecimal = Decimal(string: "143.99") ?? 143.99
         let promoDecimal = Decimal(string: "59.99") ?? 59.99
         let product = PromoStoreProductSnapshot(
-            productID: "app.readerpod.pro.annual",
+            productID: ReaderPodSubscriptionCatalog.proAnnualProductID,
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: regularDecimal.formatted(.currency(code: currencyCode)),
             price: regularDecimal,

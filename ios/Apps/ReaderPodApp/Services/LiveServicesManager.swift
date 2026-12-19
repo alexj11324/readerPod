@@ -113,11 +113,11 @@ public enum LiveServicesManager {
         public var errorDescription: String? {
             switch self {
             case .notConfigured:
-                return "Subscriptions are not configured in this build yet."
+                return String(localized: "Subscriptions are not configured in this build yet.")
             case .packageUnavailable:
-                return "The selected subscription plan is not currently available."
+                return String(localized: "The selected subscription plan is not currently available.")
             case .subscriptionUnverified:
-                return "We couldn’t verify your subscription. Check your status before trying to subscribe again."
+                return String(localized: "We couldn’t verify your subscription. Check your status before trying to subscribe again.")
             }
         }
     }
@@ -130,11 +130,11 @@ public enum LiveServicesManager {
         public var errorDescription: String? {
             switch self {
             case .notConfigured:
-                return "Subscriptions are not configured in this build yet."
+                return String(localized: "Subscriptions are not configured in this build yet.")
             case .noOfferingAvailable:
-                return "Subscription plans are currently unavailable. Please try again later."
+                return String(localized: "Subscription plans are currently unavailable. Please try again later.")
             case .packageUnavailable:
-                return "The selected subscription plan is not currently available."
+                return String(localized: "The selected subscription plan is not currently available.")
             }
         }
     }
@@ -146,9 +146,9 @@ public enum LiveServicesManager {
         public var errorDescription: String? {
             switch self {
             case .notConfigured:
-                return "Authentication is not configured in this build yet."
+                return String(localized: "Authentication is not configured in this build yet.")
             case .notSignedIn:
-                return "You must be signed in to manage this account."
+                return String(localized: "You must be signed in to manage this account.")
             }
         }
     }
@@ -164,43 +164,51 @@ public enum LiveServicesManager {
         case sessionNotEstablished(provider: String)
         case sessionPendingTasks(provider: String)
 
+        private static func localizedProviderName(_ provider: String) -> String {
+            provider == "Email" ? String(localized: "Email") : provider
+        }
+
         public var errorDescription: String? {
             switch self {
             case .incompleteSignIn(let status, let provider):
+                let displayProvider = Self.localizedProviderName(provider)
                 switch status {
                 case "needs_identifier":
-                    return "Please enter your email address to continue signing in with \(provider)."
+                    return String(localized: "Please enter your email address to continue signing in with \(displayProvider).")
                 case "needs_first_factor":
-                    return "\(provider) sign-in requires an additional verification step before continuing. Please try again."
+                    return String(localized: "\(displayProvider) sign-in requires an additional verification step before continuing. Please try again.")
                 case "needs_second_factor":
-                    return "Two-factor verification is required for this account. Try another sign-in method or update your account security settings."
+                    return String(localized: "Two-factor verification is required for this account. Try another sign-in method or update your account security settings.")
                 case "needs_new_password":
-                    return "This account requires a password reset before signing in."
+                    return String(localized: "This account requires a password reset before signing in.")
                 case "needs_client_trust":
-                    return "Additional device verification is required before signing in on this device. Please try again."
+                    return String(localized: "Additional device verification is required before signing in on this device. Please try again.")
                 default:
-                    return "\(provider) sign-in did not finish. Please try again."
+                    return String(localized: "\(displayProvider) sign-in did not finish. Please try again.")
                 }
             case .incompleteSignUp(let status, let missingFields, let unverifiedFields, let provider):
+                let displayProvider = Self.localizedProviderName(provider)
                 if status == "abandoned" {
-                    return "Your \(provider) sign-up session expired. Please start again."
+                    return String(localized: "Your \(displayProvider) sign-up session expired. Please start again.")
                 }
                 if !missingFields.isEmpty {
-                    let list = missingFields.joined(separator: ", ")
-                    let fallbackHint = provider == "Email"
-                        ? "Please try another sign-in method."
-                        : "Try signing in with Email instead."
-                    return "Account creation with \(provider) couldn't finish because additional profile information is required (\(list)). \(fallbackHint)"
+                    let list = missingFields.formatted(.list(type: .and))
+                    if provider == "Email" {
+                        return String(localized: "Account creation with \(displayProvider) couldn't finish because additional profile information is required (\(list)). Please try another sign-in method.")
+                    }
+                    return String(localized: "Account creation with \(displayProvider) couldn't finish because additional profile information is required (\(list)). Try signing in with Email instead.")
                 }
                 if !unverifiedFields.isEmpty {
-                    let list = unverifiedFields.joined(separator: ", ")
-                    return "Account creation with \(provider) still needs verification for \(list). Please verify and try again."
+                    let list = unverifiedFields.formatted(.list(type: .and))
+                    return String(localized: "Account creation with \(displayProvider) still needs verification for \(list). Please verify and try again.")
                 }
-                return "Account creation with \(provider) could not be completed. Please try again."
+                return String(localized: "Account creation with \(displayProvider) could not be completed. Please try again.")
             case .sessionNotEstablished(let provider):
-                return "\(provider) sign-in finished, but we couldn't activate your ReaderPod session. Please try again."
+                let displayProvider = Self.localizedProviderName(provider)
+                return String(localized: "\(displayProvider) sign-in finished, but we couldn't activate your ReaderPod session. Please try again.")
             case .sessionPendingTasks(let provider):
-                return "\(provider) sign-in requires completing an additional account requirement before your session can become active."
+                let displayProvider = Self.localizedProviderName(provider)
+                return String(localized: "\(displayProvider) sign-in requires completing an additional account requirement before your session can become active.")
             }
         }
     }
@@ -213,17 +221,17 @@ public enum LiveServicesManager {
         public var errorDescription: String? {
             switch self {
             case .missingAuthToken:
-                return "Unable to verify your session before deleting your account. Please sign in again."
+                return String(localized: "Unable to verify your session before deleting your account. Please sign in again.")
             case .serverErasureFailed(let code):
                 if let code {
-                    return "ReaderPod could not confirm that your account was deleted (HTTP \(code))."
+                    return String(localized: "ReaderPod could not confirm that your account was deleted (HTTP \(code)).")
                 }
-                return "ReaderPod could not confirm that your account was deleted."
+                return String(localized: "ReaderPod could not confirm that your account was deleted.")
             case .tokenRevocationFailed(let code):
                 if let code {
-                    return "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again."
+                    return String(localized: "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again.")
                 }
-                return "Couldn't revoke your personal API tokens. Your account was not deleted — please try again."
+                return String(localized: "Couldn't revoke your personal API tokens. Your account was not deleted — please try again.")
             }
         }
     }
@@ -256,6 +264,18 @@ public enum LiveServicesManager {
         Logger(subsystem: "app.readerpod.ios", category: "Configuration")
             .error("Product networking is disabled: configure a valid API_BASE_URL for this build.")
         return URL(string: "readerpod-unconfigured:/v1") ?? URL(fileURLWithPath: "/dev/null")
+    }
+
+    /// Builds a canonical `/v1/<path>` URL from `apiBaseURL` without duplicating the `/v1` segment.
+    nonisolated public static func v1Endpoint(_ path: String) -> URL? {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty else { return nil }
+        let versionedBase = apiBaseURL.pathComponents.contains("v1")
+            ? apiBaseURL
+            : apiBaseURL.appendingPathComponent("v1")
+        return trimmed.split(separator: "/").reduce(versionedBase) { partial, segment in
+            partial.appendingPathComponent(String(segment))
+        }
     }
 
     private nonisolated static func configuredEndpoint(_ raw: String?, isDebug: Bool) -> URL? {
@@ -302,6 +322,7 @@ public enum LiveServicesManager {
 
     private static var preparedProductLease: ProductReadLease?
     private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
+    private static var lastSubscriptionCheck: (lease: ProductReadLease, check: SubscriptionCheck)?
 
     fileprivate static func preparedProductToken() async throws -> String? {
         guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
@@ -807,6 +828,7 @@ public enum LiveServicesManager {
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
+        lastSubscriptionCheck = nil
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
@@ -831,22 +853,22 @@ public enum LiveServicesManager {
 
     private static func displayLabel(for field: SignUp.Field) -> String {
         switch field {
-        case .emailAddress: return "email address"
-        case .phoneNumber: return "phone number"
-        case .web3Wallet: return "wallet"
-        case .username: return "username"
-        case .passkey: return "passkey"
-        case .password: return "password"
-        case .authenticatorApp: return "authenticator app"
-        case .ticket: return "invitation ticket"
-        case .backupCode: return "backup code"
-        case .firstName: return "first name"
-        case .lastName: return "last name"
-        case .saml: return "SSO"
-        case .enterpriseSSO: return "enterprise SSO"
-        case .legalAccepted: return "terms acceptance"
-        case .customAction: return "additional verification"
-        case .oauth: return "connected account"
+        case .emailAddress: return String(localized: "email address")
+        case .phoneNumber: return String(localized: "phone number")
+        case .web3Wallet: return String(localized: "wallet")
+        case .username: return String(localized: "username")
+        case .passkey: return String(localized: "passkey")
+        case .password: return String(localized: "password")
+        case .authenticatorApp: return String(localized: "authenticator app")
+        case .ticket: return String(localized: "invitation ticket")
+        case .backupCode: return String(localized: "backup code")
+        case .firstName: return String(localized: "first name")
+        case .lastName: return String(localized: "last name")
+        case .saml: return String(localized: "SSO")
+        case .enterpriseSSO: return String(localized: "enterprise SSO")
+        case .legalAccepted: return String(localized: "terms acceptance")
+        case .customAction: return String(localized: "additional verification")
+        case .oauth: return String(localized: "connected account")
         case .unknown(let raw): return raw.replacingOccurrences(of: "_", with: " ")
         }
     }
@@ -1112,14 +1134,112 @@ public enum LiveServicesManager {
             && Purchases.shared.appUserID == lease.subject
     }
 
+    static var usesRevenueCatTestStore: Bool {
+        #if DEBUG
+        Bundle.main.bundleIdentifier == "app.readerpod.ios.dev"
+            && (Bundle.main.object(forInfoDictionaryKey: "REVENUECAT_PUBLIC_API_KEY") as? String)?
+                .hasPrefix("test_") == true
+        #else
+        false
+        #endif
+    }
+
+    static func subscriptionOffering(from offerings: Offerings) -> Offering? {
+        #if DEBUG
+        if usesRevenueCatTestStore {
+            return offerings.offering(identifier: ReaderPodSubscriptionCatalog.devTestStoreOfferingID)
+        }
+        #endif
+        return offerings.current
+    }
+
+    static var hasUnresolvedStoreKitReceiptForCurrentAccount: Bool {
+        guard let lease = productReadLease,
+              let recorded = lastSubscriptionCheck,
+              recorded.lease == lease,
+              case .unresolvedReceipt = recorded.check else {
+            return false
+        }
+        return true
+    }
+
+    /// Single source of truth for why checkout stays paused after a fresh status refresh,
+    /// shared by every purchase surface so none of them can fall back to a silent dead button.
+    enum CheckoutBlock: Equatable, Sendable {
+        case signInRequired
+        case existingStoreKitSubscription
+        case unverified
+
+        var title: String {
+            switch self {
+            case .signInRequired: return String(localized: "Sign In Required")
+            case .existingStoreKitSubscription: return String(localized: "Existing Subscription Found")
+            case .unverified: return String(localized: "Couldn’t Verify Subscription")
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .signInRequired:
+                return String(localized: "Sign in to your ReaderPod account before subscribing so your plan stays with your account.")
+            case .existingStoreKitSubscription:
+                return String(localized: "This Apple Account already has a ReaderPod subscription. Restore it to link it to this account instead of being charged again.")
+            case .unverified:
+                return String(localized: "We couldn’t confirm your current plan with the App Store, so checkout is paused to prevent double billing. Check your connection and try again.")
+            }
+        }
+    }
+
+    static var currentCheckoutBlock: CheckoutBlock {
+        guard productReadLease != nil else { return .signInRequired }
+        return hasUnresolvedStoreKitReceiptForCurrentAccount ? .existingStoreKitSubscription : .unverified
+    }
+
+    static var offerCodeSignInRequiredMessage: String {
+        String(localized: "Sign in to your ReaderPod account before redeeming an offer code.")
+    }
+
+    @discardableResult
+    private static func recordSubscriptionCheck(
+        _ check: SubscriptionCheck, for lease: ProductReadLease
+    ) -> SubscriptionCheck {
+        if productReadLease == lease {
+            lastSubscriptionCheck = (lease, check)
+        }
+        return check
+    }
+
     /// Only RevenueCat's server-verified current-store answer can authorize the signed-in account.
     /// The SDK's shorter `active` property deliberately includes purchases from *both* environments.
     static func subscriptionVerification(
-        from info: CustomerInfo, allowingFree: Bool
+        from info: CustomerInfo, allowingFree: Bool, testStore: Bool? = nil
     ) -> SubscriptionVerification? {
         guard info.entitlements.verification == .verified else { return nil }
-        let entitlements = info.entitlements.activeInCurrentEnvironment
-        let tier = ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: Set(entitlements.keys))
+        var entitlements = info.entitlements.activeInCurrentEnvironment
+        var tier = ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: Set(entitlements.keys))
+        var entitlementID = tier.rawValue
+
+        #if DEBUG
+        if testStore ?? usesRevenueCatTestStore {
+            // Test Store has no Apple receipt; require RevenueCat's verified sandbox Test Store transactions instead.
+            // Ignore unrelated Test Store entitlements so `allowingFree` returns `.free` instead of trapping in `.unavailable`.
+            entitlements = info.entitlements.activeInAnyEnvironment.filter {
+                $0.value.store == .testStore && $0.value.isSandbox
+                    && ($0.key == ReaderPodSubscriptionCatalog.devProEntitlementID
+                        || $0.key == ReaderPodSubscriptionCatalog.devPlusEntitlementID)
+            }
+            if entitlements[ReaderPodSubscriptionCatalog.devProEntitlementID] != nil {
+                tier = .pro
+                entitlementID = ReaderPodSubscriptionCatalog.devProEntitlementID
+            } else if entitlements[ReaderPodSubscriptionCatalog.devPlusEntitlementID] != nil {
+                tier = .plus
+                entitlementID = ReaderPodSubscriptionCatalog.devPlusEntitlementID
+            } else {
+                tier = .free
+                entitlementID = ""
+            }
+        }
+        #endif
         guard tier.isPaid else {
             guard allowingFree, entitlements.isEmpty else { return nil }
             return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
@@ -1127,7 +1247,7 @@ public enum LiveServicesManager {
 
         // Pro products can unlock both "pro" and "plus". By preference use the entitlement for
         // the winning tier, never the period/date of the first unrelated dictionary entry.
-        guard let entitlement = entitlements[tier.rawValue] else { return nil }
+        guard let entitlement = entitlements[entitlementID] else { return nil }
         return SubscriptionVerification(
             tier: tier, checkedAt: info.requestDate, expiresAt: entitlement.expirationDate,
             willRenew: entitlement.willRenew, isIntroductoryTrial: entitlement.periodType == .trial
@@ -1145,12 +1265,18 @@ public enum LiveServicesManager {
     }
 
     static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
-        guard hasSubscriptionIdentity(lease) else { return .unavailable }
+        guard hasSubscriptionIdentity(lease) else {
+            return recordSubscriptionCheck(.unavailable, for: lease)
+        }
         do {
             let info = try await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent)
             guard hasSubscriptionIdentity(lease),
-                  let result = subscriptionVerification(from: info, allowingFree: true) else { return .unavailable }
-            if result.tier.isPaid { return .verified(result) }
+                  let result = subscriptionVerification(from: info, allowingFree: true) else {
+                return recordSubscriptionCheck(.unavailable, for: lease)
+            }
+            if result.tier.isPaid || usesRevenueCatTestStore {
+                return recordSubscriptionCheck(.verified(result), for: lease)
+            }
 
             // Do not move a receipt from one ReaderPod account to another just to display a plan.
             // A known receipt without an RC entitlement is unresolved until the customer restores it.
@@ -1160,25 +1286,36 @@ public enum LiveServicesManager {
                     where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
                     && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
                     && transaction.revocationDate == nil:
-                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                        result, unresolvedStoreKitSubscription: true
+                    return recordSubscriptionCheck(
+                        AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                            result, unresolvedStoreKitSubscription: true
+                        ),
+                        for: lease
                     )
                 case .unverified(let transaction, _)
                     where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
                     && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
-                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                        result, unresolvedStoreKitSubscription: true
+                    return recordSubscriptionCheck(
+                        AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                            result, unresolvedStoreKitSubscription: true
+                        ),
+                        for: lease
                     )
                 default:
                     continue
                 }
             }
-            guard hasSubscriptionIdentity(lease) else { return .unavailable }
-            return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                result, unresolvedStoreKitSubscription: false
+            guard hasSubscriptionIdentity(lease) else {
+                return recordSubscriptionCheck(.unavailable, for: lease)
+            }
+            return recordSubscriptionCheck(
+                AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                    result, unresolvedStoreKitSubscription: false
+                ),
+                for: lease
             )
         } catch {
-            return .unavailable
+            return recordSubscriptionCheck(.unavailable, for: lease)
         }
     }
 
@@ -1204,6 +1341,7 @@ public enum LiveServicesManager {
                   info.entitlements.activeInCurrentEnvironment.values.contains(where: {
                       $0.productIdentifier == transaction.productID
                   }) else { return nil }
+            recordSubscriptionCheck(.verified(verified), for: lease)
             ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
             return verified.tier
         }
@@ -1217,6 +1355,7 @@ public enum LiveServicesManager {
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
+        lastSubscriptionCheck = nil
         configureIfNeeded()
         await freshInstallSignOutTask?.value
         if isClerkConfigured {
@@ -1279,13 +1418,9 @@ public enum LiveServicesManager {
     }
 
     private static func requestBackendAccountErasure(bearerToken: String) async throws {
-        let versionedBase = apiBaseURL.path.contains("/v1")
-            ? apiBaseURL
-            : apiBaseURL.appendingPathComponent("v1")
-        let endpoint = versionedBase
-            .appendingPathComponent("sync")
-            .appendingPathComponent("account")
-            .appendingPathComponent("erasure-requests")
+        guard let endpoint = v1Endpoint("sync/account/erasure-requests") else {
+            throw AccountDeletionError.serverErasureFailed(statusCode: nil)
+        }
         let payload = AccountErasureRequestPayload(
             confirmation_phrase: "DELETE MY ACCOUNT",
             recent_auth_token: bearerToken
@@ -1318,10 +1453,9 @@ public enum LiveServicesManager {
     }
 
     private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
-        let versionedBase = apiBaseURL.path.contains("/v1")
-            ? apiBaseURL
-            : apiBaseURL.appendingPathComponent("v1")
-        let listEndpoint = versionedBase.appendingPathComponent("integrations").appendingPathComponent("tokens")
+        guard let listEndpoint = v1Endpoint("integrations/tokens") else {
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
+        }
         var listRequest = URLRequest(url: listEndpoint)
         listRequest.httpMethod = "GET"
         listRequest.timeoutInterval = 12
@@ -1462,6 +1596,7 @@ public enum LiveServicesManager {
             }
 
             if let verified = subscriptionVerification(from: result.customerInfo, allowingFree: false) {
+                recordSubscriptionCheck(.verified(verified), for: lease)
                 store.applySubscriptionCheck(.verified(verified), for: lease)
                 return .activated(verified.tier)
             }
@@ -1585,15 +1720,15 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Subscriptions Unavailable",
-                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    title: String(localized: "Subscriptions Unavailable"),
+                    message: String(localized: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)"),
                     diagnosticCode: "CFG-1"
                 )
             case .subscriptionUnverified:
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Subscription Status Unavailable",
+                    title: String(localized: "Subscription Status Unavailable"),
                     message: configError.localizedDescription,
                     diagnosticCode: "CFG-4"
                 )
@@ -1601,8 +1736,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Plan Unavailable",
-                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    title: String(localized: "Plan Unavailable"),
+                    message: String(localized: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)"),
                     diagnosticCode: "CFG-3"
                 )
             }
@@ -1614,24 +1749,24 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Subscriptions Unavailable",
-                    message: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)",
+                    title: String(localized: "Subscriptions Unavailable"),
+                    message: String(localized: "App Store subscriptions aren’t configured in this build yet. (Code: CFG-1)"),
                     diagnosticCode: "CFG-1"
                 )
             case .noOfferingAvailable:
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: "Store Unavailable",
-                    message: "Subscription plans aren’t available from the App Store right now. Please try again in a moment. (Code: CFG-2)",
+                    title: String(localized: "Store Unavailable"),
+                    message: String(localized: "Subscription plans aren’t available from the App Store right now. Please try again in a moment. (Code: CFG-2)"),
                     diagnosticCode: "CFG-2"
                 )
             case .packageUnavailable:
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Plan Unavailable",
-                    message: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)",
+                    title: String(localized: "Plan Unavailable"),
+                    message: String(localized: "The selected subscription plan isn’t currently available. Please try again later. (Code: CFG-3)"),
                     diagnosticCode: "CFG-3"
                 )
             }
@@ -1653,8 +1788,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Purchase Pending",
-                    message: "Your App Store purchase is awaiting approval or confirmation.",
+                    title: String(localized: "Purchase Pending"),
+                    message: String(localized: "Your App Store purchase is awaiting approval or confirmation."),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1662,8 +1797,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Purchases Unavailable",
-                    message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                    title: String(localized: "Purchases Unavailable"),
+                    message: String(localized: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings."),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1671,8 +1806,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Already Linked to Another Account",
-                    message: "This App Store subscription is already linked to another ReaderPod account. Sign in to that account or tap Restore Purchases.",
+                    title: String(localized: "Already Linked to Another Account"),
+                    message: String(localized: "This App Store subscription is already linked to another ReaderPod account. Sign in to that account or tap Restore Purchases."),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1680,8 +1815,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Already Subscribed",
-                    message: "This App Store subscription is already active on your Apple Account. Tap Restore Purchases to sync it to this device. (Code: \(diagnosticCode))",
+                    title: String(localized: "Already Subscribed"),
+                    message: String(localized: "This App Store subscription is already active on your Apple Account. Tap Restore Purchases to sync it to this device. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1689,10 +1824,10 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: "Connection Problem",
+                    title: String(localized: "Connection Problem"),
                     message: isRestore
-                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
-                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        ? String(localized: "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again.")
+                        : String(localized: "Couldn’t reach the App Store. Check your internet connection and try again."),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1712,10 +1847,10 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: "App Store Verification Failed",
+                    title: String(localized: "App Store Verification Failed"),
                     message: isRestore
-                        ? "App Store purchase verification failed while restoring your subscription. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
-                        : "App Store purchase verification failed. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                        ? String(localized: "App Store purchase verification failed while restoring your subscription. Please try again or contact support if this continues. (Code: \(diagnosticCode))")
+                        : String(localized: "App Store purchase verification failed. Please try again or contact support if this continues. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1723,10 +1858,10 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: "Store Unavailable",
+                    title: String(localized: "Store Unavailable"),
                     message: isRestore
-                        ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
-                        : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                        ? String(localized: "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))")
+                        : String(localized: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1734,8 +1869,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Store Unavailable",
-                    message: "This subscription plan isn’t currently available in your App Store storefront. Please try again later or contact support. (Code: \(diagnosticCode))",
+                    title: String(localized: "Store Unavailable"),
+                    message: String(localized: "This subscription plan isn’t currently available in your App Store storefront. Please try again later or contact support. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1743,8 +1878,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Purchase In Progress",
-                    message: "An App Store purchase for this plan is already in progress. Wait a moment and check your subscription status. (Code: \(diagnosticCode))",
+                    title: String(localized: "Purchase In Progress"),
+                    message: String(localized: "An App Store purchase for this plan is already in progress. Wait a moment and check your subscription status. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1752,8 +1887,8 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: false,
-                    title: "Offer Unavailable",
-                    message: "This App Store offer isn’t currently eligible for your account. (Code: \(diagnosticCode))",
+                    title: String(localized: "Offer Unavailable"),
+                    message: String(localized: "This App Store offer isn’t currently eligible for your account. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
 
@@ -1761,10 +1896,10 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+                    title: isRestore ? String(localized: "Restore Failed") : String(localized: "App Store Verification Failed"),
                     message: isRestore
-                        ? "Couldn’t verify your App Store purchases right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))"
-                        : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))",
+                        ? String(localized: "Couldn’t verify your App Store purchases right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))")
+                        : String(localized: "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(diagnosticCode))"),
                     diagnosticCode: diagnosticCode
                 )
             }
@@ -1785,36 +1920,36 @@ public enum LiveServicesManager {
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: true,
-                        title: "Connection Problem",
+                        title: String(localized: "Connection Problem"),
                         message: isRestore
-                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
-                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                            ? String(localized: "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again.")
+                            : String(localized: "Couldn’t reach the App Store. Check your internet connection and try again."),
                         diagnosticCode: "URL-\(urlError.errorCode)"
                     )
                 case .notAvailableInStorefront:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Store Unavailable",
-                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-STOREFRONT)",
+                        title: String(localized: "Store Unavailable"),
+                        message: String(localized: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-STOREFRONT)"),
                         diagnosticCode: "SK2-STOREFRONT"
                     )
                 case .notEntitled:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "App Store Verification Failed",
-                        message: "App Store purchase verification couldn’t confirm an active subscription for this account. (Code: SK2-ENTITLEMENT)",
+                        title: String(localized: "App Store Verification Failed"),
+                        message: String(localized: "App Store purchase verification couldn’t confirm an active subscription for this account. (Code: SK2-ENTITLEMENT)"),
                         diagnosticCode: "SK2-ENTITLEMENT"
                     )
                 default:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: true,
-                        title: "Store Unavailable",
+                        title: String(localized: "Store Unavailable"),
                         message: isRestore
-                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: SK2-STORE)"
-                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-STORE)",
+                            ? String(localized: "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: SK2-STORE)")
+                            : String(localized: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-STORE)"),
                         diagnosticCode: "SK2-STORE"
                     )
                 }
@@ -1826,16 +1961,16 @@ public enum LiveServicesManager {
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Purchases Unavailable",
-                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        title: String(localized: "Purchases Unavailable"),
+                        message: String(localized: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings."),
                         diagnosticCode: "SK2-NOT-ALLOWED"
                     )
                 case .productUnavailable:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Store Unavailable",
-                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-UNAVAILABLE)",
+                        title: String(localized: "Store Unavailable"),
+                        message: String(localized: "This subscription plan isn’t currently available in your App Store storefront. (Code: SK2-UNAVAILABLE)"),
                         diagnosticCode: "SK2-UNAVAILABLE"
                     )
                 case .ineligibleForOffer,
@@ -1846,16 +1981,16 @@ public enum LiveServicesManager {
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Offer Unavailable",
-                        message: "This App Store offer couldn’t be verified right now. (Code: SK2-OFFER)",
+                        title: String(localized: "Offer Unavailable"),
+                        message: String(localized: "This App Store offer couldn’t be verified right now. (Code: SK2-OFFER)"),
                         diagnosticCode: "SK2-OFFER"
                     )
                 default:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: true,
-                        title: "Store Unavailable",
-                        message: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-PURCHASE)",
+                        title: String(localized: "Store Unavailable"),
+                        message: String(localized: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: SK2-PURCHASE)"),
                         diagnosticCode: "SK2-PURCHASE"
                     )
                 }
@@ -1876,36 +2011,36 @@ public enum LiveServicesManager {
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Purchases Unavailable",
-                        message: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings.",
+                        title: String(localized: "Purchases Unavailable"),
+                        message: String(localized: "In-app purchases aren’t allowed on this device. Check Screen Time or App Store settings."),
                         diagnosticCode: diagnosticCode
                     )
                 case .storeProductNotAvailable:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: false,
-                        title: "Store Unavailable",
-                        message: "This subscription plan isn’t currently available in your App Store storefront. (Code: \(diagnosticCode))",
+                        title: String(localized: "Store Unavailable"),
+                        message: String(localized: "This subscription plan isn’t currently available in your App Store storefront. (Code: \(diagnosticCode))"),
                         diagnosticCode: diagnosticCode
                     )
                 case .cloudServiceNetworkConnectionFailed:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: true,
-                        title: "Connection Problem",
+                        title: String(localized: "Connection Problem"),
                         message: isRestore
-                            ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
-                            : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                            ? String(localized: "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again.")
+                            : String(localized: "Couldn’t reach the App Store. Check your internet connection and try again."),
                         diagnosticCode: diagnosticCode
                     )
                 default:
                     return PurchaseErrorPresentation(
                         shouldShowAlert: true,
                         isRetryable: true,
-                        title: "Store Unavailable",
+                        title: String(localized: "Store Unavailable"),
                         message: isRestore
-                            ? "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))"
-                            : "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))",
+                            ? String(localized: "The App Store couldn’t process your restore request right now. Please try again in a moment. (Code: \(diagnosticCode))")
+                            : String(localized: "The App Store couldn’t process your purchase right now. Please try again in a moment. (Code: \(diagnosticCode))"),
                         diagnosticCode: diagnosticCode
                     )
                 }
@@ -1915,10 +2050,10 @@ public enum LiveServicesManager {
                 return PurchaseErrorPresentation(
                     shouldShowAlert: true,
                     isRetryable: true,
-                    title: "Connection Problem",
+                    title: String(localized: "Connection Problem"),
                     message: isRestore
-                        ? "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again."
-                        : "Couldn’t reach the App Store. Check your internet connection and try again.",
+                        ? String(localized: "Couldn’t reach the App Store to restore your purchases. Check your internet connection and try again.")
+                        : String(localized: "Couldn’t reach the App Store. Check your internet connection and try again."),
                     diagnosticCode: "URL-\(urlError.errorCode)"
                 )
             }
@@ -1929,10 +2064,10 @@ public enum LiveServicesManager {
         return PurchaseErrorPresentation(
             shouldShowAlert: true,
             isRetryable: true,
-            title: isRestore ? "Restore Failed" : "App Store Verification Failed",
+            title: isRestore ? String(localized: "Restore Failed") : String(localized: "App Store Verification Failed"),
             message: isRestore
-                ? "Couldn’t restore your App Store purchases right now. Please try again or contact support if this continues. (Code: \(fallbackCode))"
-                : "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(fallbackCode))",
+                ? String(localized: "Couldn’t restore your App Store purchases right now. Please try again or contact support if this continues. (Code: \(fallbackCode))")
+                : String(localized: "App Store purchase verification couldn’t be completed right now. Please try again or contact support if this continues. (Code: \(fallbackCode))"),
             diagnosticCode: fallbackCode
         )
     }
@@ -2007,6 +2142,7 @@ public enum LiveServicesManager {
             let info = try await Purchases.shared.restorePurchases()
             guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
             if let verified = subscriptionVerification(from: info, allowingFree: false) {
+                recordSubscriptionCheck(.verified(verified), for: lease)
                 ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
                 return verified.tier
             }

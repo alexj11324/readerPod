@@ -84,83 +84,37 @@ public enum AuthorAvatarCache {
     )
 
     public static func store(
-        url: URL,
-        authorID: String? = nil,
-        itemID: String = "",
-        authorName: String = "",
-        domain: String? = nil
+        url: URL, authorID: String? = nil, itemID: String = "", authorName: String = "", domain: String? = nil
     ) {
-        sharedStore.store(
-            url: url,
-            authorID: authorID,
-            itemID: itemID,
-            authorName: authorName,
-            domain: domain
-        )
-        Task { @MainActor in
-            AuthorAvatarRegistryObserver.shared.notifyUpdated()
-        }
+        sharedStore.store(url: url, authorID: authorID, itemID: itemID, authorName: authorName, domain: domain)
+        Task { @MainActor in AuthorAvatarRegistryObserver.shared.notifyUpdated() }
     }
 
-    public static func recordMissing(
-        authorID: String? = nil,
-        authorName: String = "",
-        domain: String? = nil
-    ) {
-        sharedStore.recordMissing(
-            authorID: authorID,
-            authorName: authorName,
-            domain: domain
-        )
+    public static func recordMissing(authorID: String? = nil, authorName: String = "", domain: String? = nil) {
+        sharedStore.recordMissing(authorID: authorID, authorName: authorName, domain: domain)
     }
 
     public static func invalidate(
-        authorID: String? = nil,
-        authorName: String = "",
-        domain: String? = nil,
-        itemID: String = ""
+        authorID: String? = nil, authorName: String = "", domain: String? = nil, itemID: String = ""
     ) {
-        sharedStore.invalidate(
-            authorID: authorID,
-            authorName: authorName,
-            domain: domain,
-            itemID: itemID
-        )
+        sharedStore.invalidate(authorID: authorID, authorName: authorName, domain: domain, itemID: itemID)
     }
 
     public static func status(
-        authorID: String? = nil,
-        itemID: String = "",
-        authorName: String = "",
-        domain: String? = nil
+        authorID: String? = nil, itemID: String = "", authorName: String = "", domain: String? = nil
     ) -> AuthorAvatarLookupStatus {
-        sharedStore.status(
-            authorID: authorID,
-            itemID: itemID,
-            authorName: authorName,
-            domain: domain
-        )
+        sharedStore.status(authorID: authorID, itemID: itemID, authorName: authorName, domain: domain)
     }
 
     public static func url(
-        authorID: String? = nil,
-        itemID: String = "",
-        authorName: String = "",
-        domain: String? = nil
+        authorID: String? = nil, itemID: String = "", authorName: String = "", domain: String? = nil
     ) -> URL? {
-        sharedStore.url(
-            authorID: authorID,
-            itemID: itemID,
-            authorName: authorName,
-            domain: domain
-        )
+        sharedStore.url(authorID: authorID, itemID: itemID, authorName: authorName, domain: domain)
     }
 
     public static func clearMemoryCache() {
         sharedStore.clear()
-        Task { @MainActor in
-            AuthorAvatarRegistryObserver.shared.notifyUpdated()
-        }
+        Task { @MainActor in AuthorAvatarRegistryObserver.shared.notifyUpdated() }
     }
 }
 
@@ -171,6 +125,7 @@ public struct SourceFaviconView: View {
     public let domain: String
     public let fallbackTitle: String
     public let artworkURL: URL?
+    public let artworkRefererURL: URL?
     public let size: CGFloat
     public let cornerRadius: CGFloat
     public let isCircular: Bool
@@ -186,6 +141,8 @@ public struct SourceFaviconView: View {
         ("youtube.com", "BrandYouTube"),
         ("youtu.be", "BrandYouTube"),
         ("nytimes.com", "BrandNYT"),
+        ("bbc.com", "BrandBBC"),
+        ("bbc.co.uk", "BrandBBC"),
         ("podcasts.apple.com", "BrandPodcasts"),
         ("wordpress.com", "BrandWordPress"),
         ("wsj.com", "BrandWSJ"),
@@ -215,6 +172,7 @@ public struct SourceFaviconView: View {
         domain: String,
         fallbackTitle: String = "",
         artworkURL: URL? = nil,
+        artworkRefererURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10,
         isCircular: Bool = false,
@@ -223,6 +181,7 @@ public struct SourceFaviconView: View {
         self.domain = domain
         self.fallbackTitle = fallbackTitle
         self.artworkURL = artworkURL
+        self.artworkRefererURL = artworkRefererURL
         self.size = size
         self.cornerRadius = cornerRadius
         self.isCircular = isCircular
@@ -262,7 +221,7 @@ public struct SourceFaviconView: View {
     }
 
     private var remoteFaviconBackground: Color {
-        colorScheme == .dark ? Color.white.opacity(0.90) : containerBackground
+        containerBackground
     }
 
     private var fallbackInitial: String? {
@@ -313,6 +272,7 @@ public struct SourceFaviconView: View {
             if let effectiveArtworkURL {
                 CachedRemoteImage(
                     url: effectiveArtworkURL,
+                    refererURL: artworkRefererURL,
                     content: { image in
                         image
                             .resizable()
@@ -407,24 +367,32 @@ public struct SourceFaviconView: View {
 
 #if canImport(UIKit)
 private enum RemoteIconTrimCache {
+    static let minimumReadablePixelDimension = 32
+
     struct ProcessedIcon: Sendable {
         let image: UIImage
         let hasAlphaTransparency: Bool
+        let isDarkMonochrome: Bool
+    }
+
+    enum CacheEntry: Sendable {
+        case icon(ProcessedIcon)
+        case tooSmall
     }
 
     private struct CacheState: Sendable {
-        var entries: [String: ProcessedIcon] = [:]
+        var entries: [String: CacheEntry] = [:]
         var order: [String] = []
     }
 
     private static let maxCacheEntries = 256
     private static let lock = OSAllocatedUnfairLock<CacheState>(initialState: CacheState())
 
-    static func cachedIcon(for key: String) -> ProcessedIcon? {
+    static func cachedEntry(for key: String) -> CacheEntry? {
         lock.withLock { $0.entries[key] }
     }
 
-    static func storeIcon(_ value: ProcessedIcon, for key: String) {
+    static func storeEntry(_ value: CacheEntry, for key: String) {
         lock.withLock { state in
             if state.entries[key] == nil {
                 state.order.append(key)
@@ -437,17 +405,17 @@ private enum RemoteIconTrimCache {
         }
     }
 
-    static nonisolated func trimTransparentMarginsAsync(_ image: UIImage) async -> ProcessedIcon {
+    static nonisolated func trimTransparentMarginsAsync(_ image: UIImage) async -> ProcessedIcon? {
         trimTransparentMargins(image)
     }
 
-    /// Inspects real RGBA alpha bounds and crops excess transparent margins (`< 86%` fill)
-    /// into a centered square so small favicons fill their container edge-to-edge.
-    static nonisolated func trimTransparentMargins(_ image: UIImage) -> ProcessedIcon {
+    /// Rejects tiny `< 32×32` favicons so callers fall back to crisp monograms, and crops
+    /// excess transparent margins (`< 86%` fill) into a centered square.
+    static nonisolated func trimTransparentMargins(_ image: UIImage) -> ProcessedIcon? {
         guard let cgImage = image.cgImage,
-              cgImage.width >= 16,
-              cgImage.height >= 16 else {
-            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+              cgImage.width >= minimumReadablePixelDimension,
+              cgImage.height >= minimumReadablePixelDimension else {
+            return nil
         }
         let width = cgImage.width
         let height = cgImage.height
@@ -463,7 +431,7 @@ private enum RemoteIconTrimCache {
                   space: colorSpace,
                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
               ) else {
-            return ProcessedIcon(image: image, hasAlphaTransparency: false)
+            return ProcessedIcon(image: image, hasAlphaTransparency: false, isDarkMonochrome: false)
         }
         ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
@@ -473,16 +441,29 @@ private enum RemoteIconTrimCache {
         var maxX = -1
         var maxY = -1
         var transparentCornerPixels = 0
+        var opaqueCount = 0
+        var darkInkCount = 0
 
         for y in 0..<height {
             let rowOffset = y * bytesPerRow
             for x in 0..<width {
-                let alpha = pixels[rowOffset + x * 4 + 3]
+                let px = rowOffset + x * 4
+                let alpha = pixels[px + 3]
                 if alpha >= 24 {
                     if x < minX { minX = x }
                     if x > maxX { maxX = x }
                     if y < minY { minY = y }
                     if y > maxY { maxY = y }
+                    if alpha >= 128 {
+                        opaqueCount += 1
+                        let r = Double(pixels[px]) / Double(alpha)
+                        let g = Double(pixels[px + 1]) / Double(alpha)
+                        let b = Double(pixels[px + 2]) / Double(alpha)
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        if lum < 0.26 && (max(r, max(g, b)) - min(r, min(g, b))) < 0.18 {
+                            darkInkCount += 1
+                        }
+                    }
                 } else if (x < 2 || x >= width - 2) && (y < 2 || y >= height - 2) {
                     transparentCornerPixels += 1
                 }
@@ -490,15 +471,16 @@ private enum RemoteIconTrimCache {
         }
 
         let hasAlpha = transparentCornerPixels >= 4
+        let isDarkMono = hasAlpha && opaqueCount > 0 && Double(darkInkCount) / Double(opaqueCount) > 0.72
         guard maxX >= minX, maxY >= minY else {
-            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha, isDarkMonochrome: isDarkMono)
         }
 
         let contentW = maxX - minX + 1
         let contentH = maxY - minY + 1
         let fillRatio = max(Double(contentW) / Double(width), Double(contentH) / Double(height))
         guard fillRatio < 0.86, contentW >= 8, contentH >= 8 else {
-            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha, isDarkMonochrome: isDarkMono)
         }
 
         let side = max(contentW, contentH)
@@ -510,11 +492,12 @@ private enum RemoteIconTrimCache {
         let cropH = min(side, height - cropY)
         guard cropW >= 8, cropH >= 8,
               let croppedCG = cgImage.cropping(to: CGRect(x: cropX, y: cropY, width: cropW, height: cropH)) else {
-            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha)
+            return ProcessedIcon(image: image, hasAlphaTransparency: hasAlpha, isDarkMonochrome: isDarkMono)
         }
         return ProcessedIcon(
             image: UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation),
-            hasAlphaTransparency: hasAlpha
+            hasAlphaTransparency: hasAlpha,
+            isDarkMonochrome: isDarkMono
         )
     }
 }
@@ -530,6 +513,7 @@ private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
     @ViewBuilder let failure: () -> Failure
 
     #if canImport(UIKit)
+    @Environment(\.colorScheme) private var colorScheme
     @State private var processed: RemoteIconTrimCache.ProcessedIcon?
     @State private var didFail: Bool = false
 
@@ -543,11 +527,16 @@ private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
         self.backdropColor = backdropColor
         self.placeholder = placeholder
         self.failure = failure
-        let key = url.absoluteString
-        if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+        switch RemoteIconTrimCache.cachedEntry(for: url.absoluteString) {
+        case .icon(let cached):
             self._processed = State(initialValue: cached)
-        } else {
+            self._didFail = State(initialValue: false)
+        case .tooSmall:
             self._processed = State(initialValue: nil)
+            self._didFail = State(initialValue: true)
+        case nil:
+            self._processed = State(initialValue: nil)
+            self._didFail = State(initialValue: false)
         }
     }
 
@@ -556,12 +545,21 @@ private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
             if let processed {
                 ZStack {
                     if processed.hasAlphaTransparency {
+                        (colorScheme == .dark && processed.isDarkMonochrome)
+                            ? DesignTokens.Colors.obsidianSecondaryText
+                            : backdropColor
+                        Image(uiImage: processed.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFit()
+                            .padding(DesignTokens.Spacing.xs)
+                    } else {
                         backdropColor
+                        Image(uiImage: processed.image)
+                            .resizable()
+                            .interpolation(.high)
+                            .scaledToFill()
                     }
-                    Image(uiImage: processed.image)
-                        .resizable()
-                        .interpolation(.high)
-                        .scaledToFill()
                 }
             } else if didFail {
                 failure()
@@ -571,10 +569,17 @@ private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
         }
         .task(id: url) {
             let key = url.absoluteString
-            if let cached = RemoteIconTrimCache.cachedIcon(for: key) {
+            switch RemoteIconTrimCache.cachedEntry(for: key) {
+            case .icon(let cached):
                 processed = cached
                 didFail = false
                 return
+            case .tooSmall:
+                processed = nil
+                didFail = true
+                return
+            case nil:
+                break
             }
             processed = nil
             didFail = false
@@ -583,9 +588,13 @@ private struct TrimmedRemoteIconView<Placeholder: View, Failure: View>: View {
                 return
             }
             guard !Task.isCancelled else { return }
-            let trimmed = await RemoteIconTrimCache.trimTransparentMarginsAsync(raw)
+            guard let trimmed = await RemoteIconTrimCache.trimTransparentMarginsAsync(raw) else {
+                RemoteIconTrimCache.storeEntry(.tooSmall, for: key)
+                didFail = true
+                return
+            }
             guard !Task.isCancelled else { return }
-            RemoteIconTrimCache.storeIcon(trimmed, for: key)
+            RemoteIconTrimCache.storeEntry(.icon(trimmed), for: key)
             processed = trimmed
             didFail = false
         }
@@ -762,10 +771,6 @@ public struct AuthorPortraitAvatarView: View {
         return ink.opacity(colorScheme == .dark ? 0.16 : 0.14)
     }
 
-    private var prefersBundledPublicationAsset: Bool {
-        shouldUsePublisherLogoFallback && SourceFaviconView.hasBundledBrand(for: cleanDomain)
-    }
-
     @ViewBuilder
     private var fallbackView: some View {
         if shouldUsePublisherLogoFallback {
@@ -908,19 +913,19 @@ public enum EditorialDateFormatter {
         if calendar.isDate(date, inSameDayAs: now) {
             let seconds = now.timeIntervalSince(date)
             if seconds < 3600 {
-                return "\(max(1, Int(seconds / 60)))m ago"
+                return String(localized: "\(max(1, Int(seconds / 60)))m ago")
             }
-            return "\(max(1, Int(seconds / 3600)))h ago"
+            return String(localized: "\(max(1, Int(seconds / 3600)))h ago")
         }
         if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
            calendar.isDate(date, inSameDayAs: yesterday) {
-            return "Yesterday"
+            return String(localized: "Yesterday")
         }
         let startOfDate = calendar.startOfDay(for: date)
         let startOfNow = calendar.startOfDay(for: now)
         let calendarDays = calendar.dateComponents([.day], from: startOfDate, to: startOfNow).day ?? 0
         if calendarDays >= 2 && calendarDays < 7 {
-            return "\(calendarDays)d ago"
+            return String(localized: "\(calendarDays)d ago")
         }
         return calendarDateLabel(for: date, now: now)
     }
@@ -931,13 +936,13 @@ public enum EditorialDateFormatter {
         }
         let seconds = now.timeIntervalSince(date)
         if seconds < 3600 {
-            return "\(max(1, Int(seconds / 60)))m ago"
+            return String(localized: "\(max(1, Int(seconds / 60)))m ago")
         }
         if seconds < 86_400 {
-            return "\(Int(seconds / 3600))h ago"
+            return String(localized: "\(Int(seconds / 3600))h ago")
         }
         if seconds < 7 * 86_400 {
-            return "\(Int(seconds / 86_400))d ago"
+            return String(localized: "\(Int(seconds / 86_400))d ago")
         }
         return calendarDateLabel(for: date, now: now)
     }
@@ -963,7 +968,7 @@ public enum EditorialBrandColorExtractor {
         _ = cacheLock.withLock { $0.removeValue(forKey: domain) }
     }
 
-    private static func faviconURL(for cleanDomain: String) -> URL? {
+    static func faviconURL(for cleanDomain: String) -> URL? {
         guard !cleanDomain.isEmpty,
               let encoded = cleanDomain.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) else {
             return nil

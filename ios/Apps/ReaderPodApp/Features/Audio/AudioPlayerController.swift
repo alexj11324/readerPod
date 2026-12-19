@@ -19,13 +19,10 @@ public func snappedAudioPlaybackSpeed(_ rate: Double) -> Double {
     return AudioPlaybackSpeedPresets.min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
 }
 
-/// Formats a playback speed cleanly as `0.8x`, `1x`, `1.3x`, `1.5x`, `1.8x`, `2x`.
+/// Formats a playback speed cleanly using locale-aware decimals (e.g. `0.8×`, `1×`, `1.3×`, `1.5×`, `1.8×`, `2×`).
 public func formatAudioPlaybackSpeed(_ rate: Double) -> String {
     let snapped = snappedAudioPlaybackSpeed(rate)
-    if abs(snapped.rounded() - snapped) < 0.001 {
-        return "\(Int(snapped.rounded()))x"
-    }
-    return String(format: "%.1fx", snapped)
+    return snapped.formatted(.number.precision(.fractionLength(0...1))) + "×"
 }
 
 public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
@@ -36,15 +33,15 @@ public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .original: return "Original"
-        case .translated: return "Translated"
+        case .original: return String(localized: "Original")
+        case .translated: return String(localized: "Translated")
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .original: return "Original"
-        case .translated: return "Translated"
+        case .original: return String(localized: "Original")
+        case .translated: return String(localized: "Translated")
         }
     }
 }
@@ -58,9 +55,12 @@ public enum SleepTimerOption: Equatable, Sendable {
     public var shortBadge: String? {
         switch self {
         case .off: return nil
-        case .minutes(let m): return m == 60 ? "1h" : "\(m)m"
-        case .endOfSection: return "Ch."
-        case .endOfArticle: return "End"
+        case .minutes(let m):
+            return m == 60
+                ? String(localized: "1h", comment: "Compact sleep timer badge for 1 hour")
+                : String(localized: "\(m)m", comment: "Compact sleep timer badge for minutes remaining")
+        case .endOfSection: return String(localized: "Ch.", comment: "Compact sleep timer badge for end of section")
+        case .endOfArticle: return String(localized: "End", comment: "Compact sleep timer badge for end of article")
         }
     }
 }
@@ -78,8 +78,8 @@ public enum TranscriptGenerationError: Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .authRequired: return "Sign In Required"
-        case .retryable: return "Transcription Failed"
+        case .authRequired: return String(localized: "Sign In Required")
+        case .retryable: return String(localized: "Transcription Failed")
         }
     }
 
@@ -131,7 +131,15 @@ public final class AudioPlayerController: NSObject {
     public var totalSeconds: Double = 0
     public var isOfflinePreviewFallback: Bool = false
     public var isExpandedPlayerPresented: Bool = false
+    /// Tracks whether `FullAudioPlayerSheet` is currently on screen so playback alerts present on
+    /// the frontmost player surface instead of colliding between Mini Player and Full Player.
+    public var isFullPlayerVisible: Bool = false
+    /// Tracks whether `VoicePickerSheet` is currently presented on top of the player so alerts
+    /// present on the sheet itself rather than getting dropped behind it.
+    public var isVoicePickerVisible: Bool = false
     public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
+    /// Exact resolved voice currently driving narration (`nil` when unavailable, failed, or direct audio stream).
+    public private(set) var activeVoice: TTSVoiceOption? = nil
     public var previewState: VoicePreviewState = .idle
     public var previewingVoiceID: String? {
         switch previewState {
@@ -145,9 +153,46 @@ public final class AudioPlayerController: NSObject {
     public var sleepTimerOption: SleepTimerOption = .off
     public var sleepTimerRemainingLabel: String? = nil
     public private(set) var playbackFailure: AudioPlaybackFailure? = nil
+    /// Drives native Apple `.alert` presentation whenever playback/voice resolution fails.
+    public var presentedPlaybackAlert: AudioPlaybackFailure? = nil
     public var isGeneratingTranscript: Bool = false
     public var isActiveItemUntranscribable: Bool = false
     public var transcriptGenerationError: TranscriptGenerationError? = nil
+
+    /// Single-source-of-truth playback state machine.
+    public var playbackState: AudioPlaybackState {
+        guard activeItem != nil else { return .idle }
+        if let playbackFailure { return .failed(playbackFailure) }
+        if isBuffering { return .loading }
+        return isPlaying ? .playing : .paused
+    }
+
+    /// True ONLY when timeline seeking / skipping is valid and safe (never in failed/unavailable-voice state).
+    public var isSeekable: Bool {
+        guard activeItem != nil, playbackFailure == nil, totalSeconds > 1 else { return false }
+        if isPlayingRemoteStream {
+            return remoteStreamPlayer != nil
+        }
+        return !spokenBlocks.isEmpty && !blockDurations.isEmpty
+    }
+
+    public var canSkipForward: Bool {
+        isSeekable && elapsedSeconds < max(totalSeconds - 0.5, 0)
+    }
+
+    public var canSkipBackward: Bool {
+        isSeekable && elapsedSeconds > 0.5
+    }
+
+    public func dismissPlaybackAlert() {
+        presentedPlaybackAlert = nil
+    }
+
+    public func presentPlaybackFailureAlertIfNeeded() {
+        if let playbackFailure {
+            presentedPlaybackAlert = playbackFailure
+        }
+    }
 
     /// High-frequency (5–10Hz) playback tick state isolated from low-frequency session state
     /// so parent views observing `isPlaying` / `activeLocatorID` never re-render on every word tick.
@@ -161,6 +206,11 @@ public final class AudioPlayerController: NSObject {
     public var activeSpokenRange: NSRange? {
         get { tickState.activeSpokenRange }
         set { tickState.activeSpokenRange = newValue }
+    }
+
+    public var activeWordRange: NSRange? {
+        get { tickState.activeWordRange }
+        set { tickState.activeWordRange = newValue }
     }
 
     public static let availableRates: [Double] = AudioPlaybackSpeedPresets
@@ -199,11 +249,11 @@ public final class AudioPlayerController: NSObject {
 
     public var remainingMinutesLabel: String {
         if remainingSeconds <= 1 {
-            return "Done"
+            return String(localized: "Done")
         }
         let adjustedSeconds = remainingSeconds / max(playbackRate, 0.5)
         let mins = max(1, Int(ceil(adjustedSeconds / 60.0)))
-        return "\(mins) min left"
+        return String(localized: "\(mins) min left")
     }
 
     private static let enhanceDialogueDefaultsKey = "readerpod.audio.enhanceDialogue"
@@ -243,6 +293,7 @@ public final class AudioPlayerController: NSObject {
     private let streamingPlayer = StreamingMP3AudioPlayer()
     private var streamingBlockHasStarted: Bool = false
     private var streamingBlockAudioData: Data?
+    private var pendingBlockStartOffset: TimeInterval = 0
     // This lease owns the whole article speech session, including decoded and seekable audio.
     // Individual block/decoder resets do not transfer it to the next authenticated account.
     var articleSpeechLease: LiveServicesManager.ProductReadLease?
@@ -358,7 +409,16 @@ public final class AudioPlayerController: NSObject {
 
     public var spokenBlocks: [ContentBlock] {
         guard let item = activeItem else { return [] }
-        return Self.filterSpokenBlocks(ArticleEditorialMetadata.enrichedBlocks(for: item))
+        var enriched = ArticleEditorialMetadata.enrichedBlocks(for: item)
+            .filter { !$0.plainText.hasPrefix("Queued for extraction") }
+        if enriched.count > 1,
+           let first = enriched.first,
+           first.blockType == "heading",
+           first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
+            enriched.removeFirst()
+        }
+        return Self.filterSpokenBlocks(enriched)
     }
 
     public func startListening(
@@ -387,6 +447,8 @@ public final class AudioPlayerController: NSObject {
         }
         activeItem = item
         playbackFailure = nil
+        presentedPlaybackAlert = nil
+        pendingBlockStartOffset = 0
 
         if let streamURL = Self.directAudioStreamURL(for: item) {
             let startingSeconds: Double
@@ -396,8 +458,8 @@ public final class AudioPlayerController: NSObject {
                 activeLocatorID = segment.locatorID
             } else if isSameItem, remoteStreamPlayer != nil, elapsedSeconds < max(totalSeconds - 1.5, 0) {
                 startingSeconds = elapsedSeconds
-            } else if !isSameItem, item.progressRatio > 0.01, item.progressRatio < 0.95 {
-                let estimatedTotal = Double(max(1, item.estimatedMinutes) * 60)
+            } else if !isSameItem, item.estimatedMinutes > 0, item.progressRatio > 0.01, item.progressRatio < 0.95 {
+                let estimatedTotal = Double(item.estimatedMinutes) * 60
                 startingSeconds = estimatedTotal * item.progressRatio
             } else {
                 startingSeconds = 0
@@ -446,6 +508,7 @@ public final class AudioPlayerController: NSObject {
         stopVoicePreview()
         wasPlayingBeforePreview = false
         playbackFailure = nil
+        presentedPlaybackAlert = nil
         if let streamURL = Self.directAudioStreamURL(for: item) {
             refreshRemoteCommandPreferences()
             configureAudioSession()
@@ -453,7 +516,7 @@ public final class AudioPlayerController: NSObject {
         } else {
             refreshRemoteCommandPreferences()
             configureAudioSession()
-            speakCurrentBlock()
+            speakCurrentBlock(startOffset: pendingBlockStartOffset)
         }
     }
 
@@ -499,8 +562,9 @@ public final class AudioPlayerController: NSObject {
                 if elapsedSeconds >= max(totalSeconds - 1.5, 0) || currentBlockIndex >= spokenBlocks.count {
                     currentBlockIndex = 0
                     elapsedSeconds = 0
+                    pendingBlockStartOffset = 0
                 }
-                speakCurrentBlock()
+                speakCurrentBlock(startOffset: pendingBlockStartOffset)
             }
         }
     }
@@ -538,6 +602,9 @@ public final class AudioPlayerController: NSObject {
         sleepTimerOption = .off
         sleepTimerRemainingLabel = nil
         playbackFailure = nil
+        presentedPlaybackAlert = nil
+        activeVoice = nil
+        pendingBlockStartOffset = 0
         articleSpeechLease = nil
         activeItem = nil
         activeLocatorID = nil
@@ -622,25 +689,45 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    public func cancelPreviewWithoutResuming() {
+        wasPlayingBeforePreview = false
+        stopVoicePreview()
+    }
+
     public func selectVoice(_ voice: TTSVoiceOption, forLanguageCode languageCode: String? = nil) {
         let currentLanguage = activeSpokenLanguageCode
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
-        guard let accountID = LiveServicesManager.productReadLease?.subject,
-              TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
+        guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
         if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
-            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+            if let store = ReaderPodAppStore.current {
+                let hadRootAudioSheet = store.isPresentingRootAudioSheet
+                store.isPresentingRootAudioSheet = false
+                if hadRootAudioSheet {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        store.openSubscriptionPaywall(preferredTier: .pro)
+                    }
+                } else {
+                    store.openSubscriptionPaywall(preferredTier: .pro)
+                }
+            }
             return
         }
+        // Persist against the signed-in account when available, or fall back to local preference storage
+        // so selecting a voice before sign-in completes never silently drops after the picker dismisses.
+        let accountID = LiveServicesManager.productReadLease?.subject ?? TTSVoiceCatalog.localFallbackAccountID
         TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
-        guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         stopVoicePreview()
+        guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         let shouldResume = isPlaying || wasPlayingBeforePreview
         wasPlayingBeforePreview = false
         playbackFailure = nil
+        presentedPlaybackAlert = nil
+        activeVoice = voice
         selectedVoiceName = voice.displayName
         cancelAllPrefetches()
         stopLocalAndCloudTTS(shuttingDownEngine: !shouldResume)
-        if shouldResume { speakCurrentBlock() }
+        if shouldResume { speakCurrentBlock(startOffset: pendingBlockStartOffset) }
     }
 
     public func previewVoice(_ voice: TTSVoiceOption) {
@@ -682,7 +769,7 @@ public final class AudioPlayerController: NSObject {
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
             guard let lease = LiveServicesManager.productReadLease else {
-                self.previewState = .failed(voice.id, .retryable("Sign in to preview this voice."))
+                self.previewState = .failed(voice.id, .retryable(String(localized: "Sign in to preview this voice.")))
                 return
             }
             self.configureAudioSession()
@@ -702,7 +789,7 @@ public final class AudioPlayerController: NSObject {
                         if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                             self.previewState = .failed(
                                 voice.id,
-                                .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
+                                .retryable(String(localized: "Unable to load preview for \(voice.displayName). Check your connection and try again."))
                             )
                         }
                     }
@@ -721,7 +808,7 @@ public final class AudioPlayerController: NSObject {
                 request = authorized
             } catch {
                 if self.previewState == .loading(voice.id), !Task.isCancelled {
-                    self.previewState = .failed(voice.id, .retryable("Unable to verify your session. Sign in and try again."))
+                    self.previewState = .failed(voice.id, .retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
                 }
                 return
             }
@@ -761,7 +848,7 @@ public final class AudioPlayerController: NSObject {
                         self.previewState = .failed(
                             voice.id,
                             (error as? EdgeQuotaError).map(AudioPlaybackFailure.admission)
-                                ?? .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
+                                ?? .retryable(String(localized: "Unable to load preview for \(voice.displayName). Check your connection and try again."))
                         )
                     }
                 }
@@ -839,6 +926,7 @@ public final class AudioPlayerController: NSObject {
         stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
         currentBlockIndex = idx
         activeLocatorID = locatorID
+        pendingBlockStartOffset = 0
         elapsedSeconds = cumulativeDuration(before: idx)
         if wasPlaying {
             speakCurrentBlock()
@@ -856,41 +944,32 @@ public final class AudioPlayerController: NSObject {
     }
 
     public func skip(seconds delta: Double) {
+        guard keepArticleSpeechInCurrentSession(), isSeekable else { return }
         if isPlayingRemoteStream {
             let maxTime = max(totalSeconds, 1)
             let targetTime = min(max(elapsedSeconds + delta, 0), maxTime)
             seek(to: targetTime)
             return
         }
-        guard !spokenBlocks.isEmpty else { return }
-        let targetTime = min(max(elapsedSeconds + delta, 0), max(totalSeconds - 1, 0))
-        var running: Double = 0
-        var targetIndex = 0
-        for (idx, dur) in blockDurations.enumerated() {
-            if running + dur >= targetTime {
-                targetIndex = idx
-                break
-            }
-            running += dur
-            targetIndex = idx
-        }
-        if delta > 0 && targetIndex == currentBlockIndex {
-            let activeDur = max(streamingPlayer.decodedDuration, currentBlockIndex < blockDurations.count ? blockDurations[currentBlockIndex] : 0)
-            if streamingBlockHasStarted, !streamingPlayer.isStreaming, streamingPlayer.currentTime + delta < activeDur - 0.5 {
-                seek(to: targetTime)
-                return
-            }
-            if currentBlockIndex + 1 < spokenBlocks.count {
-                let nextIndex = currentBlockIndex + 1
-                seek(to: cumulativeDuration(before: nextIndex))
-                return
-            }
-        }
-        seek(to: targetTime)
+        let isBufferedSeekable = !streamingPlayer.isStreaming
+            && (streamingBlockAudioData != nil || streamingPlayer.accumulatedData.count > 256)
+            && streamingPlayer.decodedDuration > 0.5
+        guard let plan = AudioSeekPlanner.planSkip(
+            delta: delta,
+            currentElapsed: elapsedSeconds,
+            totalSeconds: totalSeconds,
+            blockDurations: blockDurations,
+            currentBlockIndex: currentBlockIndex,
+            isCurrentBlockBufferedSeekable: isBufferedSeekable,
+            currentBlockDecodedDuration: streamingPlayer.decodedDuration,
+            currentBlockPlaybackTime: streamingPlayer.currentTime
+        ) else { return }
+        applySeekPlan(plan)
     }
 
     public func seek(to targetSeconds: Double) {
         guard keepArticleSpeechInCurrentSession() else { return }
+        guard isSeekable else { return }
         if isPlayingRemoteStream {
             guard let streamPlayer = remoteStreamPlayer else { return }
             let maxTime = max(totalSeconds, 1)
@@ -902,33 +981,37 @@ public final class AudioPlayerController: NSObject {
             updateNowPlayingInfo()
             return
         }
-        guard !spokenBlocks.isEmpty else { return }
-        let targetTime = min(max(targetSeconds, 0), max(totalSeconds - 1, 0))
-        var running: Double = 0
-        var targetIndex = 0
-        for (idx, dur) in blockDurations.enumerated() {
-            if running + dur >= targetTime {
-                targetIndex = idx
-                break
-            }
-            running += dur
-            targetIndex = idx
-        }
-        if targetIndex == currentBlockIndex,
-           !isPlayingRemoteStream,
-           !streamingPlayer.isStreaming,
-           let buffered = streamingBlockAudioData ?? (streamingPlayer.accumulatedData.count > 256 ? streamingPlayer.accumulatedData : nil),
-           streamingPlayer.decodedDuration > 0.5 {
-            let blockStart = cumulativeDuration(before: currentBlockIndex)
-            let offsetInBlock = min(max(targetTime - blockStart, 0), max(streamingPlayer.decodedDuration - 0.05, 0))
+        let isBufferedSeekable = !streamingPlayer.isStreaming
+            && (streamingBlockAudioData != nil || streamingPlayer.accumulatedData.count > 256)
+            && streamingPlayer.decodedDuration > 0.5
+        guard let plan = AudioSeekPlanner.planSeek(
+            targetSeconds: targetSeconds,
+            totalSeconds: totalSeconds,
+            blockDurations: blockDurations,
+            currentBlockIndex: currentBlockIndex,
+            isCurrentBlockBufferedSeekable: isBufferedSeekable,
+            currentBlockDecodedDuration: streamingPlayer.decodedDuration
+        ) else { return }
+        applySeekPlan(plan)
+    }
+
+    private func applySeekPlan(_ plan: AudioSeekPlanner.BlockSeekPlan) {
+        guard spokenBlocks.indices.contains(plan.targetBlockIndex) else { return }
+        if plan.canSeekWithinCurrentBufferedBlock,
+           let buffered = streamingBlockAudioData ?? (streamingPlayer.accumulatedData.count > 256 ? streamingPlayer.accumulatedData : nil) {
             let wasPlaying = isPlaying
             let seekBlockIdx = currentBlockIndex
             activeLocatorID = spokenBlocks[seekBlockIdx].locatorID
-            tickState.updateSpokenRange(from: spokenProgress, position: offsetInBlock, duration: streamingPlayer.decodedDuration)
+            pendingBlockStartOffset = plan.offsetWithinTargetBlock
+            tickState.updateSpokenRange(
+                from: spokenProgress,
+                position: plan.offsetWithinTargetBlock,
+                duration: streamingPlayer.decodedDuration
+            )
             streamingPlayer.playData(
                 buffered,
                 rate: playbackRate,
-                startOffset: offsetInBlock,
+                startOffset: plan.offsetWithinTargetBlock,
                 onComplete: { [weak self] _, _ in
                     guard let self, self.canFinishArticleSpeechBlock(seekBlockIdx) else { return }
                     self.stopCloudWordTimer()
@@ -942,17 +1025,18 @@ public final class AudioPlayerController: NSObject {
                 isPlaying = true
                 startCloudWordTimer()
             }
-            elapsedSeconds = blockStart + offsetInBlock
+            elapsedSeconds = plan.targetElapsedSeconds
             updateNowPlayingInfo()
             return
         }
         let wasPlaying = isPlaying
         stopLocalAndCloudTTS(shuttingDownEngine: !wasPlaying)
-        currentBlockIndex = targetIndex
-        activeLocatorID = spokenBlocks[targetIndex].locatorID
-        elapsedSeconds = targetTime
+        currentBlockIndex = plan.targetBlockIndex
+        activeLocatorID = spokenBlocks[plan.targetBlockIndex].locatorID
+        pendingBlockStartOffset = plan.offsetWithinTargetBlock
+        elapsedSeconds = plan.targetElapsedSeconds
         if wasPlaying {
-            speakCurrentBlock()
+            speakCurrentBlock(startOffset: plan.offsetWithinTargetBlock)
         } else {
             updateNowPlayingInfo()
         }
@@ -1008,7 +1092,7 @@ public final class AudioPlayerController: NSObject {
         streamingBlockHasStarted = false
         streamingBlockAudioData = nil
         stopCloudWordTimer()
-        activeSpokenRange = nil
+        tickState.clearSpokenRanges()
         if !currentSpokenText.isEmpty { currentSpokenText = "" }
     }
 
@@ -1076,8 +1160,8 @@ public final class AudioPlayerController: NSObject {
         isPlayingRemoteStream = true
         isOfflinePreviewFallback = false
         isBuffering = true
-        activeSpokenRange = nil
-        totalSeconds = max(1, Double(max(1, item.estimatedMinutes) * 60))
+        tickState.clearSpokenRanges()
+        totalSeconds = Double(max(0, item.estimatedMinutes)) * 60
         elapsedSeconds = max(0, startingAtSeconds)
 
         remoteStreamTimeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] observedPlayer, _ in
@@ -1140,7 +1224,9 @@ public final class AudioPlayerController: NSObject {
             Task { @MainActor in
                 guard let self, self.remoteStreamPlayer === player else { return }
                 Self.logger.error("Remote audio stream failed: \(rawMessage, privacy: .public)")
-                self.playbackFailure = .retryable(friendlyMessage)
+                let failure: AudioPlaybackFailure = .retryable(friendlyMessage)
+                self.playbackFailure = failure
+                self.presentedPlaybackAlert = failure
                 self.isPlaying = false
                 self.teardownRemoteStreamPlayer(resetRemoteMode: false)
                 self.updateNowPlayingInfo()
@@ -1156,7 +1242,9 @@ public final class AudioPlayerController: NSObject {
                 let rawError = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? Error
                 let rawMessage = rawError?.localizedDescription ?? "Audio stream failed before completion."
                 Self.logger.error("Remote audio stream failed to play to end: \(rawMessage, privacy: .public)")
-                self.playbackFailure = .retryable(Self.friendlyStreamErrorMessage(for: rawError))
+                let failure: AudioPlaybackFailure = .retryable(Self.friendlyStreamErrorMessage(for: rawError))
+                self.playbackFailure = failure
+                self.presentedPlaybackAlert = failure
                 self.isPlaying = false
                 self.teardownRemoteStreamPlayer(resetRemoteMode: false)
                 self.updateNowPlayingInfo()
@@ -1193,14 +1281,14 @@ public final class AudioPlayerController: NSObject {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return "You appear to be offline. Check your connection and tap to retry."
+                return String(localized: "You appear to be offline. Check your connection and tap to retry.")
             case .timedOut:
-                return "Audio stream timed out. Check your connection and tap to retry."
+                return String(localized: "Audio stream timed out. Check your connection and tap to retry.")
             default:
                 break
             }
         }
-        return "Unable to stream audio. Check your connection and tap to retry."
+        return String(localized: "Unable to stream audio. Check your connection and tap to retry.")
     }
 
     public func cancelTranscriptGeneration() {
@@ -1287,12 +1375,12 @@ public final class AudioPlayerController: NSObject {
         let bearerToken: String
         do {
             guard let token = try await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
-                transcriptGenerationError = .authRequired("Please sign in to transcribe audio.")
+                transcriptGenerationError = .authRequired(String(localized: "Please sign in to transcribe audio."))
                 return
             }
             bearerToken = token
         } catch {
-            transcriptGenerationError = .authRequired("Please sign in to transcribe audio.")
+            transcriptGenerationError = .authRequired(String(localized: "Please sign in to transcribe audio."))
             return
         }
 
@@ -1361,7 +1449,7 @@ public final class AudioPlayerController: NSObject {
                 }
             }
             guard !parsedSegments.isEmpty else {
-                transcriptGenerationError = .retryable("No speech was detected in this audio. Please try again.")
+                transcriptGenerationError = .retryable(String(localized: "No speech was detected in this audio. Please try again."))
                 return
             }
             let resolvedLang = (result.language?.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1379,21 +1467,21 @@ public final class AudioPlayerController: NSObject {
             case .cancelled:
                 return
             case .authRequired:
-                transcriptGenerationError = .authRequired("Your session expired. Please sign in to transcribe audio.")
+                transcriptGenerationError = .authRequired(String(localized: "Your session expired. Please sign in to transcribe audio."))
             case .audioTooLong:
-                transcriptGenerationError = .retryable("This recording exceeds the 60-minute single-file transcription limit.")
+                transcriptGenerationError = .retryable(String(localized: "This recording exceeds the 60-minute single-file transcription limit."))
             case .requestTooLarge:
-                transcriptGenerationError = .retryable("This audio file exceeds the 60 MB transcription size limit.")
+                transcriptGenerationError = .retryable(String(localized: "This audio file exceeds the 60 MB transcription size limit."))
             case .invalidAudio:
-                transcriptGenerationError = .retryable("This audio format isn't supported for transcription.")
+                transcriptGenerationError = .retryable(String(localized: "This audio format isn't supported for transcription."))
             case .emptyTranscript:
-                transcriptGenerationError = .retryable("No speech was detected in this audio. Please try again.")
+                transcriptGenerationError = .retryable(String(localized: "No speech was detected in this audio. Please try again."))
             case .networkFailed:
-                transcriptGenerationError = .retryable("Couldn't transcribe this audio. Check your connection and try again.")
+                transcriptGenerationError = .retryable(String(localized: "Couldn't transcribe this audio. Check your connection and try again."))
             case .serverError(_, let message):
                 transcriptGenerationError = .retryable(
                     (message?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                        ?? "Couldn't transcribe this audio. Please try again."
+                        ?? String(localized: "Couldn't transcribe this audio. Please try again.")
                 )
             }
         }
@@ -1491,6 +1579,19 @@ public final class AudioPlayerController: NSObject {
         guard blockDurations.indices.contains(block), duration.isFinite, duration > 0 else { return }
         voiceDurations.observe(baseline: baselineDuration(text), decoded: duration, voiceID: voice.id, language: language)
         blockDurations[block] = duration
+        let blocks = spokenBlocks
+        if block + 1 < blockDurations.count {
+            for futureIdx in (block + 1)..<min(blockDurations.count, blocks.count) {
+                let futureSpeech = speechInput(for: blocks[futureIdx])
+                if futureSpeech.language == language {
+                    blockDurations[futureIdx] = voiceDurations.estimate(
+                        baseline: baselineDuration(futureSpeech.text),
+                        voiceID: voice.id,
+                        language: language
+                    )
+                }
+            }
+        }
         totalSeconds = max(1, blockDurations.reduce(0, +))
     }
 
@@ -1500,12 +1601,34 @@ public final class AudioPlayerController: NSObject {
     }
 
     private nonisolated static func cloudTTSFailureCategory(_ error: any Error) -> String {
-        switch error as? EdgeQuotaError {
-        case .tierRequired?: "tier_required"
-        case .quotaExceeded?: "quota_exceeded"
-        case .rateLimited?: "rate_limited"
-        case nil: ReliabilityErrorCategory.classify(error).rawValue
+        if let quota = error as? EdgeQuotaError {
+            switch quota {
+            case .tierRequired: return "tier_required"
+            case .quotaExceeded: return "quota_exceeded"
+            case .rateLimited: return "rate_limited"
+            }
         }
+        if let mp3Error = error as? StreamingMP3Error {
+            switch mp3Error {
+            case .audioFileStreamOpenFailed: return "mp3_stream_open_failed"
+            case .parseFailed: return "mp3_parse_failed"
+            case .converterCreationFailed: return "mp3_converter_failed"
+            case .invalidHTTPResponse: return "invalid_http_response"
+            case .httpStatus(let code): return "http_\(code)"
+            case .rejectedResponseHeader: return "rejected_response_header"
+            case .emptyAudioStream: return "empty_audio_stream"
+            case .engineStartFailed: return "audio_engine_start_failed"
+            }
+        }
+        if let httpError = error as? ResilientHTTPClientError {
+            switch httpError {
+            case .circuitBreakerOpen: return "circuit_breaker_open"
+            case .invalidHTTPResponse: return "invalid_http_response"
+            case .httpStatus(let code, _): return "http_\(code)"
+            case .decodingFailed: return "decode_failed"
+            }
+        }
+        return ReliabilityErrorCategory.classify(error).rawValue
     }
 
     private static func validateCloudTTSHeaders(_ http: HTTPURLResponse, requestedVoice: TTSVoiceOption) -> String? {
@@ -1541,7 +1664,7 @@ public final class AudioPlayerController: NSObject {
         return request
     }
 
-    private func speakCurrentBlock() {
+    private func speakCurrentBlock(startOffset: TimeInterval = 0) {
         guard keepArticleSpeechInCurrentSession() else { return }
         guard currentBlockIndex < spokenBlocks.count else {
             isPlaying = false
@@ -1552,9 +1675,13 @@ public final class AudioPlayerController: NSObject {
 
         let block = spokenBlocks[currentBlockIndex]
         let blockIdx = currentBlockIndex
+        let safeStartOffset = max(0, startOffset)
+        pendingBlockStartOffset = safeStartOffset
         activeLocatorID = block.locatorID
-        elapsedSeconds = cumulativeDuration(before: blockIdx)
+        let blockStart = cumulativeDuration(before: blockIdx)
+        elapsedSeconds = min(totalSeconds, blockStart + safeStartOffset)
         playbackFailure = nil
+        presentedPlaybackAlert = nil
         isOfflinePreviewFallback = false
 
         let speech = speechInput(for: block)
@@ -1565,8 +1692,10 @@ public final class AudioPlayerController: NSObject {
         switch narrationVoice(for: activeLang) {
         case .success(let voice):
             selectedVoice = voice
+            activeVoice = voice
             selectedVoiceName = voice.displayName
         case .failure(let failure):
+            activeVoice = nil
             selectedVoiceName = ""
             finishCloudTTSFailure(failure)
             return
@@ -1592,7 +1721,12 @@ public final class AudioPlayerController: NSObject {
                     switch result {
                     case .success(let audio):
                         self.startPlayingBufferedBlock(
-                            audio, blockIdx: blockIdx, voice: selectedVoice, language: activeLang, text: text
+                            audio,
+                            blockIdx: blockIdx,
+                            voice: selectedVoice,
+                            language: activeLang,
+                            text: text,
+                            startOffset: safeStartOffset
                         )
                     case .failure(let quotaError):
                         self.finishCloudTTSFailure(.admission(quotaError))
@@ -1621,15 +1755,17 @@ public final class AudioPlayerController: NSObject {
         blockIdx: Int,
         voice: TTSVoiceOption,
         language: String,
-        text: String
+        text: String,
+        startOffset: TimeInterval = 0
     ) {
         isBuffering = false
         configureAudioSession()
         streamingBlockAudioData = mp3Data
+        let clampedOffset = max(0, startOffset)
         streamingPlayer.playData(
             mp3Data,
             rate: playbackRate,
-            startOffset: 0,
+            startOffset: clampedOffset,
             onComplete: { [weak self] completedData, _ in
                 guard let self, self.canFinishArticleSpeechBlock(blockIdx) else { return }
                 self.streamingBlockAudioData = completedData
@@ -1644,6 +1780,7 @@ public final class AudioPlayerController: NSObject {
         )
         if streamingPlayer.isPlaying {
             streamingBlockHasStarted = true
+            pendingBlockStartOffset = 0
             useDecodedDuration(streamingPlayer.decodedDuration, block: blockIdx, text: text, voice: voice, language: language)
             startCloudWordTimer()
             updateNowPlayingInfo()
@@ -1660,7 +1797,7 @@ public final class AudioPlayerController: NSObject {
     ) {
         guard isPlaying, currentBlockIndex == blockIdx, keepArticleSpeechInCurrentSession() else { return }
         guard let expectedLease = articleSpeechLease ?? LiveServicesManager.productReadLease else {
-            finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+            finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
             return
         }
         articleSpeechLease = expectedLease
@@ -1680,7 +1817,7 @@ public final class AudioPlayerController: NSObject {
             } catch {
                 guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 if LiveServicesManager.productReadLease == expectedLease {
-                    self.finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+                    self.finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
                 }
             }
         }
@@ -1703,6 +1840,7 @@ public final class AudioPlayerController: NSObject {
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 self.isBuffering = false
                 self.streamingBlockHasStarted = true
+                self.pendingBlockStartOffset = 0
                 self.playbackFailure = nil
                 self.startCloudWordTimer()
                 self.updateNowPlayingInfo()
@@ -1754,7 +1892,7 @@ public final class AudioPlayerController: NSObject {
                 }
                 self.finishCloudTTSFailure(
                     quotaError.map(AudioPlaybackFailure.admission)
-                        ?? .retryable("Couldn't load \(voice.displayName). Check your connection and tap to retry.")
+                        ?? .retryable(String(localized: "Couldn't load \(voice.displayName). Check your connection and tap to retry."))
                 )
             }
         )
@@ -1766,6 +1904,7 @@ public final class AudioPlayerController: NSObject {
         streamingBlockHasStarted = false
         stopCloudWordTimer()
         playbackFailure = failure
+        presentedPlaybackAlert = failure
         updateNowPlayingInfo()
     }
 
@@ -1837,12 +1976,16 @@ public final class AudioPlayerController: NSObject {
     private func startCloudWordTimer() {
         stopCloudWordTimer()
         cloudWordTask = Task { @MainActor [weak self] in
+            var tickCount = 0
             while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .milliseconds(120))
-                } catch {
-                    break
+                if tickCount > 0 {
+                    do {
+                        try await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        break
+                    }
                 }
+                tickCount += 1
                 guard let self, self.isPlaying, self.keepArticleSpeechInCurrentSession() else {
                     break
                 }
@@ -1863,13 +2006,15 @@ public final class AudioPlayerController: NSObject {
                     ? self.blockDurations[self.currentBlockIndex]
                     : 4.0
                 let decodedDuration = self.streamingPlayer.decodedDuration
-                // While chunks arrive the duration is an estimate. Once fully decoded, follow
-                // the same media timeline as the player, including its playback speed and seek.
-                let effectiveDuration = self.streamingPlayer.isStreaming || decodedDuration == 0
-                    ? max(estimatedDur, decodedDuration, 0.5)
-                    : max(decodedDuration, 0.5)
+                let effectiveDuration = SpokenTextProgress.effectiveDuration(
+                    decodedDuration: decodedDuration,
+                    estimatedDuration: estimatedDur,
+                    isStreaming: self.streamingPlayer.isStreaming
+                )
                 self.tickState.updateSpokenRange(
-                    from: self.spokenProgress, position: currentPos, duration: effectiveDuration,
+                    from: self.spokenProgress,
+                    position: currentPos,
+                    duration: effectiveDuration,
                     isEstimate: self.streamingPlayer.isStreaming
                 )
                 let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
@@ -1884,7 +2029,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     func advanceAfterBlockFinished() {
-        activeSpokenRange = nil
+        tickState.clearSpokenRanges()
         if currentBlockIndex + 1 < spokenBlocks.count {
             let nextIndex = currentBlockIndex + 1
             if sleepTimerOption == .endOfSection,
@@ -1925,9 +2070,7 @@ public final class AudioPlayerController: NSObject {
             return
         }
         let remaining = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
-        let mins = remaining / 60
-        let secs = remaining % 60
-        let formatted = String(format: "%d:%02d", mins, secs)
+        let formatted = Duration.seconds(remaining).formatted(.time(pattern: .minuteSecond))
         if sleepTimerRemainingLabel != formatted {
             sleepTimerRemainingLabel = formatted
         }
@@ -1944,7 +2087,9 @@ public final class AudioPlayerController: NSObject {
     }
 
     private func updateNarrationVoiceDisplay() {
-        selectedVoiceName = (try? narrationVoice(for: activeSpokenLanguageCode).get())?.displayName ?? ""
+        let resolved = try? narrationVoice(for: activeSpokenLanguageCode).get()
+        activeVoice = resolved
+        selectedVoiceName = resolved?.displayName ?? ""
     }
 
     private func detectedLanguageCode(for text: String) -> String? {
@@ -1963,15 +2108,23 @@ public final class AudioPlayerController: NSObject {
         configureAudioSession()
     }
 
+    private static let audioSessionQueue = DispatchQueue(
+        label: "app.readerpod.audio-session",
+        qos: .userInitiated
+    )
+
     private func configureAudioSession() {
         #if os(iOS)
-        let session = AVAudioSession.sharedInstance()
         let mode: AVAudioSession.Mode = enhanceDialogue ? .spokenAudio : .default
-        do {
-            try session.setCategory(.playback, mode: mode, options: [])
-            try session.setActive(true)
-        } catch {
-            Self.logger.error("Failed to configure audio session: \(error.localizedDescription, privacy: .public)")
+        let logger = Self.logger
+        Self.audioSessionQueue.async {
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setCategory(.playback, mode: mode, options: [])
+                try session.setActive(true)
+            } catch {
+                logger.error("Failed to configure audio session: \(error.localizedDescription, privacy: .public)")
+            }
         }
         #endif
     }
@@ -2130,6 +2283,11 @@ public final class AudioPlayerController: NSObject {
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? playbackRate : 0.0
         ]
         info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = playbackRate
+        let center = MPRemoteCommandCenter.shared()
+        let seekable = isSeekable
+        center.skipForwardCommand.isEnabled = seekable
+        center.skipBackwardCommand.isEnabled = seekable
+        center.changePlaybackPositionCommand.isEnabled = seekable
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 }
@@ -2139,11 +2297,21 @@ public enum SpokenTextHighlighter {
     public static func attributedText(
         _ text: String,
         spokenRange: NSRange?,
+        activeWordRange: NSRange? = nil,
         primaryColor: Color,
-        dimmedColor: Color
+        dimmedColor: Color,
+        activeWordBackgroundColor: Color? = nil
     ) -> AttributedString {
         var attr = AttributedString(text)
-        apply(to: &attr, sourceText: text, spokenRange: spokenRange, primaryColor: primaryColor, dimmedColor: dimmedColor)
+        apply(
+            to: &attr,
+            sourceText: text,
+            spokenRange: spokenRange,
+            activeWordRange: activeWordRange,
+            primaryColor: primaryColor,
+            dimmedColor: dimmedColor,
+            activeWordBackgroundColor: activeWordBackgroundColor
+        )
         return attr
     }
 
@@ -2151,8 +2319,10 @@ public enum SpokenTextHighlighter {
         to attr: inout AttributedString,
         sourceText: String,
         spokenRange: NSRange?,
+        activeWordRange: NSRange? = nil,
         primaryColor: Color,
-        dimmedColor: Color
+        dimmedColor: Color,
+        activeWordBackgroundColor: Color? = nil
     ) {
         guard let spokenRange, spokenRange.location != NSNotFound else {
             attr.foregroundColor = primaryColor
@@ -2167,6 +2337,19 @@ public enum SpokenTextHighlighter {
         attr.foregroundColor = dimmedColor
         if attr.startIndex < attrSplit {
             attr[attr.startIndex..<attrSplit].foregroundColor = primaryColor
+        }
+        if let activeWordBackgroundColor,
+           let wordRange = activeWordRange,
+           wordRange.location != NSNotFound,
+           wordRange.length > 0 {
+            let maxLen = sourceText.utf16.count
+            let clampedLoc = min(max(0, wordRange.location), maxLen)
+            let clampedLen = min(wordRange.length, max(0, maxLen - clampedLoc))
+            if clampedLen > 0,
+               let wordSwift = Range(NSRange(location: clampedLoc, length: clampedLen), in: sourceText),
+               let wordAttr = Range(wordSwift, in: attr) {
+                attr[wordAttr].backgroundColor = activeWordBackgroundColor
+            }
         }
     }
 }

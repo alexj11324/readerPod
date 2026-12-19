@@ -25,17 +25,23 @@ public enum SubscriptionTier: String, Codable, Equatable, Hashable, CaseIterable
 
     public var displayName: String {
         switch self {
-        case .free: return "Free"
-        case .plus: return "Plus"
-        case .pro: return "Pro"
+        case .free:
+            return String(localized: "Free", bundle: .module, comment: "Subscription tier name for the free plan")
+        case .plus:
+            return "Plus"
+        case .pro:
+            return "Pro"
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .free: return "FREE"
-        case .plus: return "PLUS"
-        case .pro: return "PRO"
+        case .free:
+            return String(localized: "FREE", bundle: .module, comment: "Short uppercase badge label for the free plan")
+        case .plus:
+            return "PLUS"
+        case .pro:
+            return "PRO"
         }
     }
 
@@ -161,6 +167,12 @@ public enum ReaderPodSubscriptionCatalog {
     public static let proAnnualPackageID = "$rc_annual"
     public static let proMonthlyPackageID = "$rc_monthly"
 
+    #if DEBUG
+    public static let devTestStoreOfferingID = "readerpod_dev_test_store"
+    public static let devProEntitlementID = "dev_pro"
+    public static let devPlusEntitlementID = "dev_plus"
+    #endif
+
     /// Resolve access from RevenueCat's exact active entitlement IDs, independently of the product sold.
     public static func resolveTier(activeEntitlementIDs: Set<String>) -> SubscriptionTier {
         if activeEntitlementIDs.contains(proEntitlementID) { return .pro }
@@ -175,7 +187,24 @@ public enum ReaderPodSubscriptionCatalog {
         case plusAnnualProductID, plusMonthlyProductID:
             return .plus
         default:
+            #if DEBUG
+            if productID == "app.readerpod.ios.dev.pro.annual"
+                || productID == "app.readerpod.ios.dev.pro.monthly" {
+                return .pro
+            }
+            if productID == "app.readerpod.ios.dev.plus.annual"
+                || productID == "app.readerpod.ios.dev.plus.monthly" {
+                return .plus
+            }
+            #endif
             return .free
         }
     }
+}
+
+/// Canonical App Store legal & subscription-management URLs shared across paywall, promo, and profile surfaces.
+public enum ReaderPodLegalURLs {
+    public static let privacy = URL(string: "https://getreaderpod.app/privacy")
+    public static let terms = URL(string: "https://getreaderpod.app/terms")
+    public static let manageSubscriptions = URL(string: "https://apps.apple.com/account/subscriptions")
 }

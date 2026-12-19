@@ -60,44 +60,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
-    // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
+    // MARK: - Page 1: Save Link (invalid input stays editable; valid URL enters Queue)
 
     @MainActor
-    func testPage01_SaveLink_InvalidAlert_And_RealURL() throws {
-        app.launchArguments = ["--acceptance-screen", "save_link"]
+    func testPage01_SaveLink_InlineValidation_And_RealURL() throws {
+        app.launchArguments = ["--acceptance-screen", "queue_share_setup", "--empty-queue"]
         app.launch()
+        app.buttons["Enter or paste a link"].tap()
+        let field = app.textFields["queue.saveLink.url"]
+        let submit = app.buttons["queue.saveLink.submit"]
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+        field.tap()
+        field.typeText("https://")
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["queue.saveLink.error"].waitForExistence(timeout: 4))
+        XCTAssertEqual(field.value as? String, "https://")
 
-        let saveAlert = app.alerts["Save a link to your Queue"]
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 8), "Native Save Link alert should appear")
-
-        let urlField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(urlField.waitForExistence(timeout: 5), "Save Link URL field should appear")
-        urlField.tap()
-        urlField.typeText("not-a-url")
-        saveAlert.buttons["Save Link"].tap()
-
-        let invalidAlert = app.alerts["Invalid Link"]
-        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 6), "Invalid URL should trigger native 'Invalid Link' alert")
-        snap("p01_invalid_alert")
-        let dismissInvalidBtn = invalidAlert.buttons["Edit Link"].exists
-            ? invalidAlert.buttons["Edit Link"]
-            : invalidAlert.buttons["OK"]
-        dismissInvalidBtn.tap()
-        waitForElementToDisappear(invalidAlert, timeout: 4)
-
-        // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 5), "Save Link alert should reopen after dismissing Invalid Link")
-        let retryField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(retryField.waitForExistence(timeout: 4), "Save Link URL field should reappear")
-        retryField.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-        let existingLength = (retryField.value as? String)?.count ?? 15
-        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: max(15, existingLength + 5)))
-        retryField.typeText("https://paulgraham.com/read.html")
-        snap("p01_valid_url_typed")
-
-        saveAlert.buttons["Save Link"].tap()
-        waitForElementToDisappear(saveAlert, timeout: 6)
-        snap("p01_after_save")
+        field.tap()
+        field.typeText("example.org/readerpod-save")
+        XCTAssertFalse(app.staticTexts["queue.saveLink.error"].exists)
+        snap("05_candidate_entry_typed")
+        submit.tap()
+        XCTAssertEqual(waitForElementToDisappear(field), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.waitForExistence(timeout: 6))
     }
 
     // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
@@ -132,6 +118,94 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
                 app.swipeDown()
             }
         }
+    }
+
+    @MainActor
+    func testQueueShowsDismissibleSafariSavingHintWithoutShareAction() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        let hint = app.descendants(matching: .any)["queue.incomingSave.hint"].firstMatch
+        XCTAssertTrue(hint.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["queue.shareSetup.open"].exists)
+        XCTAssertFalse(app.buttons["queue.shareSetup.nativeSheet"].exists)
+        XCTAssertTrue(hint.label.contains("In Safari, tap Share, then choose ReaderPod."))
+        XCTAssertFalse(app.buttons["queue.incomingSave.hint"].exists)
+        let dismiss = app.buttons["queue.incomingSave.dismiss"]
+        XCTAssertGreaterThanOrEqual(dismiss.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(dismiss.frame.height, 44)
+        snap("01_candidate_queue")
+
+        let guide = app.buttons["queue.saveGuide.open"]
+        XCTAssertTrue(guide.isHittable)
+        guide.tap()
+        let guideScreen = app.descendants(matching: .any)["queue.saveGuide.screen"].firstMatch
+        XCTAssertTrue(guideScreen.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Save from Any App"].exists)
+        let illustration = app.descendants(matching: .any)["queue.saveGuide.illustration"].firstMatch
+        XCTAssertTrue(illustration.exists)
+        XCTAssertTrue(illustration.label.contains("ReaderPod"))
+        XCTAssertFalse(app.buttons["Copy"].exists, "The pictured iOS actions are not controls")
+        XCTAssertFalse(app.buttons["Add to Reading List"].exists, "The pictured iOS actions are not controls")
+        XCTAssertTrue(app.buttons["queue.saveGuide.openShareMenu"].isHittable)
+        snap("05_candidate_share_guide")
+        let pinTab = app.buttons["Pin to Top"].firstMatch
+        XCTAssertTrue(pinTab.isHittable)
+        pinTab.tap()
+        XCTAssertTrue(illustration.label.contains("Favorites"))
+        snap("06_candidate_share_guide_pin")
+        let close = app.buttons["queue.saveGuide.close"]
+        XCTAssertTrue(close.isHittable)
+        close.tap()
+        XCTAssertEqual(waitForElementToDisappear(guideScreen), .completed)
+
+        dismiss.tap()
+        XCTAssertEqual(waitForElementToDisappear(hint), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.exists)
+        snap("02_candidate_dismissed")
+
+        let overflow = app.buttons["More actions, sort, and filters"]
+        XCTAssertTrue(overflow.isHittable)
+        overflow.tap()
+        let help = app.buttons["How to save from Safari"].firstMatch
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        help.tap()
+        XCTAssertTrue(guideScreen.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testQueueEmptyExplainsIncomingSaveAndOffersRealPaste() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup", "--empty-queue",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["No saved articles yet"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["In Safari, tap Share, then choose ReaderPod."].exists)
+        XCTAssertFalse(app.buttons["queue.incomingSave.dismiss"].exists)
+        XCTAssertTrue(app.buttons["queue.saveGuide.open"].exists)
+        snap("03_candidate_empty")
+
+        app.buttons["Enter or paste a link"].tap()
+        let input = app.textFields["queue.saveLink.url"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(input.isHittable)
+        let keyboard = app.keyboards.firstMatch
+        let cancel = app.buttons["queue.saveLink.cancel"]
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Web address"].exists)
+        XCTAssertTrue(cancel.isHittable)
+        XCTAssertLessThan(cancel.frame.maxY, keyboard.frame.minY)
+        snap("04_candidate_manual_entry")
+        cancel.tap()
+        XCTAssertEqual(waitForElementToDisappear(input), .completed)
+        try app.performAccessibilityAudit(for: .textClipped)
     }
 
     // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
@@ -191,26 +265,44 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
     @MainActor
     func testPage05_Search_RealQuery() throws {
-        app.launchArguments = ["--acceptance-screen", "search"]
+        // Populate the QA library explicitly; offline, empty installs must not invent results.
+        app.launchArguments = ["--marketing-mode", "--acceptance-screen", "search"]
         app.launch()
 
-        let dock = app.buttons["readerpod.search.navigation"].firstMatch
-        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
-        let field = isPhone ? app.textFields["readerpod.search.field"].firstMatch : app.searchFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout: 8), "Search must be visible without a reveal gesture")
-        if isPhone {
-            XCTAssertTrue(dock.exists, "The layout includes a context button beside the search field")
-            XCTAssertTrue(app.staticTexts["Content Types"].exists)
-            XCTAssertTrue(app.buttons["Recents"].exists || app.staticTexts["Recents"].exists)
-            XCTAssertGreaterThan(field.frame.midY, app.windows.firstMatch.frame.midY)
-            XCTAssertEqual(field.frame.midY, dock.frame.midY, accuracy: 8)
-            snap("p05_figma_search_home")
+        let field = app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8), "Native search must appear without a reveal gesture")
+        if UIDevice.current.userInterfaceIdiom == .phone {
+            let titles = ["All Library", "Favorites", "Highlights", "Archive"]
+            let rows = titles.map { app.buttons[$0].firstMatch }
+            XCTAssertTrue(rows.allSatisfy { $0.exists })
+            if let firstRow = rows.first, let lastRow = rows.last {
+                XCTAssertFalse(field.frame.isEmpty, "Native search field must have non-empty bounds")
+                // iOS 18 / iOS 27+ place `.searchable(.navigationBarDrawer)` above the directory;
+                // iOS 26 `Tab(..., role: .search)` places the native search field in the bottom chrome.
+                let isAboveDirectory = field.frame.maxY <= firstRow.frame.minY + 1
+                let isBelowDirectory = field.frame.minY >= lastRow.frame.maxY - 1
+                XCTAssertTrue(
+                    isAboveDirectory || isBelowDirectory,
+                    "Native search field (\(field.frame)) must sit cleanly above or below directory rows (\(firstRow.frame.minY)...\(lastRow.frame.maxY))"
+                )
+            }
+            for (above, below) in zip(rows, rows.dropFirst()) {
+                XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY + 1)
+                XCTAssertEqual(above.frame.minX, below.frame.minX, accuracy: 1)
+            }
+            XCTAssertTrue(app.buttons["search.sources"].exists)
+            XCTAssertTrue(
+                app.tabBars.firstMatch.exists
+                    && (app.tabBars.buttons["Search"].exists || app.tabBars.buttons["Queue"].exists),
+                "Native TabView bar must remain present on Search tab"
+            )
+            snap("p05_native_search_directory")
         }
         field.tap()
-        field.typeText("river")
+        field.typeText("Why Books")
 
-        let riverMatch = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'river'")).firstMatch
-        XCTAssertTrue(riverMatch.waitForExistence(timeout: 6), "Search should return matching 'river' article")
+        let match = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Why Books Don't Work")).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 6), "A saved article should match its actual title")
         snap("p05_search_results")
     }
 
@@ -282,10 +374,80 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         viewPlans.tap()
         let restorePurchases = app.buttons["paywall.restore_purchases"].firstMatch
         XCTAssertTrue(restorePurchases.waitForExistence(timeout: 6), "Unknown status must not block access to Restore Purchases")
+        XCTAssertFalse(
+            app.buttons["Check subscription status"].exists,
+            "Primary paywall CTA must never degrade into a 'Check subscription status' button"
+        )
         snap("p07_paywall")
 
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")
         XCTAssertFalse(app.staticTexts["$89.98 billed annually"].exists, "Hardcoded $89.98 must NEVER appear")
+
+        let closeButton = app.buttons["paywall.close_button"].firstMatch
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 4), "Paywall close button must exist")
+        XCTAssertTrue(closeButton.isHittable, "Paywall close button must be hittable on iOS 26/27")
+        closeButton.tap()
+        XCTAssertTrue(
+            viewPlans.waitForExistence(timeout: 6),
+            "Tapping paywall close button must dismiss the paywall back to Profile"
+        )
+    }
+
+    @MainActor
+    func testAddSources_MultiLanguage_And_Trending() throws {
+        app.launchArguments = ["--acceptance-screen", "add_sources"]
+        app.launch()
+
+        let languageButton = app.buttons["add_sources.language_picker"].firstMatch
+        XCTAssertTrue(languageButton.waitForExistence(timeout: 6), "Streamlined toolbar language filter button must appear in Add Sources")
+        XCTAssertTrue(languageButton.isHittable, "Toolbar language filter button must be hittable")
+
+        let popularChip = app.buttons["addSources.categoryChip.popular"].firstMatch
+        XCTAssertTrue(popularChip.waitForExistence(timeout: 5), "Popular category chip must appear in Add Sources")
+        XCTAssertTrue(popularChip.isSelected, "Popular category chip must be selected by default")
+        let firstDirectoryFollow = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
+        ).firstMatch
+        XCTAssertTrue(firstDirectoryFollow.waitForExistence(timeout: 6), "Curated Popular feeds must appear directly below category chips")
+        XCTAssertFalse(app.staticTexts["Trending Feeds"].exists, "Legacy 'Trending Feeds' header must not appear")
+        XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
+        XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
+        snap("add_sources_popular")
+
+        languageButton.tap()
+        let doneButton = app.buttons["feedLanguages.doneButton"].firstMatch
+        XCTAssertTrue(doneButton.waitForExistence(timeout: 5), "Language picker sheet must present with Done action")
+        snap("add_sources_languages")
+        doneButton.tap()
+
+        XCTAssertTrue(languageButton.waitForExistence(timeout: 5), "Language picker sheet must dismiss cleanly")
+        try app.performAccessibilityAudit(for: .textClipped) { issue in
+            // iOS 27's native UISearchBar placeholder reports a system-internal textClipped audit
+            // on the SearchField itself; keep strict .textClipped enforcement on all app views.
+            issue.element?.elementType == .searchField
+        }
+    }
+
+    @MainActor
+    func testFeedsEmptyState_ShowsTrending() throws {
+        app.launchArguments = ["--acceptance-screen", "feeds_empty"]
+        app.launch()
+
+        let popularHeader = app.staticTexts["Popular"].firstMatch
+        XCTAssertTrue(popularHeader.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular section")
+        XCTAssertFalse(app.staticTexts["Trending"].exists, "Legacy 'Trending' header must not appear in Feeds empty state")
+        XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Feeds empty state")
+        XCTAssertFalse(app.buttons["inbox.toolbar.followingButton"].exists, "Empty Feeds must hide dead Following toolbar button")
+        XCTAssertFalse(app.buttons["inbox.toolbar.moreButton"].exists, "Empty Feeds must hide disabled More toolbar button")
+
+        XCTAssertFalse(
+            app.buttons["feeds.empty.trending.language_picker"].exists,
+            "Empty Feeds Popular header must stay clean without a cluttered inline language pill"
+        )
+        let seeAll = app.buttons["feeds.empty.trending.see_all"].firstMatch
+        XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular See All action")
+        snap("feeds_empty_popular")
+        try app.performAccessibilityAudit(for: .textClipped)
     }
     /// At large type the checkout scrolls; it must not pin a screen-height footer
     /// over the product description or require users to guess clipped button text.

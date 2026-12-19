@@ -74,6 +74,132 @@ final class RemoteVoiceCatalogTests: XCTestCase {
         XCTAssertEqual(TTSVoiceCatalog.normalizedLanguageCode("zh-yue-HK"), "yue")
     }
 
+    func testExplicitlySelectedUnavailableVoiceFailsHonestlyInsteadOfSilentFallback() async throws {
+        let catalog = RemoteVoiceCatalog()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        try catalog.acceptCatalog(
+            response(state: "complete", defaultID: "standard-a",
+                     voices: [("standard-a", "edge_tts"), ("pro-a", "fish_audio")]),
+            forLanguageCode: "en"
+        )
+        let retiredChoice = try JSONEncoder().encode(["user-1": ["en": "retired-voice-id"]])
+        let result = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "en",
+            accountID: "user-1",
+            frontierAllowed: true,
+            prefersFrontierByDefault: true,
+            explicitPreferences: retiredChoice,
+            defaults: defaults,
+            catalog: catalog
+        )
+        guard case .failure(.unavailable) = result else {
+            return XCTFail("Expected explicit unavailable voice to fail honestly instead of silently playing another voice, got \(result)")
+        }
+    }
+
+    func testAudioSeekPlannerNeverJumpsBackToZeroOnForwardSkipOrFailureState() {
+        // 1. Single long block (60s), currently at 10s, unbuffered/streaming: +30s MUST advance to 40s, NEVER 0:00.
+        let singleBlockPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 60,
+            blockDurations: [60],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: false,
+            currentBlockDecodedDuration: 0,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertNotNil(singleBlockPlan)
+        XCTAssertEqual(singleBlockPlan?.targetBlockIndex, 0)
+        XCTAssertEqual(singleBlockPlan?.targetElapsedSeconds ?? -1, 40, accuracy: 0.01)
+        XCTAssertEqual(singleBlockPlan?.offsetWithinTargetBlock ?? -1, 40, accuracy: 0.01)
+
+        // 2. Multi-block article where block 0 is 50s and still streaming at 10s: +30s advances to block 1 (50s), NEVER restarts block 0 at 0s.
+        let multiBlockStreamingPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 120,
+            blockDurations: [50, 40, 30],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: false,
+            currentBlockDecodedDuration: 0,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertEqual(multiBlockStreamingPlan?.targetBlockIndex, 1)
+        XCTAssertGreaterThanOrEqual(multiBlockStreamingPlan?.targetElapsedSeconds ?? 0, 50)
+
+        // 3. Buffered block at 10s: +30s seeks cleanly inside block to 40s.
+        let bufferedPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 120,
+            blockDurations: [60, 60],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: true,
+            currentBlockDecodedDuration: 60,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertEqual(bufferedPlan?.targetBlockIndex, 0)
+        XCTAssertEqual(bufferedPlan?.canSeekWithinCurrentBufferedBlock, true)
+        XCTAssertEqual(bufferedPlan?.targetElapsedSeconds ?? -1, 40, accuracy: 0.01)
+
+        // 4. Failed / unavailable playback state blocks seeking cleanly (never resets elapsedSeconds to 0).
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.elapsedSeconds = 10
+        controller.totalSeconds = 60
+        controller.finishCloudTTSFailure(.unavailable("Voice unavailable"))
+        XCTAssertFalse(controller.isSeekable)
+        XCTAssertFalse(controller.canSkipForward)
+        XCTAssertFalse(controller.canSkipBackward)
+        XCTAssertNotNil(controller.presentedPlaybackAlert)
+        controller.skipForward(seconds: 30)
+        XCTAssertEqual(controller.elapsedSeconds, 10, accuracy: 0.001)
+    }
+
+    func testBundledEdgeSelectionResolvesCloudEdgeCatalogViaProviderVoiceID() throws {
+        let catalog = RemoteVoiceCatalog()
+        let cloudPayload: [String: Any] = [
+            "language": "zh-Hans",
+            "edge_catalog": "complete",
+            "default_voice_id": "edge_zh_cn_xiaoxiaoneural",
+            "voices": [
+                [
+                    "id": "edge_zh_cn_xiaoxiaoneural",
+                    "display_name": "晓晓",
+                    "provider": "edge_tts",
+                    "provider_voice_id": "zh-CN-XiaoxiaoNeural",
+                    "language_codes": ["zh", "zh-Hans"],
+                    "language_tag": "女性",
+                    "subtitle": "旗舰自然女声",
+                    "primary_rgb": [0.08, 0.40, 0.40],
+                    "secondary_rgb": [0.24, 0.74, 0.68],
+                    "accent_rgb": [0.74, 0.96, 0.90]
+                ]
+            ]
+        ]
+        try catalog.acceptCatalog(JSONSerialization.data(withJSONObject: cloudPayload), forLanguageCode: "zh-Hans")
+
+        // User saved bundled ID `edge_zh_xiaoxiao` before cloud catalog loaded;
+        // once cloud catalog swaps IDs to `edge_zh_cn_xiaoxiaoneural`, it MUST resolve cleanly via `providerVoiceID`.
+        let savedPrefs = try JSONEncoder().encode(["acct-cloud-edge": ["zh-Hans": "edge_zh_xiaoxiao"]])
+        let resolved = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "zh-Hans",
+            accountID: "acct-cloud-edge",
+            frontierAllowed: false,
+            prefersFrontierByDefault: false,
+            explicitPreferences: savedPrefs,
+            catalog: catalog
+        )
+        switch resolved {
+        case .success(let voice):
+            XCTAssertEqual(voice.id, "edge_zh_cn_xiaoxiaoneural")
+            XCTAssertEqual(voice.providerVoiceID, "zh-CN-XiaoxiaoNeural")
+        case .failure(let failure):
+            XCTFail("Expected bundled edge_zh_xiaoxiao to match cloud edge_zh_cn_xiaoxiaoneural, got: \(failure)")
+        }
+    }
+
     private func response(
         language: String = "en", state: String?, defaultID: String? = nil, voices: [(id: String, provider: String)]
     ) throws -> Data {

@@ -195,7 +195,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                 if isGmailSyncEnabled {
                     ToolbarItem(placement: .principal) {
                         Picker("Newsletter setup mode", selection: $activeTab) {
-                            Text("Gmail").tag(NewsletterSetupTab.gmail)
+                            Text(verbatim: "Gmail").tag(NewsletterSetupTab.gmail)
                             Text("Forwarding").tag(NewsletterSetupTab.forwarding)
                         }
                         .pickerStyle(.segmented)
@@ -250,18 +250,19 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
             }
         }
-        .confirmationDialog(
-            "Rotate Forwarding Address?",
-            isPresented: $isConfirmingRotateAlias,
-            titleVisibility: .visible
-        ) {
-            Button("Rotate Address", role: .destructive) {
-                rotateAuthoritativeAlias()
+        .background(
+            Color.clear.alert(
+                "Rotate Forwarding Address?",
+                isPresented: $isConfirmingRotateAlias
+            ) {
+                Button("Rotate Address", role: .destructive) {
+                    rotateAuthoritativeAlias()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("ReaderPod will generate a new @mail.getreaderpod.app address. Emails sent to your previous address will stop arriving, so update any forwarding rules.")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("ReaderPod will generate a new @mail.getreaderpod.app address. Emails sent to your previous address will stop arriving, so update any forwarding rules.")
-        }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
             case .switchToForwarding:
@@ -400,27 +401,29 @@ private struct UnifiedNewsletterSetupSheet: View {
         switch gmailHealth {
         case .connected:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Connected as \(email). Choose which senders arrive in your Feeds."
+                return String(localized: "Connected as \(email). Choose which senders arrive in your Feeds.")
             }
-            return "Gmail is connected. Choose which senders arrive in your Feeds."
+            return String(localized: "Gmail is connected. Choose which senders arrive in your Feeds.")
         case .sessionExpired:
             if let email = accountEmail?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
-                return "Reconnect \(email) to continue syncing your newsletters into your Feeds."
+                return String(localized: "Reconnect \(email) to continue syncing your newsletters into your Feeds.")
             }
-            return "Reconnect Gmail to continue syncing your newsletters into your Feeds."
+            return String(localized: "Reconnect Gmail to continue syncing your newsletters into your Feeds.")
         case .disconnected:
-            return "Connect Gmail securely, and new posts arrive in your Feeds."
+            return String(localized: "Connect Gmail securely, and new posts arrive in your Feeds.")
         }
     }
 
     private var gmailButtonTitle: String {
         if isConnecting {
-            return gmailHealth == .sessionExpired ? "Reconnecting Gmail..." : "Connecting Gmail..."
+            return gmailHealth == .sessionExpired
+                ? String(localized: "Reconnecting Gmail...")
+                : String(localized: "Connecting Gmail...")
         }
         switch gmailHealth {
-        case .connected: return "Manage Gmail Sync"
-        case .sessionExpired: return "Reconnect Gmail"
-        case .disconnected: return "Connect Gmail"
+        case .connected: return String(localized: "Manage Gmail Sync")
+        case .sessionExpired: return String(localized: "Reconnect Gmail")
+        case .disconnected: return String(localized: "Connect Gmail")
         }
     }
 
@@ -448,8 +451,8 @@ private struct UnifiedNewsletterSetupSheet: View {
                     title: "Sign in for your ReaderPod email",
                     systemImage: "envelope.badge",
                     titleColor: DesignTokens.Colors.textPrimary,
-                    message: "Sign in to receive your personal @mail.getreaderpod.app address so forwarded newsletters route privately to your Feeds.",
-                    buttonTitle: "Sign In to ReaderPod",
+                    message: String(localized: "Sign in to receive your personal @mail.getreaderpod.app address so forwarded newsletters route privately to your Feeds."),
+                    buttonTitle: String(localized: "Sign In to ReaderPod"),
                     buttonIdentifier: "newsletters.forwarding.signInButton",
                     action: presentSignIn
                 )
@@ -465,8 +468,8 @@ private struct UnifiedNewsletterSetupSheet: View {
                     title: "Forwarding address is paused",
                     systemImage: "pause.circle",
                     titleColor: DesignTokens.Colors.textPrimary,
-                    message: "Generate a new personal @mail.getreaderpod.app address to start receiving forwarded newsletters again.",
-                    buttonTitle: isRotatingAlias ? "Generating Address..." : "Generate New Address",
+                    message: String(localized: "Generate a new personal @mail.getreaderpod.app address to start receiving forwarded newsletters again."),
+                    buttonTitle: isRotatingAlias ? String(localized: "Generating Address...") : String(localized: "Generate New Address"),
                     buttonIdentifier: "newsletters.forwarding.generateButton",
                     isBusy: isRotatingAlias,
                     action: rotateAuthoritativeAlias
@@ -478,7 +481,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                     systemImage: "exclamationmark.triangle",
                     titleColor: DesignTokens.Colors.warning,
                     message: message,
-                    buttonTitle: "Try Again",
+                    buttonTitle: String(localized: "Try Again"),
                     buttonIdentifier: "newsletters.forwarding.retryButton"
                 ) {
                     Task { @MainActor in
@@ -490,7 +493,7 @@ private struct UnifiedNewsletterSetupSheet: View {
     }
 
     private func forwardingStatusCallout(
-        title: String,
+        title: LocalizedStringKey,
         systemImage: String,
         titleColor: Color,
         message: String,
@@ -648,7 +651,7 @@ private struct UnifiedNewsletterSetupSheet: View {
             )
 
             primaryCapsuleButton(
-                title: "View Instructions",
+                title: String(localized: "View Instructions"),
                 identifier: "newsletters.forwarding.instructionsButton"
             ) {
                 isShowingInstructions = true
@@ -681,12 +684,12 @@ private struct UnifiedNewsletterSetupSheet: View {
 
     private var forwardingStatusCaption: String {
         if copiedAddress {
-            return "Copied to clipboard"
+            return String(localized: "Copied to clipboard")
         }
         if rotatedNoticeVisible {
-            return "New forwarding address ready"
+            return String(localized: "New forwarding address ready")
         }
-        return "Your ReaderPod email:"
+        return String(localized: "Your ReaderPod email:")
     }
 
     // MARK: - Actions
@@ -720,7 +723,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                 aliasState = .disabled
             } else {
                 aliasState = .failed(
-                    "Your ReaderPod forwarding address isn't active right now. Generate a new address or try again."
+                    String(localized: "Your ReaderPod forwarding address isn't active right now. Generate a new address or try again.")
                 )
             }
         } catch IntegrationsError.readerPodSignInRequired {
@@ -730,7 +733,7 @@ private struct UnifiedNewsletterSetupSheet: View {
                 return
             }
             aliasState = .failed(
-                "We couldn't reach ReaderPod right now. Check your connection and try again."
+                String(localized: "We couldn't reach ReaderPod right now. Check your connection and try again.")
             )
         }
     }
@@ -753,8 +756,8 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
                 guard rotated.isUsableAuthoritativeAddress else {
                     alertAction = .retryRotateAlias
-                    alertTitle = "Couldn't Rotate Address"
-                    alertMessage = "ReaderPod returned an inactive forwarding address. Please try again."
+                    alertTitle = String(localized: "Couldn't Rotate Address")
+                    alertMessage = String(localized: "ReaderPod returned an inactive forwarding address. Please try again.")
                     return
                 }
                 aliasState = .loaded(rotated.address)
@@ -772,8 +775,8 @@ private struct UnifiedNewsletterSetupSheet: View {
                 aliasState = .signedOut
             } catch {
                 alertAction = .retryRotateAlias
-                alertTitle = "Couldn't Rotate Address"
-                alertMessage = "We couldn't generate a new forwarding address right now. Check your connection and try again."
+                alertTitle = String(localized: "Couldn't Rotate Address")
+                alertMessage = String(localized: "We couldn't generate a new forwarding address right now. Check your connection and try again.")
             }
         }
     }
@@ -834,8 +837,8 @@ private struct UnifiedNewsletterSetupSheet: View {
             do {
                 guard let connectURL = try await IntegrationsService.shared.fetchGmailConnectURL() else {
                     alertAction = .switchToForwarding
-                    alertTitle = "Gmail Sync Unavailable"
-                    alertMessage = "Gmail sync isn't available right now. Switch to the Forwarding tab to use your ReaderPod email address instead."
+                    alertTitle = String(localized: "Gmail Sync Unavailable")
+                    alertMessage = String(localized: "Gmail sync isn't available right now. Switch to the Forwarding tab to use your ReaderPod email address instead.")
                     return
                 }
                 do {
@@ -860,12 +863,12 @@ private struct UnifiedNewsletterSetupSheet: View {
                         }
                     case .error:
                         alertAction = .retryConnectGmail
-                        alertTitle = "Couldn't Connect Gmail"
-                        alertMessage = "Gmail authorization didn't complete. Please try again."
+                        alertTitle = String(localized: "Couldn't Connect Gmail")
+                        alertMessage = String(localized: "Gmail authorization didn't complete. Please try again.")
                     case .missingToken:
                         alertAction = .retryConnectGmail
-                        alertTitle = "Couldn't Finish Sign-In"
-                        alertMessage = "Google sign-in didn't finish connecting your account. Please try again."
+                        alertTitle = String(localized: "Couldn't Finish Sign-In")
+                        alertMessage = String(localized: "Google sign-in didn't finish connecting your account. Please try again.")
                     }
                 } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
                     return
@@ -874,8 +877,8 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
             } catch {
                 alertAction = .retryConnectGmail
-                alertTitle = "Couldn't Connect Gmail"
-                alertMessage = "We couldn't connect to Gmail right now. Please check your connection and try again."
+                alertTitle = String(localized: "Couldn't Connect Gmail")
+                alertMessage = String(localized: "We couldn't connect to Gmail right now. Please check your connection and try again.")
             }
         }
     }
@@ -892,7 +895,7 @@ private struct ForwardingInstructionsSheet: View {
     @State private var isCheckingForwarded: Bool = false
     @State private var checkStatusMessage: String?
     @State private var checkStatusIsNeutral: Bool = false
-    @State private var checkErrorTitle: String = "Couldn't Check Forwarded Issues"
+    @State private var checkErrorTitle: String = String(localized: "Couldn't Check Forwarded Issues")
     @State private var checkErrorMessage: String?
 
     var body: some View {
@@ -1013,9 +1016,9 @@ private struct ForwardingInstructionsSheet: View {
         }
     }
 
-    private func instructionStep(number: Int, text: String) -> some View {
+    private func instructionStep(number: Int, text: LocalizedStringKey) -> some View {
         HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
-            Text("\(number)")
+            Text(verbatim: "\(number)")
                 .font(DesignTokens.Typography.captionSemibold)
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .frame(width: 22, height: 22)
@@ -1042,32 +1045,29 @@ private struct ForwardingInstructionsSheet: View {
                 )
                 if forwarded.isEmpty {
                     checkStatusIsNeutral = true
-                    checkStatusMessage = "No new forwarded issues yet. Forward a newsletter and check again."
+                    checkStatusMessage = String(localized: "No new forwarded issues yet. Forward a newsletter and check again.")
                 } else if let targetStore = store ?? ReaderPodAppStore.current {
                     let added = targetStore.ingestGmailNewsletters(forwarded)
                     if added > 0 {
-                        let noun = added == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = false
-                        checkStatusMessage = "Added \(added) new forwarded \(noun) to your Feeds."
+                        checkStatusMessage = String(localized: "Added \(added) new forwarded issues to your Feeds.")
                     } else {
-                        let noun = forwarded.count == 1 ? "issue" : "issues"
                         checkStatusIsNeutral = true
-                        checkStatusMessage = "Checked \(forwarded.count) forwarded \(noun) — already in your Feeds."
+                        checkStatusMessage = String(localized: "Checked \(forwarded.count) forwarded issues — already in your Feeds.")
                     }
                 } else {
-                    let noun = forwarded.count == 1 ? "issue" : "issues"
                     checkStatusIsNeutral = false
-                    checkStatusMessage = "Found \(forwarded.count) forwarded \(noun)."
+                    checkStatusMessage = String(localized: "Found \(forwarded.count) forwarded issues.")
                 }
             } catch IntegrationsError.readerPodSignInRequired(let detail) {
-                checkErrorTitle = "Sign In Required"
+                checkErrorTitle = String(localized: "Sign In Required")
                 checkErrorMessage = detail
             } catch IntegrationsError.serverError(let statusCode, _) where statusCode == 403 {
-                checkErrorTitle = "Forwarding Address Inactive"
-                checkErrorMessage = "This forwarding address isn't active for your signed-in account. Return to Forward Newsletters to refresh or rotate your address."
+                checkErrorTitle = String(localized: "Forwarding Address Inactive")
+                checkErrorMessage = String(localized: "This forwarding address isn't active for your signed-in account. Return to Forward Newsletters to refresh or rotate your address.")
             } catch {
-                checkErrorTitle = "Couldn't Check Forwarded Issues"
-                checkErrorMessage = "We couldn't reach your forwarding inbox right now. Please try again in a moment."
+                checkErrorTitle = String(localized: "Couldn't Check Forwarded Issues")
+                checkErrorMessage = String(localized: "We couldn't reach your forwarding inbox right now. Please try again in a moment.")
             }
         }
     }

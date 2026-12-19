@@ -10,11 +10,11 @@ final class SubscriptionEnvironmentTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
     private func entitlement(
-        _ id: String, _ tier: SubscriptionTier, sandbox: Bool, days: Double = 7
+        _ id: String, _ tier: SubscriptionTier, sandbox: Bool, days: Double = 7, store: Store = .appStore
     ) -> EntitlementInfo {
         EntitlementInfo(
             identifier: id, isActive: true, willRenew: true, periodType: .normal,
-            expirationDate: now.addingTimeInterval(days * 86_400), store: .appStore,
+            expirationDate: now.addingTimeInterval(days * 86_400), store: store,
             productIdentifier: tier == .pro ? ReaderPodSubscriptionCatalog.proMonthlyProductID :
                 ReaderPodSubscriptionCatalog.plusMonthlyProductID,
             isSandbox: sandbox, ownershipType: .purchased, verification: .verified
@@ -40,13 +40,17 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         let currentPlus = entitlement("plus", .plus, sandbox: sandbox, days: 30)
         let mixed = info([wrongStore, currentPlus])
         XCTAssertEqual(mixed.entitlements.activeInAnyEnvironment.count, 2)
-        let result = LiveServicesManager.subscriptionVerification(from: mixed, allowingFree: false)
+        let result = LiveServicesManager.subscriptionVerification(from: mixed, allowingFree: false, testStore: false)
         XCTAssertEqual(result?.tier, .plus)
         XCTAssertEqual(result?.expiresAt, currentPlus.expirationDate)
-        XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([wrongStore]), allowingFree: false))
-        XCTAssertEqual(LiveServicesManager.subscriptionVerification(from: info([wrongStore]), allowingFree: true)?.tier, .free)
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([wrongStore]), allowingFree: false, testStore: false))
+        XCTAssertEqual(
+            LiveServicesManager.subscriptionVerification(from: info([wrongStore]), allowingFree: true, testStore: false)?.tier, .free
+        )
         let pro = entitlement("pro", .pro, sandbox: sandbox, days: 7)
-        let verifiedPro = LiveServicesManager.subscriptionVerification(from: info([currentPlus, pro]), allowingFree: false)
+        let verifiedPro = LiveServicesManager.subscriptionVerification(
+            from: info([currentPlus, pro]), allowingFree: false, testStore: false
+        )
         XCTAssertEqual(verifiedPro?.expiresAt, pro.expirationDate)
         XCTAssertEqual(verifiedPro?.tier, .pro)
     }
@@ -54,12 +58,61 @@ final class SubscriptionEnvironmentTests: XCTestCase {
     func testProductIdentifierCannotElevateOrReplaceTheActiveEntitlement() {
         let sandbox = entitlement("probe", .pro, sandbox: true).isActiveInCurrentEnvironment
         let plusOnProSKU = entitlement("plus", .pro, sandbox: sandbox, days: 12)
-        let plus = LiveServicesManager.subscriptionVerification(from: info([plusOnProSKU]), allowingFree: false)
+        let plus = LiveServicesManager.subscriptionVerification(from: info([plusOnProSKU]), allowingFree: false, testStore: false)
         XCTAssertEqual(plus?.tier, .plus)
         XCTAssertEqual(plus?.expiresAt, plusOnProSKU.expirationDate)
 
         let unrelated = entitlement("other", .pro, sandbox: sandbox)
-        XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([unrelated]), allowingFree: false))
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([unrelated]), allowingFree: false, testStore: false))
+    }
+
+    #if DEBUG
+    func testOnlyDebugTestStoreRecognizesIsolatedSandboxEntitlements() {
+        let devPro = entitlement("dev_pro", .pro, sandbox: true, days: 7, store: .testStore)
+        let devPlus = entitlement("dev_plus", .plus, sandbox: true, days: 30, store: .testStore)
+        let verified = LiveServicesManager.subscriptionVerification(
+            from: info([devPro, devPlus]), allowingFree: false, testStore: true
+        )
+        XCTAssertEqual(verified?.tier, .pro)
+        XCTAssertEqual(verified?.expiresAt, devPro.expirationDate)
+        let plusOnly = LiveServicesManager.subscriptionVerification(
+            from: info([devPlus]), allowingFree: false, testStore: true
+        )
+        XCTAssertEqual(plusOnly?.tier, .plus)
+        XCTAssertEqual(plusOnly?.expiresAt, devPlus.expirationDate)
+        // Test Store entitlements never authorize the production App Store path.
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(
+            from: info([devPro, devPlus]), allowingFree: false, testStore: false
+        ))
+        // App Store, non-sandbox, or unrelated Test Store entitlements resolve to Free instead of trapping in `.unavailable`.
+        let unexpected = [
+            entitlement("pro", .pro, sandbox: true),
+            entitlement("dev_pro", .pro, sandbox: true),
+            entitlement("dev_plus", .plus, sandbox: false, store: .testStore),
+            entitlement("legacy_beta", .pro, sandbox: true, store: .testStore)
+        ]
+        XCTAssertEqual(LiveServicesManager.subscriptionVerification(
+            from: info(unexpected), allowingFree: true, testStore: true
+        )?.tier, .free)
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(
+            from: info(unexpected), allowingFree: false, testStore: true
+        ))
+        // Server verification is still mandatory for Test Store answers.
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(
+            from: info([devPro], verification: .notRequested), allowingFree: true, testStore: true
+        ))
+    }
+    #endif
+
+    func testCheckoutBlockCopyIsActionableForEveryReason() {
+        let blocks: [LiveServicesManager.CheckoutBlock] = [.signInRequired, .existingStoreKitSubscription, .unverified]
+        for block in blocks {
+            XCTAssertFalse(block.title.isEmpty)
+            XCTAssertFalse(block.message.isEmpty)
+            XCTAssertFalse(block.title.localizedCaseInsensitiveContains("check subscription status"))
+        }
+        XCTAssertEqual(LiveServicesManager.CheckoutBlock.signInRequired.title, "Sign In Required")
+        XCTAssertTrue(LiveServicesManager.CheckoutBlock.existingStoreKitSubscription.message.contains("Restore"))
     }
 
     func testUnverifiedOrDeviceOnlyCustomerIsNotProofOfAnAccountSubscription() {
@@ -99,6 +152,15 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertEqual(LiveServicesManager.productAPIEndpoint(development, isDebug: true).absoluteString, development)
         XCTAssertEqual(LiveServicesManager.productAPIEndpoint(production, isDebug: false).absoluteString, production)
         XCTAssertEqual(LiveServicesManager.productAPIEndpoint(nil, isDebug: false).scheme, "readerpod-unconfigured")
+    }
+
+    func testExplicitCampaignDoesNotFallBackToAnUnrelatedOffering() {
+        let current = Offering(identifier: "current", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
+        let sale = Offering(identifier: "sale", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
+        let available = ["sale": sale, "current": current]
+        XCTAssertNil(LiveServicesManager.promotionalOffering(named: "removed", available: available, current: current))
+        XCTAssertEqual(LiveServicesManager.promotionalOffering(named: nil, available: available, current: current)?.identifier, "current")
+        XCTAssertEqual(LiveServicesManager.promotionalOffering(named: "sale", available: available, current: current)?.identifier, "sale")
     }
 
     func testStoreKitEvidenceCannotCrossEnvironment() {

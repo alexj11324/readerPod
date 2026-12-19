@@ -175,7 +175,7 @@ A successful submission is not proof of a saved article. The existing import rec
 
 ### Library Search field (#624)
 
-On iPhone, the Library Search home follows the [approved Search Home frame](https://www.figma.com/design/JS5EViwJvH8J0uUVNWff23?node-id=33-2854): a compact 2×2 shortcut grid, Content Types, Tags, and an always-visible bottom Search field next to the navigation control. Light and dark modes use the same layout. Already supported search results, collections, sorting, reading and audio actions keep their behavior. iPad retains its native split-view search placement.
+The approved iPhone Search directory ([#624](https://github.com/alexj11324/readerPod/issues/624), corrected in [#676](https://github.com/alexj11324/readerPod/issues/676)) is the library-sources prototype, not the earlier four-card frame. Use an always-visible native “Search your library” field below the navigation title; preserve the profile action and normal primary tabs. Show All Library, Favorites, Highlights and Archive as four full-width grouped rows, followed by Sources from saved items, Formats and Tags. No invented sources. Light and dark appearances share the same layout. Keep iPad split-view presentation and navigation, search results and playback unchanged.
 
 ### Loading-state parity (#664)
 
@@ -183,3 +183,14 @@ Initial content loads use inert placeholders in the same layout components as th
 Keep back/navigation available. Do not display a raw import identifier, enable actions on
 unloaded content, or replace cached content during a background refresh. Empty, offline,
 and failed results must not be mistaken for an active load.
+
+
+### Search source artwork (#678)
+
+Keep the Sources rows and names unchanged. Show the verified publisher favicon: reuse bundled or previously cached artwork; on a cold miss, contact only the named public publisher's HTTPS origin for its favicon, then cache the real image. Do not send private library domains to a favicon aggregator or trigger cold brand enrichment; do not send article paths, cookies, credentials or referrers to the publisher. A true miss or failed safe fetch uses the globe. Never synthesize an icon.
+
+### Incoming saves in Queue (#679)
+
+A new reader can learn how to save a web article **into** Queue: start on the article in Safari, open its Share menu, and choose ReaderPod. Keep the Queue explanation informational. **See how** and the Queue menu's **How to save from Safari** open the same ReaderPod help page. The menu remains available after dismissing the tip. The page displays a clearly labeled, noninteractive screenshot of the real Safari share sheet, separate scalable instructions, and a note that app order can vary. It must not share a sample URL, present an outbound activity sheet, or turn the pictured controls into actions. Existing saved articles remain the primary content. An empty Queue explains its own state and offers a genuine URL import action. Its native form keeps a visible web-address label and a reachable Cancel action even with the keyboard open at the largest Dynamic Type size. Filtered, read, editing and loading states must not show first-save guidance. Dismissing the hint does not mark the share extension as set up.
+
+The illustration is a crop of the real Safari share sheet on iOS 27.3, captured over the public-domain essay [Walking](https://www.gutenberg.org/files/1022/1022-h/1022-h.htm). It shows no personal suggestions or paired devices, and does not bundle assets exported from a design kit.

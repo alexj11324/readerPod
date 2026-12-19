@@ -9,15 +9,15 @@ public enum TTSVoiceTier: String, CaseIterable, Identifiable, Sendable {
 
     public var displayName: String {
         switch self {
-        case .premium: return "Frontier · Pro"
-        case .enhanced: return "Standard"
+        case .premium: return String(localized: "Frontier · Pro")
+        case .enhanced: return String(localized: "Standard")
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .premium: return "PRO"
-        case .enhanced: return "Standard"
+        case .premium: return String(localized: "PRO")
+        case .enhanced: return String(localized: "Standard")
         }
     }
 }
@@ -706,6 +706,7 @@ public enum TTSVoiceCatalog {
     }
 
     static let explicitVoicePreferencesKey = "readerpod.audio.explicitVoices"
+    static let localFallbackAccountID = "__local__"
 
     private static func explicitVoicePreferences(_ data: Data?) -> [String: [String: String]] {
         guard let data else { return [:] }
@@ -728,16 +729,37 @@ public enum TTSVoiceCatalog {
         let voices = catalog.voices(forLanguageCode: language)
             .filter { $0.supports(languageCode: language) }
         let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
-        if let accountID, let selectedID = preferences[accountID]?[language],
-           let voice = voices.first(where: { $0.id == selectedID }),
-           frontierAllowed || voice.provider.tier != .premium {
-            return .success(voice)
+        let preferenceOwnerID = accountID ?? localFallbackAccountID
+        let explicitVoiceID = preferences[preferenceOwnerID]?[language]
+            ?? (accountID != nil ? preferences[localFallbackAccountID]?[language] : nil)
+        if let selectedID = explicitVoiceID {
+            let bundledProviderVoiceID = bundledVoices.first(where: { $0.id == selectedID })?.providerVoiceID
+            let matchedVoice = voices.first(where: { $0.id == selectedID })
+                ?? voices.first(where: {
+                    $0.providerVoiceID.caseInsensitiveCompare(selectedID) == .orderedSame
+                        || (bundledProviderVoiceID != nil && $0.providerVoiceID.caseInsensitiveCompare(bundledProviderVoiceID!) == .orderedSame)
+                })
+            if let voice = matchedVoice {
+                if frontierAllowed || voice.provider.tier != .premium {
+                    return .success(voice)
+                }
+                // User's Pro entitlement is inactive; fall through to their Standard voice tier cleanly.
+            } else {
+                // Explicitly selected voice is unavailable/disabled in this language catalog.
+                // NEVER silently substitute a different voice behind the user's back.
+                let missingName = catalog.voiceDisplayName(forID: selectedID)
+                    ?? bundledVoices.first(where: { $0.id == selectedID })?.displayName
+                if let missingName, !missingName.isEmpty {
+                    return .failure(.unavailable(String(localized: "\(missingName) is currently unavailable. Choose another voice to listen.")))
+                }
+                return .failure(.unavailable(String(localized: "Your selected voice is currently unavailable. Choose another voice to listen.")))
+            }
         }
         if frontierAllowed && prefersFrontierByDefault {
             if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
                 return .success(firstPro)
             }
-            return .failure(.unavailable("No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen."))
+            return .failure(.unavailable(String(localized: "No ReaderPod Pro voice is available for \(languageDisplayName(for: language)). Choose a Standard voice to listen.")))
         }
         // Earlier versions used these keys for both hand selections and automatic writes.
         // Keep compatible Standard behavior outside Pro without treating them as deliberate choices.
@@ -752,7 +774,7 @@ public enum TTSVoiceCatalog {
         if let standard = catalog.standardVoice(forLanguageCode: language) {
             return .success(standard)
         }
-        return .failure(.unavailable("No voice is available for \(languageDisplayName(for: language)). Choose another voice or language."))
+        return .failure(.unavailable(String(localized: "No voice is available for \(languageDisplayName(for: language)). Choose another voice or language.")))
     }
 
     @MainActor
@@ -851,6 +873,10 @@ public final class RemoteVoiceCatalog {
             return nil
         }
         return match.languageCodes.first
+    }
+
+    internal func voiceDisplayName(forID id: String) -> String? {
+        allFetchedByID[id]?.displayName
     }
 
     public func reload(forLanguageCode langCode: String) async {
@@ -960,10 +986,12 @@ public final class RemoteVoiceCatalog {
 /// Interactive Voice Picker Sheet featuring animated `VoiceOrbView` icons per official voice.
 public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
+    private let dismissHostBeforePaywall: (() -> Void)?
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTierFilter: TTSVoiceTier? = nil
     @State private var lastPreviewedVoice: TTSVoiceOption? = nil
+    @State private var selectionHapticTrigger: Int = 0
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
@@ -1004,8 +1032,12 @@ public struct VoicePickerSheet: View {
         return lastPreviewedVoice
     }
 
-    public init(controller: AudioPlayerController) {
+    public init(
+        controller: AudioPlayerController,
+        dismissHostBeforePaywall: (() -> Void)? = nil
+    ) {
         self.controller = controller
+        self.dismissHostBeforePaywall = dismissHostBeforePaywall
     }
 
     public var body: some View {
@@ -1015,7 +1047,7 @@ public struct VoicePickerSheet: View {
                 if availableTiers.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            tierChip(title: "All Voices", tier: nil)
+                            tierChip(title: String(localized: "All Voices"), tier: nil)
                             ForEach(availableTiers) { tier in
                                 tierChip(title: tier.displayName, tier: tier)
                             }
@@ -1036,14 +1068,14 @@ public struct VoicePickerSheet: View {
                     } else {
                         ContentUnavailableView {
                             Label(
-                                didFailLoadingVoices ? "Couldn't Load Voices" : "No Voices Available",
+                                didFailLoadingVoices ? String(localized: "Couldn't Load Voices") : String(localized: "No Voices Available"),
                                 systemImage: didFailLoadingVoices ? "wifi.exclamationmark" : "waveform.slash"
                             )
                         } description: {
                             Text(
                                 didFailLoadingVoices
-                                    ? "Check your internet connection and try loading voices again."
-                                    : "No voices are available for this language right now."
+                                    ? String(localized: "Check your internet connection and try loading voices again.")
+                                    : String(localized: "No voices are available for this language right now.")
                             )
                         } actions: {
                             Button {
@@ -1074,17 +1106,30 @@ public struct VoicePickerSheet: View {
                                 let isFrontierVoice = voice.provider.tier == .premium
                                 let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
                                 let isFrontierLocked = isFrontierVoice && !canUseFrontier
-                                let isSelected = !isFrontierLocked && controller.selectedVoiceName == voice.displayName
+                                let isSelected = !isFrontierLocked
+                                    && (controller.activeVoice?.id == voice.id
+                                        || controller.activeVoice?.providerVoiceID.caseInsensitiveCompare(voice.providerVoiceID) == .orderedSame
+                                        || (controller.activeVoice == nil && !controller.selectedVoiceName.isEmpty && controller.selectedVoiceName == voice.displayName))
 
                                 HStack(spacing: 12) {
                                     Button {
                                         if isFrontierLocked {
-                                            controller.stopVoicePreview()
+                                            controller.cancelPreviewWithoutResuming()
+                                            let hostDismiss = dismissHostBeforePaywall
                                             dismiss()
-                                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                            if let store = ReaderPodAppStore.current {
+                                                store.isPresentingRootAudioSheet = false
+                                            }
+                                            hostDismiss?()
+                                            Task { @MainActor in
+                                                // Let the nested VoicePickerSheet + FullAudioPlayerSheet finish dismissing
+                                                // before opening the root ProPaywall sheet so UIKit never drops it.
+                                                try? await Task.sleep(for: .milliseconds(380))
+                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                            }
                                         } else {
                                             controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
-                                            dismiss()
+                                            selectionHapticTrigger += 1
                                         }
                                     } label: {
                                         HStack(spacing: 14) {
@@ -1157,8 +1202,10 @@ public struct VoicePickerSheet: View {
                                     .buttonStyle(.plain)
                                     .accessibilityLabel(
                                         isLoadingPreview
-                                            ? "Loading preview of \(voice.displayName)"
-                                            : (isPlayingPreview ? "Stop preview of \(voice.displayName)" : "Preview \(voice.displayName)")
+                                            ? String(localized: "Loading preview of \(voice.displayName)")
+                                            : (isPlayingPreview
+                                                ? String(localized: "Stop preview of \(voice.displayName)")
+                                                : String(localized: "Preview \(voice.displayName)"))
                                     )
 
                                     if isSelected {
@@ -1177,22 +1224,49 @@ public struct VoicePickerSheet: View {
                 }
             }
             .background(Color(uiColor: .systemGroupedBackground))
-            .navigationTitle("\(TTSVoiceCatalog.languageDisplayName(for: activeLanguageCode)) Voices")
+            .navigationTitle(String(localized: "\(TTSVoiceCatalog.languageDisplayName(for: activeLanguageCode)) Voices"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
+                        .accessibilityIdentifier("audio.voicePicker.done")
                 }
             }
+            .sensoryFeedback(.selection, trigger: selectionHapticTrigger)
             .task(id: activeLanguageCode) {
                 await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
+            .onAppear {
+                controller.isVoicePickerVisible = true
+            }
             .onDisappear {
+                controller.isVoicePickerVisible = false
                 controller.finishVoicePreviewAndResumeIfNeeded()
             }
+            .audioPlaybackFailureAlert(
+                controller: controller,
+                isActivePresenter: controller.isVoicePickerVisible,
+                showChooseVoiceButton: false,
+                onChooseVoice: {},
+                onUpgrade: {
+                    controller.cancelPreviewWithoutResuming()
+                    let hostDismiss = dismissHostBeforePaywall
+                    dismiss()
+                    if let store = ReaderPodAppStore.current {
+                        store.isPresentingRootAudioSheet = false
+                    }
+                    hostDismiss?()
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                    }
+                }
+            )
             .alert(
-                "Voice Preview Unavailable",
+                previewFailure?.failure.showsUpgradeAction == true
+                    ? (previewFailure?.failure.alertTitle ?? String(localized: "Voice Preview Unavailable"))
+                    : String(localized: "Voice Preview Unavailable"),
                 isPresented: Binding(
                     get: { previewFailure != nil },
                     set: { isPresented in
@@ -1206,6 +1280,21 @@ public struct VoicePickerSheet: View {
                     Button("Try Again") {
                         lastPreviewedVoice = retryVoice
                         controller.previewVoice(retryVoice)
+                    }
+                }
+                if previewFailure?.failure.showsUpgradeAction == true && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
+                    Button("Upgrade") {
+                        controller.cancelPreviewWithoutResuming()
+                        let hostDismiss = dismissHostBeforePaywall
+                        dismiss()
+                        if let store = ReaderPodAppStore.current {
+                            store.isPresentingRootAudioSheet = false
+                        }
+                        hostDismiss?()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(380))
+                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                        }
                     }
                 }
                 Button("Cancel", role: .cancel) {
@@ -1243,54 +1332,6 @@ public struct VoicePickerSheet: View {
     }
 }
 
-/// Playback error banner displayed inside `FullAudioPlayerSheet`.
-struct AudioPlayerErrorBannerView: View {
-    let failure: AudioPlaybackFailure
-    let onRetry: () -> Void
-
-    var body: some View {
-        HStack(spacing: DesignTokens.Spacing.md) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(DesignTokens.Typography.subheadline)
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
-
-            Text(failure.message)
-                .font(DesignTokens.Typography.caption.weight(.medium))
-                .foregroundStyle(Color.white)
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
-
-            Spacer(minLength: DesignTokens.Spacing.xs)
-
-            if failure.canRetry {
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.vertical, DesignTokens.Spacing.sm)
-                        .background(Color.white.opacity(0.92), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Retry playback")
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.xs)
-        .background(
-            DesignTokens.Colors.obsidianSurface.opacity(0.88),
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-        )
-    }
-}
-
 /// Empty transcript state inside `FullAudioPlayerSheet` with a direct `"Generate Transcript"` CTA.
 struct AudioPlayerEmptyTranscriptView: View {
     @Bindable var controller: AudioPlayerController
@@ -1298,14 +1339,16 @@ struct AudioPlayerEmptyTranscriptView: View {
     var body: some View {
         ContentUnavailableView {
             Label(
-                controller.isActiveItemUntranscribable ? "Transcript Unavailable" : "No Transcript Yet",
+                controller.isActiveItemUntranscribable
+                    ? String(localized: "Transcript Unavailable")
+                    : String(localized: "No Transcript Yet"),
                 systemImage: "text.quote"
             )
         } description: {
             Text(
                 controller.isActiveItemUntranscribable
-                    ? "Transcript unavailable for this source."
-                    : "Generate a synced transcript to read along or jump to any moment."
+                    ? String(localized: "Transcript unavailable for this source.")
+                    : String(localized: "Generate a synced transcript to read along or jump to any moment.")
             )
         } actions: {
             if !controller.isActiveItemUntranscribable {
@@ -1321,7 +1364,11 @@ struct AudioPlayerEmptyTranscriptView: View {
                             } else {
                                 Image(systemName: "waveform.and.magnifyingglass")
                             }
-                            Text(controller.isGeneratingTranscript ? "Transcribing..." : "Generate Transcript")
+                            Text(
+                                controller.isGeneratingTranscript
+                                    ? String(localized: "Transcribing...")
+                                    : String(localized: "Generate Transcript")
+                            )
                                 .font(DesignTokens.Typography.subheadlineSemibold)
                         }
                         .foregroundStyle(DesignTokens.Colors.obsidianCanvas)

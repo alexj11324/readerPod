@@ -34,6 +34,14 @@ public struct AppearanceSheetView: View {
         case dark = "Dark"
 
         var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .matchSystem: return String(localized: "System")
+            case .light: return String(localized: "Light")
+            case .dark: return String(localized: "Dark")
+            }
+        }
     }
 
     private var currentModeOption: AppearanceModeOption {
@@ -87,9 +95,9 @@ public struct AppearanceSheetView: View {
 
     private var marginsLabel: String {
         switch settings.marginWidth {
-        case .compact: return "Narrow"
-        case .standard: return "Standard"
-        case .wide: return "Wide"
+        case .compact: return String(localized: "Narrow")
+        case .standard: return String(localized: "Standard")
+        case .wide: return String(localized: "Wide")
         }
     }
 
@@ -153,8 +161,8 @@ public struct AppearanceSheetView: View {
 
                         Divider().padding(.leading, 16)
 
-                        // Text Size Row
-                        HStack {
+                        // Text Size Row (native SwiftUI Stepper)
+                        Stepper(value: $settings.fontSize, in: 14...28, step: 1) {
                             HStack(spacing: 6) {
                                 Text("Text Size")
                                     .font(.body)
@@ -163,31 +171,14 @@ public struct AppearanceSheetView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.fontSize > 14,
-                                canIncrease: settings.fontSize < 28,
-                                decreaseLabel: "Decrease text size",
-                                increaseLabel: "Increase text size",
-                                onDecrease: { settings.fontSize = max(14, settings.fontSize - 1) },
-                                onIncrease: { settings.fontSize = min(28, settings.fontSize + 1) },
-                                leftContent: {
-                                    Text("A")
-                                        .font(.system(size: 13, weight: .medium))
-                                },
-                                rightContent: {
-                                    Text("A")
-                                        .font(.system(size: 18, weight: .semibold))
-                                }
-                            )
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
 
                         Divider().padding(.leading, 16)
 
-                        // Line Spacing Row
-                        HStack {
+                        // Line Spacing Row (native SwiftUI Stepper)
+                        Stepper(value: $settings.lineSpacing, in: 2...16, step: 1) {
                             HStack(spacing: 6) {
                                 Text("Line Spacing")
                                     .font(.body)
@@ -196,31 +187,14 @@ public struct AppearanceSheetView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.lineSpacing > 2,
-                                canIncrease: settings.lineSpacing < 16,
-                                decreaseLabel: "Decrease line spacing",
-                                increaseLabel: "Increase line spacing",
-                                onDecrease: { settings.lineSpacing = max(2, settings.lineSpacing - 1) },
-                                onIncrease: { settings.lineSpacing = min(16, settings.lineSpacing + 1) },
-                                leftContent: {
-                                    Image(systemName: "minus")
-                                        .font(.system(size: 14, weight: .medium))
-                                },
-                                rightContent: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 14, weight: .medium))
-                                }
-                            )
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
 
                         Divider().padding(.leading, 16)
 
-                        // Margins Row
-                        HStack {
+                        // Margins Row (native SwiftUI Stepper)
+                        Stepper {
                             HStack(spacing: 6) {
                                 Text("Margins")
                                     .font(.body)
@@ -229,35 +203,18 @@ public struct AppearanceSheetView: View {
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.marginWidth != .compact,
-                                canIncrease: settings.marginWidth != .wide,
-                                decreaseLabel: "Narrower margins",
-                                increaseLabel: "Wider margins",
-                                onDecrease: {
-                                    if settings.marginWidth == .wide {
-                                        settings.marginWidth = .standard
-                                    } else if settings.marginWidth == .standard {
-                                        settings.marginWidth = .compact
-                                    }
-                                },
-                                onIncrease: {
-                                    if settings.marginWidth == .compact {
-                                        settings.marginWidth = .standard
-                                    } else if settings.marginWidth == .standard {
-                                        settings.marginWidth = .wide
-                                    }
-                                },
-                                leftContent: {
-                                    Image(systemName: "minus")
-                                        .font(.system(size: 14, weight: .medium))
-                                },
-                                rightContent: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 14, weight: .medium))
-                                }
-                            )
+                        } onIncrement: {
+                            if settings.marginWidth == .compact {
+                                settings.marginWidth = .standard
+                            } else if settings.marginWidth == .standard {
+                                settings.marginWidth = .wide
+                            }
+                        } onDecrement: {
+                            if settings.marginWidth == .wide {
+                                settings.marginWidth = .standard
+                            } else if settings.marginWidth == .standard {
+                                settings.marginWidth = .compact
+                            }
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
@@ -387,7 +344,7 @@ public struct AppearanceSheetView: View {
     private var modeSegmentedControl: some View {
         Picker("Theme Mode", selection: modeSelectionBinding) {
             ForEach(AppearanceModeOption.allCases) { option in
-                Text(option.rawValue).tag(option)
+                Text(option.label).tag(option)
             }
         }
         .pickerStyle(.segmented)
@@ -404,7 +361,7 @@ public struct AppearanceSheetView: View {
             settings.theme = theme
         } label: {
             VStack(spacing: 2) {
-                Text("Aa")
+                Text(verbatim: "Aa")
                     .font(settings.fontFamily.bodyFont(size: 18))
                     .foregroundStyle(tileText)
                 Text(theme.label)
@@ -425,46 +382,8 @@ public struct AppearanceSheetView: View {
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(theme.label) theme")
+        .accessibilityLabel(String(localized: "\(theme.label) theme"))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-    }
-
-    private func pairedCapsuleStepper<Left: View, Right: View>(
-        canDecrease: Bool,
-        canIncrease: Bool,
-        decreaseLabel: String,
-        increaseLabel: String,
-        onDecrease: @escaping () -> Void,
-        onIncrease: @escaping () -> Void,
-        @ViewBuilder leftContent: () -> Left,
-        @ViewBuilder rightContent: () -> Right
-    ) -> some View {
-        HStack(spacing: 0) {
-            Button(action: onDecrease) {
-                leftContent()
-                    .foregroundStyle(canDecrease ? .primary : .tertiary)
-                    .frame(minWidth: 48, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canDecrease)
-            .accessibilityLabel(decreaseLabel)
-
-            Rectangle()
-                .fill(Color.primary.opacity(0.14))
-                .frame(width: 0.75, height: 18)
-
-            Button(action: onIncrease) {
-                rightContent()
-                    .foregroundStyle(canIncrease ? .primary : .tertiary)
-                    .frame(minWidth: 48, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canIncrease)
-            .accessibilityLabel(increaseLabel)
-        }
-        .background(pillSurface, in: Capsule())
     }
 }
 
@@ -509,7 +428,7 @@ struct FontPickerListView: View {
                 if showChineseScript {
                     Picker("Script", selection: $selectedScript) {
                         ForEach(ScriptTab.allCases) { tab in
-                            Text(tab.rawValue).tag(tab)
+                            Text(verbatim: tab.rawValue).tag(tab)
                         }
                     }
                     .pickerStyle(.segmented)
@@ -569,7 +488,7 @@ struct FontPickerListView: View {
         .accessibilityIdentifier("appearance.font.livePreview")
     }
 
-    private func latinFontSection(title: String, fonts: [ReaderFontFamily]) -> some View {
+    private func latinFontSection(title: LocalizedStringKey, fonts: [ReaderFontFamily]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
                 .font(.caption.weight(.semibold))
@@ -610,7 +529,7 @@ struct FontPickerListView: View {
 
     private var chineseFontSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("中文字体")
+            Text("Chinese Fonts")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
                 .padding(.leading, 6)

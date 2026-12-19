@@ -876,13 +876,13 @@ public enum AuthorDirectory {
         req.setValue("ReaderPod/1.0 (+https://getreaderpod.app)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else {
-            throw RSSFeedFetcherError.parseFailed("Invalid HTTP response")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Invalid HTTP response"))
         }
         guard (200...299).contains(http.statusCode) else {
             throw RSSFeedFetcherError.httpError(http.statusCode)
         }
         guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-            throw RSSFeedFetcherError.parseFailed("Unable to decode HTML")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Unable to decode HTML"))
         }
 
         let pattern = #"<a\s+href="([a-zA-Z0-9_-]+\.html)"[^>]*>([^<]{4,120})</a>"#
@@ -923,7 +923,7 @@ public enum AuthorDirectory {
                     detectedLanguage: "en",
                     translatedTitle: nil,
                     translatedSummary: nil,
-                    readingTimeMinutes: 8,
+                    readingTimeMinutes: 0,
                     coverImageURL: nil,
                     editorialTone: .slate,
                     topics: [],
@@ -985,7 +985,7 @@ public enum AuthorDirectory {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: max(1, article.readingTimeMinutes ?? 8),
+            readingTimeMinutes: max(0, article.readingTimeMinutes ?? 0),
             coverImageURL: article.coverImageURL,
             editorialTone: .slate,
             topics: [],
@@ -1018,14 +1018,7 @@ public enum AuthorDirectory {
             }
             return fallbackAuthor
         }()
-        let paragraphTexts = entry.paragraphs.isEmpty
-            ? (entry.summary.isEmpty ? [] : [entry.summary])
-            : entry.paragraphs
-        let blocks = paragraphTexts.enumerated().map { offset, text in
-            ContentBlock(locatorID: "rss-\(index)-p-\(offset)", position: offset, blockType: "paragraph", plainText: text)
-        }
-        let wordCount = paragraphTexts.joined(separator: " ").split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
-        let readingMinutes = max(1, min(60, Int(ceil(Double(max(wordCount, 220)) / 220.0))))
+        let blocks = entry.contentBlocks(idPrefix: "rss-\(index)")
         let stableID = entry.link.isEmpty ? "rss-\(fallbackDomain)-\(index)" : "rss-\(entry.link)"
         return DiscoverCardItem(
             id: stableID,
@@ -1041,14 +1034,16 @@ public enum AuthorDirectory {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: readingMinutes,
+            readingTimeMinutes: entry.estimatedReadingMinutes,
             coverImageURL: entry.coverImageURL,
             editorialTone: .slate,
             topics: [],
             reasonKind: .favoriteAuthor,
             reasonLabel: "From \(entryAuthor)",
             publishedAt: entry.publishedAt ?? .distantPast,
-            blocks: blocks
+            blocks: blocks,
+            bodyCompleteness: entry.bodyCompleteness,
+            contentVersion: entry.contentVersion
         )
     }
 
@@ -1206,14 +1201,14 @@ public enum AuthorDirectory {
             parts.append(primary)
             let extraPlatforms = distinctDomains.count - 1
             if extraPlatforms > 0 {
-                parts.append(extraPlatforms == 1 ? "+1 platform" : "+\(extraPlatforms) platforms")
+                parts.append(String(localized: "+\(extraPlatforms) platforms"))
             }
         }
         if displayedCount > 0 {
             if hasMore {
-                parts.append("\(displayedCount)+ works")
+                parts.append(String(localized: "\(displayedCount)+ works"))
             } else {
-                parts.append(displayedCount == 1 ? "1 work" : "\(displayedCount) works")
+                parts.append(String(localized: "\(displayedCount) works"))
             }
         }
         return parts.joined(separator: " · ")
@@ -1244,7 +1239,9 @@ public enum AuthorDirectory {
         if essay.publishedAt != .distantPast {
             parts.append(essay.publishedAt.formatted(.dateTime.year()))
         }
-        parts.append("\(max(1, essay.readingTimeMinutes)) min")
+        if essay.readingTimeMinutes > 0 {
+            parts.append(String(localized: "\(essay.readingTimeMinutes) min"))
+        }
         return parts.joined(separator: " · ")
     }
 
@@ -1373,7 +1370,7 @@ public enum AuthorDirectory {
                 detectedLanguage: "en",
                 translatedTitle: nil,
                 translatedSummary: nil,
-                readingTimeMinutes: max(1, item.estimatedMinutes),
+                readingTimeMinutes: item.estimatedMinutes,
                 coverImageURL: rowArtworkURL,
                 editorialTone: .slate,
                 topics: item.tags,
@@ -1598,13 +1595,25 @@ public enum AuthorDirectory {
         }
     }
 
+    public nonisolated static func reportIssueMailDraft(
+        authorName: String,
+        domain: String
+    ) -> (recipient: String, subject: String, body: String) {
+        (
+            recipient: "support@getreaderpod.app",
+            subject: String(localized: "ReaderPod Author Issue: \(authorName)"),
+            body: String(localized: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n")
+        )
+    }
+
     public nonisolated static func reportIssueMailURL(authorName: String, domain: String) -> URL? {
+        let draft = reportIssueMailDraft(authorName: authorName, domain: domain)
         var components = URLComponents()
         components.scheme = "mailto"
-        components.path = "support@getreaderpod.app"
+        components.path = draft.recipient
         components.queryItems = [
-            URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(authorName)"),
-            URLQueryItem(name: "body", value: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n")
+            URLQueryItem(name: "subject", value: draft.subject),
+            URLQueryItem(name: "body", value: draft.body)
         ]
         return components.url
     }

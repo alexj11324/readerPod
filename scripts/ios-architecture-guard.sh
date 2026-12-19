@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (69 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (70 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -283,18 +283,28 @@ for path in swift_files:
             emit("NO_FOREACH_INDICES", path, i + 1, f"Avoid ForEach(.indices, id: \\.self): {s}")
 
 # R28: RevenueCat Billing Security Gates (Account-bound reinstall recovery + Fail-Closed Trial Eligibility + Restore + Live Stream)
+legal_urls_path = os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources", "ReaderPodCore", "SubscriptionTier.swift")
+legal_urls_valid = False
+if os.path.exists(legal_urls_path):
+    ltxt = open(legal_urls_path, encoding="utf-8").read()
+    legal_urls_valid = "https://getreaderpod.app/privacy" in ltxt and "https://getreaderpod.app/terms" in ltxt
+
 paywall_path = os.path.join(app_dir, "SharedUI", "ProPaywallView.swift")
 if os.path.exists(paywall_path):
     ptxt = open(paywall_path, encoding="utf-8").read()
+    has_paywall_privacy = "/privacy" in ptxt or (legal_urls_valid and "ReaderPodLegalURLs.privacy" in ptxt)
+    has_paywall_terms = "/terms" in ptxt or (legal_urls_valid and "ReaderPodLegalURLs.terms" in ptxt)
     if "introductoryDiscount" in ptxt and "checkTrialOrIntroDiscountEligibility" not in ptxt:
         emit("REQUIRE_FAIL_CLOSED_TRIAL_ELIGIBILITY", paywall_path, 1, "ProPaywallView must verify trial eligibility via checkTrialOrIntroDiscountEligibility (fail-closed)")
-    if ("restoreProPurchases" not in ptxt and "restoreSubscriptionTier" not in ptxt) or "/privacy" not in ptxt or "/terms" not in ptxt:
+    if ("restoreProPurchases" not in ptxt and "restoreSubscriptionTier" not in ptxt) or not has_paywall_privacy or not has_paywall_terms:
         emit("REQUIRE_PAYWALL_RESTORE_AND_LEGAL_LINKS", paywall_path, 1, "ProPaywallView must retain Restore Purchases, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 promo_popup_path = os.path.join(app_dir, "SharedUI", "PromotionalOfferPopupView.swift")
 if os.path.exists(promo_popup_path):
     pmtxt = open(promo_popup_path, encoding="utf-8").read()
-    if "LiveServicesManager.restoreSubscriptionTier()" not in pmtxt or "/privacy" not in pmtxt or "/terms" not in pmtxt or "offerCodeRedemption" not in pmtxt:
+    has_promo_privacy = "/privacy" in pmtxt or (legal_urls_valid and "ReaderPodLegalURLs.privacy" in pmtxt)
+    has_promo_terms = "/terms" in pmtxt or (legal_urls_valid and "ReaderPodLegalURLs.terms" in pmtxt)
+    if "LiveServicesManager.restoreSubscriptionTier()" not in pmtxt or not has_promo_privacy or not has_promo_terms or "offerCodeRedemption" not in pmtxt:
         emit("REQUIRE_PROMO_POPUP_COMPLIANCE_LINKS", promo_popup_path, 1, "PromotionalOfferPopupView must retain Restore Purchases, Offer Code Redemption, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 services_path = os.path.join(app_dir, "Services", "LiveServicesManager.swift")
@@ -1879,6 +1889,20 @@ r69_dead_tabbar_re = re.compile(
     r"\b(?:struct\s+BorderlessTabBar|readerPodTabPillGlass|readerPodHorizontalGlassLens|horizontalGlassLens)\b"
 )
 
+# Rule 70: Liquid Glass Interactive Hit-Testing Guard (iOS 26/27 UIPlatformGlassInteractionView)
+# Interactive Liquid Glass inside Button/Menu/ShareLink labels or multi-control containers steals
+# touches on iOS 26/27. Always default readerPodGlass* to interactive: false and use ButtonStyle
+# (.readerPodGlassCircle / .readerPodGlassCapsule) or non-interactive glass chrome instead.
+r70_interactive_wrapper_re = re.compile(
+    r"\.readerPodGlass(?:Circle|Capsule|RoundedRect)\s*\([^)]*\binteractive\s*:\s*true\b"
+)
+r70_raw_interactive_glass_re = re.compile(
+    r"\.glassEffect\s*\([^)]*\.interactive\s*\("
+)
+r70_default_interactive_true_re = re.compile(
+    r"func\s+readerPodGlass(?:Circle|Capsule|RoundedRect)\s*\([^)]*\binteractive\s*:\s*Bool\s*=\s*true\b"
+)
+
 for path in all_prod_swift_files:
     rel_path = os.path.relpath(path, root_dir).replace("\\", "/")
     raw_lines = open(path, encoding="utf-8").readlines()
@@ -1975,6 +1999,33 @@ for path in all_prod_swift_files:
                 idx,
                 f"Removed legacy custom tab bar symbol `{m_dead.group(0)}` must not be reintroduced; iPhone navigation uses native SwiftUI TabView + Tab(...)."
             )
+
+    # 70: Liquid Glass interactive hit-testing guard
+    is_glass_modifiers_file = rel_path.endswith("DesignSystem/LiquidGlassModifiers.swift")
+    for idx, code in enumerate(code_lines, 1):
+        if is_glass_modifiers_file:
+            if r70_default_interactive_true_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "readerPodGlassCircle/Capsule/RoundedRect must default to `interactive: false` so decorative glass inside Button/Menu/ShareLink labels or containers never steals touches on iOS 26/27."
+                )
+        else:
+            if r70_interactive_wrapper_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "Do not pass `interactive: true` to `.readerPodGlassCircle/.readerPodGlassCapsule/.readerPodGlassRoundedRect` inside controls or multi-control containers — iOS 26/27 interactive glass mounts a touch-intercepting view and drops taps. Use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)` or `interactive: false`."
+                )
+            elif r70_raw_interactive_glass_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "Do not call `.glassEffect(.regular.interactive(), ...)` directly outside LiquidGlassModifiers.swift; use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)` or non-interactive glass chrome."
+                )
 PYEOF
 )
 
@@ -1988,8 +2039,25 @@ while IFS= read -r hit; do
   violations=$((violations + 1))
 done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
 
+# Rule 71: NO_MISANCHORED_CONFIRMATION_DIALOG — on iOS 26+, `.confirmationDialog` on an outer container renders as a floating mis-anchored Liquid Glass popover.
+# Binary destructive/account confirmations MUST use centered native `.alert(...)`; genuine multi-option button-anchored menus must carry `// confirmation-dialog-anchored-menu:`.
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  file_path="${hit%%:*}"
+  rest="${hit#*:}"
+  line_num="${rest%%:*}"
+  prev_line=""
+  if [[ "$line_num" -gt 1 ]]; then
+    prev_line="$(sed -n "$((line_num - 1))p" "$file_path" || true)"
+  fi
+  if [[ "$hit" != *"confirmation-dialog-anchored-menu:"* && "$prev_line" != *"confirmation-dialog-anchored-menu:"* ]]; then
+    echo "::error file=${file_path},line=${line_num}::[NO_MISANCHORED_CONFIRMATION_DIALOG] Use centered native .alert(...) for binary confirmations on iOS 26+ (or annotate button-anchored multi-choice menus with '// confirmation-dialog-anchored-menu:')."
+    violations=$((violations + 1))
+  fi
+done < <(grep -rnE '\.confirmationDialog\(' "${ALL_IOS_DIRS[@]}" || true)
+
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (69 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (71 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

@@ -1,5 +1,19 @@
 import ReaderPodCore
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private struct ReaderMediaZoomNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
+extension EnvironmentValues {
+    var readerMediaZoomNamespace: Namespace.ID? {
+        get { self[ReaderMediaZoomNamespaceKey.self] }
+        set { self[ReaderMediaZoomNamespaceKey.self] = newValue }
+    }
+}
 
 /// Uncropped natural-aspect remote image for editorial charts, diagrams, inline article figures,
 /// and embedded tweet photos (Issue #49).
@@ -21,6 +35,7 @@ public struct NaturalFitRemoteImage: View {
     @State private var isShowingFullScreen: Bool = false
     @State private var retryNonce: Int = 0
     @State private var lastFailureCategory: FeedRefreshErrorCategory = .unknown
+    @Environment(\.readerMediaZoomNamespace) private var sharedZoomNamespace
     @Namespace private var naturalZoomNamespace
 
     private let reservedPlaceholderHeight: CGFloat = 200
@@ -127,12 +142,21 @@ public struct NaturalFitRemoteImage: View {
         )
 
         if onOpenFullScreen != nil {
-            remoteImage
+            if let sharedZoomNamespace {
+                remoteImage
+                    .matchedTransitionSource(id: "reader-img-\(url.absoluteString)", in: sharedZoomNamespace)
+            } else {
+                remoteImage
+            }
         } else {
             remoteImage
                 .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
                 .fullScreenCover(isPresented: $isShowingFullScreen) {
-                    FullScreenImageViewer(url: url, refererURL: refererURL)
+                    FullScreenImageViewer(
+                        url: url,
+                        refererURL: refererURL,
+                        enableCustomSwipeToDismiss: false
+                    )
                         .navigationTransition(.zoom(sourceID: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace))
                 }
         }
@@ -157,144 +181,118 @@ private struct DelayedInlineImageProgress: View {
     }
 }
 
-/// Native full-screen zoomable lightbox viewer for article banners, inline diagrams, and tweet media.
+/// Apple-native full-screen zoomable lightbox viewer backed by `UIScrollView` (120Hz pinch,
+/// double-tap zoom-to-point, inertial panning, rubber-band bounce) and `VisionKit` Live Text.
 public struct FullScreenImageViewer: View {
     public let url: URL
     public var refererURL: URL? = nil
+    public var enableCustomSwipeToDismiss: Bool = true
 
     @Environment(\.dismiss) private var dismiss
-    @State private var scale: CGFloat = 1.0
-    @State private var lastScale: CGFloat = 1.0
-    @State private var offset: CGSize = .zero
-    @State private var lastOffset: CGSize = .zero
-    @State private var dismissDragY: CGFloat = 0
+    @State private var loadedImage: UIImage?
+    @State private var didFail: Bool = false
+    @State private var showDelayedSpinner: Bool = false
+    @State private var isChromeVisible: Bool = true
+    @State private var backdropOpacity: Double = 1.0
     @State private var retryNonce: Int = 0
     @State private var lastFailureCategory: FeedRefreshErrorCategory = .unknown
 
-    public init(url: URL, refererURL: URL? = nil) {
+    private static let fullScreenMaxPixelSize = 2400
+
+    public init(
+        url: URL,
+        refererURL: URL? = nil,
+        enableCustomSwipeToDismiss: Bool = true
+    ) {
         self.url = url
         self.refererURL = refererURL
+        self.enableCustomSwipeToDismiss = enableCustomSwipeToDismiss
+        let immediate = RemoteImageCache.shared.bestAvailableMemoryImage(
+            for: url,
+            maxPixelSize: Self.fullScreenMaxPixelSize
+        )
+        self._loadedImage = State(initialValue: immediate)
     }
 
     public var body: some View {
         ZStack {
-            CachedRemoteImage(
-                url: url,
-                refererURL: refererURL,
-                retryID: retryNonce,
-                placeholderDelay: .milliseconds(150),
-                maxPixelSize: 2400,
-                telemetrySurface: .fullScreen,
-                onOutcome: { outcome in
-                    if outcome.image == nil {
-                        lastFailureCategory = outcome.detailedErrorCategory ?? .unknown
-                    }
-                },
-                content: { image in
-                    image
-                        .resizable()
-                        .scaledToFit()
-                        .scaleEffect(scale)
-                        .offset(x: offset.width, y: offset.height + dismissDragY)
-                        .gesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    let proposed = lastScale * value.magnification
-                                    scale = min(max(proposed, 1.0), 4.5)
-                                }
-                                .onEnded { _ in
-                                    if scale <= 1.02 {
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            scale = 1.0
-                                            lastScale = 1.0
-                                            offset = .zero
-                                            lastOffset = .zero
-                                        }
-                                    } else {
-                                        lastScale = scale
-                                    }
-                                }
-                        )
-                        .simultaneousGesture(
-                            DragGesture(minimumDistance: 12)
-                                .onChanged { value in
-                                    if scale > 1.05 {
-                                        offset = CGSize(
-                                            width: lastOffset.width + value.translation.width,
-                                            height: lastOffset.height + value.translation.height
-                                        )
-                                    } else if abs(value.translation.height) > abs(value.translation.width) {
-                                        dismissDragY = value.translation.height
-                                    }
-                                }
-                                .onEnded { value in
-                                    if scale > 1.05 {
-                                        lastOffset = offset
-                                    } else if abs(value.translation.height) > 110 {
-                                        dismiss()
-                                    } else {
-                                        withAnimation(.snappy(duration: 0.22)) {
-                                            dismissDragY = 0
-                                        }
-                                    }
-                                }
-                        )
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            withAnimation(.snappy(duration: 0.24)) {
-                                if scale > 1.1 {
-                                    scale = 1.0
-                                    lastScale = 1.0
-                                    offset = .zero
-                                    lastOffset = .zero
-                                } else {
-                                    scale = 2.5
-                                    lastScale = 2.5
-                                }
-                            }
+            Color.black
+                .opacity(backdropOpacity)
+                .ignoresSafeArea()
+                .allowsHitTesting(false)
+
+            if let loadedImage {
+                ZoomableImageScrollView(
+                    image: loadedImage,
+                    isChromeVisible: isChromeVisible,
+                    enableCustomSwipeToDismiss: enableCustomSwipeToDismiss,
+                    onToggleChrome: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isChromeVisible.toggle()
                         }
-                },
-                placeholder: {
-                    ProgressView()
-                        .tint(.white)
-                },
-                failure: {
-                    VStack(spacing: 12) {
-                        Image(systemName: lastFailureCategory == .offline ? "wifi.slash" : "photo.badge.exclamationmark")
-                            .font(.largeTitle)
-                            .foregroundStyle(.white.opacity(0.65))
-                        Text(lastFailureCategory.imageUserFacingMessage)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.8))
-                        Button {
-                            retryNonce += 1
-                        } label: {
-                            Label("Retry", systemImage: "arrow.clockwise")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 16)
-                                .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: false, interactive: true)
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
+                    },
+                    onBackdropOpacityChanged: { opacity in
+                        backdropOpacity = opacity
+                    },
+                    onDismiss: {
+                        dismiss()
                     }
+                )
+                .ignoresSafeArea()
+            } else if didFail {
+                ContentUnavailableView {
+                    Label(
+                        lastFailureCategory.imageUserFacingMessage,
+                        systemImage: lastFailureCategory == .offline ? "wifi.slash" : "photo.badge.exclamationmark"
+                    )
+                } actions: {
+                    Button {
+                        retryNonce += 1
+                    } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 16)
+                            .frame(minHeight: 44)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.readerPodGlassCapsule)
+                    .accessibilityIdentifier("image_viewer.retry")
                 }
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if showDelayedSpinner {
+                ProgressView()
+                    .tint(.white)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) {
             HStack {
-                ShareLink(item: url) {
-                    Image(systemName: "square.and.arrow.up")
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
-                        .contentShape(Circle())
+                if let loadedImage {
+                    ShareLink(
+                        item: ShareablePhotoItem(image: loadedImage),
+                        preview: SharePreview(String(localized: "Image"), image: Image(uiImage: loadedImage))
+                    ) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .readerPodGlassCircle(interactive: false)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("Share image")
+                    .accessibilityIdentifier("image_viewer.share")
+                } else {
+                    ShareLink(item: url) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 44, height: 44)
+                            .readerPodGlassCircle(interactive: false)
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("Share image")
+                    .accessibilityIdentifier("image_viewer.share")
                 }
-                .accessibilityLabel("Share image")
 
                 Spacer()
 
@@ -305,21 +303,99 @@ public struct FullScreenImageViewer: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close image viewer")
+                .accessibilityIdentifier("image_viewer.close")
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 8)
+            .opacity(isChromeVisible ? 1 : 0)
+            .allowsHitTesting(isChromeVisible)
         }
-        .background {
-            Color.black
-                .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
-                .ignoresSafeArea()
-        }
+        .statusBarHidden(!isChromeVisible)
         .preferredColorScheme(.dark)
+        .task(id: "\(url.absoluteString)#\(retryNonce)") {
+            await loadFullResolutionImage()
+        }
+    }
+
+    @MainActor
+    private func loadFullResolutionImage() async {
+        let isManualRetry = retryNonce > 0
+        if !isManualRetry,
+           let exactHD = RemoteImageCache.shared.memoryImage(for: url, maxPixelSize: Self.fullScreenMaxPixelSize) {
+            loadedImage = exactHD
+            didFail = false
+            showDelayedSpinner = false
+            return
+        }
+
+        if isManualRetry {
+            loadedImage = nil
+            didFail = false
+        }
+
+        let hadPreview = (loadedImage != nil)
+        var spinnerTask: Task<Void, Never>?
+        if !hadPreview {
+            showDelayedSpinner = false
+            spinnerTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(150))
+                if !Task.isCancelled, loadedImage == nil, !didFail {
+                    showDelayedSpinner = true
+                }
+            }
+        }
+
+        let timer = ReliabilityOperationTimer()
+        let outcome = await RemoteImageCache.shared.loadImageOutcome(
+            for: url,
+            refererURL: refererURL,
+            maxPixelSize: Self.fullScreenMaxPixelSize,
+            bypassCache: isManualRetry
+        )
+        spinnerTask?.cancel()
+        guard !Task.isCancelled else { return }
+
+        let elapsedMS = timer.elapsedMilliseconds()
+        let statusBucket = ReliabilityErrorCategory.httpStatusBucket(for: outcome.httpStatus)
+        if let fetched = outcome.image {
+            loadedImage = fetched
+            didFail = false
+            showDelayedSpinner = false
+            LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
+                operationID: timer.operationID,
+                surface: .fullScreen,
+                result: .success,
+                cacheHit: outcome.cacheSource,
+                durationMS: elapsedMS,
+                networkState: .online,
+                httpStatusBucket: statusBucket,
+                usedArticleReferer: outcome.usedArticleReferer,
+                retriedWithReferer: outcome.retriedWithReferer,
+                isRetry: isManualRetry
+            )
+        } else if loadedImage == nil {
+            lastFailureCategory = outcome.detailedErrorCategory ?? .unknown
+            didFail = true
+            showDelayedSpinner = false
+            let errorCat = outcome.errorCategory ?? .unknown
+            LiveServicesManager.reliabilityTelemetry.recordArticleImageLoad(
+                operationID: timer.operationID,
+                surface: .fullScreen,
+                result: .failure,
+                cacheHit: outcome.cacheSource,
+                errorCategory: errorCat,
+                durationMS: elapsedMS,
+                networkState: errorCat == .offline ? .offline : .online,
+                httpStatusBucket: statusBucket,
+                usedArticleReferer: outcome.usedArticleReferer,
+                retriedWithReferer: outcome.retriedWithReferer,
+                isRetry: isManualRetry
+            )
+        }
     }
 }

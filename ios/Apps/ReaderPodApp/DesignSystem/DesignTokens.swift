@@ -144,6 +144,9 @@ public enum DesignTokens {
         /// Opaque ink for supporting copy on the paywall's fixed dark surfaces.
         /// Unlike translucent white its color doesn't depend on the animated backdrop.
         public static let obsidianSecondaryText = Color(white: 0.86)
+        /// Calm muted ink (~7.3:1 contrast on `#09090B`, WCAG AAA) for legal disclosures,
+        /// footer links, and captions on obsidian paywall surfaces.
+        public static let obsidianMutedText = Color(white: 0.62)
         /// Subtle obsidian hairline border for dark monochrome cards.
         public static let obsidianBorder = Color.white.opacity(0.14)
 

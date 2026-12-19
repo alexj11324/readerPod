@@ -62,7 +62,7 @@ public struct LibraryFilterPopover: View {
                         Picker("Tag", selection: $filter.tag) {
                             Text("All Tags").tag(String?.none)
                             ForEach(availableTags, id: \.self) { tag in
-                                Text("#\(tag)").tag(String?.some(tag))
+                                Text(verbatim: "#\(tag)").tag(String?.some(tag))
                             }
                         }
                     }
@@ -139,7 +139,7 @@ public struct BulkActionToolbar: View {
         HStack(spacing: 18) {
             if showMoveToQueue {
                 circularActionButton(
-                    systemImage: "square.3.layers.3d.top.filled",
+                    systemImage: "bookmark",
                     label: "Move to Queue",
                     tint: .primary,
                     action: onMoveToQueue
@@ -171,7 +171,7 @@ public struct BulkActionToolbar: View {
 
     private func circularActionButton(
         systemImage: String,
-        label: String,
+        label: LocalizedStringKey,
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {
@@ -180,9 +180,10 @@ public struct BulkActionToolbar: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(selectedCount == 0 ? tint.opacity(0.35) : tint)
                 .frame(width: 48, height: 48)
-                .readerPodGlassCircle()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.readerPodGlassCircle)
         .disabled(selectedCount == 0)
         .accessibilityLabel(label)
     }
@@ -308,14 +309,14 @@ public struct ArchiveListView: View {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                Label("Move to Queue", systemImage: "bookmark")
                             }
                             Button {
                                 store.setReadStatus(itemID: item.id, isRead: !isRead)
                             } label: {
                                 Label(
                                     isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             Divider()
@@ -329,7 +330,7 @@ public struct ArchiveListView: View {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                Label("Queue", systemImage: "bookmark")
                             }
                             .tint(.blue)
                         }
