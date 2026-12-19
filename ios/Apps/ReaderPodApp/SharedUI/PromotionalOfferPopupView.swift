@@ -21,6 +21,12 @@ public struct PromotionalOfferPopupView: View {
     private enum RetryAction {
         case purchase
         case restore
+        case restoreExisting
+
+        var buttonTitle: String {
+            if case .restoreExisting = self { return "Restore Purchases" }
+            return "Try Again"
+        }
     }
 
     public let offer: ResolvedStoreKitPromoOffer
@@ -29,7 +35,9 @@ public struct PromotionalOfferPopupView: View {
     public let onDismiss: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     @State private var isPurchasing: Bool = false
+    @State private var isCheckingSubscription: Bool = false
     @State private var isRestoring: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
     @State private var offerCodeSheetOpenedAt = Date()
@@ -171,6 +179,12 @@ public struct PromotionalOfferPopupView: View {
         }
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled(isPurchasing || isRestoring || isSyncingOfferCode)
+        .task {
+            // Verify status up front so the claim CTA can proceed straight into checkout when tapped.
+            if ReaderPodAppStore.current?.canCheckOutSubscription != true {
+                await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+            }
+        }
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
                 guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }
@@ -213,13 +227,13 @@ public struct PromotionalOfferPopupView: View {
         }
         .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
             if let retryAction = pendingRetryAction {
-                Button("Try Again") {
+                Button(retryAction.buttonTitle) {
                     pendingRetryAction = nil
                     Task {
                         switch retryAction {
                         case .purchase:
-                            await claimOffer()
-                        case .restore:
+                            await startClaim()
+                        case .restore, .restoreExisting:
                             await restorePurchases()
                         }
                     }
@@ -261,23 +275,24 @@ public struct PromotionalOfferPopupView: View {
 
             Spacer(minLength: DesignTokens.Spacing.sm)
 
-            Button(action: onDismiss) {
+            Button(action: closePopup) {
                 Image(systemName: "xmark")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(.white.opacity(0.90))
                     .frame(width: 36, height: 36)
-                    .readerPodGlassCircle()
+                    .readerPodGlassCircle(interactive: false)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(isPurchasing || isRestoring || isSyncingOfferCode)
             .accessibilityLabel("Close offer")
-            .accessibilityIdentifier("promoPopupCloseButton")
+            .accessibilityIdentifier("promo.close_button")
         }
         .padding(.leading, DesignTokens.Spacing.xl)
         .padding(.trailing, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.sm)
+        .padding(.top, DesignTokens.Spacing.md)
+        .padding(.bottom, DesignTokens.Spacing.sm)
         .background {
             LinearGradient(
                 stops: [
@@ -289,7 +304,13 @@ public struct PromotionalOfferPopupView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
         }
+    }
+
+    private func closePopup() {
+        onDismiss()
+        dismiss()
     }
 
     private var offerBadgePill: some View {
@@ -444,18 +465,14 @@ public struct PromotionalOfferPopupView: View {
         VStack(spacing: DesignTokens.Spacing.xs + 2) {
             Button {
                 ctaTapCount &+= 1
-                Task { await claimOffer() }
+                Task { await startClaim() }
             } label: {
                 HStack(spacing: DesignTokens.Spacing.sm) {
-                    if isPurchasing {
+                    if isPurchasing || isCheckingSubscription {
                         ProgressView()
                             .tint(.black)
                     }
-                    Text(
-                        isProEntitled ? "ReaderPod Pro Active"
-                            : (ReaderPodAppStore.current?.canCheckOutSubscription == true
-                                ? presentation.ctaTitle : "Subscription status unverified")
-                    )
+                    Text(isProEntitled ? "ReaderPod Pro Active" : presentation.ctaTitle)
                         .font(DesignTokens.Typography.cardTitle)
                         .lineLimit(1)
                         .minimumScaleFactor(0.82)
@@ -468,15 +485,12 @@ public struct PromotionalOfferPopupView: View {
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .disabled(
-                ReaderPodAppStore.current?.canCheckOutSubscription != true
-                    || isProEntitled || isPurchasing || isRestoring || isSyncingOfferCode
-            )
+            .disabled(isProEntitled || isPurchasing || isCheckingSubscription || isRestoring || isSyncingOfferCode)
             .opacity(isProEntitled ? 0.72 : 1.0)
             .sensoryFeedback(.impact(weight: .medium), trigger: ctaTapCount)
             .accessibilityIdentifier("promoPopupClaimButton")
 
-            Button(action: onDismiss) {
+            Button(action: closePopup) {
                 Text("Not Now")
                     .font(DesignTokens.Typography.subheadlineMedium)
                     .foregroundStyle(.white.opacity(0.74))
@@ -509,7 +523,13 @@ public struct PromotionalOfferPopupView: View {
                 if presentation.allowsOfferCodeRedemption && LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     dotSeparator
                     Button {
-                        guard let account = LiveServicesManager.productReadLease else { return }
+                        guard let account = LiveServicesManager.productReadLease else {
+                            pendingRetryAction = nil
+                            feedbackAlertTitle = LiveServicesManager.CheckoutBlock.signInRequired.title
+                            feedbackAlertMessage = LiveServicesManager.offerCodeSignInRequiredMessage
+                            isPresentingFeedbackAlert = true
+                            return
+                        }
                         offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
@@ -588,6 +608,30 @@ public struct PromotionalOfferPopupView: View {
     }
 
     // MARK: - Purchase & Restore Actions
+
+    /// Verifies subscription status inline when needed, then proceeds straight into the claim purchase.
+    @MainActor
+    private func startClaim() async {
+        guard !isPurchasing, !isCheckingSubscription else { return }
+        if ReaderPodAppStore.current?.canCheckOutSubscription != true {
+            isCheckingSubscription = true
+            await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+            isCheckingSubscription = false
+        }
+        guard ReaderPodAppStore.current?.canCheckOutSubscription == true else {
+            let block = LiveServicesManager.currentCheckoutBlock
+            switch block {
+            case .signInRequired: pendingRetryAction = nil
+            case .existingStoreKitSubscription: pendingRetryAction = .restoreExisting
+            case .unverified: pendingRetryAction = .purchase
+            }
+            feedbackAlertTitle = block.title
+            feedbackAlertMessage = block.message
+            isPresentingFeedbackAlert = true
+            return
+        }
+        await claimOffer()
+    }
 
     @MainActor
     private func claimOffer() async {

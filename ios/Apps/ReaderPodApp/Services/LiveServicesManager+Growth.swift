@@ -52,7 +52,8 @@ public extension LiveServicesManager {
         now: Date = Date()
     ) async -> ResolvedStoreKitPromoOffer? {
         configureIfNeeded()
-        guard Purchases.isConfigured else { return nil }
+        // Test Store simulates checkout, not Apple promotional offer eligibility or signing.
+        guard Purchases.isConfigured, !usesRevenueCatTestStore else { return nil }
 
         if let endDate = config.parsedCampaignEndDate, endDate <= now {
             return nil
