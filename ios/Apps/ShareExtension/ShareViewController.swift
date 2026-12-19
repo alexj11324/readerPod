@@ -26,7 +26,15 @@ public enum ShareQueueError: LocalizedError, Sendable {
 
 @MainActor
 public final class ShareViewController: UIViewController {
-    nonisolated public static let appGroupIdentifier = "group.app.readerpod.shared"
+    nonisolated public static let appGroupIdentifier = Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_GROUP") as? String ?? ""
+    nonisolated public static let appScheme: String = {
+        let configured = (Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_SCHEME") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if let configured, !configured.isEmpty {
+            return configured
+        }
+        return "readerpod"
+    }()
     private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios.share", category: "ShareViewController")
 
     private let model = InstantShareModel()
@@ -194,7 +202,7 @@ public final class ShareViewController: UIViewController {
     private func openInMainApp() {
         model.openError = nil
         var components = URLComponents()
-        components.scheme = "readerpod"
+        components.scheme = Self.appScheme
         components.host = "save"
         var queryItems: [URLQueryItem] = []
         if !model.sharedURL.isEmpty {

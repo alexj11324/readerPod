@@ -740,8 +740,8 @@ runCase("gate-c:release-symbol-layout", "Release requires dSYM generation withou
   }
 });
 
-// 12. Entitlements App Group mismatch
-runCase("gate-c:entitlements-app-group-mismatch", "Mismatched ShareExtension App Group fails non-zero; matching group passes", () => {
+// 12. Entitlements App Group mismatch (literal & parameterized $(READERPOD_APP_GROUP) per config)
+runCase("gate-c:entitlements-app-group-mismatch", "Mismatched ShareExtension App Group fails non-zero; matching literal & parameterized groups pass", () => {
   withFixture((root) => {
     writeRel(
       root,
@@ -750,6 +750,78 @@ runCase("gate-c:entitlements-app-group-mismatch", "Mismatched ShareExtension App
     );
     const supRes = runGuard(SUPPLY_GUARD, root);
     assert.notEqual(supRes.status, 0, "Expected supply-chain guard non-zero exit for mismatched App Group");
+    assert.match(supRes.output, /\[SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS\]/);
+  });
+
+  const PARAM_ENTITLEMENTS = VALID_ENTITLEMENTS.replace("group.app.readerpod.shared", "$(READERPOD_APP_GROUP)");
+  const VALID_PROJECT_YML = `name: ReaderPod
+configs:
+  Debug: debug
+  Development: debug
+  Staging: release
+  Release: release
+settings:
+  base:
+    READERPOD_APP_GROUP: group.app.readerpod.shared
+targets:
+  ReaderPodApp:
+    settings:
+      configs:
+        Development:
+          READERPOD_APP_GROUP: group.app.readerpod.dev.shared
+  ShareExtension:
+    settings:
+      configs:
+        Development:
+          READERPOD_APP_GROUP: group.app.readerpod.dev.shared
+`;
+
+  // Positive: parameterized $(READERPOD_APP_GROUP) with matching per-config groups & isolated Dev group passes
+  withFixture((root) => {
+    writeRel(root, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(root, "ios/Apps/ShareExtension/ShareExtension.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(root, "ios/project.yml", VALID_PROJECT_YML);
+    const supRes = runGuard(SUPPLY_GUARD, root);
+    assert.equal(supRes.status, 0, `Expected valid parameterized App Groups to pass:\n${supRes.output}`);
+  });
+
+  // Negative: parameterized $(READERPOD_APP_GROUP) without ios/project.yml fails closed
+  withFixture((root) => {
+    writeRel(root, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(root, "ios/Apps/ShareExtension/ShareExtension.entitlements", PARAM_ENTITLEMENTS);
+    const supRes = runGuard(SUPPLY_GUARD, root);
+    assert.notEqual(supRes.status, 0, "Expected non-zero exit when parameterized App Group has no ios/project.yml");
+    assert.match(supRes.output, /\[SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS\]/);
+  });
+
+  // Negative: ShareExtension missing Development App Group override fails closed on Development mismatch
+  withFixture((root) => {
+    writeRel(root, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(root, "ios/Apps/ShareExtension/ShareExtension.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(
+      root,
+      "ios/project.yml",
+      VALID_PROJECT_YML.replace(
+        "  ShareExtension:\n    settings:\n      configs:\n        Development:\n          READERPOD_APP_GROUP: group.app.readerpod.dev.shared\n",
+        "  ShareExtension:\n    settings:\n      base: {}\n"
+      )
+    );
+    const supRes = runGuard(SUPPLY_GUARD, root);
+    assert.notEqual(supRes.status, 0, "Expected non-zero exit for Development ShareExtension App Group mismatch");
+    assert.match(supRes.output, /\[SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS\]/);
+  });
+
+  // Negative: Development sharing Release App Group fails closed
+  withFixture((root) => {
+    writeRel(root, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(root, "ios/Apps/ShareExtension/ShareExtension.entitlements", PARAM_ENTITLEMENTS);
+    writeRel(
+      root,
+      "ios/project.yml",
+      VALID_PROJECT_YML.replaceAll("group.app.readerpod.dev.shared", "group.app.readerpod.shared")
+    );
+    const supRes = runGuard(SUPPLY_GUARD, root);
+    assert.notEqual(supRes.status, 0, "Expected non-zero exit when Development shares Release App Group");
     assert.match(supRes.output, /\[SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS\]/);
   });
 });
