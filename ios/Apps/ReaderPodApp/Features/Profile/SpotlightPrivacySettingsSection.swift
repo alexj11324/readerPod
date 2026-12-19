@@ -93,7 +93,7 @@ struct SpotlightPrivacySettingsSection: View {
         }
     }
 
-    private func spotlightRowLabel(icon: String, title: String, subtitle: String? = nil) -> some View {
+    private func spotlightRowLabel(icon: String, title: LocalizedStringKey, subtitle: LocalizedStringKey? = nil) -> some View {
         HStack(spacing: DesignTokens.Spacing.md) {
             Image(systemName: icon)
                 .font(DesignTokens.Typography.body)
@@ -106,7 +106,7 @@ struct SpotlightPrivacySettingsSection: View {
                     .font(DesignTokens.Typography.body)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
 
-                if let subtitle, !subtitle.isEmpty {
+                if let subtitle {
                     Text(subtitle)
                         .font(DesignTokens.Typography.caption)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)

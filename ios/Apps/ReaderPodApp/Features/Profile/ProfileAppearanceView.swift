@@ -131,7 +131,7 @@ struct LanguageAudioSettingsView: View {
 
     @ViewBuilder
     private var translationSection: some View {
-        let systemLangLabel = "System (\(cleanLanguageName(LanguagePreferences.defaultPreferredLanguage())))"
+        let systemLangLabel = String(localized: "System (\(cleanLanguageName(LanguagePreferences.defaultPreferredLanguage())))")
 
         Section {
             Picker(selection: readingLanguageSelection) {
@@ -183,17 +183,19 @@ struct LanguageAudioSettingsView: View {
                 .map { LanguagePreferences.displayName(for: $0) }
                 .sorted()
             if !disabled.isEmpty {
-                return "Shows saved translations automatically in other languages except \(disabled.joined(separator: ", ")); new translations still require tapping Translate."
+                let disabledList = disabled.formatted(.list(type: .and))
+                return String(localized: "Shows saved translations automatically in other languages except \(disabledList); new translations still require tapping Translate.")
             }
-            return "Shows saved translations automatically when you open articles; new translations still require tapping Translate."
+            return String(localized: "Shows saved translations automatically when you open articles; new translations still require tapping Translate.")
         }
         let enabled = ReaderTranslationPolicy.enabledAutoTranslateLanguages
             .map { LanguagePreferences.displayName(for: $0) }
             .sorted()
         if !enabled.isEmpty {
-            return "Always showing saved translations for \(enabled.joined(separator: ", ")). Turn on Auto-Show Translations to use saved translations for all other languages."
+            let enabledList = enabled.formatted(.list(type: .and))
+            return String(localized: "Always showing saved translations for \(enabledList). Turn on Auto-Show Translations to use saved translations for all other languages.")
         }
-        return "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically."
+        return String(localized: "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically.")
     }
 
     // MARK: - Section 2 · Audio
@@ -235,7 +237,7 @@ struct LanguageAudioSettingsView: View {
                             .accessibilityHidden(true)
                         }
 
-                        Text(voice?.displayName ?? "Choose a voice")
+                        Text(voice?.displayName ?? String(localized: "Choose a voice"))
                             .font(DesignTokens.Typography.body)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .lineLimit(1)
@@ -304,8 +306,8 @@ struct LanguageAudioSettingsView: View {
         } footer: {
             Text(
                 ttsAutoDetectLanguage
-                    ? "Automatically matches narration voice to each article's language, falling back to \(activeLangName)."
-                    : "Choose your default narration voice, playback speed, and headphone controls."
+                    ? String(localized: "Automatically matches narration voice to each article's language, falling back to \(activeLangName).")
+                    : String(localized: "Choose your default narration voice, playback speed, and headphone controls.")
             )
         }
     }
@@ -344,7 +346,7 @@ struct LanguageAudioSettingsView: View {
     }
 
     private func formattedSpeedLabel(_ rate: Double) -> String {
-        String(format: "%.1f×", rate)
+        "\(rate.formatted(.number.precision(.fractionLength(1))))×"
     }
 }
 
@@ -467,8 +469,8 @@ private struct VoicePickerSettingsView: View {
                 } footer: {
                     Text(
                         canUseFrontierVoices
-                            ? "Tap play to preview a voice."
-                            : "Tap play to preview a voice. Frontier voices require ReaderPod Pro."
+                            ? String(localized: "Tap play to preview a voice.")
+                            : String(localized: "Tap play to preview a voice. Frontier voices require ReaderPod Pro.")
                     )
                 }
             }
@@ -579,10 +581,10 @@ private struct NarrationVoiceRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(
                 isFrontierLocked
-                    ? "\(voice.displayName), Pro voice, locked, \(formattedSubtitle)"
-                    : "\(voice.displayName), \(voice.provider.badgeLabel), \(formattedSubtitle)"
+                    ? String(localized: "\(voice.displayName), Pro voice, locked, \(formattedSubtitle)")
+                    : String(localized: "\(voice.displayName), \(voice.provider.badgeLabel), \(formattedSubtitle)")
             )
-            .accessibilityHint(isFrontierLocked ? "Opens ReaderPod Pro upgrade options" : "")
+            .accessibilityHint(isFrontierLocked ? String(localized: "Opens ReaderPod Pro upgrade options") : "")
             .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             Button(action: onTogglePreview) {
@@ -593,12 +595,12 @@ private struct NarrationVoiceRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel(
                 isLoadingPreview
-                    ? "Loading preview of \(voice.displayName)"
+                    ? String(localized: "Loading preview of \(voice.displayName)")
                     : (isPlayingPreview
-                        ? "Stop preview of \(voice.displayName)"
+                        ? String(localized: "Stop preview of \(voice.displayName)")
                         : (isFailedPreview
-                            ? "Preview failed for \(voice.displayName). Tap to retry."
-                            : "Preview \(voice.displayName)"))
+                            ? String(localized: "Preview failed for \(voice.displayName). Tap to retry.")
+                            : String(localized: "Preview \(voice.displayName)")))
             )
 
             if isSelected && !isFrontierLocked {
@@ -663,19 +665,23 @@ struct AppAppearanceSettingsView: View {
         }
     }
 
-    private let lightSwatches: [InterfaceSwatch] = [
-        InterfaceSwatch(id: "white", label: "White", readerTheme: .light),
-        InterfaceSwatch(id: "sepia", label: "Sepia", readerTheme: .sepia),
-        InterfaceSwatch(id: "dawn", label: "Dawn", readerTheme: .dawn),
-        InterfaceSwatch(id: "paper", label: "Paper", readerTheme: .paper)
-    ]
+    private var lightSwatches: [InterfaceSwatch] {
+        [
+            InterfaceSwatch(id: "white", label: String(localized: "White"), readerTheme: .light),
+            InterfaceSwatch(id: "sepia", label: String(localized: "Sepia"), readerTheme: .sepia),
+            InterfaceSwatch(id: "dawn", label: String(localized: "Dawn"), readerTheme: .dawn),
+            InterfaceSwatch(id: "paper", label: String(localized: "Paper"), readerTheme: .paper)
+        ]
+    }
 
-    private let darkSwatches: [InterfaceSwatch] = [
-        InterfaceSwatch(id: "carbon", label: "Carbon", readerTheme: .carbon),
-        InterfaceSwatch(id: "black", label: "Black", readerTheme: .pureBlack),
-        InterfaceSwatch(id: "winter", label: "Winter", readerTheme: .winter),
-        InterfaceSwatch(id: "forest", label: "Forest", readerTheme: .forest)
-    ]
+    private var darkSwatches: [InterfaceSwatch] {
+        [
+            InterfaceSwatch(id: "carbon", label: String(localized: "Carbon"), readerTheme: .carbon),
+            InterfaceSwatch(id: "black", label: String(localized: "Black"), readerTheme: .pureBlack),
+            InterfaceSwatch(id: "winter", label: String(localized: "Winter"), readerTheme: .winter),
+            InterfaceSwatch(id: "forest", label: String(localized: "Forest"), readerTheme: .forest)
+        ]
+    }
 
     private var selectedLightSwatch: InterfaceSwatch {
         lightSwatches.first(where: { $0.id == lightInterfaceColor }) ?? lightSwatches[0]
@@ -747,7 +753,7 @@ struct AppAppearanceSettingsView: View {
         Section("Theme") {
             HStack(spacing: DesignTokens.Spacing.md) {
                 ThemeModePreviewCard(
-                    title: "System",
+                    title: String(localized: "System"),
                     mode: .system,
                     isSelected: selectedThemeMode == "system",
                     lightCanvasFill: lightFill,
@@ -762,7 +768,7 @@ struct AppAppearanceSettingsView: View {
                 }
 
                 ThemeModePreviewCard(
-                    title: "Light",
+                    title: String(localized: "Light"),
                     mode: .light,
                     isSelected: selectedThemeMode == "light",
                     lightCanvasFill: lightFill,
@@ -777,7 +783,7 @@ struct AppAppearanceSettingsView: View {
                 }
 
                 ThemeModePreviewCard(
-                    title: "Dark",
+                    title: String(localized: "Dark"),
                     mode: .dark,
                     isSelected: selectedThemeMode == "dark",
                     lightCanvasFill: lightFill,
@@ -866,7 +872,7 @@ struct AppAppearanceSettingsView: View {
                         .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(swatch.label) page color")
+                    .accessibilityLabel(String(localized: "\(swatch.label) page color"))
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                     .accessibilityIdentifier("settings.appearance.swatch.\(swatch.id)")
                 }
@@ -877,8 +883,10 @@ struct AppAppearanceSettingsView: View {
         } footer: {
             Text(
                 hasReaderThemeOverride
-                    ? "Reader is currently using \(store.appearance.theme.label). Choosing a color here updates the Reader too."
-                    : "Used for articles in \(isEffectiveDark ? "Dark" : "Light") mode."
+                    ? String(localized: "Reader is currently using \(store.appearance.theme.label). Choosing a color here updates the Reader too.")
+                    : (isEffectiveDark
+                        ? String(localized: "Used for articles in Dark mode.")
+                        : String(localized: "Used for articles in Light mode."))
             )
         }
     }
@@ -986,6 +994,14 @@ struct ThemeModePreviewCard: View {
         case system
         case light
         case dark
+
+        var identifier: String {
+            switch self {
+            case .system: return "system"
+            case .light: return "light"
+            case .dark: return "dark"
+            }
+        }
     }
 
     @Environment(\.colorScheme) private var colorScheme
@@ -1038,9 +1054,9 @@ struct ThemeModePreviewCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(title) theme")
+        .accessibilityLabel(String(localized: "\(title) theme"))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .accessibilityIdentifier("settings.appearance.theme.\(title.lowercased())")
+        .accessibilityIdentifier("settings.appearance.theme.\(mode.identifier)")
     }
 
     private func miniPageContent(isDark: Bool) -> some View {
@@ -1048,7 +1064,7 @@ struct ThemeModePreviewCard: View {
         let inkColor = isDark ? darkInkColor : lightInkColor
 
         return VStack(alignment: .leading, spacing: 6) {
-            Text("Aa")
+            Text(verbatim: "Aa")
                 .font(.title2.weight(.medium))
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)

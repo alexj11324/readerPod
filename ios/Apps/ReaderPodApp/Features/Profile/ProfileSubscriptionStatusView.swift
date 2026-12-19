@@ -30,19 +30,23 @@ struct SubscriptionStatusView: View {
     @State private var canRetryRestore: Bool = false
     @State private var isPresentingAlert: Bool = false
 
-    private static let proHighlights: [ProHighlight] = [
-        ProHighlight(id: "audio", icon: "waveform", title: "Unlimited standard TTS & access to frontier TTS models"),
-        ProHighlight(id: "translate", icon: "globe", title: "Side-by-side translation"),
-        ProHighlight(id: "ai", icon: "text.alignleft", title: "Folio AI reader, summaries & cited Q&A"),
-        ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: "Discover, Feeds, newsletters & transcripts")
-    ]
+    private static var proHighlights: [ProHighlight] {
+        [
+            ProHighlight(id: "audio", icon: "waveform", title: String(localized: "Unlimited standard TTS & access to frontier TTS models")),
+            ProHighlight(id: "translate", icon: "globe", title: String(localized: "Side-by-side translation")),
+            ProHighlight(id: "ai", icon: "text.alignleft", title: String(localized: "Folio AI reader, summaries & cited Q&A")),
+            ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: String(localized: "Discover, Feeds, newsletters & transcripts"))
+        ]
+    }
 
     private var statusBadgeTitle: String? {
         if store.paidSubscriptionTier.isPaid {
-            return store.subscriptionVerification?.isIntroductoryTrial == true ? "Trial" : "Active"
+            return store.subscriptionVerification?.isIntroductoryTrial == true
+                ? String(localized: "Trial")
+                : String(localized: "Active")
         }
         if store.isReverseTrialActive {
-            return "7-Day Trial"
+            return String(localized: "7-Day Trial")
         }
         return nil
     }
@@ -55,28 +59,28 @@ struct SubscriptionStatusView: View {
         if let verification = store.subscriptionVerification, verification.tier.isPaid,
            let expiresAt = verification.expiresAt {
             let date = expiresAt.formatted(date: .abbreviated, time: .omitted)
-            return verification.willRenew ? "Renews \(date)" : "Ends \(date)"
+            return verification.willRenew ? String(localized: "Renews \(date)") : String(localized: "Ends \(date)")
         }
         if store.paidSubscriptionTier == .pro {
-            return "All Plus features and frontier TTS models are unlocked on your account."
+            return String(localized: "All Plus features and frontier TTS models are unlocked on your account.")
         }
         if store.paidSubscriptionTier == .plus {
-            return "ReaderPod Plus is active. Upgrade to Pro anytime for access to frontier TTS models."
+            return String(localized: "ReaderPod Plus is active. Upgrade to Pro anytime for access to frontier TTS models.")
         }
         if store.isReverseTrialActive {
-            let daysLabel = store.trialDaysRemaining == 1 ? "1 day left" : "\(store.trialDaysRemaining) days left"
+            let days = store.trialDaysRemaining
             if let expiresAt = store.reverseTrialExpiresAt {
                 let endDate = expiresAt.formatted(date: .abbreviated, time: .omitted)
-                return "Complimentary Pro trial · \(daysLabel) (ends \(endDate)). Stops automatically with no charge."
+                return String(localized: "Complimentary Pro trial · \(days) days left (ends \(endDate)). Stops automatically with no charge.")
             }
-            return "Complimentary Pro trial · \(daysLabel). Stops automatically with no charge."
+            return String(localized: "Complimentary Pro trial · \(days) days left. Stops automatically with no charge.")
         }
         if store.isConfirmedFree {
-            return "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
+            return String(localized: "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models.")
         }
         return store.isSubscriptionStatusUnavailable
-            ? "We couldn’t verify your subscription. Try again or restore an existing purchase."
-            : "Checking your subscription…"
+            ? String(localized: "We couldn’t verify your subscription. Try again or restore an existing purchase.")
+            : String(localized: "Checking your subscription…")
     }
 
     private var isDarkCard: Bool {
@@ -205,8 +209,8 @@ struct SubscriptionStatusView: View {
                             ]
                         )
                         canRetryRestore = false
-                        alertTitle = "Offer Code Redeemed"
-                        alertMessage = "Your ReaderPod \(resolvedTier.displayName) access is available on this account."
+                        alertTitle = String(localized: "Offer Code Redeemed")
+                        alertMessage = String(localized: "Your ReaderPod \(resolvedTier.displayName) access is available on this account.")
                         isPresentingAlert = true
                     }
                 case .failure(let error):
@@ -220,8 +224,8 @@ struct SubscriptionStatusView: View {
                         ]
                     )
                     canRetryRestore = false
-                    alertTitle = "Redemption Unavailable"
-                    alertMessage = "Couldn’t open the App Store offer code sheet right now. Please try again later."
+                    alertTitle = String(localized: "Redemption Unavailable")
+                    alertMessage = String(localized: "Couldn’t open the App Store offer code sheet right now. Please try again later.")
                     isPresentingAlert = true
                 }
             }
@@ -259,7 +263,7 @@ struct SubscriptionStatusView: View {
                         )
                         .accessibilityHidden(true)
 
-                    Text("ReaderPod")
+                    Text(verbatim: "ReaderPod")
                         .font(DesignTokens.Typography.sectionHeader)
                         .foregroundStyle(cardPrimaryText)
                 }
@@ -323,12 +327,14 @@ struct SubscriptionStatusView: View {
             if store.paidSubscriptionTier != .pro {
                 let ctaLabel: String = {
                     if !store.canCheckOutSubscription {
-                        return "View Plans"
+                        return String(localized: "View Plans")
                     }
                     if store.paidSubscriptionTier == .plus {
-                        return "Upgrade to Pro"
+                        return String(localized: "Upgrade to Pro")
                     }
-                    return store.isReverseTrialActive ? "View Plans" : "Upgrade to Plus or Pro"
+                    return store.isReverseTrialActive
+                        ? String(localized: "View Plans")
+                        : String(localized: "Upgrade to Plus or Pro")
                 }()
                 Button {
                     openProPaywall()
@@ -384,11 +390,11 @@ struct SubscriptionStatusView: View {
                 canRetryRestore = false
                 if restoredTier.isPaid {
                     store.applyPaidSubscriptionTier(restoredTier)
-                    alertTitle = "Access Restored"
-                    alertMessage = "Your ReaderPod \(restoredTier.displayName) access is available on this account."
+                    alertTitle = String(localized: "Access Restored")
+                    alertMessage = String(localized: "Your ReaderPod \(restoredTier.displayName) access is available on this account.")
                 } else {
-                    alertTitle = "No Active Subscription"
-                    alertMessage = "We didn't find an active ReaderPod Plus or Pro subscription for this Apple Account."
+                    alertTitle = String(localized: "No Active Subscription")
+                    alertMessage = String(localized: "We didn't find an active ReaderPod Plus or Pro subscription for this Apple Account.")
                 }
                 isPresentingAlert = true
             } catch {

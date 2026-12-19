@@ -190,7 +190,7 @@ private struct ArticleNotebookContentView: View {
         var groups: [ArticleHighlightGroup] = order.compactMap { key in
             guard let groupAnns = byKey[key], let first = groupAnns.first else { return nil }
             let matchedItem = store.items.first(where: { $0.id == first.itemID || $0.articleID == first.articleID })
-            let title = matchedItem?.title ?? (first.articleTitle.isEmpty ? "Untitled Article" : first.articleTitle)
+            let title = matchedItem?.title ?? (first.articleTitle.isEmpty ? String(localized: "Untitled Article") : first.articleTitle)
             let domain = matchedItem?.sourceDomain ?? first.sourceDomain
             let trimmedNote = matchedItem?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             return ArticleHighlightGroup(
@@ -213,7 +213,7 @@ private struct ArticleNotebookContentView: View {
             groups.append(
                 ArticleHighlightGroup(
                     id: key,
-                    articleTitle: candidate.title.isEmpty ? "Untitled Article" : candidate.title,
+                    articleTitle: candidate.title.isEmpty ? String(localized: "Untitled Article") : candidate.title,
                     sourceDomain: candidate.sourceDomain,
                     item: candidate,
                     articleNote: trimmedNote,
@@ -385,7 +385,7 @@ private struct ArticleNotebookContentView: View {
                                                     #if canImport(UIKit)
                                                     UIPasteboard.general.string = group.articleNote
                                                     #endif
-                                                    showToast(icon: "doc.on.doc", message: "Article note copied")
+                                                    showToast(icon: "doc.on.doc", message: String(localized: "Article note copied"))
                                                 } label: {
                                                     Label("Copy Note", systemImage: "doc.on.doc")
                                                 }
@@ -395,7 +395,7 @@ private struct ArticleNotebookContentView: View {
                                                     store.updateNote("", for: targetItem.id)
                                                     showToast(
                                                         icon: "trash",
-                                                        message: "Article note deleted",
+                                                        message: String(localized: "Article note deleted"),
                                                         undoAction: .restoreArticleNote(itemID: targetItem.id, previousNote: previousNote)
                                                     )
                                                 } label: {
@@ -440,7 +440,7 @@ private struct ArticleNotebookContentView: View {
                 DiscoverDarkToastBar(
                     systemImage: toast.icon,
                     message: toast.message,
-                    undoTitle: toast.undoAction != nil ? "Undo" : nil,
+                    undoTitle: toast.undoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: toast.undoAction.map { action in
                         {
                             performToastUndo(action)
@@ -457,7 +457,7 @@ private struct ArticleNotebookContentView: View {
             }
         }
         .background(surfaceBackground.ignoresSafeArea())
-        .navigationTitle(isPresentedAsSheet ? "Notebook" : "Highlights")
+        .navigationTitle(isPresentedAsSheet ? String(localized: "Notebook") : String(localized: "Highlights"))
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .keyboard) {
@@ -538,8 +538,8 @@ private struct ArticleNotebookContentView: View {
         } message: {
             Text(
                 isPresentedAsSheet
-                    ? "This removes all \(scopedAnnotations.count) highlights and notes for this article."
-                    : "This removes all \(scopedAnnotations.count) highlights and notes across your library."
+                    ? String(localized: "This removes all \(scopedAnnotations.count) highlights and notes for this article.")
+                    : String(localized: "This removes all \(scopedAnnotations.count) highlights and notes across your library.")
             )
         }
         .sheet(item: $editingAnnotation) { ann in
@@ -581,7 +581,7 @@ private struct ArticleNotebookContentView: View {
             Image(systemName: "ellipsis")
                 .font(.body.weight(.semibold))
         }
-        .accessibilityLabel(isPresentedAsSheet ? "Notebook options" : "Highlights options")
+        .accessibilityLabel(isPresentedAsSheet ? String(localized: "Notebook options") : String(localized: "Highlights options"))
     }
 
     @MainActor
@@ -643,7 +643,7 @@ private struct ArticleNotebookContentView: View {
             // Percentage + Style/Status + 6-item Context Menu (`...`)
             HStack(spacing: 8) {
                 if let percent {
-                    Text("\(percent)%")
+                    Text(Double(percent) / 100.0, format: .percent.precision(.fractionLength(0)))
                         .font(.subheadline.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -681,7 +681,7 @@ private struct ArticleNotebookContentView: View {
                         #if canImport(UIKit)
                         UIPasteboard.general.string = ann.quotedText
                         #endif
-                        showToast(icon: "doc.on.doc", message: "Highlight copied")
+                        showToast(icon: "doc.on.doc", message: String(localized: "Highlight copied"))
                     } label: {
                         Label("Copy Highlight", systemImage: "doc.on.doc")
                     }
@@ -691,7 +691,7 @@ private struct ArticleNotebookContentView: View {
                         store.deleteHighlightPersisted(id: ann.id)
                         showToast(
                             icon: "trash",
-                            message: "Highlight deleted",
+                            message: String(localized: "Highlight deleted"),
                             undoAction: .restoreAnnotation(deleted)
                         )
                     } label: {
@@ -705,7 +705,7 @@ private struct ArticleNotebookContentView: View {
                             #if canImport(UIKit)
                             UIPasteboard.general.string = ann.noteBody
                             #endif
-                            showToast(icon: "doc.on.doc", message: "Note copied")
+                            showToast(icon: "doc.on.doc", message: String(localized: "Note copied"))
                         } label: {
                             Label("Copy Note", systemImage: "doc.on.doc")
                         }
@@ -714,7 +714,10 @@ private struct ArticleNotebookContentView: View {
                     Button {
                         editingAnnotation = ann
                     } label: {
-                        Label(ann.noteBody.isEmpty ? "Add Note" : "Edit Note", systemImage: "pencil")
+                        Label(
+                            ann.noteBody.isEmpty ? String(localized: "Add Note") : String(localized: "Edit Note"),
+                            systemImage: "pencil"
+                        )
                     }
 
                     if !ann.noteBody.isEmpty {
@@ -723,7 +726,7 @@ private struct ArticleNotebookContentView: View {
                             store.updateHighlightNotePersisted(id: ann.id, noteBody: "")
                             showToast(
                                 icon: "trash",
-                                message: "Note deleted",
+                                message: String(localized: "Note deleted"),
                                 undoAction: .restoreNote(annotationID: ann.id, previousNote: previousNote)
                             )
                         } label: {
@@ -780,7 +783,7 @@ private struct ArticleNotebookContentView: View {
                         .fill(Color.secondary.opacity(0.65))
                         .frame(width: 2.5, height: 18)
 
-                    Text(ann.noteBody.isEmpty ? "Add a note…" : ann.noteBody)
+                    Text(ann.noteBody.isEmpty ? String(localized: "Add a note…") : ann.noteBody)
                         .font(.body)
                         .foregroundStyle(ann.noteBody.isEmpty ? .secondary : .primary)
                         .multilineTextAlignment(.leading)
@@ -800,22 +803,26 @@ private struct ArticleNotebookContentView: View {
         if isPresentedAsSheet {
             let trimmedArticleNote = liveItem?.note.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !trimmedArticleNote.isEmpty {
-                sections.append("Article Note: \(trimmedArticleNote)")
+                sections.append(String(localized: "Article Note: \(trimmedArticleNote)"))
             }
             for ann in scopedAnnotations {
                 sections.append(
-                    ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+                    ann.noteBody.isEmpty
+                        ? "> \(ann.quotedText)"
+                        : "> \(ann.quotedText)\n\(String(localized: "Note: \(ann.noteBody)"))"
                 )
             }
         } else {
             for group in groupedAnnotations {
                 var groupLines: [String] = []
                 if !group.articleNote.isEmpty {
-                    groupLines.append("Article Note: \(group.articleNote)")
+                    groupLines.append(String(localized: "Article Note: \(group.articleNote)"))
                 }
                 for ann in group.annotations {
                     groupLines.append(
-                        ann.noteBody.isEmpty ? "> \(ann.quotedText)" : "> \(ann.quotedText)\nNote: \(ann.noteBody)"
+                        ann.noteBody.isEmpty
+                            ? "> \(ann.quotedText)"
+                            : "> \(ann.quotedText)\n\(String(localized: "Note: \(ann.noteBody)"))"
                     )
                 }
                 if !groupLines.isEmpty {
@@ -828,7 +835,7 @@ private struct ArticleNotebookContentView: View {
         #if canImport(UIKit)
         UIPasteboard.general.string = joined
         #endif
-        showToast(icon: "doc.on.doc", message: "Copied to clipboard")
+        showToast(icon: "doc.on.doc", message: String(localized: "Copied to clipboard"))
     }
 
     private func showToast(
@@ -892,7 +899,7 @@ private struct ArticleNoteEditSheet: View {
                         .fill(DesignTokens.Colors.accent.opacity(0.75))
                         .frame(width: 3)
 
-                    Text(articleTitle.isEmpty ? "Untitled Article" : articleTitle)
+                    Text(articleTitle.isEmpty ? String(localized: "Untitled Article") : articleTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
@@ -1045,7 +1052,7 @@ private struct NotebookNoteEditSheet: View {
             }
             .padding(16)
             .background(Color(.systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle(annotation.noteBody.isEmpty ? "Add Note" : "Edit Note")
+            .navigationTitle(annotation.noteBody.isEmpty ? String(localized: "Add Note") : String(localized: "Edit Note"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
