@@ -524,10 +524,9 @@ private struct ArticleNotebookContentView: View {
             }
             store.updateNote(newValue, for: persistedItem.id)
         }
-        .confirmationDialog(
+        .alert(
             "Delete All Highlights?",
-            isPresented: $isConfirmingClearHighlights,
-            titleVisibility: .visible
+            isPresented: $isConfirmingClearHighlights
         ) {
             Button("Delete All Highlights", role: .destructive) {
                 for ann in scopedAnnotations {
@@ -911,28 +910,16 @@ private struct ArticleNoteEditSheet: View {
                     in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                 )
 
-                ZStack(alignment: .topLeading) {
-                    if noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Write a note about this article…")
-                            .font(.body)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 14)
-                            .allowsHitTesting(false)
-                    }
-
-                    TextEditor(text: $noteText)
-                        .font(.body)
-                        .scrollContentBackground(.hidden)
-                        .focused($isNoteFocused)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                }
-                .frame(minHeight: 150)
-                .background(
-                    Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                TextField("Write a note about this article…", text: $noteText, axis: .vertical)
+                    .font(.body)
+                    .lineLimit(6...12)
+                    .focused($isNoteFocused)
+                    .padding(14)
+                    .frame(minHeight: 150, alignment: .topLeading)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
 
                 if !noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button(role: .destructive) {
@@ -969,7 +956,7 @@ private struct ArticleNoteEditSheet: View {
                     .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("Discard note changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            .alert("Discard note changes?", isPresented: $isConfirmingDiscard) {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }
@@ -1025,28 +1012,16 @@ private struct NotebookNoteEditSheet: View {
                 )
 
                 // Editorial note editor
-                ZStack(alignment: .topLeading) {
-                    if noteText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text("Write a note about this passage…")
-                            .font(.body)
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 14)
-                            .allowsHitTesting(false)
-                    }
-
-                    TextEditor(text: $noteText)
-                        .font(.body)
-                        .scrollContentBackground(.hidden)
-                        .focused($isNoteFocused)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                }
-                .frame(minHeight: 150)
-                .background(
-                    Color(.secondarySystemGroupedBackground),
-                    in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                )
+                TextField("Write a note about this passage…", text: $noteText, axis: .vertical)
+                    .font(.body)
+                    .lineLimit(6...12)
+                    .focused($isNoteFocused)
+                    .padding(14)
+                    .frame(minHeight: 150, alignment: .topLeading)
+                    .background(
+                        Color(.secondarySystemGroupedBackground),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
 
                 Spacer(minLength: 0)
             }
@@ -1072,7 +1047,7 @@ private struct NotebookNoteEditSheet: View {
                     .fontWeight(.semibold)
                 }
             }
-            .confirmationDialog("Discard note changes?", isPresented: $isConfirmingDiscard, titleVisibility: .visible) {
+            .alert("Discard note changes?", isPresented: $isConfirmingDiscard) {
                 Button("Discard Changes", role: .destructive) { dismiss() }
                 Button("Keep Editing", role: .cancel) {}
             }

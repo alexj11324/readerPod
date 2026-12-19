@@ -21,6 +21,7 @@ struct SubscriptionStatusView: View {
 
     @State private var isLoadingStatus = false
     @State private var isRestoring: Bool = false
+    @State private var isPresentingManageSubscriptions: Bool = false
     @State private var isPresentingOfferCodeSheet: Bool = false
     @State private var offerCodeAccount: LiveServicesManager.ProductReadLease?
     @State private var isRedeemingOfferCode: Bool = false
@@ -144,10 +145,11 @@ struct SubscriptionStatusView: View {
                 }
                 if store.paidSubscriptionTier.isPaid {
                     Button {
-                        if let url = ReaderPodLegalURLs.manageSubscriptions { openURL(url) }
+                        isPresentingManageSubscriptions = true
                     } label: {
-                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription in App Store", trailingSystemImage: "arrow.up.right")
+                        SettingsActionRow(icon: "creditcard", title: "Manage Subscription")
                     }
+                    .accessibilityIdentifier("subscription_manage_button")
                 }
                 Button { restorePurchases() } label: {
                     SettingsActionRow(icon: "arrow.clockwise", title: isRestoring ? "Restoring…" : "Restore Purchases", isLoading: isRestoring)
@@ -190,6 +192,12 @@ struct SubscriptionStatusView: View {
         .navigationBarTitleDisplayMode(.inline)
         .task { await refreshEntitlementDetails() }
         .refreshable { await refreshEntitlementDetails() }
+        .manageSubscriptionsSheet(isPresented: $isPresentingManageSubscriptions)
+        .onChange(of: isPresentingManageSubscriptions) { wasPresented, isPresented in
+            if wasPresented && !isPresented {
+                Task { await refreshEntitlementDetails() }
+            }
+        }
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
                 guard let account = offerCodeAccount, LiveServicesManager.productReadLease == account else { return }

@@ -4,6 +4,17 @@ import SwiftUI
 import UIKit
 #endif
 
+private struct ReaderMediaZoomNamespaceKey: EnvironmentKey {
+    static let defaultValue: Namespace.ID? = nil
+}
+
+extension EnvironmentValues {
+    var readerMediaZoomNamespace: Namespace.ID? {
+        get { self[ReaderMediaZoomNamespaceKey.self] }
+        set { self[ReaderMediaZoomNamespaceKey.self] = newValue }
+    }
+}
+
 /// Uncropped natural-aspect remote image for editorial charts, diagrams, inline article figures,
 /// and embedded tweet photos (Issue #49).
 ///
@@ -24,6 +35,7 @@ public struct NaturalFitRemoteImage: View {
     @State private var isShowingFullScreen: Bool = false
     @State private var retryNonce: Int = 0
     @State private var lastFailureCategory: FeedRefreshErrorCategory = .unknown
+    @Environment(\.readerMediaZoomNamespace) private var sharedZoomNamespace
     @Namespace private var naturalZoomNamespace
 
     private let reservedPlaceholderHeight: CGFloat = 200
@@ -130,7 +142,12 @@ public struct NaturalFitRemoteImage: View {
         )
 
         if onOpenFullScreen != nil {
-            remoteImage
+            if let sharedZoomNamespace {
+                remoteImage
+                    .matchedTransitionSource(id: "reader-img-\(url.absoluteString)", in: sharedZoomNamespace)
+            } else {
+                remoteImage
+            }
         } else {
             remoteImage
                 .matchedTransitionSource(id: "natural-zoom-\(url.absoluteString)", in: naturalZoomNamespace)
@@ -223,13 +240,12 @@ public struct FullScreenImageViewer: View {
                 )
                 .ignoresSafeArea()
             } else if didFail {
-                VStack(spacing: 12) {
-                    Image(systemName: lastFailureCategory == .offline ? "wifi.slash" : "photo.badge.exclamationmark")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.65))
-                    Text(lastFailureCategory.imageUserFacingMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.8))
+                ContentUnavailableView {
+                    Label(
+                        lastFailureCategory.imageUserFacingMessage,
+                        systemImage: lastFailureCategory == .offline ? "wifi.slash" : "photo.badge.exclamationmark"
+                    )
+                } actions: {
                     Button {
                         retryNonce += 1
                     } label: {

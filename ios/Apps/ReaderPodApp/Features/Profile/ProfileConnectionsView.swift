@@ -722,12 +722,14 @@ struct HighlightSyncProviderView: View {
                 preparedMarkdownFileURL = nil
             }
         }
-        .confirmationDialog("Disconnect \(providerName)?", isPresented: $isConfirmingDisconnect, titleVisibility: .visible) {
-            Button("Disconnect \(providerName)", role: .destructive) { disconnectCurrentProvider() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("ReaderPod will stop syncing with \(providerName). Your highlights in ReaderPod won’t be affected.")
-        }
+        .background(
+            Color.clear.alert("Disconnect \(providerName)?", isPresented: $isConfirmingDisconnect) {
+                Button("Disconnect \(providerName)", role: .destructive) { disconnectCurrentProvider() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("ReaderPod will stop syncing with \(providerName). Your highlights in ReaderPod won’t be affected.")
+            }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
             case .signIn:

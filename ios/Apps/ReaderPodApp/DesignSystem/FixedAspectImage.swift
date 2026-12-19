@@ -1006,6 +1006,7 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
     private let failure: () -> Failure
 
     @State private var isShowingFullScreen: Bool = false
+    @Environment(\.readerMediaZoomNamespace) private var sharedZoomNamespace
     @Namespace private var imageZoomNamespace
 
     public init(
@@ -1125,11 +1126,20 @@ public struct FixedAspectImage<Placeholder: View, Failure: View>: View {
 
         if enableFullScreenTap, let url {
             if let onOpenFullScreen {
-                baseImage
-                    .contentShape(Rectangle())
-                    .onTapGesture {
-                        onOpenFullScreen(url)
-                    }
+                if let sharedZoomNamespace {
+                    baseImage
+                        .matchedTransitionSource(id: "reader-img-\(url.absoluteString)", in: sharedZoomNamespace)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onOpenFullScreen(url)
+                        }
+                } else {
+                    baseImage
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            onOpenFullScreen(url)
+                        }
+                }
             } else {
                 baseImage
                     .matchedTransitionSource(id: "zoom-\(url.absoluteString)", in: imageZoomNamespace)

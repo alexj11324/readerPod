@@ -257,19 +257,20 @@ public struct QueueListView: View {
                 bulkTagInput = ""
             }
         }
-        .confirmationDialog(
-            "Delete \(selectedIDs.count) items?",
-            isPresented: $isConfirmingBulkDelete,
-            titleVisibility: .visible
-        ) {
-            Button("Delete \(selectedIDs.count) Items", role: .destructive) {
-                store.bulkDelete(selectedIDs)
-                exitBulkSelect()
+        .background(
+            Color.clear.alert(
+                "Delete \(selectedIDs.count) items?",
+                isPresented: $isConfirmingBulkDelete
+            ) {
+                Button("Delete \(selectedIDs.count) Items", role: .destructive) {
+                    store.bulkDelete(selectedIDs)
+                    exitBulkSelect()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Selected items will be removed from your library. You can still undo immediately afterward.")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Selected items will be removed from your library. You can still undo immediately afterward.")
-        }
+        )
         .task {
             imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, lookaheadCount: 12)
             await store.backfillMissingAutoTagsIfNeeded()

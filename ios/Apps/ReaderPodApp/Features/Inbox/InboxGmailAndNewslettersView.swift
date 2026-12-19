@@ -250,18 +250,19 @@ private struct UnifiedNewsletterSetupSheet: View {
                 }
             }
         }
-        .confirmationDialog(
-            "Rotate Forwarding Address?",
-            isPresented: $isConfirmingRotateAlias,
-            titleVisibility: .visible
-        ) {
-            Button("Rotate Address", role: .destructive) {
-                rotateAuthoritativeAlias()
+        .background(
+            Color.clear.alert(
+                "Rotate Forwarding Address?",
+                isPresented: $isConfirmingRotateAlias
+            ) {
+                Button("Rotate Address", role: .destructive) {
+                    rotateAuthoritativeAlias()
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("ReaderPod will generate a new @mail.getreaderpod.app address. Emails sent to your previous address will stop arriving, so update any forwarding rules.")
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("ReaderPod will generate a new @mail.getreaderpod.app address. Emails sent to your previous address will stop arriving, so update any forwarding rules.")
-        }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertAction {
             case .switchToForwarding:

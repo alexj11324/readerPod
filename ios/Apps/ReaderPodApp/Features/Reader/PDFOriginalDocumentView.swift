@@ -165,6 +165,7 @@ public struct PDFOriginalDocumentView: View {
     @State private var currentPageNumber = 1
     @State private var totalPageCount = 0
     @State private var activeSelection: PDFOriginalSelectionPayload?
+    @State private var findRequestNonce: Int = 0
 
     private let preloadedPayload: PDFDocumentBinaryPayload?
 
@@ -210,12 +211,27 @@ public struct PDFOriginalDocumentView: View {
                     PDFKitOriginalCanvasRepresentable(
                         payload: payload,
                         originalAnnotations: originalAnnotations,
+                        findRequestNonce: findRequestNonce,
                         onPageMetricsChanged: { current, total in
                             currentPageNumber = current
                             totalPageCount = total
                         },
                         onSelectionChanged: { payload in
                             activeSelection = payload
+                        },
+                        onNativeHighlightSelection: onCreateOriginalAnnotation.map { handler in
+                            { selection in
+                                let record = PDFOriginalAnnotationRecord(
+                                    libraryItemID: libraryItemID,
+                                    articleID: articleID,
+                                    pageIndex: selection.pageIndex,
+                                    normalizedBounds: selection.normalizedBounds,
+                                    quotedText: selection.quotedText,
+                                    color: ReaderPodCore.HighlightColor.yellow
+                                )
+                                handler(record)
+                                activeSelection = nil
+                            }
                         }
                     )
                     .accessibilityIdentifier("pdf.originalView.canvas")
@@ -260,41 +276,6 @@ public struct PDFOriginalDocumentView: View {
 
     private var bottomChromeOverlay: some View {
         VStack(spacing: DesignTokens.Spacing.sm) {
-            if let selection = activeSelection, let onCreateOriginalAnnotation {
-                Button {
-                    let record = PDFOriginalAnnotationRecord(
-                        libraryItemID: libraryItemID,
-                        articleID: articleID,
-                        pageIndex: selection.pageIndex,
-                        normalizedBounds: selection.normalizedBounds,
-                        quotedText: selection.quotedText,
-                        color: ReaderPodCore.HighlightColor.yellow
-                    )
-                    onCreateOriginalAnnotation(record)
-                    activeSelection = nil
-                } label: {
-                    Label("Highlight on PDF Page \(selection.pageIndex + 1)", systemImage: "highlighter")
-                        .font(DesignTokens.Typography.subheadlineSemibold)
-                        .foregroundStyle(DesignTokens.Colors.textPrimary)
-                        .padding(.horizontal, DesignTokens.Spacing.lg)
-                        .frame(minHeight: 44)
-                        .background(
-                            Capsule()
-                                .fill(reduceTransparency ? DesignTokens.Colors.groupedSurface : DesignTokens.Colors.elevatedSurface)
-                        )
-                        .overlay(
-                            Capsule()
-                                .stroke(
-                                    DesignTokens.Colors.hairlineBorder(for: colorScheme, contrast: colorSchemeContrast),
-                                    lineWidth: DesignTokens.Border.hairline
-                                )
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("pdf.originalView.highlightButton")
-                .accessibilityHint("Saves a highlight anchored strictly to this PDF page without altering reflowed article highlights.")
-            }
-
             if totalPageCount > 0 {
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     Text("Page \(currentPageNumber) of \(totalPageCount)")
@@ -308,6 +289,21 @@ public struct PDFOriginalDocumentView: View {
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .accessibilityIdentifier("pdf.annotationSpace.notice")
                     }
+
+                    #if canImport(UIKit)
+                    Button {
+                        findRequestNonce += 1
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .frame(minWidth: 30, minHeight: 30)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Find in PDF")
+                    .accessibilityIdentifier("pdf.originalView.findButton")
+                    #endif
                 }
                 .padding(.horizontal, DesignTokens.Spacing.md)
                 .padding(.vertical, DesignTokens.Spacing.xs)
@@ -324,7 +320,7 @@ public struct PDFOriginalDocumentView: View {
                 )
             }
         }
-        .padding(.bottom, DesignTokens.Spacing.lg)
+        .padding(.bottom, totalPageCount > 1 ? 66 : DesignTokens.Spacing.lg)
         .padding(.horizontal, DesignTokens.Spacing.lg)
     }
 }
@@ -346,28 +342,107 @@ public struct PDFOriginalSelectionPayload: Equatable, Hashable, Sendable {
 // MARK: - Native `PDFKit.PDFView` UIViewRepresentable (Explicit `sizeThatFits`)
 
 #if canImport(UIKit)
-private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
-    let payload: PDFDocumentBinaryPayload
-    let originalAnnotations: [PDFOriginalAnnotationRecord]
-    let onPageMetricsChanged: (Int, Int) -> Void
-    let onSelectionChanged: (PDFOriginalSelectionPayload?) -> Void
+@MainActor
+private final class ReaderPDFView: PDFView {
+    var onHighlightCurrentSelection: (() -> Void)?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            onPageMetricsChanged: onPageMetricsChanged,
-            onSelectionChanged: onSelectionChanged
-        )
+    override func buildMenu(with builder: any UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .context,
+              let onHighlightCurrentSelection,
+              let raw = currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return
+        }
+        let highlightAction = UIAction(
+            title: String(localized: "Highlight"),
+            image: UIImage(systemName: "highlighter")
+        ) { [weak self] _ in
+            onHighlightCurrentSelection()
+            self?.clearSelection()
+        }
+        let highlightMenu = UIMenu(title: "", options: .displayInline, children: [highlightAction])
+        builder.insertChild(highlightMenu, atStartOfMenu: .standardEdit)
     }
+}
 
-    func makeUIView(context: Context) -> PDFView {
-        let pdfView = PDFView()
+@MainActor
+private final class ReaderPDFContainerView: UIView {
+    let pdfView = ReaderPDFView()
+    let thumbnailView = PDFThumbnailView()
+    private var thumbnailHeightConstraint: NSLayoutConstraint?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .systemBackground
+
+        pdfView.translatesAutoresizingMaskIntoConstraints = false
         pdfView.autoScales = true
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         pdfView.displaysPageBreaks = true
-        // Explicitly disable skeuomorphic page curl in favor of continuous vertical reading.
+        pdfView.isFindInteractionEnabled = true
         pdfView.usePageViewController(false, withViewOptions: nil)
         pdfView.backgroundColor = .systemBackground
+
+        thumbnailView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailView.pdfView = pdfView
+        thumbnailView.layoutMode = .horizontal
+        thumbnailView.thumbnailSize = CGSize(width: 28, height: 38)
+        thumbnailView.backgroundColor = .secondarySystemBackground
+
+        addSubview(pdfView)
+        addSubview(thumbnailView)
+
+        let thumbHeight = thumbnailView.heightAnchor.constraint(equalToConstant: 0)
+        thumbnailHeightConstraint = thumbHeight
+        NSLayoutConstraint.activate([
+            pdfView.topAnchor.constraint(equalTo: topAnchor),
+            pdfView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            pdfView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            pdfView.bottomAnchor.constraint(equalTo: thumbnailView.topAnchor),
+            thumbnailView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            thumbnailView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            thumbnailView.bottomAnchor.constraint(equalTo: safeAreaLayoutGuide.bottomAnchor),
+            thumbHeight
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    func updateThumbnailBarVisibility(pageCount: Int) {
+        let shouldShow = pageCount > 1
+        thumbnailView.isHidden = !shouldShow
+        thumbnailHeightConstraint?.constant = shouldShow ? 54 : 0
+    }
+}
+
+private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
+    let payload: PDFDocumentBinaryPayload
+    let originalAnnotations: [PDFOriginalAnnotationRecord]
+    let findRequestNonce: Int
+    let onPageMetricsChanged: (Int, Int) -> Void
+    let onSelectionChanged: (PDFOriginalSelectionPayload?) -> Void
+    let onNativeHighlightSelection: ((PDFOriginalSelectionPayload) -> Void)?
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            onPageMetricsChanged: onPageMetricsChanged,
+            onSelectionChanged: onSelectionChanged,
+            onNativeHighlightSelection: onNativeHighlightSelection
+        )
+    }
+
+    func makeUIView(context: Context) -> ReaderPDFContainerView {
+        let container = ReaderPDFContainerView()
+        let pdfView = container.pdfView
+        pdfView.onHighlightCurrentSelection = { [weak coordinator = context.coordinator, weak pdfView] in
+            guard let coordinator, let pdfView else { return }
+            coordinator.commitCurrentSelectionHighlight(in: pdfView)
+        }
 
         NotificationCenter.default.addObserver(
             context.coordinator,
@@ -382,26 +457,29 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
             object: pdfView
         )
 
-        context.coordinator.loadDocumentIfNeeded(payload: payload, into: pdfView)
+        context.coordinator.loadDocumentIfNeeded(payload: payload, into: container)
         context.coordinator.syncOriginalAnnotations(originalAnnotations, onto: pdfView)
-        return pdfView
+        return container
     }
 
-    func updateUIView(_ uiView: PDFView, context: Context) {
+    func updateUIView(_ uiView: ReaderPDFContainerView, context: Context) {
         context.coordinator.onPageMetricsChanged = onPageMetricsChanged
         context.coordinator.onSelectionChanged = onSelectionChanged
+        context.coordinator.onNativeHighlightSelection = onNativeHighlightSelection
         context.coordinator.loadDocumentIfNeeded(payload: payload, into: uiView)
-        context.coordinator.syncOriginalAnnotations(originalAnnotations, onto: uiView)
+        context.coordinator.syncOriginalAnnotations(originalAnnotations, onto: uiView.pdfView)
+        context.coordinator.handleFindRequestIfNeeded(nonce: findRequestNonce, in: uiView.pdfView)
     }
 
-    static func dismantleUIView(_ uiView: PDFView, coordinator: Coordinator) {
+    static func dismantleUIView(_ uiView: ReaderPDFContainerView, coordinator: Coordinator) {
         NotificationCenter.default.removeObserver(coordinator)
-        uiView.document = nil
+        uiView.pdfView.onHighlightCurrentSelection = nil
+        uiView.pdfView.document = nil
     }
 
     func sizeThatFits(
         _ proposal: ProposedViewSize,
-        uiView: PDFView,
+        uiView: ReaderPDFContainerView,
         context: Context
     ) -> CGSize? {
         let fallback = CGSize(width: 390, height: 640)
@@ -416,20 +494,38 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
     final class Coordinator: NSObject {
         var onPageMetricsChanged: (Int, Int) -> Void
         var onSelectionChanged: (PDFOriginalSelectionPayload?) -> Void
+        var onNativeHighlightSelection: ((PDFOriginalSelectionPayload) -> Void)?
 
         private var loadedDataDigest: SHA256Digest?
         private var appliedAnnotationSignature: [PDFOriginalAnnotationRecord] = []
         private var managedPDFAnnotations: [(pageIndex: Int, annotation: PDFAnnotation)] = []
+        private var lastFindNonce: Int = 0
 
         init(
             onPageMetricsChanged: @escaping (Int, Int) -> Void,
-            onSelectionChanged: @escaping (PDFOriginalSelectionPayload?) -> Void
+            onSelectionChanged: @escaping (PDFOriginalSelectionPayload?) -> Void,
+            onNativeHighlightSelection: ((PDFOriginalSelectionPayload) -> Void)?
         ) {
             self.onPageMetricsChanged = onPageMetricsChanged
             self.onSelectionChanged = onSelectionChanged
+            self.onNativeHighlightSelection = onNativeHighlightSelection
         }
 
-        func loadDocumentIfNeeded(payload: PDFDocumentBinaryPayload, into pdfView: PDFView) {
+        func handleFindRequestIfNeeded(nonce: Int, in pdfView: PDFView) {
+            guard nonce != lastFindNonce else { return }
+            lastFindNonce = nonce
+            if pdfView.isFindInteractionEnabled {
+                pdfView.findInteraction.presentFindNavigator(showingReplace: false)
+            }
+        }
+
+        func commitCurrentSelectionHighlight(in pdfView: PDFView) {
+            guard let selectionPayload = extractSelectionPayload(from: pdfView) else { return }
+            onNativeHighlightSelection?(selectionPayload)
+        }
+
+        func loadDocumentIfNeeded(payload: PDFDocumentBinaryPayload, into container: ReaderPDFContainerView) {
+            let pdfView = container.pdfView
             guard loadedDataDigest != payload.digest || pdfView.document == nil else { return }
             loadedDataDigest = payload.digest
             appliedAnnotationSignature = []
@@ -438,6 +534,7 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
             let document = PDFDocument(data: payload.data)
             pdfView.document = document
             let pageCount = document?.pageCount ?? 0
+            container.updateThumbnailBarVisibility(pageCount: pageCount)
             let currentPage = pageCount > 0 ? 1 : 0
             Task { @MainActor [weak self] in
                 self?.onPageMetricsChanged(currentPage, pageCount)
@@ -500,20 +597,25 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
         }
 
         @objc func handleSelectionChanged(_ notification: Notification) {
-            guard let pdfView = notification.object as? PDFView,
-                  let selection = pdfView.currentSelection,
+            guard let pdfView = notification.object as? PDFView else {
+                onSelectionChanged(nil)
+                return
+            }
+            onSelectionChanged(extractSelectionPayload(from: pdfView))
+        }
+
+        private func extractSelectionPayload(from pdfView: PDFView) -> PDFOriginalSelectionPayload? {
+            guard let selection = pdfView.currentSelection,
                   let rawText = selection.string?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !rawText.isEmpty,
                   let page = selection.pages.first,
                   let document = pdfView.document else {
-                onSelectionChanged(nil)
-                return
+                return nil
             }
 
             let cropBox = page.bounds(for: .cropBox)
             guard cropBox.width > 0, cropBox.height > 0 else {
-                onSelectionChanged(nil)
-                return
+                return nil
             }
 
             let selBounds = selection.bounds(for: page)
@@ -524,16 +626,13 @@ private struct PDFKitOriginalCanvasRepresentable: UIViewRepresentable {
                 height: Double(selBounds.height / cropBox.height)
             )
             guard !normalized.isEmpty else {
-                onSelectionChanged(nil)
-                return
+                return nil
             }
 
-            onSelectionChanged(
-                PDFOriginalSelectionPayload(
-                    pageIndex: document.index(for: page),
-                    normalizedBounds: normalized,
-                    quotedText: rawText
-                )
+            return PDFOriginalSelectionPayload(
+                pageIndex: document.index(for: page),
+                normalizedBounds: normalized,
+                quotedText: rawText
             )
         }
 

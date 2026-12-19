@@ -371,10 +371,6 @@ struct GmailConnectionDetailView: View {
         scanState == .sessionExpired
     }
 
-    private var shouldShowFindSenderBar: Bool {
-        !isSessionExpired && (!displayedSenders.isEmpty || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-    }
-
     private var surfaceBackground: Color {
         DesignTokens.Colors.canvas(for: colorScheme)
     }
@@ -497,12 +493,14 @@ struct GmailConnectionDetailView: View {
                 await hydrateConnectedAccountEmailIfNeeded()
             }
         }
-        .confirmationDialog("Disconnect Gmail?", isPresented: $isConfirmingDisconnect, titleVisibility: .visible) {
-            Button("Disconnect Gmail", role: .destructive) { disconnectGmail() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Your Gmail newsletters will no longer sync to ReaderPod. Previously synced issues will remain in your Feeds.")
-        }
+        .background(
+            Color.clear.alert("Disconnect Gmail?", isPresented: $isConfirmingDisconnect) {
+                Button("Disconnect Gmail", role: .destructive) { disconnectGmail() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Your Gmail newsletters will no longer sync to ReaderPod. Previously synced issues will remain in your Feeds.")
+            }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             switch alertRecoveryAction {
             case .reconnectGmail:
@@ -721,11 +719,7 @@ struct GmailConnectionDetailView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if shouldShowFindSenderBar {
-                floatingFindSenderBar
-            }
-        }
+        .searchable(text: $searchQuery, prompt: "Find Sender")
     }
 
     private func gmailSenderRow(
@@ -792,43 +786,6 @@ struct GmailConnectionDetailView: View {
             .accessibilityIdentifier("gmail.sender.follow.\(sender.id)")
         }
         .animation(.snappy(duration: 0.2), value: isFollowing)
-    }
-
-    private var floatingFindSenderBar: some View {
-        HStack(spacing: DesignTokens.Spacing.sm) {
-            Image(systemName: "magnifyingglass")
-                .font(DesignTokens.Typography.body.weight(.medium))
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-
-            TextField("Find Sender", text: $searchQuery)
-                .font(DesignTokens.Typography.body)
-                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .submitLabel(.search)
-                .accessibilityIdentifier("gmail.manage.findSenderField")
-
-            if !searchQuery.isEmpty {
-                Button {
-                    searchQuery = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(DesignTokens.Typography.subheadline)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .frame(minWidth: 44, minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Clear search")
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .frame(minHeight: 48)
-        // Multi-control container (TextField + Clear Button): keep glass non-interactive so it never steals touches (Rule 70).
-        .readerPodGlassCapsule(interactive: false)
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.top, DesignTokens.Spacing.sm)
-        .padding(.bottom, DesignTokens.Spacing.md)
     }
 
     // MARK: - Disconnected State

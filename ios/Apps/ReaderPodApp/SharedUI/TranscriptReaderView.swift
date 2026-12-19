@@ -413,10 +413,9 @@ public struct TranscriptReaderView: View {
         } message: { alert in
             Text(alert.message)
         }
-        .confirmationDialog(
+        .alert(
             "Delete item?",
-            isPresented: $isConfirmingDelete,
-            titleVisibility: .visible
+            isPresented: $isConfirmingDelete
         ) {
             Button("Delete", role: .destructive) {
                 store.deleteItem(liveItem.id)

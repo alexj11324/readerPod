@@ -269,18 +269,30 @@ struct QueueSaveLinkForm: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("", text: $input)
-                        .foregroundStyle(Color(uiColor: .label))
-                        .keyboardType(.URL)
-                        .textContentType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .accessibilityLabel("Web address")
-                        .accessibilityIdentifier("queue.saveLink.url")
-                        .focused($isEditing)
-                        .submitLabel(.done)
-                        .onSubmit(save)
-                        .onChange(of: input) { _, _ in invalid = false }
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        TextField("", text: $input)
+                            .foregroundStyle(Color(uiColor: .label))
+                            .keyboardType(.URL)
+                            .textContentType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .accessibilityLabel("Web address")
+                            .accessibilityIdentifier("queue.saveLink.url")
+                            .focused($isEditing)
+                            .submitLabel(.done)
+                            .onSubmit(save)
+                            .onChange(of: input) { _, _ in invalid = false }
+
+                        PasteButton(payloadType: URL.self) { urls in
+                            if let pasted = urls.first {
+                                input = pasted.absoluteString
+                                invalid = false
+                            }
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonBorderShape(.capsule)
+                        .accessibilityIdentifier("queue.saveLink.paste")
+                    }
                 } header: {
                     Text("Web address")
                         .font(.headline)

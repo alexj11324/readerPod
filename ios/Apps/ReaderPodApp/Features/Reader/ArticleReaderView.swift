@@ -56,6 +56,7 @@ public struct ArticleReaderView: View {
     @State private var cachedAuthorAvatarURL: URL? = nil
     @State private var openTracker = ReaderOpenTelemetryTracker()
     @State var imagePrefetchCoordinator = ImagePrefetchCoordinator()
+    @Namespace private var mediaZoomNamespace
 
     public init(
         item: LibraryItemViewModel,
@@ -759,14 +760,23 @@ public struct ArticleReaderView: View {
                     SafariFallbackView(url: url).ignoresSafeArea()
                 }
             }
-            .fullScreenCover(item: $activeFullScreenMedia) { ReaderFullScreenMediaView(media: $0) }
+            .environment(\.readerMediaZoomNamespace, mediaZoomNamespace)
+            .fullScreenCover(item: $activeFullScreenMedia) { media in
+                switch media {
+                case .image(let imageURL, let refererURL):
+                    FullScreenImageViewer(url: imageURL, refererURL: refererURL, enableCustomSwipeToDismiss: false)
+                        .navigationTransition(.zoom(sourceID: "reader-img-\(imageURL.absoluteString)", in: mediaZoomNamespace))
+                case .video:
+                    ReaderFullScreenMediaView(media: media)
+                }
+            }
         }
         .environment(\.colorScheme, effectiveThemeColorScheme)
         .preferredColorScheme(theme.preferredColorScheme)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
-        .confirmationDialog("Delete article?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+        .alert("Delete article?", isPresented: $isConfirmingDelete) {
             Button("Delete Article", role: .destructive) { deleteCurrentArticle() }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This permanently removes the article from your library.") }

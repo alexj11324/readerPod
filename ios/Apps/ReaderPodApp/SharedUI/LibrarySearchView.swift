@@ -183,6 +183,11 @@ public struct LibrarySearchView: View {
             }
         }
         .searchable(text: $store.searchQuery, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search your library")
+        .searchScopes($searchScope) {
+            ForEach(SearchScope.allCases) { scope in
+                Text(scope.localizedLabel).tag(scope)
+            }
+        }
         .navigationDestination(item: $activeReaderItem) { item in
             if item.isTranscriptItem {
                 TranscriptReaderView(item: item, store: store)
@@ -620,16 +625,6 @@ public struct LibrarySearchView: View {
 
     private var searchResultsContent: some View {
         VStack(spacing: 0) {
-            Picker("Search Scope", selection: $searchScope) {
-                ForEach(SearchScope.allCases) { scope in
-                    Text(scope.localizedLabel).tag(scope)
-                }
-            }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-
             if scopedResults.isEmpty && store.isLoadingEmptyLibrary {
                 LibrarySearchLoadingResults { SearchResultRowView(item: $0, query: "") }
             } else if scopedResults.isEmpty {

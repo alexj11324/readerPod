@@ -961,17 +961,18 @@ struct APIAndCLISettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.authDidChange"))) { _ in
             Task { await loadTokens() }
         }
-        .confirmationDialog(
-            "Revoke \"\(pendingRevokeToken?.name ?? String(localized: "API Token"))\"?",
-            isPresented: Binding(get: { pendingRevokeToken != nil }, set: { if !$0 { pendingRevokeToken = nil } }),
-            titleVisibility: .visible,
-            presenting: pendingRevokeToken
-        ) { token in
-            Button("Revoke", role: .destructive) { pendingRevokeToken = nil; revokeToken(token) }
-            Button("Cancel", role: .cancel) { pendingRevokeToken = nil }
-        } message: { _ in
-            Text("Any script, integration, or agent using this token will immediately lose access to your ReaderPod account.")
-        }
+        .background(
+            Color.clear.alert(
+                "Revoke \"\(pendingRevokeToken?.name ?? String(localized: "API Token"))\"?",
+                isPresented: Binding(get: { pendingRevokeToken != nil }, set: { if !$0 { pendingRevokeToken = nil } }),
+                presenting: pendingRevokeToken
+            ) { token in
+                Button("Revoke", role: .destructive) { pendingRevokeToken = nil; revokeToken(token) }
+                Button("Cancel", role: .cancel) { pendingRevokeToken = nil }
+            } message: { _ in
+                Text("Any script, integration, or agent using this token will immediately lose access to your ReaderPod account.")
+            }
+        )
         .alert(alertTitle, isPresented: isShowingAlert) {
             if alertRequiresSignIn {
                 Button("Sign In") {

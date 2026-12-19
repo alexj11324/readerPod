@@ -355,8 +355,13 @@ struct DirectVideoPlayerSheet: View {
     var body: some View {
         ZStack {
             if let player {
+                #if canImport(UIKit)
+                NativeAVPlayerViewController(player: player, allowsPictureInPicture: true)
+                    .ignoresSafeArea(edges: .bottom)
+                #else
                 VideoPlayer(player: player)
                     .ignoresSafeArea(edges: .bottom)
+                #endif
             } else {
                 ProgressView()
                     .tint(.white)
@@ -461,18 +466,11 @@ struct EmbeddedVideoPlayerSheet: View {
             }
 
             if let loadErrorMessage {
-                VStack(spacing: 16) {
-                    Image(systemName: "video.slash")
-                        .font(.largeTitle)
-                        .foregroundStyle(.white.opacity(0.75))
-                    Text("Unable to load embedded video")
-                        .font(.headline)
-                        .foregroundStyle(.white)
+                ContentUnavailableView {
+                    Label("Unable to load embedded video", systemImage: "video.slash")
+                } description: {
                     Text(loadErrorMessage)
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.7))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
+                } actions: {
                     HStack(spacing: 12) {
                         Button {
                             self.loadErrorMessage = nil
@@ -490,9 +488,8 @@ struct EmbeddedVideoPlayerSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("reader.videoPlayer.retry")
 
-                        let targetURL = canonicalURL ?? embedURL
                         Button {
-                            openInSafari(targetURL)
+                            openInSafari(canonicalURL ?? embedURL)
                         } label: {
                             Label("Open in Safari", systemImage: "safari")
                                 .font(.subheadline.weight(.semibold))
@@ -504,7 +501,6 @@ struct EmbeddedVideoPlayerSheet: View {
                         .buttonStyle(.readerPodGlassCapsule)
                     }
                 }
-                .padding(24)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)

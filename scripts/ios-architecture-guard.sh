@@ -2039,8 +2039,25 @@ while IFS= read -r hit; do
   violations=$((violations + 1))
 done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
 
+# Rule 71: NO_MISANCHORED_CONFIRMATION_DIALOG — on iOS 26+, `.confirmationDialog` on an outer container renders as a floating mis-anchored Liquid Glass popover.
+# Binary destructive/account confirmations MUST use centered native `.alert(...)`; genuine multi-option button-anchored menus must carry `// confirmation-dialog-anchored-menu:`.
+while IFS= read -r hit; do
+  [[ -z "$hit" ]] && continue
+  file_path="${hit%%:*}"
+  rest="${hit#*:}"
+  line_num="${rest%%:*}"
+  prev_line=""
+  if [[ "$line_num" -gt 1 ]]; then
+    prev_line="$(sed -n "$((line_num - 1))p" "$file_path" || true)"
+  fi
+  if [[ "$hit" != *"confirmation-dialog-anchored-menu:"* && "$prev_line" != *"confirmation-dialog-anchored-menu:"* ]]; then
+    echo "::error file=${file_path},line=${line_num}::[NO_MISANCHORED_CONFIRMATION_DIALOG] Use centered native .alert(...) for binary confirmations on iOS 26+ (or annotate button-anchored multi-choice menus with '// confirmation-dialog-anchored-menu:')."
+    violations=$((violations + 1))
+  fi
+done < <(grep -rnE '\.confirmationDialog\(' "${ALL_IOS_DIRS[@]}" || true)
+
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (70 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (71 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

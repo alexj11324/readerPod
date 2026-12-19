@@ -161,8 +161,8 @@ public struct AppearanceSheetView: View {
 
                         Divider().padding(.leading, 16)
 
-                        // Text Size Row
-                        HStack {
+                        // Text Size Row (native SwiftUI Stepper)
+                        Stepper(value: $settings.fontSize, in: 14...28, step: 1) {
                             HStack(spacing: 6) {
                                 Text("Text Size")
                                     .font(.body)
@@ -171,31 +171,14 @@ public struct AppearanceSheetView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.fontSize > 14,
-                                canIncrease: settings.fontSize < 28,
-                                decreaseLabel: "Decrease text size",
-                                increaseLabel: "Increase text size",
-                                onDecrease: { settings.fontSize = max(14, settings.fontSize - 1) },
-                                onIncrease: { settings.fontSize = min(28, settings.fontSize + 1) },
-                                leftContent: {
-                                    Text(verbatim: "A")
-                                        .font(.system(size: 13, weight: .medium))
-                                },
-                                rightContent: {
-                                    Text(verbatim: "A")
-                                        .font(.system(size: 18, weight: .semibold))
-                                }
-                            )
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
 
                         Divider().padding(.leading, 16)
 
-                        // Line Spacing Row
-                        HStack {
+                        // Line Spacing Row (native SwiftUI Stepper)
+                        Stepper(value: $settings.lineSpacing, in: 2...16, step: 1) {
                             HStack(spacing: 6) {
                                 Text("Line Spacing")
                                     .font(.body)
@@ -204,31 +187,14 @@ public struct AppearanceSheetView: View {
                                     .font(.caption.monospacedDigit())
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.lineSpacing > 2,
-                                canIncrease: settings.lineSpacing < 16,
-                                decreaseLabel: "Decrease line spacing",
-                                increaseLabel: "Increase line spacing",
-                                onDecrease: { settings.lineSpacing = max(2, settings.lineSpacing - 1) },
-                                onIncrease: { settings.lineSpacing = min(16, settings.lineSpacing + 1) },
-                                leftContent: {
-                                    Image(systemName: "minus")
-                                        .font(.system(size: 14, weight: .medium))
-                                },
-                                rightContent: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 14, weight: .medium))
-                                }
-                            )
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
 
                         Divider().padding(.leading, 16)
 
-                        // Margins Row
-                        HStack {
+                        // Margins Row (native SwiftUI Stepper)
+                        Stepper {
                             HStack(spacing: 6) {
                                 Text("Margins")
                                     .font(.body)
@@ -237,35 +203,18 @@ public struct AppearanceSheetView: View {
                                     .font(.caption)
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
-                            pairedCapsuleStepper(
-                                canDecrease: settings.marginWidth != .compact,
-                                canIncrease: settings.marginWidth != .wide,
-                                decreaseLabel: "Narrower margins",
-                                increaseLabel: "Wider margins",
-                                onDecrease: {
-                                    if settings.marginWidth == .wide {
-                                        settings.marginWidth = .standard
-                                    } else if settings.marginWidth == .standard {
-                                        settings.marginWidth = .compact
-                                    }
-                                },
-                                onIncrease: {
-                                    if settings.marginWidth == .compact {
-                                        settings.marginWidth = .standard
-                                    } else if settings.marginWidth == .standard {
-                                        settings.marginWidth = .wide
-                                    }
-                                },
-                                leftContent: {
-                                    Image(systemName: "minus")
-                                        .font(.system(size: 14, weight: .medium))
-                                },
-                                rightContent: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 14, weight: .medium))
-                                }
-                            )
+                        } onIncrement: {
+                            if settings.marginWidth == .compact {
+                                settings.marginWidth = .standard
+                            } else if settings.marginWidth == .standard {
+                                settings.marginWidth = .wide
+                            }
+                        } onDecrement: {
+                            if settings.marginWidth == .wide {
+                                settings.marginWidth = .standard
+                            } else if settings.marginWidth == .standard {
+                                settings.marginWidth = .compact
+                            }
                         }
                         .padding(.horizontal, 16)
                         .frame(minHeight: 52)
@@ -435,44 +384,6 @@ public struct AppearanceSheetView: View {
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "\(theme.label) theme"))
         .accessibilityAddTraits(isSelected ? [.isSelected] : [])
-    }
-
-    private func pairedCapsuleStepper<Left: View, Right: View>(
-        canDecrease: Bool,
-        canIncrease: Bool,
-        decreaseLabel: LocalizedStringKey,
-        increaseLabel: LocalizedStringKey,
-        onDecrease: @escaping () -> Void,
-        onIncrease: @escaping () -> Void,
-        @ViewBuilder leftContent: () -> Left,
-        @ViewBuilder rightContent: () -> Right
-    ) -> some View {
-        HStack(spacing: 0) {
-            Button(action: onDecrease) {
-                leftContent()
-                    .foregroundStyle(canDecrease ? .primary : .tertiary)
-                    .frame(minWidth: 48, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canDecrease)
-            .accessibilityLabel(decreaseLabel)
-
-            Rectangle()
-                .fill(Color.primary.opacity(0.14))
-                .frame(width: 0.75, height: 18)
-
-            Button(action: onIncrease) {
-                rightContent()
-                    .foregroundStyle(canIncrease ? .primary : .tertiary)
-                    .frame(minWidth: 48, minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!canIncrease)
-            .accessibilityLabel(increaseLabel)
-        }
-        .background(pillSurface, in: Capsule())
     }
 }
 

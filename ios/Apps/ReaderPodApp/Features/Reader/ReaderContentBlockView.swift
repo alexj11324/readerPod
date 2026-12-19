@@ -1078,8 +1078,8 @@ struct ReaderJumpToPlayingButton: View {
 }
 
 /// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).
-/// Auto-plays muted in a seamless loop when scrolled into view, pauses on disappear,
-/// and provides a floating bottom-right Mute/Unmute toggle (default muted).
+/// Uses Apple's gapless `AVQueuePlayer` + `AVPlayerLooper` on `AVPlayerLayer` (zero overlapping
+/// transport chrome), auto-plays muted while visible, and expands into native `AVPlayerViewController` on tap.
 struct InlineVideoBlockView: View {
     let videoURL: URL
     let posterURL: URL?
@@ -1087,45 +1087,59 @@ struct InlineVideoBlockView: View {
     let surfaceColor: Color
     var height: CGFloat = 220
 
-    @State private var player: AVPlayer?
+    @State private var queuePlayer: AVQueuePlayer?
+    @State private var playerLooper: AVPlayerLooper?
     @State private var isMuted: Bool = true
-    @State private var loopTask: Task<Void, Never>?
+    @State private var isShowingFullScreen: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            if let player {
-                VideoPlayer(player: player)
-                    .frame(height: height)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            } else if let posterURL {
-                FixedAspectImage(
-                    url: posterURL,
-                    refererURL: refererURL ?? ImageRefererPolicy.originReferer(forArticleURL: videoURL),
-                    height: height,
-                    cornerRadius: 12,
-                    contentMode: .fill,
-                    placeholder: {
-                        ZStack {
+            Group {
+                if let queuePlayer {
+                    #if canImport(UIKit)
+                    NativePlayerLayerView(player: queuePlayer, videoGravity: .resizeAspectFill)
+                        .frame(height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    #else
+                    VideoPlayer(player: queuePlayer)
+                        .frame(height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    #endif
+                } else if let posterURL {
+                    FixedAspectImage(
+                        url: posterURL,
+                        refererURL: refererURL ?? ImageRefererPolicy.originReferer(forArticleURL: videoURL),
+                        height: height,
+                        cornerRadius: 12,
+                        contentMode: .fill,
+                        placeholder: {
+                            ZStack {
+                                surfaceColor
+                                ProgressView()
+                            }
+                        },
+                        failure: {
                             surfaceColor
-                            ProgressView()
                         }
-                    },
-                    failure: {
-                        surfaceColor
-                    }
-                )
-            } else {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(surfaceColor)
-                    .frame(height: height)
+                    )
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(surfaceColor)
+                        .frame(height: height)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {
+                queuePlayer?.pause()
+                isShowingFullScreen = true
             }
 
             Button {
                 isMuted.toggle()
-                player?.isMuted = isMuted
+                queuePlayer?.isMuted = isMuted
             } label: {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.caption.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(width: 32, height: 32)
                     .background(Color.black.opacity(0.62), in: Circle())
@@ -1137,40 +1151,31 @@ struct InlineVideoBlockView: View {
             .padding(4)
             .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
         }
+        .fullScreenCover(isPresented: $isShowingFullScreen, onDismiss: {
+            queuePlayer?.play()
+        }) {
+            DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL)
+        }
         .onAppear {
             startAutoPlayIfNeeded()
         }
         .onDisappear {
-            player?.pause()
-            loopTask?.cancel()
-            loopTask = nil
+            queuePlayer?.pause()
         }
     }
 
     private func startAutoPlayIfNeeded() {
-        let activePlayer: AVPlayer
-        if let existing = player {
-            activePlayer = existing
-        } else {
-            let item = AVPlayerItem(url: videoURL)
-            let created = AVPlayer(playerItem: item)
-            created.isMuted = isMuted
-            created.actionAtItemEnd = .none
-            player = created
-            activePlayer = created
+        if let existing = queuePlayer {
+            existing.isMuted = isMuted
+            existing.play()
+            return
         }
-        activePlayer.isMuted = isMuted
-        activePlayer.play()
-
-        loopTask?.cancel()
-        if let item = activePlayer.currentItem {
-            loopTask = Task { @MainActor in
-                for await _ in NotificationCenter.default.notifications(named: .AVPlayerItemDidPlayToEndTime, object: item) {
-                    guard !Task.isCancelled else { break }
-                    await activePlayer.seek(to: .zero)
-                    activePlayer.play()
-                }
-            }
-        }
+        let templateItem = AVPlayerItem(url: videoURL)
+        let player = AVQueuePlayer()
+        player.isMuted = isMuted
+        let looper = AVPlayerLooper(player: player, templateItem: templateItem)
+        queuePlayer = player
+        playerLooper = looper
+        player.play()
     }
 }

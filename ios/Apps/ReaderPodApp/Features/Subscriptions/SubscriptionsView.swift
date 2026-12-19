@@ -275,13 +275,12 @@ public struct SubscriptionsView: View {
         .modifier(ConditionalSearchableModifier(isEnabled: store.hasProAccess && hasAnyFollowingSources, text: $searchText, prompt: "Search Following"))
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
-        .confirmationDialog(
+        .alert(
             "Unfollow \(pendingUnfollowSubscription?.title ?? String(localized: "Source"))?",
             isPresented: Binding(
                 get: { pendingUnfollowSubscription != nil },
                 set: { if !$0 { pendingUnfollowSubscription = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("Unfollow", role: .destructive) {
                 if let sub = pendingUnfollowSubscription {

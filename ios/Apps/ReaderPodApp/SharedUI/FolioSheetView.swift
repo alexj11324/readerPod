@@ -234,10 +234,9 @@ public struct FolioSheetView: View {
         .onDisappear {
             cancelActiveSend()
         }
-        .confirmationDialog(
+        .alert(
             "Clear conversation?",
-            isPresented: $isConfirmingClearConversation,
-            titleVisibility: .visible
+            isPresented: $isConfirmingClearConversation
         ) {
             Button("Clear Conversation", role: .destructive) {
                 cancelActiveSend()

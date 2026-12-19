@@ -40,6 +40,10 @@ public struct ProfileSheetView: View {
     @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
     @State private var isAnalyticsEnabled: Bool = LiveServicesManager.isTelemetryEnabled
+    @State private var isConfirmingSignOut: Bool = false
+    @State private var isSigningOut: Bool = false
+
+    private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
 
     private var defaultPaywallTier: ProPaywallView.PaywallTier {
         store.paidSubscriptionTier == .plus ? .pro : (store.paywallPreferredTier == .plus ? .plus : .pro)
@@ -228,34 +232,49 @@ public struct ProfileSheetView: View {
                         }
                     }
                 } footer: {
-                    VStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
-                        HStack(spacing: DesignTokens.Spacing.md) {
-                            if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
-                                Link("Privacy Policy", destination: privacyURL)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                            Text(verbatim: "·")
-                                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            if let termsURL = URL(string: "https://getreaderpod.app/terms") {
-                                Link("Terms of Service", destination: termsURL)
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
-                            }
-                        }
-                        .font(DesignTokens.Typography.footnote)
-
-                        Text(verbatim: appVersionLabel)
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    if !isSignedIn {
+                        settingsLegalFooter
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, DesignTokens.Spacing.md)
+                }
+
+                // Section 6: Sign Out (standard iOS Settings bottom placement)
+                if isSignedIn {
+                    Section {
+                        Button(role: .destructive) {
+                            isConfirmingSignOut = true
+                        } label: {
+                            SettingsActionRow(
+                                icon: "rectangle.portrait.and.arrow.right",
+                                title: isSigningOut ? "Signing Out…" : "Sign Out",
+                                isLoading: isSigningOut,
+                                isDestructive: true
+                            )
+                        }
+                        .disabled(isSigningOut)
+                        .accessibilityIdentifier("settings.signOut")
+                    } footer: {
+                        settingsLegalFooter
+                    }
                 }
             }
             .listStyle(.insetGrouped)
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(isSigningOut)
+            .alert("Sign Out?", isPresented: $isConfirmingSignOut) {
+                Button("Sign Out", role: .destructive) {
+                    guard !isSigningOut else { return }
+                    isSigningOut = true
+                    Task { @MainActor in
+                        defer { isSigningOut = false }
+                        await store.signOut()
+                        dismiss()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("You can sign back in anytime to access your library and highlights.")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -302,6 +321,32 @@ public struct ProfileSheetView: View {
                 }
             }
         }
+    }
+
+    private var settingsLegalFooter: some View {
+        VStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                    Link("Privacy Policy", destination: privacyURL)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                Text(verbatim: "·")
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                    Link("Terms of Service", destination: termsURL)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+            }
+            .font(DesignTokens.Typography.footnote)
+
+            Text(verbatim: appVersionLabel)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, DesignTokens.Spacing.md)
     }
 
     private var appVersionLabel: String {
@@ -539,26 +584,11 @@ struct AccountSettingsView: View {
         }
     }
 
-    private enum AccountConfirmation: String, Identifiable {
-        case signOut
-        case deleteAccount
-
-        var id: String { rawValue }
-        var title: String {
-            self == .signOut ? String(localized: "Sign Out?") : String(localized: "Delete Account?")
+    private var deleteAccountAlertMessage: String {
+        if isSignedInWithApple {
+            return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.")
         }
-        func message(isSignedInWithApple: Bool) -> String {
-            switch self {
-            case .signOut:
-                String(localized: "You can sign back in anytime to access your library and highlights.")
-            case .deleteAccount:
-                if isSignedInWithApple {
-                    String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.")
-                } else {
-                    String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.")
-                }
-            }
-        }
+        return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.")
     }
 
     private enum AuthProvider {
@@ -583,17 +613,12 @@ struct AccountSettingsView: View {
     @State private var isSendingEmailCode: Bool = false
     @State private var isVerifyingEmailCode: Bool = false
     @State private var isDeletingAccount: Bool = false
-    @State private var isSigningOut: Bool = false
     @State private var isPresentingExportSheet: Bool = false
     @State private var activeInfoAlert: AccountInfoAlert? = nil
-    @State private var activeConfirmation: AccountConfirmation? = nil
+    @State private var isConfirmingDeleteAccount: Bool = false
 
     private var isPresentingInfoAlert: Binding<Bool> {
         Binding(get: { activeInfoAlert != nil }, set: { if !$0 { activeInfoAlert = nil } })
-    }
-
-    private var isPresentingConfirmation: Binding<Bool> {
-        Binding(get: { activeConfirmation != nil }, set: { if !$0 { activeConfirmation = nil } })
     }
 
     private var isSignedIn: Bool { store.isAuthenticated && LiveServicesManager.isSignedIn }
@@ -709,22 +734,8 @@ struct AccountSettingsView: View {
 
             if isSignedIn {
                 Section {
-                    Button {
-                        activeConfirmation = .signOut
-                    } label: {
-                        SettingsActionRow(
-                            icon: "rectangle.portrait.and.arrow.right",
-                            title: isSigningOut ? "Signing Out…" : "Sign Out",
-                            isLoading: isSigningOut,
-                            isDestructive: false
-                        )
-                    }
-                    .disabled(isSigningOut || isDeletingAccount)
-                }
-
-                Section {
                     Button(role: .destructive) {
-                        activeConfirmation = .deleteAccount
+                        isConfirmingDeleteAccount = true
                     } label: {
                         SettingsActionRow(
                             icon: "trash",
@@ -733,7 +744,7 @@ struct AccountSettingsView: View {
                             isDestructive: true
                         )
                     }
-                    .disabled(isDeletingAccount || isSigningOut)
+                    .disabled(isDeletingAccount)
                 } footer: {
                     Text(deleteAccountFooterText)
                 }
@@ -752,36 +763,20 @@ struct AccountSettingsView: View {
         .listStyle(.insetGrouped)
         .navigationTitle("Account")
         .navigationBarTitleDisplayMode(.inline)
-        .interactiveDismissDisabled(isDeletingAccount || isSigningOut || isSendingEmailCode || isVerifyingEmailCode)
+        .interactiveDismissDisabled(isDeletingAccount || isSendingEmailCode || isVerifyingEmailCode)
         .sheet(isPresented: $isPresentingExportSheet) {
             PersonalDataExportSheet(store: store)
         }
-        .confirmationDialog(
-            activeConfirmation?.title ?? "",
-            isPresented: isPresentingConfirmation,
-            titleVisibility: .visible,
-            presenting: activeConfirmation
-        ) { confirmation in
-            switch confirmation {
-            case .signOut:
-                Button("Sign Out") {
-                    guard !isSigningOut else { return }
-                    isSigningOut = true
-                    Task { @MainActor in
-                        defer { isSigningOut = false }
-                        await store.signOut()
-                        onAccountClosed()
-                    }
-                }
-            case .deleteAccount:
+        .background(
+            Color.clear.alert("Delete Account?", isPresented: $isConfirmingDeleteAccount) {
                 Button("Delete Account", role: .destructive) {
                     deleteAccount()
                 }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text(deleteAccountAlertMessage)
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { confirmation in
-            Text(confirmation.message(isSignedInWithApple: isSignedInWithApple))
-        }
+        )
         .alert(
             activeInfoAlert?.title ?? "",
             isPresented: isPresentingInfoAlert,

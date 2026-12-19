@@ -990,7 +990,6 @@ private struct ShareTagPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draftTags: [String] = []
     @State private var query: String = ""
-    @FocusState private var isSearchFocused: Bool
 
     private var normalizedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1012,55 +1011,24 @@ private struct ShareTagPickerSheet: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
-                // Clean search & create bar (Oura / Savee style)
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.secondary)
-
-                    TextField("Search or create a tag", text: $query)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .focused($isSearchFocused)
-                        .onSubmit { addFromQuery() }
-
-                    if !query.isEmpty {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if canCreateNewTag {
                         Button {
-                            query = ""
+                            addFromQuery()
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 16))
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 32, minHeight: 32)
+                            Label("Create \"\(normalizedQuery)\"", systemImage: "plus")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color(uiColor: .systemBackground))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color.primary, in: Capsule())
+                                .contentShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("Clear search")
                     }
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 44)
-                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .padding(.horizontal, 16)
 
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        if canCreateNewTag {
-                            Button {
-                                addFromQuery()
-                            } label: {
-                                Label("Create \"\(normalizedQuery)\"", systemImage: "plus")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(Color(uiColor: .systemBackground))
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(Color.primary, in: Capsule())
-                                    .contentShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-
-                        if !allVisibleTags.isEmpty {
+                    if !allVisibleTags.isEmpty {
                             Group {
                                 if normalizedQuery.isEmpty {
                                     Text("All Tags")
@@ -1112,33 +1080,36 @@ private struct ShareTagPickerSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
-                    .padding(.bottom, 16)
+                    .padding(.vertical, 12)
                 }
-            }
-            .padding(.top, 8)
-            .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
-            .navigationTitle("Add Tags")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") {
-                        addFromQuery()
-                        selectedTags = draftTags
-                        onCommit()
-                        dismiss()
+                .background(Color(uiColor: .systemGroupedBackground).ignoresSafeArea())
+                .navigationTitle("Add Tags")
+                .navigationBarTitleDisplayMode(.inline)
+                .searchable(
+                    text: $query,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: "Search or create a tag"
+                )
+                .onSubmit(of: .search) { addFromQuery() }
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Cancel") { dismiss() }
                     }
-                    .fontWeight(.semibold)
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") {
+                            addFromQuery()
+                            selectedTags = draftTags
+                            onCommit()
+                            dismiss()
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+                .onAppear {
+                    draftTags = selectedTags
                 }
             }
-            .onAppear {
-                draftTags = selectedTags
-                isSearchFocused = true
-            }
-        }
-        .interactiveDismissDisabled(hasUnsavedChanges)
+            .interactiveDismissDisabled(hasUnsavedChanges)
     }
 
     private func addFromQuery() {
@@ -1170,26 +1141,16 @@ private struct ShareNoteEditorSheet: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                TextEditor(text: $draft)
+                TextField("Why are you saving this?", text: $draft, axis: .vertical)
                     .font(.body)
-                    .scrollContentBackground(.hidden)
+                    .lineLimit(5...12)
                     .focused($isFocused)
-                    .padding(12)
-                    .frame(minHeight: 140)
+                    .padding(14)
+                    .frame(minHeight: 140, alignment: .topLeading)
                     .background(
                         Color(uiColor: .secondarySystemGroupedBackground),
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                     )
-                    .overlay(alignment: .topLeading) {
-                        if draft.isEmpty {
-                            Text("Why are you saving this?")
-                                .font(.body)
-                                .foregroundStyle(.tertiary)
-                                .padding(.horizontal, 17)
-                                .padding(.vertical, 20)
-                                .allowsHitTesting(false)
-                        }
-                    }
 
                 if !draft.isEmpty {
                     HStack {
