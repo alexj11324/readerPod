@@ -369,7 +369,7 @@ public struct QueueListView: View {
                             } label: {
                                 Label(
                                     isRead ? "Unread" : "Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             .tint(.blue)
@@ -388,7 +388,7 @@ public struct QueueListView: View {
                             } label: {
                                 Label(
                                     isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             Button {

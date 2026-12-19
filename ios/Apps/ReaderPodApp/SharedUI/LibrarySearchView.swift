@@ -297,7 +297,7 @@ public struct LibrarySearchView: View {
                         && !store.hasAnnotations(for: item.id)
                 }.count
                 SearchHomeShortcutCard(
-                    title: "Highlights", asset: "highlights", systemImage: "quote.opening", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount,
+                    title: "Highlights", asset: "highlights", systemImage: "highlighter", iconColor: Color(red: 0.91, green: 0.56, blue: 0.22), count: store.annotations.count + noteOnlyCount,
                     usesPhoneSearchHome: usesPhoneSearchHome, cardBackground: cardBackground,
                     cardOutline: cardOutline, cardShadowColor: cardShadowColor
                 )
@@ -567,7 +567,7 @@ private struct LibraryItemActionsModifier: ViewModifier {
             .contextMenu {
                 if item.state != .queue {
                     Button { store.moveItem(item.id, to: .queue) } label: {
-                        Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                        Label("Move to Queue", systemImage: "bookmark")
                     }
                 }
                 if item.state != .archive {
@@ -576,7 +576,7 @@ private struct LibraryItemActionsModifier: ViewModifier {
                     }
                 }
                 Button { store.setReadStatus(itemID: item.id, isRead: !isRead) } label: {
-                    Label(isRead ? "Mark as Unread" : "Mark as Read", systemImage: isRead ? "envelope.badge" : "checkmark.circle")
+                    Label(isRead ? "Mark as Unread" : "Mark as Read", systemImage: isRead ? "circle.inset.filled" : "checkmark.circle")
                 }
                 Button { store.toggleFavorite(item.id) } label: {
                     Label(item.isFavorite ? "Unfavorite" : "Favorite", systemImage: item.isFavorite ? "star.slash" : "star")
@@ -589,12 +589,12 @@ private struct LibraryItemActionsModifier: ViewModifier {
             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                 if item.state != .queue {
                     Button { store.moveItem(item.id, to: .queue) } label: {
-                        Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                        Label("Queue", systemImage: "bookmark")
                     }
                     .tint(.blue)
                 } else {
                     Button { store.setReadStatus(itemID: item.id, isRead: !isRead) } label: {
-                        Label(isRead ? "Unread" : "Read", systemImage: isRead ? "envelope.badge" : "checkmark.circle")
+                        Label(isRead ? "Unread" : "Read", systemImage: isRead ? "circle.inset.filled" : "checkmark.circle")
                     }
                     .tint(.blue)
                 }

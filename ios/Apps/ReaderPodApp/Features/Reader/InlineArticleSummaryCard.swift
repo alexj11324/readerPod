@@ -56,7 +56,7 @@ struct InlineArticleSummaryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
-                Image(systemName: "text.alignleft")
+                Image(systemName: "list.bullet.rectangle.portrait")
                     .font(.footnote.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)

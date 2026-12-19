@@ -85,7 +85,7 @@ public struct iPadRootSplitView: View {
                             store.openSubscriptionPaywall(preferredTier: .pro)
                         }
                     } label: {
-                        Label(subscriptionButtonTitle, systemImage: "bubble.left")
+                        Label(subscriptionButtonTitle, systemImage: "creditcard")
                         .labelStyle(.titleAndIcon)
                     }
                     .font(.footnote)

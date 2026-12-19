@@ -304,7 +304,7 @@ public enum TextKit2SelectionMenuBuilder {
             customActions.append(
                 UIAction(
                     title: "Play from here",
-                    image: UIImage(systemName: "play.fill")
+                    image: UIImage(systemName: "speaker.wave.2")
                 ) { _ in
                     onListen()
                 }

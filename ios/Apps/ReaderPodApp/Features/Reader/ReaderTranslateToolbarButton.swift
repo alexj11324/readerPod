@@ -175,6 +175,7 @@ public enum ReaderTranslationPolicy {
 ///
 /// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
 public struct ReaderTranslateToolbarButton: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let articleLanguage: ArticleLanguageCode
     public let isTranslating: Bool
     public let isTranslated: Bool
@@ -235,7 +236,7 @@ public struct ReaderTranslateToolbarButton: View {
                     if isAutoTranslateActiveForArticle {
                         Label("Stop Auto-Showing \(langName) Translations", systemImage: "xmark.circle")
                     } else {
-                        Label("Always Show \(langName) Translations", systemImage: "wand.and.stars")
+                        Label("Always Show \(langName) Translations", systemImage: "translate")
                     }
                 }
 
@@ -270,15 +271,10 @@ public struct ReaderTranslateToolbarButton: View {
                 }
             } label: {
                 let activeTint: Color = isOverDarkMasthead ? .white : Color(uiColor: .systemBlue)
-                if isTranslating {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(activeTint)
-                } else {
-                    Image(systemName: "translate")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isTranslated ? activeTint : .primary)
-                }
+                Image(systemName: "translate")
+                    .font(.subheadline.weight(isTranslating ? .semibold : .medium))
+                    .foregroundStyle((isTranslating || isTranslated) ? activeTint : .primary)
+                    .symbolEffect(.pulse, options: .repeating, isActive: isTranslating && !reduceMotion)
             } primaryAction: {
                 onToggleTranslate()
             }
