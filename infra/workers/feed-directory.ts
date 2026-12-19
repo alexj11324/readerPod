@@ -4,8 +4,13 @@
  *
  * Single Source of Truth (SSOT):
  * - Imports `shared/feed-directory-v1.json` directly (exact parity with bundled iOS fallback).
- * - Free-only: zero paid APIs, zero LLM calls, zero Firecrawl calls.
- * - Multi-language BCP-47 filtering (`langs=zh-Hans,en` or `all`), category filtering, and search.
+ * - Free-only, objective & open-licensed sources: zero paid APIs, zero LLM calls, zero fabricated counts.
+ * - Live Apple Podcasts Top Charts (`rss.applemarketingtools.com` + `itunes.apple.com/lookup`, 6h R2 cache)
+ *   for genuine per-language podcast discovery, with graceful fallback to bundled podcasts on error.
+ * - Live RSSHub popular routes catalog from `RssHubContainer` (`/api/category/popular`, 24h R2 cache)
+ *   when RSSHub transport is configured.
+ * - Multi-language BCP-47 filtering (`langs=zh-Hans,en` or `all`) with fair round-robin interleaving,
+ *   canonical category aliasing (`popular` + legacy `trending` alias), and search.
  * - `POST /v1/feeds/resolve` auto-classifies `rsshub://`, `http(s)://` / domain, or keyword queries,
  *   returning native `<link rel="alternate">` feeds, R2-cached RSSHub Radar routes, protocol routes,
  *   and SSOT directory matches without waking `RssHubContainer` unnecessarily.
@@ -21,6 +26,7 @@ import {
 } from "./author-rsshub";
 import { discoverAlternateFeedUrlsFromHtml, resolveSafeRequestId } from "./feed-fetch";
 import { isSafePublicHttpUrl, parseCanonicalFeed, stripHtmlToPlainText } from "./feed-parser";
+import { fetchFromRssHubContainer } from "./rsshub-container";
 import {
   isRssHubUrl,
   matchProtocolRssHubRoutes,
@@ -30,8 +36,63 @@ import {
 } from "./rsshub-route";
 
 export const FEED_DIRECTORY_CONTRACT_VERSION = 1 as const;
+export const APPLE_PODCASTS_CACHE_KEY_PREFIX = "feeds/apple-podcasts-top/v1/";
+export const APPLE_PODCASTS_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+export const RSSHUB_POPULAR_ROUTES_CACHE_R2_KEY = "feeds/rsshub-routes-popular/v1.json";
+export const RSSHUB_POPULAR_ROUTES_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const PREFERRED_DIRECTORY_CATEGORIES: readonly string[] = [
+  "popular",
+  "writers",
+  "ai-tech",
+  "engineering",
+  "science",
+  "finance",
+  "design",
+  "news",
+  "culture",
+  "podcasts",
+  "channels-video",
+];
+
+export const LANGUAGE_TO_APPLE_STOREFRONT: Readonly<Record<string, string>> = {
+  "zh-Hans": "cn",
+  "zh-Hant": "tw",
+  ja: "jp",
+  ko: "kr",
+  en: "us",
+  fr: "fr",
+  de: "de",
+  es: "es",
+  pt: "br",
+  ru: "ru",
+  ar: "sa",
+};
+
+const APPLE_STOREFRONT_TO_LANGUAGE: Readonly<Record<string, string>> = Object.fromEntries(
+  Object.entries(LANGUAGE_TO_APPLE_STOREFRONT).map(([lang, storefront]) => [storefront, lang])
+);
+
+const CANONICAL_LANGUAGE_ROTATION: readonly string[] = [
+  "en",
+  "zh-hans",
+  "zh-hant",
+  "ja",
+  "ko",
+  "es",
+  "fr",
+  "de",
+  "pt",
+  "ru",
+  "ar",
+];
+
 const DEFAULT_DIRECTORY_LIMIT = 60;
 const MAX_DIRECTORY_LIMIT = 200;
+const APPLE_PODCASTS_CHART_LIMIT = 15;
+const APPLE_PODCASTS_FETCH_TIMEOUT_MS = 3_500;
+const RSSHUB_ROUTES_FETCH_TIMEOUT_MS = 4_000;
+const RSSHUB_LIVE_ROUTES_CAP = 24;
 const RESOLVE_FETCH_TIMEOUT_MS = 8_000;
 const RESOLVE_MAX_HTML_BYTES = 512 * 1024;
 const READERPOD_DIRECTORY_UA = "ReaderPod/1.0 (+https://getreaderpod.app)";
@@ -39,6 +100,7 @@ const READERPOD_DIRECTORY_UA = "ReaderPod/1.0 (+https://getreaderpod.app)";
 export type FeedSourceKind = "feed" | "writer" | "newsletter" | "podcast" | "video" | "channel";
 export type FeedTransportKind = "direct_rss" | "rsshub";
 export type FeedResolveQueryKind = "rsshub" | "url" | "keyword";
+export type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
 
 export interface FeedDirectoryItemDTO {
   id: string;
@@ -54,6 +116,7 @@ export interface FeedDirectoryItemDTO {
   transport: FeedTransportKind;
   featured_rank: number;
   subscriber_count: number | null;
+  origin_source?: string;
 }
 
 export interface PlatformRouteBuilderDTO {
@@ -113,6 +176,79 @@ export interface FeedResolveResponseDTO {
 }
 
 export interface FeedDirectoryEnv extends RssHubEnv {}
+
+export interface FilterDirectoryItemsOptions {
+  langs?: string[] | null;
+  category?: string | null;
+  query?: string | null;
+  limit?: number;
+}
+
+export interface HandleFeedDirectoryGetOptions {
+  fetchImpl?: FetchLike;
+}
+
+interface AppleMarketingChartResult {
+  id?: string;
+  name?: string;
+  artistName?: string;
+  url?: string;
+  genres?: Array<{ name?: string }>;
+}
+
+interface AppleMarketingChartResponse {
+  feed?: {
+    results?: AppleMarketingChartResult[];
+  };
+}
+
+interface ItunesLookupPodcast {
+  collectionId?: number;
+  trackId?: number;
+  collectionName?: string;
+  trackName?: string;
+  artistName?: string;
+  feedUrl?: string;
+  collectionViewUrl?: string;
+  trackViewUrl?: string;
+  primaryGenreName?: string;
+}
+
+interface ItunesLookupResponse {
+  results?: ItunesLookupPodcast[];
+}
+
+interface CachedApplePodcastsPayload {
+  storefront?: string;
+  language?: string;
+  cached_at?: number;
+  items?: FeedDirectoryItemDTO[];
+}
+
+interface RssHubApiRouteEntry {
+  name?: string;
+  example?: string;
+  description?: string;
+  categories?: string[];
+  features?: {
+    requireConfig?: boolean | unknown[];
+    requirePuppeteer?: boolean;
+    antiCrawler?: boolean;
+  };
+}
+
+interface RssHubApiNamespaceEntry {
+  name?: string;
+  url?: string;
+  lang?: string;
+  categories?: string[];
+  routes?: Record<string, RssHubApiRouteEntry>;
+}
+
+interface CachedRssHubRoutesPayload {
+  cached_at?: number;
+  items?: FeedDirectoryItemDTO[];
+}
 
 const DIRECTORY_DATA = rawFeedDirectory as FeedDirectoryDocument;
 
@@ -174,6 +310,77 @@ function parseLanguageFilter(raw: string | string[] | null | undefined): string[
   return normalized.length > 0 ? normalized : null;
 }
 
+/**
+ * Normalizes category query slugs and maps legacy aliases (e.g. `trending` -> `popular`,
+ * `tech` -> `ai-tech`, `channels` -> `channels-video`, `podcast` -> `podcasts`).
+ */
+export function normalizeCategorySlug(raw: string | null | undefined): string | null {
+  const lower = (raw || "").trim().toLowerCase();
+  if (!lower || lower === "all") return null;
+  switch (lower) {
+    case "popular":
+    case "trending":
+    case "featured":
+      return "popular";
+    case "writers":
+    case "writer":
+    case "blogs":
+    case "newsletter":
+      return "writers";
+    case "ai-tech":
+    case "ai":
+    case "tech":
+    case "technology":
+      return "ai-tech";
+    case "engineering":
+    case "programming":
+    case "dev":
+    case "developer":
+      return "engineering";
+    case "science":
+    case "research":
+      return "science";
+    case "finance":
+    case "business":
+    case "economics":
+      return "finance";
+    case "design":
+    case "product":
+    case "ux":
+      return "design";
+    case "news":
+    case "world":
+      return "news";
+    case "culture":
+    case "essays":
+    case "humanities":
+      return "culture";
+    case "podcasts":
+    case "podcast":
+      return "podcasts";
+    case "channels-video":
+    case "channels":
+    case "channel":
+    case "video":
+      return "channels-video";
+    default:
+      return lower;
+  }
+}
+
+function itemMatchesCategory(item: FeedDirectoryItemDTO, normalizedCategory: string): boolean {
+  if (item.categories.some((c) => normalizeCategorySlug(c) === normalizedCategory)) {
+    return true;
+  }
+  if (normalizedCategory === "writers" && item.source_kind === "writer") {
+    return true;
+  }
+  if (normalizedCategory === "podcasts" && item.source_kind === "podcast") {
+    return true;
+  }
+  return false;
+}
+
 function computeAvailableLanguages(items: FeedDirectoryItemDTO[]): FeedDirectoryLanguageCountDTO[] {
   const counts = new Map<string, number>();
   for (const item of items) {
@@ -183,25 +390,17 @@ function computeAvailableLanguages(items: FeedDirectoryItemDTO[]): FeedDirectory
 }
 
 function computeAvailableCategories(items: FeedDirectoryItemDTO[]): string[] {
-  const preferredOrder = [
-    "trending",
-    "tech",
-    "engineering",
-    "science",
-    "finance",
-    "design",
-    "news",
-    "culture",
-    "channels",
-    "writers",
-  ];
   const present = new Set<string>();
   for (const item of items) {
     for (const cat of item.categories) {
-      present.add(cat);
+      const normalized = normalizeCategorySlug(cat);
+      if (normalized) present.add(normalized);
+    }
+    if (item.source_kind === "podcast") {
+      present.add("podcasts");
     }
   }
-  const ordered = preferredOrder.filter((cat) => present.has(cat));
+  const ordered = PREFERRED_DIRECTORY_CATEGORIES.filter((cat) => present.has(cat));
   for (const cat of present) {
     if (!ordered.includes(cat)) ordered.push(cat);
   }
@@ -244,25 +443,627 @@ function filterRouteBuilders(
   });
 }
 
-function sortDirectoryItems(
+function compareWithinLanguageBucket(a: FeedDirectoryItemDTO, b: FeedDirectoryItemDTO): number {
+  if (a.featured_rank !== b.featured_rank) {
+    return a.featured_rank - b.featured_rank;
+  }
+  return a.id.localeCompare(b.id);
+}
+
+/**
+ * Interleaves items across language buckets in round-robin order so no single language
+ * dominates the top slots when multiple languages are active.
+ */
+function interleaveDirectoryItemsByLanguage(
   items: FeedDirectoryItemDTO[],
   langs: string[] | null
 ): FeedDirectoryItemDTO[] {
-  const langOrder = new Map<string, number>();
-  if (langs) {
-    langs.forEach((code, idx) => langOrder.set(code.toLowerCase(), idx));
+  if (items.length <= 1) return [...items];
+
+  const buckets = new Map<string, FeedDirectoryItemDTO[]>();
+  for (const item of items) {
+    const key = normalizeLanguageCode(item.language).toLowerCase();
+    const list = buckets.get(key);
+    if (list) {
+      list.push(item);
+    } else {
+      buckets.set(key, [item]);
+    }
   }
-  return [...items].sort((a, b) => {
-    if (a.featured_rank !== b.featured_rank) {
-      return a.featured_rank - b.featured_rank;
+
+  for (const list of buckets.values()) {
+    list.sort(compareWithinLanguageBucket);
+  }
+
+  if (buckets.size === 1) {
+    const onlyBucket = buckets.values().next().value;
+    return onlyBucket ? [...onlyBucket] : [];
+  }
+
+  const orderedKeys: string[] = [];
+  const seenKeys = new Set<string>();
+  const preferredKeys =
+    langs && langs.length > 0
+      ? langs.map((code) => normalizeLanguageCode(code).toLowerCase())
+      : CANONICAL_LANGUAGE_ROTATION;
+
+  for (const key of preferredKeys) {
+    if (buckets.has(key) && !seenKeys.has(key)) {
+      seenKeys.add(key);
+      orderedKeys.push(key);
     }
-    if (langOrder.size > 0) {
-      const aLangIdx = langOrder.get(a.language.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-      const bLangIdx = langOrder.get(b.language.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-      if (aLangIdx !== bLangIdx) return aLangIdx - bLangIdx;
+  }
+  for (const key of Array.from(buckets.keys()).sort()) {
+    if (!seenKeys.has(key)) {
+      seenKeys.add(key);
+      orderedKeys.push(key);
     }
-    return a.id.localeCompare(b.id);
+  }
+
+  const orderedBuckets = orderedKeys
+    .map((key) => buckets.get(key))
+    .filter((b): b is FeedDirectoryItemDTO[] => Boolean(b && b.length > 0));
+
+  const interleaved: FeedDirectoryItemDTO[] = [];
+  let round = 0;
+  let added = true;
+  while (added) {
+    added = false;
+    for (const bucket of orderedBuckets) {
+      if (round < bucket.length) {
+        interleaved.push(bucket[round]);
+        added = true;
+      }
+    }
+    round += 1;
+  }
+  return interleaved;
+}
+
+/**
+ * Filters directory items by languages, canonical/aliased category, and search query,
+ * then interleaves multi-language buckets fairly in round-robin order.
+ */
+export function filterDirectoryItems(
+  items: FeedDirectoryItemDTO[],
+  options: FilterDirectoryItemsOptions = {}
+): FeedDirectoryItemDTO[] {
+  const langs = options.langs ? parseLanguageFilter(options.langs) : null;
+  const langSet = langs ? new Set(langs.map((l) => l.toLowerCase())) : null;
+  const normalizedCategory = normalizeCategorySlug(options.category);
+  const queryLower = (options.query || "").trim().toLowerCase();
+
+  const filtered = items.filter((item) => {
+    if (langSet && !langSet.has(normalizeLanguageCode(item.language).toLowerCase())) {
+      return false;
+    }
+    if (normalizedCategory && !itemMatchesCategory(item, normalizedCategory)) {
+      return false;
+    }
+    if (queryLower && !matchesSearchQuery(item, queryLower)) {
+      return false;
+    }
+    return true;
   });
+
+  const interleaved = interleaveDirectoryItemsByLanguage(filtered, langs);
+  if (typeof options.limit === "number" && Number.isFinite(options.limit) && options.limit > 0) {
+    return interleaved.slice(0, options.limit);
+  }
+  return interleaved;
+}
+
+export function resolveStorefrontsForLanguages(
+  langs: string[] | null,
+  category: string | null
+): string[] {
+  if (langs && langs.length > 0) {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const rawLang of langs) {
+      const normalized = normalizeLanguageCode(rawLang);
+      const storefront = LANGUAGE_TO_APPLE_STOREFRONT[normalized];
+      if (storefront && !seen.has(storefront)) {
+        seen.add(storefront);
+        out.push(storefront);
+      }
+    }
+    return out;
+  }
+  if (category === "podcasts") {
+    return Object.values(LANGUAGE_TO_APPLE_STOREFRONT);
+  }
+  return ["us", "cn", "tw", "jp", "kr"];
+}
+
+async function fetchJsonWithTimeout<T>(
+  url: string,
+  timeoutMs: number,
+  fetchImpl: FetchLike
+): Promise<T | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetchImpl(url, {
+      method: "GET",
+      redirect: "follow",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": READERPOD_DIRECTORY_UA,
+        Accept: "application/json",
+      },
+    });
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      return null;
+    }
+    return (await resp.json()) as T;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sanitizeApplePodcastSiteUrl(rawSiteUrl: string, fallbackFeedUrl: string): {
+  siteUrl: string;
+  siteDomain: string;
+} {
+  if (rawSiteUrl && isSafePublicHttpUrl(rawSiteUrl)) {
+    try {
+      const parsed = new URL(rawSiteUrl);
+      parsed.searchParams.delete("uo");
+      const siteUrl = parsed.toString();
+      const siteDomain = parsed.hostname.toLowerCase().replace(/^www\./, "");
+      if (siteDomain.includes(".")) {
+        return { siteUrl, siteDomain };
+      }
+    } catch {
+      // Fall through to feed origin
+    }
+  }
+  const feedOriginUrl = new URL(fallbackFeedUrl);
+  return {
+    siteUrl: feedOriginUrl.origin,
+    siteDomain: feedOriginUrl.hostname.toLowerCase().replace(/^www\./, ""),
+  };
+}
+
+async function fetchAppleTopPodcastsForStorefront(
+  env: FeedDirectoryEnv | undefined,
+  storefront: string,
+  fetchImpl: FetchLike
+): Promise<FeedDirectoryItemDTO[]> {
+  const cleanStorefront = storefront.trim().toLowerCase();
+  if (!/^[a-z]{2}$/.test(cleanStorefront)) return [];
+
+  const cacheKey = `${APPLE_PODCASTS_CACHE_KEY_PREFIX}${cleanStorefront}.json`;
+  const bucket = env?.CONTENT_BUCKET;
+
+  // 1. Check 6h R2 cache first
+  if (bucket) {
+    try {
+      const cached = await bucket.get(cacheKey);
+      if (cached) {
+        const parsed = (await cached.json()) as CachedApplePodcastsPayload;
+        if (
+          parsed &&
+          typeof parsed.cached_at === "number" &&
+          Date.now() - parsed.cached_at < APPLE_PODCASTS_CACHE_TTL_MS &&
+          Array.isArray(parsed.items)
+        ) {
+          return parsed.items.filter(
+            (item) =>
+              item &&
+              typeof item.feed_url === "string" &&
+              isSafePublicHttpUrl(item.feed_url) &&
+              item.subscriber_count === null
+          );
+        }
+      }
+    } catch {
+      // Cache read error -> fall through to live fetch
+    }
+  }
+
+  // 2. Fetch official Apple Marketing Tools Top 15 Podcasts JSON
+  const chartUrl = `https://rss.applemarketingtools.com/api/v2/${cleanStorefront}/podcasts/top/${APPLE_PODCASTS_CHART_LIMIT}/podcasts.json`;
+  const chartPayload = await fetchJsonWithTimeout<AppleMarketingChartResponse>(
+    chartUrl,
+    APPLE_PODCASTS_FETCH_TIMEOUT_MS,
+    fetchImpl
+  );
+  const rawResults = chartPayload?.feed?.results;
+  if (!Array.isArray(rawResults) || rawResults.length === 0) {
+    return [];
+  }
+
+  const orderedChartEntries: Array<{
+    id: string;
+    name: string;
+    artistName: string;
+    url: string;
+    primaryGenre: string;
+  }> = [];
+  const seenChartIds = new Set<string>();
+  for (const entry of rawResults) {
+    const id = typeof entry?.id === "string" ? entry.id.trim() : "";
+    if (!/^\d+$/.test(id) || seenChartIds.has(id)) continue;
+    seenChartIds.add(id);
+    orderedChartEntries.push({
+      id,
+      name: typeof entry.name === "string" ? entry.name.trim() : "",
+      artistName: typeof entry.artistName === "string" ? entry.artistName.trim() : "",
+      url: typeof entry.url === "string" ? entry.url.trim() : "",
+      primaryGenre: typeof entry.genres?.[0]?.name === "string" ? entry.genres[0].name.trim() : "",
+    });
+    if (orderedChartEntries.length >= APPLE_PODCASTS_CHART_LIMIT) break;
+  }
+  if (orderedChartEntries.length === 0) return [];
+
+  // 3. Batch-resolve genuine RSS `feedUrl`s via official iTunes Lookup API
+  const lookupUrl = `https://itunes.apple.com/lookup?id=${encodeURIComponent(
+    orderedChartEntries.map((e) => e.id).join(",")
+  )}&country=${cleanStorefront}`;
+  const lookupPayload = await fetchJsonWithTimeout<ItunesLookupResponse>(
+    lookupUrl,
+    APPLE_PODCASTS_FETCH_TIMEOUT_MS,
+    fetchImpl
+  );
+  const lookupResults = lookupPayload?.results;
+  if (!Array.isArray(lookupResults) || lookupResults.length === 0) {
+    return [];
+  }
+
+  const lookupById = new Map<string, ItunesLookupPodcast>();
+  for (const item of lookupResults) {
+    const key = String(item?.collectionId ?? item?.trackId ?? "").trim();
+    if (key) {
+      lookupById.set(key, item);
+    }
+  }
+
+  const language = APPLE_STOREFRONT_TO_LANGUAGE[cleanStorefront] || "en";
+  const resolvedItems: FeedDirectoryItemDTO[] = [];
+  const seenFeedUrls = new Set<string>();
+
+  for (const chartEntry of orderedChartEntries) {
+    const lookup = lookupById.get(chartEntry.id);
+    const rawFeedUrl = typeof lookup?.feedUrl === "string" ? lookup.feedUrl.trim() : "";
+    if (!rawFeedUrl || !isSafePublicHttpUrl(rawFeedUrl)) continue;
+
+    const feedUrlKey = rawFeedUrl.toLowerCase();
+    if (seenFeedUrls.has(feedUrlKey)) continue;
+    seenFeedUrls.add(feedUrlKey);
+
+    const title = (lookup?.collectionName || lookup?.trackName || chartEntry.name).trim();
+    if (!title) continue;
+
+    const artist = (lookup?.artistName || chartEntry.artistName).trim();
+    const genre = (lookup?.primaryGenreName || chartEntry.primaryGenre).trim();
+    const subtitleParts = [artist, genre].filter(Boolean);
+    const subtitle = subtitleParts.length > 0 ? subtitleParts.join(" · ") : "Apple Podcasts Top Chart";
+
+    const rawSiteUrl = (lookup?.collectionViewUrl || lookup?.trackViewUrl || chartEntry.url).trim();
+    const { siteUrl, siteDomain } = sanitizeApplePodcastSiteUrl(rawSiteUrl, rawFeedUrl);
+
+    const chartRank = resolvedItems.length + 1;
+    const categories = chartRank <= 2 ? ["podcasts", "popular"] : ["podcasts"];
+
+    resolvedItems.push({
+      id: `apple-podcast-${cleanStorefront}-${chartEntry.id}`,
+      title,
+      subtitle,
+      feed_url: rawFeedUrl,
+      fallback_feed_url: null,
+      site_url: siteUrl,
+      site_domain: siteDomain,
+      language,
+      categories,
+      source_kind: "podcast",
+      transport: "direct_rss",
+      featured_rank: 6 + chartRank,
+      subscriber_count: null,
+      origin_source: "apple_podcasts_top",
+    });
+  }
+
+  // 4. Persist to R2 cache (6h TTL)
+  if (bucket && resolvedItems.length > 0) {
+    await bucket
+      .put(
+        cacheKey,
+        JSON.stringify({
+          storefront: cleanStorefront,
+          language,
+          cached_at: Date.now(),
+          items: resolvedItems,
+        }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+      )
+      .catch(() => {});
+  }
+
+  return resolvedItems;
+}
+
+/**
+ * Fetches live Apple Podcasts Top Charts for the requested storefronts, resolves real RSS
+ * `feedUrl`s via `itunes.apple.com/lookup` (filtered strictly through `isSafePublicHttpUrl`),
+ * and caches parsed results in R2 for 6 hours. Never throws; returns `[]` on upstream outage.
+ */
+export async function fetchAppleTopPodcasts(
+  env?: FeedDirectoryEnv,
+  storefronts: string[] = ["us"],
+  fetchImpl: FetchLike = fetch
+): Promise<FeedDirectoryItemDTO[]> {
+  const uniqueStorefronts: string[] = [];
+  const seen = new Set<string>();
+  for (const sf of storefronts) {
+    const clean = sf.trim().toLowerCase();
+    if (/^[a-z]{2}$/.test(clean) && !seen.has(clean)) {
+      seen.add(clean);
+      uniqueStorefronts.push(clean);
+    }
+  }
+  if (uniqueStorefronts.length === 0) return [];
+
+  const settled = await Promise.allSettled(
+    uniqueStorefronts.map((sf) => fetchAppleTopPodcastsForStorefront(env, sf, fetchImpl))
+  );
+
+  const combined: FeedDirectoryItemDTO[] = [];
+  const seenIds = new Set<string>();
+  const seenFeedUrls = new Set<string>();
+  for (const result of settled) {
+    if (result.status !== "fulfilled") continue;
+    for (const item of result.value) {
+      const feedKey = item.feed_url.toLowerCase();
+      if (seenIds.has(item.id) || seenFeedUrls.has(feedKey)) continue;
+      seenIds.add(item.id);
+      seenFeedUrls.add(feedKey);
+      combined.push(item);
+    }
+  }
+  return combined;
+}
+
+function mapRssHubCategoriesToCanonical(rawCategories?: string[]): string[] {
+  const out = new Set<string>(["channels-video"]);
+  if (!Array.isArray(rawCategories)) return Array.from(out);
+  for (const raw of rawCategories) {
+    const lower = String(raw || "").trim().toLowerCase();
+    if (!lower) continue;
+    if (lower === "popular") out.add("popular");
+    else if (lower === "programming") out.add("engineering");
+    else if (lower === "new-media" || lower === "traditional-media" || lower === "government") out.add("news");
+    else if (lower === "finance") out.add("finance");
+    else if (lower === "design") out.add("design");
+    else if (lower === "reading" || lower === "blog") out.add("writers");
+    else if (lower === "journal" || lower === "study") out.add("science");
+    else if (lower === "anime" || lower === "game" || lower === "picture" || lower === "travel") out.add("culture");
+  }
+  return Array.from(out);
+}
+
+function parseRssHubPopularRoutesPayload(
+  payload: Record<string, RssHubApiNamespaceEntry>
+): FeedDirectoryItemDTO[] {
+  const items: FeedDirectoryItemDTO[] = [];
+  const seenFeedUrls = new Set<string>();
+
+  for (const [namespaceKey, ns] of Object.entries(payload)) {
+    if (items.length >= RSSHUB_LIVE_ROUTES_CAP) break;
+    if (!ns || typeof ns !== "object" || !ns.routes || typeof ns.routes !== "object") continue;
+
+    const nsName = typeof ns.name === "string" && ns.name.trim() ? ns.name.trim() : namespaceKey;
+    const nsLang = normalizeLanguageCode(typeof ns.lang === "string" ? ns.lang : "en") || "en";
+    const resolvedLang = nsLang === "all" ? "en" : nsLang;
+    const nsOrigin = resolveRssHubUpstreamOrigin(namespaceKey, null);
+
+    let siteUrl = nsOrigin.siteUrl || `https://${namespaceKey}.com/`;
+    let siteDomain = nsOrigin.siteDomain || `${namespaceKey}.com`;
+    if (typeof ns.url === "string" && ns.url.trim()) {
+      const candidate = /^https?:\/\//i.test(ns.url.trim()) ? ns.url.trim() : `https://${ns.url.trim()}`;
+      if (isSafePublicHttpUrl(candidate)) {
+        try {
+          const parsedSite = new URL(candidate);
+          siteUrl = parsedSite.toString();
+          siteDomain = parsedSite.hostname.toLowerCase().replace(/^www\./, "");
+        } catch {
+          // Keep fallback origin
+        }
+      }
+    }
+
+    for (const route of Object.values(ns.routes)) {
+      if (!route || typeof route !== "object") continue;
+      const requiresConfig = Array.isArray(route.features?.requireConfig)
+        ? route.features.requireConfig.length > 0
+        : Boolean(route.features?.requireConfig);
+      if (requiresConfig || route.features?.requirePuppeteer || route.features?.antiCrawler) {
+        continue;
+      }
+      const example = typeof route.example === "string" ? route.example.trim() : "";
+      if (!example || example.includes(":")) continue;
+
+      const canonicalUrl = normalizeRssHubRoutePathToUrl(example);
+      if (!canonicalUrl) continue;
+      const parsedRoute = parseSafeRssHubUrl(canonicalUrl);
+      if (!parsedRoute) continue;
+
+      const feedKey = parsedRoute.canonicalUrl.toLowerCase();
+      if (seenFeedUrls.has(feedKey)) continue;
+      seenFeedUrls.add(feedKey);
+
+      const routeName = typeof route.name === "string" ? route.name.trim() : "";
+      const title =
+        routeName && !routeName.toLowerCase().includes(nsName.toLowerCase())
+          ? `${nsName} · ${routeName}`
+          : routeName || nsName;
+      const subtitle =
+        typeof route.description === "string" && route.description.trim()
+          ? stripHtmlToPlainText(route.description).slice(0, 140) || parsedRoute.canonicalUrl
+          : parsedRoute.canonicalUrl;
+
+      const combinedRawCategories = [
+        ...(Array.isArray(ns.categories) ? ns.categories : []),
+        ...(Array.isArray(route.categories) ? route.categories : []),
+      ];
+      const categories = mapRssHubCategoriesToCanonical(combinedRawCategories);
+      const slug = parsedRoute.routePath.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase();
+
+      items.push({
+        id: `rsshub-catalog-${parsedRoute.namespace}-${slug || items.length + 1}`,
+        title,
+        subtitle,
+        feed_url: parsedRoute.canonicalUrl,
+        fallback_feed_url: null,
+        site_url: siteUrl,
+        site_domain: siteDomain,
+        language: resolvedLang,
+        categories,
+        source_kind:
+          parsedRoute.namespace === "youtube" || parsedRoute.namespace === "bilibili" ? "video" : "channel",
+        transport: "rsshub",
+        featured_rank: 20 + items.length,
+        subscriber_count: null,
+        origin_source: "rsshub",
+      });
+      // Keep at most 1 live dynamic route per namespace for balanced platform diversity
+      break;
+    }
+  }
+
+  return items;
+}
+
+/**
+ * Loads popular routes from ReaderPod's RSSHub instance (`/api/category/popular` with
+ * `/api/routes` fallback), cached for 24h in R2 so warm requests never wake `RssHubContainer`.
+ */
+export async function fetchRssHubPopularRoutes(
+  env?: FeedDirectoryEnv,
+  fetchImpl: FetchLike = fetch
+): Promise<FeedDirectoryItemDTO[]> {
+  const transport = resolveRssHubTransport(env);
+  if (transport.kind === "none") return [];
+
+  const bucket = env?.CONTENT_BUCKET;
+  if (bucket) {
+    try {
+      const cached = await bucket.get(RSSHUB_POPULAR_ROUTES_CACHE_R2_KEY);
+      if (cached) {
+        const parsed = (await cached.json()) as CachedRssHubRoutesPayload;
+        if (
+          parsed &&
+          typeof parsed.cached_at === "number" &&
+          Date.now() - parsed.cached_at < RSSHUB_POPULAR_ROUTES_CACHE_TTL_MS &&
+          Array.isArray(parsed.items)
+        ) {
+          return parsed.items;
+        }
+      }
+    } catch {
+      // Fall through to container/HTTP fetch
+    }
+  }
+
+  let rawPayload: Record<string, RssHubApiNamespaceEntry> | null = null;
+  const candidatePaths = ["/api/category/popular", "/api/routes"];
+
+  for (const apiPath of candidatePaths) {
+    try {
+      let resp: Response | null = null;
+      if (transport.kind === "container") {
+        resp = await fetchFromRssHubContainer(env, apiPath, {
+          timeoutMs: RSSHUB_ROUTES_FETCH_TIMEOUT_MS,
+          accept: "application/json",
+          userAgent: READERPOD_DIRECTORY_UA,
+        });
+      } else {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), RSSHUB_ROUTES_FETCH_TIMEOUT_MS);
+        try {
+          resp = await fetchImpl(`${transport.baseUrl}${apiPath}`, {
+            method: "GET",
+            redirect: "follow",
+            signal: controller.signal,
+            headers: {
+              "User-Agent": READERPOD_DIRECTORY_UA,
+              Accept: "application/json",
+            },
+          });
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      if (!resp) break;
+      if (resp.status === 404) {
+        await resp.body?.cancel().catch(() => {});
+        continue;
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        break;
+      }
+      const decoded = (await resp.json()) as Record<string, RssHubApiNamespaceEntry>;
+      if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
+        rawPayload = decoded;
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+
+  if (!rawPayload) return [];
+  const items = parseRssHubPopularRoutesPayload(rawPayload);
+
+  if (bucket && items.length > 0) {
+    await bucket
+      .put(
+        RSSHUB_POPULAR_ROUTES_CACHE_R2_KEY,
+        JSON.stringify({
+          cached_at: Date.now(),
+          items,
+        }),
+        { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+      )
+      .catch(() => {});
+  }
+
+  return items;
+}
+
+function mergeDirectoryItems(
+  curated: FeedDirectoryItemDTO[],
+  supplementalGroups: FeedDirectoryItemDTO[][]
+): FeedDirectoryItemDTO[] {
+  const merged = [...curated];
+  const seenIds = new Set<string>();
+  const seenFeedUrls = new Set<string>();
+
+  for (const item of curated) {
+    seenIds.add(item.id);
+    seenFeedUrls.add(item.feed_url.toLowerCase());
+    if (item.fallback_feed_url) {
+      seenFeedUrls.add(item.fallback_feed_url.toLowerCase());
+    }
+  }
+
+  for (const group of supplementalGroups) {
+    for (const item of group) {
+      const feedKey = item.feed_url.toLowerCase();
+      if (seenIds.has(item.id) || seenFeedUrls.has(feedKey)) continue;
+      seenIds.add(item.id);
+      seenFeedUrls.add(feedKey);
+      merged.push(item);
+    }
+  }
+
+  return merged;
 }
 
 /**
@@ -270,36 +1071,66 @@ function sortDirectoryItems(
  */
 export async function handleFeedDirectoryGet(
   request: Request,
-  env?: FeedDirectoryEnv
+  env?: FeedDirectoryEnv,
+  options?: HandleFeedDirectoryGetOptions
 ): Promise<Response> {
   const requestId = resolveSafeRequestId(request);
   const url = new URL(request.url);
   const langs = parseLanguageFilter(url.searchParams.get("langs"));
-  const rawCategory = (url.searchParams.get("category") || "").trim().toLowerCase();
-  const category = rawCategory && rawCategory !== "all" ? rawCategory : null;
+  const category = normalizeCategorySlug(url.searchParams.get("category"));
   const queryLower = (url.searchParams.get("q") || "").trim().toLowerCase();
   const limitRaw = Number.parseInt(url.searchParams.get("limit") || "", 10);
   const limit = Number.isFinite(limitRaw)
     ? Math.max(1, Math.min(MAX_DIRECTORY_LIMIT, limitRaw))
     : DEFAULT_DIRECTORY_LIMIT;
 
-  const allItems = DIRECTORY_DATA.items;
-  const langSet = langs ? new Set(langs.map((l) => l.toLowerCase())) : null;
+  const rsshubEnabled = isRssHubEnabled(env);
+  const hasLiveCacheOrInjectedFetch = Boolean(env?.CONTENT_BUCKET) || Boolean(options?.fetchImpl);
+  const effectiveFetch = options?.fetchImpl ?? fetch;
 
-  let filtered = allItems.filter((item) => {
-    if (langSet && !langSet.has(item.language.toLowerCase())) return false;
-    if (category && !item.categories.some((c) => c.toLowerCase() === category)) return false;
-    if (queryLower && !matchesSearchQuery(item, queryLower)) return false;
-    return true;
+  const shouldEnrichApplePodcasts =
+    hasLiveCacheOrInjectedFetch &&
+    (category === "podcasts" || category === "popular" || category === null);
+  const shouldEnrichRssHubCatalog =
+    rsshubEnabled &&
+    hasLiveCacheOrInjectedFetch &&
+    (category === "popular" || category === "channels-video" || category === null);
+
+  const [livePodcastsRaw, liveRssHubRoutes] = await Promise.all([
+    shouldEnrichApplePodcasts
+      ? fetchAppleTopPodcasts(env, resolveStorefrontsForLanguages(langs, category), effectiveFetch)
+      : Promise.resolve<FeedDirectoryItemDTO[]>([]),
+    shouldEnrichRssHubCatalog
+      ? fetchRssHubPopularRoutes(env, effectiveFetch)
+      : Promise.resolve<FeedDirectoryItemDTO[]>([]),
+  ]);
+
+  // Keep full `category=all` responses well within iOS's 200-item snapshot budget while
+  // surfacing the full Top 15 live chart on explicit `category=podcasts` queries.
+  let livePodcasts = livePodcastsRaw;
+  if (category === null && livePodcastsRaw.length > 0) {
+    const perLangCounts = new Map<string, number>();
+    livePodcasts = livePodcastsRaw.filter((item) => {
+      const count = perLangCounts.get(item.language) || 0;
+      if (count >= 4) return false;
+      perLangCounts.set(item.language, count + 1);
+      return true;
+    });
+  }
+
+  const allItems = mergeDirectoryItems(DIRECTORY_DATA.items, [livePodcasts, liveRssHubRoutes]);
+  const filtered = filterDirectoryItems(allItems, {
+    langs,
+    category,
+    query: queryLower,
+    limit,
   });
-
-  filtered = sortDirectoryItems(filtered, langs).slice(0, limit);
   const builders = filterRouteBuilders(DIRECTORY_DATA.route_builders, langs, queryLower);
 
   const payload: FeedDirectoryResponseDTO = {
     contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
     capabilities: {
-      rsshub_enabled: isRssHubEnabled(env),
+      rsshub_enabled: rsshubEnabled,
     },
     available_languages: computeAvailableLanguages(allItems),
     available_categories: computeAvailableCategories(allItems),
@@ -669,16 +1500,20 @@ export async function handleFeedResolvePost(
   // 3. Keyword search across SSOT directory + platform route builders
   const queryLower = rawInput.toLowerCase();
   const langSet = langs ? new Set(langs.map((l) => l.toLowerCase())) : null;
-  const matchedItems = sortDirectoryItems(
-    DIRECTORY_DATA.items.filter((item) => matchesSearchQuery(item, queryLower)),
-    langs
-  );
-  // Prioritize selected languages first, then include cross-language exact matches so search stays helpful
+  const matchedAll = DIRECTORY_DATA.items.filter((item) => matchesSearchQuery(item, queryLower));
+
+  // Prioritize selected languages first (interleaved fairly), then cross-language matches
   const preferredLangMatches = langSet
-    ? matchedItems.filter((item) => langSet.has(item.language.toLowerCase()))
-    : matchedItems;
+    ? interleaveDirectoryItemsByLanguage(
+        matchedAll.filter((item) => langSet.has(normalizeLanguageCode(item.language).toLowerCase())),
+        langs
+      )
+    : interleaveDirectoryItemsByLanguage(matchedAll, null);
   const otherLangMatches = langSet
-    ? matchedItems.filter((item) => !langSet.has(item.language.toLowerCase()))
+    ? interleaveDirectoryItemsByLanguage(
+        matchedAll.filter((item) => !langSet.has(normalizeLanguageCode(item.language).toLowerCase())),
+        null
+      )
     : [];
 
   for (const item of [...preferredLangMatches, ...otherLangMatches].slice(0, 30)) {

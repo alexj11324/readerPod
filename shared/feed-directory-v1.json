@@ -10,86 +10,15 @@
       "site_url": "https://openai.com/news",
       "site_domain": "openai.com",
       "language": "en",
-      "categories": ["trending", "tech"],
+      "categories": [
+        "popular",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
-    },
-    {
-      "id": "github-trending-daily",
-      "title": "GitHub Trending",
-      "subtitle": "Daily trending open-source repositories across all programming languages",
-      "feed_url": "rsshub://github/trending/daily/any",
-      "fallback_feed_url": null,
-      "site_url": "https://github.com/trending",
-      "site_domain": "github.com",
-      "language": "en",
-      "categories": ["trending", "engineering", "tech"],
-      "source_kind": "channel",
-      "transport": "rsshub",
-      "featured_rank": 2,
-      "subscriber_count": null
-    },
-    {
-      "id": "the-github-blog",
-      "title": "The GitHub Blog",
-      "subtitle": "Engineering deep dives, security research, and developer tools from GitHub",
-      "feed_url": "https://github.blog/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://github.blog",
-      "site_domain": "github.blog",
-      "language": "en",
-      "categories": ["trending", "engineering", "tech"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 3,
-      "subscriber_count": null
-    },
-    {
-      "id": "ahead-of-ai-raschka",
-      "title": "Ahead of AI",
-      "subtitle": "Sebastian Raschka on LLM architecture, post-training, and machine learning research",
-      "feed_url": "https://magazine.sebastianraschka.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://magazine.sebastianraschka.com",
-      "site_domain": "magazine.sebastianraschka.com",
-      "language": "en",
-      "categories": ["trending", "tech", "writers"],
-      "source_kind": "newsletter",
-      "transport": "direct_rss",
-      "featured_rank": 4,
-      "subscriber_count": null
-    },
-    {
-      "id": "youtube-3blue1brown",
-      "title": "3Blue1Brown",
-      "subtitle": "Visual mathematics, neural networks, and computer science explainers by Grant Sanderson",
-      "feed_url": "rsshub://youtube/user/@3blue1brown",
-      "fallback_feed_url": null,
-      "site_url": "https://www.youtube.com/@3blue1brown",
-      "site_domain": "youtube.com",
-      "language": "en",
-      "categories": ["trending", "science", "channels"],
-      "source_kind": "video",
-      "transport": "rsshub",
-      "featured_rank": 5,
-      "subscriber_count": null
-    },
-    {
-      "id": "youtube-andrej-karpathy",
-      "title": "Andrej Karpathy",
-      "subtitle": "Hands-on deep learning lectures and building LLMs from scratch",
-      "feed_url": "rsshub://youtube/user/@AndrejKarpathy",
-      "fallback_feed_url": null,
-      "site_url": "https://www.youtube.com/@AndrejKarpathy",
-      "site_domain": "youtube.com",
-      "language": "en",
-      "categories": ["trending", "tech", "channels"],
-      "source_kind": "video",
-      "transport": "rsshub",
-      "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "simon-willison",
@@ -100,146 +29,37 @@
       "site_url": "https://simonwillison.net",
       "site_domain": "simonwillison.net",
       "language": "en",
-      "categories": ["trending", "tech", "engineering", "writers"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 7,
-      "subscriber_count": null
+      "featured_rank": 2,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
     },
     {
-      "id": "last-week-in-ai",
-      "title": "Last Week in AI",
-      "subtitle": "Weekly roundup of notable AI papers, open weights, policy, and industry news",
-      "feed_url": "https://lastweekin.ai/feed",
+      "id": "the-github-blog",
+      "title": "The GitHub Blog",
+      "subtitle": "Engineering deep dives, security research, and developer tools from GitHub",
+      "feed_url": "https://github.blog/feed/",
       "fallback_feed_url": null,
-      "site_url": "https://lastweekin.ai",
-      "site_domain": "lastweekin.ai",
+      "site_url": "https://github.blog",
+      "site_domain": "github.blog",
       "language": "en",
-      "categories": ["trending", "tech"],
-      "source_kind": "newsletter",
-      "transport": "direct_rss",
-      "featured_rank": 8,
-      "subscriber_count": null
-    },
-    {
-      "id": "hacker-news-frontpage",
-      "title": "Hacker News",
-      "subtitle": "Top front-page technology, startups, and systems engineering links",
-      "feed_url": "https://hnrss.org/frontpage",
-      "fallback_feed_url": null,
-      "site_url": "https://news.ycombinator.com",
-      "site_domain": "news.ycombinator.com",
-      "language": "en",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 9,
-      "subscriber_count": null
-    },
-    {
-      "id": "the-verge",
-      "title": "The Verge",
-      "subtitle": "Consumer technology, platforms, science, and digital culture reporting",
-      "feed_url": "https://www.theverge.com/rss/index.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://www.theverge.com",
-      "site_domain": "theverge.com",
-      "language": "en",
-      "categories": ["trending", "tech", "news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 10,
-      "subscriber_count": null
-    },
-    {
-      "id": "telegram-durov",
-      "title": "Durov's Channel",
-      "subtitle": "Pavel Durov's official Telegram updates on messaging, privacy, and product design",
-      "feed_url": "rsshub://telegram/channel/durov",
-      "fallback_feed_url": null,
-      "site_url": "https://t.me/durov",
-      "site_domain": "t.me",
-      "language": "en",
-      "categories": ["trending", "tech", "channels"],
-      "source_kind": "channel",
-      "transport": "rsshub",
-      "featured_rank": 11,
-      "subscriber_count": null
-    },
-    {
-      "id": "nasa-apod",
-      "title": "NASA Astronomy Picture of the Day",
-      "subtitle": "Daily curated cosmos photography explained by professional astronomers",
-      "feed_url": "rsshub://nasa/apod",
-      "fallback_feed_url": "https://apod.nasa.gov/apod.rss",
-      "site_url": "https://apod.nasa.gov",
-      "site_domain": "apod.nasa.gov",
-      "language": "en",
-      "categories": ["trending", "science", "channels"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 12,
-      "subscriber_count": null
-    },
-    {
-      "id": "quanta-magazine",
-      "title": "Quanta Magazine",
-      "subtitle": "Illuminating journalism across mathematics, physics, biology, and computer science",
-      "feed_url": "https://www.quantamagazine.org/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://www.quantamagazine.org",
-      "site_domain": "quantamagazine.org",
-      "language": "en",
-      "categories": ["trending", "science"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 13,
-      "subscriber_count": null
-    },
-    {
-      "id": "mit-technology-review",
-      "title": "MIT Technology Review",
-      "subtitle": "Reporting on emerging technology, AI breakthroughs, biotechnology, and climate",
-      "feed_url": "https://www.technologyreview.com/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://www.technologyreview.com",
-      "site_domain": "technologyreview.com",
-      "language": "en",
-      "categories": ["trending", "tech", "science"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 14,
-      "subscriber_count": null
-    },
-    {
-      "id": "ars-technica",
-      "title": "Ars Technica",
-      "subtitle": "In-depth reporting on hardware, software, space, policy, and science",
-      "feed_url": "https://feeds.arstechnica.com/arstechnica/index",
-      "fallback_feed_url": null,
-      "site_url": "https://arstechnica.com",
-      "site_domain": "arstechnica.com",
-      "language": "en",
-      "categories": ["tech", "science", "news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 15,
-      "subscriber_count": null
-    },
-    {
-      "id": "pragmatic-engineer",
-      "title": "The Pragmatic Engineer",
-      "subtitle": "Gergely Orosz on software architecture, engineering leadership, and big tech",
-      "feed_url": "https://blog.pragmaticengineer.com/rss/",
-      "fallback_feed_url": null,
-      "site_url": "https://blog.pragmaticengineer.com",
-      "site_domain": "pragmaticengineer.com",
-      "language": "en",
-      "categories": ["engineering", "writers"],
-      "source_kind": "newsletter",
-      "transport": "direct_rss",
-      "featured_rank": 16,
-      "subscriber_count": null
+      "featured_rank": 3,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "paul-graham-essays",
@@ -250,356 +70,57 @@
       "site_url": "https://paulgraham.com",
       "site_domain": "paulgraham.com",
       "language": "en",
-      "categories": ["writers", "culture", "finance"],
+      "categories": [
+        "popular",
+        "writers",
+        "culture",
+        "finance"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 17,
-      "subscriber_count": null
+      "featured_rank": 4,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
     },
     {
-      "id": "aeon-essays",
-      "title": "Aeon",
-      "subtitle": "Long-form essays on philosophy, psychology, history, and big ideas",
-      "feed_url": "https://aeon.co/feed.rss",
+      "id": "ahead-of-ai-raschka",
+      "title": "Ahead of AI",
+      "subtitle": "Sebastian Raschka on LLM architecture, post-training, and machine learning research",
+      "feed_url": "https://magazine.sebastianraschka.com/feed",
       "fallback_feed_url": null,
-      "site_url": "https://aeon.co",
-      "site_domain": "aeon.co",
+      "site_url": "https://magazine.sebastianraschka.com",
+      "site_domain": "magazine.sebastianraschka.com",
       "language": "en",
-      "categories": ["culture", "science"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 18,
-      "subscriber_count": null
-    },
-    {
-      "id": "lobsters",
-      "title": "Lobsters",
-      "subtitle": "Computing-focused link aggregator and technical discussion community",
-      "feed_url": "https://lobste.rs/rss",
-      "fallback_feed_url": null,
-      "site_url": "https://lobste.rs",
-      "site_domain": "lobste.rs",
-      "language": "en",
-      "categories": ["engineering", "tech"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 19,
-      "subscriber_count": null
-    },
-    {
-      "id": "martin-fowler",
-      "title": "Martin Fowler",
-      "subtitle": "Authoritative writing on software architecture, refactoring, and delivery",
-      "feed_url": "https://martinfowler.com/feed.atom",
-      "fallback_feed_url": null,
-      "site_url": "https://martinfowler.com",
-      "site_domain": "martinfowler.com",
-      "language": "en",
-      "categories": ["engineering", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 20,
-      "subscriber_count": null
-    },
-    {
-      "id": "julia-evans",
-      "title": "Julia Evans",
-      "subtitle": "Accessible zines and deep dives on Linux, networking, Git, and debugging",
-      "feed_url": "https://jvns.ca/atom.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://jvns.ca",
-      "site_domain": "jvns.ca",
-      "language": "en",
-      "categories": ["engineering", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 21,
-      "subscriber_count": null
-    },
-    {
-      "id": "wait-but-why",
-      "title": "Wait But Why",
-      "subtitle": "Tim Urban's illustrated long-form explorations of science, AI, and human nature",
-      "feed_url": "https://waitbutwhy.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://waitbutwhy.com",
-      "site_domain": "waitbutwhy.com",
-      "language": "en",
-      "categories": ["culture", "science", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 22,
-      "subscriber_count": null
-    },
-    {
-      "id": "huggingface-blog",
-      "title": "Hugging Face Blog",
-      "subtitle": "Open-source machine learning models, inference benchmarks, and tutorials",
-      "feed_url": "https://huggingface.co/blog/feed.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://huggingface.co/blog",
-      "site_domain": "huggingface.co",
-      "language": "en",
-      "categories": ["tech", "engineering"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 23,
-      "subscriber_count": null
-    },
-    {
-      "id": "google-deepmind-blog",
-      "title": "Google DeepMind Blog",
-      "subtitle": "Frontier AI research across reasoning, robotics, biology, and foundation models",
-      "feed_url": "https://deepmind.google/blog/rss.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://deepmind.google/discover/blog/",
-      "site_domain": "deepmind.google",
-      "language": "en",
-      "categories": ["tech", "science"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 24,
-      "subscriber_count": null
-    },
-    {
-      "id": "lilian-weng-lillog",
-      "title": "Lil'Log",
-      "subtitle": "Lilian Weng's structured technical notes on agents, diffusion, and LLM alignment",
-      "feed_url": "https://lilianweng.github.io/index.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://lilianweng.github.io",
-      "site_domain": "lilianweng.github.io",
-      "language": "en",
-      "categories": ["tech", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 25,
-      "subscriber_count": null
-    },
-    {
-      "id": "cloudflare-blog",
-      "title": "The Cloudflare Blog",
-      "subtitle": "Edge networking, distributed systems, internet security, and Workers engineering",
-      "feed_url": "https://blog.cloudflare.com/rss/",
-      "fallback_feed_url": null,
-      "site_url": "https://blog.cloudflare.com",
-      "site_domain": "blog.cloudflare.com",
-      "language": "en",
-      "categories": ["engineering", "tech"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 26,
-      "subscriber_count": null
-    },
-    {
-      "id": "works-in-progress",
-      "title": "Works in Progress",
-      "subtitle": "Long-form essays on scientific, technological, and economic progress",
-      "feed_url": "https://worksinprogress.co/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://worksinprogress.co",
-      "site_domain": "worksinprogress.co",
-      "language": "en",
-      "categories": ["science", "culture", "finance"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 27,
-      "subscriber_count": null
-    },
-    {
-      "id": "astral-codex-ten",
-      "title": "Astral Codex Ten",
-      "subtitle": "Scott Alexander on science, medicine, prediction markets, and book reviews",
-      "feed_url": "https://www.astralcodexten.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.astralcodexten.com",
-      "site_domain": "astralcodexten.com",
-      "language": "en",
-      "categories": ["writers", "culture", "science"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "writers"
+      ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 28,
-      "subscriber_count": null
+      "featured_rank": 5,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
-      "id": "rest-of-world",
-      "title": "Rest of World",
-      "subtitle": "Global technology journalism reporting from outside Silicon Valley",
-      "feed_url": "https://restofworld.org/feed/latest/",
+      "id": "the-verge",
+      "title": "The Verge",
+      "subtitle": "Consumer technology, platforms, science, and digital culture reporting",
+      "feed_url": "https://www.theverge.com/rss/index.xml",
       "fallback_feed_url": null,
-      "site_url": "https://restofworld.org",
-      "site_domain": "restofworld.org",
+      "site_url": "https://www.theverge.com",
+      "site_domain": "theverge.com",
       "language": "en",
-      "categories": ["news", "tech", "culture"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 29,
-      "subscriber_count": null
-    },
-    {
-      "id": "daring-fireball",
-      "title": "Daring Fireball",
-      "subtitle": "John Gruber on Apple platforms, software craft, and interface design",
-      "feed_url": "https://daringfireball.net/feeds/main",
-      "fallback_feed_url": null,
-      "site_url": "https://daringfireball.net",
-      "site_domain": "daringfireball.net",
-      "language": "en",
-      "categories": ["tech", "design", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 30,
-      "subscriber_count": null
-    },
-    {
-      "id": "smashing-magazine",
-      "title": "Smashing Magazine",
-      "subtitle": "Web design, UX engineering, accessibility, and modern frontend craft",
-      "feed_url": "https://www.smashingmagazine.com/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://www.smashingmagazine.com",
-      "site_domain": "smashingmagazine.com",
-      "language": "en",
-      "categories": ["design", "engineering"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 31,
-      "subscriber_count": null
-    },
-    {
-      "id": "css-tricks",
-      "title": "CSS-Tricks",
-      "subtitle": "Frontend layout techniques, CSS architecture, and UI interaction patterns",
-      "feed_url": "https://css-tricks.com/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://css-tricks.com",
-      "site_domain": "css-tricks.com",
-      "language": "en",
-      "categories": ["design", "engineering"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 32,
-      "subscriber_count": null
-    },
-    {
-      "id": "stripe-blog",
-      "title": "Stripe Blog",
-      "subtitle": "Payments infrastructure, developer APIs, and internet economy insights",
-      "feed_url": "https://stripe.com/blog/feed.rss",
-      "fallback_feed_url": null,
-      "site_url": "https://stripe.com/blog",
-      "site_domain": "stripe.com",
-      "language": "en",
-      "categories": ["engineering", "finance"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 33,
-      "subscriber_count": null
-    },
-    {
-      "id": "netflix-techblog",
-      "title": "Netflix TechBlog",
-      "subtitle": "Distributed systems, observability, media encoding, and ML at scale",
-      "feed_url": "https://netflixtechblog.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://netflixtechblog.com",
-      "site_domain": "netflixtechblog.com",
-      "language": "en",
-      "categories": ["engineering"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 34,
-      "subscriber_count": null
-    },
-    {
-      "id": "overreacted-abramov",
-      "title": "Overreacted",
-      "subtitle": "Dan Abramov's essays on React, UI mental models, and programming languages",
-      "feed_url": "https://overreacted.io/rss.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://overreacted.io",
-      "site_domain": "overreacted.io",
-      "language": "en",
-      "categories": ["engineering", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 35,
-      "subscriber_count": null
-    },
-    {
-      "id": "noema-magazine",
-      "title": "Noema Magazine",
-      "subtitle": "Essays and reportage exploring transformations in governance, AI, and culture",
-      "feed_url": "https://www.noemamag.com/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://www.noemamag.com",
-      "site_domain": "noemamag.com",
-      "language": "en",
-      "categories": ["culture", "news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 36,
-      "subscriber_count": null
-    },
-    {
-      "id": "guardian-long-read",
-      "title": "The Guardian Long Read",
-      "subtitle": "In-depth narrative journalism, investigations, and cultural essays",
-      "feed_url": "https://www.theguardian.com/news/series/the-long-read/rss",
-      "fallback_feed_url": null,
-      "site_url": "https://www.theguardian.com/news/series/the-long-read",
-      "site_domain": "theguardian.com",
-      "language": "en",
-      "categories": ["news", "culture"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 37,
-      "subscriber_count": null
-    },
-    {
-      "id": "npr-news",
-      "title": "NPR News",
-      "subtitle": "National and international news, science, and cultural reporting",
-      "feed_url": "https://feeds.npr.org/1001/rss.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://www.npr.org",
-      "site_domain": "npr.org",
-      "language": "en",
-      "categories": ["news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 38,
-      "subscriber_count": null
-    },
-    {
-      "id": "marginal-revolution",
-      "title": "Marginal Revolution",
-      "subtitle": "Tyler Cowen and Alex Tabarrok on economics, markets, books, and policy",
-      "feed_url": "https://marginalrevolution.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://marginalrevolution.com",
-      "site_domain": "marginalrevolution.com",
-      "language": "en",
-      "categories": ["finance", "culture", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 39,
-      "subscriber_count": null
-    },
-    {
-      "id": "farnam-street",
-      "title": "Farnam Street",
-      "subtitle": "Mental models, decision making, reading, and timeless wisdom",
-      "feed_url": "https://fs.blog/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://fs.blog",
-      "site_domain": "fs.blog",
-      "language": "en",
-      "categories": ["culture", "finance"],
-      "source_kind": "newsletter",
-      "transport": "direct_rss",
-      "featured_rank": 40,
-      "subscriber_count": null
+      "featured_rank": 6,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "acquired-podcast",
@@ -610,11 +131,835 @@
       "site_url": "https://www.acquired.fm",
       "site_domain": "acquired.fm",
       "language": "en",
-      "categories": ["finance", "channels"],
+      "categories": [
+        "popular",
+        "finance",
+        "channels-video",
+        "podcasts"
+      ],
       "source_kind": "podcast",
       "transport": "direct_rss",
+      "featured_rank": 7,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "julia-evans",
+      "title": "Julia Evans",
+      "subtitle": "Accessible zines and deep dives on Linux, networking, Git, and debugging",
+      "feed_url": "https://jvns.ca/atom.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://jvns.ca",
+      "site_domain": "jvns.ca",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 8,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "hacker-news-frontpage",
+      "title": "Hacker News",
+      "subtitle": "Top front-page technology, startups, and systems engineering links",
+      "feed_url": "https://hnrss.org/frontpage",
+      "fallback_feed_url": null,
+      "site_url": "https://news.ycombinator.com",
+      "site_domain": "news.ycombinator.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 9,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "quanta-magazine",
+      "title": "Quanta Magazine",
+      "subtitle": "Illuminating journalism across mathematics, physics, biology, and computer science",
+      "feed_url": "https://www.quantamagazine.org/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://www.quantamagazine.org",
+      "site_domain": "quantamagazine.org",
+      "language": "en",
+      "categories": [
+        "popular",
+        "science"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 10,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "dwarkesh-podcast",
+      "title": "Dwarkesh Podcast",
+      "subtitle": "Deeply researched conversations with scientists, founders, and AI researchers",
+      "feed_url": "https://apple.dwarkesh-podcast.workers.dev/feed.rss",
+      "fallback_feed_url": null,
+      "site_url": "https://www.dwarkesh.com",
+      "site_domain": "dwarkesh.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "podcasts",
+        "ai-tech",
+        "science"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 11,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "mit-technology-review",
+      "title": "MIT Technology Review",
+      "subtitle": "Reporting on emerging technology, AI breakthroughs, biotechnology, and climate",
+      "feed_url": "https://www.technologyreview.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://www.technologyreview.com",
+      "site_domain": "technologyreview.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "science"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 12,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "github-trending-daily",
+      "title": "GitHub Trending",
+      "subtitle": "Daily trending open-source repositories across all programming languages",
+      "feed_url": "rsshub://github/trending/daily/any",
+      "fallback_feed_url": null,
+      "site_url": "https://github.com/trending",
+      "site_domain": "github.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
+      "source_kind": "channel",
+      "transport": "rsshub",
+      "featured_rank": 13,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "jeff-geerling",
+      "title": "Jeff Geerling",
+      "subtitle": "Homelabs, Raspberry Pi, Ansible, Linux hardware, and open-source infrastructure",
+      "feed_url": "https://www.jeffgeerling.com/blog.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://www.jeffgeerling.com",
+      "site_domain": "jeffgeerling.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 14,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "youtube-3blue1brown",
+      "title": "3Blue1Brown",
+      "subtitle": "Visual mathematics, neural networks, and computer science explainers by Grant Sanderson",
+      "feed_url": "rsshub://youtube/user/@3blue1brown",
+      "fallback_feed_url": null,
+      "site_url": "https://www.youtube.com/@3blue1brown",
+      "site_domain": "youtube.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "science",
+        "channels-video"
+      ],
+      "source_kind": "video",
+      "transport": "rsshub",
+      "featured_rank": 15,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "youtube-andrej-karpathy",
+      "title": "Andrej Karpathy",
+      "subtitle": "Hands-on deep learning lectures and building LLMs from scratch",
+      "feed_url": "rsshub://youtube/user/@AndrejKarpathy",
+      "fallback_feed_url": null,
+      "site_url": "https://www.youtube.com/@AndrejKarpathy",
+      "site_domain": "youtube.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "channels-video"
+      ],
+      "source_kind": "video",
+      "transport": "rsshub",
+      "featured_rank": 16,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "hard-fork-podcast",
+      "title": "Hard Fork",
+      "subtitle": "Kevin Roose and Casey Newton on AI, social platforms, and the future of tech",
+      "feed_url": "https://feeds.simplecast.com/6HKOhNgS",
+      "fallback_feed_url": null,
+      "site_url": "https://www.nytimes.com/column/hard-fork",
+      "site_domain": "nytimes.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "podcasts",
+        "ai-tech",
+        "news"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 17,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "dan-luu",
+      "title": "Dan Luu",
+      "subtitle": "Empirical deep dives on systems engineering, performance, hardware, and tech culture",
+      "feed_url": "https://danluu.com/atom.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://danluu.com",
+      "site_domain": "danluu.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 18,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "mitchell-hashimoto",
+      "title": "Mitchell Hashimoto",
+      "subtitle": "Developer tools, terminal engineering, Ghostty, Zig, and systems design",
+      "feed_url": "https://mitchellh.com/feed.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://mitchellh.com",
+      "site_domain": "mitchellh.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 19,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "antirez-blog",
+      "title": "antirez",
+      "subtitle": "Salvatore Sanfilippo on C programming, Redis, distributed systems, and AI",
+      "feed_url": "https://antirez.com/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://antirez.com",
+      "site_domain": "antirez.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 20,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "martin-fowler",
+      "title": "Martin Fowler",
+      "subtitle": "Authoritative writing on software architecture, refactoring, and delivery",
+      "feed_url": "https://martinfowler.com/feed.atom",
+      "fallback_feed_url": null,
+      "site_url": "https://martinfowler.com",
+      "site_domain": "martinfowler.com",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 21,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "rachel-by-the-bay",
+      "title": "Rachel by the Bay",
+      "subtitle": "War stories from Unix systems engineering, debugging, and running web infrastructure",
+      "feed_url": "https://rachelbythebay.com/w/atom.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://rachelbythebay.com/w/",
+      "site_domain": "rachelbythebay.com",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 22,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "krebs-on-security",
+      "title": "Krebs on Security",
+      "subtitle": "In-depth investigative reporting on cybersecurity, privacy, and internet threats",
+      "feed_url": "https://krebsonsecurity.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://krebsonsecurity.com",
+      "site_domain": "krebsonsecurity.com",
+      "language": "en",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 23,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "last-week-in-ai",
+      "title": "Last Week in AI",
+      "subtitle": "Weekly roundup of notable AI papers, open weights, policy, and industry news",
+      "feed_url": "https://lastweekin.ai/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://lastweekin.ai",
+      "site_domain": "lastweekin.ai",
+      "language": "en",
+      "categories": [
+        "ai-tech"
+      ],
+      "source_kind": "newsletter",
+      "transport": "direct_rss",
+      "featured_rank": 24,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "telegram-durov",
+      "title": "Durov's Channel",
+      "subtitle": "Pavel Durov's official Telegram updates on messaging, privacy, and product design",
+      "feed_url": "rsshub://telegram/channel/durov",
+      "fallback_feed_url": null,
+      "site_url": "https://t.me/durov",
+      "site_domain": "t.me",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "channels-video"
+      ],
+      "source_kind": "channel",
+      "transport": "rsshub",
+      "featured_rank": 25,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "nasa-apod",
+      "title": "NASA Astronomy Picture of the Day",
+      "subtitle": "Daily curated cosmos photography explained by professional astronomers",
+      "feed_url": "rsshub://nasa/apod",
+      "fallback_feed_url": "https://apod.nasa.gov/apod.rss",
+      "site_url": "https://apod.nasa.gov",
+      "site_domain": "apod.nasa.gov",
+      "language": "en",
+      "categories": [
+        "science",
+        "channels-video"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 26,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "ars-technica",
+      "title": "Ars Technica",
+      "subtitle": "In-depth reporting on hardware, software, space, policy, and science",
+      "feed_url": "https://feeds.arstechnica.com/arstechnica/index",
+      "fallback_feed_url": null,
+      "site_url": "https://arstechnica.com",
+      "site_domain": "arstechnica.com",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "science",
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 27,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "pragmatic-engineer",
+      "title": "The Pragmatic Engineer",
+      "subtitle": "Gergely Orosz on software architecture, engineering leadership, and big tech",
+      "feed_url": "https://blog.pragmaticengineer.com/rss/",
+      "fallback_feed_url": null,
+      "site_url": "https://blog.pragmaticengineer.com",
+      "site_domain": "pragmaticengineer.com",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "newsletter",
+      "transport": "direct_rss",
+      "featured_rank": 28,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "aeon-essays",
+      "title": "Aeon",
+      "subtitle": "Long-form essays on philosophy, psychology, history, and big ideas",
+      "feed_url": "https://aeon.co/feed.rss",
+      "fallback_feed_url": null,
+      "site_url": "https://aeon.co",
+      "site_domain": "aeon.co",
+      "language": "en",
+      "categories": [
+        "culture",
+        "science"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 29,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "lobsters",
+      "title": "Lobsters",
+      "subtitle": "Computing-focused link aggregator and technical discussion community",
+      "feed_url": "https://lobste.rs/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://lobste.rs",
+      "site_domain": "lobste.rs",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "ai-tech"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 30,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "wait-but-why",
+      "title": "Wait But Why",
+      "subtitle": "Tim Urban's illustrated long-form explorations of science, AI, and human nature",
+      "feed_url": "https://waitbutwhy.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://waitbutwhy.com",
+      "site_domain": "waitbutwhy.com",
+      "language": "en",
+      "categories": [
+        "culture",
+        "science",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 31,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "huggingface-blog",
+      "title": "Hugging Face Blog",
+      "subtitle": "Open-source machine learning models, inference benchmarks, and tutorials",
+      "feed_url": "https://huggingface.co/blog/feed.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://huggingface.co/blog",
+      "site_domain": "huggingface.co",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 32,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "google-deepmind-blog",
+      "title": "Google DeepMind Blog",
+      "subtitle": "Frontier AI research across reasoning, robotics, biology, and foundation models",
+      "feed_url": "https://deepmind.google/blog/rss.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://deepmind.google/discover/blog/",
+      "site_domain": "deepmind.google",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "science"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 33,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "lilian-weng-lillog",
+      "title": "Lil'Log",
+      "subtitle": "Lilian Weng's structured technical notes on agents, diffusion, and LLM alignment",
+      "feed_url": "https://lilianweng.github.io/index.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://lilianweng.github.io",
+      "site_domain": "lilianweng.github.io",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 34,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "cloudflare-blog",
+      "title": "The Cloudflare Blog",
+      "subtitle": "Edge networking, distributed systems, internet security, and Workers engineering",
+      "feed_url": "https://blog.cloudflare.com/rss/",
+      "fallback_feed_url": null,
+      "site_url": "https://blog.cloudflare.com",
+      "site_domain": "blog.cloudflare.com",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "ai-tech"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 35,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "works-in-progress",
+      "title": "Works in Progress",
+      "subtitle": "Long-form essays on scientific, technological, and economic progress",
+      "feed_url": "https://worksinprogress.co/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://worksinprogress.co",
+      "site_domain": "worksinprogress.co",
+      "language": "en",
+      "categories": [
+        "science",
+        "culture",
+        "finance"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 36,
+      "subscriber_count": null,
+      "origin_source": "kagi_smallweb"
+    },
+    {
+      "id": "astral-codex-ten",
+      "title": "Astral Codex Ten",
+      "subtitle": "Scott Alexander on science, medicine, prediction markets, and book reviews",
+      "feed_url": "https://www.astralcodexten.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.astralcodexten.com",
+      "site_domain": "astralcodexten.com",
+      "language": "en",
+      "categories": [
+        "writers",
+        "culture",
+        "science"
+      ],
+      "source_kind": "newsletter",
+      "transport": "direct_rss",
+      "featured_rank": 37,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "rest-of-world",
+      "title": "Rest of World",
+      "subtitle": "Global technology journalism reporting from outside Silicon Valley",
+      "feed_url": "https://restofworld.org/feed/latest/",
+      "fallback_feed_url": null,
+      "site_url": "https://restofworld.org",
+      "site_domain": "restofworld.org",
+      "language": "en",
+      "categories": [
+        "news",
+        "ai-tech",
+        "culture"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 38,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "daring-fireball",
+      "title": "Daring Fireball",
+      "subtitle": "John Gruber on Apple platforms, software craft, and interface design",
+      "feed_url": "https://daringfireball.net/feeds/main",
+      "fallback_feed_url": null,
+      "site_url": "https://daringfireball.net",
+      "site_domain": "daringfireball.net",
+      "language": "en",
+      "categories": [
+        "ai-tech",
+        "design",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 39,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "smashing-magazine",
+      "title": "Smashing Magazine",
+      "subtitle": "Web design, UX engineering, accessibility, and modern frontend craft",
+      "feed_url": "https://www.smashingmagazine.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://www.smashingmagazine.com",
+      "site_domain": "smashingmagazine.com",
+      "language": "en",
+      "categories": [
+        "design",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 40,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "css-tricks",
+      "title": "CSS-Tricks",
+      "subtitle": "Frontend layout techniques, CSS architecture, and UI interaction patterns",
+      "feed_url": "https://css-tricks.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://css-tricks.com",
+      "site_domain": "css-tricks.com",
+      "language": "en",
+      "categories": [
+        "design",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
       "featured_rank": 41,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "stripe-blog",
+      "title": "Stripe Blog",
+      "subtitle": "Payments infrastructure, developer APIs, and internet economy insights",
+      "feed_url": "https://stripe.com/blog/feed.rss",
+      "fallback_feed_url": null,
+      "site_url": "https://stripe.com/blog",
+      "site_domain": "stripe.com",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "finance"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 42,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "netflix-techblog",
+      "title": "Netflix TechBlog",
+      "subtitle": "Distributed systems, observability, media encoding, and ML at scale",
+      "feed_url": "https://netflixtechblog.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://netflixtechblog.com",
+      "site_domain": "netflixtechblog.com",
+      "language": "en",
+      "categories": [
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 43,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "overreacted-abramov",
+      "title": "Overreacted",
+      "subtitle": "Dan Abramov's essays on React, UI mental models, and programming languages",
+      "feed_url": "https://overreacted.io/rss.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://overreacted.io",
+      "site_domain": "overreacted.io",
+      "language": "en",
+      "categories": [
+        "engineering",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 44,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "noema-magazine",
+      "title": "Noema Magazine",
+      "subtitle": "Essays and reportage exploring transformations in governance, AI, and culture",
+      "feed_url": "https://www.noemamag.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://www.noemamag.com",
+      "site_domain": "noemamag.com",
+      "language": "en",
+      "categories": [
+        "culture",
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 45,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "guardian-long-read",
+      "title": "The Guardian Long Read",
+      "subtitle": "In-depth narrative journalism, investigations, and cultural essays",
+      "feed_url": "https://www.theguardian.com/news/series/the-long-read/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://www.theguardian.com/news/series/the-long-read",
+      "site_domain": "theguardian.com",
+      "language": "en",
+      "categories": [
+        "news",
+        "culture"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 46,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "npr-news",
+      "title": "NPR News",
+      "subtitle": "National and international news, science, and cultural reporting",
+      "feed_url": "https://feeds.npr.org/1001/rss.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://www.npr.org",
+      "site_domain": "npr.org",
+      "language": "en",
+      "categories": [
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 47,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "marginal-revolution",
+      "title": "Marginal Revolution",
+      "subtitle": "Tyler Cowen and Alex Tabarrok on economics, markets, books, and policy",
+      "feed_url": "https://marginalrevolution.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://marginalrevolution.com",
+      "site_domain": "marginalrevolution.com",
+      "language": "en",
+      "categories": [
+        "finance",
+        "culture",
+        "writers"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 48,
+      "subscriber_count": null,
+      "origin_source": "hn_popular_blogs"
+    },
+    {
+      "id": "farnam-street",
+      "title": "Farnam Street",
+      "subtitle": "Mental models, decision making, reading, and timeless wisdom",
+      "feed_url": "https://fs.blog/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://fs.blog",
+      "site_domain": "fs.blog",
+      "language": "en",
+      "categories": [
+        "culture",
+        "finance"
+      ],
+      "source_kind": "newsletter",
+      "transport": "direct_rss",
+      "featured_rank": 49,
+      "subscriber_count": null,
+      "origin_source": "kagi_smallweb"
     },
     {
       "id": "nielsen-norman-group",
@@ -625,41 +970,54 @@
       "site_url": "https://www.nngroup.com",
       "site_domain": "nngroup.com",
       "language": "en",
-      "categories": ["design"],
+      "categories": [
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 42,
-      "subscriber_count": null
+      "featured_rank": 50,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
-      "id": "sspai-index",
-      "title": "少数派",
-      "subtitle": "高效工作，品质生活 — 科技与数字生活精选",
-      "feed_url": "rsshub://sspai/index",
-      "fallback_feed_url": "https://sspai.com/feed",
-      "site_url": "https://sspai.com",
-      "site_domain": "sspai.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "tech", "design"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 1,
-      "subscriber_count": null
-    },
-    {
-      "id": "sspai-matrix",
-      "title": "少数派 Matrix",
-      "subtitle": "少数派写作社区精选长文与真实数字产品体验",
-      "feed_url": "rsshub://sspai/matrix",
+      "id": "latent-space-podcast",
+      "title": "Latent Space",
+      "subtitle": "The AI Engineer Podcast covering foundation models, agents, and inference",
+      "feed_url": "https://podcast.latent.space/feed.xml",
       "fallback_feed_url": null,
-      "site_url": "https://sspai.com/matrix",
-      "site_domain": "sspai.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "tech", "writers"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 2,
-      "subscriber_count": null
+      "site_url": "https://www.latent.space",
+      "site_domain": "latent.space",
+      "language": "en",
+      "categories": [
+        "podcasts",
+        "ai-tech",
+        "engineering"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 51,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "lex-fridman-podcast",
+      "title": "Lex Fridman Podcast",
+      "subtitle": "Long-form conversations on AI, science, history, engineering, and philosophy",
+      "feed_url": "https://lexfridman.com/feed/podcast/",
+      "fallback_feed_url": null,
+      "site_url": "https://lexfridman.com/podcast",
+      "site_domain": "lexfridman.com",
+      "language": "en",
+      "categories": [
+        "podcasts",
+        "ai-tech",
+        "science"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 52,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
     },
     {
       "id": "ruanyifeng-blog",
@@ -670,116 +1028,17 @@
       "site_url": "https://www.ruanyifeng.com/blog/",
       "site_domain": "ruanyifeng.com",
       "language": "zh-Hans",
-      "categories": ["trending", "tech", "engineering", "writers"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 3,
-      "subscriber_count": null
-    },
-    {
-      "id": "36kr-newsflashes",
-      "title": "36氪快讯",
-      "subtitle": "实时商业科技动态、创投融资与 AI 行业快讯",
-      "feed_url": "rsshub://36kr/newsflashes",
-      "fallback_feed_url": "https://36kr.com/feed",
-      "site_url": "https://36kr.com/newsflashes",
-      "site_domain": "36kr.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "news", "finance", "tech"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 4,
-      "subscriber_count": null
-    },
-    {
-      "id": "v2ex-topics-hot",
-      "title": "V2EX 热门主题",
-      "subtitle": "创意工作者与开发者社区每日热门讨论",
-      "feed_url": "rsshub://v2ex/topics/hot",
-      "fallback_feed_url": "https://www.v2ex.com/index.xml",
-      "site_url": "https://www.v2ex.com",
-      "site_domain": "v2ex.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "engineering", "channels"],
-      "source_kind": "channel",
-      "transport": "rsshub",
-      "featured_rank": 5,
-      "subscriber_count": null
-    },
-    {
-      "id": "zhihu-hot",
-      "title": "知乎热榜",
-      "subtitle": "知乎全站实时热门问答与深度讨论",
-      "feed_url": "rsshub://zhihu/hot",
-      "fallback_feed_url": null,
-      "site_url": "https://www.zhihu.com/hot",
-      "site_domain": "zhihu.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "culture", "channels"],
-      "source_kind": "channel",
-      "transport": "rsshub",
-      "featured_rank": 6,
-      "subscriber_count": null
-    },
-    {
-      "id": "bilibili-ranking",
-      "title": "哔哩哔哩热门排行",
-      "subtitle": "B站全站热门视频与精选创作者排行",
-      "feed_url": "rsshub://bilibili/ranking/0/3/1",
-      "fallback_feed_url": null,
-      "site_url": "https://www.bilibili.com/v/popular/rank/all",
-      "site_domain": "bilibili.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "channels", "culture"],
-      "source_kind": "video",
-      "transport": "rsshub",
-      "featured_rank": 7,
-      "subscriber_count": null
-    },
-    {
-      "id": "ithome-ranking-24h",
-      "title": "IT之家 24 小时热榜",
-      "subtitle": "数码硬件、消费科技与系统更新每日最热资讯",
-      "feed_url": "rsshub://ithome/ranking/24h",
-      "fallback_feed_url": "https://www.ithome.com/rss/",
-      "site_url": "https://www.ithome.com",
-      "site_domain": "ithome.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "tech", "news"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 8,
-      "subscriber_count": null
-    },
-    {
-      "id": "juejin-trending-weekly",
-      "title": "掘金本周热门",
-      "subtitle": "稀土掘金开发者社区精选工程实战与架构文章",
-      "feed_url": "rsshub://juejin/trending/all/weekly",
-      "fallback_feed_url": null,
-      "site_url": "https://juejin.cn",
-      "site_domain": "juejin.cn",
-      "language": "zh-Hans",
-      "categories": ["trending", "engineering"],
-      "source_kind": "feed",
-      "transport": "rsshub",
-      "featured_rank": 9,
-      "subscriber_count": null
-    },
-    {
-      "id": "github-trending-zh",
-      "title": "GitHub Trending 中文",
-      "subtitle": "每日中文开发者关注的热门开源项目精选",
-      "feed_url": "rsshub://github/trending/daily/any/zh",
-      "fallback_feed_url": null,
-      "site_url": "https://github.com/trending?spoken_language_code=zh",
-      "site_domain": "github.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "engineering", "channels"],
-      "source_kind": "channel",
-      "transport": "rsshub",
-      "featured_rank": 10,
-      "subscriber_count": null
+      "featured_rank": 1,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
     },
     {
       "id": "jiqizhixin",
@@ -790,41 +1049,16 @@
       "site_url": "https://www.jiqizhixin.com",
       "site_domain": "jiqizhixin.com",
       "language": "zh-Hans",
-      "categories": ["trending", "tech", "science"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 11,
-      "subscriber_count": null
-    },
-    {
-      "id": "qbitai",
-      "title": "量子位",
-      "subtitle": "追踪人工智能、具身智能与前沿科技产业动态",
-      "feed_url": "https://www.qbitai.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.qbitai.com",
-      "site_domain": "qbitai.com",
-      "language": "zh-Hans",
-      "categories": ["trending", "tech", "news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 12,
-      "subscriber_count": null
-    },
-    {
-      "id": "infoq-cn",
-      "title": "InfoQ 中文",
-      "subtitle": "软件架构、云原生、AI 工程实践与技术团队案例",
-      "feed_url": "https://www.infoq.cn/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.infoq.cn",
-      "site_domain": "infoq.cn",
-      "language": "zh-Hans",
-      "categories": ["engineering", "tech"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 13,
-      "subscriber_count": null
+      "featured_rank": 2,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "meituan-tech",
@@ -835,176 +1069,116 @@
       "site_url": "https://tech.meituan.com",
       "site_domain": "tech.meituan.com",
       "language": "zh-Hans",
-      "categories": ["engineering"],
+      "categories": [
+        "popular",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 14,
-      "subscriber_count": null
+      "featured_rank": 3,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
     },
     {
-      "id": "gcores",
-      "title": "机核 GCORES",
-      "subtitle": "电子游戏文化、科普故事与深度播客专题",
-      "feed_url": "https://www.gcores.com/rss",
-      "fallback_feed_url": null,
-      "site_url": "https://www.gcores.com",
-      "site_domain": "gcores.com",
+      "id": "sspai-index",
+      "title": "少数派",
+      "subtitle": "高效工作，品质生活 — 科技与数字生活精选",
+      "feed_url": "rsshub://sspai/index",
+      "fallback_feed_url": "https://sspai.com/feed",
+      "site_url": "https://sspai.com",
+      "site_domain": "sspai.com",
       "language": "zh-Hans",
-      "categories": ["culture", "channels"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "design"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 4,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "qbitai",
+      "title": "量子位",
+      "subtitle": "追踪人工智能、具身智能与前沿科技产业动态",
+      "feed_url": "https://www.qbitai.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.qbitai.com",
+      "site_domain": "qbitai.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 15,
-      "subscriber_count": null
+      "featured_rank": 5,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
-      "id": "ifanr",
-      "title": "爱范儿",
-      "subtitle": "聚焦新消费、智能硬件与数字生活方式的深度报道",
-      "feed_url": "https://www.ifanr.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.ifanr.com",
-      "site_domain": "ifanr.com",
+      "id": "36kr-newsflashes",
+      "title": "36氪快讯",
+      "subtitle": "实时商业科技动态、创投融资与 AI 行业快讯",
+      "feed_url": "rsshub://36kr/newsflashes",
+      "fallback_feed_url": "https://36kr.com/feed",
+      "site_url": "https://36kr.com/newsflashes",
+      "site_domain": "36kr.com",
       "language": "zh-Hans",
-      "categories": ["tech", "design", "news"],
+      "categories": [
+        "popular",
+        "news",
+        "finance",
+        "ai-tech"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 6,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "infoq-cn",
+      "title": "InfoQ 中文",
+      "subtitle": "软件架构、云原生、AI 工程实践与技术团队案例",
+      "feed_url": "https://www.infoq.cn/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.infoq.cn",
+      "site_domain": "infoq.cn",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 16,
-      "subscriber_count": null
+      "featured_rank": 7,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
-      "id": "geekpark",
-      "title": "极客公园",
-      "subtitle": "科技创新者、产品设计与商业趋势观察",
-      "feed_url": "https://www.geekpark.net/rss",
+      "id": "storyfm-podcast",
+      "title": "故事FM",
+      "subtitle": "用声音记录普通人的真实人生故事与当代社会切片",
+      "feed_url": "https://feeds.storyfm.cn/storyfm.xml",
       "fallback_feed_url": null,
-      "site_url": "https://www.geekpark.net",
-      "site_domain": "geekpark.net",
+      "site_url": "https://storyfm.cn",
+      "site_domain": "storyfm.cn",
       "language": "zh-Hans",
-      "categories": ["tech", "finance"],
-      "source_kind": "feed",
+      "categories": [
+        "popular",
+        "podcasts",
+        "culture"
+      ],
+      "source_kind": "podcast",
       "transport": "direct_rss",
-      "featured_rank": 17,
-      "subscriber_count": null
-    },
-    {
-      "id": "solidot",
-      "title": "Solidot 奇客资讯",
-      "subtitle": "开源软件、信息安全与科学界硬核资讯摘要",
-      "feed_url": "https://www.solidot.org/index.rss",
-      "fallback_feed_url": null,
-      "site_url": "https://www.solidot.org",
-      "site_domain": "solidot.org",
-      "language": "zh-Hans",
-      "categories": ["tech", "science", "engineering"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 18,
-      "subscriber_count": null
-    },
-    {
-      "id": "huxiu",
-      "title": "虎嗅网",
-      "subtitle": "商业深度报道、科技产业分析与宏观消费观察",
-      "feed_url": "https://www.huxiu.com/rss/0.xml",
-      "fallback_feed_url": null,
-      "site_url": "https://www.huxiu.com",
-      "site_domain": "huxiu.com",
-      "language": "zh-Hans",
-      "categories": ["finance", "news"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 19,
-      "subscriber_count": null
-    },
-    {
-      "id": "tmtpost",
-      "title": "钛媒体",
-      "subtitle": "科技财经新闻与产业深度研究",
-      "feed_url": "https://www.tmtpost.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.tmtpost.com",
-      "site_domain": "tmtpost.com",
-      "language": "zh-Hans",
-      "categories": ["finance", "tech"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 20,
-      "subscriber_count": null
-    },
-    {
-      "id": "appinn",
-      "title": "小众软件",
-      "subtitle": "发掘免费、轻巧、高效率的跨平台软件与工具",
-      "feed_url": "https://www.appinn.com/feed/",
-      "fallback_feed_url": null,
-      "site_url": "https://www.appinn.com",
-      "site_domain": "appinn.com",
-      "language": "zh-Hans",
-      "categories": ["tech", "design"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 21,
-      "subscriber_count": null
-    },
-    {
-      "id": "yystv",
-      "title": "游研社",
-      "subtitle": "泛游戏文化、历史考据与独立作品深度专题",
-      "feed_url": "https://www.yystv.cn/rss/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.yystv.cn",
-      "site_domain": "yystv.cn",
-      "language": "zh-Hans",
-      "categories": ["culture"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 22,
-      "subscriber_count": null
-    },
-    {
-      "id": "uisdc",
-      "title": "优设网",
-      "subtitle": "UI/UX 交互设计、品牌视觉与设计工具教程",
-      "feed_url": "https://www.uisdc.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.uisdc.com",
-      "site_domain": "uisdc.com",
-      "language": "zh-Hans",
-      "categories": ["design"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 23,
-      "subscriber_count": null
-    },
-    {
-      "id": "toodaylab",
-      "title": "理想生活实验室",
-      "subtitle": "建筑空间、工业设计、时尚与城市生活方式报道",
-      "feed_url": "https://www.toodaylab.com/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://www.toodaylab.com",
-      "site_domain": "toodaylab.com",
-      "language": "zh-Hans",
-      "categories": ["design", "culture"],
-      "source_kind": "feed",
-      "transport": "direct_rss",
-      "featured_rank": 24,
-      "subscriber_count": null
-    },
-    {
-      "id": "coolshell",
-      "title": "酷壳 CoolShell",
-      "subtitle": "陈皓（左耳朵耗子）关于系统编程、架构与工程文化的经典博客",
-      "feed_url": "https://coolshell.cn/feed",
-      "fallback_feed_url": null,
-      "site_url": "https://coolshell.cn",
-      "site_domain": "coolshell.cn",
-      "language": "zh-Hans",
-      "categories": ["engineering", "writers"],
-      "source_kind": "writer",
-      "transport": "direct_rss",
-      "featured_rank": 25,
-      "subscriber_count": null
+      "featured_rank": 8,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
     },
     {
       "id": "zhangxinxu",
@@ -1015,11 +1189,98 @@
       "site_url": "https://www.zhangxinxu.com/wordpress/",
       "site_domain": "zhangxinxu.com",
       "language": "zh-Hans",
-      "categories": ["engineering", "design", "writers"],
+      "categories": [
+        "popular",
+        "engineering",
+        "design",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 26,
-      "subscriber_count": null
+      "featured_rank": 9,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
+    },
+    {
+      "id": "v2ex-topics-hot",
+      "title": "V2EX 热门主题",
+      "subtitle": "创意工作者与开发者社区每日热门讨论",
+      "feed_url": "rsshub://v2ex/topics/hot",
+      "fallback_feed_url": "https://www.v2ex.com/index.xml",
+      "site_url": "https://www.v2ex.com",
+      "site_domain": "v2ex.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "engineering",
+        "channels-video"
+      ],
+      "source_kind": "channel",
+      "transport": "rsshub",
+      "featured_rank": 10,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "shengdongzaokafei-podcast",
+      "title": "声动早咖啡",
+      "subtitle": "每个工作日早晨的全球商业、科技与消费趋势轻解读",
+      "feed_url": "https://www.ximalaya.com/album/51076156.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://podcasts.apple.com/cn/podcast/id1573189055",
+      "site_domain": "podcasts.apple.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "podcasts",
+        "finance",
+        "news"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 11,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "ithome-ranking-24h",
+      "title": "IT之家 24 小时热榜",
+      "subtitle": "数码硬件、消费科技与系统更新每日最热资讯",
+      "feed_url": "rsshub://ithome/ranking/24h",
+      "fallback_feed_url": "https://www.ithome.com/rss/",
+      "site_url": "https://www.ithome.com",
+      "site_domain": "ithome.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 12,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "gcores",
+      "title": "机核 GCORES",
+      "subtitle": "电子游戏文化、科普故事与深度播客专题",
+      "feed_url": "https://www.gcores.com/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://www.gcores.com",
+      "site_domain": "gcores.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "culture",
+        "channels-video"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 13,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "diygod-blog",
@@ -1030,11 +1291,345 @@
       "site_url": "https://diygod.cc",
       "site_domain": "diygod.cc",
       "language": "zh-Hans",
-      "categories": ["engineering", "writers"],
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
+      "featured_rank": 14,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
+    },
+    {
+      "id": "bytedance-tech",
+      "title": "字节跳动技术团队",
+      "subtitle": "字节跳动研发团队分享大规模架构、AI 工程、移动端与基础设施实践",
+      "feed_url": "rsshub://juejin/posts/1838039172387262",
+      "fallback_feed_url": null,
+      "site_url": "https://juejin.cn/user/1838039172387262",
+      "site_domain": "juejin.cn",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 15,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "douchi-blog",
+      "title": "椒盐豆豉",
+      "subtitle": "独立博主关于编程、阅读、旅行、软件工具与数字生活的长文随笔",
+      "feed_url": "https://blog.douchi.space/index.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://blog.douchi.space",
+      "site_domain": "blog.douchi.space",
+      "language": "zh-Hans",
+      "categories": [
+        "writers",
+        "culture",
+        "ai-tech"
+      ],
+      "source_kind": "writer",
+      "transport": "direct_rss",
+      "featured_rank": 16,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
+    },
+    {
+      "id": "tw93-weekly",
+      "title": "潮流周刊",
+      "subtitle": "Tw93 每周精选开源项目、独立开发工具、设计灵感与工程实践",
+      "feed_url": "https://weekly.tw93.fun/rss.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://weekly.tw93.fun",
+      "site_domain": "weekly.tw93.fun",
+      "language": "zh-Hans",
+      "categories": [
+        "engineering",
+        "design",
+        "writers"
+      ],
+      "source_kind": "newsletter",
+      "transport": "direct_rss",
+      "featured_rank": 17,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
+    },
+    {
+      "id": "zhihu-hot",
+      "title": "知乎热榜",
+      "subtitle": "知乎全站实时热门问答与深度讨论",
+      "feed_url": "rsshub://zhihu/hot",
+      "fallback_feed_url": null,
+      "site_url": "https://www.zhihu.com/hot",
+      "site_domain": "zhihu.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "culture",
+        "channels-video"
+      ],
+      "source_kind": "channel",
+      "transport": "rsshub",
+      "featured_rank": 18,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "bilibili-ranking",
+      "title": "哔哩哔哩热门排行",
+      "subtitle": "B站全站热门视频与精选创作者排行",
+      "feed_url": "rsshub://bilibili/ranking/0/3/1",
+      "fallback_feed_url": null,
+      "site_url": "https://www.bilibili.com/v/popular/rank/all",
+      "site_domain": "bilibili.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "channels-video",
+        "culture"
+      ],
+      "source_kind": "video",
+      "transport": "rsshub",
+      "featured_rank": 19,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "juejin-trending-weekly",
+      "title": "掘金本周热门",
+      "subtitle": "稀土掘金开发者社区精选工程实战与架构文章",
+      "feed_url": "rsshub://juejin/trending/all/weekly",
+      "fallback_feed_url": null,
+      "site_url": "https://juejin.cn",
+      "site_domain": "juejin.cn",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 20,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "github-trending-zh",
+      "title": "GitHub Trending 中文",
+      "subtitle": "每日中文开发者关注的热门开源项目精选",
+      "feed_url": "rsshub://github/trending/daily/any/zh",
+      "fallback_feed_url": null,
+      "site_url": "https://github.com/trending?spoken_language_code=zh",
+      "site_domain": "github.com",
+      "language": "zh-Hans",
+      "categories": [
+        "popular",
+        "engineering",
+        "channels-video"
+      ],
+      "source_kind": "channel",
+      "transport": "rsshub",
+      "featured_rank": 21,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "sspai-matrix",
+      "title": "少数派 Matrix",
+      "subtitle": "少数派写作社区精选长文与真实数字产品体验",
+      "feed_url": "rsshub://sspai/matrix",
+      "fallback_feed_url": null,
+      "site_url": "https://sspai.com/matrix",
+      "site_domain": "sspai.com",
+      "language": "zh-Hans",
+      "categories": [
+        "ai-tech",
+        "writers"
+      ],
+      "source_kind": "feed",
+      "transport": "rsshub",
+      "featured_rank": 22,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "ifanr",
+      "title": "爱范儿",
+      "subtitle": "聚焦新消费、智能硬件与数字生活方式的深度报道",
+      "feed_url": "https://www.ifanr.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.ifanr.com",
+      "site_domain": "ifanr.com",
+      "language": "zh-Hans",
+      "categories": [
+        "ai-tech",
+        "design",
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 23,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "geekpark",
+      "title": "极客公园",
+      "subtitle": "科技创新者、产品设计与商业趋势观察",
+      "feed_url": "https://www.geekpark.net/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://www.geekpark.net",
+      "site_domain": "geekpark.net",
+      "language": "zh-Hans",
+      "categories": [
+        "ai-tech",
+        "finance"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 24,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "solidot",
+      "title": "Solidot 奇客资讯",
+      "subtitle": "开源软件、信息安全与科学界硬核资讯摘要",
+      "feed_url": "https://www.solidot.org/index.rss",
+      "fallback_feed_url": null,
+      "site_url": "https://www.solidot.org",
+      "site_domain": "solidot.org",
+      "language": "zh-Hans",
+      "categories": [
+        "ai-tech",
+        "science",
+        "engineering"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 25,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "huxiu",
+      "title": "虎嗅网",
+      "subtitle": "商业深度报道、科技产业分析与宏观消费观察",
+      "feed_url": "https://www.huxiu.com/rss/0.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://www.huxiu.com",
+      "site_domain": "huxiu.com",
+      "language": "zh-Hans",
+      "categories": [
+        "finance",
+        "news"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 26,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "tmtpost",
+      "title": "钛媒体",
+      "subtitle": "科技财经新闻与产业深度研究",
+      "feed_url": "https://www.tmtpost.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.tmtpost.com",
+      "site_domain": "tmtpost.com",
+      "language": "zh-Hans",
+      "categories": [
+        "finance",
+        "ai-tech"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
       "featured_rank": 27,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "appinn",
+      "title": "小众软件",
+      "subtitle": "发掘免费、轻巧、高效率的跨平台软件与工具",
+      "feed_url": "https://www.appinn.com/feed/",
+      "fallback_feed_url": null,
+      "site_url": "https://www.appinn.com",
+      "site_domain": "appinn.com",
+      "language": "zh-Hans",
+      "categories": [
+        "ai-tech",
+        "design"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 28,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "yystv",
+      "title": "游研社",
+      "subtitle": "泛游戏文化、历史考据与独立作品深度专题",
+      "feed_url": "https://www.yystv.cn/rss/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.yystv.cn",
+      "site_domain": "yystv.cn",
+      "language": "zh-Hans",
+      "categories": [
+        "culture"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 29,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "uisdc",
+      "title": "优设网",
+      "subtitle": "UI/UX 交互设计、品牌视觉与设计工具教程",
+      "feed_url": "https://www.uisdc.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.uisdc.com",
+      "site_domain": "uisdc.com",
+      "language": "zh-Hans",
+      "categories": [
+        "design"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 30,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "toodaylab",
+      "title": "理想生活实验室",
+      "subtitle": "建筑空间、工业设计、时尚与城市生活方式报道",
+      "feed_url": "https://www.toodaylab.com/feed",
+      "fallback_feed_url": null,
+      "site_url": "https://www.toodaylab.com",
+      "site_domain": "toodaylab.com",
+      "language": "zh-Hans",
+      "categories": [
+        "design",
+        "culture"
+      ],
+      "source_kind": "feed",
+      "transport": "direct_rss",
+      "featured_rank": 31,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "guokr-scientific",
@@ -1045,11 +1640,14 @@
       "site_url": "https://www.guokr.com",
       "site_domain": "guokr.com",
       "language": "zh-Hans",
-      "categories": ["science"],
+      "categories": [
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 28,
-      "subscriber_count": null
+      "featured_rank": 32,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "woshipm-popular",
@@ -1060,11 +1658,15 @@
       "site_url": "https://www.woshipm.com",
       "site_domain": "woshipm.com",
       "language": "zh-Hans",
-      "categories": ["design", "tech"],
+      "categories": [
+        "design",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 29,
-      "subscriber_count": null
+      "featured_rank": 33,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "douban-book-latest",
@@ -1075,11 +1677,14 @@
       "site_url": "https://book.douban.com",
       "site_domain": "douban.com",
       "language": "zh-Hans",
-      "categories": ["culture"],
+      "categories": [
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 30,
-      "subscriber_count": null
+      "featured_rank": 34,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "cls-telegraph",
@@ -1090,11 +1695,15 @@
       "site_url": "https://www.cls.cn/telegraph",
       "site_domain": "cls.cn",
       "language": "zh-Hans",
-      "categories": ["finance", "news"],
+      "categories": [
+        "finance",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 31,
-      "subscriber_count": null
+      "featured_rank": 35,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "wallstreetcn-live",
@@ -1105,11 +1714,15 @@
       "site_url": "https://wallstreetcn.com/live/global",
       "site_domain": "wallstreetcn.com",
       "language": "zh-Hans",
-      "categories": ["finance", "news"],
+      "categories": [
+        "finance",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 32,
-      "subscriber_count": null
+      "featured_rank": 36,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "thepaper-featured",
@@ -1120,11 +1733,15 @@
       "site_url": "https://www.thepaper.cn",
       "site_domain": "thepaper.cn",
       "language": "zh-Hans",
-      "categories": ["news", "culture"],
+      "categories": [
+        "news",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 33,
-      "subscriber_count": null
+      "featured_rank": 37,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "iplaysoft",
@@ -1135,11 +1752,14 @@
       "site_url": "https://www.iplaysoft.com",
       "site_domain": "iplaysoft.com",
       "language": "zh-Hans",
-      "categories": ["tech"],
+      "categories": [
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 34,
-      "subscriber_count": null
+      "featured_rank": 38,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "leiphone",
@@ -1150,11 +1770,94 @@
       "site_url": "https://www.leiphone.com",
       "site_domain": "leiphone.com",
       "language": "zh-Hans",
-      "categories": ["tech", "finance"],
+      "categories": [
+        "ai-tech",
+        "finance"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 35,
-      "subscriber_count": null
+      "featured_rank": 39,
+      "subscriber_count": null,
+      "origin_source": "editorial"
+    },
+    {
+      "id": "shengdongjixi-podcast",
+      "title": "声东击西",
+      "subtitle": "跨越时区与文化边界的深度对谈，聚焦科技、媒体与全球观察",
+      "feed_url": "https://feeds.fireside.fm/shengdongjixi/rss",
+      "fallback_feed_url": null,
+      "site_url": "https://etw.fm",
+      "site_domain": "etw.fm",
+      "language": "zh-Hans",
+      "categories": [
+        "podcasts",
+        "culture",
+        "news"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 40,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "deyiwangxing-podcast",
+      "title": "得意忘形",
+      "subtitle": "围绕自我探索、生活哲学、心理学与创造力的长对话播客",
+      "feed_url": "https://feed.xyzfm.space/klaak6nmc3ux",
+      "fallback_feed_url": null,
+      "site_url": "https://podcasts.apple.com/cn/podcast/id1200767928",
+      "site_domain": "podcasts.apple.com",
+      "language": "zh-Hans",
+      "categories": [
+        "podcasts",
+        "culture"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 41,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "luanfanshu-podcast",
+      "title": "乱翻书",
+      "subtitle": "潘乱主持的商业科技与互联网产业深度访谈播客",
+      "feed_url": "https://feed.xyzfm.space/yxuruh3f9mc4",
+      "fallback_feed_url": null,
+      "site_url": "https://podcasts.apple.com/cn/podcast/id1591595410",
+      "site_domain": "podcasts.apple.com",
+      "language": "zh-Hans",
+      "categories": [
+        "podcasts",
+        "ai-tech",
+        "finance"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 42,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
+    },
+    {
+      "id": "bannatie-podcast",
+      "title": "半拿铁 | 商业沉浮录",
+      "subtitle": "讲述全球科技与商业公司兴衰史的深度叙事播客",
+      "feed_url": "https://proxy.wavpub.com/caffebreve.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://podcasts.apple.com/cn/podcast/id1615939013",
+      "site_domain": "podcasts.apple.com",
+      "language": "zh-Hans",
+      "categories": [
+        "podcasts",
+        "finance",
+        "culture"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 43,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
     },
     {
       "id": "twreporter",
@@ -1165,11 +1868,16 @@
       "site_url": "https://www.twreporter.org",
       "site_domain": "twreporter.org",
       "language": "zh-Hant",
-      "categories": ["trending", "news", "culture"],
+      "categories": [
+        "popular",
+        "news",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "technews-tw",
@@ -1180,11 +1888,16 @@
       "site_url": "https://technews.tw",
       "site_domain": "technews.tw",
       "language": "zh-Hant",
-      "categories": ["trending", "tech", "finance"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "finance"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "ithome-tw",
@@ -1195,11 +1908,16 @@
       "site_url": "https://www.ithome.com.tw",
       "site_domain": "ithome.com.tw",
       "language": "zh-Hant",
-      "categories": ["trending", "engineering", "tech"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "bnext-tw",
@@ -1210,11 +1928,36 @@
       "site_url": "https://www.bnext.com.tw",
       "site_domain": "bnext.com.tw",
       "language": "zh-Hant",
-      "categories": ["trending", "finance", "tech"],
+      "categories": [
+        "popular",
+        "finance",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
+    },
+    {
+      "id": "gooaye-podcast",
+      "title": "股癌 Gooaye",
+      "subtitle": "台灣財經、全球市場趨勢與科技產業深度觀點播客",
+      "feed_url": "https://feeds.soundon.fm/podcasts/954689a5-3096-43a4-a80b-7810b219cef3.xml",
+      "fallback_feed_url": null,
+      "site_url": "https://gooaye.com",
+      "site_domain": "gooaye.com",
+      "language": "zh-Hant",
+      "categories": [
+        "popular",
+        "podcasts",
+        "finance"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 5,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
     },
     {
       "id": "inside-tw",
@@ -1225,11 +1968,15 @@
       "site_url": "https://www.inside.com.tw",
       "site_domain": "inside.com.tw",
       "language": "zh-Hant",
-      "categories": ["tech", "news"],
+      "categories": [
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 5,
-      "subscriber_count": null
+      "featured_rank": 6,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "pansci-tw",
@@ -1240,11 +1987,15 @@
       "site_url": "https://pansci.asia",
       "site_domain": "pansci.asia",
       "language": "zh-Hant",
-      "categories": ["science", "culture"],
+      "categories": [
+        "science",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 6,
-      "subscriber_count": null
+      "featured_rank": 7,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "playpcesor",
@@ -1255,11 +2006,16 @@
       "site_url": "https://www.playpcesor.com",
       "site_domain": "playpcesor.com",
       "language": "zh-Hant",
-      "categories": ["tech", "design", "writers"],
+      "categories": [
+        "ai-tech",
+        "design",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
-      "featured_rank": 7,
-      "subscriber_count": null
+      "featured_rank": 8,
+      "subscriber_count": null,
+      "origin_source": "chinese_indie_blogs_isc"
     },
     {
       "id": "blocktrend",
@@ -1270,11 +2026,15 @@
       "site_url": "https://blocktrend.today",
       "site_domain": "blocktrend.today",
       "language": "zh-Hant",
-      "categories": ["finance", "tech"],
+      "categories": [
+        "finance",
+        "ai-tech"
+      ],
       "source_kind": "newsletter",
       "transport": "direct_rss",
-      "featured_rank": 8,
-      "subscriber_count": null
+      "featured_rank": 9,
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "techorange-tw",
@@ -1285,11 +2045,15 @@
       "site_url": "https://buzzorange.com/techorange/",
       "site_domain": "buzzorange.com",
       "language": "zh-Hant",
-      "categories": ["tech", "finance"],
+      "categories": [
+        "ai-tech",
+        "finance"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 9,
-      "subscriber_count": null
+      "featured_rank": 10,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "the-news-lens",
@@ -1300,11 +2064,15 @@
       "site_url": "https://www.thenewslens.com",
       "site_domain": "thenewslens.com",
       "language": "zh-Hant",
-      "categories": ["news", "culture"],
+      "categories": [
+        "news",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 10,
-      "subscriber_count": null
+      "featured_rank": 11,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "unwire-hk",
@@ -1315,11 +2083,15 @@
       "site_url": "https://unwire.hk",
       "site_domain": "unwire.hk",
       "language": "zh-Hant",
-      "categories": ["tech", "design"],
+      "categories": [
+        "ai-tech",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 11,
-      "subscriber_count": null
+      "featured_rank": 12,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "ptt-soft-job",
@@ -1330,11 +2102,15 @@
       "site_url": "https://www.ptt.cc/bbs/Soft_Job/index.html",
       "site_domain": "ptt.cc",
       "language": "zh-Hant",
-      "categories": ["engineering", "channels"],
+      "categories": [
+        "engineering",
+        "channels-video"
+      ],
       "source_kind": "channel",
       "transport": "rsshub",
-      "featured_rank": 12,
-      "subscriber_count": null
+      "featured_rank": 13,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "hatena-hotentry-it",
@@ -1345,11 +2121,16 @@
       "site_url": "https://b.hatena.ne.jp/hotentry/it",
       "site_domain": "b.hatena.ne.jp",
       "language": "ja",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "zenn-trending",
@@ -1360,11 +2141,15 @@
       "site_url": "https://zenn.dev",
       "site_domain": "zenn.dev",
       "language": "ja",
-      "categories": ["trending", "engineering"],
+      "categories": [
+        "popular",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "qiita-popular",
@@ -1375,11 +2160,15 @@
       "site_url": "https://qiita.com",
       "site_domain": "qiita.com",
       "language": "ja",
-      "categories": ["trending", "engineering"],
+      "categories": [
+        "popular",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "publickey-jp",
@@ -1390,11 +2179,16 @@
       "site_url": "https://www.publickey1.jp",
       "site_domain": "publickey1.jp",
       "language": "ja",
-      "categories": ["trending", "engineering", "tech"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "hatena-hotentry-all",
@@ -1405,11 +2199,16 @@
       "site_url": "https://b.hatena.ne.jp/hotentry",
       "site_domain": "b.hatena.ne.jp",
       "language": "ja",
-      "categories": ["trending", "news", "culture"],
+      "categories": [
+        "popular",
+        "news",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "github-trending-ja",
@@ -1420,11 +2219,37 @@
       "site_url": "https://github.com/trending?spoken_language_code=ja",
       "site_domain": "github.com",
       "language": "ja",
-      "categories": ["trending", "engineering", "channels"],
+      "categories": [
+        "popular",
+        "engineering",
+        "channels-video"
+      ],
       "source_kind": "channel",
       "transport": "rsshub",
       "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "rsshub"
+    },
+    {
+      "id": "rebuild-fm-podcast",
+      "title": "Rebuild",
+      "subtitle": "Tatsuhiko Miyagawa によるウェブ開発・プログラミング・テック業界のポッドキャスト",
+      "feed_url": "https://feeds.rebuild.fm/rebuildfm",
+      "fallback_feed_url": null,
+      "site_url": "https://rebuild.fm",
+      "site_domain": "rebuild.fm",
+      "language": "ja",
+      "categories": [
+        "popular",
+        "podcasts",
+        "engineering",
+        "ai-tech"
+      ],
+      "source_kind": "podcast",
+      "transport": "direct_rss",
+      "featured_rank": 7,
+      "subscriber_count": null,
+      "origin_source": "apple_podcasts_top"
     },
     {
       "id": "gigazine-jp",
@@ -1435,11 +2260,16 @@
       "site_url": "https://gigazine.net",
       "site_domain": "gigazine.net",
       "language": "ja",
-      "categories": ["tech", "science", "news"],
+      "categories": [
+        "ai-tech",
+        "science",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 7,
-      "subscriber_count": null
+      "featured_rank": 8,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "itmedia-news",
@@ -1450,11 +2280,15 @@
       "site_url": "https://www.itmedia.co.jp/news/",
       "site_domain": "itmedia.co.jp",
       "language": "ja",
-      "categories": ["tech", "news"],
+      "categories": [
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 8,
-      "subscriber_count": null
+      "featured_rank": 9,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "nhk-news",
@@ -1465,11 +2299,14 @@
       "site_url": "https://www3.nhk.or.jp/news/",
       "site_domain": "nhk.or.jp",
       "language": "ja",
-      "categories": ["news"],
+      "categories": [
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 9,
-      "subscriber_count": null
+      "featured_rank": 10,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "gihyo-jp",
@@ -1480,11 +2317,14 @@
       "site_url": "https://gihyo.jp",
       "site_domain": "gihyo.jp",
       "language": "ja",
-      "categories": ["engineering"],
+      "categories": [
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 10,
-      "subscriber_count": null
+      "featured_rank": 11,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "pc-watch-jp",
@@ -1495,11 +2335,14 @@
       "site_url": "https://pc.watch.impress.co.jp",
       "site_domain": "pc.watch.impress.co.jp",
       "language": "ja",
-      "categories": ["tech"],
+      "categories": [
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 11,
-      "subscriber_count": null
+      "featured_rank": 12,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "forest-watch-jp",
@@ -1510,11 +2353,14 @@
       "site_url": "https://forest.watch.impress.co.jp",
       "site_domain": "forest.watch.impress.co.jp",
       "language": "ja",
-      "categories": ["tech"],
+      "categories": [
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 12,
-      "subscriber_count": null
+      "featured_rank": 13,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "coliss-jp",
@@ -1525,11 +2371,14 @@
       "site_url": "https://coliss.com",
       "site_domain": "coliss.com",
       "language": "ja",
-      "categories": ["design"],
+      "categories": [
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 13,
-      "subscriber_count": null
+      "featured_rank": 14,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "gizmodo-jp",
@@ -1540,11 +2389,15 @@
       "site_url": "https://www.gizmodo.jp",
       "site_domain": "gizmodo.jp",
       "language": "ja",
-      "categories": ["tech", "design"],
+      "categories": [
+        "ai-tech",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
-      "featured_rank": 14,
-      "subscriber_count": null
+      "featured_rank": 15,
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "note-featured-jp",
@@ -1555,11 +2408,15 @@
       "site_url": "https://note.com",
       "site_domain": "note.com",
       "language": "ja",
-      "categories": ["culture", "writers"],
+      "categories": [
+        "culture",
+        "writers"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
-      "featured_rank": 15,
-      "subscriber_count": null
+      "featured_rank": 16,
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "geeknews-kr",
@@ -1570,11 +2427,16 @@
       "site_url": "https://news.hada.io",
       "site_domain": "news.hada.io",
       "language": "ko",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "toss-tech",
@@ -1585,11 +2447,16 @@
       "site_url": "https://toss.tech",
       "site_domain": "toss.tech",
       "language": "ko",
-      "categories": ["trending", "engineering", "design"],
+      "categories": [
+        "popular",
+        "engineering",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "kakao-tech",
@@ -1600,11 +2467,16 @@
       "site_url": "https://tech.kakao.com",
       "site_domain": "tech.kakao.com",
       "language": "ko",
-      "categories": ["trending", "engineering", "tech"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "woowabros-tech",
@@ -1615,11 +2487,15 @@
       "site_url": "https://techblog.woowahan.com",
       "site_domain": "techblog.woowahan.com",
       "language": "ko",
-      "categories": ["trending", "engineering"],
+      "categories": [
+        "popular",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "velog-trending",
@@ -1630,11 +2506,16 @@
       "site_url": "https://velog.io",
       "site_domain": "velog.io",
       "language": "ko",
-      "categories": ["trending", "engineering", "writers"],
+      "categories": [
+        "popular",
+        "engineering",
+        "writers"
+      ],
       "source_kind": "feed",
       "transport": "rsshub",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "rsshub"
     },
     {
       "id": "yozm-it",
@@ -1645,11 +2526,15 @@
       "site_url": "https://yozm.wishket.com/magazine/",
       "site_domain": "yozm.wishket.com",
       "language": "ko",
-      "categories": ["tech", "design"],
+      "categories": [
+        "ai-tech",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "naver-d2",
@@ -1660,11 +2545,15 @@
       "site_url": "https://d2.naver.com",
       "site_domain": "d2.naver.com",
       "language": "ko",
-      "categories": ["engineering", "tech"],
+      "categories": [
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 7,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "daangn-tech",
@@ -1675,11 +2564,15 @@
       "site_url": "https://medium.com/daangn",
       "site_domain": "medium.com",
       "language": "ko",
-      "categories": ["engineering", "design"],
+      "categories": [
+        "engineering",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 8,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "banksalad-tech",
@@ -1690,11 +2583,15 @@
       "site_url": "https://blog.banksalad.com",
       "site_domain": "blog.banksalad.com",
       "language": "ko",
-      "categories": ["engineering", "finance"],
+      "categories": [
+        "engineering",
+        "finance"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 9,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "zdnet-kr",
@@ -1705,11 +2602,15 @@
       "site_url": "https://zdnet.co.kr",
       "site_domain": "zdnet.co.kr",
       "language": "ko",
-      "categories": ["news", "tech"],
+      "categories": [
+        "news",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 10,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "xataka-es",
@@ -1720,11 +2621,16 @@
       "site_url": "https://www.xataka.com",
       "site_domain": "xataka.com",
       "language": "es",
-      "categories": ["trending", "tech", "science"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "genbeta-es",
@@ -1735,11 +2641,16 @@
       "site_url": "https://www.genbeta.com",
       "site_domain": "genbeta.com",
       "language": "es",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "hipertextual-es",
@@ -1750,11 +2661,15 @@
       "site_url": "https://hipertextual.com",
       "site_domain": "hipertextual.com",
       "language": "es",
-      "categories": ["tech", "culture"],
+      "categories": [
+        "ai-tech",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "microsiervos-es",
@@ -1765,11 +2680,15 @@
       "site_url": "https://www.microsiervos.com",
       "site_domain": "microsiervos.com",
       "language": "es",
-      "categories": ["science", "culture"],
+      "categories": [
+        "science",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "kagi_smallweb"
     },
     {
       "id": "eldiario-es",
@@ -1780,11 +2699,14 @@
       "site_url": "https://www.eldiario.es",
       "site_domain": "eldiario.es",
       "language": "es",
-      "categories": ["news"],
+      "categories": [
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "bbc-mundo-es",
@@ -1795,11 +2717,15 @@
       "site_url": "https://www.bbc.com/mundo",
       "site_domain": "bbc.com",
       "language": "es",
-      "categories": ["news", "science"],
+      "categories": [
+        "news",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "korben-fr",
@@ -1810,11 +2736,16 @@
       "site_url": "https://korben.info",
       "site_domain": "korben.info",
       "language": "fr",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "kagi_smallweb"
     },
     {
       "id": "next-ink-fr",
@@ -1825,11 +2756,16 @@
       "site_url": "https://next.ink",
       "site_domain": "next.ink",
       "language": "fr",
-      "categories": ["trending", "tech", "news"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "numerama-fr",
@@ -1840,11 +2776,16 @@
       "site_url": "https://www.numerama.com",
       "site_domain": "numerama.com",
       "language": "fr",
-      "categories": ["tech", "science", "culture"],
+      "categories": [
+        "ai-tech",
+        "science",
+        "culture"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "frandroid-fr",
@@ -1855,11 +2796,15 @@
       "site_url": "https://www.frandroid.com",
       "site_domain": "frandroid.com",
       "language": "fr",
-      "categories": ["tech", "design"],
+      "categories": [
+        "ai-tech",
+        "design"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "linuxfr-fr",
@@ -1870,11 +2815,14 @@
       "site_url": "https://linuxfr.org",
       "site_domain": "linuxfr.org",
       "language": "fr",
-      "categories": ["engineering"],
+      "categories": [
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "france24-fr",
@@ -1885,11 +2833,14 @@
       "site_url": "https://www.france24.com/fr/",
       "site_domain": "france24.com",
       "language": "fr",
-      "categories": ["news"],
+      "categories": [
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "heise-online-de",
@@ -1900,11 +2851,16 @@
       "site_url": "https://www.heise.de",
       "site_domain": "heise.de",
       "language": "de",
-      "categories": ["trending", "tech", "engineering"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "netzpolitik-de",
@@ -1915,11 +2871,16 @@
       "site_url": "https://netzpolitik.org",
       "site_domain": "netzpolitik.org",
       "language": "de",
-      "categories": ["trending", "news", "tech"],
+      "categories": [
+        "popular",
+        "news",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "golem-de",
@@ -1930,11 +2891,15 @@
       "site_url": "https://www.golem.de",
       "site_domain": "golem.de",
       "language": "de",
-      "categories": ["tech", "engineering"],
+      "categories": [
+        "ai-tech",
+        "engineering"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "t3n-de",
@@ -1945,11 +2910,15 @@
       "site_url": "https://t3n.de",
       "site_domain": "t3n.de",
       "language": "de",
-      "categories": ["tech", "finance"],
+      "categories": [
+        "ai-tech",
+        "finance"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "tagesschau-de",
@@ -1960,11 +2929,14 @@
       "site_url": "https://www.tagesschau.de",
       "site_domain": "tagesschau.de",
       "language": "de",
-      "categories": ["news"],
+      "categories": [
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "spektrum-de",
@@ -1975,11 +2947,14 @@
       "site_url": "https://www.spektrum.de",
       "site_domain": "spektrum.de",
       "language": "de",
-      "categories": ["science"],
+      "categories": [
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 6,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "tabnews-pt",
@@ -1990,11 +2965,16 @@
       "site_url": "https://www.tabnews.com.br",
       "site_domain": "tabnews.com.br",
       "language": "pt",
-      "categories": ["trending", "engineering", "tech"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "editorial"
     },
     {
       "id": "tecnoblog-pt",
@@ -2005,11 +2985,16 @@
       "site_url": "https://tecnoblog.net",
       "site_domain": "tecnoblog.net",
       "language": "pt",
-      "categories": ["trending", "tech", "news"],
+      "categories": [
+        "popular",
+        "ai-tech",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "manual-do-usuario-pt",
@@ -2020,11 +3005,16 @@
       "site_url": "https://manualdousuario.net",
       "site_domain": "manualdousuario.net",
       "language": "pt",
-      "categories": ["tech", "culture", "writers"],
+      "categories": [
+        "ai-tech",
+        "culture",
+        "writers"
+      ],
       "source_kind": "writer",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "kagi_smallweb"
     },
     {
       "id": "meiobit-pt",
@@ -2035,11 +3025,15 @@
       "site_url": "https://meiobit.com",
       "site_domain": "meiobit.com",
       "language": "pt",
-      "categories": ["tech", "science"],
+      "categories": [
+        "ai-tech",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "bbc-brasil-pt",
@@ -2050,11 +3044,14 @@
       "site_url": "https://www.bbc.com/portuguese",
       "site_domain": "bbc.com",
       "language": "pt",
-      "categories": ["news"],
+      "categories": [
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 5,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "habr-best-ru",
@@ -2065,11 +3062,16 @@
       "site_url": "https://habr.com/ru/",
       "site_domain": "habr.com",
       "language": "ru",
-      "categories": ["trending", "engineering", "tech"],
+      "categories": [
+        "popular",
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "nplus1-ru",
@@ -2080,11 +3082,15 @@
       "site_url": "https://nplus1.ru",
       "site_domain": "nplus1.ru",
       "language": "ru",
-      "categories": ["trending", "science"],
+      "categories": [
+        "popular",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "tproger-ru",
@@ -2095,11 +3101,15 @@
       "site_url": "https://tproger.ru",
       "site_domain": "tproger.ru",
       "language": "ru",
-      "categories": ["engineering", "tech"],
+      "categories": [
+        "engineering",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "vc-ru",
@@ -2110,11 +3120,15 @@
       "site_url": "https://vc.ru",
       "site_domain": "vc.ru",
       "language": "ru",
-      "categories": ["finance", "tech"],
+      "categories": [
+        "finance",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "aljazeera-ar",
@@ -2125,11 +3139,15 @@
       "site_url": "https://www.aljazeera.net",
       "site_domain": "aljazeera.net",
       "language": "ar",
-      "categories": ["trending", "news"],
+      "categories": [
+        "popular",
+        "news"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 1,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "aitnews-ar",
@@ -2140,11 +3158,15 @@
       "site_url": "https://aitnews.com",
       "site_domain": "aitnews.com",
       "language": "ar",
-      "categories": ["trending", "tech"],
+      "categories": [
+        "popular",
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 2,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "tech-wd-ar",
@@ -2155,11 +3177,14 @@
       "site_url": "https://www.tech-wd.com/wd/",
       "site_domain": "tech-wd.com",
       "language": "ar",
-      "categories": ["tech"],
+      "categories": [
+        "ai-tech"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 3,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     },
     {
       "id": "bbc-arabic-ar",
@@ -2170,11 +3195,15 @@
       "site_url": "https://www.bbc.com/arabic",
       "site_domain": "bbc.com",
       "language": "ar",
-      "categories": ["news", "science"],
+      "categories": [
+        "news",
+        "science"
+      ],
       "source_kind": "feed",
       "transport": "direct_rss",
       "featured_rank": 4,
-      "subscriber_count": null
+      "subscriber_count": null,
+      "origin_source": "awesome_rss_cc0"
     }
   ],
   "route_builders": [
@@ -2187,7 +3216,19 @@
       "hint": "Channel @handle",
       "route_template": "rsshub://youtube/user/{input}",
       "site_domain": "youtube.com",
-      "languages": ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
     },
     {
       "id": "github-releases",
@@ -2198,7 +3239,19 @@
       "hint": "Repository owner/repo",
       "route_template": "rsshub://github/release/{input}",
       "site_domain": "github.com",
-      "languages": ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
     },
     {
       "id": "github-trending",
@@ -2209,7 +3262,19 @@
       "hint": "Programming language slug (or any)",
       "route_template": "rsshub://github/trending/daily/{input}",
       "site_domain": "github.com",
-      "languages": ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
     },
     {
       "id": "telegram-channel",
@@ -2220,7 +3285,19 @@
       "hint": "Public channel username",
       "route_template": "rsshub://telegram/channel/{input}",
       "site_domain": "t.me",
-      "languages": ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
     },
     {
       "id": "bilibili-space",
@@ -2231,7 +3308,11 @@
       "hint": "Creator numeric UID",
       "route_template": "rsshub://bilibili/user/video/{input}",
       "site_domain": "bilibili.com",
-      "languages": ["zh-Hans", "zh-Hant", "ja"]
+      "languages": [
+        "zh-Hans",
+        "zh-Hant",
+        "ja"
+      ]
     },
     {
       "id": "substack-publication",
@@ -2242,7 +3323,13 @@
       "hint": "Publication subdomain",
       "route_template": "https://{input}.substack.com/feed",
       "site_domain": "substack.com",
-      "languages": ["en", "es", "fr", "de", "pt"]
+      "languages": [
+        "en",
+        "es",
+        "fr",
+        "de",
+        "pt"
+      ]
     },
     {
       "id": "sspai-tag",
@@ -2253,7 +3340,10 @@
       "hint": "Tag or topic name",
       "route_template": "rsshub://sspai/tag/{input}",
       "site_domain": "sspai.com",
-      "languages": ["zh-Hans", "zh-Hant"]
+      "languages": [
+        "zh-Hans",
+        "zh-Hant"
+      ]
     },
     {
       "id": "reddit-subreddit",
@@ -2264,7 +3354,13 @@
       "hint": "Subreddit name (without r/)",
       "route_template": "rsshub://reddit/subreddit/{input}",
       "site_domain": "reddit.com",
-      "languages": ["en", "es", "fr", "de", "pt"]
+      "languages": [
+        "en",
+        "es",
+        "fr",
+        "de",
+        "pt"
+      ]
     }
   ]
 }

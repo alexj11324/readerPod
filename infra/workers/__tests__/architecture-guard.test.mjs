@@ -189,12 +189,19 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
   });
 
   it("SSOT shared/feed-directory-v1.json satisfies strict multi-language schema, zero fabricated counts, and valid URLs", () => {
-    const raw = JSON.parse(readText("shared/feed-directory-v1.json"));
+    const rawText = readText("shared/feed-directory-v1.json");
+    assert.equal(
+      rawText.includes("sparkles"),
+      false,
+      "shared/feed-directory-v1.json must contain ZERO \"sparkles\" icons or references"
+    );
+
+    const raw = JSON.parse(rawText);
     assert.equal(raw.contract_version, 1);
     assert.ok(Array.isArray(raw.items), "items must be an array");
     assert.ok(
-      raw.items.length >= 125 && raw.items.length <= 145,
-      `Expected 125-145 curated items in shared/feed-directory-v1.json, got ${raw.items.length}`
+      raw.items.length >= 150 && raw.items.length <= 200,
+      `Expected 150-200 curated items in shared/feed-directory-v1.json, got ${raw.items.length}`
     );
     assert.ok(Array.isArray(raw.route_builders), "route_builders must be an array");
     assert.ok(
@@ -204,8 +211,19 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
 
     const allowedKinds = new Set(["feed", "writer", "newsletter", "podcast", "video", "channel"]);
     const allowedTransports = new Set(["direct_rss", "rsshub"]);
+    const allowedOriginSources = new Set([
+      "hn_popular_blogs",
+      "chinese_indie_blogs_isc",
+      "awesome_rss_cc0",
+      "kagi_smallweb",
+      "apple_podcasts_top",
+      "rsshub",
+      "editorial",
+    ]);
     const seenIds = new Set();
     const seenFeedUrls = new Set();
+    const seenFallbackFeedUrls = new Set();
+    const seenCategories = new Set();
     const langCounts = new Map();
 
     for (const item of raw.items) {
@@ -230,6 +248,12 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       }
       if (item.fallback_feed_url !== null && item.fallback_feed_url !== undefined) {
         assert.match(item.fallback_feed_url, /^https?:\/\//i, `Invalid fallback_feed_url on ${item.id}`);
+        const fbLower = item.fallback_feed_url.toLowerCase();
+        assert.ok(
+          !seenFallbackFeedUrls.has(fbLower),
+          `Duplicate non-null fallback_feed_url: ${item.fallback_feed_url}`
+        );
+        seenFallbackFeedUrls.add(fbLower);
       }
       assert.match(item.site_url, /^https?:\/\//i, `site_url must be http(s) on ${item.id}`);
       assert.equal(typeof item.site_domain, "string");
@@ -238,11 +262,36 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       assert.ok(item.language.length >= 2, `Invalid language on ${item.id}`);
       langCounts.set(item.language, (langCounts.get(item.language) || 0) + 1);
       assert.ok(Array.isArray(item.categories) && item.categories.length > 0, `Missing categories on ${item.id}`);
+      assert.equal(
+        item.categories.includes("trending"),
+        false,
+        `Legacy "trending" category must be replaced with "popular" on ${item.id}`
+      );
+      for (const cat of item.categories) {
+        seenCategories.add(cat);
+      }
       assert.ok(allowedKinds.has(item.source_kind), `Invalid source_kind on ${item.id}: ${item.source_kind}`);
       assert.equal(typeof item.featured_rank, "number");
       assert.ok(Number.isInteger(item.featured_rank) && item.featured_rank >= 1);
       assert.equal(item.subscriber_count, null, `subscriber_count MUST always be null (no fabricated counts): ${item.id}`);
+      if (item.origin_source !== undefined) {
+        assert.ok(
+          allowedOriginSources.has(item.origin_source),
+          `Unexpected origin_source on ${item.id}: ${item.origin_source}`
+        );
+      }
     }
+
+    for (const fbUrl of seenFallbackFeedUrls) {
+      assert.equal(
+        seenFeedUrls.has(fbUrl),
+        false,
+        `fallback_feed_url collides with another item's feed_url: ${fbUrl}`
+      );
+    }
+
+    assert.ok(seenCategories.has("popular"), 'shared/feed-directory-v1.json must include "popular" category');
+    assert.ok(seenCategories.has("podcasts"), 'shared/feed-directory-v1.json must include "podcasts" category');
 
     for (const requiredLang of ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]) {
       assert.ok((langCounts.get(requiredLang) || 0) >= 4, `Expected >=4 feeds for language ${requiredLang}`);
@@ -252,11 +301,13 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     assert.ok(sspai, "shared/feed-directory-v1.json must include sspai-index");
     assert.equal(sspai.feed_url, "rsshub://sspai/index");
     assert.equal(sspai.fallback_feed_url, "https://sspai.com/feed");
+    assert.ok(sspai.featured_rank > 1, "sspai-index must not be artificially pinned at featured_rank 1");
 
     const seenBuilderIds = new Set();
     for (const builder of raw.route_builders) {
       assert.ok(builder.id && !seenBuilderIds.has(builder.id), `Duplicate builder id: ${builder.id}`);
       seenBuilderIds.add(builder.id);
+      assert.equal(builder.icon.includes("sparkles"), false, `Builder ${builder.id} must not use sparkles icon`);
       assert.ok(builder.route_template.includes("{input}"), `route_template must contain {input}: ${builder.id}`);
       assert.ok(Array.isArray(builder.languages) && builder.languages.length > 0);
     }
