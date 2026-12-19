@@ -105,9 +105,10 @@ public struct QueueListView: View {
         .navigationDestination(isPresented: $isShowingArchive) {
             ArchiveListView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
         }
-        .navigationDestination(isPresented: $isShowingSaveGuide) {
-            QueueSafariSaveGuide()
-                .toolbarVisibility(.hidden, for: .tabBar)
+        .sheet(isPresented: $isShowingSaveGuide) {
+            QueueShareGuideSheet(destinationName: queueShareDestinationName)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 8) {
@@ -687,57 +688,5 @@ private struct QueueSaveGuideLink: View {
         .buttonStyle(.plain)
         .accessibilityLabel("See how to save from Safari")
         .accessibilityIdentifier("queue.saveGuide.open")
-    }
-}
-
-private struct QueueSafariSaveGuide: View {
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                    Text("Save a page to your Queue")
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text("On the page you want to save in Safari, tap Share.")
-                    Label {
-                        Text("Choose \(queueShareDestinationName) in the row of apps.")
-                    } icon: {
-                        Image("BrandAppIcon")
-                            .resizable()
-                            .scaledToFit()
-                            .frame(width: DesignTokens.Spacing.xxl, height: DesignTokens.Spacing.xxl)
-                            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sm))
-                            .accessibilityHidden(true)
-                    }
-                    .accessibilityIdentifier("queue.saveGuide.destination")
-                }
-                .font(.body)
-
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                    Text("iOS Share sheet example")
-                        .font(.subheadline.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text("Screenshot only. Your apps may be in a different order.")
-                        .font(.subheadline)
-                        .accessibilityIdentifier("queue.saveGuide.note")
-                    Image("QueueSafariShareExample")
-                        .resizable()
-                        .scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg))
-                        .padding(.top, DesignTokens.Spacing.xs)
-                        .accessibilityHidden(true)
-                        .allowsHitTesting(false)
-                }
-                Text("Don’t see \(queueShareDestinationName)? Swipe the row of apps, then tap More at the end of that row.")
-                    .font(.subheadline)
-            }
-            .foregroundStyle(.primary)
-            .frame(maxWidth: 480, alignment: .leading)
-            .padding(DesignTokens.Spacing.lg)
-            .frame(maxWidth: .infinity)
-        }
-        .navigationTitle("Save from Safari")
-        .navigationBarTitleDisplayMode(.inline)
-        .accessibilityIdentifier("queue.saveGuide")
     }
 }

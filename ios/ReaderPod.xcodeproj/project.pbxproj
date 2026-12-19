@@ -176,6 +176,7 @@
 		D792150071002F998CF555EE /* ArticleHeroVideoBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A03D642982FC7C7A175DA9A /* ArticleHeroVideoBannerView.swift */; };
 		D831F3BD1A4382FB02D955D3 /* ProfileSubscriptionStatusView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 734AD8590A59E6B032062093 /* ProfileSubscriptionStatusView.swift */; };
 		D8367BBF9D43D7283B4605BF /* LiveWebArticleExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AC62A641DD444E052F8BCA5 /* LiveWebArticleExtractor.swift */; };
+		D95E8D29FD205AC4E77BE641 /* QueueShareGuideSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = F7E5E30F3EC8B7930143A1B5 /* QueueShareGuideSheet.swift */; };
 		DB17D11CE4276EFBDDF986AA /* ReaderPodSpotlightSettingsUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A6ECDB12D5AC169C1746795 /* ReaderPodSpotlightSettingsUITests.swift */; };
 		DBF5633C2AD7D7F8074E53F2 /* ProfileSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B99BAAEC8E483FC2880146DA /* ProfileSheetView.swift */; };
 		DC70B1E40F640F0892DB06E7 /* mimo_en_mia.png in Resources */ = {isa = PBXBuildFile; fileRef = E97165A35EC6C14F4543E3BA /* mimo_en_mia.png */; };
@@ -448,6 +449,7 @@
 		EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextKit2NativeReaderTests.swift; sourceTree = "<group>"; };
 		F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAcceptanceUITests.swift; sourceTree = "<group>"; };
 		F77F045B53BBA64E380122C0 /* edge_es_elvira.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_es_elvira.png; sourceTree = "<group>"; };
+		F7E5E30F3EC8B7930143A1B5 /* QueueShareGuideSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueShareGuideSheet.swift; sourceTree = "<group>"; };
 		F859BE5321D88022312B08C8 /* VoiceOrbView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VoiceOrbView.swift; sourceTree = "<group>"; };
 		F9850DDFAE290BF67EFBAEE4 /* ReaderPodAppStore+Spotlight.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ReaderPodAppStore+Spotlight.swift"; sourceTree = "<group>"; };
 		F9BBABA0F38DEC75B7CCADC9 /* ReaderModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderModels.swift; sourceTree = "<group>"; };
@@ -557,6 +559,7 @@
 				1CE82134F4627D4F324A370C /* ClipboardLinkPromptBanner.swift */,
 				1480E3EF8E5A43C7C0D958C6 /* QueueListView.swift */,
 				DF86ECE8792AC3F2E37F8366 /* QueueRowComponents.swift */,
+				F7E5E30F3EC8B7930143A1B5 /* QueueShareGuideSheet.swift */,
 				73CF17D0AE118314580AF85A /* QueueSheetsView.swift */,
 				57F54EC699439BF9E5670A01 /* QueueToolbarsAndArchiveView.swift */,
 			);
@@ -1298,6 +1301,7 @@
 				5287BCA64DE554A3CE0BD310 /* PublisherFaviconLoader.swift in Sources */,
 				F7ACF953642C4CB6923F4086 /* QueueListView.swift in Sources */,
 				4314FCE7F347CEFB250534E3 /* QueueRowComponents.swift in Sources */,
+				D95E8D29FD205AC4E77BE641 /* QueueShareGuideSheet.swift in Sources */,
 				064F833AFEAA10B429CD60A4 /* QueueSheetsView.swift in Sources */,
 				B227FDBC3FB9C8C77F69A5A0 /* QueueToolbarsAndArchiveView.swift in Sources */,
 				7439796E1EC2C2564F8B4F33 /* RSSFeedFetcher.swift in Sources */,

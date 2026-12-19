@@ -143,15 +143,25 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let guide = app.buttons["queue.saveGuide.open"]
         XCTAssertTrue(guide.isHittable)
         guide.tap()
-        let guideBar = app.navigationBars["Save from Safari"]
-        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
-        XCTAssertTrue(app.descendants(matching: .any)["queue.saveGuide.destination"].firstMatch.exists)
-        XCTAssertTrue(app.staticTexts["queue.saveGuide.note"].exists)
+        let guideScreen = app.descendants(matching: .any)["queue.saveGuide.screen"].firstMatch
+        XCTAssertTrue(guideScreen.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Save from Any App"].exists)
+        let illustration = app.descendants(matching: .any)["queue.saveGuide.illustration"].firstMatch
+        XCTAssertTrue(illustration.exists)
+        XCTAssertTrue(illustration.label.contains("ReaderPod"))
         XCTAssertFalse(app.buttons["Copy"].exists, "The pictured iOS actions are not controls")
-        XCTAssertFalse(app.buttons["View More"].exists)
-        snap("05_candidate_safari_guide")
-        guideBar.buttons.firstMatch.tap()
-        XCTAssertEqual(waitForElementToDisappear(guideBar), .completed)
+        XCTAssertFalse(app.buttons["Add to Reading List"].exists, "The pictured iOS actions are not controls")
+        XCTAssertTrue(app.buttons["queue.saveGuide.openShareMenu"].isHittable)
+        snap("05_candidate_share_guide")
+        let pinTab = app.buttons["Pin to Top"].firstMatch
+        XCTAssertTrue(pinTab.isHittable)
+        pinTab.tap()
+        XCTAssertTrue(illustration.label.contains("Favorites"))
+        snap("06_candidate_share_guide_pin")
+        let close = app.buttons["queue.saveGuide.close"]
+        XCTAssertTrue(close.isHittable)
+        close.tap()
+        XCTAssertEqual(waitForElementToDisappear(guideScreen), .completed)
 
         dismiss.tap()
         XCTAssertEqual(waitForElementToDisappear(hint), .completed)
@@ -164,7 +174,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let help = app.buttons["How to save from Safari"].firstMatch
         XCTAssertTrue(help.waitForExistence(timeout: 5))
         help.tap()
-        XCTAssertTrue(guideBar.waitForExistence(timeout: 5))
+        XCTAssertTrue(guideScreen.waitForExistence(timeout: 5))
     }
 
     @MainActor
