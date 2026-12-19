@@ -19,13 +19,10 @@ public func snappedAudioPlaybackSpeed(_ rate: Double) -> Double {
     return AudioPlaybackSpeedPresets.min(by: { abs($0 - rate) < abs($1 - rate) }) ?? 1.0
 }
 
-/// Formats a playback speed cleanly as `0.8x`, `1x`, `1.3x`, `1.5x`, `1.8x`, `2x`.
+/// Formats a playback speed cleanly using locale-aware decimals (e.g. `0.8×`, `1×`, `1.3×`, `1.5×`, `1.8×`, `2×`).
 public func formatAudioPlaybackSpeed(_ rate: Double) -> String {
     let snapped = snappedAudioPlaybackSpeed(rate)
-    if abs(snapped.rounded() - snapped) < 0.001 {
-        return "\(Int(snapped.rounded()))x"
-    }
-    return String(format: "%.1fx", snapped)
+    return snapped.formatted(.number.precision(.fractionLength(0...1))) + "×"
 }
 
 public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
@@ -36,15 +33,15 @@ public enum AudioTrackMode: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .original: return "Original"
-        case .translated: return "Translated"
+        case .original: return String(localized: "Original")
+        case .translated: return String(localized: "Translated")
         }
     }
 
     public var shortLabel: String {
         switch self {
-        case .original: return "Original"
-        case .translated: return "Translated"
+        case .original: return String(localized: "Original")
+        case .translated: return String(localized: "Translated")
         }
     }
 }
@@ -58,9 +55,12 @@ public enum SleepTimerOption: Equatable, Sendable {
     public var shortBadge: String? {
         switch self {
         case .off: return nil
-        case .minutes(let m): return m == 60 ? "1h" : "\(m)m"
-        case .endOfSection: return "Ch."
-        case .endOfArticle: return "End"
+        case .minutes(let m):
+            return m == 60
+                ? String(localized: "1h", comment: "Compact sleep timer badge for 1 hour")
+                : String(localized: "\(m)m", comment: "Compact sleep timer badge for minutes remaining")
+        case .endOfSection: return String(localized: "Ch.", comment: "Compact sleep timer badge for end of section")
+        case .endOfArticle: return String(localized: "End", comment: "Compact sleep timer badge for end of article")
         }
     }
 }
@@ -78,8 +78,8 @@ public enum TranscriptGenerationError: Equatable, Sendable {
 
     public var title: String {
         switch self {
-        case .authRequired: return "Sign In Required"
-        case .retryable: return "Transcription Failed"
+        case .authRequired: return String(localized: "Sign In Required")
+        case .retryable: return String(localized: "Transcription Failed")
         }
     }
 
@@ -204,11 +204,11 @@ public final class AudioPlayerController: NSObject {
 
     public var remainingMinutesLabel: String {
         if remainingSeconds <= 1 {
-            return "Done"
+            return String(localized: "Done")
         }
         let adjustedSeconds = remainingSeconds / max(playbackRate, 0.5)
         let mins = max(1, Int(ceil(adjustedSeconds / 60.0)))
-        return "\(mins) min left"
+        return String(localized: "\(mins) min left")
     }
 
     private static let enhanceDialogueDefaultsKey = "readerpod.audio.enhanceDialogue"
@@ -709,7 +709,7 @@ public final class AudioPlayerController: NSObject {
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
             guard let lease = LiveServicesManager.productReadLease else {
-                self.previewState = .failed(voice.id, .retryable("Sign in to preview this voice."))
+                self.previewState = .failed(voice.id, .retryable(String(localized: "Sign in to preview this voice.")))
                 return
             }
             self.configureAudioSession()
@@ -729,7 +729,7 @@ public final class AudioPlayerController: NSObject {
                         if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
                             self.previewState = .failed(
                                 voice.id,
-                                .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
+                                .retryable(String(localized: "Unable to load preview for \(voice.displayName). Check your connection and try again."))
                             )
                         }
                     }
@@ -748,7 +748,7 @@ public final class AudioPlayerController: NSObject {
                 request = authorized
             } catch {
                 if self.previewState == .loading(voice.id), !Task.isCancelled {
-                    self.previewState = .failed(voice.id, .retryable("Unable to verify your session. Sign in and try again."))
+                    self.previewState = .failed(voice.id, .retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
                 }
                 return
             }
@@ -788,7 +788,7 @@ public final class AudioPlayerController: NSObject {
                         self.previewState = .failed(
                             voice.id,
                             (error as? EdgeQuotaError).map(AudioPlaybackFailure.admission)
-                                ?? .retryable("Unable to load preview for \(voice.displayName). Check your connection and try again.")
+                                ?? .retryable(String(localized: "Unable to load preview for \(voice.displayName). Check your connection and try again."))
                         )
                     }
                 }
@@ -1220,14 +1220,14 @@ public final class AudioPlayerController: NSObject {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed:
-                return "You appear to be offline. Check your connection and tap to retry."
+                return String(localized: "You appear to be offline. Check your connection and tap to retry.")
             case .timedOut:
-                return "Audio stream timed out. Check your connection and tap to retry."
+                return String(localized: "Audio stream timed out. Check your connection and tap to retry.")
             default:
                 break
             }
         }
-        return "Unable to stream audio. Check your connection and tap to retry."
+        return String(localized: "Unable to stream audio. Check your connection and tap to retry.")
     }
 
     public func cancelTranscriptGeneration() {
@@ -1314,12 +1314,12 @@ public final class AudioPlayerController: NSObject {
         let bearerToken: String
         do {
             guard let token = try await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
-                transcriptGenerationError = .authRequired("Please sign in to transcribe audio.")
+                transcriptGenerationError = .authRequired(String(localized: "Please sign in to transcribe audio."))
                 return
             }
             bearerToken = token
         } catch {
-            transcriptGenerationError = .authRequired("Please sign in to transcribe audio.")
+            transcriptGenerationError = .authRequired(String(localized: "Please sign in to transcribe audio."))
             return
         }
 
@@ -1388,7 +1388,7 @@ public final class AudioPlayerController: NSObject {
                 }
             }
             guard !parsedSegments.isEmpty else {
-                transcriptGenerationError = .retryable("No speech was detected in this audio. Please try again.")
+                transcriptGenerationError = .retryable(String(localized: "No speech was detected in this audio. Please try again."))
                 return
             }
             let resolvedLang = (result.language?.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -1406,21 +1406,21 @@ public final class AudioPlayerController: NSObject {
             case .cancelled:
                 return
             case .authRequired:
-                transcriptGenerationError = .authRequired("Your session expired. Please sign in to transcribe audio.")
+                transcriptGenerationError = .authRequired(String(localized: "Your session expired. Please sign in to transcribe audio."))
             case .audioTooLong:
-                transcriptGenerationError = .retryable("This recording exceeds the 60-minute single-file transcription limit.")
+                transcriptGenerationError = .retryable(String(localized: "This recording exceeds the 60-minute single-file transcription limit."))
             case .requestTooLarge:
-                transcriptGenerationError = .retryable("This audio file exceeds the 60 MB transcription size limit.")
+                transcriptGenerationError = .retryable(String(localized: "This audio file exceeds the 60 MB transcription size limit."))
             case .invalidAudio:
-                transcriptGenerationError = .retryable("This audio format isn't supported for transcription.")
+                transcriptGenerationError = .retryable(String(localized: "This audio format isn't supported for transcription."))
             case .emptyTranscript:
-                transcriptGenerationError = .retryable("No speech was detected in this audio. Please try again.")
+                transcriptGenerationError = .retryable(String(localized: "No speech was detected in this audio. Please try again."))
             case .networkFailed:
-                transcriptGenerationError = .retryable("Couldn't transcribe this audio. Check your connection and try again.")
+                transcriptGenerationError = .retryable(String(localized: "Couldn't transcribe this audio. Check your connection and try again."))
             case .serverError(_, let message):
                 transcriptGenerationError = .retryable(
                     (message?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                        ?? "Couldn't transcribe this audio. Please try again."
+                        ?? String(localized: "Couldn't transcribe this audio. Please try again.")
                 )
             }
         }
@@ -1700,7 +1700,7 @@ public final class AudioPlayerController: NSObject {
     ) {
         guard isPlaying, currentBlockIndex == blockIdx, keepArticleSpeechInCurrentSession() else { return }
         guard let expectedLease = articleSpeechLease ?? LiveServicesManager.productReadLease else {
-            finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+            finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
             return
         }
         articleSpeechLease = expectedLease
@@ -1720,7 +1720,7 @@ public final class AudioPlayerController: NSObject {
             } catch {
                 guard !Task.isCancelled, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 if LiveServicesManager.productReadLease == expectedLease {
-                    self.finishCloudTTSFailure(.retryable("Unable to verify your session. Sign in and try again."))
+                    self.finishCloudTTSFailure(.retryable(String(localized: "Unable to verify your session. Sign in and try again.")))
                 }
             }
         }
@@ -1794,7 +1794,7 @@ public final class AudioPlayerController: NSObject {
                 }
                 self.finishCloudTTSFailure(
                     quotaError.map(AudioPlaybackFailure.admission)
-                        ?? .retryable("Couldn't load \(voice.displayName). Check your connection and tap to retry.")
+                        ?? .retryable(String(localized: "Couldn't load \(voice.displayName). Check your connection and tap to retry."))
                 )
             }
         )
@@ -1971,9 +1971,7 @@ public final class AudioPlayerController: NSObject {
             return
         }
         let remaining = max(0, Int(ceil(deadline.timeIntervalSinceNow)))
-        let mins = remaining / 60
-        let secs = remaining % 60
-        let formatted = String(format: "%d:%02d", mins, secs)
+        let formatted = Duration.seconds(remaining).formatted(.time(pattern: .minuteSecond))
         if sleepTimerRemainingLabel != formatted {
             sleepTimerRemainingLabel = formatted
         }

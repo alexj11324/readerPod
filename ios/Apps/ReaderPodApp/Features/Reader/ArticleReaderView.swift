@@ -368,7 +368,7 @@ public struct ArticleReaderView: View {
                                         let quoted = annotation?.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                                         UIPasteboard.general.string = quoted.isEmpty ? activeDisplayText(for: block) : quoted
                                         #endif
-                                        showToast(icon: "doc.on.doc", message: "Copied passage")
+                                        showToast(icon: "doc.on.doc", message: String(localized: "Copied passage"))
                                     },
                                     onAskFolio: { activeSheet = .folio(selectedBlock: block, selectedQuote: $0, initialPrompt: nil) },
                                     onRemoveHighlight: { if let annotation { removeHighlightWithUndo(annotation) } },
@@ -877,8 +877,8 @@ public struct ArticleReaderView: View {
             }
             showToast(
                 icon: "bookmark.fill",
-                message: "Saved to Queue",
-                undoActionTitle: "Undo",
+                message: String(localized: "Saved to Queue"),
+                undoActionTitle: String(localized: "Undo"),
                 undoKind: wasAlreadyInLibrary ? .restoreState : .removeSavedItem(saved.id)
             )
         } label: {
@@ -903,7 +903,7 @@ public struct ArticleReaderView: View {
                 let targetItem = ensurePersistedLibraryItem()
                 let willFavorite = !targetItem.isFavorite
                 store.toggleFavorite(targetItem.id)
-                showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? "Favorited" : "Removed from Favorites")
+                showToast(icon: willFavorite ? "star.fill" : "star.slash", message: willFavorite ? String(localized: "Favorited") : String(localized: "Removed from Favorites"))
             },
             onEditTags: { activeSheet = .editTags },
             onToggleArchive: { archiveCurrentArticle() },
@@ -1003,7 +1003,7 @@ public struct ArticleReaderView: View {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
-            showToast(icon: "exclamationmark.triangle", message: "Original link unavailable")
+            showToast(icon: "exclamationmark.triangle", message: String(localized: "Original link unavailable"))
             return
         }
         activeSheet = .safari(url)
@@ -1024,8 +1024,8 @@ public struct ArticleReaderView: View {
         store.moveItem(targetItem.id, to: targetState)
         showToast(
             icon: "archivebox.fill",
-            message: targetState == .archive ? "Archived" : "Moved to Queue",
-            undoActionTitle: "Undo",
+            message: targetState == .archive ? String(localized: "Archived") : String(localized: "Moved to Queue"),
+            undoActionTitle: String(localized: "Undo"),
             undoKind: .restoreState
         )
     }
@@ -1075,7 +1075,7 @@ public struct ArticleReaderView: View {
 
     private func removeHighlightWithUndo(_ annotation: ReaderAnnotation) {
         store.deleteAnnotation(id: annotation.id)
-        showToast(icon: "trash", message: "Highlight removed", undoActionTitle: "Undo", undoKind: .restoreAnnotation(annotation))
+        showToast(icon: "trash", message: String(localized: "Highlight removed"), undoActionTitle: String(localized: "Undo"), undoKind: .restoreAnnotation(annotation))
     }
 
     private func startAudio(startingAt locatorID: String?, expandPlayer: Bool) {
