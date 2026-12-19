@@ -552,6 +552,12 @@ struct FeedsEmptyPopularSection: View {
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
 
+    @State private var selectedStarterPack: FeedStarterPackDTO? = nil
+
+    private var visibleStarterPacks: [FeedStarterPackDTO] {
+        directory.visibleStarterPacks(languages: preferences.activeFeedDiscoveryFilterCodes)
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @State private var resolvingKeys: Set<String> = []
 
@@ -658,14 +664,7 @@ struct FeedsEmptyPopularSection: View {
     }
 
     private func matchingSubscription(for item: FeedDirectoryItemDTO) -> FeedSubscriptionItem? {
-        let primaryKey = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
-        let fallbackKey = item.fallbackFeedURL.map(AuthorIdentityMatcher.normalizedFeedURL)
-        return store.subscriptions.first { sub in
-            let subKey = AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL)
-            if subKey == primaryKey { return true }
-            if let fallbackKey, !fallbackKey.isEmpty, subKey == fallbackKey { return true }
-            return false
-        }
+        store.matchingSubscription(for: item)
     }
 
     private func toggleFollow(_ item: FeedDirectoryItemDTO, existing: FeedSubscriptionItem?) {
@@ -709,6 +708,12 @@ struct FeedsZeroSubscriptionsEmptyView: View {
     let onSelectFeed: (FeedDirectoryItemDTO) -> Void
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
+
+    @State private var selectedStarterPack: FeedStarterPackDTO? = nil
+
+    private var visibleStarterPacks: [FeedStarterPackDTO] {
+        directory.visibleStarterPacks(languages: preferences.activeFeedDiscoveryFilterCodes)
+    }
 
     private var introTitle: String {
         let count = store.subscriptions.count
@@ -787,6 +792,14 @@ struct FeedsZeroSubscriptionsEmptyView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, DesignTokens.Spacing.xl)
 
+            StarterPacksCarouselSection(
+                store: store,
+                packs: visibleStarterPacks,
+                rsshubEnabled: directory.rsshubEnabled,
+                accessibilityPrefix: "feeds.empty",
+                onSelectPack: { selectedStarterPack = $0 }
+            )
+
             FeedsEmptyPopularSection(
                 store: store,
                 preferences: preferences,
@@ -803,5 +816,13 @@ struct FeedsZeroSubscriptionsEmptyView: View {
             )
         }
         .padding(.bottom, DesignTokens.Spacing.xxxl)
+        .sheet(item: $selectedStarterPack) { pack in
+            StarterPackDetailSheet(
+                store: store,
+                pack: pack,
+                rsshubEnabled: directory.rsshubEnabled,
+                onBatchFollowed: onFollowSuccess
+            )
+        }
     }
 }

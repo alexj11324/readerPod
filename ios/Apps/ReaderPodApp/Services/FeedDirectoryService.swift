@@ -100,11 +100,13 @@ public final class FeedDirectoryService {
 
     public private(set) var items: [FeedDirectoryItemDTO] = []
     public private(set) var routeBuilders: [PlatformRouteBuilderDTO] = []
+    public private(set) var starterPacks: [FeedStarterPackDTO] = []
     public private(set) var availableLanguages: [FeedDirectoryLanguageCountDTO] = []
     public private(set) var rsshubEnabled: Bool = false
     public private(set) var isLoadingDirectory: Bool = false
     public private(set) var isLoadedFromEdge: Bool = false
 
+    private var bundledFallbackStarterPacks: [FeedStarterPackDTO] = []
     private var lastEdgeFetchAt: Date? = nil
     private var lastPodcastFetchKey: String? = nil
     private var lastPodcastFetchAt: Date? = nil
@@ -117,8 +119,11 @@ public final class FeedDirectoryService {
     public func loadDirectoryIfNeeded(forceRefresh: Bool = false) async {
         if !didLoadInitialFallback {
             didLoadInitialFallback = true
-            let localSnapshot = await Self.loadDiskOrBundledSnapshot()
-            if let localSnapshot {
+            let localLoad = await Self.loadDiskOrBundledSnapshot()
+            if !localLoad.bundledStarterPacks.isEmpty {
+                bundledFallbackStarterPacks = localLoad.bundledStarterPacks
+            }
+            if let localSnapshot = localLoad.snapshot {
                 applySnapshot(localSnapshot, fromEdge: false)
             }
         }
@@ -423,6 +428,31 @@ public final class FeedDirectoryService {
         }.count
     }
 
+    /// Returns curated Starter Packs ordered so packs matching active discovery languages appear first,
+    /// keeping only sources currently available under Edge's `rsshubEnabled` capability.
+    public func visibleStarterPacks(languages: [String]?) -> [FeedStarterPackDTO] {
+        let usablePacks: [FeedStarterPackDTO] = starterPacks.compactMap { pack in
+            let usable = pack.availableItems(rsshubEnabled: rsshubEnabled)
+            guard !usable.isEmpty else { return nil }
+            return FeedStarterPackDTO(
+                id: pack.id,
+                slug: pack.slug,
+                title: pack.title,
+                subtitle: pack.subtitle,
+                icon: pack.icon,
+                accentToken: pack.accentToken,
+                languages: pack.languages,
+                itemIDs: usable.map(\.id),
+                items: usable
+            )
+        }
+        return FeedStarterPackDTO.orderedForLanguages(
+            usablePacks,
+            preferredLanguages: languages,
+            normalizeLanguage: LanguagePreferences.normalizeLanguageCode
+        )
+    }
+
     /// Returns route builders available under current Edge capabilities and language preference.
     public func visibleRouteBuilders(languages: [String]?) -> [PlatformRouteBuilderDTO] {
         let filtered = routeBuilders.filter { builder in
@@ -447,6 +477,11 @@ public final class FeedDirectoryService {
         self.items = response.items
         self.routeBuilders = response.routeBuilders
         self.rsshubEnabled = response.capabilities.rsshubEnabled
+        self.starterPacks = Self.resolveStarterPacks(
+            from: response.starterPacks,
+            fallbackPacks: bundledFallbackStarterPacks,
+            items: response.items
+        )
         if !response.availableLanguages.isEmpty {
             self.availableLanguages = response.availableLanguages
         } else {
@@ -458,6 +493,28 @@ public final class FeedDirectoryService {
         if fromEdge {
             self.isLoadedFromEdge = true
         }
+    }
+
+    internal nonisolated static func resolveStarterPacks(
+        from incoming: [FeedStarterPackDTO],
+        fallbackPacks: [FeedStarterPackDTO],
+        items: [FeedDirectoryItemDTO]
+    ) -> [FeedStarterPackDTO] {
+        var itemsByID: [String: FeedDirectoryItemDTO] = [:]
+        itemsByID.reserveCapacity(items.count)
+        for item in items where itemsByID[item.id] == nil {
+            itemsByID[item.id] = item
+        }
+        let source = incoming.isEmpty ? fallbackPacks : incoming
+        return source.compactMap { pack in
+            let hydrated = pack.hydrated(using: itemsByID)
+            return hydrated.items.isEmpty ? nil : hydrated
+        }
+    }
+
+    private struct LocalSnapshotLoad: Sendable {
+        let snapshot: FeedDirectoryResponseDTO?
+        let bundledStarterPacks: [FeedStarterPackDTO]
     }
 
     private nonisolated static func computeLanguageCounts(
@@ -496,30 +553,54 @@ public final class FeedDirectoryService {
 
     /// Loads cached Edge response from disk (if valid) or falls back to the bundled `feed-directory-v1.json`.
     /// Runs off MainActor so SwiftUI views never block on disk I/O (AGENTS.md Rule 60).
-    private nonisolated static func loadDiskOrBundledSnapshot() async -> FeedDirectoryResponseDTO? {
+    private nonisolated static func loadDiskOrBundledSnapshot() async -> LocalSnapshotLoad {
         // detached-justification: decode cached or bundled JSON off MainActor to keep Frame-0 smooth.
         await Task.detached(priority: .userInitiated) {
+            let bundledBundle: FeedDirectoryBundleDTO? = {
+                guard let bundledURL = Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json")
+                    ?? Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json", subdirectory: "Resources"),
+                      let data = try? Data(contentsOf: bundledURL) else {
+                    return nil
+                }
+                return try? JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: data)
+            }()
+            let bundledHydratedPacks = bundledBundle?.hydratedStarterPacks() ?? []
+
             let diskURL = cacheFileURL()
             if let data = try? Data(contentsOf: diskURL),
                let cached = try? JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data),
                !cached.items.isEmpty {
-                return cached
+                let resolvedPacks = resolveStarterPacks(
+                    from: cached.starterPacks,
+                    fallbackPacks: bundledHydratedPacks,
+                    items: cached.items
+                )
+                let mergedCached = FeedDirectoryResponseDTO(
+                    contractVersion: cached.contractVersion,
+                    capabilities: cached.capabilities,
+                    availableLanguages: cached.availableLanguages,
+                    availableCategories: cached.availableCategories,
+                    items: cached.items,
+                    routeBuilders: cached.routeBuilders,
+                    starterPacks: resolvedPacks
+                )
+                return LocalSnapshotLoad(snapshot: mergedCached, bundledStarterPacks: bundledHydratedPacks)
             }
-            guard let bundledURL = Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json")
-                ?? Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json", subdirectory: "Resources"),
-                  let data = try? Data(contentsOf: bundledURL),
-                  let bundle = try? JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: data) else {
-                return nil
+
+            guard let bundle = bundledBundle else {
+                return LocalSnapshotLoad(snapshot: nil, bundledStarterPacks: [])
             }
             let counts = computeLanguageCounts(items: bundle.items, rsshubEnabled: false)
-            return FeedDirectoryResponseDTO(
+            let snapshot = FeedDirectoryResponseDTO(
                 contractVersion: bundle.contractVersion,
                 capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
                 availableLanguages: counts,
                 availableCategories: FeedDirectoryCategory.allCases.map(\.rawValue),
                 items: bundle.items,
-                routeBuilders: bundle.routeBuilders
+                routeBuilders: bundle.routeBuilders,
+                starterPacks: bundledHydratedPacks
             )
+            return LocalSnapshotLoad(snapshot: snapshot, bundledStarterPacks: bundledHydratedPacks)
         }.value
     }
 }

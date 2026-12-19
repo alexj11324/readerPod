@@ -3366,5 +3366,309 @@
         "pt"
       ]
     }
+  ],
+  "starter_packs": [
+    {
+      "id": "ai-frontier-tech",
+      "slug": "ai-frontier-tech",
+      "title": {
+        "en": "AI & Frontier Tech",
+        "zh-Hans": "AI 与前沿科技",
+        "zh-Hant": "AI 與前沿科技",
+        "fr": "IA et technologies de pointe",
+        "ja": "AI・先端テクノロジー",
+        "es": "IA y tecnología de frontera",
+        "ko": "AI와 프런티어 테크"
+      },
+      "subtitle": {
+        "en": "Research labs, open-weight tooling, and practical LLM engineering",
+        "zh-Hans": "前沿实验室、开源模型与一线大模型工程笔记",
+        "zh-Hant": "前沿實驗室、開源模型與一線大型語言模型工程筆記",
+        "fr": "Laboratoires de recherche, modèles ouverts et ingénierie LLM",
+        "ja": "研究機関、オープンモデル、実践的なLLMエンジニアリング",
+        "es": "Laboratorios de investigación, modelos abiertos e ingeniería de LLM",
+        "ko": "연구실 발표, 오픈 모델, 실전 LLM 엔지니어링"
+      },
+      "icon": "cpu",
+      "accent_token": "indigo",
+      "languages": [
+        "en"
+      ],
+      "item_ids": [
+        "openai-news",
+        "google-deepmind-blog",
+        "simon-willison",
+        "ahead-of-ai-raschka",
+        "lilian-weng-lillog",
+        "huggingface-blog",
+        "mit-technology-review"
+      ]
+    },
+    {
+      "id": "engineering-systems",
+      "slug": "engineering-systems",
+      "title": {
+        "en": "Engineering & Systems",
+        "zh-Hans": "工程与系统架构",
+        "zh-Hant": "工程與系統架構",
+        "fr": "Ingénierie et systèmes",
+        "ja": "エンジニアリングとシステム",
+        "es": "Ingeniería y sistemas",
+        "ko": "엔지니어링과 시스템"
+      },
+      "subtitle": {
+        "en": "Systems programming, debugging craft, and production architecture",
+        "zh-Hans": "系统编程、底层调试与大规模生产架构实践",
+        "zh-Hant": "系統程式設計、底層除錯與大規模生產架構實踐",
+        "fr": "Programmation système, débogage et architecture en production",
+        "ja": "システムプログラミング、デバッグ技法、本番アーキテクチャ",
+        "es": "Programación de sistemas, depuración y arquitectura en producción",
+        "ko": "시스템 프로그래밍, 디버깅, 프로덕션 아키텍처"
+      },
+      "icon": "chevron.left.forwardslash.chevron.right",
+      "accent_token": "blue",
+      "languages": [
+        "en"
+      ],
+      "item_ids": [
+        "julia-evans",
+        "dan-luu",
+        "mitchell-hashimoto",
+        "antirez-blog",
+        "cloudflare-blog",
+        "the-github-blog",
+        "pragmatic-engineer",
+        "martin-fowler"
+      ]
+    },
+    {
+      "id": "deep-essays-science",
+      "slug": "deep-essays-science",
+      "title": {
+        "en": "Deep Essays & Science",
+        "zh-Hans": "深度长文与科学",
+        "zh-Hant": "深度長文與科學",
+        "fr": "Essais de fond et sciences",
+        "ja": "ディープエッセイと科学",
+        "es": "Ensayos profundos y ciencia",
+        "ko": "심층 에세이와 과학"
+      },
+      "subtitle": {
+        "en": "Long-form journalism on science, ideas, history, and progress",
+        "zh-Hans": "关于科学、思想史、哲学与社会进步的深度长篇写作",
+        "zh-Hant": "關於科學、思想史、哲學與社會進步的深度長篇寫作",
+        "fr": "Grands récits sur les sciences, les idées et le progrès",
+        "ja": "科学、思想、歴史、進歩を掘り下げる長編記事",
+        "es": "Periodismo extenso sobre ciencia, ideas, historia y progreso",
+        "ko": "과학, 사상, 역사, 진보를 다루는 장문 저널리즘"
+      },
+      "icon": "book.closed",
+      "accent_token": "teal",
+      "languages": [
+        "en"
+      ],
+      "item_ids": [
+        "quanta-magazine",
+        "aeon-essays",
+        "paul-graham-essays",
+        "works-in-progress",
+        "astral-codex-ten",
+        "wait-but-why",
+        "noema-magazine"
+      ]
+    },
+    {
+      "id": "chinese-tech-indie",
+      "slug": "chinese-tech-indie",
+      "title": {
+        "en": "Chinese Tech & Indie Media",
+        "zh-Hans": "中文科技与深度独立媒体",
+        "zh-Hant": "中文科技與深度獨立媒體",
+        "fr": "Tech chinoise et médias indépendants",
+        "ja": "中国語テック・独立メディア",
+        "es": "Tecnología china y medios independientes",
+        "ko": "중화권 테크·독립 미디어"
+      },
+      "subtitle": {
+        "en": "Independent Chinese writers, engineering blogs, and investigative reporting",
+        "zh-Hans": "精选华语独立博客、技术团队专栏与深度报道",
+        "zh-Hant": "精選華語獨立部落格、技術團隊專欄與深度報導",
+        "fr": "Auteurs indépendants sinophones, blogs d’ingénierie et enquêtes",
+        "ja": "中国語圏の独立系ブログ、技術コラム、調査報道",
+        "es": "Autores independientes, blogs de ingeniería y reportajes en chino",
+        "ko": "중화권 독립 작가, 엔지니어링 블로그, 심층 보도"
+      },
+      "icon": "globe.asia.australia",
+      "accent_token": "orange",
+      "languages": [
+        "zh-Hans",
+        "zh-Hant"
+      ],
+      "item_ids": [
+        "sspai-index",
+        "ruanyifeng-blog",
+        "jiqizhixin",
+        "meituan-tech",
+        "tw93-weekly",
+        "diygod-blog",
+        "twreporter",
+        "technews-tw"
+      ]
+    },
+    {
+      "id": "design-product-craft",
+      "slug": "design-product-craft",
+      "title": {
+        "en": "Design & Product Craft",
+        "zh-Hans": "设计与产品工艺",
+        "zh-Hant": "設計與產品工藝",
+        "fr": "Design et savoir-faire produit",
+        "ja": "デザインとプロダクト設計",
+        "es": "Diseño y oficio de producto",
+        "ko": "디자인과 프로덕트 크래프트"
+      },
+      "subtitle": {
+        "en": "Interface design, usability research, typography, and frontend craft",
+        "zh-Hans": "界面设计、可用性研究、数字生活方式与前端工艺",
+        "zh-Hant": "介面設計、易用性研究、數位工作術與前端工藝",
+        "fr": "Design d’interface, ergonomie, typographie et front-end",
+        "ja": "UIデザイン、ユーザビリティ研究、フロントエンドの技",
+        "es": "Diseño de interfaces, usabilidad, tipografía y front-end",
+        "ko": "인터페이스 디자인, 사용성 연구, 프런트엔드 설계"
+      },
+      "icon": "paintpalette",
+      "accent_token": "pink",
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko"
+      ],
+      "item_ids": [
+        "daring-fireball",
+        "smashing-magazine",
+        "nielsen-norman-group",
+        "css-tricks",
+        "toodaylab",
+        "playpcesor",
+        "coliss-jp",
+        "yozm-it"
+      ]
+    },
+    {
+      "id": "essential-podcasts",
+      "slug": "essential-podcasts",
+      "title": {
+        "en": "Essential Podcasts",
+        "zh-Hans": "精选播客电台",
+        "zh-Hant": "精選 Podcast 電台",
+        "fr": "Podcasts incontournables",
+        "ja": "必聴ポッドキャスト",
+        "es": "Pódcasts imprescindibles",
+        "ko": "필수 팟캐스트"
+      },
+      "subtitle": {
+        "en": "Flagship tech, business, and storytelling podcasts across languages",
+        "zh-Hans": "中英日口碑科技、商业与纪实故事播客精选",
+        "zh-Hant": "中英日口碑科技、商業與紀實故事節目精選",
+        "fr": "Émissions phares sur la tech, l’économie et les récits",
+        "ja": "テクノロジー、ビジネス、ストーリーの名作ポッドキャスト",
+        "es": "Programas clave de tecnología, negocios e historias",
+        "ko": "테크, 비즈니스, 스토리텔링 대표 팟캐스트 모음"
+      },
+      "icon": "waveform",
+      "accent_token": "purple",
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja"
+      ],
+      "item_ids": [
+        "acquired-podcast",
+        "dwarkesh-podcast",
+        "hard-fork-podcast",
+        "latent-space-podcast",
+        "storyfm-podcast",
+        "shengdongzaokafei-podcast",
+        "gooaye-podcast",
+        "rebuild-fm-podcast"
+      ]
+    },
+    {
+      "id": "global-news-finance",
+      "slug": "global-news-finance",
+      "title": {
+        "en": "Global News & Finance",
+        "zh-Hans": "全球新闻与商业洞察",
+        "zh-Hant": "全球新聞與商業洞察",
+        "fr": "Actualités mondiales et économie",
+        "ja": "世界のニュースと経済",
+        "es": "Noticias globales y finanzas",
+        "ko": "글로벌 뉴스와 경제"
+      },
+      "subtitle": {
+        "en": "World reporting, tech economics, markets, and mental models",
+        "zh-Hans": "国际深度报道、科技商业、经济学与思维模型",
+        "zh-Hant": "國際深度報導、科技商業、經濟學與思維模型",
+        "fr": "Grands reportages, économie numérique et modèles mentaux",
+        "ja": "国際報道、テック経済、市場分析、思考の枠組み",
+        "es": "Periodismo internacional, economía tecnológica y modelos mentales",
+        "ko": "국제 심층 보도, 테크 경제, 시장 분석과 사고 모델"
+      },
+      "icon": "newspaper",
+      "accent_token": "green",
+      "languages": [
+        "en"
+      ],
+      "item_ids": [
+        "rest-of-world",
+        "guardian-long-read",
+        "the-verge",
+        "stripe-blog",
+        "marginal-revolution",
+        "farnam-street",
+        "npr-news"
+      ]
+    },
+    {
+      "id": "east-asian-tech-engineering",
+      "slug": "east-asian-tech-engineering",
+      "title": {
+        "en": "Japan & Korea Engineering",
+        "zh-Hans": "日韩技术与开发者社区",
+        "zh-Hant": "日韓技術與開發者社群",
+        "fr": "Tech et ingénierie Japon & Corée",
+        "ja": "日韓エンジニアリング＆テック",
+        "es": "Ingeniería en Japón y Corea",
+        "ko": "한·일 테크 & 엔지니어링"
+      },
+      "subtitle": {
+        "en": "Top Japanese and Korean developer communities and tech blogs",
+        "zh-Hans": "日本与韩国一线科技团队博客与开发者热榜",
+        "zh-Hant": "日本與韓國一線科技團隊部落格與開發者熱榜",
+        "fr": "Communautés de développeurs et blogs d’ingénierie japonais et coréens",
+        "ja": "日本・韓国の主要開発者コミュニティと技術ブログ",
+        "es": "Principales comunidades de desarrollo y blogs técnicos de Japón y Corea",
+        "ko": "한국과 일본의 대표 개발자 커뮤니티와 기술 블로그"
+      },
+      "icon": "terminal",
+      "accent_token": "mint",
+      "languages": [
+        "ja",
+        "ko"
+      ],
+      "item_ids": [
+        "hatena-hotentry-it",
+        "zenn-trending",
+        "qiita-popular",
+        "publickey-jp",
+        "geeknews-kr",
+        "toss-tech",
+        "kakao-tech",
+        "naver-d2"
+      ]
+    }
   ]
 }

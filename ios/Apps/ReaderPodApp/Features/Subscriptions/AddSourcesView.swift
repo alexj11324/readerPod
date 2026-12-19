@@ -34,11 +34,13 @@ public struct AddSourcesView: View {
     private enum AddSourcesModalSheet: Identifiable {
         case languagePicker
         case routeBuilder(initialBuilderID: String?)
+        case starterPack(FeedStarterPackDTO)
 
         var id: String {
             switch self {
             case .languagePicker: return "language-picker"
             case .routeBuilder(let id): return "route-builder-\(id ?? "default")"
+            case .starterPack(let pack): return "starter-pack-\(pack.id)"
             }
         }
     }
@@ -165,6 +167,10 @@ public struct AddSourcesView: View {
 
     private var visibleRouteBuilders: [PlatformRouteBuilderDTO] {
         feedDirectory.visibleRouteBuilders(languages: activeLanguageFilter)
+    }
+
+    private var visibleStarterPacks: [FeedStarterPackDTO] {
+        feedDirectory.visibleStarterPacks(languages: activeLanguageFilter)
     }
 
     private var matchingDirectoryItems: [FeedDirectoryItemDTO] {
@@ -355,6 +361,13 @@ public struct AddSourcesView: View {
                         initialBuilderID: initialID,
                         onFollowed: { showStatusBanner($0) }
                     )
+                case .starterPack(let pack):
+                    StarterPackDetailSheet(
+                        store: store,
+                        pack: pack,
+                        rsshubEnabled: feedDirectory.rsshubEnabled,
+                        onBatchFollowed: { showStatusBanner($0) }
+                    )
                 }
             }
             .overlay(alignment: .bottom) {
@@ -501,8 +514,17 @@ public struct AddSourcesView: View {
                                 )
                             }
                         } else {
+                            if selectedCategory == .popular && !visibleStarterPacks.isEmpty {
+                                StarterPacksCarouselSection(
+                                    store: store,
+                                    packs: visibleStarterPacks,
+                                    rsshubEnabled: feedDirectory.rsshubEnabled,
+                                    accessibilityPrefix: "addSources",
+                                    onSelectPack: { activeModalSheet = .starterPack($0) }
+                                )
+                            }
                             directorySection(
-                                title: nil,
+                                title: (selectedCategory == .popular && !visibleStarterPacks.isEmpty) ? "Popular" : nil,
                                 items: categoryDirectoryItems
                             )
                         }
@@ -736,16 +758,7 @@ public struct AddSourcesView: View {
     // MARK: - Canonical Subscription Matching & Actions
 
     private func matchingSubscription(for item: FeedDirectoryItemDTO) -> FeedSubscriptionItem? {
-        let primaryKey = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
-        let fallbackKey = item.fallbackFeedURL.map(AuthorIdentityMatcher.normalizedFeedURL)
-        let authorID = item.authorID?.lowercased()
-        return store.subscriptions.first { sub in
-            let subKey = AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL)
-            if subKey == primaryKey { return true }
-            if let fallbackKey, !fallbackKey.isEmpty, subKey == fallbackKey { return true }
-            if let authorID, !authorID.isEmpty, sub.authorID?.lowercased() == authorID { return true }
-            return false
-        }
+        store.matchingSubscription(for: item)
     }
 
     private func toggleFollowDirectoryItem(_ item: FeedDirectoryItemDTO, existing: FeedSubscriptionItem?) {

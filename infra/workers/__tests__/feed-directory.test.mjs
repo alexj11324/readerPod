@@ -7,12 +7,14 @@ import {
   LANGUAGE_TO_APPLE_STOREFRONT,
   PREFERRED_DIRECTORY_CATEGORIES,
   RSSHUB_POPULAR_ROUTES_CACHE_R2_KEY,
+  STARTER_PACK_ACCENT_TOKENS,
   fetchAppleTopPodcasts,
   fetchRssHubPopularRoutes,
   filterDirectoryItems,
   getFeedDirectoryDocument,
   handleFeedDirectoryGet,
   handleFeedResolvePost,
+  hydrateStarterPacks,
   normalizeCategorySlug,
   normalizeLanguageCode,
 } from "../feed-directory.ts";
@@ -477,5 +479,103 @@ describe("Multi-Language Feed Directory (GET /v1/feeds/directory) & Resolver (PO
     assert.equal(unknownData.query_kind, "rsshub");
     assert.equal(unknownData.candidates[0]?.site_url, "", "Must fail closed rather than fabricating https://<ns>.com/");
     assert.equal(unknownData.candidates[0]?.site_domain, "unknown-custom-ns");
+  });
+
+  it("curated starter_packs enforce SSOT referential integrity, zero fabricated counts, language ordering, and backward-compatible GET /v1/feeds/directory contract", async () => {
+    const doc = getFeedDirectoryDocument();
+    assert.ok(Array.isArray(doc.starter_packs), "shared/feed-directory-v1.json must define starter_packs");
+    assert.ok(
+      doc.starter_packs.length >= 6 && doc.starter_packs.length <= 8,
+      `Expected 6-8 curated starter packs, got ${doc.starter_packs.length}`
+    );
+
+    const requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"];
+    const allowedTokens = new Set(STARTER_PACK_ACCENT_TOKENS);
+    const itemsById = new Map(doc.items.map((item) => [item.id, item]));
+    const seenPackIds = new Set();
+    const seenPackSlugs = new Set();
+
+    for (const pack of doc.starter_packs) {
+      assert.ok(pack.id && !seenPackIds.has(pack.id), `Duplicate or empty pack id: ${pack.id}`);
+      seenPackIds.add(pack.id);
+      assert.ok(pack.slug && !seenPackSlugs.has(pack.slug), `Duplicate or empty pack slug: ${pack.slug}`);
+      seenPackSlugs.add(pack.slug);
+      assert.equal(pack.icon.includes("sparkles"), false, `Pack ${pack.id} must not use sparkles icon`);
+      assert.ok(allowedTokens.has(pack.accent_token), `Pack ${pack.id} uses unknown accent_token: ${pack.accent_token}`);
+      assert.equal(pack.accent_token.includes("#"), false, `Pack ${pack.id} accent_token must not contain raw hex`);
+
+      for (const loc of requiredLocales) {
+        assert.equal(typeof pack.title[loc], "string", `Pack ${pack.id} missing title.${loc}`);
+        assert.ok(pack.title[loc].trim().length > 0, `Pack ${pack.id} empty title.${loc}`);
+        assert.equal(typeof pack.subtitle[loc], "string", `Pack ${pack.id} missing subtitle.${loc}`);
+        assert.ok(pack.subtitle[loc].trim().length > 0, `Pack ${pack.id} empty subtitle.${loc}`);
+      }
+
+      assert.ok(Array.isArray(pack.item_ids) && pack.item_ids.length >= 5, `Pack ${pack.id} must reference >= 5 items`);
+      const seenItemIds = new Set();
+      const seenFeedUrls = new Set();
+      const actualLanguages = new Set();
+
+      for (const itemId of pack.item_ids) {
+        assert.equal(seenItemIds.has(itemId), false, `Duplicate item_id ${itemId} in pack ${pack.id}`);
+        seenItemIds.add(itemId);
+        const item = itemsById.get(itemId);
+        assert.ok(item, `Dangling item_id '${itemId}' in starter pack '${pack.id}'`);
+        assert.equal(item.subscriber_count, null, `Starter pack item '${itemId}' must not fabricate subscriber_count`);
+        const urlKey = item.feed_url.toLowerCase();
+        assert.equal(seenFeedUrls.has(urlKey), false, `Duplicate feed_url '${item.feed_url}' in pack ${pack.id}`);
+        seenFeedUrls.add(urlKey);
+        if (item.transport === "rsshub") {
+          assert.ok(item.fallback_feed_url, `RSSHub item '${itemId}' in pack ${pack.id} must have direct fallback_feed_url`);
+        }
+        actualLanguages.add(item.language);
+      }
+
+      assert.deepEqual(
+        [...new Set(pack.languages)].sort(),
+        [...actualLanguages].sort(),
+        `Pack ${pack.id} declared languages must match its items' actual languages`
+      );
+    }
+
+    // Direct hydrateStarterPacks prioritizes matching languages cleanly
+    const zhOrdered = hydrateStarterPacks(doc.starter_packs, doc.items, { langs: ["zh-Hans"] });
+    assert.equal(zhOrdered.length, doc.starter_packs.length);
+    assert.equal(zhOrdered[0].id, "chinese-tech-indie");
+    assert.equal(zhOrdered[0].items.length, zhOrdered[0].item_ids.length);
+
+    const koOrdered = hydrateStarterPacks(doc.starter_packs, doc.items, { langs: ["ko"] });
+    assert.equal(koOrdered[0].id, "east-asian-tech-engineering");
+
+    // HTTP GET /v1/feeds/directory returns hydrated starter_packs alongside all existing fields
+    const respZh = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=zh-Hans&category=popular&limit=20"),
+      {}
+    );
+    assert.equal(respZh.status, 200);
+    const bodyZh = await respZh.json();
+    assert.equal(bodyZh.contract_version, 1);
+    assert.ok(Array.isArray(bodyZh.items));
+    assert.ok(Array.isArray(bodyZh.route_builders));
+    assert.ok(Array.isArray(bodyZh.starter_packs));
+    assert.equal(bodyZh.starter_packs.length, doc.starter_packs.length);
+    assert.equal(bodyZh.starter_packs[0].id, "chinese-tech-indie");
+    assert.equal(bodyZh.starter_packs[0].items.length, bodyZh.starter_packs[0].item_ids.length);
+    for (const pack of bodyZh.starter_packs) {
+      assert.equal(pack.items.length, pack.item_ids.length);
+      assert.deepEqual(
+        pack.items.map((i) => i.id),
+        pack.item_ids
+      );
+    }
+
+    // Query filtering also narrows starter_packs cleanly
+    const respQuery = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=all&q=podcast"),
+      {}
+    );
+    assert.equal(respQuery.status, 200);
+    const bodyQuery = await respQuery.json();
+    assert.ok(bodyQuery.starter_packs.some((p) => p.id === "essential-podcasts"));
   });
 });
