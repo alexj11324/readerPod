@@ -29,7 +29,7 @@ struct StarterPacksCarouselSection: View {
                 .padding(.horizontal, DesignTokens.Spacing.lg)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+                    HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
                         ForEach(packs) { pack in
                             let items = pack.availableItems(rsshubEnabled: rsshubEnabled)
                             let followed = items.reduce(0) { count, item in
@@ -45,6 +45,7 @@ struct StarterPacksCarouselSection: View {
                             .accessibilityIdentifier("\(accessibilityPrefix).starterPack.\(pack.id)")
                         }
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(.horizontal, DesignTokens.Spacing.lg)
                     .padding(.vertical, DesignTokens.Spacing.xs)
                 }
@@ -97,7 +98,7 @@ private struct StarterPackCardView: View {
             cardContent
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
+        .accessibilityElement(children: .combine)
         .accessibilityLabel(
             followedCount > 0
                 ? String(localized: "\(localizedTitle), \(followedCount) of \(items.count) followed")
@@ -126,11 +127,12 @@ private struct StarterPackCardView: View {
                         Image(systemName: "checkmark.circle.fill")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.success)
+                            .accessibilityHidden(true)
                     }
                     Text(statusBadgeText)
                         .font(DesignTokens.Typography.caption.weight(.medium).monospacedDigit())
                         .foregroundStyle(isAllFollowed ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
+                        .fixedSize()
                 }
             }
 
@@ -138,14 +140,12 @@ private struct StarterPackCardView: View {
                 Text(localizedTitle)
                     .font(DesignTokens.Typography.cardTitle)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(localizedSubtitle)
                     .font(DesignTokens.Typography.footnote)
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
-                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -164,8 +164,8 @@ private struct StarterPackCardView: View {
             }
         }
         .padding(DesignTokens.Spacing.lg)
-        .frame(width: 236, alignment: .leading)
-        .frame(minHeight: 156, alignment: .topLeading)
+        .frame(width: 260, alignment: .topLeading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
         .readerPodGroupedSurface(cornerRadius: DesignTokens.Radius.lg)
         .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous))
     }
@@ -341,6 +341,7 @@ public struct StarterPackDetailSheet: View {
                                     ? DesignTokens.Colors.success
                                     : DesignTokens.Colors.textSecondary
                             )
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, 2)
                 }
@@ -424,13 +425,12 @@ public struct StarterPackDetailSheet: View {
                     Text(item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled))
                         .font(DesignTokens.Typography.caption)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if !item.subtitle.isEmpty {
                         Text(item.subtitle)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -497,6 +497,7 @@ public struct StarterPackDetailSheet: View {
             Text("Following")
                 .font(DesignTokens.Typography.captionSemibold)
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .fixedSize()
                 .padding(.horizontal, DesignTokens.Spacing.sm)
                 .padding(.vertical, DesignTokens.Spacing.xs)
                 .background(Color(.tertiarySystemFill), in: Capsule())
@@ -548,13 +549,16 @@ public struct StarterPackDetailSheet: View {
                     }
                     Text(primaryCTALabel)
                         .font(DesignTokens.Typography.subheadlineSemibold)
-                        .lineLimit(1)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 .foregroundStyle(
                     isPrimaryCTADisabled
                         ? (coordinator.allFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.textSecondary)
                         : DesignTokens.Colors.systemBackground
                 )
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.sm)
                 .frame(maxWidth: .infinity, minHeight: 50)
                 .background(
                     isPrimaryCTADisabled
