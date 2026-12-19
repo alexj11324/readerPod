@@ -1,0 +1,105 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "readerpod-staging",
+  "main": "workers/index.ts",
+  "version_metadata": { "binding": "RELEASE_VERSION" },
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_als", "fetch_redirect_error"],
+  "workers_dev": true,
+  "preview_urls": false,
+  // Industry-standard Staging parity configuration:
+  // - Same Worker router (`workers/index.ts`) + Django & RSSHub containers as production.
+  // - ZERO scraping/polling Crons (`triggers` intentionally omitted) & ZERO production queue bindings.
+  // - Isolated PlanetScale `staging` branch (`11y9icfa49xj`), fail-closed via STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING.
+  // - Isolated Clerk dev auth (`CLERK_ISSUER` Worker secret), RevenueCat Sandbox environment, and writable R2 (`readerpod-staging-content`).
+  // - Read-only Zone A public Discover/author/brand corpus overlay from `readerpod-content` via `PROD_PUBLIC_CONTENT_BUCKET`.
+  "vars": {
+    "READERPOD_ENVIRONMENT": "staging",
+    "STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING": "11y9icfa49xj",
+    "CLOUDFLARE_R2_BUCKET": "readerpod-staging-content",
+    "CLOUDFLARE_R2_ENDPOINT": "https://d8f6630c7869111a5139bc5ed4d24ace.r2.cloudflarestorage.com",
+    "CF_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
+    "CF_AIG_GATEWAY_ID": "readerpod-ai-gateway",
+    "CF_AI_GATEWAY_ACCOUNT_ID": "d8f6630c7869111a5139bc5ed4d24ace",
+    "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
+    "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
+    "DISCOVER_PUBLIC_READING": "true",
+    "DISCOVER_JEV_PERSONALIZED_RERANK": "false",
+    "DISCOVER_AUTOMATIC_READING": "false",
+    "DISCOVER_DAILY_AUTHOR_RSS": "false",
+    "DISCOVER_MANUAL_COLLECTION_ENABLED": "false",
+    "FIRECRAWL_DAILY_ENABLED": "false",
+    "AUTHOR_QUEUE_FIRECRAWL_ENABLED": "false",
+    "PUBLISHER_BRAND_FIRECRAWL_ENABLED": "false",
+    "REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT": "sandbox",
+    "REVENUECAT_DJANGO_MEMBERSHIP_ENABLED": "false",
+    "DJANGO_AUTO_MIGRATE": "false",
+    "RSSHUB_BASE_URL": ""
+  },
+  "containers": [
+    {
+      "class_name": "DjangoBackendContainer",
+      "instance_type": "basic",
+      "image": "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-djangobackendcontainer@sha256:244067687e2ecdb18a8c4f27e72463e6287a111cfa00c91b46557ab3e549c235",
+      "max_instances": 1,
+      "rollout_step_percentage": 100,
+      "rollout_active_grace_period": 0
+    },
+    {
+      "class_name": "RssHubContainer",
+      "image": "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-rsshubcontainer@sha256:d62c35f922ec06da56b1acdc770e256716ee0e18bc09b251ca1ac9b9e316df56",
+      "max_instances": 1,
+      "rollout_step_percentage": 100,
+      "rollout_active_grace_period": 0
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "DJANGO_BACKEND",
+        "class_name": "DjangoBackendContainer"
+      },
+      {
+        "name": "RSSHUB_CONTAINER",
+        "class_name": "RssHubContainer"
+      },
+      {
+        "name": "USER_QUOTA_LEDGER",
+        "class_name": "UserQuotaLedgerDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["ReaderPodStagingDjango"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["DjangoBackendContainer", "RssHubContainer", "UserQuotaLedgerDO"]
+    },
+    {
+      "tag": "v3",
+      "deleted_classes": ["ReaderPodStagingDjango"]
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "CONTENT_BUCKET",
+      "bucket_name": "readerpod-staging-content"
+    },
+    {
+      "binding": "PROD_PUBLIC_CONTENT_BUCKET",
+      "bucket_name": "readerpod-content"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}
