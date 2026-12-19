@@ -251,8 +251,12 @@ struct InstallSessionResetPolicyTests {
             "configureIfNeeded() must configure Clerk"
         )
         let purchasesConfigureRange = try #require(
-            configureSlice.range(of: "Purchases.configure(withAPIKey:"),
-            "configureIfNeeded() must configure RevenueCat Purchases"
+            configureSlice.range(of: "Purchases.configure(with: makeRevenueCatConfiguration(apiKey:"),
+            "configureIfNeeded() must configure RevenueCat Purchases via makeRevenueCatConfiguration(apiKey:)"
+        )
+        #expect(
+            source.contains(".with(entitlementVerificationMode: .informational)"),
+            "RevenueCat configuration must explicitly request server-signed entitlement verification"
         )
 
         #expect(

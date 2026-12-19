@@ -68,6 +68,23 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         }
     }
 
+    func testRevenueCatConfigurationExplicitlyRequestsServerEntitlementVerification() {
+        let key = "appl_fixture"
+        let config = LiveServicesManager.makeRevenueCatConfiguration(apiKey: key)
+        XCTAssertEqual(
+            config,
+            Configuration.Builder(withAPIKey: key)
+                .with(entitlementVerificationMode: .informational)
+                .build()
+        )
+        XCTAssertNotEqual(
+            config,
+            Configuration.Builder(withAPIKey: key)
+                .with(entitlementVerificationMode: .disabled)
+                .build()
+        )
+    }
+
     func testDebugEndpointRequiresExplicitNonproductionConfiguration() {
         for raw in [nil, "", "/v1", "$(API_BASE_URL)", "http://test.example/v1",
                     "https://user:pass@test.example/v1", "https://GETREADERPOD.APP./v1",

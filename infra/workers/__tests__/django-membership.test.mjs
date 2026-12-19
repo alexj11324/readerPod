@@ -155,4 +155,57 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
   const unrelated = await request("/v1/reader-audio/audio/tracks/f1b0a427-bdfc-4494-84ef-a039d514fdba");
   assert.deepEqual(await unrelated.json(), { unrelated: true });
   assert.equal(calls.length, beforeOrdinaryRead);
+
+  // Live RevenueCat V2 /customers/{id}/subscriptions omits entitlement.products; resolve known
+  // ReaderPod SKUs to public App Store identifiers without leaking internal prod* IDs, and fall
+  // back to current_period_ends_at if ends_at is null.
+  for (const [rcProductId, expectedStoreId, tier] of [
+    ["prodccf07e272d", "app.readerpod.pro.annual", "pro"],
+    ["prodf55253bdbf", "app.readerpod.pro.monthly", "pro"],
+    ["prodc4022326c7", "app.readerpod.plus.annual", "plus"],
+    ["prod8bad01ace2", "app.readerpod.plus.monthly", "plus"],
+  ]) {
+    provider = () => page([{
+      object: "subscription",
+      environment: "production",
+      gives_access: true,
+      status: "active",
+      store: "app_store",
+      product_id: rcProductId,
+      current_period_ends_at: later,
+      ends_at: null,
+      entitlements: {
+        object: "list",
+        items: [
+          { state: "active", object: "entitlement", id: "entl9e9451d569", lookup_key: "plus" },
+          ...(tier === "pro"
+            ? [{ state: "active", object: "entitlement", id: "entlc77f224f4a", lookup_key: "pro" }]
+            : []),
+        ],
+      },
+    }]);
+    const liveShape = await (await request(self)).json();
+    assert.equal(liveShape.tier, tier);
+    assert.equal(liveShape.product_id, expectedStoreId);
+    assert.equal(liveShape.expires_at, new Date(later).toISOString());
+  }
+
+  // Unknown internal RevenueCat product IDs never leak raw prod* IDs into the public schema.
+  provider = () => page([{
+    object: "subscription",
+    environment: "production",
+    gives_access: true,
+    status: "active",
+    store: "app_store",
+    product_id: "prod_unmapped_future",
+    current_period_ends_at: later,
+    ends_at: later,
+    entitlements: {
+      object: "list",
+      items: [{ state: "active", object: "entitlement", id: "entlc77f224f4a", lookup_key: "pro" }],
+    },
+  }]);
+  const unmapped = await (await request(self)).json();
+  assert.equal(unmapped.tier, "pro");
+  assert.equal(unmapped.product_id, null);
 });
