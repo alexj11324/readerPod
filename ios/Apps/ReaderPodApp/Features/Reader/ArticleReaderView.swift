@@ -27,19 +27,20 @@ public struct ArticleReaderView: View {
     @State private var previewItem: LibraryItemViewModel? = nil
     @State var pushedReaderArticle: LibraryItemViewModel? = nil
 
-    @State private var languageMode: ReaderLanguageMode = .original
+    @State var languageMode: ReaderLanguageMode = .original
     @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
     @State private var hasUserDisabledTranslation: Bool = false
-    @State private var detectedArticleLanguage: ArticleLanguageCode = "en"
+    @State var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var citationFlashLocatorID: String?
 
     @State private var findController = ReaderDocumentFindController()
 
     @State private var toastState: ReaderToastState? = nil
-    @State private var scrollMetrics = ReaderScrollMetrics()
-    @State private var followsAudioPlayback = true
+    @State var scrollMetrics = ReaderScrollMetrics()
+    @State var followsAudioPlayback = true
+    @State var audioFollowOverlayState = ReaderAudioFollowOverlayState()
     @State private var bottomPillState = ReaderBottomPillState()
-    @State private var centeredBlockLocatorID: String? = nil
+    @State var centeredBlockLocatorID: String? = nil
     @State private var firstVisibleBlockLocatorID: String? = nil
     @State private var didApplyDefaultReaderMode: Bool = false
     @State private var isConfirmingDelete: Bool = false
@@ -75,47 +76,41 @@ public struct ArticleReaderView: View {
         }
     }
 
-    private var isAudioActiveOnThisArticle: Bool { store.audioPlayer.hasActiveSession && store.audioPlayer.activeItem?.id == liveItem.id }
-    private var activeAudioLocatorID: String? { isAudioActiveOnThisArticle ? store.audioPlayer.activeLocatorID : nil }
-    private var isScrolledAwayFromAudio: Bool {
-        guard isAudioActiveOnThisArticle,
-              let activeID = activeAudioLocatorID,
-              scrollMetrics.viewportHeight > 0,
-              displayBlocks.contains(where: { $0.locatorID == activeID }) else { return false }
-        guard let midY = scrollMetrics.blockFrames[activeID]?.midY else { return true }
-        return !(0..<Double(scrollMetrics.viewportHeight)).contains(midY)
-    }
-    private var isActiveAudioAboveViewportCenter: Bool {
-        guard let activeID = activeAudioLocatorID,
-              let centeredID = centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID,
-              let activeIdx = displayBlocks.firstIndex(where: { $0.locatorID == activeID }),
-              let centeredIdx = displayBlocks.firstIndex(where: { $0.locatorID == centeredID }) else { return true }
-        return activeIdx < centeredIdx
-    }
-
     private func updateVisibleBlocks(_ visibleIDs: [String]) {
-        guard !isShowingAuthorDetail && pushedReaderArticle == nil, !visibleIDs.isEmpty else { return }
+        guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
         let visibleSet = Set(visibleIDs)
-        guard visibleSet != Set(scrollMetrics.blockFrames.keys) else { return }
+        scrollMetrics.hasReportedVisibility = true
+        let visibilityChanged = visibleSet != scrollMetrics.visibleLocatorIDs
+        scrollMetrics.visibleLocatorIDs = visibleSet
+        guard !visibleIDs.isEmpty else {
+            if visibilityChanged && isAudioActiveOnThisArticle { syncAudioFollowOverlayState() }
+            return
+        }
         let blocks = displayBlocks
         guard !blocks.isEmpty else { return }
-        let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
-        guard !orderedVisible.isEmpty else { return }
-        let proseVisible = orderedVisible.filter {
-            $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
-                && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if visibleSet != Set(scrollMetrics.blockFrames.keys) {
+            let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
+            if !orderedVisible.isEmpty {
+                let proseVisible = orderedVisible.filter {
+                    $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                        && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                let tracked = proseVisible.isEmpty ? orderedVisible : proseVisible
+                let viewportH = Double(max(scrollMetrics.viewportHeight, 600))
+                let step = viewportH / Double(tracked.count)
+                var nextFrames: [String: ReaderBlockVerticalFrame] = Dictionary(minimumCapacity: tracked.count)
+                for (idx, block) in tracked.enumerated() {
+                    let minY = Double(idx) * step + 1.0
+                    let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
+                    nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
+                }
+                scrollMetrics.blockFrames = nextFrames
+                recomputeViewportAnchors(blocks: blocks)
+            }
         }
-        let tracked = proseVisible.isEmpty ? orderedVisible : proseVisible
-        let viewportH = Double(max(scrollMetrics.viewportHeight, 600))
-        let step = viewportH / Double(tracked.count)
-        var nextFrames: [String: ReaderBlockVerticalFrame] = Dictionary(minimumCapacity: tracked.count)
-        for (idx, block) in tracked.enumerated() {
-            let minY = Double(idx) * step + 1.0
-            let maxY = min(viewportH - 1.0, minY + max(28.0, step - 2.0))
-            nextFrames[block.locatorID] = ReaderBlockVerticalFrame(locatorID: block.locatorID, minY: minY, maxY: maxY)
+        if visibilityChanged && isAudioActiveOnThisArticle {
+            syncAudioFollowOverlayState(blocks: blocks)
         }
-        scrollMetrics.blockFrames = nextFrames
-        recomputeViewportAnchors(blocks: blocks)
     }
 
     private func preserveReadingAnchor(proxy: ScrollViewProxy) {
@@ -172,7 +167,7 @@ public struct ArticleReaderView: View {
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
     private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
-    private var displayBlocks: [ContentBlock] {
+    var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
             .filter { !$0.plainText.hasPrefix("Queued for extraction") }
         if let first = enriched.first,
@@ -343,11 +338,12 @@ public struct ArticleReaderView: View {
                                     )
                                 } else if !blocks.isEmpty {
                             let paragraphStyleContext = ReaderParagraphStyleContext(appearance: store.appearance, systemColorScheme: systemColorScheme)
-                            let scrolledAwayFromAudio = isScrolledAwayFromAudio
+                            let resolvedAudioLocator = resolvedAudioLocatorID(in: blocks, aliases: locatorAliases)
+                            let scrolledAwayFromAudio = isAudioActiveOnThisArticle && audioFollowOverlayState.isScrolledAway
                             ForEach(blocks) { block in
                                 let blockAnnotations = annotationsByLocator[block.locatorID] ?? []
                                 let annotation = blockAnnotations.first
-                                let isAudioActive = store.audioPlayer.activeItem?.id == currentItem.id && store.audioPlayer.activeLocatorID == block.locatorID
+                                let isAudioActive = resolvedAudioLocator == block.locatorID
                                 let isCenteredAudioPreview = scrolledAwayFromAudio && (centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID) == block.locatorID && !isAudioActive
                                 ReaderContentBlockView(
                                     block: block, languageMode: languageMode, targetLanguage: targetLanguage,
@@ -466,7 +462,10 @@ public struct ArticleReaderView: View {
                     scrollMetrics.isDraggingScroll = (newPhase == .interacting)
                     scrollMetrics.isScrolling = (newPhase != .idle)
                     if newPhase == .idle { flushPendingReadingProgress() }
-                    if newPhase == .interacting, isAudioActiveOnThisArticle { followsAudioPlayback = false }
+                    if newPhase == .interacting, isAudioActiveOnThisArticle {
+                        followsAudioPlayback = false
+                        syncAudioFollowOverlayState()
+                    }
                     guard oldPhase == .interacting && newPhase != .interacting else { return }
                     if bottomPillState.isArmedForNextArticle && !store.audioPlayer.hasActiveSession {
                         bottomPillState.isArmedForNextArticle = false; bottomPillState.bottomOverscroll = 0
@@ -502,15 +501,11 @@ public struct ArticleReaderView: View {
 
                     if !findController.isNavigatorVisible {
                         if store.audioPlayer.hasActiveSession {
-                            if isScrolledAwayFromAudio || !followsAudioPlayback, let activeID = activeAudioLocatorID {
-                                ReaderJumpToPlayingButton(isAboveViewportCenter: isActiveAudioAboveViewportCenter) {
-                                    followsAudioPlayback = true
-                                    if scrollMetrics.blockFrames[activeID] == nil {
-                                        withAnimation(.easeInOut(duration: 0.3)) {
-                                            proxy.scrollTo(activeID, anchor: .top)
-                                        }
-                                    }
-                                }
+                            ReaderJumpToPlayingOverlay(
+                                state: audioFollowOverlayState,
+                                activeAudioLocatorID: activeAudioLocatorID
+                            ) { activeID in
+                                jumpToPlayingBlock(activeID, proxy: proxy)
                             }
                             AudioMiniPlayerView(controller: store.audioPlayer) {
                                 store.audioPlayer.isExpandedPlayerPresented = true
@@ -548,16 +543,21 @@ public struct ArticleReaderView: View {
                     if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
                         applyInitialTranslationMode()
                     }
-                    if store.pendingJumpLocatorID == nil,
-                       let savedLocator = liveItem.progressLocatorID,
-                       let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
-                       savedIdx >= 4 {
-                        scrollMetrics.activeLocatorID = savedLocator
-                        scrollMetrics.firstVisibleLocatorID = savedLocator
-                        scrollMetrics.scrollOffsetY = 64
-                        proxy.scrollTo(savedLocator, anchor: .center)
+                    if store.pendingJumpLocatorID == nil {
+                        if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
+                            scrollMetrics.activeLocatorID = activeID
+                            proxy.scrollTo(activeID, anchor: .center)
+                        } else if let savedLocator = liveItem.progressLocatorID,
+                                  let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
+                                  savedIdx >= 4 {
+                            scrollMetrics.activeLocatorID = savedLocator
+                            scrollMetrics.firstVisibleLocatorID = savedLocator
+                            scrollMetrics.scrollOffsetY = 64
+                            proxy.scrollTo(savedLocator, anchor: .center)
+                        }
                     }
                 }
+                syncAudioFollowOverlayState()
                 if let pending = store.pendingJumpLocatorID {
                     store.pendingJumpLocatorID = nil
                     jumpAndFlash(locatorID: pending, proxy: proxy)
@@ -586,7 +586,7 @@ public struct ArticleReaderView: View {
                 previewItem = nil; completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
-                scrollMetrics.resetForNewArticle(); bottomPillState.reset()
+                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
                 refreshAuthorIdentityState()
             }
@@ -609,7 +609,7 @@ public struct ArticleReaderView: View {
                 } else {
                     Task { await requestLiveTranslationsIfNeeded() }
                 }
-                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
                 }
                 preserveReadingAnchor(proxy: proxy)
@@ -634,7 +634,7 @@ public struct ArticleReaderView: View {
                         )
                     }
                 }
-                if store.audioPlayer.activeItem?.id == liveItem.id, store.languagePreferences.ttsFollowsReadingLanguage {
+                if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
                 }
                 preserveReadingAnchor(proxy: proxy)
@@ -642,13 +642,16 @@ public struct ArticleReaderView: View {
             .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy) }
             .onChange(of: isAudioActiveOnThisArticle) { _, isActive in
                 if isActive { followsAudioPlayback = true }
+                syncAudioFollowOverlayState()
             }
-            .onChange(of: store.audioPlayer.activeLocatorID) { _, newAudioLocator in
+            .onChange(of: followsAudioPlayback) { _, _ in syncAudioFollowOverlayState() }
+            .onChange(of: store.audioPlayer.activeLocatorID) { _, _ in
+                syncAudioFollowOverlayState()
                 guard followsAudioPlayback, !findController.isNavigatorVisible,
-                      let newAudioLocator, isAudioActiveOnThisArticle,
-                      scrollMetrics.blockFrames[newAudioLocator] == nil else { return }
+                      let resolvedAudioLocator = activeAudioLocatorID,
+                      !scrollMetrics.visibleLocatorIDs.contains(resolvedAudioLocator) else { return }
                 withAnimation(.easeInOut(duration: 0.25)) {
-                    proxy.scrollTo(newAudioLocator, anchor: .top)
+                    proxy.scrollTo(resolvedAudioLocator, anchor: .top)
                 }
             }
             .onReceive(NotificationCenter.default.publisher(for: Notification.Name("readerpod.audio.highlightActivePassage"))) { handleHeadphoneHighlightNotification($0) }
@@ -764,13 +767,19 @@ public struct ArticleReaderView: View {
         } message: { Text("This permanently removes the article from your library.") }
     }
 
-    // MARK: - Top-Right Liquid Glass Toolbar Group (▷ | 🌐 | 🔖 | •••)
+    // MARK: - Top-Right Liquid Glass Toolbar Group (A文 | 🔊 | 🔖 | •••)
 
     @ViewBuilder
     private var readerPlayButton: some View {
-        let isPlayingThisArticle = store.audioPlayer.activeItem?.id == liveItem.id && store.audioPlayer.isPlaying
-        Button {
-            if store.audioPlayer.activeItem?.id == liveItem.id {
+        let isActiveOnArticle = isAudioActiveOnThisArticle
+        let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: liveItem)
+        ReaderListenToolbarButton(
+            isPlaying: isActiveOnArticle && store.audioPlayer.isPlaying,
+            isBuffering: isActiveOnArticle && store.audioPlayer.isBuffering,
+            isSessionActiveOnArticle: isActiveOnArticle,
+            isDarkSurface: isOverDarkMasthead || effectiveThemeColorScheme == .dark
+        ) {
+            if isActiveOnArticle {
                 store.audioPlayer.togglePlayPause()
             } else {
                 let startLocator = liveItem.progressRatio >= 0.95
@@ -778,11 +787,7 @@ public struct ArticleReaderView: View {
                     : (scrollMetrics.activeLocatorID ?? scrollMetrics.centeredLocatorID)
                 startAudio(startingAt: startLocator, expandPlayer: false)
             }
-        } label: {
-            Image(systemName: isPlayingThisArticle ? "pause" : "play")
-                .font(.subheadline.weight(.medium))
         }
-        .accessibilityLabel(isPlayingThisArticle ? "Pause audio" : "Listen to article")
     }
 
     private var isActivelyTranslatingThisArticle: Bool {
@@ -867,6 +872,7 @@ public struct ArticleReaderView: View {
             let saved = withAnimation(.snappy(duration: 0.2)) {
                 let item = store.savePreviewItemToQueue(liveItem, suppressBanner: true)
                 previewItem = item
+                if matchesAudioArticle(store.audioPlayer.activeItem) { store.audioPlayer.activeItem = item }
                 return item
             }
             showToast(
@@ -1003,7 +1009,7 @@ public struct ArticleReaderView: View {
         activeSheet = .safari(url)
     }
 
-    private func ensurePersistedLibraryItem() -> LibraryItemViewModel {
+    func ensurePersistedLibraryItem() -> LibraryItemViewModel {
         if store.items.contains(where: { $0.id == liveItem.id }) { return liveItem }
         let previousID = liveItem.id
         let saved = store.savePreviewItemToQueue(liveItem, suppressBanner: true)
@@ -1057,7 +1063,7 @@ public struct ArticleReaderView: View {
         )
     }
 
-    private func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
+    func showToast(icon: String, message: String, undoActionTitle: String? = nil, undoKind: ReaderToastState.UndoKind? = nil) {
         let next = ReaderToastState(icon: icon, message: message, undoActionTitle: undoActionTitle, undoKind: undoKind)
         withAnimation(.snappy) { toastState = next }
         let dwellSeconds: Double = undoActionTitle != nil ? 5.0 : 2.4
@@ -1138,6 +1144,7 @@ public struct ArticleReaderView: View {
         if startedWithPlaceholder {
             scrollMetrics.resetForNewArticle(); centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
         }
+        syncAudioFollowOverlayState(blocks: resolvedBlocks)
         if !resolvedBlocks.isEmpty { applyInitialTranslationMode() }
         await openTracker.completeAfterExtraction(item: updatedItem, blocks: resolvedBlocks, hasPlaceholderOnly: hasPlaceholderOnlyBlocks, isOffline: store.isOfflineMode)
         if languageMode == .bilingual || languageMode == .fullTranslation { await requestLiveTranslationsIfNeeded() }
@@ -1147,33 +1154,6 @@ public struct ArticleReaderView: View {
         guard !isExtractingContent else { return }
         completedExtractionTaskKey = nil
         Task { @MainActor in await runContentExtraction(taskKey: readerArticleTaskKey, forceResetAnchors: true) }
-    }
-
-    private func handleHeadphoneHighlightNotification(_ notification: Notification) {
-        guard store.audioPlayer.activeItem?.id == liveItem.id,
-              let locatorID = (notification.userInfo?["locatorID"] as? String) ?? store.audioPlayer.activeLocatorID else { return }
-        if notification.userInfo?["alreadySaved"] as? Bool == true {
-            showToast(icon: "highlighter", message: "Highlighted spoken passage")
-            return
-        }
-        guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
-        let track: HighlightTrack = languageMode == .fullTranslation ? .translation : .original
-        let trackText = track == .translation
-            ? (LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) ?? ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage))
-            : block.plainText
-        let quote = trackText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !quote.isEmpty else { return }
-        let targetItem = ensurePersistedLibraryItem()
-        let existing = store.annotation(for: targetItem.id, locatorID: block.locatorID)
-        let anchor = HighlightAnchorResolver.makeAnchor(
-            locatorID: block.locatorID, in: trackText, selectedUTF16Range: UTF16TextRange(location: 0, length: trackText.utf16.count),
-            track: track, viewLanguage: track == .translation ? targetLanguage.rawValue : detectedArticleLanguage,
-            contentVersion: ArticleDocumentProjectionCache.shared.contentVersion(for: targetItem.articleID)
-        )
-        if let anchor {
-            _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: existing?.noteBody ?? "", color: existing?.color ?? .yellow, presentationStyle: existing?.presentationStyle ?? .highlight)
-        }
-        showToast(icon: "highlighter", message: "Highlighted spoken passage")
     }
 
     private func flushPendingReadingProgress(force: Bool = false) {

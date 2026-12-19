@@ -163,6 +163,11 @@ public final class AudioPlayerController: NSObject {
         set { tickState.activeSpokenRange = newValue }
     }
 
+    public var activeWordRange: NSRange? {
+        get { tickState.activeWordRange }
+        set { tickState.activeWordRange = newValue }
+    }
+
     public static let availableRates: [Double] = AudioPlaybackSpeedPresets
     public static func snappedPlaybackRate(_ rate: Double) -> Double {
         snappedAudioPlaybackSpeed(rate)
@@ -358,7 +363,16 @@ public final class AudioPlayerController: NSObject {
 
     public var spokenBlocks: [ContentBlock] {
         guard let item = activeItem else { return [] }
-        return Self.filterSpokenBlocks(ArticleEditorialMetadata.enrichedBlocks(for: item))
+        var enriched = ArticleEditorialMetadata.enrichedBlocks(for: item)
+            .filter { !$0.plainText.hasPrefix("Queued for extraction") }
+        if enriched.count > 1,
+           let first = enriched.first,
+           first.blockType == "heading",
+           first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
+            .caseInsensitiveCompare(item.title.trimmingCharacters(in: .whitespacesAndNewlines)) == .orderedSame {
+            enriched.removeFirst()
+        }
+        return Self.filterSpokenBlocks(enriched)
     }
 
     public func startListening(
@@ -1021,7 +1035,7 @@ public final class AudioPlayerController: NSObject {
         streamingBlockHasStarted = false
         streamingBlockAudioData = nil
         stopCloudWordTimer()
-        activeSpokenRange = nil
+        tickState.clearSpokenRanges()
         if !currentSpokenText.isEmpty { currentSpokenText = "" }
     }
 
@@ -1089,7 +1103,7 @@ public final class AudioPlayerController: NSObject {
         isPlayingRemoteStream = true
         isOfflinePreviewFallback = false
         isBuffering = true
-        activeSpokenRange = nil
+        tickState.clearSpokenRanges()
         totalSeconds = max(1, Double(max(1, item.estimatedMinutes) * 60))
         elapsedSeconds = max(0, startingAtSeconds)
 
@@ -1504,6 +1518,19 @@ public final class AudioPlayerController: NSObject {
         guard blockDurations.indices.contains(block), duration.isFinite, duration > 0 else { return }
         voiceDurations.observe(baseline: baselineDuration(text), decoded: duration, voiceID: voice.id, language: language)
         blockDurations[block] = duration
+        let blocks = spokenBlocks
+        if block + 1 < blockDurations.count {
+            for futureIdx in (block + 1)..<min(blockDurations.count, blocks.count) {
+                let futureSpeech = speechInput(for: blocks[futureIdx])
+                if futureSpeech.language == language {
+                    blockDurations[futureIdx] = voiceDurations.estimate(
+                        baseline: baselineDuration(futureSpeech.text),
+                        voiceID: voice.id,
+                        language: language
+                    )
+                }
+            }
+        }
         totalSeconds = max(1, blockDurations.reduce(0, +))
     }
 
@@ -1850,12 +1877,16 @@ public final class AudioPlayerController: NSObject {
     private func startCloudWordTimer() {
         stopCloudWordTimer()
         cloudWordTask = Task { @MainActor [weak self] in
+            var tickCount = 0
             while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .milliseconds(120))
-                } catch {
-                    break
+                if tickCount > 0 {
+                    do {
+                        try await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        break
+                    }
                 }
+                tickCount += 1
                 guard let self, self.isPlaying, self.keepArticleSpeechInCurrentSession() else {
                     break
                 }
@@ -1876,13 +1907,15 @@ public final class AudioPlayerController: NSObject {
                     ? self.blockDurations[self.currentBlockIndex]
                     : 4.0
                 let decodedDuration = self.streamingPlayer.decodedDuration
-                // While chunks arrive the duration is an estimate. Once fully decoded, follow
-                // the same media timeline as the player, including its playback speed and seek.
-                let effectiveDuration = self.streamingPlayer.isStreaming || decodedDuration == 0
-                    ? max(estimatedDur, decodedDuration, 0.5)
-                    : max(decodedDuration, 0.5)
+                let effectiveDuration = SpokenTextProgress.effectiveDuration(
+                    decodedDuration: decodedDuration,
+                    estimatedDuration: estimatedDur,
+                    isStreaming: self.streamingPlayer.isStreaming
+                )
                 self.tickState.updateSpokenRange(
-                    from: self.spokenProgress, position: currentPos, duration: effectiveDuration,
+                    from: self.spokenProgress,
+                    position: currentPos,
+                    duration: effectiveDuration,
                     isEstimate: self.streamingPlayer.isStreaming
                 )
                 let blockStart = self.cumulativeDuration(before: self.currentBlockIndex)
@@ -1897,7 +1930,7 @@ public final class AudioPlayerController: NSObject {
     }
 
     func advanceAfterBlockFinished() {
-        activeSpokenRange = nil
+        tickState.clearSpokenRanges()
         if currentBlockIndex + 1 < spokenBlocks.count {
             let nextIndex = currentBlockIndex + 1
             if sleepTimerOption == .endOfSection,
@@ -2152,11 +2185,21 @@ public enum SpokenTextHighlighter {
     public static func attributedText(
         _ text: String,
         spokenRange: NSRange?,
+        activeWordRange: NSRange? = nil,
         primaryColor: Color,
-        dimmedColor: Color
+        dimmedColor: Color,
+        activeWordBackgroundColor: Color? = nil
     ) -> AttributedString {
         var attr = AttributedString(text)
-        apply(to: &attr, sourceText: text, spokenRange: spokenRange, primaryColor: primaryColor, dimmedColor: dimmedColor)
+        apply(
+            to: &attr,
+            sourceText: text,
+            spokenRange: spokenRange,
+            activeWordRange: activeWordRange,
+            primaryColor: primaryColor,
+            dimmedColor: dimmedColor,
+            activeWordBackgroundColor: activeWordBackgroundColor
+        )
         return attr
     }
 
@@ -2164,8 +2207,10 @@ public enum SpokenTextHighlighter {
         to attr: inout AttributedString,
         sourceText: String,
         spokenRange: NSRange?,
+        activeWordRange: NSRange? = nil,
         primaryColor: Color,
-        dimmedColor: Color
+        dimmedColor: Color,
+        activeWordBackgroundColor: Color? = nil
     ) {
         guard let spokenRange, spokenRange.location != NSNotFound else {
             attr.foregroundColor = primaryColor
@@ -2180,6 +2225,19 @@ public enum SpokenTextHighlighter {
         attr.foregroundColor = dimmedColor
         if attr.startIndex < attrSplit {
             attr[attr.startIndex..<attrSplit].foregroundColor = primaryColor
+        }
+        if let activeWordBackgroundColor,
+           let wordRange = activeWordRange,
+           wordRange.location != NSNotFound,
+           wordRange.length > 0 {
+            let maxLen = sourceText.utf16.count
+            let clampedLoc = min(max(0, wordRange.location), maxLen)
+            let clampedLen = min(wordRange.length, max(0, maxLen - clampedLoc))
+            if clampedLen > 0,
+               let wordSwift = Range(NSRange(location: clampedLoc, length: clampedLen), in: sourceText),
+               let wordAttr = Range(wordSwift, in: attr) {
+                attr[wordAttr].backgroundColor = activeWordBackgroundColor
+            }
         }
     }
 }

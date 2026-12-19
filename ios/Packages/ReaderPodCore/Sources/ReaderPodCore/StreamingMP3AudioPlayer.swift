@@ -309,6 +309,7 @@ public final class StreamingMP3AudioPlayer {
     private var pausedElapsedSeconds: TimeInterval = 0
     private var playbackTimelineZeroSampleTime: AVAudioFramePosition = 0
     private var hasPlaybackTimelineZero = false
+    private var lastWarmPausedSampleTime: AVAudioFramePosition = 0
     private var onCompleteHandler: ((Data, TimeInterval) -> Void)?
 
     public init() {}
@@ -321,11 +322,14 @@ public final class StreamingMP3AudioPlayer {
               let playerTime = currentValidPlayerTime() else {
             return baseOffsetSeconds
         }
-        let timelineZero = hasPlaybackTimelineZero ? playbackTimelineZeroSampleTime : 0
+        if !hasPlaybackTimelineZero {
+            playbackTimelineZeroSampleTime = playerTime.sampleTime
+            hasPlaybackTimelineZero = true
+        }
         return Self.resolvedAudioTimelinePosition(
             baseOffsetSeconds: baseOffsetSeconds,
             sampleTime: playerTime.sampleTime,
-            timelineZeroSampleTime: timelineZero,
+            timelineZeroSampleTime: playbackTimelineZeroSampleTime,
             sampleRate: playerTime.sampleRate,
             decodedDuration: decodedDuration
         )
@@ -415,10 +419,12 @@ public final class StreamingMP3AudioPlayer {
         playbackTimelineZeroSampleTime = 0
         hasPlaybackTimelineZero = false
         if clearingScheduledAudio, attachedNodes {
+            lastWarmPausedSampleTime = 0
             playerNode.stop()
             playerNode.reset()
         }
         if shuttingDownEngine, engine.isRunning {
+            lastWarmPausedSampleTime = 0
             engine.stop()
         }
     }
@@ -684,10 +690,16 @@ public final class StreamingMP3AudioPlayer {
         pausedElapsedSeconds = clampedBase
         if let playerTime = currentValidPlayerTime() {
             playbackTimelineZeroSampleTime = playerTime.sampleTime
+            hasPlaybackTimelineZero = true
+        } else if lastWarmPausedSampleTime > 0 {
+            // Resuming a warm node that was paused rather than reset: capture sampleTime lazily
+            // on the first valid render cycle so we never subtract 0 from a prior block's sampleTime.
+            playbackTimelineZeroSampleTime = lastWarmPausedSampleTime
+            hasPlaybackTimelineZero = false
         } else {
             playbackTimelineZeroSampleTime = 0
+            hasPlaybackTimelineZero = true
         }
-        hasPlaybackTimelineZero = true
     }
 
     private func ensureEngineConfigured(for format: AVAudioFormat) throws {
@@ -748,6 +760,7 @@ public final class StreamingMP3AudioPlayer {
         let handler = onCompleteHandler
         onCompleteHandler = nil
         if attachedNodes {
+            lastWarmPausedSampleTime = currentValidPlayerTime()?.sampleTime ?? lastWarmPausedSampleTime
             playerNode.pause()
         }
         isPausedForUnderrun = false
