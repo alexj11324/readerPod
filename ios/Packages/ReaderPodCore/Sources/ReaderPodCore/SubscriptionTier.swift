@@ -187,6 +187,16 @@ public enum ReaderPodSubscriptionCatalog {
         case plusAnnualProductID, plusMonthlyProductID:
             return .plus
         default:
+            #if DEBUG
+            if productID == "app.readerpod.ios.dev.pro.annual"
+                || productID == "app.readerpod.ios.dev.pro.monthly" {
+                return .pro
+            }
+            if productID == "app.readerpod.ios.dev.plus.annual"
+                || productID == "app.readerpod.ios.dev.plus.monthly" {
+                return .plus
+            }
+            #endif
             return .free
         }
     }

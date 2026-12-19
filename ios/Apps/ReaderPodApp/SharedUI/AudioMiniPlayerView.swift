@@ -54,7 +54,7 @@ public struct AudioMiniPlayerView: View {
             }
             .audioPlaybackFailureAlert(
                 controller: controller,
-                isActivePresenter: !controller.isFullPlayerVisible,
+                isActivePresenter: !controller.isFullPlayerVisible && !controller.isVoicePickerVisible,
                 onChooseVoice: { isPresentingVoicePicker = true },
                 onUpgrade: {
                     ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)

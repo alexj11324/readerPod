@@ -197,7 +197,9 @@ public final class ShareViewController: UIViewController {
     private func openInMainApp() {
         model.openError = nil
         var components = URLComponents()
-        components.scheme = "readerpod"
+        let configuredScheme = (Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_SCHEME") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        components.scheme = (configuredScheme?.isEmpty == false) ? configuredScheme : "readerpod"
         components.host = "save"
         var queryItems: [URLQueryItem] = []
         if !model.sharedURL.isEmpty {

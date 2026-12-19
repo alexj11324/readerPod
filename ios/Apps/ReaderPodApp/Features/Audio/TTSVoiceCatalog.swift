@@ -733,7 +733,13 @@ public enum TTSVoiceCatalog {
         let explicitVoiceID = preferences[preferenceOwnerID]?[language]
             ?? (accountID != nil ? preferences[localFallbackAccountID]?[language] : nil)
         if let selectedID = explicitVoiceID {
-            if let voice = voices.first(where: { $0.id == selectedID }) {
+            let bundledProviderVoiceID = bundledVoices.first(where: { $0.id == selectedID })?.providerVoiceID
+            let matchedVoice = voices.first(where: { $0.id == selectedID })
+                ?? voices.first(where: {
+                    $0.providerVoiceID.caseInsensitiveCompare(selectedID) == .orderedSame
+                        || (bundledProviderVoiceID != nil && $0.providerVoiceID.caseInsensitiveCompare(bundledProviderVoiceID!) == .orderedSame)
+                })
+            if let voice = matchedVoice {
                 if frontierAllowed || voice.provider.tier != .premium {
                     return .success(voice)
                 }
@@ -985,6 +991,7 @@ public struct VoicePickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTierFilter: TTSVoiceTier? = nil
     @State private var lastPreviewedVoice: TTSVoiceOption? = nil
+    @State private var selectionHapticTrigger: Int = 0
 
     private var activeLanguageCode: String {
         controller.activeSpokenLanguageCode
@@ -1101,12 +1108,13 @@ public struct VoicePickerSheet: View {
                                 let isFrontierLocked = isFrontierVoice && !canUseFrontier
                                 let isSelected = !isFrontierLocked
                                     && (controller.activeVoice?.id == voice.id
+                                        || controller.activeVoice?.providerVoiceID.caseInsensitiveCompare(voice.providerVoiceID) == .orderedSame
                                         || (controller.activeVoice == nil && !controller.selectedVoiceName.isEmpty && controller.selectedVoiceName == voice.displayName))
 
                                 HStack(spacing: 12) {
                                     Button {
                                         if isFrontierLocked {
-                                            controller.stopVoicePreview()
+                                            controller.cancelPreviewWithoutResuming()
                                             let hostDismiss = dismissHostBeforePaywall
                                             dismiss()
                                             if let store = ReaderPodAppStore.current {
@@ -1121,7 +1129,7 @@ public struct VoicePickerSheet: View {
                                             }
                                         } else {
                                             controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
-                                            dismiss()
+                                            selectionHapticTrigger += 1
                                         }
                                     } label: {
                                         HStack(spacing: 14) {
@@ -1222,16 +1230,43 @@ public struct VoicePickerSheet: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                         .fontWeight(.semibold)
+                        .accessibilityIdentifier("audio.voicePicker.done")
                 }
             }
+            .sensoryFeedback(.selection, trigger: selectionHapticTrigger)
             .task(id: activeLanguageCode) {
                 await remoteCatalog.loadIfNeeded(forLanguageCode: activeLanguageCode)
             }
+            .onAppear {
+                controller.isVoicePickerVisible = true
+            }
             .onDisappear {
+                controller.isVoicePickerVisible = false
                 controller.finishVoicePreviewAndResumeIfNeeded()
             }
+            .audioPlaybackFailureAlert(
+                controller: controller,
+                isActivePresenter: controller.isVoicePickerVisible,
+                showChooseVoiceButton: false,
+                onChooseVoice: {},
+                onUpgrade: {
+                    controller.cancelPreviewWithoutResuming()
+                    let hostDismiss = dismissHostBeforePaywall
+                    dismiss()
+                    if let store = ReaderPodAppStore.current {
+                        store.isPresentingRootAudioSheet = false
+                    }
+                    hostDismiss?()
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                    }
+                }
+            )
             .alert(
-                "Voice Preview Unavailable",
+                previewFailure?.failure.showsUpgradeAction == true
+                    ? (previewFailure?.failure.alertTitle ?? String(localized: "Voice Preview Unavailable"))
+                    : String(localized: "Voice Preview Unavailable"),
                 isPresented: Binding(
                     get: { previewFailure != nil },
                     set: { isPresented in
@@ -1245,6 +1280,21 @@ public struct VoicePickerSheet: View {
                     Button("Try Again") {
                         lastPreviewedVoice = retryVoice
                         controller.previewVoice(retryVoice)
+                    }
+                }
+                if previewFailure?.failure.showsUpgradeAction == true && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
+                    Button("Upgrade") {
+                        controller.cancelPreviewWithoutResuming()
+                        let hostDismiss = dismissHostBeforePaywall
+                        dismiss()
+                        if let store = ReaderPodAppStore.current {
+                            store.isPresentingRootAudioSheet = false
+                        }
+                        hostDismiss?()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(380))
+                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                        }
                     }
                 }
                 Button("Cancel", role: .cancel) {

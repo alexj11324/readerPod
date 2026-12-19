@@ -134,6 +134,9 @@ public final class AudioPlayerController: NSObject {
     /// Tracks whether `FullAudioPlayerSheet` is currently on screen so playback alerts present on
     /// the frontmost player surface instead of colliding between Mini Player and Full Player.
     public var isFullPlayerVisible: Bool = false
+    /// Tracks whether `VoicePickerSheet` is currently presented on top of the player so alerts
+    /// present on the sheet itself rather than getting dropped behind it.
+    public var isVoicePickerVisible: Bool = false
     public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     /// Exact resolved voice currently driving narration (`nil` when unavailable, failed, or direct audio stream).
     public private(set) var activeVoice: TTSVoiceOption? = nil
@@ -686,6 +689,11 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    public func cancelPreviewWithoutResuming() {
+        wasPlayingBeforePreview = false
+        stopVoicePreview()
+    }
+
     public func selectVoice(_ voice: TTSVoiceOption, forLanguageCode languageCode: String? = nil) {
         let currentLanguage = activeSpokenLanguageCode
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
@@ -709,8 +717,8 @@ public final class AudioPlayerController: NSObject {
         // so selecting a voice before sign-in completes never silently drops after the picker dismisses.
         let accountID = LiveServicesManager.productReadLease?.subject ?? TTSVoiceCatalog.localFallbackAccountID
         TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
-        guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         stopVoicePreview()
+        guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         let shouldResume = isPlaying || wasPlayingBeforePreview
         wasPlayingBeforePreview = false
         playbackFailure = nil
@@ -1593,12 +1601,34 @@ public final class AudioPlayerController: NSObject {
     }
 
     private nonisolated static func cloudTTSFailureCategory(_ error: any Error) -> String {
-        switch error as? EdgeQuotaError {
-        case .tierRequired?: "tier_required"
-        case .quotaExceeded?: "quota_exceeded"
-        case .rateLimited?: "rate_limited"
-        case nil: ReliabilityErrorCategory.classify(error).rawValue
+        if let quota = error as? EdgeQuotaError {
+            switch quota {
+            case .tierRequired: return "tier_required"
+            case .quotaExceeded: return "quota_exceeded"
+            case .rateLimited: return "rate_limited"
+            }
         }
+        if let mp3Error = error as? StreamingMP3Error {
+            switch mp3Error {
+            case .audioFileStreamOpenFailed: return "mp3_stream_open_failed"
+            case .parseFailed: return "mp3_parse_failed"
+            case .converterCreationFailed: return "mp3_converter_failed"
+            case .invalidHTTPResponse: return "invalid_http_response"
+            case .httpStatus(let code): return "http_\(code)"
+            case .rejectedResponseHeader: return "rejected_response_header"
+            case .emptyAudioStream: return "empty_audio_stream"
+            case .engineStartFailed: return "audio_engine_start_failed"
+            }
+        }
+        if let httpError = error as? ResilientHTTPClientError {
+            switch httpError {
+            case .circuitBreakerOpen: return "circuit_breaker_open"
+            case .invalidHTTPResponse: return "invalid_http_response"
+            case .httpStatus(let code, _): return "http_\(code)"
+            case .decodingFailed: return "decode_failed"
+            }
+        }
+        return ReliabilityErrorCategory.classify(error).rawValue
     }
 
     private static func validateCloudTTSHeaders(_ http: HTTPURLResponse, requestedVoice: TTSVoiceOption) -> String? {
@@ -1810,6 +1840,7 @@ public final class AudioPlayerController: NSObject {
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 self.isBuffering = false
                 self.streamingBlockHasStarted = true
+                self.pendingBlockStartOffset = 0
                 self.playbackFailure = nil
                 self.startCloudWordTimer()
                 self.updateNowPlayingInfo()

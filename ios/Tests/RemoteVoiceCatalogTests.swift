@@ -157,6 +157,49 @@ final class RemoteVoiceCatalogTests: XCTestCase {
         XCTAssertEqual(controller.elapsedSeconds, 10, accuracy: 0.001)
     }
 
+    func testBundledEdgeSelectionResolvesCloudEdgeCatalogViaProviderVoiceID() throws {
+        let catalog = RemoteVoiceCatalog()
+        let cloudPayload: [String: Any] = [
+            "language": "zh-Hans",
+            "edge_catalog": "complete",
+            "default_voice_id": "edge_zh_cn_xiaoxiaoneural",
+            "voices": [
+                [
+                    "id": "edge_zh_cn_xiaoxiaoneural",
+                    "display_name": "晓晓",
+                    "provider": "edge_tts",
+                    "provider_voice_id": "zh-CN-XiaoxiaoNeural",
+                    "language_codes": ["zh", "zh-Hans"],
+                    "language_tag": "女性",
+                    "subtitle": "旗舰自然女声",
+                    "primary_rgb": [0.08, 0.40, 0.40],
+                    "secondary_rgb": [0.24, 0.74, 0.68],
+                    "accent_rgb": [0.74, 0.96, 0.90]
+                ]
+            ]
+        ]
+        try catalog.acceptCatalog(JSONSerialization.data(withJSONObject: cloudPayload), forLanguageCode: "zh-Hans")
+
+        // User saved bundled ID `edge_zh_xiaoxiao` before cloud catalog loaded;
+        // once cloud catalog swaps IDs to `edge_zh_cn_xiaoxiaoneural`, it MUST resolve cleanly via `providerVoiceID`.
+        let savedPrefs = try JSONEncoder().encode(["acct-cloud-edge": ["zh-Hans": "edge_zh_xiaoxiao"]])
+        let resolved = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "zh-Hans",
+            accountID: "acct-cloud-edge",
+            frontierAllowed: false,
+            prefersFrontierByDefault: false,
+            explicitPreferences: savedPrefs,
+            catalog: catalog
+        )
+        switch resolved {
+        case .success(let voice):
+            XCTAssertEqual(voice.id, "edge_zh_cn_xiaoxiaoneural")
+            XCTAssertEqual(voice.providerVoiceID, "zh-CN-XiaoxiaoNeural")
+        case .failure(let failure):
+            XCTFail("Expected bundled edge_zh_xiaoxiao to match cloud edge_zh_cn_xiaoxiaoneural, got: \(failure)")
+        }
+    }
+
     private func response(
         language: String = "en", state: String?, defaultID: String? = nil, voices: [(id: String, provider: String)]
     ) throws -> Data {

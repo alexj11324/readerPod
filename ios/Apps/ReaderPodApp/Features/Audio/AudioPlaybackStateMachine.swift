@@ -168,6 +168,7 @@ extension AudioPlaybackFailure {
 struct AudioPlaybackFailureAlertModifier: ViewModifier {
     @Bindable var controller: AudioPlayerController
     let isActivePresenter: Bool
+    let showChooseVoiceButton: Bool
     let onChooseVoice: () -> Void
     let onUpgrade: () -> Void
 
@@ -192,7 +193,7 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                             controller.retryPlayback()
                         }
                     }
-                    if !controller.isPlayingRemoteStream && failure.showsChooseVoiceAction {
+                    if showChooseVoiceButton && !controller.isPlayingRemoteStream && failure.showsChooseVoiceAction {
                         let label: LocalizedStringKey = {
                             if case .admission(.tierRequired) = failure {
                                 return "Choose Standard Voice"
@@ -224,6 +225,7 @@ extension View {
     func audioPlaybackFailureAlert(
         controller: AudioPlayerController,
         isActivePresenter: Bool = true,
+        showChooseVoiceButton: Bool = true,
         onChooseVoice: @escaping () -> Void,
         onUpgrade: @escaping () -> Void
     ) -> some View {
@@ -231,6 +233,7 @@ extension View {
             AudioPlaybackFailureAlertModifier(
                 controller: controller,
                 isActivePresenter: isActivePresenter,
+                showChooseVoiceButton: showChooseVoiceButton,
                 onChooseVoice: onChooseVoice,
                 onUpgrade: onUpgrade
             )
