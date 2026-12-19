@@ -84,10 +84,10 @@ public final class RemoteImageCache: @unchecked Sendable {
     private let session: URLSession
     private var memoryWarningObserver: Any?
 
-    private init() {
+    init(diskDirectory: URL? = nil) {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        diskDirectory = caches
+        self.diskDirectory = diskDirectory ?? caches
             .appendingPathComponent("ReaderPod", isDirectory: true)
             .appendingPathComponent("remote_images_v1", isDirectory: true)
 
@@ -158,6 +158,27 @@ public final class RemoteImageCache: @unchecked Sendable {
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
     ) -> UIImage? {
         memoryImage(for: url, maxPixelSize: maxPixelSize)
+    }
+
+    // Publisher icons have a separate logical key. A URL previously loaded by the general
+    // image path (with different redirect/credential rules) cannot prime this cache.
+    func cachedPublisherIcon(for domain: String) -> UIImage? {
+        memoryCache.object(forKey: CacheKeyBox(cacheKey(for: "publisher-icon:" + domain)))
+    }
+
+    @concurrent
+    func readPublisherIcon(for domain: String) async -> UIImage? {
+        let key = cacheKey(for: "publisher-icon:" + domain)
+        return cachedPublisherIcon(for: domain)
+            ?? loadDiskImage(diskKey: key, memoryKey: key, maxPixelSize: 128)
+    }
+
+    @concurrent
+    func storePublisherIcon(_ data: Data, for domain: String) async -> UIImage? {
+        let key = cacheKey(for: "publisher-icon:" + domain)
+        guard let image = Self.decodeDownsampledImage(from: data, maxPixelSize: 128) else { return nil }
+        store(data, image: image, diskKey: key, memoryKey: key)
+        return image
     }
 
     /// Loads an image through Memory -> Disk -> Network with waiter-aware cancellation,
@@ -352,12 +373,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             return ImageLoadOutcome(image: nil, cacheSource: .none, errorCategory: .cancelled, detailedErrorCategory: .cancelled)
         }
 
-        let fileURL = diskDirectory.appendingPathComponent(diskKey)
-        if !bypassCache,
-           let data = try? Data(contentsOf: fileURL),
-           let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) {
-            storeInMemory(image, forKey: memoryKey)
-            touchDiskFile(at: fileURL)
+        if !bypassCache, let image = loadDiskImage(diskKey: diskKey, memoryKey: memoryKey, maxPixelSize: maxPixelSize) {
             return ImageLoadOutcome(image: image, cacheSource: .disk, errorCategory: nil)
         }
 
@@ -531,8 +547,21 @@ public final class RemoteImageCache: @unchecked Sendable {
         return UIImage(data: data)
     }
 
+    private func loadDiskImage(diskKey: String, memoryKey: String, maxPixelSize: Int) -> UIImage? {
+        let fileURL = diskDirectory.appendingPathComponent(diskKey)
+        guard let data = try? Data(contentsOf: fileURL),
+              let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else { return nil }
+        storeInMemory(image, forKey: memoryKey)
+        touchDiskFile(at: fileURL)
+        return image
+    }
+
     private func cacheKey(for url: URL) -> String {
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
+        cacheKey(for: url.absoluteString)
+    }
+
+    private func cacheKey(for rawKey: String) -> String {
+        let digest = SHA256.hash(data: Data(rawKey.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 

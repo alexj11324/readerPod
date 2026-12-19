@@ -609,3 +609,49 @@ public struct LibraryUndoSnapshot: Sendable {
     public let previousItems: [LibraryItemViewModel]
 }
 
+/// Publication identity stays stable if the cached site name changes.
+struct LibrarySource: Hashable {
+    let domain: String
+
+    init?(_ item: LibraryItemViewModel) {
+        // A byline alone cannot establish the publisher behind an aggregator.
+        var host = LiveWebArticleExtractor.cleanPublisherHost(for: item.sourceDomain)
+        if host.isEmpty || LiveWebArticleExtractor.isAggregatorWrapperHost(host),
+           let url = URL(string: item.canonicalURL),
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            host = LiveWebArticleExtractor.cleanPublisherHost(for: url.host ?? "")
+        }
+        let key = EditorialMastheadPolicy.canonicalBrandDomain(for: host, sourceType: item.sourceType)
+        guard key.contains("."), !key.hasSuffix(".invalid"), !key.hasSuffix(".local"),
+              !LiveWebArticleExtractor.isAggregatorWrapperHost(key),
+              URLComponents(string: "https://" + key)?.host == key else { return nil }
+        domain = key
+    }
+
+    var name: String {
+        LiveWebArticleExtractor.publisherDisplayName(for: domain)
+    }
+}
+
+extension LibraryItemViewModel {
+    var librarySource: LibrarySource? { LibrarySource(self) }
+}
+
+extension LibrarySource {
+    static func directory(for items: [LibraryItemViewModel]) -> [(source: LibrarySource, title: String)] {
+        var recent: [LibrarySource: Date] = [:]
+        for item in items {
+            guard let source = item.librarySource else { continue }
+            recent[source] = max(recent[source] ?? .distantPast, item.savedAt)
+        }
+        let sorted = recent.sorted { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key.domain < rhs.key.domain : lhs.value > rhs.value
+        }
+        let names = Dictionary(grouping: sorted, by: { $0.key.name.lowercased() })
+        return sorted.map { source, _ in
+            let name = source.name
+            let duplicate = (names[name.lowercased()]?.count ?? 0) > 1
+            return (source, duplicate && name != source.domain ? "\(name) · \(source.domain)" : name)
+        }
+    }
+}
