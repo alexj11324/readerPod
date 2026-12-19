@@ -11,6 +11,15 @@ const READERPOD_REVENUECAT_STORE_IDENTIFIERS: Readonly<Record<string, string>> =
   prodccf07e272d: "app.readerpod.pro.annual",
 };
 
+// Isolated ReaderPod Dev Test Store product IDs (`appc2da5b5e20` in `proj8db184ba`).
+// Strictly gated on `environment === "sandbox"` — NEVER accepted in production.
+const READERPOD_REVENUECAT_SANDBOX_STORE_IDENTIFIERS: Readonly<Record<string, string>> = {
+  prode21dfe2485: "app.readerpod.ios.dev.plus.monthly",
+  prod40e8f3f107: "app.readerpod.ios.dev.plus.annual",
+  prod8e038fe40a: "app.readerpod.ios.dev.pro.monthly",
+  prodcd510f0b67: "app.readerpod.ios.dev.pro.annual",
+};
+
 export type PurchaseEnvironment = "production" | "sandbox";
 export interface RevenueCatMembershipEnv {
   REVENUECAT_DJANGO_READ_ONLY_API_KEY?: string;
@@ -87,15 +96,23 @@ export async function verifiedRevenueCatMembership(
         if (!Array.isArray(entitlements)) return null;
         for (const candidate of entitlements) {
           const entitlement = record(candidate);
-          const tier = entitlement?.lookup_key;
-          if (tier !== "pro" && (tier !== "plus" || best.tier === "plus")) continue;
+          const rawKey = entitlement?.lookup_key;
+          const tier: "pro" | "plus" | null =
+            rawKey === "pro" || (environment === "sandbox" && rawKey === "dev_pro")
+              ? "pro"
+              : rawKey === "plus" || (environment === "sandbox" && rawKey === "dev_plus")
+                ? "plus"
+                : null;
+          if (!tier || (tier === "plus" && best.tier === "plus")) continue;
           const products = record(entitlement?.products)?.items;
           const product = subscription.product_id && Array.isArray(products)
             ? products.map(record).find(item => item?.id === subscription.product_id)
             : null;
           // Keep the existing public App Store identifier, never RevenueCat's internal ID.
           const mappedProductId = typeof subscription.product_id === "string"
-            ? READERPOD_REVENUECAT_STORE_IDENTIFIERS[subscription.product_id] ?? null
+            ? READERPOD_REVENUECAT_STORE_IDENTIFIERS[subscription.product_id]
+              ?? (environment === "sandbox" ? READERPOD_REVENUECAT_SANDBOX_STORE_IDENTIFIERS[subscription.product_id] : undefined)
+              ?? null
             : null;
           const productId = typeof product?.store_identifier === "string"
             ? product.store_identifier

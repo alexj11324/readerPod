@@ -1202,8 +1202,12 @@ describe("handleCachedTtsSynthesize end-to-end integration with UserQuotaLedgerD
         return r2Objects.get(key) ?? null;
       },
       async put(key, value, opts) {
+        const bytes = new Uint8Array(value);
         r2Objects.set(key, {
-          body: new Uint8Array(value),
+          body: bytes,
+          async arrayBuffer() {
+            return bytes.slice().buffer;
+          },
           httpMetadata: opts?.httpMetadata,
           customMetadata: opts?.customMetadata,
         });
