@@ -454,7 +454,7 @@ struct GmailConnectionDetailView: View {
                                 .disabled(isConnecting || isBusySyncing)
                         }
 
-                        Button("Switch Google Account", systemImage: "person.crop.circle.badge.plus") { startGmailOAuth() }
+                        Button("Switch Google Account", systemImage: "arrow.left.arrow.right") { startGmailOAuth() }
                             .disabled(isConnecting || isBusySyncing)
 
                         Divider()

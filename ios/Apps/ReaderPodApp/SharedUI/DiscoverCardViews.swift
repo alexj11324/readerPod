@@ -429,7 +429,7 @@ public struct DiscoverEditorialCardView: View {
             Button(role: .destructive) {
                 onNotInterested(.source(card.sourceDomain))
             } label: {
-                Label("Less from \(card.sourceDomain)", systemImage: "globe.badge.chevron.backward")
+                Label("Less from \(card.sourceDomain)", systemImage: "minus.circle")
             }
         } label: {
             Label("Not Interested", systemImage: "hand.thumbsdown")

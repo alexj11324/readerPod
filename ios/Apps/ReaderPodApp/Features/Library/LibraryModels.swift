@@ -60,7 +60,7 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
     public var systemImage: String {
         switch self {
         case .primary(let dest): return dest.systemImage
-        case .notebook: return "highlighter"
+        case .notebook: return "book.pages"
         case .archive: return "archivebox"
         case .subscriptions: return "person.2"
         }

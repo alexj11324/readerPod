@@ -292,7 +292,7 @@ public struct TranscriptReaderView: View {
                 } label: {
                     Label(
                         liveItem.state == .archive ? "Move to Queue" : "Archive",
-                        systemImage: liveItem.state == .archive ? "books.vertical" : "archivebox"
+                        systemImage: liveItem.state == .archive ? "bookmark" : "archivebox"
                     )
                 }
 

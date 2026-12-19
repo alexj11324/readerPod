@@ -636,7 +636,7 @@ struct ArticleReaderHeaderView: View {
                         if let onTapSummary {
                             Button(action: onTapSummary) {
                                 HStack(spacing: 6) {
-                                    Image(systemName: "text.alignleft")
+                                    Image(systemName: "list.bullet.rectangle.portrait")
                                         .font(.footnote.weight(.semibold))
                                     Text("Summary")
                                         .font(.subheadline.weight(.medium))
@@ -710,7 +710,7 @@ struct ReaderMoreOptionsMenu: View {
                 Section {
                     Button(action: onEditTags) { Label("Edit Tags", systemImage: "tag") }
                     Button(action: onToggleArchive) {
-                        Label(isArchived ? "Move to Queue" : "Archive", systemImage: isArchived ? "tray.and.arrow.down" : "archivebox")
+                        Label(isArchived ? "Move to Queue" : "Archive", systemImage: isArchived ? "bookmark" : "archivebox")
                     }
                     Button(role: .destructive, action: onDelete) { Label("Delete", systemImage: "trash") }
                 }

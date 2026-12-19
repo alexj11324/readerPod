@@ -139,7 +139,7 @@ public struct BulkActionToolbar: View {
         HStack(spacing: 18) {
             if showMoveToQueue {
                 circularActionButton(
-                    systemImage: "square.3.layers.3d.top.filled",
+                    systemImage: "bookmark",
                     label: "Move to Queue",
                     tint: .primary,
                     action: onMoveToQueue
@@ -309,14 +309,14 @@ public struct ArchiveListView: View {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Move to Queue", systemImage: "square.3.layers.3d.top.filled")
+                                Label("Move to Queue", systemImage: "bookmark")
                             }
                             Button {
                                 store.setReadStatus(itemID: item.id, isRead: !isRead)
                             } label: {
                                 Label(
                                     isRead ? "Mark as Unread" : "Mark as Read",
-                                    systemImage: isRead ? "envelope.badge" : "checkmark.circle"
+                                    systemImage: isRead ? "circle.inset.filled" : "checkmark.circle"
                                 )
                             }
                             Divider()
@@ -330,7 +330,7 @@ public struct ArchiveListView: View {
                             Button {
                                 store.moveItem(item.id, to: .queue)
                             } label: {
-                                Label("Queue", systemImage: "square.3.layers.3d.top.filled")
+                                Label("Queue", systemImage: "bookmark")
                             }
                             .tint(.blue)
                         }

@@ -468,7 +468,7 @@ public struct FullAudioPlayerSheet: View {
                             // Speed + Enhance Dialogue Menu (far left, matching Apple Podcasts)
                             Menu {
                                 Toggle(isOn: $controller.enhanceDialogue) {
-                                    Label("Enhance Dialogue", systemImage: "wand.and.stars")
+                                    Label("Enhance Dialogue", systemImage: "person.wave.2")
                                 }
                                 Divider()
                                 ForEach(AudioPlaybackSpeedPresets, id: \.self) { rate in
@@ -607,7 +607,7 @@ public struct FullAudioPlayerSheet: View {
                                     if !isShowingLiveTranscript { isChaptersExpanded = false }
                                 }
                             } label: {
-                                Image(systemName: isShowingLiveTranscript ? "quote.bubble.fill" : "quote.bubble")
+                                Image(systemName: isShowingLiveTranscript ? "captions.bubble.fill" : "captions.bubble")
                                     .font(.title3.weight(.medium))
                                     .foregroundStyle(
                                         isShowingLiveTranscript
