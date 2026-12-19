@@ -720,7 +720,7 @@ public struct ProPaywallView: View {
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .fixedSize(horizontal: false, vertical: true)
-                        .frame(minHeight: 44)
+                        .frame(minHeight: 45)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

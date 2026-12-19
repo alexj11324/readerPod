@@ -282,10 +282,58 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         viewPlans.tap()
         let restorePurchases = app.buttons["paywall.restore_purchases"].firstMatch
         XCTAssertTrue(restorePurchases.waitForExistence(timeout: 6), "Unknown status must not block access to Restore Purchases")
+        XCTAssertFalse(
+            app.buttons["Check subscription status"].exists,
+            "Primary paywall CTA must never degrade into a 'Check subscription status' button"
+        )
         snap("p07_paywall")
 
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")
         XCTAssertFalse(app.staticTexts["$89.98 billed annually"].exists, "Hardcoded $89.98 must NEVER appear")
+
+        let closeButton = app.buttons["paywall.close_button"].firstMatch
+        XCTAssertTrue(closeButton.waitForExistence(timeout: 4), "Paywall close button must exist")
+        XCTAssertTrue(closeButton.isHittable, "Paywall close button must be hittable on iOS 26/27")
+        closeButton.tap()
+        XCTAssertTrue(
+            viewPlans.waitForExistence(timeout: 6),
+            "Tapping paywall close button must dismiss the paywall back to Profile"
+        )
+    }
+
+    @MainActor
+    func testAddSources_MultiLanguage_And_Trending() throws {
+        app.launchArguments = ["--acceptance-screen", "add_sources"]
+        app.launch()
+
+        let languagePill = app.buttons["add_sources.language_picker"].firstMatch
+        XCTAssertTrue(languagePill.waitForExistence(timeout: 6), "Multi-language picker pill must appear in Add Sources")
+        XCTAssertTrue(languagePill.isHittable, "Language picker pill must be hittable")
+        snap("add_sources_trending")
+
+        languagePill.tap()
+        let doneButton = app.buttons["feedLanguages.doneButton"].firstMatch
+        XCTAssertTrue(doneButton.waitForExistence(timeout: 5), "Language picker sheet must present with Done action")
+        snap("add_sources_languages")
+        doneButton.tap()
+
+        XCTAssertTrue(languagePill.waitForExistence(timeout: 5), "Language picker sheet must dismiss cleanly")
+        try app.performAccessibilityAudit(for: .textClipped) { issue in
+            // iOS 27's native UISearchBar placeholder reports a system-internal textClipped audit
+            // on the SearchField itself; keep strict .textClipped enforcement on all app views.
+            issue.element?.elementType == .searchField
+        }
+    }
+
+    @MainActor
+    func testFeedsEmptyState_ShowsTrending() throws {
+        app.launchArguments = ["--acceptance-screen", "feeds_empty"]
+        app.launch()
+
+        let seeAll = app.buttons["feeds.empty.trending.see_all"].firstMatch
+        XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Trending See All action")
+        snap("feeds_empty_trending")
+        try app.performAccessibilityAudit(for: .textClipped)
     }
     /// At large type the checkout scrolls; it must not pin a screen-height footer
     /// over the product description or require users to guess clipped button text.

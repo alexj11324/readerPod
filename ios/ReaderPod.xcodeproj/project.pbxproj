@@ -15,6 +15,7 @@
 		095885391D920F4E82F56B62 /* Literata-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = 7EA15ED74F46108C68C2BC01 /* Literata-Regular.ttf */; };
 		0C9E9677C32D5628FD2BDEEF /* LanguagePreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97E8DDB0A29F419092067196 /* LanguagePreferences.swift */; };
 		0E690C7496B0A1D5ABF916A9 /* AppleRuntimeAPIDiagnosticFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4FDA305763C6E460FB2CB7C7 /* AppleRuntimeAPIDiagnosticFixtureTests.swift */; };
+		12D5D2DA1B0E64A9767DAD4E /* RSSHubRouteBuilderSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F8DCF180A0CED3C37D8ABCD /* RSSHubRouteBuilderSheet.swift */; };
 		136EE8C97FB3439BB657267F /* ReaderPodLayoutStabilityUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C92608690AFE15F146D53C0A /* ReaderPodLayoutStabilityUITests.swift */; };
 		13CA73AE65BF135D6AFEB290 /* LiveServicesManager+Growth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D674694045C6EC883A4594A /* LiveServicesManager+Growth.swift */; };
 		14213103E7B9D109B100524B /* fish_jianguo.png in Resources */ = {isa = PBXBuildFile; fileRef = D7AF84A65F037490A3755B3D /* fish_jianguo.png */; };
@@ -38,6 +39,7 @@
 		2A754D8485E184B8DF617A27 /* ArticleMastheadAndHeaderViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1F87F346F9C55FEEDD530491 /* ArticleMastheadAndHeaderViews.swift */; };
 		2B9320DFB3FC16EA8C90B27C /* CoreSpotlightIndexService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4E6771059257636462B8AD3 /* CoreSpotlightIndexService.swift */; };
 		2D0A7F27AFEFE59154CDF55B /* ReaderPodCore in Frameworks */ = {isa = PBXBuildFile; productRef = 5078D71C76C13DE52B6E0C6E /* ReaderPodCore */; };
+		2D0F39E2F81B8A7F866AE232 /* RemoteVoiceCatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4790E821302B3202A1556FF8 /* RemoteVoiceCatalogTests.swift */; };
 		2E58C8DD51026C7DF027F06A /* FileImportEPUBAndHTMLTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C0D70F967784270ED4CDC61 /* FileImportEPUBAndHTMLTests.swift */; };
 		2E7BB6802092C78232762BE3 /* AuthorDirectory.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78ABDE6A213C7BFA4E92B2AD /* AuthorDirectory.swift */; };
 		2E9ACB214A542AD62F344428 /* fish_en_max.png in Resources */ = {isa = PBXBuildFile; fileRef = 2606A9FC928A2CEA1E7831BB /* fish_en_max.png */; };
@@ -61,6 +63,7 @@
 		40B5910A4A0F1E167A159D18 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = D49453931B2EBDC0A99DD527 /* Inter-Regular.ttf */; };
 		4140342B8DE32C6A3825F67C /* edge_ko_injoon.png in Resources */ = {isa = PBXBuildFile; fileRef = 8C9C9A5E72E77473E6801629 /* edge_ko_injoon.png */; };
 		4154CD2785E0C4AEC8E4BFA4 /* ProfileConnectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADE5930F19CC673D146BBDD0 /* ProfileConnectionsView.swift */; };
+		4278B595E516C864A5BB69EC /* FeedDirectoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCA397A92C7C44CCB6BC43A9 /* FeedDirectoryService.swift */; };
 		4314FCE7F347CEFB250534E3 /* QueueRowComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF86ECE8792AC3F2E37F8366 /* QueueRowComponents.swift */; };
 		436C5AE903663392E85D9FFC /* GrowthEngagementCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 524BA4C0AC44E01AF4450585 /* GrowthEngagementCoordinator.swift */; };
 		45CE43FBF43E9941D8D4DC20 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = BCFCE839C99C1B7D115B5451 /* Assets.xcassets */; };
@@ -161,6 +164,7 @@
 		C640117F2D85E12881FDD337 /* edge_zh_xiaoxiao.png in Resources */ = {isa = PBXBuildFile; fileRef = 04B4C18C920D845135C11B48 /* edge_zh_xiaoxiao.png */; };
 		C77E4A2178EE5A683D99D568 /* ProfileNotificationsAndExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */; };
 		CA72C7464F1D4684604F2A15 /* LibraryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DBABBC4A45E65E9D33326E /* LibraryModels.swift */; };
+		CDB28E5BA11B8F7A01B2D586 /* FeedLanguagesPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774E7795D31C378313FA20E8 /* FeedLanguagesPickerSheet.swift */; };
 		CEF7A8B4A968CCCFC30D923D /* SafariPagePreprocessor.js in Resources */ = {isa = PBXBuildFile; fileRef = D01B480356BC300F37EE5E82 /* SafariPagePreprocessor.js */; };
 		D1AD28AB8520492AC97944FC /* ArticleReaderView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */; };
 		D792150071002F998CF555EE /* ArticleHeroVideoBannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A03D642982FC7C7A175DA9A /* ArticleHeroVideoBannerView.swift */; };
@@ -181,6 +185,7 @@
 		E68D65ABB580104A4FD54441 /* edge_zh_yunxi.png in Resources */ = {isa = PBXBuildFile; fileRef = 8066A6A1BA723D44252367D5 /* edge_zh_yunxi.png */; };
 		E6CA73BF249BD2C44AB14B1C /* ReaderPodNativeReaderUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F0FDF6A2581236649740EAC /* ReaderPodNativeReaderUITests.swift */; };
 		E87002FEC28A82B70ECA43F6 /* fish_en_nova.png in Resources */ = {isa = PBXBuildFile; fileRef = 573C73AD31CA49B7C4C2FF31 /* fish_en_nova.png */; };
+		EBB82F76780A6E397E79F1C9 /* feed-directory-v1.json in Resources */ = {isa = PBXBuildFile; fileRef = EC17DC73804C7232D580AADF /* feed-directory-v1.json */; };
 		EBF0BC6580CD8ED30543D664 /* CoreSpotlightIndexServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17691E62F26A8A630BFB56AE /* CoreSpotlightIndexServiceTests.swift */; };
 		ECDAF538A93F920620CFB7CA /* OnboardingPostCarouselFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBE908CBAAAE8AF9BE3D7768 /* OnboardingPostCarouselFlow.swift */; };
 		EDB89BF6BE5E5C8084A39CDA /* TextKit2ParagraphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4EA9B98B9EF661086550AFB /* TextKit2ParagraphView.swift */; };
@@ -300,6 +305,7 @@
 		45E5CA2BD69BE9E2DBE49AB7 /* FolioModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolioModels.swift; sourceTree = "<group>"; };
 		471D0E7F266F3C4BE3E943BD /* SubscriptionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionsView.swift; sourceTree = "<group>"; };
 		472C65B8E83CFF086BC702B6 /* Staging.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Staging.xcconfig; sourceTree = "<group>"; };
+		4790E821302B3202A1556FF8 /* RemoteVoiceCatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteVoiceCatalogTests.swift; sourceTree = "<group>"; };
 		4A2E9A7F5CCA9E3275535633 /* edge_en_jenny.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_en_jenny.png; sourceTree = "<group>"; };
 		4AA27D4A368D244A79960130 /* fish_haoran.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_haoran.png; sourceTree = "<group>"; };
 		4AAAA52AE1A575DF58549CAD /* mimo_zh_baihua.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_zh_baihua.png; sourceTree = "<group>"; };
@@ -331,6 +337,7 @@
 		6DE47037C403581463621AF3 /* ReaderPodApp.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ReaderPodApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6E0DC76CB7DC5E972E77006A /* ReaderPodApp.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ReaderPodApp.entitlements; sourceTree = "<group>"; };
 		6E4036E5C61543B2C09A1142 /* mimo_en_milo.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_en_milo.png; sourceTree = "<group>"; };
+		6F8DCF180A0CED3C37D8ABCD /* RSSHubRouteBuilderSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSHubRouteBuilderSheet.swift; sourceTree = "<group>"; };
 		71A36027BF0D93AA8281BACE /* ReaderPodAccessibilityAndFuzzUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAccessibilityAndFuzzUITests.swift; sourceTree = "<group>"; };
 		71DBABBC4A45E65E9D33326E /* LibraryModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibraryModels.swift; sourceTree = "<group>"; };
 		722DB7C603B6E27C36D0920F /* FeedDetailSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedDetailSupport.swift; sourceTree = "<group>"; };
@@ -340,6 +347,7 @@
 		73DDDA11B35F90D904A1018B /* ArticleReaderView+BodyCompleteness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ArticleReaderView+BodyCompleteness.swift"; sourceTree = "<group>"; };
 		763AE7F973A351A67600235C /* SystemDictionaryVerification.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemDictionaryVerification.swift; sourceTree = "<group>"; };
 		764A6FFC5FF10331C966F35F /* ShipporiMincho-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "ShipporiMincho-Regular.ttf"; sourceTree = "<group>"; };
+		774E7795D31C378313FA20E8 /* FeedLanguagesPickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedLanguagesPickerSheet.swift; sourceTree = "<group>"; };
 		77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileNotificationsAndExportView.swift; sourceTree = "<group>"; };
 		78ABDE6A213C7BFA4E92B2AD /* AuthorDirectory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthorDirectory.swift; sourceTree = "<group>"; };
 		78CF6EBD1B49DCDD103D7560 /* fish_yutong.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_yutong.png; sourceTree = "<group>"; };
@@ -424,6 +432,7 @@
 		E95A205176354FADA79DF4F6 /* AddSourcesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddSourcesView.swift; sourceTree = "<group>"; };
 		E97165A35EC6C14F4543E3BA /* mimo_en_mia.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_en_mia.png; sourceTree = "<group>"; };
 		EBF9184590D3C2650894FF85 /* DiagnosticDeep.xctestplan */ = {isa = PBXFileReference; path = DiagnosticDeep.xctestplan; sourceTree = "<group>"; };
+		EC17DC73804C7232D580AADF /* feed-directory-v1.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "feed-directory-v1.json"; sourceTree = "<group>"; };
 		EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextKit2NativeReaderTests.swift; sourceTree = "<group>"; };
 		F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAcceptanceUITests.swift; sourceTree = "<group>"; };
 		F77F045B53BBA64E380122C0 /* edge_es_elvira.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_es_elvira.png; sourceTree = "<group>"; };
@@ -435,6 +444,7 @@
 		FB2AA9F6A15F3EC1C39A9B8C /* ProPaywallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProPaywallView.swift; sourceTree = "<group>"; };
 		FBE908CBAAAE8AF9BE3D7768 /* OnboardingPostCarouselFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OnboardingPostCarouselFlow.swift; sourceTree = "<group>"; };
 		FC85F0E69A0C5B0F688BBF80 /* ShareExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = ShareExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		FCA397A92C7C44CCB6BC43A9 /* FeedDirectoryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedDirectoryService.swift; sourceTree = "<group>"; };
 		FE6E7696CF46BDD61A2A6F6A /* AddSourcesSnapshotWitness.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddSourcesSnapshotWitness.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -512,6 +522,7 @@
 				8C0D70F967784270ED4CDC61 /* FileImportEPUBAndHTMLTests.swift */,
 				0965012C0E548A164BF349D8 /* PDFVisionOCRAndOriginalViewTests.swift */,
 				B35BC86557E469E5E8FDAEE4 /* ReaderPodSnapshotTests.swift */,
+				4790E821302B3202A1556FF8 /* RemoteVoiceCatalogTests.swift */,
 				2B2B1EC39BB36245A2379996 /* SubscriptionEnvironmentTests.swift */,
 				EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */,
 			);
@@ -640,6 +651,7 @@
 		6072BAC7DF6DBBD337869E93 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
+				EC17DC73804C7232D580AADF /* feed-directory-v1.json */,
 				5B05A22B1C1CBBB55CC9017C /* Fonts */,
 				7FAB519630A3D91574A508A3 /* VoiceOrbs */,
 			);
@@ -748,6 +760,7 @@
 				78ABDE6A213C7BFA4E92B2AD /* AuthorDirectory.swift */,
 				E4E6771059257636462B8AD3 /* CoreSpotlightIndexService.swift */,
 				3F7C63B72212825C6699A586 /* EdgeCanonicalFeedClient.swift */,
+				FCA397A92C7C44CCB6BC43A9 /* FeedDirectoryService.swift */,
 				E034861013E445891E71A473 /* FileImportParsers.swift */,
 				524BA4C0AC44E01AF4450585 /* GrowthEngagementCoordinator.swift */,
 				8979F2E6A6C3BF1672398312 /* IntegrationsService.swift */,
@@ -882,6 +895,8 @@
 				E95A205176354FADA79DF4F6 /* AddSourcesView.swift */,
 				F9E626921F368DF74E46372F /* DiscoverWritersAndFeedDetailView.swift */,
 				722DB7C603B6E27C36D0920F /* FeedDetailSupport.swift */,
+				774E7795D31C378313FA20E8 /* FeedLanguagesPickerSheet.swift */,
+				6F8DCF180A0CED3C37D8ABCD /* RSSHubRouteBuilderSheet.swift */,
 				D19FFE53EFD00886B6B09C61 /* SourceAddCoordinator.swift */,
 				471D0E7F266F3C4BE3E943BD /* SubscriptionsView.swift */,
 			);
@@ -1083,6 +1098,7 @@
 				34BADC38FC0052124F38F05A /* edge_ko_sunhi.png in Resources */,
 				C640117F2D85E12881FDD337 /* edge_zh_xiaoxiao.png in Resources */,
 				E68D65ABB580104A4FD54441 /* edge_zh_yunxi.png in Resources */,
+				EBB82F76780A6E397E79F1C9 /* feed-directory-v1.json in Resources */,
 				F70D680C71E132EFBCDD46A8 /* fish_bohan.png in Resources */,
 				A5E6D1825E9C72692DE272E7 /* fish_chenghan.png in Resources */,
 				B1064B47D537DD42E077A9B1 /* fish_en_adrian.png in Resources */,
@@ -1135,7 +1151,7 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -euo pipefail\nif [ \"${CONFIGURATION:-}\" != \"Release\" ]; then\n  exit 0\nfi\n\n# Always forbid dev/preview hosts or secret keys in ANY Release build.\nfor pair in \\\n  \"API_BASE_URL:${API_BASE_URL:-}\" \\\n  \"CLERK_PUBLISHABLE_KEY:${CLERK_PUBLISHABLE_KEY:-}\" \\\n  \"POSTHOG_PROJECT_TOKEN:${POSTHOG_PROJECT_TOKEN:-}\" \\\n  \"REVENUECAT_PUBLIC_API_KEY:${REVENUECAT_PUBLIC_API_KEY:-}\"; do\n  k=\"${pair%%:*}\"\n  v=\"${pair#*:}\"\n  case \"$v\" in\n    *pk_test_*|*sk_live_*|*sk_test_*|*whsec_*|*orvilo-preview*|*preview.workers.dev*|*localhost*|*127.0.0.1*)\n      echo \"error: Release build setting ${k} contains a forbidden dev/preview/secret value.\"\n      exit 1\n      ;;\n  esac\ndone\n\n# Require real injected production client keys on iOS Device builds & Archives.\nif [ \"${PLATFORM_NAME:-}\" = \"iphoneos\" ] || [ \"${ACTION:-}\" = \"install\" ]; then\n  allow_placeholders=\"NO\"\n  if [ \"${ACTION:-}\" != \"install\" ] && [ \"${CODE_SIGNING_ALLOWED:-YES}\" = \"NO\" ] && [ \"${READERPOD_ALLOW_UNSIGNED_CI_PLACEHOLDERS:-NO}\" = \"YES\" ]; then\n    allow_placeholders=\"YES\"\n  fi\n\n  check_key() {\n    var_name=\"$1\"\n    env_hint=\"$2\"\n    prefix=\"$3\"\n    val=\"$4\"\n    if [ -z \"$val\" ] || [[ \"$val\" == *'$('* ]]; then\n      echo \"error: Missing ${var_name} in Release build. Inject ${env_hint} via Xcode Cloud / GitHub Actions Secrets (or gitignored ios/Config/Local.Release.xcconfig).\"\n      exit 1\n    fi\n    if [[ \"$val\" != \"${prefix}\"* ]]; then\n      echo \"error: Release ${var_name} must start with '${prefix}' (set via ${env_hint}).\"\n      exit 1\n    fi\n    if [ \"$allow_placeholders\" != \"YES\" ]; then\n      lower_val=\"$(printf '%s' \"$val\" | tr '[:upper:]' '[:lower:]')\"\n      case \"$lower_val\" in\n        *placeholder*|*example*|*dummy*)\n          echo \"error: Release ${var_name} uses a placeholder value, which is forbidden for Archive/signed Release builds. Configure ${env_hint}.\"\n          exit 1\n          ;;\n      esac\n    fi\n  }\n\n  check_key \"CLERK_PUBLISHABLE_KEY\" \"READERPOD_PROD_CLERK_PUBLISHABLE_KEY\" \"pk_live_\" \"${CLERK_PUBLISHABLE_KEY:-}\"\n  check_key \"POSTHOG_PROJECT_TOKEN\" \"READERPOD_PROD_POSTHOG_PROJECT_TOKEN\" \"phc_\" \"${POSTHOG_PROJECT_TOKEN:-}\"\n  check_key \"REVENUECAT_PUBLIC_API_KEY\" \"READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY\" \"appl_\" \"${REVENUECAT_PUBLIC_API_KEY:-}\"\nfi\n";
+			shellScript = "set -euo pipefail\nif [ \"${CONFIGURATION:-}\" != \"Release\" ]; then\n  exit 0\nfi\n\n# Always forbid dev/preview hosts or secret keys in ANY Release build.\nfor pair in \\\n  \"API_BASE_URL:${API_BASE_URL:-}\" \\\n  \"CLERK_PUBLISHABLE_KEY:${CLERK_PUBLISHABLE_KEY:-}\" \\\n  \"POSTHOG_PROJECT_TOKEN:${POSTHOG_PROJECT_TOKEN:-}\" \\\n  \"REVENUECAT_PUBLIC_API_KEY:${REVENUECAT_PUBLIC_API_KEY:-}\"; do\n  k=\"${pair%%:*}\"\n  v=\"${pair#*:}\"\n  case \"$v\" in\n    *pk_test_*|*sk_live_*|*sk_test_*|*whsec_*|*orvilo-preview*|*preview.workers.dev*|*localhost*|*127.0.0.1*)\n      echo \"error: Release build setting ${k} contains a forbidden dev/preview/secret value.\"\n      exit 1\n      ;;\n  esac\ndone\n\ncase \"${REVENUECAT_PUBLIC_API_KEY:-}\" in\n  *test_*)\n    echo \"error: Release build setting REVENUECAT_PUBLIC_API_KEY must not contain a RevenueCat Test Store key (*test_*).\"\n    exit 1\n    ;;\nesac\n\n# Require real injected production client keys on iOS Device builds & Archives.\nif [ \"${PLATFORM_NAME:-}\" = \"iphoneos\" ] || [ \"${ACTION:-}\" = \"install\" ]; then\n  allow_placeholders=\"NO\"\n  if [ \"${ACTION:-}\" != \"install\" ] && [ \"${CODE_SIGNING_ALLOWED:-YES}\" = \"NO\" ] && [ \"${READERPOD_ALLOW_UNSIGNED_CI_PLACEHOLDERS:-NO}\" = \"YES\" ]; then\n    allow_placeholders=\"YES\"\n  fi\n\n  check_key() {\n    var_name=\"$1\"\n    env_hint=\"$2\"\n    prefix=\"$3\"\n    val=\"$4\"\n    if [ -z \"$val\" ] || [[ \"$val\" == *'$('* ]]; then\n      echo \"error: Missing ${var_name} in Release build. Inject ${env_hint} via Xcode Cloud / GitHub Actions Secrets (or gitignored ios/Config/Local.Release.xcconfig).\"\n      exit 1\n    fi\n    if [[ \"$val\" != \"${prefix}\"* ]]; then\n      echo \"error: Release ${var_name} must start with '${prefix}' (set via ${env_hint}).\"\n      exit 1\n    fi\n    if [ \"$allow_placeholders\" != \"YES\" ]; then\n      lower_val=\"$(printf '%s' \"$val\" | tr '[:upper:]' '[:lower:]')\"\n      case \"$lower_val\" in\n        *placeholder*|*example*|*dummy*)\n          echo \"error: Release ${var_name} uses a placeholder value, which is forbidden for Archive/signed Release builds. Configure ${env_hint}.\"\n          exit 1\n          ;;\n      esac\n    fi\n  }\n\n  check_key \"CLERK_PUBLISHABLE_KEY\" \"READERPOD_PROD_CLERK_PUBLISHABLE_KEY\" \"pk_live_\" \"${CLERK_PUBLISHABLE_KEY:-}\"\n  check_key \"POSTHOG_PROJECT_TOKEN\" \"READERPOD_PROD_POSTHOG_PROJECT_TOKEN\" \"phc_\" \"${POSTHOG_PROJECT_TOKEN:-}\"\n  check_key \"REVENUECAT_PUBLIC_API_KEY\" \"READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY\" \"appl_\" \"${REVENUECAT_PUBLIC_API_KEY:-}\"\nfi\n";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -1165,6 +1181,7 @@
 				2E58C8DD51026C7DF027F06A /* FileImportEPUBAndHTMLTests.swift in Sources */,
 				BD521835FC111F9B2680C769 /* PDFVisionOCRAndOriginalViewTests.swift in Sources */,
 				EDDE12BD4A013A650B1F2414 /* ReaderPodSnapshotTests.swift in Sources */,
+				2D0F39E2F81B8A7F866AE232 /* RemoteVoiceCatalogTests.swift in Sources */,
 				8A23B09F100E1CDE8E76B443 /* SubscriptionEnvironmentTests.swift in Sources */,
 				9E1EF1BA5001A50680CD3AAF /* TextKit2NativeReaderTests.swift in Sources */,
 			);
@@ -1199,6 +1216,8 @@
 				36B55C175F496CE0EF7322F9 /* EditorialBrandServices.swift in Sources */,
 				9758D29EB734911E74C61A42 /* EntityLeadingArtworkView.swift in Sources */,
 				E15495A9F22E8511E6011A97 /* FeedDetailSupport.swift in Sources */,
+				4278B595E516C864A5BB69EC /* FeedDirectoryService.swift in Sources */,
+				CDB28E5BA11B8F7A01B2D586 /* FeedLanguagesPickerSheet.swift in Sources */,
 				705BAD419CFF99B82C6B472C /* FileImportParsers.swift in Sources */,
 				6C7849CB06D23BFBC77E184F /* FixedAspectImage.swift in Sources */,
 				3B3D1588A365C2B823EC85C7 /* FolioModels.swift in Sources */,
@@ -1244,6 +1263,7 @@
 				064F833AFEAA10B429CD60A4 /* QueueSheetsView.swift in Sources */,
 				B227FDBC3FB9C8C77F69A5A0 /* QueueToolbarsAndArchiveView.swift in Sources */,
 				7439796E1EC2C2564F8B4F33 /* RSSFeedFetcher.swift in Sources */,
+				12D5D2DA1B0E64A9767DAD4E /* RSSHubRouteBuilderSheet.swift in Sources */,
 				541C4EA00276DF79887B831A /* ReaderContentBlockView.swift in Sources */,
 				46F1EBAF1940FC2838ACF486 /* ReaderFindBarView.swift in Sources */,
 				250F739E8EBB847D07025902 /* ReaderMediaImageViews.swift in Sources */,

@@ -55,7 +55,7 @@ struct FeedDirectoryRow: View {
     }
 
     var body: some View {
-        HStack(spacing: DesignTokens.Spacing.md) {
+        HStack(spacing: DesignTokens.Spacing.sm) {
             if let onTapRow {
                 Button(action: onTapRow) {
                     rowLabelContent
@@ -71,12 +71,13 @@ struct FeedDirectoryRow: View {
                         ProgressView().controlSize(.small)
                     } else {
                         Text(isFollowing ? "Following" : "Follow")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
+                            .font(DesignTokens.Typography.footnote.weight(.semibold))
+                            .lineLimit(1)
                     }
                 }
                 .foregroundStyle(isFollowing ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
-                .padding(.horizontal, DesignTokens.Spacing.md)
-                .frame(minWidth: 82, minHeight: 34)
+                .padding(.horizontal, DesignTokens.Spacing.sm + 4)
+                .frame(minWidth: 74, minHeight: 32)
                 .background(
                     isFollowing
                         ? Color(.tertiarySystemFill)
@@ -95,36 +96,28 @@ struct FeedDirectoryRow: View {
     }
 
     private var rowLabelContent: some View {
-        HStack(spacing: DesignTokens.Spacing.md) {
+        HStack(spacing: DesignTokens.Spacing.sm + 2) {
             if let rank {
                 Text("\(rank)")
                     .font(DesignTokens.Typography.subheadlineSemibold.monospacedDigit())
                     .foregroundStyle(isTopThreeRank ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary)
-                    .frame(width: 22, alignment: .center)
+                    .frame(width: 20, alignment: .center)
                     .accessibilityLabel("Rank \(rank)")
             }
 
             leadingIcon
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
                     .font(DesignTokens.Typography.body.weight(.semibold))
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                if !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: DesignTokens.Spacing.xs) {
+                HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
                     Text(effectiveSubtitleRoute)
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if showLanguageBadge {
                         Text(LanguagePreferences.shortDisplayName(for: item.language))
@@ -662,6 +655,7 @@ struct FeedsEmptyTrendingSection: View {
                 Text("Trending")
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .fixedSize()
 
                 Button(action: onTapLanguagePicker) {
                     HStack(spacing: DesignTokens.Spacing.xs) {
@@ -669,7 +663,7 @@ struct FeedsEmptyTrendingSection: View {
                             .font(.caption2.weight(.semibold))
                         Text(preferences.feedDiscoveryPillLabel)
                             .font(DesignTokens.Typography.captionSemibold)
-                            .lineLimit(1)
+                            .fixedSize()
                     }
                     .foregroundStyle(DesignTokens.Colors.accent)
                     .padding(.horizontal, DesignTokens.Spacing.sm)
@@ -691,6 +685,7 @@ struct FeedsEmptyTrendingSection: View {
                     Text("See All")
                         .font(DesignTokens.Typography.subheadlineSemibold)
                         .foregroundStyle(DesignTokens.Colors.accent)
+                        .fixedSize()
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }

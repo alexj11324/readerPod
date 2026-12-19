@@ -1473,6 +1473,16 @@ private struct AdaptiveRootView: View {
             NavigationStack {
                 InboxListView(store: store, forceProGatePreview: true)
             }
+        case "feeds_empty":
+            NavigationStack {
+                InboxListView(store: store)
+            }
+            .onAppear {
+                store.isDebugProOverrideEnabled = true
+                store.applyPaidSubscriptionTier(.pro)
+                store.subscriptions = []
+                store.items.removeAll { $0.state == .inbox }
+            }
         case "discover_locked":
             NavigationStack {
                 DiscoverView(store: store, forceProGatePreview: true)

@@ -651,7 +651,7 @@
       "title": "少数派 Matrix",
       "subtitle": "少数派写作社区精选长文与真实数字产品体验",
       "feed_url": "rsshub://sspai/matrix",
-      "fallback_feed_url": "https://sspai.com/feed",
+      "fallback_feed_url": null,
       "site_url": "https://sspai.com/matrix",
       "site_domain": "sspai.com",
       "language": "zh-Hans",
@@ -2247,7 +2247,7 @@
     {
       "id": "sspai-tag",
       "platform": "少数派专题",
-      "icon": "sparkles",
+      "icon": "tag.fill",
       "placeholder": "效率",
       "example": "苹果",
       "hint": "Tag or topic name",

@@ -7,6 +7,7 @@ import ReaderPodCore
 
 public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable {
     case trending = "trending"
+    case writers = "writers"
     case aiTech = "ai-tech"
     case engineering = "engineering"
     case science = "science"
@@ -15,7 +16,6 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
     case news = "news"
     case culture = "culture"
     case channelsVideo = "channels-video"
-    case writers = "writers"
 
     public var id: String { rawValue }
 

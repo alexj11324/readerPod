@@ -120,6 +120,11 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         witness.mark("strict-picker-returned")
         #endif
 
+        // Switch to the Writers category chip in the upgraded multi-language Add Sources view
+        let writersChip = app.buttons["addSources.categoryChip.writers"].firstMatch
+        XCTAssertTrue(writersChip.waitForExistence(timeout: 5), "Add Sources must expose the Writers category chip")
+        writersChip.tap()
+
         // Tap an Atlantic writer card (Annie Lowrey -> canonical author_id) and confirm AuthorDetailView opens
         let annieCard = app.buttons["addSources.writerCard.8df202c2-0637-5d5e-b30d-9c378744d786"].firstMatch
         if !annieCard.waitForExistence(timeout: 4) {

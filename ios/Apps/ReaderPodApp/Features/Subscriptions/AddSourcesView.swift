@@ -473,7 +473,7 @@ public struct AddSourcesView: View {
         .searchable(
             text: $searchText,
             placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search feeds, sites, @handles, or rsshub://"
+            prompt: "Search feeds or paste URL"
         )
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
