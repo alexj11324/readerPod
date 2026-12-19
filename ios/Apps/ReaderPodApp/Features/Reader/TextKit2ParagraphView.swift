@@ -353,8 +353,8 @@ final class TextKit2LayoutCache {
 ///    inside `ScrollView` without conflicting with vertical scrolling (`isScrollEnabled = false`).
 /// 4. **Multi-Highlight & 4-Color Palette**: Renders multiple independently colored highlights
 ///    (`Yellow`, `Blue`, `Green`, `Pink`) within the same paragraph via per-range TextKit 2 geometry.
-/// 5. **Leaf-Only Observation**: Subscribes to `audioTickState?.activeSpokenRange` only when
-///    this paragraph is actively being spoken.
+/// 5. **Leaf-Only Observation**: Receives value-type `spokenRange` / `activeWordRange` from
+///    `SpokenTextKit2ParagraphView` or `StableSpokenText` only when this paragraph is actively spoken.
 struct TextKit2ParagraphView: UIViewRepresentable {
     struct ResolvedHighlight: Equatable {
         let annotation: ReaderAnnotation?
@@ -381,8 +381,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var isDarkSurface: Bool = false
     var searchMatchRanges: [NSRange] = []
     var activeSearchMatchRange: NSRange? = nil
-    let isAudioPlayingBlock: Bool
-    let audioTickState: AudioPlaybackTickState?
+    let isNarrationTrack: Bool
+    var spokenRange: NSRange? = nil
+    var activeWordRange: NSRange? = nil
     var followsSpokenLine: Bool = false
     var isNarrationCaption: Bool = false
     var onHighlightSelection: ((HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void)? = nil
@@ -406,7 +407,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         var lastMeasuredWidth: CGFloat?
         var lastMeasuredSize: CGSize?
         var lastSpokenRange: NSRange?
+        var lastActiveWordRange: NSRange?
         let speechFollow = NarrationLineFollow()
+        var spokenWordBackdropLayer: CAShapeLayer?
 
         var lastResolvedHighlights: [ResolvedHighlight] = []
         var lastIsDarkSurface: Bool = false
@@ -695,10 +698,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let sortedAnnotations = paragraphAnnotations.count > 1
             ? paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
             : paragraphAnnotations
-        let isNarrationTrack = isAudioPlayingBlock && audioTickState?.matches(text: text, track: track) == true
-        let spokenRange: NSRange? = isNarrationTrack ? audioTickState?.activeSpokenRange : nil
+        let effectiveSpokenRange: NSRange? = isNarrationTrack ? spokenRange : nil
+        let effectiveWordRange: NSRange? = (isNarrationTrack && !isNarrationCaption) ? activeWordRange : nil
         defer {
-            context.coordinator.speechFollow.revealSpeechLine(in: textView, range: followsSpokenLine ? spokenRange : nil)
+            context.coordinator.speechFollow.revealSpeechLine(in: textView, range: followsSpokenLine ? effectiveSpokenRange : nil)
         }
         let metricsKey = TextKit2LayoutMetricsKey(
             text: text,
@@ -781,7 +784,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     if isNarrationTrack {
                         applySpokenColors(
                             to: attributed,
-                            spokenRange: spokenRange,
+                            spokenRange: effectiveSpokenRange,
                             primaryColor: primaryColor,
                             dimmedColor: dimmedColor
                         )
@@ -806,7 +809,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             context.coordinator.lastMeasuredBaseKey = nil
             context.coordinator.lastMeasuredWidth = nil
             context.coordinator.lastMeasuredSize = nil
-            context.coordinator.lastSpokenRange = spokenRange
+            context.coordinator.lastSpokenRange = effectiveSpokenRange
+            context.coordinator.lastActiveWordRange = effectiveWordRange
             context.coordinator.lastResolvedHighlights = resolvedHighlights
             context.coordinator.lastIsDarkSurface = isDarkSurface
             if !resolvedHighlights.isEmpty || context.coordinator.yellowBackdropLayer != nil {
@@ -817,28 +821,57 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     isDarkSurface: isDarkSurface
                 )
             }
+            if effectiveWordRange != nil || context.coordinator.spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &context.coordinator.spokenWordBackdropLayer,
+                    activeWordRange: effectiveWordRange,
+                    isDarkSurface: isDarkSurface
+                )
+            }
             return
         }
 
         // Fast path: Only the spoken word range changed -> mutate foregroundColor in-place
         // on NSTextStorage without touching font/paragraph metrics (0 layout reflow).
         // Skip while the user has an active text selection so handles are not dismissed.
-        if isNarrationTrack && context.coordinator.lastSpokenRange != spokenRange && textView.selectedRange.length == 0 {
-            let storage = textView.textStorage
-            storage.beginEditing()
-            applySpokenColors(
-                to: storage,
-                spokenRange: spokenRange,
-                primaryColor: primaryColor,
-                dimmedColor: dimmedColor
+        let spokenChanged = context.coordinator.lastSpokenRange != effectiveSpokenRange
+        let wordChanged = context.coordinator.lastActiveWordRange != effectiveWordRange
+        if isNarrationTrack && (spokenChanged || wordChanged) && textView.selectedRange.length == 0 {
+            if spokenChanged {
+                let storage = textView.textStorage
+                storage.beginEditing()
+                applySpokenColors(
+                    to: storage,
+                    spokenRange: effectiveSpokenRange,
+                    primaryColor: primaryColor,
+                    dimmedColor: dimmedColor
+                )
+                TextKit2HighlightPresentation.applyFindMatchHighlights(
+                    to: storage,
+                    matchRanges: searchMatchRanges,
+                    activeMatchRange: activeSearchMatchRange
+                )
+                storage.endEditing()
+            }
+            if wordChanged || context.coordinator.spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &context.coordinator.spokenWordBackdropLayer,
+                    activeWordRange: effectiveWordRange,
+                    isDarkSurface: isDarkSurface
+                )
+            }
+            context.coordinator.lastSpokenRange = effectiveSpokenRange
+            context.coordinator.lastActiveWordRange = effectiveWordRange
+        } else if !isNarrationTrack && context.coordinator.spokenWordBackdropLayer != nil {
+            TextKit2SpokenWordBackdrop.update(
+                on: textView,
+                layerSlot: &context.coordinator.spokenWordBackdropLayer,
+                activeWordRange: nil,
+                isDarkSurface: isDarkSurface
             )
-            TextKit2HighlightPresentation.applyFindMatchHighlights(
-                to: storage,
-                matchRanges: searchMatchRanges,
-                activeMatchRange: activeSearchMatchRange
-            )
-            storage.endEditing()
-            context.coordinator.lastSpokenRange = spokenRange
+            context.coordinator.lastActiveWordRange = nil
         }
     }
 
@@ -894,6 +927,14 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     isDarkSurface: coordinator.lastIsDarkSurface
                 )
             }
+            if coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &coordinator.spokenWordBackdropLayer,
+                    activeWordRange: coordinator.lastActiveWordRange,
+                    isDarkSurface: coordinator.lastIsDarkSurface
+                )
+            }
             let size = CGSize(width: targetWidth, height: cachedHeight)
             coordinator.lastMeasuredBaseKey = coordinator.lastBaseKey
             coordinator.lastMeasuredWidth = targetWidth
@@ -909,6 +950,14 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     on: textView,
                     coordinator: coordinator,
                     highlights: coordinator.lastResolvedHighlights,
+                    isDarkSurface: coordinator.lastIsDarkSurface
+                )
+            }
+            if coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &coordinator.spokenWordBackdropLayer,
+                    activeWordRange: coordinator.lastActiveWordRange,
                     isDarkSurface: coordinator.lastIsDarkSurface
                 )
             }
@@ -1021,55 +1070,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         highlights: [ResolvedHighlight],
         isDarkSurface: Bool
     ) {
-        let yellowHighlights = highlights.filter { $0.backend == .minimalTightBackdrop && $0.range.length > 0 }
-        guard !yellowHighlights.isEmpty,
-              let textLayoutManager = textView.textLayoutManager,
-              let contentManager = textLayoutManager.textContentManager else {
-            coordinator.yellowBackdropLayer?.removeFromSuperlayer()
-            coordinator.yellowBackdropLayer = nil
-            return
-        }
-
-        let layer: CAShapeLayer
-        if let existing = coordinator.yellowBackdropLayer {
-            layer = existing
-        } else {
-            let created = CAShapeLayer()
-            created.name = "readerpod.yellowHighlightBackdrop"
-            created.zPosition = -1
-            textView.layer.insertSublayer(created, at: 0)
-            coordinator.yellowBackdropLayer = created
-            layer = created
-        }
-
-        let docStart = contentManager.documentRange.location
-        let path = UIBezierPath()
-
-        for item in yellowHighlights {
-            guard let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
-                  let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
-                  let textRange = NSTextRange(location: startLoc, end: endLoc) else {
-                continue
-            }
-            textLayoutManager.ensureLayout(for: textRange)
-            textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
-                guard segmentFrame.width > 0.5, segmentFrame.height > 0.5 else { return true }
-                let tightRect = TextKit2HighlightPresentation.tightYellowBackdropRect(for: segmentFrame)
-                path.append(
-                    UIBezierPath(
-                        roundedRect: tightRect,
-                        cornerRadius: TextKit2HighlightPresentation.tightYellowCornerRadius
-                    )
-                )
-                return true
-            }
-        }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer.fillColor = TextKit2HighlightPresentation.yellowBackdropFillColor(isDarkSurface: isDarkSurface).cgColor
-        layer.path = path.cgPath
-        CATransaction.commit()
+        TextKit2SpokenWordBackdrop.updateYellowHighlights(
+            on: textView,
+            layerSlot: &coordinator.yellowBackdropLayer,
+            ranges: highlights.compactMap { $0.backend == .minimalTightBackdrop && $0.range.length > 0 ? $0.range : nil },
+            isDarkSurface: isDarkSurface
+        )
     }
 
     private func applySpokenColors(
@@ -1078,30 +1084,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         primaryColor: UIColor,
         dimmedColor: UIColor
     ) {
-        let totalLength = attributed.length
-        guard totalLength > 0 else { return }
-        let fullRange = NSRange(location: 0, length: totalLength)
-
-        guard let spokenRange, spokenRange.location != NSNotFound, spokenRange.length > 0 else {
-            attributed.addAttribute(.foregroundColor, value: primaryColor, range: fullRange)
-            return
-        }
-
-        let spokenEnd = min(NSMaxRange(spokenRange), totalLength)
-        if spokenEnd > 0 {
-            attributed.addAttribute(
-                .foregroundColor,
-                value: primaryColor,
-                range: NSRange(location: 0, length: spokenEnd)
-            )
-        }
-        if spokenEnd < totalLength {
-            attributed.addAttribute(
-                .foregroundColor,
-                value: dimmedColor,
-                range: NSRange(location: spokenEnd, length: totalLength - spokenEnd)
-            )
-        }
+        TextKit2SpokenWordBackdrop.applySpokenColors(
+            to: attributed,
+            spokenRange: spokenRange,
+            primaryColor: primaryColor,
+            dimmedColor: dimmedColor
+        )
     }
 
     private func applyRichSpans(to attributed: NSMutableAttributedString, baseFont: UIFont) {

@@ -204,7 +204,7 @@ struct ReaderContentBlockView: View {
                     onListenFromHere()
                 } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: "play.fill")
+                        Image(systemName: "speaker.wave.2")
                             .font(.caption.weight(.bold))
                         Text("Play from here")
                             .font(.subheadline.weight(.semibold))
@@ -280,12 +280,17 @@ struct ReaderContentBlockView: View {
         var attr = AttributedString(text)
         if isAudioPlayingBlock, let audioTickState, audioTickState.matches(text: text, track: track) {
             let primary = theme.primaryTextColor(for: systemColorScheme)
+            let spokenRange = audioTickState.activeSpokenRange
+            let wordRange = audioTickState.activeWordRange
+                ?? SpokenTextProgress(text: text).wordRange(forSpokenRange: spokenRange)
             SpokenTextHighlighter.apply(
                 to: &attr,
                 sourceText: text,
-                spokenRange: audioTickState.activeSpokenRange,
+                spokenRange: spokenRange,
+                activeWordRange: wordRange,
                 primaryColor: primary,
-                dimmedColor: primary.opacity(0.36)
+                dimmedColor: primary.opacity(0.36),
+                activeWordBackgroundColor: Color(uiColor: .systemBlue).opacity(isDarkSurface ? 0.34 : 0.18)
             )
         }
         let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
@@ -444,6 +449,8 @@ struct ReaderContentBlockView: View {
                         : nil,
                     showBilingual: languageMode == .bilingual && translatedText != block.plainText,
                     theme: theme,
+                    isAudioPlayingBlock: isAudioPlayingBlock,
+                    audioTickState: isAudioPlayingBlock ? audioTickState : nil,
                     onOpenFullScreen: onOpenFullScreen
                 )
             }
@@ -503,6 +510,7 @@ struct ReaderContentBlockView: View {
     }
 
     #if canImport(UIKit)
+    @ViewBuilder
     private func makeTextKit2Paragraph(
         text: String,
         font: UIFont,
@@ -511,34 +519,37 @@ struct ReaderContentBlockView: View {
         track: HighlightTrack,
         viewLanguage: String,
         isBilingualSecondaryTrack: Bool = false
-    ) -> TextKit2ParagraphView {
+    ) -> some View {
         let hasCJK = ScriptFontRunDetector.containsCJK(text)
         let isTranslationScale = languageMode == .fullTranslation || isBilingualSecondaryTrack
-        let effectiveCJKFont: UIFont?
-        if appearance.fontFamily.isLatinScript && hasCJK {
+        let effectiveCJKFont: UIFont? = {
+            guard appearance.fontFamily.isLatinScript && hasCJK else { return nil }
             if let ctx = paragraphStyleContext {
-                effectiveCJKFont = isTranslationScale ? ctx.cjkTranslationFont : ctx.cjkBodyFont
-            } else {
-                effectiveCJKFont = appearance.chineseBodyUIFont(
-                    size: fontSize,
-                    opticalScale: isTranslationScale ? 0.90 : 0.92
-                )
+                return isTranslationScale ? ctx.cjkTranslationFont : ctx.cjkBodyFont
             }
-        } else {
-            effectiveCJKFont = nil
-        }
-        let primaryUIColor: UIColor
-        let dimmedUIColor: UIColor
-        if let ctx = paragraphStyleContext {
-            primaryUIColor = useSecondaryColor ? ctx.secondaryUIColor : ctx.primaryUIColor
-            dimmedUIColor = useSecondaryColor ? ctx.secondaryDimmedUIColor : ctx.primaryDimmedUIColor
-        } else {
+            return appearance.chineseBodyUIFont(
+                size: fontSize,
+                opticalScale: isTranslationScale ? 0.90 : 0.92
+            )
+        }()
+        let primaryUIColor: UIColor = {
+            if let ctx = paragraphStyleContext {
+                return useSecondaryColor ? ctx.secondaryUIColor : ctx.primaryUIColor
+            }
             let textColor = useSecondaryColor
                 ? theme.secondaryTextColor(for: systemColorScheme)
                 : theme.primaryTextColor(for: systemColorScheme)
-            primaryUIColor = UIColor(textColor)
-            dimmedUIColor = UIColor(textColor.opacity(0.36))
-        }
+            return UIColor(textColor)
+        }()
+        let dimmedUIColor: UIColor = {
+            if let ctx = paragraphStyleContext {
+                return useSecondaryColor ? ctx.secondaryDimmedUIColor : ctx.primaryDimmedUIColor
+            }
+            let textColor = useSecondaryColor
+                ? theme.secondaryTextColor(for: systemColorScheme)
+                : theme.primaryTextColor(for: systemColorScheme)
+            return UIColor(textColor.opacity(0.36))
+        }()
         let effectiveLineSpacing = hasCJK
             ? appearance.opticalChineseLineSpacing
             : CGFloat(appearance.lineSpacing)
@@ -550,43 +561,87 @@ struct ReaderContentBlockView: View {
         let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
         let activeMatchRange = track == .translation ? activeTranslationSearchMatchRange : activeOriginalSearchMatchRange
 
-        return TextKit2ParagraphView(
-            text: text,
-            font: font,
-            cjkFont: effectiveCJKFont,
-            lineSpacing: effectiveLineSpacing,
-            primaryColor: primaryUIColor,
-            dimmedColor: dimmedUIColor,
-            locatorID: block.locatorID,
-            track: track,
-            viewLanguage: viewLanguage,
-            articleDetectedLanguage: articleDetectedLanguage,
-            contentVersion: contentVersion,
-            locatorAliases: locatorAliases,
-            isDarkSurface: isDarkSurface,
-            searchMatchRanges: matchRanges,
-            activeSearchMatchRange: activeMatchRange,
-            isAudioPlayingBlock: isAudioPlayingBlock,
-            audioTickState: audioTickState,
-            followsSpokenLine: followsSpokenLine,
-            onHighlightSelection: { anchor, color, style in
-                onQuickHighlight(anchor, color, style)
-            },
-            onNoteSelection: { anchor, selected in
-                onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
-            },
-            onAskFolioSelection: { selected in
-                onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
-            },
-            onCopyHighlight: onCopyText,
-            onRemoveHighlight: onRemoveHighlight,
-            onListenFromHere: onListenFromHere,
-            paragraphAnnotations: trackAnnotations,
-            richSpans: richSpans,
-            onChangeHighlightColor: onChangeHighlightColor,
-            onChangeHighlightStyle: onChangeHighlightStyle,
-            onRemoveSpecificHighlight: onRemoveSpecificHighlight
-        )
+        if isAudioPlayingBlock, let tick = audioTickState {
+            SpokenTextKit2ParagraphView(audioTickState: tick, track: track, text: text) { isNarrationTrack, spokenRange, activeWordRange in
+                TextKit2ParagraphView(
+                    text: text,
+                    font: font,
+                    cjkFont: effectiveCJKFont,
+                    lineSpacing: effectiveLineSpacing,
+                    primaryColor: primaryUIColor,
+                    dimmedColor: dimmedUIColor,
+                    locatorID: block.locatorID,
+                    track: track,
+                    viewLanguage: viewLanguage,
+                    articleDetectedLanguage: articleDetectedLanguage,
+                    contentVersion: contentVersion,
+                    locatorAliases: locatorAliases,
+                    isDarkSurface: isDarkSurface,
+                    searchMatchRanges: matchRanges,
+                    activeSearchMatchRange: activeMatchRange,
+                    isNarrationTrack: isNarrationTrack,
+                    spokenRange: spokenRange,
+                    activeWordRange: activeWordRange,
+                    followsSpokenLine: followsSpokenLine,
+                    onHighlightSelection: { anchor, color, style in
+                        onQuickHighlight(anchor, color, style)
+                    },
+                    onNoteSelection: { anchor, selected in
+                        onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+                    },
+                    onAskFolioSelection: { selected in
+                        onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+                    },
+                    onCopyHighlight: onCopyText,
+                    onRemoveHighlight: onRemoveHighlight,
+                    onListenFromHere: onListenFromHere,
+                    paragraphAnnotations: trackAnnotations,
+                    richSpans: richSpans,
+                    onChangeHighlightColor: onChangeHighlightColor,
+                    onChangeHighlightStyle: onChangeHighlightStyle,
+                    onRemoveSpecificHighlight: onRemoveSpecificHighlight
+                )
+            }
+        } else {
+            TextKit2ParagraphView(
+                text: text,
+                font: font,
+                cjkFont: effectiveCJKFont,
+                lineSpacing: effectiveLineSpacing,
+                primaryColor: primaryUIColor,
+                dimmedColor: dimmedUIColor,
+                locatorID: block.locatorID,
+                track: track,
+                viewLanguage: viewLanguage,
+                articleDetectedLanguage: articleDetectedLanguage,
+                contentVersion: contentVersion,
+                locatorAliases: locatorAliases,
+                isDarkSurface: isDarkSurface,
+                searchMatchRanges: matchRanges,
+                activeSearchMatchRange: activeMatchRange,
+                isNarrationTrack: false,
+                spokenRange: nil,
+                activeWordRange: nil,
+                followsSpokenLine: false,
+                onHighlightSelection: { anchor, color, style in
+                    onQuickHighlight(anchor, color, style)
+                },
+                onNoteSelection: { anchor, selected in
+                    onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+                },
+                onAskFolioSelection: { selected in
+                    onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
+                },
+                onCopyHighlight: onCopyText,
+                onRemoveHighlight: onRemoveHighlight,
+                onListenFromHere: onListenFromHere,
+                paragraphAnnotations: trackAnnotations,
+                richSpans: richSpans,
+                onChangeHighlightColor: onChangeHighlightColor,
+                onChangeHighlightStyle: onChangeHighlightStyle,
+                onRemoveSpecificHighlight: onRemoveSpecificHighlight
+            )
+        }
     }
     #endif
 }
@@ -792,6 +847,8 @@ final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
     var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
+    var visibleLocatorIDs: Set<String> = []
+    var hasReportedVisibility: Bool = false
     var isDraggingScroll: Bool = false
     var isScrolling: Bool = false
     var isNearArticleEnd: Bool = false
@@ -803,6 +860,8 @@ final class ReaderScrollMetrics {
 
     func resetForNewArticle() {
         blockFrames.removeAll()
+        visibleLocatorIDs.removeAll()
+        hasReportedVisibility = false
         scrollOffsetY = 0
         isDraggingScroll = false
         isScrolling = false
@@ -953,6 +1012,47 @@ struct ReaderUnavailableFallbackView: View {
     }
 }
 
+/// Isolated `@Observable` state for the floating "Jump to Playing" pill and centered audio preview.
+/// Updated ONLY on boolean/direction transitions so 120Hz scrolling in `ArticleReaderView` never
+/// triggers full-view invalidations.
+@MainActor
+@Observable
+final class ReaderAudioFollowOverlayState {
+    var isScrolledAway: Bool = false
+    var shouldShowJumpToPlaying: Bool = false
+    var isActiveAudioAboveViewport: Bool = true
+
+    func apply(_ snapshot: ReaderAudioViewportState) {
+        if isScrolledAway != snapshot.isScrolledAway {
+            isScrolledAway = snapshot.isScrolledAway
+        }
+        if shouldShowJumpToPlaying != snapshot.shouldShowJumpToPlaying {
+            shouldShowJumpToPlaying = snapshot.shouldShowJumpToPlaying
+        }
+        if isActiveAudioAboveViewport != snapshot.isActiveBlockAboveViewport {
+            isActiveAudioAboveViewport = snapshot.isActiveBlockAboveViewport
+        }
+    }
+
+    func reset() {
+        apply(.hidden)
+    }
+}
+
+struct ReaderJumpToPlayingOverlay: View {
+    let state: ReaderAudioFollowOverlayState
+    let activeAudioLocatorID: String?
+    let onJump: (String) -> Void
+
+    var body: some View {
+        if state.shouldShowJumpToPlaying, let activeID = activeAudioLocatorID {
+            ReaderJumpToPlayingButton(isAboveViewportCenter: state.isActiveAudioAboveViewport) {
+                onJump(activeID)
+            }
+        }
+    }
+}
+
 struct ReaderJumpToPlayingButton: View {
     let isAboveViewportCenter: Bool
     let onJump: () -> Void
@@ -973,6 +1073,7 @@ struct ReaderJumpToPlayingButton: View {
         .buttonStyle(.readerPodGlassCapsule)
         .transition(.move(edge: .bottom).combined(with: .opacity))
         .accessibilityLabel("Jump to playing paragraph")
+        .accessibilityIdentifier("reader.audio.jumpToPlaying")
     }
 }
 
