@@ -11,13 +11,6 @@ import SwiftUI
 /// - Retains Restore Purchases, native StoreKit 2 Offer Code Redemption, Privacy Policy, and Terms of Service links.
 /// - Provides an unobscured close (`xmark`) dismissal action (zero dark patterns or fake countdown timers).
 public struct PromotionalOfferPopupView: View {
-    private struct HighlightRow: Identifiable, Sendable {
-        let id: String
-        let icon: String
-        let title: LocalizedStringResource
-        let subtitle: LocalizedStringResource
-    }
-
     private enum RetryAction {
         case purchase
         case restore
@@ -48,27 +41,6 @@ public struct PromotionalOfferPopupView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
     @State private var ctaTapCount: Int = 0
-
-    private let highlights: [HighlightRow] = [
-        HighlightRow(
-            id: "tts",
-            icon: "waveform.badge.mic",
-            title: "Frontier AI Voices",
-            subtitle: "Lifelike frontier models for immersive long-form listening."
-        ),
-        HighlightRow(
-            id: "translate",
-            icon: "globe",
-            title: "Highest Translation Limits",
-            subtitle: "Read original and translated text side by side without friction."
-        ),
-        HighlightRow(
-            id: "ai",
-            icon: "text.alignleft",
-            title: "Folio AI, Discover & Feeds",
-            subtitle: "Our largest Folio AI allowance plus Discover, RSS & newsletters."
-        )
-    ]
 
     public init(
         offer: ResolvedStoreKitPromoOffer,
@@ -153,18 +125,17 @@ public struct PromotionalOfferPopupView: View {
                             .multilineTextAlignment(.center)
                             .lineSpacing(1)
 
-                        Text(presentation.subheadline)
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
+                        if !presentation.subheadline.isEmpty {
+                            Text(presentation.subheadline)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                                .multilineTextAlignment(.center)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     .padding(.horizontal, DesignTokens.Spacing.xl)
 
                     offerPriceCard
-                        .padding(.horizontal, DesignTokens.Spacing.xl)
-
-                    benefitsCard
                         .padding(.horizontal, DesignTokens.Spacing.xl)
                 }
                 .padding(.top, DesignTokens.Spacing.xs)
@@ -406,47 +377,6 @@ public struct PromotionalOfferPopupView: View {
                 .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
         )
         .accessibilityElement(children: .combine)
-    }
-
-    // MARK: - Compact Pro Highlights
-
-    private var benefitsCard: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm + 2) {
-            ForEach(highlights) { row in
-                HStack(alignment: .center, spacing: DesignTokens.Spacing.md) {
-                    ZStack {
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
-                            .frame(width: 32, height: 32)
-                        Image(systemName: row.icon)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white.opacity(0.92))
-                    }
-                    .accessibilityHidden(true)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(row.title)
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                            .foregroundStyle(.white)
-                        Text(row.subtitle)
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.md)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .fill(DesignTokens.Colors.obsidianSurface)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-        )
     }
 
     // MARK: - Pinned Bottom Dock (CTA + Guideline 3.1.2(c) Disclosure + Legal)

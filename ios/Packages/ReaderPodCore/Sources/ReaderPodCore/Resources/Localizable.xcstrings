@@ -3966,53 +3966,6 @@
         }
       }
     },
-    "Natural voices, instant translation, and Folio AI on every article.": {
-      "comment": "Default promotional offer subheadline",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Natural voices, instant translation, and Folio AI on every article."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voces naturales, traducción instantánea y Folio AI en cada artículo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voix naturelles, traduction instantanée et Folio AI sur chaque article."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "すべての記事で自然な音声、瞬時の翻訳、Folio AI を利用できます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모든 글에서 자연스러운 음성, 즉시 번역, Folio AI를 이용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "每篇文章均享自然语音朗读、即时双语翻译与 Folio AI 伴读。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "每篇文章皆享自然語音朗讀、即時雙語翻譯與 Folio AI 伴讀。"
-          }
-        }
-      }
-    },
     "Newsletter": {
       "comment": "Singular label for a followed newsletter source",
       "localizations": {
@@ -4919,53 +4872,6 @@
         }
       }
     },
-    "Special rate %@": {
-      "comment": "Discounted offering term summary",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Special rate %@"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tarifa especial %@"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tarif spécial %@"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "特別価格 %@"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "특별가 %@"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "特惠价 %@"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "優惠價 %@"
-          }
-        }
-      }
-    },
     "Special rate %@ (regularly %@)": {
       "comment": "Discounted offering term summary comparing regular rate",
       "localizations": {
@@ -5013,49 +4919,49 @@
         }
       }
     },
-    "Special savings on ReaderPod Pro": {
+    "Special savings on %@": {
       "comment": "Headline for member promotional offer",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Special savings on ReaderPod Pro"
+            "value": "Special savings on %@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ahorro especial en ReaderPod Pro"
+            "value": "Ahorro especial en %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Économies exclusives sur ReaderPod Pro"
+            "value": "Économies exclusives sur %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro の特別割引"
+            "value": "%@ の特別割引"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro 특별 할인"
+            "value": "%@ 특별 할인"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro 限时特惠"
+            "value": "%@ 限时特惠"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro 限時優惠"
+            "value": "%@ 限時優惠"
           }
         }
       }
@@ -6752,49 +6658,49 @@
         }
       }
     },
-    "Try ReaderPod Pro free": {
+    "Try %@ free": {
       "comment": "Headline for free trial offer",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Try ReaderPod Pro free"
+            "value": "Try %@ free"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Prueba ReaderPod Pro gratis"
+            "value": "Prueba %@ gratis"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Essayez ReaderPod Pro gratuitement"
+            "value": "Essayez %@ gratuitement"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro を無料で試す"
+            "value": "%@ を無料で試す"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro 무료로 체험하기"
+            "value": "%@ 무료로 체험하기"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "免费试用 ReaderPod Pro"
+            "value": "免费试用 %@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "免費試用 ReaderPod Pro"
+            "value": "免費試用 %@"
           }
         }
       }
@@ -6940,49 +6846,49 @@
         }
       }
     },
-    "Unlock ReaderPod Pro for less": {
+    "Unlock %@ for less": {
       "comment": "Headline for special discounted offer",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Unlock ReaderPod Pro for less"
+            "value": "Unlock %@ for less"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Desbloquea ReaderPod Pro por menos"
+            "value": "Desbloquea %@ por menos"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Profitez de ReaderPod Pro à prix réduit"
+            "value": "Profitez de %@ à prix réduit"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro をお得に始めよう"
+            "value": "%@ をお得に始めよう"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "더 합리적인 가격으로 ReaderPod Pro 잠금 해제"
+            "value": "더 합리적인 가격으로 %@ 잠금 해제"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "以更优价格解锁 ReaderPod Pro"
+            "value": "以更优价格解锁 %@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "以更優惠價格解鎖 ReaderPod Pro"
+            "value": "以更優惠價格解鎖 %@"
           }
         }
       }
@@ -7457,49 +7363,49 @@
         }
       }
     },
-    "Welcome back to ReaderPod Pro": {
+    "Welcome back to %@": {
       "comment": "Headline for win-back subscription offer",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Welcome back to ReaderPod Pro"
+            "value": "Welcome back to %@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Te damos la bienvenida de nuevo a ReaderPod Pro"
+            "value": "Te damos la bienvenida de nuevo a %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bon retour sur ReaderPod Pro"
+            "value": "Bon retour sur %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro へおかえりなさい"
+            "value": "%@ へおかえりなさい"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "ReaderPod Pro에 다시 오신 것을 환영합니다"
+            "value": "%@에 다시 오신 것을 환영합니다"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "欢迎回到 ReaderPod Pro"
+            "value": "欢迎回到 %@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "歡迎回到 ReaderPod Pro"
+            "value": "歡迎回到 %@"
           }
         }
       }
