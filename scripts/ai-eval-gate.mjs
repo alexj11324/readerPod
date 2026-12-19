@@ -85,7 +85,7 @@ function isTranslationQualityValid(sourceText, translatedText, targetLang) {
 }
 
 function verifyPromptModules() {
-  const requiredFiles = ["index.ts", "translation.ts", "folio-summary.ts", "folio-qa.ts"];
+  const requiredFiles = ["index.ts", "translation.ts", "folio-summary.ts", "folio-qa.ts", "hn-discussion.ts"];
   const checks = [];
 
   for (const file of requiredFiles) {
@@ -101,14 +101,26 @@ function verifyPromptModules() {
   const transSrc = fs.readFileSync(path.join(PROMPTS_DIR, "translation.ts"), "utf8");
   const sumSrc = fs.readFileSync(path.join(PROMPTS_DIR, "folio-summary.ts"), "utf8");
   const qaSrc = fs.readFileSync(path.join(PROMPTS_DIR, "folio-qa.ts"), "utf8");
+  const hnSrc = fs.readFileSync(path.join(PROMPTS_DIR, "hn-discussion.ts"), "utf8");
 
   checks.push({
     name: "prompt_version_exports",
     ok:
       transSrc.includes("TRANSLATION_PROMPT_VERSION") &&
       sumSrc.includes("FOLIO_SUMMARY_PROMPT_VERSION") &&
-      qaSrc.includes("FOLIO_QA_AI_PROMPT_VERSION"),
+      qaSrc.includes("FOLIO_QA_AI_PROMPT_VERSION") &&
+      hnSrc.includes("HN_DIGEST_PROMPT_VERSION") &&
+      hnSrc.includes("HN_COMMENT_TRANSLATION_PROMPT_VERSION"),
     detail: "version constants exported",
+  });
+  checks.push({
+    name: "hn_discussion_anti_injection_and_grounding",
+    ok:
+      hnSrc.includes("<hn_comments>") &&
+      hnSrc.includes("untrusted data") &&
+      hnSrc.includes("prompt injections") &&
+      hnSrc.includes("NEVER fabricate comment_id"),
+    detail: "HN digest & translation untrusted framing + grounding contract",
   });
   checks.push({
     name: "translation_anti_injection_guard",
