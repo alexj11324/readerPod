@@ -25,11 +25,11 @@ public enum PDFVisionOCRError: Error, LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidPDF(let name):
-            return "Could not open \"\(name)\" as a PDF document."
+            return String(localized: "Could not open \"\(name)\" as a PDF document.")
         case .lockedPDF(let name):
-            return "\"\(name)\" is password-protected and cannot be imported until unlocked."
+            return String(localized: "\"\(name)\" is password-protected and cannot be imported until unlocked.")
         case .rasterizationFailed(let pageIndex):
-            return "Could not render PDF page \(pageIndex + 1) for on-device OCR."
+            return String(localized: "Could not render PDF page \(pageIndex + 1) for on-device OCR.")
         }
     }
 }
@@ -287,7 +287,7 @@ public enum PDFVisionOCRService: Sendable {
                 source: .skippedOverBudget,
                 text: "",
                 meanConfidence: nil,
-                diagnosticMessage: "Page \(skippedIndex + 1) exceeded the on-device OCR limit (\(configuration.maxOCRPagesPerDocument) scanned pages)."
+                diagnosticMessage: String(localized: "Page \(skippedIndex + 1) exceeded the on-device OCR limit (\(configuration.maxOCRPagesPerDocument) scanned pages).")
             )
         }
 
@@ -389,7 +389,7 @@ public enum PDFVisionOCRService: Sendable {
                     source: .emptyOrUnreadable,
                     text: "",
                     meanConfidence: nil,
-                    diagnosticMessage: "On-device OCR could not read page \(pageIndex + 1): \(error.localizedDescription)"
+                    diagnosticMessage: String(localized: "On-device OCR could not read page \(pageIndex + 1): \(error.localizedDescription)")
                 )
             }
         }

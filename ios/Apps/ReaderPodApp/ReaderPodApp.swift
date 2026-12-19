@@ -296,7 +296,7 @@ struct ReaderPodApp: App {
                     saveLinkInput = ""
                 }
             } message: {
-                Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
+                Text(invalidLinkErrorMessage ?? String(localized: "Please enter a valid web address."))
             }
     }
 
@@ -450,7 +450,7 @@ struct ReaderPodApp: App {
                                     store.applyPaidSubscriptionTier(tier)
                                     store.isPresentingProPaywall = false
                                     activeSheet = nil
-                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
+                                    store.bannerMessage = String(localized: "ReaderPod \(tier.displayName) is now active.")
                                 },
                                 onDismiss: {
                                     store.isPresentingProPaywall = false
@@ -463,7 +463,7 @@ struct ReaderPodApp: App {
                                 isProEntitled: store.paidSubscriptionTier == .pro,
                                 onActivateTier: { tier in
                                     store.applyPaidSubscriptionTier(tier)
-                                    store.bannerMessage = "ReaderPod \(tier.displayName) is now active."
+                                    store.bannerMessage = String(localized: "ReaderPod \(tier.displayName) is now active.")
                                     store.growthCoordinator.handlePromoPurchased(offer: promoOffer)
                                     activeSheet = nil
                                 },
@@ -540,7 +540,7 @@ struct ReaderPodApp: App {
               let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let targetURL = components.queryItems?.first(where: { $0.name == "url" })?.value,
               !targetURL.isEmpty else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
         let tagsRaw = components.queryItems?.first(where: { $0.name == "tags" })?.value ?? ""
@@ -577,7 +577,7 @@ struct ReaderPodApp: App {
             if store.hasCompletedOnboarding {
                 store.selectedArticleID = saved.id
             } else {
-                store.bannerMessage = "Saved to your Queue — finish signing in to read."
+                store.bannerMessage = String(localized: "Saved to your Queue — finish signing in to read.")
             }
         }
     }
@@ -852,7 +852,7 @@ struct ReaderPodApp: App {
             .filter { $0 != "/" }
             .map { $0.lowercased() }
         guard pathComponents.isEmpty || pathComponents.first == "gmail" else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
 
@@ -869,9 +869,9 @@ struct ReaderPodApp: App {
                 object: nil
             )
             if let email = payload?.accountEmail, !email.isEmpty {
-                store.bannerMessage = "Connected Gmail (\(email))."
+                store.bannerMessage = String(localized: "Connected Gmail (\(email)).")
             } else {
-                store.bannerMessage = "Gmail connected."
+                store.bannerMessage = String(localized: "Gmail connected.")
                 let accessToken = payload?.accessToken ?? token
                 Task { @MainActor in
                     if let fetchedEmail = await IntegrationsService.shared.fetchGmailAccountEmail(accessToken: accessToken) {
@@ -886,10 +886,10 @@ struct ReaderPodApp: App {
         case .error(let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             store.bannerMessage = trimmed.isEmpty
-                ? "Gmail sign-in didn’t complete. Please try again."
-                : "Gmail sign-in failed: \(trimmed)"
+                ? String(localized: "Gmail sign-in didn’t complete. Please try again.")
+                : String(localized: "Gmail sign-in failed: \(trimmed)")
         case .missingToken:
-            store.bannerMessage = "Gmail sign-in didn’t complete. Please try again."
+            store.bannerMessage = String(localized: "Gmail sign-in didn’t complete. Please try again.")
         }
     }
 
@@ -923,7 +923,7 @@ struct ReaderPodApp: App {
     private func handleSpotlightUserActivity(_ userActivity: NSUserActivity) {
         // Extract Sendable identifier synchronously before entering async Task (Swift 6 strict concurrency).
         guard let identifier = SpotlightActivityRouter.extractSpotlightIdentifier(from: userActivity) else {
-            store.bannerMessage = "Unsupported ReaderPod link."
+            store.bannerMessage = String(localized: "Unsupported ReaderPod link.")
             return
         }
         store.reconcileAuthenticationState()
@@ -971,7 +971,7 @@ struct ReaderPodApp: App {
             invalidLinkAlertTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(550))
                 guard !Task.isCancelled else { return }
-                invalidLinkErrorMessage = "Please enter a valid web address."
+                invalidLinkErrorMessage = String(localized: "Please enter a valid web address.")
                 isPendingInvalidLinkAlert = false
             }
         }

@@ -70,12 +70,12 @@ public struct ArticleHeroVideoDescriptor: Sendable, Equatable, Identifiable {
     public var badgeLabel: String {
         if let durationSeconds, durationSeconds > 0 {
             if durationSeconds < 60 {
-                return "\(durationSeconds)s · Video"
+                return String(localized: "\(durationSeconds)s · Video")
             }
             let minutes = max(1, Int((Double(durationSeconds) / 60.0).rounded()))
-            return "\(minutes) min · Video"
+            return String(localized: "\(minutes) min · Video")
         }
-        return "Watch Video"
+        return String(localized: "Watch Video")
     }
 
     /// Client-side recognition for editorial video article URLs (Aeon Videos, Psyche Films, TED, Vimeo, etc.).
@@ -682,14 +682,14 @@ private struct EmbeddedVideoWebView: UIViewRepresentable {
             if error.domain == NSURLErrorDomain {
                 switch error.code {
                 case NSURLErrorNotConnectedToInternet, NSURLErrorNetworkConnectionLost, NSURLErrorDataNotAllowed:
-                    return "You appear to be offline. Check your connection and try again."
+                    return String(localized: "You appear to be offline. Check your connection and try again.")
                 case NSURLErrorTimedOut:
-                    return "The video took too long to load. Try again or open it in Safari."
+                    return String(localized: "The video took too long to load. Try again or open it in Safari.")
                 default:
                     break
                 }
             }
-            return "This video couldn't be played here right now. Try again or open it in Safari."
+            return String(localized: "This video couldn't be played here right now. Try again or open it in Safari.")
         }
     }
 }

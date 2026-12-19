@@ -876,13 +876,13 @@ public enum AuthorDirectory {
         req.setValue("ReaderPod/1.0 (+https://getreaderpod.app)", forHTTPHeaderField: "User-Agent")
         let (data, response) = try await ResilientHTTPClient.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else {
-            throw RSSFeedFetcherError.parseFailed("Invalid HTTP response")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Invalid HTTP response"))
         }
         guard (200...299).contains(http.statusCode) else {
             throw RSSFeedFetcherError.httpError(http.statusCode)
         }
         guard let html = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
-            throw RSSFeedFetcherError.parseFailed("Unable to decode HTML")
+            throw RSSFeedFetcherError.parseFailed(String(localized: "Unable to decode HTML"))
         }
 
         let pattern = #"<a\s+href="([a-zA-Z0-9_-]+\.html)"[^>]*>([^<]{4,120})</a>"#
@@ -1206,14 +1206,14 @@ public enum AuthorDirectory {
             parts.append(primary)
             let extraPlatforms = distinctDomains.count - 1
             if extraPlatforms > 0 {
-                parts.append(extraPlatforms == 1 ? "+1 platform" : "+\(extraPlatforms) platforms")
+                parts.append(String(localized: "+\(extraPlatforms) platforms"))
             }
         }
         if displayedCount > 0 {
             if hasMore {
-                parts.append("\(displayedCount)+ works")
+                parts.append(String(localized: "\(displayedCount)+ works"))
             } else {
-                parts.append(displayedCount == 1 ? "1 work" : "\(displayedCount) works")
+                parts.append(String(localized: "\(displayedCount) works"))
             }
         }
         return parts.joined(separator: " · ")
@@ -1244,7 +1244,7 @@ public enum AuthorDirectory {
         if essay.publishedAt != .distantPast {
             parts.append(essay.publishedAt.formatted(.dateTime.year()))
         }
-        parts.append("\(max(1, essay.readingTimeMinutes)) min")
+        parts.append(String(localized: "\(max(1, essay.readingTimeMinutes)) min"))
         return parts.joined(separator: " · ")
     }
 
@@ -1603,8 +1603,8 @@ public enum AuthorDirectory {
         components.scheme = "mailto"
         components.path = "support@getreaderpod.app"
         components.queryItems = [
-            URLQueryItem(name: "subject", value: "ReaderPod Author Issue: \(authorName)"),
-            URLQueryItem(name: "body", value: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n")
+            URLQueryItem(name: "subject", value: String(localized: "ReaderPod Author Issue: \(authorName)")),
+            URLQueryItem(name: "body", value: String(localized: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n"))
         ]
         return components.url
     }

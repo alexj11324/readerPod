@@ -79,7 +79,7 @@ public extension ReaderPodAppStore {
               !userID.isEmpty else {
             clearCachedServerNewsletterForwardingAddress()
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to get your personal forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to get your personal forwarding email address.")
             )
         }
 
@@ -102,7 +102,7 @@ public extension ReaderPodAppStore {
         guard LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines) == userID else {
             clearCachedServerNewsletterForwardingAddress()
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to get your personal forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to get your personal forwarding email address.")
             )
         }
 
@@ -118,7 +118,7 @@ public extension ReaderPodAppStore {
               !userID.isEmpty else {
             clearCachedServerNewsletterForwardingAddress()
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to rotate your forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to rotate your forwarding email address.")
             )
         }
 
@@ -127,13 +127,13 @@ public extension ReaderPodAppStore {
         guard LiveServicesManager.currentUserID?.trimmingCharacters(in: .whitespacesAndNewlines) == userID else {
             clearCachedServerNewsletterForwardingAddress()
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to rotate your forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to rotate your forwarding email address.")
             )
         }
 
         applyServerNewsletterAlias(alias, forUserID: userID)
         if alias.isUsableAuthoritativeAddress {
-            bannerMessage = "Newsletter forwarding address rotated."
+            bannerMessage = String(localized: "Newsletter forwarding address rotated.")
         }
         return alias
     }

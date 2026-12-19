@@ -16,10 +16,10 @@ public enum PrimaryDestination: String, CaseIterable, Identifiable, Hashable, Se
 
     public var title: String {
         switch self {
-        case .discover: return "Discover"
-        case .inbox: return "Feeds"
-        case .queue: return "Queue"
-        case .search: return "Search"
+        case .discover: return String(localized: "Discover")
+        case .inbox: return String(localized: "Feeds")
+        case .queue: return String(localized: "Queue")
+        case .search: return String(localized: "Search")
         }
     }
 
@@ -51,9 +51,9 @@ public enum SidebarDestination: Hashable, Identifiable, Sendable {
     public var title: String {
         switch self {
         case .primary(let dest): return dest.title
-        case .notebook: return "Notebook"
-        case .archive: return "Archive"
-        case .subscriptions: return "Following"
+        case .notebook: return String(localized: "Notebook")
+        case .archive: return String(localized: "Archive")
+        case .subscriptions: return String(localized: "Following")
         }
     }
 
@@ -75,8 +75,8 @@ public enum ListPreviewStyle: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .compact: return "Compact"
-        case .summary: return "Summary"
+        case .compact: return String(localized: "Compact")
+        case .summary: return String(localized: "Summary")
         }
     }
 }
@@ -92,21 +92,21 @@ public enum LibrarySortOption: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .manual: return "Manual"
-        case .dateAdded: return "Date Added"
-        case .length: return "Reading Time"
-        case .publishDate: return "Publish Date"
-        case .shuffle: return "Shuffle"
+        case .manual: return String(localized: "Manual")
+        case .dateAdded: return String(localized: "Date Added")
+        case .length: return String(localized: "Reading Time")
+        case .publishDate: return String(localized: "Publish Date")
+        case .shuffle: return String(localized: "Shuffle")
         }
     }
 
     public var activeChipLabel: String? {
         switch self {
         case .manual: return nil
-        case .dateAdded: return "Newest Added"
-        case .length: return "Shortest"
-        case .publishDate: return "Newest Published"
-        case .shuffle: return "Shuffled"
+        case .dateAdded: return String(localized: "Newest Added")
+        case .length: return String(localized: "Shortest")
+        case .publishDate: return String(localized: "Newest Published")
+        case .shuffle: return String(localized: "Shuffled")
         }
     }
 }
@@ -121,10 +121,10 @@ public enum ReadStatusFilter: String, CaseIterable, Identifiable, Sendable {
 
     public var label: String {
         switch self {
-        case .all: return "All"
-        case .unread: return "Unread"
-        case .inProgress: return "In Progress"
-        case .read: return "Read"
+        case .all: return String(localized: "All")
+        case .unread: return String(localized: "Unread")
+        case .inProgress: return String(localized: "In Progress")
+        case .read: return String(localized: "Read")
         }
     }
 }
@@ -137,8 +137,8 @@ public enum XSaveMode: String, CaseIterable, Identifiable, Sendable {
 
     public var title: String {
         switch self {
-        case .post: return "Save X Post / Thread"
-        case .linkedArticle: return "Follow & Save Linked Article"
+        case .post: return String(localized: "Save X Post / Thread")
+        case .linkedArticle: return String(localized: "Follow & Save Linked Article")
         }
     }
 }
@@ -152,11 +152,11 @@ public enum TranscriptSourceKind: String, Codable, Sendable {
 
     public var badgeLabel: String {
         switch self {
-        case .manualCaption: return "Manual Captions"
-        case .autoCaption: return "Auto Captions"
-        case .rssTranscript: return "Creator Transcript"
-        case .authorizedProvider: return "Authorized Transcript"
-        case .stt: return "AI Transcript"
+        case .manualCaption: return String(localized: "Manual Captions")
+        case .autoCaption: return String(localized: "Auto Captions")
+        case .rssTranscript: return String(localized: "Creator Transcript")
+        case .authorizedProvider: return String(localized: "Authorized Transcript")
+        case .stt: return String(localized: "AI Transcript")
         }
     }
 }
@@ -545,10 +545,10 @@ public enum ContentCategoryFilter: String, CaseIterable, Identifiable, Sendable 
 
     public var label: String {
         switch self {
-        case .articles: return "Articles"
-        case .pdfs: return "PDFs"
-        case .newsletters: return "Newsletters"
-        case .podcasts: return "Podcasts"
+        case .articles: return String(localized: "Articles")
+        case .pdfs: return String(localized: "PDFs")
+        case .newsletters: return String(localized: "Newsletters")
+        case .podcasts: return String(localized: "Podcasts")
         case .youtube: return "YouTube"
         }
     }

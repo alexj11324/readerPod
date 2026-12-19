@@ -91,19 +91,19 @@ public enum FileImportError: LocalizedError, Equatable, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unreadableFile(let name):
-            return "Could not read \"\(name)\". Make sure the file is stored locally and accessible."
+            return String(localized: "Could not read \"\(name)\". Make sure the file is stored locally and accessible.")
         case .emptyFile(let name):
-            return "No importable articles, bookmarks, or highlights were found in \"\(name)\"."
+            return String(localized: "No importable articles, bookmarks, or highlights were found in \"\(name)\".")
         case .unsupportedFileType(let ext):
-            return "Unsupported file format (\(ext)). Choose a Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file."
+            return String(localized: "Unsupported file format (\(ext)). Choose a Kindle My Clippings.txt, CSV, HTML, OPML, JSON, PDF, EPUB, TXT, or Markdown file.")
         case .invalidPDF(let name):
-            return "Could not open \"\(name)\" as a PDF document."
+            return String(localized: "Could not open \"\(name)\" as a PDF document.")
         case .lockedPDF(let name):
-            return "\"\(name)\" is password-protected and cannot be imported until unlocked."
+            return String(localized: "\"\(name)\" is password-protected and cannot be imported until unlocked.")
         case .invalidEPUB(let name):
-            return "\"\(name)\" is not a valid EPUB archive."
+            return String(localized: "\"\(name)\" is not a valid EPUB archive.")
         case .drmProtectedEPUB:
-            return "This EPUB is DRM-protected and cannot be imported. Use a DRM-free EPUB instead."
+            return String(localized: "This EPUB is DRM-protected and cannot be imported. Use a DRM-free EPUB instead.")
         case .unsafeEPUB(_, let reason):
             return reason
         }
@@ -252,9 +252,9 @@ public enum KindleClippingsParser {
 
             let introText: String = {
                 if let author = group.author, !author.isEmpty {
-                    return "Imported \(mergedItems.count) Kindle clipping\(mergedItems.count == 1 ? "" : "s") from \(group.title) by \(author)."
+                    return String(localized: "Imported \(mergedItems.count) Kindle clippings from \(group.title) by \(author).")
                 }
-                return "Imported \(mergedItems.count) Kindle clipping\(mergedItems.count == 1 ? "" : "s") from \(group.title)."
+                return String(localized: "Imported \(mergedItems.count) Kindle clippings from \(group.title).")
             }()
             blocks.append(
                 ContentBlock(
@@ -712,11 +712,11 @@ public enum BookmarkCSVParser {
         let introText: String = {
             if count > 0 {
                 if let author, !author.isEmpty {
-                    return "Imported \(count) Readwise highlight\(count == 1 ? "" : "s") from \(title) by \(author)."
+                    return String(localized: "Imported \(count) Readwise highlights from \(title) by \(author).")
                 }
-                return "Imported \(count) Readwise highlight\(count == 1 ? "" : "s") from \(title)."
+                return String(localized: "Imported \(count) Readwise highlights from \(title).")
             }
-            return note.isEmpty ? "Imported from Readwise." : note
+            return note.isEmpty ? String(localized: "Imported from Readwise.") : note
         }()
 
         blocks.append(
@@ -2460,21 +2460,22 @@ public extension ReaderPodAppStore {
         }
 
         if feedsAdded > 0 && itemsAdded == 0 && highlightsAdded == 0 {
-            bannerMessage = "Subscribed to \(feedsAdded) feed\(feedsAdded == 1 ? "" : "s")."
+            bannerMessage = String(localized: "Subscribed to \(feedsAdded) feeds.")
         } else if itemsAdded > 0 || highlightsAdded > 0 || feedsAdded > 0 {
             var parts: [String] = []
             if itemsAdded > 0 {
-                parts.append("\(itemsAdded) item\(itemsAdded == 1 ? "" : "s")")
+                parts.append(String(localized: "\(itemsAdded) items"))
             }
             if highlightsAdded > 0 {
-                parts.append("\(highlightsAdded) highlight\(highlightsAdded == 1 ? "" : "s")")
+                parts.append(String(localized: "\(highlightsAdded) highlights"))
             }
             if feedsAdded > 0 {
-                parts.append("\(feedsAdded) feed\(feedsAdded == 1 ? "" : "s")")
+                parts.append(String(localized: "\(feedsAdded) feeds"))
             }
-            bannerMessage = "Imported \(parts.joined(separator: ", ")) into your library."
+            let formattedParts = parts.formatted(.list(type: .and))
+            bannerMessage = String(localized: "Imported \(formattedParts) into your library.")
         } else if !entries.isEmpty {
-            bannerMessage = "All \(entries.count) item\(entries.count == 1 ? "" : "s") \(entries.count == 1 ? "is" : "are") already in your library."
+            bannerMessage = String(localized: "All \(entries.count) items are already in your library.")
         }
         return FileImportSummary(
             itemsAdded: itemsAdded,
@@ -2515,7 +2516,7 @@ private func cleanFilenameTitle(_ raw: String) -> String {
         .replacingOccurrences(of: "_", with: " ")
         .replacingOccurrences(of: "-", with: " ")
         .trimmingCharacters(in: .whitespacesAndNewlines)
-    return cleaned.isEmpty ? "Imported Document" : cleaned
+    return cleaned.isEmpty ? String(localized: "Imported Document") : cleaned
 }
 
 private func makeSlug(from text: String) -> String {

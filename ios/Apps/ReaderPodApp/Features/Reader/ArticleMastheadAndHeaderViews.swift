@@ -72,11 +72,11 @@ struct ArticlePublicationMastheadView: View {
 
     static func resolvedTitle(for item: LibraryItemViewModel) -> String {
         switch item.sourceType {
-        case .xArticle: return "X Article"
+        case .xArticle: return String(localized: "X Article")
         case .xPost: return "X"
-        case .wechat: return "WeChat"
+        case .wechat: return String(localized: "WeChat")
         case .youtube: return "YouTube"
-        case .podcast: return "Podcast"
+        case .podcast: return String(localized: "Podcast")
         case .pdf: return "PDF"
         case .epub: return "EPUB"
         case .web:
@@ -514,7 +514,9 @@ struct ArticleReaderHeaderView: View {
         if item.sourceType == .xPost || item.sourceType == .xArticle,
            title.allSatisfy({ $0.isASCII && $0.isNumber }),
            title == URL(string: item.canonicalURL)?.lastPathComponent {
-            return item.sourceType == .xPost ? "X Post" : "X Article"
+            return item.sourceType == .xPost
+                ? String(localized: "X Post")
+                : String(localized: "X Article")
         }
         return item.title
     }
@@ -546,14 +548,16 @@ struct ArticleReaderHeaderView: View {
                     }
 
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(isLoading ? "Article author" : authorDisplayName)
+                        Text(isLoading ? String(localized: "Article author") : authorDisplayName)
                             .font(.headline)
                             .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                             .lineLimit(1)
                         Text(
-                            isLoading ? "Article metadata" : showReadingTime
-                                ? "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read"
-                                : formattedPublishDate
+                            isLoading
+                                ? String(localized: "Article metadata")
+                                : showReadingTime
+                                    ? String(localized: "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+                                    : formattedPublishDate
                         )
                             .font(.subheadline)
                             .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
@@ -567,8 +571,8 @@ struct ArticleReaderHeaderView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(
                 showReadingTime
-                    ? "Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read"
-                    : "Publisher: \(authorDisplayName), \(formattedPublishDate)"
+                    ? String(localized: "Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
+                    : String(localized: "Publisher: \(authorDisplayName), \(formattedPublishDate)")
             )
             .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(authorDisplayName)") {
                 guard !isLoading else { return }
@@ -609,7 +613,7 @@ struct ArticleReaderHeaderView: View {
                 ) ?? ArticleTranslationHelper.translatedTitle(item.title, targetLanguage: targetLanguage)
 
                 let articleTitle = Self.displayTitle(for: item)
-                let primaryTitle = isLoading ? "Article title loading"
+                let primaryTitle = isLoading ? String(localized: "Article title loading")
                     : (languageMode == .fullTranslation && articleTitle == item.title ? translatedTitle : articleTitle)
                 Text(appearance.pairedTitleAttributed(primaryTitle, size: 32))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))

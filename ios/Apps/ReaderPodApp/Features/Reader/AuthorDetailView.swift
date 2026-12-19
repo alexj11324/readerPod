@@ -10,6 +10,11 @@ public struct AuthorDetailView: View {
     private enum AuthorAlert: String, Identifiable {
         case mailUnavailable = "Mail Unavailable"
         var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .mailUnavailable: return String(localized: "Mail Unavailable")
+            }
+        }
     }
 
     public let authorName: String
@@ -258,7 +263,7 @@ public struct AuthorDetailView: View {
                 translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, item.estimatedMinutes),
                 coverImageURL: ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString,
                 editorialTone: .slate, topics: item.tags, reasonKind: .favoriteAuthor,
-                reasonLabel: "From \(displayName)", publishedAt: item.publishedAt ?? item.savedAt, blocks: item.blocks,
+                reasonLabel: String(localized: "From \(displayName)"), publishedAt: item.publishedAt ?? item.savedAt, blocks: item.blocks,
                 contentKind: itemContentKind, audioURL: item.sourceType == .podcast ? item.canonicalURL : nil
             )
         }
@@ -430,7 +435,7 @@ public struct AuthorDetailView: View {
                 DiscoverDarkToastBar(
                     systemImage: toastSystemImage,
                     message: toastMessage,
-                    undoTitle: toastUndoAction != nil ? "Undo" : nil,
+                    undoTitle: toastUndoAction != nil ? String(localized: "Undo") : nil,
                     onUndo: toastUndoAction.map { action in
                         {
                             self.toastDismissTask?.cancel()
@@ -463,7 +468,7 @@ public struct AuthorDetailView: View {
             await loadAuthorProfileAndFeed()
         }
         .alert(
-            activeAlert?.rawValue ?? "",
+            activeAlert?.title ?? "",
             isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } }),
             presenting: activeAlert
         ) { alert in
@@ -473,7 +478,7 @@ public struct AuthorDetailView: View {
                     #if canImport(UIKit)
                     UIPasteboard.general.string = "support@getreaderpod.app"
                     #endif
-                    showToast("Copied support@getreaderpod.app")
+                    showToast(String(localized: "Copied support@getreaderpod.app"))
                 }
             }
             Button("OK", role: .cancel) {}
@@ -513,7 +518,7 @@ public struct AuthorDetailView: View {
                         Text(cachedPrimaryDomain)
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .accessibilityLabel("Published on \(cachedPrimaryDomain.replacingOccurrences(of: ".", with: " dot "))")
+                            .accessibilityLabel("Published on \(cachedPrimaryDomain)")
                             .accessibilityIdentifier("author.header.subtitle")
                     }
                 }
@@ -673,7 +678,9 @@ public struct AuthorDetailView: View {
                         ContentUnavailableView(
                             selectedFilter == .podcast ? "No Podcasts Yet" : "No Articles Yet",
                             systemImage: selectedFilter == .podcast ? "headphones" : "doc.text",
-                            description: Text("No matching \(selectedFilter.label.lowercased()) loaded yet for \(displayAuthorName).")
+                            description: selectedFilter == .podcast
+                                ? Text("No matching podcasts loaded yet for \(displayAuthorName).")
+                                : Text("No matching articles loaded yet for \(displayAuthorName).")
                         )
                         .padding(.vertical, DesignTokens.Spacing.lg)
                     }
@@ -863,7 +870,9 @@ public struct AuthorDetailView: View {
                 reason: ReliabilityErrorCategory.classify(lastError).rawValue,
                 httpStatus: httpStatus
             )
-            feedErrorMessage = displayEssays.isEmpty ? "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again." : nil
+            feedErrorMessage = displayEssays.isEmpty
+                ? String(localized: "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again.")
+                : nil
         }
     }
 
@@ -940,7 +949,7 @@ public struct AuthorDetailView: View {
             fallbackDomain: fallbackDomain.isEmpty ? nil : fallbackDomain, fallbackAuthorName: targetAuthor
         ) else {
             guard !Task.isCancelled else { return }
-            paginationErrorMessage = "Couldn't load more works."
+            paginationErrorMessage = String(localized: "Couldn't load more works.")
             return
         }
         guard !Task.isCancelled else { return }
@@ -991,20 +1000,20 @@ public struct AuthorDetailView: View {
     private func toggleSaved(_ essay: DiscoverCardItem) {
         let saved = store.toggleDiscoverCardInQueue(essay, suppressBanner: true)
         refreshSavedStates()
-        showToast(saved ? "Saved to your Queue" : "Removed from Queue")
+        showToast(saved ? String(localized: "Saved to your Queue") : String(localized: "Removed from Queue"))
     }
 
     private func toggleFollow() {
         if let existing = existingSubscription {
             withAnimation(.snappy) { store.unsubscribeFeed(existing.id, clearUnreadInbox: false) }
-            showToast("Unfollowed \(displayAuthorName)", undoAction: { store.restoreSubscription(existing) })
+            showToast(String(localized: "Unfollowed \(displayAuthorName)"), undoAction: { store.restoreSubscription(existing) })
         } else {
-            Task { @MainActor in if await followAuthorWithDiscovery() { showToast("Following \(displayAuthorName)") } }
+            Task { @MainActor in if await followAuthorWithDiscovery() { showToast(String(localized: "Following \(displayAuthorName)")) } }
         }
     }
 
     private func showNoFeedToast() {
-        showToast("No feed URL available for \(displayAuthorName)", systemImage: "exclamationmark.triangle.fill")
+        showToast(String(localized: "No feed URL available for \(displayAuthorName)"), systemImage: "exclamationmark.triangle.fill")
     }
 
     @MainActor

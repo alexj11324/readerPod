@@ -21,24 +21,24 @@ public enum IntegrationsError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidKindleEmail:
-            return "Please enter a valid @kindle.com or @free.kindle.com email address."
+            return String(localized: "Please enter a valid @kindle.com or @free.kindle.com email address.")
         case .invalidEndpoint:
-            return "Integration endpoint URL could not be constructed."
+            return String(localized: "Integration endpoint URL could not be constructed.")
         case .missingCredentials(let detail):
             return detail
         case .relayUnconfigured(let detail):
             return detail
         case .readerPodSignInRequired(let detail):
             let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Sign in to your ReaderPod account to continue." : trimmed
+            return trimmed.isEmpty ? String(localized: "Sign in to your ReaderPod account to continue.") : trimmed
         case .serverError(let statusCode, let message):
             let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
-                return "Integration request failed with HTTP \(statusCode)."
+                return String(localized: "Integration request failed with HTTP \(statusCode).")
             }
             return trimmed
         case .invalidResponse:
-            return "Received an unexpected response from the ReaderPod integrations server."
+            return String(localized: "Received an unexpected response from the ReaderPod integrations server.")
         }
     }
 }
@@ -373,11 +373,11 @@ public struct GmailNewsletterDTO: Decodable, Identifiable, Sendable, Equatable {
         self.threadID = try? container.decodeIfPresent(String.self, forKey: .threadID)
         self.title = (try? container.decode(String.self, forKey: .title))
             ?? (try? container.decode(String.self, forKey: .subject))
-            ?? "Untitled Newsletter"
+            ?? String(localized: "Untitled Newsletter")
         self.senderName = (try? container.decode(String.self, forKey: .senderName))
             ?? (try? container.decode(String.self, forKey: .sender))
             ?? (try? container.decode(String.self, forKey: .from))
-            ?? "Newsletter"
+            ?? String(localized: "Newsletter")
         self.senderEmail = (try? container.decodeIfPresent(String.self, forKey: .senderEmail)) ?? ""
         self.listID = try? container.decodeIfPresent(String.self, forKey: .listID)
         self.receivedAt = try? container.decodeIfPresent(String.self, forKey: .receivedAt)
@@ -475,7 +475,7 @@ public struct NotionImportedPage: Codable, Identifiable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
-        self.title = (try? container.decode(String.self, forKey: .title)) ?? "Untitled Notion Page"
+        self.title = (try? container.decode(String.self, forKey: .title)) ?? String(localized: "Untitled Notion Page")
         self.url = (try? container.decode(String.self, forKey: .url)) ?? ""
         self.sourceURL = try? container.decodeIfPresent(String.self, forKey: .sourceURL)
         self.tags = (try? container.decodeIfPresent([String].self, forKey: .tags)) ?? []
@@ -693,7 +693,7 @@ public struct PersonalAPITokenDTO: Decodable, Identifiable, Sendable, Equatable 
         self.id = (try? container.decode(String.self, forKey: .id)) ?? UUID().uuidString
         self.name = (try? container.decode(String.self, forKey: .name))
             ?? (try? container.decode(String.self, forKey: .label))
-            ?? "API Token"
+            ?? String(localized: "API Token")
         self.prefix = (try? container.decode(String.self, forKey: .prefix))
             ?? (try? container.decode(String.self, forKey: .tokenPrefix))
             ?? "rp_live_"
@@ -775,7 +775,7 @@ public struct CreatedAPITokenDTO: Decodable, Sendable, Equatable {
             nestedToken?.label,
             try? container.decodeIfPresent(String.self, forKey: .name),
             try? container.decodeIfPresent(String.self, forKey: .label)
-        ]) ?? "API Token"
+        ]) ?? String(localized: "API Token")
 
         self.token = secret
 
@@ -1332,13 +1332,13 @@ public actor IntegrationsService {
         let (data, statusCode) = try await execute(request)
 
         if statusCode == 501 || statusCode == 503 {
-            let msg = parseServerMessage(from: data) ?? "Cloud Kindle relay is not configured yet."
+            let msg = parseServerMessage(from: data) ?? String(localized: "Cloud Kindle relay is not configured yet.")
             throw IntegrationsError.relayUnconfigured(msg)
         }
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to deliver article to Kindle."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to deliver article to Kindle.")
             )
         }
         Self.setKindleVerified(true)
@@ -1369,7 +1369,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to fetch Gmail connect URL."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to fetch Gmail connect URL.")
             )
         }
         let decoded = try JSONDecoder().decode(GmailConnectResponse.self, from: data)
@@ -1438,7 +1438,7 @@ public actor IntegrationsService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedRefresh = (candidateRefresh?.isEmpty == false) ? candidateRefresh : nil
         guard !cleanToken.isEmpty || resolvedRefresh != nil else {
-            throw IntegrationsError.missingCredentials("Connect Gmail first to scan newsletter senders.")
+            throw IntegrationsError.missingCredentials(String(localized: "Connect Gmail first to scan newsletter senders."))
         }
 
         struct RequestBody: Encodable {
@@ -1462,7 +1462,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
                 throw IntegrationsError.readerPodSignInRequired(
-                    "Sign in to your ReaderPod account to scan Gmail newsletter senders."
+                    String(localized: "Sign in to your ReaderPod account to scan Gmail newsletter senders.")
                 )
             }
             if statusCode == 401 {
@@ -1470,7 +1470,7 @@ public actor IntegrationsService {
             }
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to scan Gmail newsletter senders."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to scan Gmail newsletter senders.")
             )
         }
         if UserDefaults.standard.bool(forKey: Self.gmailSessionExpiredKey) {
@@ -1499,7 +1499,7 @@ public actor IntegrationsService {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedRefresh = (candidateRefresh?.isEmpty == false) ? candidateRefresh : nil
         guard !cleanToken.isEmpty || resolvedRefresh != nil else {
-            throw IntegrationsError.missingCredentials("Connect Gmail first to sync newsletters.")
+            throw IntegrationsError.missingCredentials(String(localized: "Connect Gmail first to sync newsletters."))
         }
 
         let normalizedFollowed: [String]? = {
@@ -1541,7 +1541,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
                 throw IntegrationsError.readerPodSignInRequired(
-                    "Sign in to your ReaderPod account to sync Gmail newsletters."
+                    String(localized: "Sign in to your ReaderPod account to sync Gmail newsletters.")
                 )
             }
             if statusCode == 401 {
@@ -1549,7 +1549,7 @@ public actor IntegrationsService {
             }
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to sync Gmail newsletters."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to sync Gmail newsletters.")
             )
         }
         if UserDefaults.standard.bool(forKey: Self.gmailSessionExpiredKey) {
@@ -1605,19 +1605,19 @@ public actor IntegrationsService {
         let request = try await makeAuthenticatedProductRequest(
             path: "extended/newsletters/alias",
             method: "GET",
-            signInMessage: "Sign in to your ReaderPod account to get your personal forwarding email address."
+            signInMessage: String(localized: "Sign in to your ReaderPod account to get your personal forwarding email address.")
         )
         let (data, http) = try await executeWithResponse(request)
         let statusCode = http.statusCode
         if statusCode == 401 {
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to get your personal forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to get your personal forwarding email address.")
             )
         }
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to load your ReaderPod forwarding address."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to load your ReaderPod forwarding address.")
             )
         }
         let decoded = try JSONDecoder().decode(NewsletterAliasDTO.self, from: data)
@@ -1633,20 +1633,20 @@ public actor IntegrationsService {
         var request = try await makeAuthenticatedProductRequest(
             path: "extended/newsletters/alias",
             method: "POST",
-            signInMessage: "Sign in to your ReaderPod account to rotate your forwarding email address."
+            signInMessage: String(localized: "Sign in to your ReaderPod account to rotate your forwarding email address.")
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let (data, http) = try await executeWithResponse(request)
         let statusCode = http.statusCode
         if statusCode == 401 {
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to rotate your forwarding email address."
+                String(localized: "Sign in to your ReaderPod account to rotate your forwarding email address.")
             )
         }
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to rotate your ReaderPod forwarding address."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to rotate your ReaderPod forwarding address.")
             )
         }
         let decoded = try JSONDecoder().decode(NewsletterAliasDTO.self, from: data)
@@ -1680,7 +1680,7 @@ public actor IntegrationsService {
     public func fetchForwardedNewsletters(forwardingAddress: String = "") async throws -> [GmailNewsletterDTO] {
         guard let bearerToken = await resolveClerkBearerToken() else {
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to check forwarded newsletters."
+                String(localized: "Sign in to your ReaderPod account to check forwarded newsletters.")
             )
         }
 
@@ -1709,13 +1709,13 @@ public actor IntegrationsService {
         let statusCode = http.statusCode
         if statusCode == 401 {
             throw IntegrationsError.readerPodSignInRequired(
-                "Sign in to your ReaderPod account to check forwarded newsletters."
+                String(localized: "Sign in to your ReaderPod account to check forwarded newsletters.")
             )
         }
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to check forwarded newsletters."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to check forwarded newsletters.")
             )
         }
         let decoded = try JSONDecoder().decode(ForwardingInboxResponse.self, from: data)
@@ -1896,7 +1896,7 @@ public actor IntegrationsService {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDB = Self.normalizeNotionDatabaseID(databaseID)
         guard !cleanKey.isEmpty, !cleanDB.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter both your Notion Integration Token and Database ID.")
+            throw IntegrationsError.missingCredentials(String(localized: "Enter both your Notion Integration Token and Database ID."))
         }
 
         struct RequestBody: Encodable {
@@ -1936,7 +1936,7 @@ public actor IntegrationsService {
             }
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Notion sync failed."
+                message: parseServerMessage(from: data) ?? String(localized: "Notion sync failed.")
             )
         }
         Self.setNotionAuthInvalid(false)
@@ -1955,7 +1955,7 @@ public actor IntegrationsService {
         let cleanKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDB = Self.normalizeNotionDatabaseID(databaseID)
         guard !cleanKey.isEmpty, !cleanDB.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter both your Notion Integration Token and Database ID.")
+            throw IntegrationsError.missingCredentials(String(localized: "Enter both your Notion Integration Token and Database ID."))
         }
 
         struct RequestBody: Encodable {
@@ -2003,7 +2003,7 @@ public actor IntegrationsService {
                 }
                 throw IntegrationsError.serverError(
                     statusCode: statusCode,
-                    message: parseServerMessage(from: data) ?? "Notion import failed."
+                    message: parseServerMessage(from: data) ?? String(localized: "Notion import failed.")
                 )
             }
             if updateAuthStatus {
@@ -2055,10 +2055,10 @@ public actor IntegrationsService {
     ) async throws -> IntegrationSyncResult {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter your Readwise Access Token.")
+            throw IntegrationsError.missingCredentials(String(localized: "Enter your Readwise Access Token."))
         }
         guard !highlights.isEmpty else {
-            throw IntegrationsError.missingCredentials("Highlight at least one passage in ReaderPod before syncing to Readwise.")
+            throw IntegrationsError.missingCredentials(String(localized: "Highlight at least one passage in ReaderPod before syncing to Readwise."))
         }
 
         struct RequestBody: Encodable {
@@ -2069,7 +2069,7 @@ public actor IntegrationsService {
         var request = try await makeAuthenticatedProductRequest(
             path: "integrations/sync/readwise",
             method: "POST",
-            signInMessage: "Sign in to your ReaderPod account to sync highlights to Readwise."
+            signInMessage: String(localized: "Sign in to your ReaderPod account to sync highlights to Readwise.")
         )
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(RequestBody(token: cleanToken, highlights: highlights))
@@ -2079,7 +2079,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             if isReaderPodSessionAuthFailure(statusCode: statusCode, data: data, response: http) {
                 throw IntegrationsError.readerPodSignInRequired(
-                    "Sign in to your ReaderPod account to sync highlights to Readwise."
+                    String(localized: "Sign in to your ReaderPod account to sync highlights to Readwise.")
                 )
             }
             if statusCode == 401 || statusCode == 403 {
@@ -2087,7 +2087,7 @@ public actor IntegrationsService {
             }
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Readwise sync failed."
+                message: parseServerMessage(from: data) ?? String(localized: "Readwise sync failed.")
             )
         }
         Self.setReadwiseAuthInvalid(false)
@@ -2109,7 +2109,7 @@ public actor IntegrationsService {
     public func validateReadwiseToken(_ token: String) async throws {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanToken.isEmpty else {
-            throw IntegrationsError.missingCredentials("Enter your Readwise Access Token.")
+            throw IntegrationsError.missingCredentials(String(localized: "Enter your Readwise Access Token."))
         }
         guard let url = URL(string: "https://readwise.io/api/v2/auth/") else {
             throw IntegrationsError.invalidEndpoint
@@ -2124,7 +2124,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Readwise rejected this access token."
+                message: parseServerMessage(from: data) ?? String(localized: "Readwise rejected this access token.")
             )
         }
     }
@@ -2141,7 +2141,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to load API tokens."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to load API tokens.")
             )
         }
         if let wrapped = try? JSONDecoder().decode(TokenListResponse.self, from: data),
@@ -2162,13 +2162,13 @@ public actor IntegrationsService {
         let request = try await makeJSONRequest(
             path: "integrations/tokens",
             method: "POST",
-            body: RequestBody(name: cleanName.isEmpty ? "Personal Token" : cleanName)
+            body: RequestBody(name: cleanName.isEmpty ? String(localized: "Personal Token") : cleanName)
         )
         let (data, statusCode) = try await execute(request)
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to create API token."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to create API token.")
             )
         }
         return try JSONDecoder().decode(CreatedAPITokenDTO.self, from: data)
@@ -2181,7 +2181,7 @@ public actor IntegrationsService {
         guard (200...299).contains(statusCode) else {
             throw IntegrationsError.serverError(
                 statusCode: statusCode,
-                message: parseServerMessage(from: data) ?? "Unable to revoke API token."
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to revoke API token.")
             )
         }
     }
