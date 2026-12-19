@@ -274,10 +274,10 @@ public struct FullScreenImageViewer: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 16)
                                 .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: false, interactive: true)
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.readerPodGlassCapsule)
+                        .accessibilityIdentifier("image_viewer.retry")
                     }
                 }
             )
@@ -291,10 +291,11 @@ public struct FullScreenImageViewer: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
+                        .readerPodGlassCircle(interactive: false)
                         .contentShape(Circle())
                 }
                 .accessibilityLabel("Share image")
+                .accessibilityIdentifier("image_viewer.share")
 
                 Spacer()
 
@@ -305,11 +306,11 @@ public struct FullScreenImageViewer: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close image viewer")
+                .accessibilityIdentifier("image_viewer.close")
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -319,6 +320,7 @@ public struct FullScreenImageViewer: View {
             Color.black
                 .opacity(max(0.35, 1.0 - abs(dismissDragY) / 360.0))
                 .ignoresSafeArea()
+                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
     }

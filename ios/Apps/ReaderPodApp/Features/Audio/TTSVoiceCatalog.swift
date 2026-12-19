@@ -706,6 +706,7 @@ public enum TTSVoiceCatalog {
     }
 
     static let explicitVoicePreferencesKey = "readerpod.audio.explicitVoices"
+    static let localFallbackAccountID = "__local__"
 
     private static func explicitVoicePreferences(_ data: Data?) -> [String: [String: String]] {
         guard let data else { return [:] }
@@ -728,7 +729,8 @@ public enum TTSVoiceCatalog {
         let voices = catalog.voices(forLanguageCode: language)
             .filter { $0.supports(languageCode: language) }
         let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
-        if let accountID, let selectedID = preferences[accountID]?[language],
+        let preferenceOwnerID = accountID ?? localFallbackAccountID
+        if let selectedID = preferences[preferenceOwnerID]?[language],
            let voice = voices.first(where: { $0.id == selectedID }),
            frontierAllowed || voice.provider.tier != .premium {
             return .success(voice)
@@ -960,6 +962,7 @@ public final class RemoteVoiceCatalog {
 /// Interactive Voice Picker Sheet featuring animated `VoiceOrbView` icons per official voice.
 public struct VoicePickerSheet: View {
     @Bindable var controller: AudioPlayerController
+    private let dismissHostBeforePaywall: (() -> Void)?
     @State private var remoteCatalog = RemoteVoiceCatalog.shared
     @Environment(\.dismiss) private var dismiss
     @State private var selectedTierFilter: TTSVoiceTier? = nil
@@ -1004,8 +1007,12 @@ public struct VoicePickerSheet: View {
         return lastPreviewedVoice
     }
 
-    public init(controller: AudioPlayerController) {
+    public init(
+        controller: AudioPlayerController,
+        dismissHostBeforePaywall: (() -> Void)? = nil
+    ) {
         self.controller = controller
+        self.dismissHostBeforePaywall = dismissHostBeforePaywall
     }
 
     public var body: some View {
@@ -1080,8 +1087,18 @@ public struct VoicePickerSheet: View {
                                     Button {
                                         if isFrontierLocked {
                                             controller.stopVoicePreview()
+                                            let hostDismiss = dismissHostBeforePaywall
                                             dismiss()
-                                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                            if let store = ReaderPodAppStore.current {
+                                                store.isPresentingRootAudioSheet = false
+                                            }
+                                            hostDismiss?()
+                                            Task { @MainActor in
+                                                // Let the nested VoicePickerSheet + FullAudioPlayerSheet finish dismissing
+                                                // before opening the root ProPaywall sheet so UIKit never drops it.
+                                                try? await Task.sleep(for: .milliseconds(380))
+                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                            }
                                         } else {
                                             controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
                                             dismiss()

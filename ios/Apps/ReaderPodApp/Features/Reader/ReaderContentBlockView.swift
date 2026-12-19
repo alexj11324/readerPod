@@ -457,6 +457,7 @@ struct ReaderContentBlockView: View {
                 InlineVideoBlockView(
                     videoURL: videoURL,
                     posterURL: resolvedPosterURL,
+                    refererURL: articleRefererURL,
                     surfaceColor: theme.secondarySurfaceColor(for: systemColorScheme)
                 )
             }
@@ -967,9 +968,9 @@ struct ReaderJumpToPlayingButton: View {
             .foregroundStyle(.primary)
             .padding(.horizontal, 16)
             .frame(minHeight: 44)
-            .readerPodGlassCapsule()
+            .contentShape(Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.readerPodGlassCapsule)
         .transition(.move(edge: .bottom).combined(with: .opacity))
         .accessibilityLabel("Jump to playing paragraph")
     }
@@ -981,6 +982,7 @@ struct ReaderJumpToPlayingButton: View {
 struct InlineVideoBlockView: View {
     let videoURL: URL
     let posterURL: URL?
+    var refererURL: URL? = nil
     let surfaceColor: Color
     var height: CGFloat = 220
 
@@ -997,6 +999,7 @@ struct InlineVideoBlockView: View {
             } else if let posterURL {
                 FixedAspectImage(
                     url: posterURL,
+                    refererURL: refererURL ?? ImageRefererPolicy.originReferer(forArticleURL: videoURL),
                     height: height,
                     cornerRadius: 12,
                     contentMode: .fill,

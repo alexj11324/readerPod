@@ -625,12 +625,25 @@ public final class AudioPlayerController: NSObject {
     public func selectVoice(_ voice: TTSVoiceOption, forLanguageCode languageCode: String? = nil) {
         let currentLanguage = activeSpokenLanguageCode
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
-        guard let accountID = LiveServicesManager.productReadLease?.subject,
-              TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
+        guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
         if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
-            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+            if let store = ReaderPodAppStore.current {
+                let hadRootAudioSheet = store.isPresentingRootAudioSheet
+                store.isPresentingRootAudioSheet = false
+                if hadRootAudioSheet {
+                    Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        store.openSubscriptionPaywall(preferredTier: .pro)
+                    }
+                } else {
+                    store.openSubscriptionPaywall(preferredTier: .pro)
+                }
+            }
             return
         }
+        // Persist against the signed-in account when available, or fall back to local preference storage
+        // so selecting a voice before sign-in completes never silently drops after the picker dismisses.
+        let accountID = LiveServicesManager.productReadLease?.subject ?? TTSVoiceCatalog.localFallbackAccountID
         TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
         guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         stopVoicePreview()

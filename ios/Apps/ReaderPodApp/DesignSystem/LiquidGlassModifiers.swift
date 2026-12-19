@@ -9,12 +9,19 @@ import UIKit
 /// - Strictly reserved for floating navigation, toolbar, and control chrome (never scrolling content cards).
 /// - Every glass modifier honors `@Environment(\.accessibilityReduceTransparency)` and
 ///   `@Environment(\.colorSchemeContrast)`, degrading cleanly to crisp opaque system surfaces.
+///
+/// Hit-testing contract (Rule 70 `NO_INTERACTIVE_GLASS_IN_CONTROL`):
+/// - All shape wrappers default to `interactive: false`. On iOS 26/27 `.glassEffect(.regular.interactive())`
+///   mounts its own touch-tracking interaction view, which competes with the enclosing `Button` / `Menu` /
+///   `ShareLink` (or with sibling controls in a multi-control container) and drops taps.
+/// - Tappable glass chrome must use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)`
+///   (press feedback lives in the `ButtonStyle`), or non-interactive label glass + an explicit `.contentShape(...)`.
 public extension View {
-    func readerPodGlassCapsule(prominent: Bool = false, interactive: Bool = true) -> some View {
+    func readerPodGlassCapsule(prominent: Bool = false, interactive: Bool = false) -> some View {
         modifier(ReaderPodGlassCapsuleModifier(prominent: prominent, interactive: interactive))
     }
 
-    func readerPodGlassCircle(interactive: Bool = true) -> some View {
+    func readerPodGlassCircle(interactive: Bool = false) -> some View {
         modifier(ReaderPodGlassCircleModifier(interactive: interactive))
     }
 
@@ -46,6 +53,77 @@ public extension View {
                 .scrollEdgeEffectHidden(hideTopEdge, for: .top)
         } else {
             self
+        }
+    }
+}
+
+// MARK: - Canonical Press-Aware Liquid Glass Button Styles
+
+/// Circular floating-chrome button (close `xmark`, share, etc.) with non-interactive Liquid Glass and
+/// tactile press feedback applied at the `ButtonStyle` level, so glass never steals the button's touches.
+/// Callers keep the label's `.frame(width: 44, height: 44)` (or larger) for the HIG hit target.
+public struct ReaderPodGlassCircleButtonStyle: ButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        ReaderPodGlassButtonBody(configuration: configuration, shape: .circle)
+    }
+}
+
+/// Capsule floating-chrome pill button (`Open in Safari`, `Retry`, `Jump to Playing`, …) with non-interactive
+/// Liquid Glass and tactile press feedback applied at the `ButtonStyle` level.
+public struct ReaderPodGlassCapsuleButtonStyle: ButtonStyle {
+    public init() {}
+
+    public func makeBody(configuration: Configuration) -> some View {
+        ReaderPodGlassButtonBody(configuration: configuration, shape: .capsule)
+    }
+}
+
+public extension ButtonStyle where Self == ReaderPodGlassCircleButtonStyle {
+    static var readerPodGlassCircle: ReaderPodGlassCircleButtonStyle { ReaderPodGlassCircleButtonStyle() }
+}
+
+public extension ButtonStyle where Self == ReaderPodGlassCapsuleButtonStyle {
+    static var readerPodGlassCapsule: ReaderPodGlassCapsuleButtonStyle { ReaderPodGlassCapsuleButtonStyle() }
+}
+
+private struct ReaderPodGlassButtonBody: View {
+    enum GlassShape {
+        case circle
+        case capsule
+    }
+
+    let configuration: ButtonStyleConfiguration
+    let shape: GlassShape
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private var pressedOpacity: Double {
+        // Reduce Transparency renders opaque fallbacks, so use a stronger (but still non-translucent-looking) dim.
+        reduceTransparency ? 0.70 : 0.82
+    }
+
+    var body: some View {
+        let isPressed = configuration.isPressed
+        chrome
+            .scaleEffect(isPressed && !reduceMotion ? 0.95 : 1.0)
+            .opacity(isPressed ? pressedOpacity : 1.0)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.18), value: isPressed)
+    }
+
+    @ViewBuilder
+    private var chrome: some View {
+        switch shape {
+        case .circle:
+            configuration.label
+                .readerPodGlassCircle(interactive: false)
+                .contentShape(Circle())
+        case .capsule:
+            configuration.label
+                .readerPodGlassCapsule(prominent: false, interactive: false)
+                .contentShape(Capsule())
         }
     }
 }

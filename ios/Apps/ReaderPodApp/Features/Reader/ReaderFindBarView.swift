@@ -78,10 +78,9 @@ struct ReaderBottomFloatingPills: View {
                     .foregroundStyle(.primary)
                     .padding(.horizontal, isArmedForNextArticle ? 20 : 16)
                     .frame(minHeight: 44)
-                    .readerPodGlassCapsule()
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCapsule)
                 .onGeometryChange(for: CGFloat.self) { geo in
                     geo.size.width
                 } action: { newWidth in

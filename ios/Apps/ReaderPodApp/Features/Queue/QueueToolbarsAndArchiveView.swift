@@ -180,9 +180,10 @@ public struct BulkActionToolbar: View {
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(selectedCount == 0 ? tint.opacity(0.35) : tint)
                 .frame(width: 48, height: 48)
-                .readerPodGlassCircle()
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.readerPodGlassCircle)
         .disabled(selectedCount == 0)
         .accessibilityLabel(label)
     }

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (69 Rules)
+# ReaderPod 2026 iOS Architecture, UX Craft, Billing, Security & App Store Guard (70 Rules)
 # Runs locally and in GitHub Actions CI (.github/workflows/ios-ci.yml) on ubuntu-latest & macOS.
 
 ROOT_DIR="${READERPOD_GUARD_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
@@ -1879,6 +1879,20 @@ r69_dead_tabbar_re = re.compile(
     r"\b(?:struct\s+BorderlessTabBar|readerPodTabPillGlass|readerPodHorizontalGlassLens|horizontalGlassLens)\b"
 )
 
+# Rule 70: Liquid Glass Interactive Hit-Testing Guard (iOS 26/27 UIPlatformGlassInteractionView)
+# Interactive Liquid Glass inside Button/Menu/ShareLink labels or multi-control containers steals
+# touches on iOS 26/27. Always default readerPodGlass* to interactive: false and use ButtonStyle
+# (.readerPodGlassCircle / .readerPodGlassCapsule) or non-interactive glass chrome instead.
+r70_interactive_wrapper_re = re.compile(
+    r"\.readerPodGlass(?:Circle|Capsule|RoundedRect)\s*\([^)]*\binteractive\s*:\s*true\b"
+)
+r70_raw_interactive_glass_re = re.compile(
+    r"\.glassEffect\s*\([^)]*\.interactive\s*\("
+)
+r70_default_interactive_true_re = re.compile(
+    r"func\s+readerPodGlass(?:Circle|Capsule|RoundedRect)\s*\([^)]*\binteractive\s*:\s*Bool\s*=\s*true\b"
+)
+
 for path in all_prod_swift_files:
     rel_path = os.path.relpath(path, root_dir).replace("\\", "/")
     raw_lines = open(path, encoding="utf-8").readlines()
@@ -1975,6 +1989,33 @@ for path in all_prod_swift_files:
                 idx,
                 f"Removed legacy custom tab bar symbol `{m_dead.group(0)}` must not be reintroduced; iPhone navigation uses native SwiftUI TabView + Tab(...)."
             )
+
+    # 70: Liquid Glass interactive hit-testing guard
+    is_glass_modifiers_file = rel_path.endswith("DesignSystem/LiquidGlassModifiers.swift")
+    for idx, code in enumerate(code_lines, 1):
+        if is_glass_modifiers_file:
+            if r70_default_interactive_true_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "readerPodGlassCircle/Capsule/RoundedRect must default to `interactive: false` so decorative glass inside Button/Menu/ShareLink labels or containers never steals touches on iOS 26/27."
+                )
+        else:
+            if r70_interactive_wrapper_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "Do not pass `interactive: true` to `.readerPodGlassCircle/.readerPodGlassCapsule/.readerPodGlassRoundedRect` inside controls or multi-control containers — iOS 26/27 interactive glass mounts a touch-intercepting view and drops taps. Use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)` or `interactive: false`."
+                )
+            elif r70_raw_interactive_glass_re.search(code):
+                emit(
+                    "NO_INTERACTIVE_GLASS_IN_CONTROL",
+                    path,
+                    idx,
+                    "Do not call `.glassEffect(.regular.interactive(), ...)` directly outside LiquidGlassModifiers.swift; use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)` or non-interactive glass chrome."
+                )
 PYEOF
 )
 
@@ -1989,7 +2030,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '"sparkles"' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (69 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (70 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

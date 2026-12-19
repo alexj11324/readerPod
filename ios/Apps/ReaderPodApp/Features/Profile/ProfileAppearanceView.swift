@@ -8,6 +8,7 @@ import UIKit
 
 struct LanguageAudioSettingsView: View {
     @Bindable var store: ReaderPodAppStore
+    var onRequestProPaywall: ((ProPaywallView.PaywallTier) -> Void)? = nil
 
     @AppStorage(ReaderTranslationPolicy.preferredLayoutDefaultsKey)
     private var preferredLayoutRaw: String = ReaderTranslationPolicy.bilingualStorageValue
@@ -207,7 +208,8 @@ struct LanguageAudioSettingsView: View {
                     store: store,
                     languageCode: effectiveAudioLanguage.rawValue,
                     languageName: activeLangName,
-                    voices: effectiveVoiceOptions
+                    voices: effectiveVoiceOptions,
+                    onRequestProPaywall: onRequestProPaywall
                 )
             } label: {
                 HStack(spacing: DesignTokens.Spacing.md) {
@@ -351,6 +353,7 @@ private struct VoicePickerSettingsView: View {
     let languageCode: String
     let languageName: String
     let voices: [TTSVoiceOption]
+    var onRequestProPaywall: ((ProPaywallView.PaywallTier) -> Void)? = nil
     @AppStorage(TTSVoiceCatalog.explicitVoicePreferencesKey) private var voicePreferences = Data()
 
 
@@ -444,7 +447,11 @@ private struct VoicePickerSettingsView: View {
                             onSelect: {
                                 if isFrontierLocked {
                                     store.audioPlayer.stopVoicePreview()
-                                    store.openSubscriptionPaywall(preferredTier: .pro)
+                                    if let onRequestProPaywall {
+                                        onRequestProPaywall(.pro)
+                                    } else {
+                                        store.openSubscriptionPaywall(preferredTier: .pro)
+                                    }
                                 } else {
                                     store.audioPlayer.selectVoice(voice, forLanguageCode: languageCode)
                                 }

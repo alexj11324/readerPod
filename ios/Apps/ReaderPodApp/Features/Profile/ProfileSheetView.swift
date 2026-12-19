@@ -21,14 +21,29 @@ public struct ProfileSheetView: View {
     @Environment(\.requestReview) private var requestReview
     @Environment(\.colorScheme) private var colorScheme
 
-    private enum ProfileNestedSheet: String, Identifiable {
-        case feedback, paywall, signIn, reauthenticate
-        var id: String { rawValue }
+    private enum ProfileNestedSheet: Identifiable, Equatable {
+        case feedback
+        case paywall(ProPaywallView.PaywallTier)
+        case signIn
+        case reauthenticate
+
+        var id: String {
+            switch self {
+            case .feedback: return "feedback"
+            case .paywall(let tier): return "paywall-\(tier.rawValue)"
+            case .signIn: return "signIn"
+            case .reauthenticate: return "reauthenticate"
+            }
+        }
     }
 
     @AppStorage("readerpod.account.email") private var userEmail: String = ""
     @State private var activeNestedSheet: ProfileNestedSheet? = nil
     @State private var isAnalyticsEnabled: Bool = LiveServicesManager.isTelemetryEnabled
+
+    private var defaultPaywallTier: ProPaywallView.PaywallTier {
+        store.paidSubscriptionTier == .plus ? .pro : (store.paywallPreferredTier == .plus ? .plus : .pro)
+    }
 
     public init(store: ReaderPodAppStore) { self.store = store }
 
@@ -106,7 +121,7 @@ public struct ProfileSheetView: View {
                     }
 
                     NavigationLink {
-                        SubscriptionStatusView(store: store) { activeNestedSheet = .paywall }
+                        SubscriptionStatusView(store: store) { activeNestedSheet = .paywall(defaultPaywallTier) }
                     } label: {
                         ProfileSettingsRow(
                             icon: "creditcard",
@@ -121,7 +136,11 @@ public struct ProfileSheetView: View {
                     NavigationLink { AppAppearanceSettingsView(store: store) } label: {
                         ProfileSettingsRow(icon: "circle.lefthalf.filled", title: "Appearance")
                     }
-                    NavigationLink { LanguageAudioSettingsView(store: store) } label: {
+                    NavigationLink {
+                        LanguageAudioSettingsView(store: store) { tier in
+                            activeNestedSheet = .paywall(tier)
+                        }
+                    } label: {
                         ProfileSettingsRow(icon: "globe", title: "Language & Audio")
                     }
                     NavigationLink { NotificationsOverviewView(store: store) } label: {
@@ -258,26 +277,26 @@ public struct ProfileSheetView: View {
                 let reauth = (note.userInfo?["reauthenticate"] as? Bool) ?? false
                 activeNestedSheet = reauth ? .reauthenticate : .signIn
             }
-            .sheet(item: $activeNestedSheet) { sheet in
-                switch sheet {
-                case .feedback:
-                    SendFeedbackSheet()
-                case .paywall:
-                    ProPaywallView(
-                        currentPaidTier: store.paidSubscriptionTier,
-                        initialTier: store.paidSubscriptionTier == .plus ? .pro : (store.paywallPreferredTier == .plus ? .plus : .pro),
-                        onActivateTier: { tier in
-                            store.applyPaidSubscriptionTier(tier)
-                            activeNestedSheet = nil
-                        },
-                        onDismiss: { activeNestedSheet = nil }
-                    )
-                case .signIn, .reauthenticate:
-                    SignInSheet(store: store, reauthenticate: sheet == .reauthenticate) {
+        }
+        .sheet(item: $activeNestedSheet) { sheet in
+            switch sheet {
+            case .feedback:
+                SendFeedbackSheet()
+            case .paywall(let tier):
+                ProPaywallView(
+                    currentPaidTier: store.paidSubscriptionTier,
+                    initialTier: tier,
+                    onActivateTier: { activatedTier in
+                        store.applyPaidSubscriptionTier(activatedTier)
                         activeNestedSheet = nil
-                        if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !liveEmail.isEmpty { userEmail = liveEmail }
-                    }
+                    },
+                    onDismiss: { activeNestedSheet = nil }
+                )
+            case .signIn, .reauthenticate:
+                SignInSheet(store: store, reauthenticate: sheet == .reauthenticate) {
+                    activeNestedSheet = nil
+                    if let liveEmail = LiveServicesManager.currentUserEmail?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !liveEmail.isEmpty { userEmail = liveEmail }
                 }
             }
         }
@@ -342,7 +361,7 @@ public struct ProfileSheetView: View {
             Spacer(minLength: DesignTokens.Spacing.sm)
 
             Button {
-                activeNestedSheet = .paywall
+                activeNestedSheet = .paywall(defaultPaywallTier)
             } label: {
                 Text(showUpgrade ? "Upgrade" : "View Plans")
                     .font(DesignTokens.Typography.subheadlineSemibold)

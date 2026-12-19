@@ -44,7 +44,9 @@ public struct AudioMiniPlayerView: View {
                         onExpand: onExpand,
                         onOpenVoicePicker: { isPresentingVoicePicker = true }
                     )
-                    .readerPodGlassCapsule()
+                    // Multi-control container (expand / play-pause / voice / dismiss): glass must stay
+                    // non-interactive so it never competes with the inner Buttons (Rule 70).
+                    .readerPodGlassCapsule(interactive: false)
                 }
             }
             .sheet(isPresented: $isPresentingVoicePicker) {
@@ -294,6 +296,7 @@ public struct FullAudioPlayerSheet: View {
                let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
                 FixedAspectImage(
                     url: heroURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                     fillsParentFrame: true,
                     cornerRadius: 0,
                     contentMode: .fill,
@@ -688,7 +691,7 @@ public struct FullAudioPlayerSheet: View {
         .presentationBackground(playerBackground)
         .preferredColorScheme(.dark)
         .sheet(isPresented: $isPresentingVoicePicker) {
-            VoicePickerSheet(controller: controller)
+            VoicePickerSheet(controller: controller, dismissHostBeforePaywall: { dismiss() })
         }
         .alert(
             controller.transcriptGenerationError?.title ?? "",
@@ -746,7 +749,7 @@ public struct FullAudioPlayerSheet: View {
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(primaryInk)
                 .frame(width: 40, height: 40)
-                .readerPodGlassCircle()
+                .readerPodGlassCircle(interactive: false)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
@@ -776,7 +779,7 @@ public struct FullAudioPlayerSheet: View {
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(primaryInk)
                     .frame(width: 40, height: 40)
-                    .readerPodGlassCircle()
+                    .readerPodGlassCircle(interactive: false)
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -826,7 +829,7 @@ public struct FullAudioPlayerSheet: View {
                 .font(DesignTokens.Typography.subheadlineSemibold)
                 .foregroundStyle(primaryInk)
                 .frame(width: 40, height: 40)
-                .readerPodGlassCircle()
+                .readerPodGlassCircle(interactive: false)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
@@ -1104,6 +1107,7 @@ public struct FullAudioPlayerSheet: View {
             if let heroURL = ArticleEditorialMetadata.heroImageURL(for: item) {
                 FixedAspectImage(
                     url: heroURL,
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                     fillsParentFrame: true,
                     cornerRadius: DesignTokens.Radius.xl,
                     contentMode: .fill,

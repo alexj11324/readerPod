@@ -2186,6 +2186,20 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
+    },
+    {
+      "id": "NO_INTERACTIVE_GLASS_IN_CONTROL",
+      "source": "scripts/ios-architecture-guard.sh#R70",
+      "category": "static_guard",
+      "title": "Forbid interactive Liquid Glass (interactive: true / .glassEffect(.regular.interactive())) inside controls or multi-control containers and enforce interactive: false defaults",
+      "official_reference": "Apple iOS 26/27 HIG Liquid Glass Hit-Testing / AGENTS.md D8",
+      "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": null
     }
   ]
 }

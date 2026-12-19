@@ -265,6 +265,7 @@ public struct SubscriptionsView: View {
             subtitle: "Follow writers, newsletters, and RSS feeds\nin one place.",
             onUpgrade: { store.isPresentingProPaywall = true },
             onGoToQueue: {
+                store.isPresentingSubscriptions = false
                 store.selectedPrimaryTab = .queue
                 store.selectedSidebarDestination = .primary(.queue)
             }

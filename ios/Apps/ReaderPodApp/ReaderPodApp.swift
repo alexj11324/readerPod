@@ -699,8 +699,33 @@ struct ReaderPodApp: App {
                 guard !Task.isCancelled, activeSheet == nil, lastPresentedSheet == nil else { return }
                 presentSheet(sheet, allowRetryOnDrop: false)
             } else {
-                syncModalsFromStore()
+                // Retry already failed (e.g., a child modal stayed presented); clear the corresponding
+                // store flag instead of calling syncModalsFromStore() which would re-arm an infinite loop.
+                clearStoreFlagForDroppedSheet(sheet)
             }
+        }
+    }
+
+    private func clearStoreFlagForDroppedSheet(_ sheet: RootSheet) {
+        switch sheet {
+        case .paywallNotice(let item):
+            if store.pendingPaywallNoticeItem?.id == item.id {
+                store.pendingPaywallNoticeItem = nil
+            }
+        case .paywallSafari:
+            break
+        case .proPaywall:
+            store.isPresentingProPaywall = false
+        case .promoOffer(let offer):
+            if store.growthCoordinator.pendingPromoOffer?.id == offer.id {
+                store.growthCoordinator.pendingPromoOffer = nil
+            }
+        case .subscriptions:
+            store.isPresentingSubscriptions = false
+        case .addSources:
+            store.sourceAddCoordinator.dismiss()
+        case .signIn:
+            break
         }
     }
 
@@ -1420,14 +1445,14 @@ private struct AdaptiveRootView: View {
                 currentPaidTier: store.paidSubscriptionTier,
                 initialTier: .pro,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "paywall_plus":
             ProPaywallView(
                 currentPaidTier: store.paidSubscriptionTier,
                 initialTier: .plus,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "paywall_compare":
             ProPaywallView(
@@ -1435,14 +1460,14 @@ private struct AdaptiveRootView: View {
                 initialTier: .pro,
                 initialShowComparison: true,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "promo_popup":
             PromotionalOfferPopupView(
                 offer: ResolvedStoreKitPromoOffer.debugPreviewFixture(),
                 isProEntitled: store.paidSubscriptionTier == .pro,
                 onActivateTier: { store.applyPaidSubscriptionTier($0) },
-                onDismiss: {}
+                onDismiss: { applyDebugRoute("live") }
             )
         case "inbox_locked":
             NavigationStack {

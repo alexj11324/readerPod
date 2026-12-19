@@ -824,7 +824,8 @@ struct GmailConnectionDetailView: View {
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .frame(minHeight: 48)
-        .readerPodGlassCapsule(interactive: true)
+        // Multi-control container (TextField + Clear Button): keep glass non-interactive so it never steals touches (Rule 70).
+        .readerPodGlassCapsule(interactive: false)
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.top, DesignTokens.Spacing.sm)
         .padding(.bottom, DesignTokens.Spacing.md)

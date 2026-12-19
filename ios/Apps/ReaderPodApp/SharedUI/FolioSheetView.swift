@@ -774,7 +774,8 @@ public struct FolioSheetView: View {
         .padding(.leading, 18)
         .padding(.trailing, 4)
         .padding(.vertical, 4)
-        .readerPodGlassRoundedRect(cornerRadius: 26, interactive: true)
+        // Multi-control container (TextField + Send Button): keep glass non-interactive so it never steals touches (Rule 70).
+        .readerPodGlassRoundedRect(cornerRadius: 26, interactive: false)
     }
 
     // MARK: - Live Q&A Submission & Retry

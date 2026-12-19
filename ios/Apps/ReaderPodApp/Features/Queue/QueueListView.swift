@@ -550,11 +550,12 @@ public struct QueueListView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .readerPodGlassCapsule(prominent: false)
+            .readerPodGlassCapsule(prominent: false, interactive: false)
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("queue.pro_trial_pill")
     }
 
     @ViewBuilder

@@ -214,6 +214,7 @@ struct ArticleHeroVideoBannerView: View {
         if let posterURL = video.posterURL {
             CachedRemoteImage(
                 url: posterURL,
+                refererURL: ImageRefererPolicy.originReferer(forArticleURL: video.canonicalURL),
                 content: { image in
                     image
                         .resizable()
@@ -277,7 +278,9 @@ struct ArticleHeroVideoBannerView: View {
             .foregroundStyle(.white)
             .offset(x: 2)
             .frame(width: 60, height: 60)
-            .readerPodGlassCircle(interactive: true)
+            // Decorative badge inside the banner-wide Button label: glass must stay non-interactive (Rule 70).
+            .readerPodGlassCircle(interactive: false)
+            .contentShape(Circle())
             .shadow(color: Color.black.opacity(0.28), radius: 12, x: 0, y: 4)
     }
 
@@ -372,10 +375,9 @@ struct DirectVideoPlayerSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .frame(minHeight: 44)
-                            .readerPodGlassCapsule(prominent: false, interactive: true)
                             .contentShape(Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.readerPodGlassCapsule)
                     .accessibilityIdentifier("reader.videoPlayer.openInSafari")
                 }
 
@@ -388,10 +390,9 @@ struct DirectVideoPlayerSheet: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close video player")
                 .accessibilityIdentifier("reader.videoPlayer.close")
             }
@@ -401,6 +402,7 @@ struct DirectVideoPlayerSheet: View {
         }
         .background {
             Color.black.ignoresSafeArea()
+                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
         .onAppear {
@@ -497,10 +499,9 @@ struct EmbeddedVideoPlayerSheet: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 18)
                                 .frame(minHeight: 44)
-                                .readerPodGlassCapsule(prominent: false, interactive: true)
                                 .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.readerPodGlassCapsule)
                     }
                 }
                 .padding(24)
@@ -517,10 +518,9 @@ struct EmbeddedVideoPlayerSheet: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .frame(minHeight: 44)
-                        .readerPodGlassCapsule(prominent: false, interactive: true)
                         .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCapsule)
                 .accessibilityIdentifier("reader.videoPlayer.openInSafari")
 
                 Spacer(minLength: 8)
@@ -532,10 +532,9 @@ struct EmbeddedVideoPlayerSheet: View {
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.white)
                         .frame(width: 44, height: 44)
-                        .readerPodGlassCircle(interactive: true)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.readerPodGlassCircle)
                 .accessibilityLabel("Close video player")
                 .accessibilityIdentifier("reader.videoPlayer.close")
             }
@@ -545,6 +544,7 @@ struct EmbeddedVideoPlayerSheet: View {
         }
         .background {
             Color.black.ignoresSafeArea()
+                .allowsHitTesting(false)
         }
         .preferredColorScheme(.dark)
     }

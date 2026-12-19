@@ -151,7 +151,13 @@ struct SubscriptionStatusView: View {
                 .disabled(isRestoring || isRedeemingOfferCode)
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     Button {
-                        guard let account = LiveServicesManager.productReadLease else { return }
+                        guard let account = LiveServicesManager.productReadLease else {
+                            canRetryRestore = false
+                            alertTitle = "Sign In Required"
+                            alertMessage = "Sign in to your ReaderPod account before redeeming an offer code."
+                            isPresentingAlert = true
+                            return
+                        }
                         offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
@@ -314,15 +320,20 @@ struct SubscriptionStatusView: View {
                 }
             }
 
-            if store.canCheckOutSubscription && store.paidSubscriptionTier != .pro {
+            if store.paidSubscriptionTier != .pro {
+                let ctaLabel: String = {
+                    if !store.canCheckOutSubscription {
+                        return "View Plans"
+                    }
+                    if store.paidSubscriptionTier == .plus {
+                        return "Upgrade to Pro"
+                    }
+                    return store.isReverseTrialActive ? "View Plans" : "Upgrade to Plus or Pro"
+                }()
                 Button {
                     openProPaywall()
                 } label: {
-                    Text(
-                        store.paidSubscriptionTier == .plus
-                            ? "Upgrade to Pro"
-                            : (store.isReverseTrialActive ? "View Plans" : "Upgrade to Plus or Pro")
-                    )
+                    Text(ctaLabel)
                         .font(DesignTokens.Typography.subheadlineSemibold)
                         .foregroundStyle(isDarkCard ? DesignTokens.Colors.obsidianCanvas : .white)
                         .frame(maxWidth: .infinity, minHeight: 46)
@@ -339,6 +350,7 @@ struct SubscriptionStatusView: View {
                 }
                 .buttonStyle(.plain)
                 .padding(.top, DesignTokens.Spacing.xs)
+                .accessibilityIdentifier("subscription_status.plans_button")
             }
         }
         .padding(DesignTokens.Spacing.lg)
