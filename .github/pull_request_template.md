@@ -24,6 +24,14 @@ Related Issue: `#`
 
 ---
 
+## Design review (architecture or behavior changes only)
+
+1. What do the platform docs or established implementations recommend? Link a checkable reference.
+2. Where does this change differ, if at all, and why? Point to the relevant code or observed behavior.
+3. Is this more complicated than necessary? What simpler alternative did you consider, and what would it miss?
+
+State what is unknown if evidence is unavailable. Reviewers assess the evidence, not a checkbox.
+
 ## Constitution & Quality Gates
 
 - [ ] Aligned with `.specify/memory/constitution.md` (personal reading library, native iOS/iPadOS only, Cloudflare-first / zero AWS, three-zone privacy isolation).
@@ -56,6 +64,7 @@ Related Issue: `#`
 
 - [ ] **Figma 1:1 Parity Checked**: Side-by-side live Simulator PNGs vs. Figma (`JS5EViwJvH8J0uUVNWff23`) across all touched screens.
 - [ ] **Apple iOS 26 HIG & Liquid Glass**: Liquid Glass strictly limited to floating navigation/control chrome (zero content-layer glass cards); `Reduce Transparency` & Dynamic Type `AX3` verified.
+- [ ] **Layout stability**: In the rendered UI, check that images stay within their bounds and bridged UIKit controls size correctly as content or text size changes.
 - [ ] **Cognitive Load (Cowan <= 4) & Anti-AI-Slop**: No raw hex/color literals outside `DesignTokens`, no redundant inline `Copy`/`Retry` pill clusters, no clunky inline status banners, crisp 4pt/8pt spatial rhythm.
 - [ ] **Independent Reviewer Sign-Off**: Reviewed by someone other than the PR author (`@reviewer`).
 - [ ] **N/A** (non-UI PR)
