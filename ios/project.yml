@@ -147,6 +147,7 @@ targets:
         POSTHOG_PROJECT_TOKEN: "$(POSTHOG_PROJECT_TOKEN)"
         POSTHOG_HOST: "$(POSTHOG_HOST)"
         API_BASE_URL: "$(API_BASE_URL)"
+        READERPOD_ENVIRONMENT: "$(READERPOD_ENVIRONMENT)"
         APP_STORE_ID: "$(APP_STORE_ID)"
         CFBundleURLTypes:
           - CFBundleURLName: app.readerpod.ios

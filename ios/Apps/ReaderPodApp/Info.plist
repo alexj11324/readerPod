@@ -42,6 +42,8 @@
 	<string>$(POSTHOG_HOST)</string>
 	<key>POSTHOG_PROJECT_TOKEN</key>
 	<string>$(POSTHOG_PROJECT_TOKEN)</string>
+	<key>READERPOD_ENVIRONMENT</key>
+	<string>$(READERPOD_ENVIRONMENT)</string>
 	<key>REVENUECAT_PUBLIC_API_KEY</key>
 	<string>$(REVENUECAT_PUBLIC_API_KEY)</string>
 	<key>UIAppFonts</key>

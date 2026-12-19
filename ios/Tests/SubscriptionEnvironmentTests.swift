@@ -68,6 +68,22 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         }
     }
 
+    func testDebugEndpointRequiresExplicitNonproductionConfiguration() {
+        for raw in [nil, "", "/v1", "$(API_BASE_URL)", "http://test.example/v1",
+                    "https://user:pass@test.example/v1", "https://GETREADERPOD.APP./v1",
+                    "https://readerpod-edge-gateway.orvilo-preview.workers.dev/v1"] {
+            let base = LiveServicesManager.productAPIEndpoint(raw, isDebug: true)
+            XCTAssertEqual(base.scheme, "readerpod-unconfigured")
+            let endpoint = base.appendingPathComponent("discover/feed")
+            XCTAssertFalse(ReaderPodProductRequest(baseURL: base).isAPILocation(endpoint))
+        }
+        let development = "https://preview.test.example/v1"
+        let production = "https://getreaderpod.app/v1"
+        XCTAssertEqual(LiveServicesManager.productAPIEndpoint(development, isDebug: true).absoluteString, development)
+        XCTAssertEqual(LiveServicesManager.productAPIEndpoint(production, isDebug: false).absoluteString, production)
+        XCTAssertEqual(LiveServicesManager.productAPIEndpoint(nil, isDebug: false).scheme, "readerpod-unconfigured")
+    }
+
     func testStoreKitEvidenceCannotCrossEnvironment() {
         XCTAssertFalse(LiveServicesManager.matchesStoreEnvironment(.sandbox, isSandbox: false))
         XCTAssertFalse(LiveServicesManager.matchesStoreEnvironment(.xcode, isSandbox: false))
