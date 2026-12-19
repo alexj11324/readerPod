@@ -101,6 +101,13 @@ targets:
             esac
           done
 
+          case "${REVENUECAT_PUBLIC_API_KEY:-}" in
+            *test_*)
+              echo "error: Release build setting REVENUECAT_PUBLIC_API_KEY must not contain a RevenueCat Test Store key (*test_*)."
+              exit 1
+              ;;
+          esac
+
           # Require real injected production client keys on iOS Device builds & Archives.
           if [ "${PLATFORM_NAME:-}" = "iphoneos" ] || [ "${ACTION:-}" = "install" ]; then
             allow_placeholders="NO"

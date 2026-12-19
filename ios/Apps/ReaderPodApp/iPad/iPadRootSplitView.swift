@@ -15,7 +15,7 @@ public struct iPadRootSplitView: View {
 
     private var subscriptionButtonTitle: String {
         if store.paidSubscriptionTier == .pro { return "ReaderPod Pro Active" }
-        if !store.canCheckOutSubscription { return "Subscription Status" }
+        if !store.canCheckOutSubscription { return "View Plans" }
         if store.paidSubscriptionTier == .plus { return "Plus · Upgrade to Pro" }
         if store.isReverseTrialActive { return "Trial · \(store.trialDaysRemaining)d left" }
         return "Upgrade to Plus or Pro"
@@ -79,7 +79,7 @@ public struct iPadRootSplitView: View {
 
                 ToolbarItem(placement: .bottomBar) {
                     Button {
-                        if !store.canCheckOutSubscription || store.paidSubscriptionTier == .pro {
+                        if store.paidSubscriptionTier == .pro {
                             isPresentingSubscriptionStatus = true
                         } else {
                             store.openSubscriptionPaywall(preferredTier: .pro)

@@ -90,6 +90,7 @@ public struct ProPaywallView: View {
 
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dismiss) private var dismiss
     @State private var offeringState: OfferingLoadState = .loading
     @State private var selectedTier: PaywallTier
     @State private var selectedPlan: PlanOption = .annual
@@ -109,6 +110,12 @@ public struct ProPaywallView: View {
     private enum PaywallRetryAction {
         case purchase(LoadedPlan)
         case restore
+        case restoreExisting
+
+        var buttonTitle: String {
+            if case .restoreExisting = self { return "Restore Purchases" }
+            return "Try Again"
+        }
     }
 
     @State private var pendingRetryAction: PaywallRetryAction? = nil
@@ -116,12 +123,13 @@ public struct ProPaywallView: View {
     @State private var feedbackAlertMessage: String = ""
     @State private var isPresentingFeedbackAlert: Bool = false
 
-    private let supportedFormatBadges: [(icon: String, label: String)] = [
-        ("doc.text", "Articles"),
-        ("envelope.open", "Newsletters"),
-        ("dot.radiowaves.up.forward", "RSS Feeds"),
-        ("waveform", "Podcasts"),
-        ("book.closed", "EPUB & PDF")
+    private let marqueeWordmarks: [(asset: String, height: CGFloat)] = [
+        ("WordmarkWSJ", 17),
+        ("WordmarkNewYorker", 18),
+        ("WordmarkAtlantic", 21),
+        ("WordmarkNYT", 21),
+        ("WordmarkFastCompany", 17),
+        ("WordmarkBloomberg", 18)
     ]
 
     private let plusBenefits: [PaywallTierBenefit] = [
@@ -129,25 +137,25 @@ public struct ProPaywallView: View {
             id: "discover_inbox_following",
             icon: "tray.full",
             title: "Discover, Feeds & Following",
-            subtitle: "Personalized discovery, followed writers, RSS feeds, and newsletter forwarding."
+            subtitle: "Curated discovery, RSS feeds & newsletters."
         ),
         PaywallTierBenefit(
             id: "translate",
             icon: "globe",
             title: "Bilingual Translation",
-            subtitle: "Expanded side-by-side translation to read original and translated text together."
+            subtitle: "Original and translation, side by side."
         ),
         PaywallTierBenefit(
             id: "ai",
             icon: "text.alignleft",
             title: "Folio AI Assistant",
-            subtitle: "Expanded Folio AI summaries, cited Q&A, and instant passage jumps."
+            subtitle: "Summaries, cited Q&A & instant passage jumps."
         ),
         PaywallTierBenefit(
             id: "tts_standard",
             icon: "waveform",
             title: "Unlimited Standard AI Voices",
-            subtitle: "Unlimited neural text-to-speech in 75+ languages with synced text."
+            subtitle: "Neural voices in 75+ languages, synced text."
         )
     ]
 
@@ -162,19 +170,19 @@ public struct ProPaywallView: View {
             id: "discover_inbox_following",
             icon: "tray.full",
             title: "Everything in Plus",
-            subtitle: "Discover, Feeds, Following, RSS feeds, and newsletter forwarding."
+            subtitle: "Discover, Feeds, RSS & newsletter forwarding."
         ),
         PaywallTierBenefit(
             id: "ai_and_translation",
             icon: "text.alignleft",
-            title: "Highest Folio AI & Translation Limits",
-            subtitle: "Our largest daily and monthly allowance for Folio AI and bilingual translation."
+            title: "Highest AI & Translation Limits",
+            subtitle: "Our largest Folio AI & translation allowance."
         ),
         PaywallTierBenefit(
             id: "tts_standard",
             icon: "waveform",
             title: "Unlimited Standard AI Voices",
-            subtitle: "Unlimited neural voices in 75+ languages, offline reading, and REST API access."
+            subtitle: "Neural voices, offline reading & REST API."
         )
     ]
 
@@ -237,33 +245,18 @@ public struct ProPaywallView: View {
         currentPaidTier == selectedTier.subscriptionTier
     }
 
-    private var supportedFormatsStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: DesignTokens.Spacing.sm) {
-                ForEach(supportedFormatBadges, id: \.label) { badge in
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: badge.icon)
-                            .font(DesignTokens.Typography.caption)
-                        Text(badge.label)
-                            .font(DesignTokens.Typography.caption)
-                    }
-                    .foregroundStyle(.white.opacity(0.86))
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .padding(.vertical, DesignTokens.Spacing.xs)
-                    .background(
-                        Capsule()
-                            .fill(Color.white.opacity(0.09))
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-                            )
-                    )
-                }
-            }
-            .padding(.horizontal, DesignTokens.Spacing.lg)
+    private var pressMarqueeHeader: some View {
+        VStack(spacing: DesignTokens.Spacing.xs) {
+            Text("Read and listen to articles you save from")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, DesignTokens.Spacing.xl)
+
+            ContinuousPressMarquee(wordmarks: marqueeWordmarks, isAnimated: !reduceMotion)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Supports articles, newsletters, RSS feeds, podcasts, EPUB, and PDF")
+        .accessibilityLabel("Read and listen to articles you save from across the web")
     }
 
     public var body: some View {
@@ -272,36 +265,18 @@ public struct ProPaywallView: View {
 
             ScrollView(.vertical, showsIndicators: true) {
                 VStack(spacing: DesignTokens.Spacing.md) {
-                    VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text("Read, translate, and listen across your saved library")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, DesignTokens.Spacing.xl)
-
-                        supportedFormatsStrip
-                    }
+                    pressMarqueeHeader
 
                     VStack(spacing: DesignTokens.Spacing.xs) {
-                        Text(selectedTier == .pro ? "Unlock Frontier AI voices & full ReaderPod" : "Unlock Discover, Feeds & expanded AI")
+                        Text(selectedTier == .pro ? "Unlock ReaderPod Pro" : "Unlock ReaderPod Plus")
                             .font(DesignTokens.Typography.editorialTitle(size: 26))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
-                            .lineSpacing(1)
 
                         if let trialNote = activeLoadedPlan?.trialNote {
                             Text(trialNote)
                                 .font(DesignTokens.Typography.subheadlineMedium)
                                 .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                        } else {
-                            Text(
-                                selectedTier == .pro
-                                    ? "Everything in Plus, plus Frontier AI voices and our highest AI limits."
-                                    : "Discover, Feeds, Following, newsletter forwarding, and expanded Folio AI & translation."
-                            )
-                            .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                            .multilineTextAlignment(.center)
                         }
                     }
                     .padding(.horizontal, DesignTokens.Spacing.xl)
@@ -315,7 +290,7 @@ public struct ProPaywallView: View {
                         .padding(.horizontal, DesignTokens.Spacing.xl)
 
                     comparePlansButton
-                        .padding(.bottom, DesignTokens.Spacing.lg)
+                        .padding(.bottom, DesignTokens.Spacing.md)
 
                     // At accessibility sizes a pinned checkout can consume the entire viewport.
                     if dynamicTypeSize.isAccessibilitySize { pinnedBottomDock }
@@ -348,25 +323,29 @@ public struct ProPaywallView: View {
         .task {
             await loadOfferings()
         }
+        .task {
+            // Refresh alongside offerings so the real purchase CTA is ready by the time the user taps it.
+            if !canCheckOut { await ReaderPodAppStore.current?.refreshSubscriptionStatus() }
+        }
         .offerCodeRedemption(isPresented: $isPresentingOfferCodeSheet) { result in
             Task { @MainActor in
                 await handleOfferCodeRedemptionResult(result)
             }
         }
         .sheet(isPresented: $isShowingComparisonSheet) {
-            comparisonMatrixSheet
+            ProComparisonSheetView(rows: comparisonRows) { isShowingComparisonSheet = false }
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
         .alert(feedbackAlertTitle, isPresented: $isPresentingFeedbackAlert) {
             if let retryAction = pendingRetryAction {
-                Button("Try Again") {
+                Button(retryAction.buttonTitle) {
                     pendingRetryAction = nil
                     Task {
                         switch retryAction {
                         case .purchase(let plan):
-                            await purchase(plan)
-                        case .restore:
+                            await startCheckout(plan)
+                        case .restore, .restoreExisting:
                             await restorePurchases()
                         }
                     }
@@ -392,7 +371,7 @@ public struct ProPaywallView: View {
         }
         .padding(.leading, DesignTokens.Spacing.xl)
         .padding(.trailing, DesignTokens.Spacing.lg)
-        .padding(.top, DesignTokens.Spacing.sm)
+        .padding(.top, DesignTokens.Spacing.md)
         .padding(.bottom, DesignTokens.Spacing.md)
         .background {
             LinearGradient(
@@ -405,6 +384,7 @@ public struct ProPaywallView: View {
                 endPoint: .bottom
             )
             .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
         }
     }
 
@@ -436,19 +416,21 @@ public struct ProPaywallView: View {
                 completeOfferCodeDismissalImmediately()
             } else {
                 onDismiss()
+                dismiss()
             }
         } label: {
             Image(systemName: "xmark")
                 .font(DesignTokens.Typography.subheadlineSemibold)
                 .foregroundStyle(.white.opacity(0.90))
                 .frame(width: 36, height: 36)
-                .readerPodGlassCircle()
+                .readerPodGlassCircle(interactive: false)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(purchasingPlan != nil || isRestoring || isSyncingOfferCode)
         .accessibilityLabel("Close")
+        .accessibilityIdentifier("paywall.close_button")
     }
 
     // MARK: - Smooth Sliding Plus / Pro Tier Switcher
@@ -668,11 +650,9 @@ public struct ProPaywallView: View {
     }
 
     private func ctaTitle(for plan: LoadedPlan) -> String {
+        // Always the real purchase action; status verification happens inline when tapped.
         if isSelectedTierAlreadyActive {
             return "ReaderPod \(plan.tier.title) Active"
-        }
-        if !canCheckOut {
-            return isCheckingSubscription ? "Checking subscription…" : "Check subscription status"
         }
         if currentPaidTier == .plus && plan.tier == .pro {
             return "Upgrade to Pro · \(plan.headlinePrice)\(plan.periodSuffix)"
@@ -689,24 +669,15 @@ public struct ProPaywallView: View {
     // MARK: - Pinned Bottom Dock
 
     private var pinnedBottomDock: some View {
-        VStack(spacing: DesignTokens.Spacing.sm) {
+        VStack(spacing: DesignTokens.Spacing.xs + 2) {
             pricingSection
 
             if let activePlan = activeLoadedPlan {
-                let isPurchasing = purchasingPlan != nil
                 Button {
-                    if canCheckOut {
-                        Task { await purchase(activePlan) }
-                    } else {
-                        isCheckingSubscription = true
-                        Task {
-                            defer { isCheckingSubscription = false }
-                            await ReaderPodAppStore.current?.refreshSubscriptionStatus()
-                        }
-                    }
+                    Task { await startCheckout(activePlan) }
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
-                        if isPurchasing {
+                        if isCheckingSubscription || purchasingPlan != nil {
                             ProgressView()
                                 .tint(.black)
                         }
@@ -716,7 +687,7 @@ public struct ProPaywallView: View {
                     }
                     .foregroundStyle(.black)
                     .frame(maxWidth: .infinity)
-                    .frame(minHeight: 52)
+                    .frame(minHeight: 50)
                     .padding(.horizontal, DesignTokens.Spacing.md)
                     .background(.white, in: Capsule())
                     .contentShape(Capsule())
@@ -727,32 +698,27 @@ public struct ProPaywallView: View {
                         || isRestoring || isSyncingOfferCode
                 )
                 .opacity(isSelectedTierAlreadyActive ? 0.72 : 1.0)
+                .accessibilityIdentifier("paywall.purchase_button")
             }
 
-            if let plan = activeLoadedPlan {
-                Text("Renews at \(plan.headlinePrice)\(plan.periodSuffix) unless canceled at least 24 hours before renewal. Manage in App Store Settings.")
-                    .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("paywall.renewal_disclosure")
-            } else {
-                Text("Auto-renews unless canceled at least 24 hours before renewal. Manage or cancel anytime in App Store Settings.")
-                    .font(DesignTokens.Typography.footnote)
-                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .multilineTextAlignment(.center)
-                    .accessibilityIdentifier("paywall.renewal_disclosure")
-            }
+            Text(
+                activeLoadedPlan.map { "Renews at \($0.headlinePrice)\($0.periodSuffix). Cancel anytime in App Store Settings." }
+                    ?? "Auto-renews until canceled. Cancel anytime in App Store Settings."
+            )
+            .font(DesignTokens.Typography.footnote)
+            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
+            .fixedSize(horizontal: false, vertical: true)
+            .multilineTextAlignment(.center)
+            .accessibilityIdentifier("paywall.renewal_disclosure")
 
-            let footerLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.sm))
+            let footerLayout = dynamicTypeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: DesignTokens.Spacing.xs + 2))
             footerLayout {
                 Button {
                     Task { await restorePurchases() }
                 } label: {
                     Text(isRestoring ? "Restoring…" : "Restore Purchases")
                         .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(.white)
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
@@ -764,7 +730,13 @@ public struct ProPaywallView: View {
                 if LiveServicesManager.isFeatureEnabled(.offerCodeRedemptionEnabled) {
                     if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
                     Button {
-                        guard let account = LiveServicesManager.productReadLease else { return }
+                        guard let account = LiveServicesManager.productReadLease else {
+                            pendingRetryAction = nil
+                            feedbackAlertTitle = LiveServicesManager.CheckoutBlock.signInRequired.title
+                            feedbackAlertMessage = LiveServicesManager.offerCodeSignInRequiredMessage
+                            isPresentingFeedbackAlert = true
+                            return
+                        }
                         offerCodeAccount = account
                         offerCodeSheetOpenedAt = Date()
                         LiveServicesManager.track(
@@ -778,7 +750,7 @@ public struct ProPaywallView: View {
                     } label: {
                         Text(isSyncingOfferCode ? "Redeeming…" : "Redeem Code")
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -794,7 +766,7 @@ public struct ProPaywallView: View {
                     Link(destination: privacyURL) {
                         Text("Privacy")
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -807,7 +779,7 @@ public struct ProPaywallView: View {
                     Link(destination: termsURL) {
                         Text("Terms")
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white)
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
@@ -834,10 +806,7 @@ public struct ProPaywallView: View {
     }
 
     private var footerDotSeparator: some View {
-        Text("·")
-            .font(DesignTokens.Typography.caption)
-            .foregroundStyle(.white.opacity(0.45))
-            .accessibilityHidden(true)
+        PaywallFooterDot()
     }
 
     private var comparePlansButton: some View {
@@ -855,14 +824,6 @@ public struct ProPaywallView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Full 3-Column Comparison Sheet (Free | Plus | Pro)
-
-    private var comparisonMatrixSheet: some View {
-        ProComparisonSheetView(rows: comparisonRows) {
-            isShowingComparisonSheet = false
-        }
-    }
-
     // MARK: - RevenueCat Offerings & Purchase Flow
 
     @MainActor
@@ -877,7 +838,7 @@ public struct ProPaywallView: View {
 
         do {
             let offerings = try await Purchases.shared.offerings()
-            guard let current = offerings.current else {
+            guard let current = LiveServicesManager.subscriptionOffering(from: offerings) else {
                 offeringState = .unavailable("Check your connection and try again.")
                 return
             }
@@ -900,7 +861,11 @@ public struct ProPaywallView: View {
             let productIDs = [proAnnual, proMonthly, plusAnnual, plusMonthly].compactMap {
                 $0?.storeProduct.productIdentifier
             }
-            let eligibilityMap = await Purchases.shared.checkTrialOrIntroDiscountEligibility(productIdentifiers: productIDs)
+            let eligibilityMap = if LiveServicesManager.usesRevenueCatTestStore {
+                [String: IntroEligibility]()
+            } else {
+                await Purchases.shared.checkTrialOrIntroDiscountEligibility(productIdentifiers: productIDs)
+            }
 
             var plansByTier: [PaywallTier: [LoadedPlan]] = [:]
 
@@ -1025,6 +990,30 @@ public struct ProPaywallView: View {
         @unknown default: unitLabel = "days"
         }
         return "Try free for \(value) \(unitLabel)"
+    }
+
+    /// Primary CTA entrypoint: verifies status inline when needed, then proceeds straight into checkout.
+    @MainActor
+    private func startCheckout(_ plan: LoadedPlan) async {
+        guard !isCheckingSubscription, purchasingPlan == nil else { return }
+        if !canCheckOut {
+            isCheckingSubscription = true
+            await ReaderPodAppStore.current?.refreshSubscriptionStatus()
+            isCheckingSubscription = false
+        }
+        guard canCheckOut else {
+            let block = LiveServicesManager.currentCheckoutBlock
+            switch block {
+            case .signInRequired: pendingRetryAction = nil
+            case .existingStoreKitSubscription: pendingRetryAction = .restoreExisting
+            case .unverified: pendingRetryAction = .purchase(plan)
+            }
+            feedbackAlertTitle = block.title
+            feedbackAlertMessage = block.message
+            isPresentingFeedbackAlert = true
+            return
+        }
+        await purchase(plan)
     }
 
     @MainActor

@@ -302,6 +302,7 @@ public enum LiveServicesManager {
 
     private static var preparedProductLease: ProductReadLease?
     private static var productSetup: (lease: ProductReadLease, id: UUID, task: Task<Void, Error>)?
+    private static var lastSubscriptionCheck: (lease: ProductReadLease, check: SubscriptionCheck)?
 
     fileprivate static func preparedProductToken() async throws -> String? {
         guard let lease = productReadLease, let token = try await Clerk.shared.auth.getToken(),
@@ -807,6 +808,7 @@ public enum LiveServicesManager {
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
+        lastSubscriptionCheck = nil
     }
 
     /// Syncs the authenticated Clerk user identity to RevenueCat, PostHog, local UserDefaults,
@@ -1112,14 +1114,101 @@ public enum LiveServicesManager {
             && Purchases.shared.appUserID == lease.subject
     }
 
+    static var usesRevenueCatTestStore: Bool {
+        #if DEBUG
+        Bundle.main.bundleIdentifier == "app.readerpod.ios.dev"
+            && (Bundle.main.object(forInfoDictionaryKey: "REVENUECAT_PUBLIC_API_KEY") as? String)?
+                .hasPrefix("test_") == true
+        #else
+        false
+        #endif
+    }
+
+    static func subscriptionOffering(from offerings: Offerings) -> Offering? {
+        #if DEBUG
+        if usesRevenueCatTestStore {
+            return offerings.offering(identifier: "readerpod_dev_test_store")
+        }
+        #endif
+        return offerings.current
+    }
+
+    static var hasUnresolvedStoreKitReceiptForCurrentAccount: Bool {
+        guard let lease = productReadLease,
+              let recorded = lastSubscriptionCheck,
+              recorded.lease == lease,
+              case .unresolvedReceipt = recorded.check else {
+            return false
+        }
+        return true
+    }
+
+    /// Single source of truth for why checkout stays paused after a fresh status refresh,
+    /// shared by every purchase surface so none of them can fall back to a silent dead button.
+    enum CheckoutBlock: Equatable, Sendable {
+        case signInRequired
+        case existingStoreKitSubscription
+        case unverified
+
+        var title: String {
+            switch self {
+            case .signInRequired: return "Sign In Required"
+            case .existingStoreKitSubscription: return "Existing Subscription Found"
+            case .unverified: return "Couldn’t Verify Subscription"
+            }
+        }
+
+        var message: String {
+            switch self {
+            case .signInRequired:
+                return "Sign in to your ReaderPod account before subscribing so your plan stays with your account."
+            case .existingStoreKitSubscription:
+                return "This Apple Account already has a ReaderPod subscription. Restore it to link it to this account instead of being charged again."
+            case .unverified:
+                return "We couldn’t confirm your current plan with the App Store, so checkout is paused to prevent double billing. Check your connection and try again."
+            }
+        }
+    }
+
+    static var currentCheckoutBlock: CheckoutBlock {
+        guard productReadLease != nil else { return .signInRequired }
+        return hasUnresolvedStoreKitReceiptForCurrentAccount ? .existingStoreKitSubscription : .unverified
+    }
+
+    static let offerCodeSignInRequiredMessage = "Sign in to your ReaderPod account before redeeming an offer code."
+
+    @discardableResult
+    private static func recordSubscriptionCheck(
+        _ check: SubscriptionCheck, for lease: ProductReadLease
+    ) -> SubscriptionCheck {
+        if productReadLease == lease {
+            lastSubscriptionCheck = (lease, check)
+        }
+        return check
+    }
+
     /// Only RevenueCat's server-verified current-store answer can authorize the signed-in account.
     /// The SDK's shorter `active` property deliberately includes purchases from *both* environments.
     static func subscriptionVerification(
-        from info: CustomerInfo, allowingFree: Bool
+        from info: CustomerInfo, allowingFree: Bool, testStore: Bool? = nil
     ) -> SubscriptionVerification? {
         guard info.entitlements.verification == .verified else { return nil }
-        let entitlements = info.entitlements.activeInCurrentEnvironment
-        let tier = ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: Set(entitlements.keys))
+        var entitlements = info.entitlements.activeInCurrentEnvironment
+        var tier = ReaderPodSubscriptionCatalog.resolveTier(activeEntitlementIDs: Set(entitlements.keys))
+        var entitlementID = tier.rawValue
+
+        #if DEBUG
+        if testStore ?? usesRevenueCatTestStore {
+            // Test Store has no Apple receipt; require RevenueCat's verified sandbox Test Store transactions instead.
+            // Ignore unrelated Test Store entitlements so `allowingFree` returns `.free` instead of trapping in `.unavailable`.
+            entitlements = info.entitlements.activeInAnyEnvironment.filter {
+                $0.value.store == .testStore && $0.value.isSandbox
+                    && ($0.key == "dev_pro" || $0.key == "dev_plus")
+            }
+            tier = entitlements["dev_pro"] != nil ? .pro : (entitlements["dev_plus"] != nil ? .plus : .free)
+            entitlementID = "dev_" + tier.rawValue
+        }
+        #endif
         guard tier.isPaid else {
             guard allowingFree, entitlements.isEmpty else { return nil }
             return SubscriptionVerification(tier: .free, checkedAt: info.requestDate)
@@ -1127,7 +1216,7 @@ public enum LiveServicesManager {
 
         // Pro products can unlock both "pro" and "plus". By preference use the entitlement for
         // the winning tier, never the period/date of the first unrelated dictionary entry.
-        guard let entitlement = entitlements[tier.rawValue] else { return nil }
+        guard let entitlement = entitlements[entitlementID] else { return nil }
         return SubscriptionVerification(
             tier: tier, checkedAt: info.requestDate, expiresAt: entitlement.expirationDate,
             willRenew: entitlement.willRenew, isIntroductoryTrial: entitlement.periodType == .trial
@@ -1145,12 +1234,18 @@ public enum LiveServicesManager {
     }
 
     static func checkSubscriptionStatus(for lease: ProductReadLease) async -> SubscriptionCheck {
-        guard hasSubscriptionIdentity(lease) else { return .unavailable }
+        guard hasSubscriptionIdentity(lease) else {
+            return recordSubscriptionCheck(.unavailable, for: lease)
+        }
         do {
             let info = try await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent)
             guard hasSubscriptionIdentity(lease),
-                  let result = subscriptionVerification(from: info, allowingFree: true) else { return .unavailable }
-            if result.tier.isPaid { return .verified(result) }
+                  let result = subscriptionVerification(from: info, allowingFree: true) else {
+                return recordSubscriptionCheck(.unavailable, for: lease)
+            }
+            if result.tier.isPaid || usesRevenueCatTestStore {
+                return recordSubscriptionCheck(.verified(result), for: lease)
+            }
 
             // Do not move a receipt from one ReaderPod account to another just to display a plan.
             // A known receipt without an RC entitlement is unresolved until the customer restores it.
@@ -1160,25 +1255,36 @@ public enum LiveServicesManager {
                     where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
                     && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID)
                     && transaction.revocationDate == nil:
-                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                        result, unresolvedStoreKitSubscription: true
+                    return recordSubscriptionCheck(
+                        AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                            result, unresolvedStoreKitSubscription: true
+                        ),
+                        for: lease
                     )
                 case .unverified(let transaction, _)
                     where matchesStoreEnvironment(transaction.environment, isSandbox: Purchases.shared.isSandbox)
                     && ReaderPodSubscriptionCatalog.allKnownProductIDs.contains(transaction.productID):
-                    return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                        result, unresolvedStoreKitSubscription: true
+                    return recordSubscriptionCheck(
+                        AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                            result, unresolvedStoreKitSubscription: true
+                        ),
+                        for: lease
                     )
                 default:
                     continue
                 }
             }
-            guard hasSubscriptionIdentity(lease) else { return .unavailable }
-            return AccountSubscriptionStatus<ProductReadLease>.confirmed(
-                result, unresolvedStoreKitSubscription: false
+            guard hasSubscriptionIdentity(lease) else {
+                return recordSubscriptionCheck(.unavailable, for: lease)
+            }
+            return recordSubscriptionCheck(
+                AccountSubscriptionStatus<ProductReadLease>.confirmed(
+                    result, unresolvedStoreKitSubscription: false
+                ),
+                for: lease
             )
         } catch {
-            return .unavailable
+            return recordSubscriptionCheck(.unavailable, for: lease)
         }
     }
 
@@ -1204,6 +1310,7 @@ public enum LiveServicesManager {
                   info.entitlements.activeInCurrentEnvironment.values.contains(where: {
                       $0.productIdentifier == transaction.productID
                   }) else { return nil }
+            recordSubscriptionCheck(.verified(verified), for: lease)
             ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
             return verified.tier
         }
@@ -1217,6 +1324,7 @@ public enum LiveServicesManager {
         productSetup?.task.cancel()
         productSetup = nil
         preparedProductLease = nil
+        lastSubscriptionCheck = nil
         configureIfNeeded()
         await freshInstallSignOutTask?.value
         if isClerkConfigured {
@@ -1462,6 +1570,7 @@ public enum LiveServicesManager {
             }
 
             if let verified = subscriptionVerification(from: result.customerInfo, allowingFree: false) {
+                recordSubscriptionCheck(.verified(verified), for: lease)
                 store.applySubscriptionCheck(.verified(verified), for: lease)
                 return .activated(verified.tier)
             }
@@ -2007,6 +2116,7 @@ public enum LiveServicesManager {
             let info = try await Purchases.shared.restorePurchases()
             guard hasSubscriptionIdentity(lease) else { throw CancellationError() }
             if let verified = subscriptionVerification(from: info, allowingFree: false) {
+                recordSubscriptionCheck(.verified(verified), for: lease)
                 ReaderPodAppStore.current?.applySubscriptionCheck(.verified(verified), for: lease)
                 return verified.tier
             }
