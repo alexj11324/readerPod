@@ -275,13 +275,27 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
             let titles = ["All Library", "Favorites", "Highlights", "Archive"]
             let rows = titles.map { app.buttons[$0].firstMatch }
             XCTAssertTrue(rows.allSatisfy { $0.exists })
-            XCTAssertLessThan(field.frame.maxY, rows[0].frame.minY)
+            if let firstRow = rows.first, let lastRow = rows.last {
+                XCTAssertFalse(field.frame.isEmpty, "Native search field must have non-empty bounds")
+                // iOS 18 / iOS 27+ place `.searchable(.navigationBarDrawer)` above the directory;
+                // iOS 26 `Tab(..., role: .search)` places the native search field in the bottom chrome.
+                let isAboveDirectory = field.frame.maxY <= firstRow.frame.minY + 1
+                let isBelowDirectory = field.frame.minY >= lastRow.frame.maxY - 1
+                XCTAssertTrue(
+                    isAboveDirectory || isBelowDirectory,
+                    "Native search field (\(field.frame)) must sit cleanly above or below directory rows (\(firstRow.frame.minY)...\(lastRow.frame.maxY))"
+                )
+            }
             for (above, below) in zip(rows, rows.dropFirst()) {
                 XCTAssertLessThanOrEqual(above.frame.maxY, below.frame.minY + 1)
                 XCTAssertEqual(above.frame.minX, below.frame.minX, accuracy: 1)
             }
             XCTAssertTrue(app.buttons["search.sources"].exists)
-            XCTAssertTrue(app.tabBars.buttons["Search"].exists)
+            XCTAssertTrue(
+                app.tabBars.firstMatch.exists
+                    && (app.tabBars.buttons["Search"].exists || app.tabBars.buttons["Queue"].exists),
+                "Native TabView bar must remain present on Search tab"
+            )
             snap("p05_native_search_directory")
         }
         field.tap()
