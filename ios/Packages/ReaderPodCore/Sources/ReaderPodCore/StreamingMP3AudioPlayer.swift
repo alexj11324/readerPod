@@ -29,20 +29,31 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
         switch self {
         case .retryable(let message), .unavailable(let message): return message
         case .admission(.tierRequired(.pro, _, _, _)):
-            return "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
+            return String(
+                localized: "This voice requires ReaderPod Pro. You can still listen with a Standard voice.",
+                bundle: .module,
+                comment: "Audio playback error when a Pro-only voice is requested"
+            )
         case .admission(let error): return error.userMessage
         }
     }
 
     public var compactMessage: String {
         switch self {
-        case .retryable: return "Couldn't play · Tap to retry"
-        case .unavailable: return "No compatible voice available"
-        case .admission(.tierRequired(.pro, _, _, _)): return "ReaderPod Pro required"
-        case .admission(.tierRequired): return "Voice plan required"
-        case .admission(.quotaExceeded(_, _, _, _, "DAILY_QUOTA_EXCEEDED", _)): return "Daily allowance reached"
-        case .admission(.quotaExceeded): return "Usage limit reached"
-        case .admission(.rateLimited): return "Audio temporarily limited"
+        case .retryable:
+            return String(localized: "Couldn't play · Tap to retry", bundle: .module, comment: "Compact audio playback retry prompt")
+        case .unavailable:
+            return String(localized: "No compatible voice available", bundle: .module, comment: "Compact audio playback error when no voice is available")
+        case .admission(.tierRequired(.pro, _, _, _)):
+            return String(localized: "ReaderPod Pro required", bundle: .module, comment: "Compact audio playback error when Pro is required")
+        case .admission(.tierRequired):
+            return String(localized: "Voice plan required", bundle: .module, comment: "Compact audio playback error when a paid voice plan is required")
+        case .admission(.quotaExceeded(_, _, _, _, "DAILY_QUOTA_EXCEEDED", _)):
+            return String(localized: "Daily allowance reached", bundle: .module, comment: "Compact audio playback error when daily quota is exhausted")
+        case .admission(.quotaExceeded):
+            return String(localized: "Usage limit reached", bundle: .module, comment: "Compact audio playback error when usage limit is exhausted")
+        case .admission(.rateLimited):
+            return String(localized: "Audio temporarily limited", bundle: .module, comment: "Compact audio playback error when rate limited")
         }
     }
 }

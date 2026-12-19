@@ -88,29 +88,30 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
         case .cancelled:
             return nil
         case .offline:
-            return "You're offline. Connect to the internet to refresh this feed."
+            return String(localized: "You're offline. Connect to the internet to refresh this feed.", bundle: .module, comment: "Feed refresh error when device is offline")
         case .timeout:
-            return "This feed took too long to respond. Tap Retry to try again."
+            return String(localized: "This feed took too long to respond. Tap Retry to try again.", bundle: .module, comment: "Feed refresh error on timeout")
         case .http401, .http403:
-            return "The publisher denied access to this feed (HTTP \(self == .http401 ? 401 : 403))."
+            let statusCode = self == .http401 ? 401 : 403
+            return String(localized: "The publisher denied access to this feed (HTTP \(statusCode)).", bundle: .module, comment: "Feed refresh error when publisher returns HTTP 401 or 403")
         case .http404:
-            return "This feed address wasn't found on the publisher's site (HTTP 404)."
+            return String(localized: "This feed address wasn't found on the publisher's site (HTTP 404).", bundle: .module, comment: "Feed refresh error when feed URL returns HTTP 404")
         case .http429:
-            return "This feed is temporarily rate-limited. Wait a moment and tap Retry."
+            return String(localized: "This feed is temporarily rate-limited. Wait a moment and tap Retry.", bundle: .module, comment: "Feed refresh error when feed is rate-limited")
         case .http5xx:
-            return "The publisher's server is temporarily unavailable. Try again shortly."
+            return String(localized: "The publisher's server is temporarily unavailable. Try again shortly.", bundle: .module, comment: "Feed refresh error on publisher 5xx server failure")
         case .httpOther:
-            return "The feed server returned an unexpected error. Try again later."
+            return String(localized: "The feed server returned an unexpected error. Try again later.", bundle: .module, comment: "Feed refresh error on unexpected HTTP status")
         case .parseFailed, .decodeFailed, .invalidMIME:
-            return "The feed returned malformed data and couldn't be parsed."
+            return String(localized: "The feed returned malformed data and couldn't be parsed.", bundle: .module, comment: "Feed refresh error when feed XML or JSON cannot be parsed")
         case .invalidURL, .unsafeURL:
-            return "This feed address isn't valid. Check the URL and try again."
+            return String(localized: "This feed address isn't valid. Check the URL and try again.", bundle: .module, comment: "Feed refresh error when feed URL is invalid")
         case .noFeedFound:
-            return "No readable RSS, Atom, or JSON feed was found at this site."
+            return String(localized: "No readable RSS, Atom, or JSON feed was found at this site.", bundle: .module, comment: "Feed discovery error when no feed is found")
         case .payloadTooLarge:
-            return "This feed response was too large to load."
+            return String(localized: "This feed response was too large to load.", bundle: .module, comment: "Feed refresh error when payload exceeds size limit")
         case .unknown:
-            return "Couldn't refresh this feed right now. Tap Retry to try again."
+            return String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.", bundle: .module, comment: "Generic feed refresh error")
         }
     }
 
@@ -118,25 +119,25 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
     public var imageUserFacingMessage: String {
         switch self {
         case .offline:
-            return "Image unavailable offline"
+            return String(localized: "Image unavailable offline", bundle: .module, comment: "Inline image placeholder caption when offline")
         case .timeout:
-            return "Image timed out"
+            return String(localized: "Image timed out", bundle: .module, comment: "Inline image placeholder caption on timeout")
         case .http401, .http403:
-            return "Image blocked by host"
+            return String(localized: "Image blocked by host", bundle: .module, comment: "Inline image placeholder caption on HTTP 401/403")
         case .http404:
-            return "Image no longer available"
+            return String(localized: "Image no longer available", bundle: .module, comment: "Inline image placeholder caption on HTTP 404")
         case .http429:
-            return "Image rate-limited"
+            return String(localized: "Image rate-limited", bundle: .module, comment: "Inline image placeholder caption on HTTP 429")
         case .http5xx:
-            return "Image host unavailable"
+            return String(localized: "Image host unavailable", bundle: .module, comment: "Inline image placeholder caption on HTTP 5xx")
         case .decodeFailed, .invalidMIME:
-            return "Couldn't display image"
+            return String(localized: "Couldn't display image", bundle: .module, comment: "Inline image placeholder caption when image cannot be decoded")
         case .invalidURL, .unsafeURL:
-            return "Invalid image address"
+            return String(localized: "Invalid image address", bundle: .module, comment: "Inline image placeholder caption for invalid URL")
         case .cancelled:
-            return "Image loading cancelled"
+            return String(localized: "Image loading cancelled", bundle: .module, comment: "Inline image placeholder caption when cancelled")
         case .httpOther, .parseFailed, .noFeedFound, .payloadTooLarge, .unknown:
-            return "Couldn't load image"
+            return String(localized: "Couldn't load image", bundle: .module, comment: "Generic inline image placeholder caption")
         }
     }
 }

@@ -11,19 +11,27 @@ public enum QuotaEffectiveTier: String, Codable, Equatable, Hashable, CaseIterab
 
     public var displayName: String {
         switch self {
-        case .free: return "Free"
-        case .trial: return "Trial"
-        case .plus: return "Plus"
-        case .pro: return "Pro"
+        case .free:
+            return String(localized: "Free", bundle: .module, comment: "Effective account tier name for the free plan")
+        case .trial:
+            return String(localized: "Trial", bundle: .module, comment: "Effective account tier name during complimentary trial")
+        case .plus:
+            return "Plus"
+        case .pro:
+            return "Pro"
         }
     }
 
     public var badgeLabel: String {
         switch self {
-        case .free: return "FREE"
-        case .trial: return "TRIAL"
-        case .plus: return "PLUS"
-        case .pro: return "PRO"
+        case .free:
+            return String(localized: "FREE", bundle: .module, comment: "Short uppercase badge label for the free plan")
+        case .trial:
+            return String(localized: "TRIAL", bundle: .module, comment: "Short uppercase badge label during complimentary trial")
+        case .plus:
+            return "PLUS"
+        case .pro:
+            return "PRO"
         }
     }
 
@@ -518,22 +526,22 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         case .tierRequired(let requiredTier, _, _, _):
             switch requiredTier {
             case .pro:
-                return "ReaderPod Pro Required"
+                return String(localized: "ReaderPod Pro Required", bundle: .module, comment: "Alert title when a feature requires ReaderPod Pro")
             case .plus:
-                return "ReaderPod Plus Required"
+                return String(localized: "ReaderPod Plus Required", bundle: .module, comment: "Alert title when a feature requires ReaderPod Plus")
             case .free:
-                return "Upgrade Required"
+                return String(localized: "Upgrade Required", bundle: .module, comment: "Generic alert title when an upgrade is required")
             }
         case .quotaExceeded:
-            return "Usage Limit Reached"
+            return String(localized: "Usage Limit Reached", bundle: .module, comment: "Alert title when quota allowance is reached")
         case .rateLimited:
-            return "Too Many Requests"
+            return String(localized: "Too Many Requests", bundle: .module, comment: "Alert title when requests are temporarily rate limited")
         }
     }
 
     public var primaryActionTitle: String? {
         guard let tier = upgradeTier, tier.isPaid else { return nil }
-        return "Upgrade to \(tier.displayName)"
+        return String(localized: "Upgrade to \(tier.displayName)", bundle: .module, comment: "Primary button title prompting upgrade to a paid tier")
     }
 
     /// Formats a calm, human-friendly message suitable for native iOS alerts/banners.
@@ -542,20 +550,39 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         locale: Locale = .current,
         timeZone: TimeZone = .current
     ) -> String {
+        // Align CLDR plural evaluation with the .lproj chosen by Bundle.module so bilingual
+        // environments (e.g. English app bundle on a zh-Hans/ja/ko region locale) never fall back
+        // to the `other` plural branch for `1` ("1 seconds").
+        let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         switch self {
         case .tierRequired(let requiredTier, _, let code, _):
             if code == "FRONTIER_TTS_REQUIRES_PRO" {
-                return "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or keep listening with unlimited standard voices."
+                return String(
+                    localized: "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or keep listening with unlimited standard voices.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when a frontier AI voice requires ReaderPod Pro"
+                )
             }
             switch requiredTier {
             case .pro:
-                return "This feature requires ReaderPod Pro. Upgrade to Pro to continue."
+                return String(
+                    localized: "This feature requires ReaderPod Pro. Upgrade to Pro to continue.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when a feature requires ReaderPod Pro"
+                )
             case .plus, .free:
-                return "This feature requires ReaderPod Plus or Pro. Upgrade to continue."
+                return String(
+                    localized: "This feature requires ReaderPod Plus or Pro. Upgrade to continue.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when a feature requires ReaderPod Plus or Pro"
+                )
             }
 
         case .quotaExceeded(_, _, let resetAt, let retryAfterSeconds, let code, _):
-            let limit = code == "DAILY_QUOTA_EXCEEDED" ? "your daily allowance" : "your current usage limit"
+            let isDailyQuota = code == "DAILY_QUOTA_EXCEEDED"
             if let resetAt {
                 let style = Date.FormatStyle(
                     date: .abbreviated,
@@ -564,24 +591,77 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                     timeZone: timeZone
                 )
                 let formattedReset = resetAt.formatted(style)
-                return "You've reached \(limit). Your allowance resets \(formattedReset). Unlimited standard voices remain available."
+                if isDailyQuota {
+                    return String(
+                        localized: "You've reached your daily allowance. Your allowance resets \(formattedReset). Unlimited standard voices remain available.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Error message when daily allowance is reached with an exact reset time"
+                    )
+                }
+                return String(
+                    localized: "You've reached your current usage limit. Your allowance resets \(formattedReset). Unlimited standard voices remain available.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when usage limit is reached with an exact reset time"
+                )
             }
             if let seconds = retryAfterSeconds, seconds > 0 {
-                let window = Self.formatCalmDuration(seconds: seconds)
-                return "You've reached \(limit). Your allowance resets in \(window). Unlimited standard voices remain available."
+                let window = Self.formatCalmDuration(seconds: seconds, locale: bundleLocale)
+                if isDailyQuota {
+                    return String(
+                        localized: "You've reached your daily allowance. Your allowance resets in \(window). Unlimited standard voices remain available.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Error message when daily allowance is reached with a relative reset duration"
+                    )
+                }
+                return String(
+                    localized: "You've reached your current usage limit. Your allowance resets in \(window). Unlimited standard voices remain available.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when usage limit is reached with a relative reset duration"
+                )
             }
-            return "You've reached \(limit). Please check back once your allowance resets. Unlimited standard voices remain available."
+            if isDailyQuota {
+                return String(
+                    localized: "You've reached your daily allowance. Please check back once your allowance resets. Unlimited standard voices remain available.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when daily allowance is reached without a known reset time"
+                )
+            }
+            return String(
+                localized: "You've reached your current usage limit. Please check back once your allowance resets. Unlimited standard voices remain available.",
+                bundle: .module,
+                locale: bundleLocale,
+                comment: "Error message when usage limit is reached without a known reset time"
+            )
 
         case .rateLimited(let retryAfterSeconds, _, _):
             if let seconds = retryAfterSeconds, seconds > 0 {
                 if seconds <= 120 {
-                    let unit = seconds == 1 ? "second" : "seconds"
-                    return "You're making requests a little too quickly. Please try again in \(seconds) \(unit)."
+                    return String(
+                        localized: "You're making requests a little too quickly. Please try again in \(seconds) seconds.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Rate limit message with exact retry delay in seconds"
+                    )
                 }
-                let window = Self.formatCalmDuration(seconds: seconds)
-                return "You're making requests a little too quickly. Please try again in \(window)."
+                let window = Self.formatCalmDuration(seconds: seconds, locale: bundleLocale)
+                return String(
+                    localized: "You're making requests a little too quickly. Please try again in \(window).",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Rate limit message with human-readable retry duration"
+                )
             }
-            return "You're making requests a little too quickly. Please wait a moment and try again."
+            return String(
+                localized: "You're making requests a little too quickly. Please wait a moment and try again.",
+                bundle: .module,
+                locale: bundleLocale,
+                comment: "Rate limit message without an explicit retry delay"
+            )
         }
     }
 
@@ -903,24 +983,20 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         return trimmed
     }
 
-    private static func formatCalmDuration(seconds: Int) -> String {
+    private static func formatCalmDuration(seconds: Int, locale: Locale = .current) -> String {
         if seconds < 60 {
-            let unit = seconds == 1 ? "second" : "seconds"
-            return "\(seconds) \(unit)"
+            return String(localized: "\(seconds) seconds", bundle: .module, locale: locale, comment: "Duration in seconds")
         }
         if seconds < 3_600 {
             let minutes = max(1, Int(ceil(Double(seconds) / 60.0)))
-            let unit = minutes == 1 ? "minute" : "minutes"
-            return "\(minutes) \(unit)"
+            return String(localized: "\(minutes) minutes", bundle: .module, locale: locale, comment: "Duration in minutes")
         }
         if seconds < 86_400 {
             let hours = max(1, Int(ceil(Double(seconds) / 3_600.0)))
-            let unit = hours == 1 ? "hour" : "hours"
-            return "about \(hours) \(unit)"
+            return String(localized: "about \(hours) hours", bundle: .module, locale: locale, comment: "Approximate duration in hours")
         }
         let days = max(1, Int(ceil(Double(seconds) / 86_400.0)))
-        let unit = days == 1 ? "day" : "days"
-        return "about \(days) \(unit)"
+        return String(localized: "about \(days) days", bundle: .module, locale: locale, comment: "Approximate duration in days")
     }
 }
 
@@ -938,21 +1014,21 @@ public enum QuotaStatusFetchError: Error, Equatable, Sendable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .unauthenticated:
-            return "Sign in to view your account usage status."
+            return String(localized: "Sign in to view your account usage status.", bundle: .module, comment: "Quota status error when signed out")
         case .invalidEndpoint:
-            return "Usage status service is not configured."
+            return String(localized: "Usage status service is not configured.", bundle: .module, comment: "Quota status error when endpoint is missing")
         case .invalidHTTPResponse:
-            return "Unable to check your usage status right now."
+            return String(localized: "Unable to check your usage status right now.", bundle: .module, comment: "Quota status error on invalid HTTP response")
         case .endpointUnavailable:
-            return "Usage status is temporarily unavailable."
+            return String(localized: "Usage status is temporarily unavailable.", bundle: .module, comment: "Quota status error when endpoint is unavailable")
         case .unauthorized:
-            return "Please sign in again to view your usage status."
+            return String(localized: "Please sign in again to view your usage status.", bundle: .module, comment: "Quota status error when authentication expired")
         case .quota(let quotaError):
             return quotaError.userMessage
         case .serviceUnavailable:
-            return "Usage status is temporarily unavailable. Please try again later."
+            return String(localized: "Usage status is temporarily unavailable. Please try again later.", bundle: .module, comment: "Quota status error when server is temporarily unavailable")
         case .decodingFailed:
-            return "Unable to read your usage status right now."
+            return String(localized: "Unable to read your usage status right now.", bundle: .module, comment: "Quota status error when response decoding fails")
         }
     }
 }

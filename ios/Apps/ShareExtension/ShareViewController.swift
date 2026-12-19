@@ -15,9 +15,9 @@ public enum ShareQueueError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .appGroupUnavailable:
-            return "Shared offline storage is unavailable. Tap Read Now & Save to open in ReaderPod."
+            return String(localized: "Shared offline storage is unavailable. Tap Read Now & Save to open in ReaderPod.", comment: "Share Extension error when App Group container cannot be opened")
         case .invalidURL:
-            return "No valid web link was found to save."
+            return String(localized: "No valid web link was found to save.", comment: "Share Extension error when shared payload lacks a valid HTTP(S) URL")
         }
     }
 }
@@ -101,7 +101,7 @@ public final class ShareViewController: UIViewController {
             let payload = await self.extractSharedPayload()
             guard let url = payload.url else {
                 self.model.state = .noLink
-                self.announceVoiceOver("No web link found in this share.")
+                self.announceVoiceOver(String(localized: "No web link found in this share.", comment: "VoiceOver announcement when no URL was found in the shared item"))
                 return
             }
             self.model.sharedURL = url.absoluteString
@@ -137,9 +137,9 @@ public final class ShareViewController: UIViewController {
                 model.state = .saved
                 let announcement: String
                 if result.alreadyExists {
-                    announcement = "Already in ReaderPod."
+                    announcement = String(localized: "Already in ReaderPod.", comment: "VoiceOver announcement when shared URL is already in library")
                 } else {
-                    announcement = "Saved to ReaderPod."
+                    announcement = String(localized: "Saved to ReaderPod.", comment: "VoiceOver announcement when shared URL was saved")
                 }
                 announceVoiceOver(announcement)
             }
@@ -147,17 +147,17 @@ public final class ShareViewController: UIViewController {
             Self.logger.info("App Group unavailable; prompting explicit Read Now & Save handoff")
             if isInitialSave {
                 model.state = .needsAppHandoff
-                announceVoiceOver("Not saved yet. Tap Read Now and Save to open in ReaderPod.")
+                announceVoiceOver(String(localized: "Not saved yet. Tap Read Now and Save to open in ReaderPod.", comment: "VoiceOver announcement when Share Extension needs app handoff to save"))
             } else {
-                model.statusFeedback = "Couldn't save changes offline — tap Read Now to sync."
+                model.statusFeedback = String(localized: "Couldn't save changes offline — tap Read Now to sync.", comment: "Status banner when metadata update failed because App Group is unavailable")
             }
         } catch {
             Self.logger.error("Share enqueue failed: \(error.localizedDescription, privacy: .public)")
             if isInitialSave {
-                model.state = .failed("Unable to save offline right now. You can retry or tap Read Now & Save.")
-                announceVoiceOver("Couldn't save offline. Retry or tap Read Now and Save.")
+                model.state = .failed(String(localized: "Unable to save offline right now. You can retry or tap Read Now & Save.", comment: "Error detail when saving to offline queue failed"))
+                announceVoiceOver(String(localized: "Couldn't save offline. Retry or tap Read Now and Save.", comment: "VoiceOver announcement when offline save failed"))
             } else {
-                model.statusFeedback = "Couldn't save changes — tap Read Now to sync."
+                model.statusFeedback = String(localized: "Couldn't save changes — tap Read Now to sync.", comment: "Status banner when updating saved item metadata failed")
             }
         }
     }
@@ -181,12 +181,15 @@ public final class ShareViewController: UIViewController {
                 try await Task.detached(priority: .userInitiated) {
                     try Self.deletePendingImport(idempotencyKey: key, appGroupIdentifier: appGroupID)
                 }.value
-                self?.announceVoiceOver(self?.model.alreadyInLibrary == true ? "Update canceled." : "Removed from queue.")
+                let announcement = self?.model.alreadyInLibrary == true
+                    ? String(localized: "Update canceled.", comment: "VoiceOver announcement when pending update is canceled")
+                    : String(localized: "Removed from queue.", comment: "VoiceOver announcement when saved item is removed from queue")
+                self?.announceVoiceOver(announcement)
                 self?.extensionContext?.completeRequest(returningItems: nil)
             } catch {
                 Self.logger.error("Share delete failed: \(error.localizedDescription, privacy: .public)")
-                self?.model.statusFeedback = "Couldn't remove from queue. Try again."
-                self?.announceVoiceOver("Couldn't remove from queue.")
+                self?.model.statusFeedback = String(localized: "Couldn't remove from queue. Try again.", comment: "Status feedback when deleting queued item fails")
+                self?.announceVoiceOver(String(localized: "Couldn't remove from queue.", comment: "VoiceOver announcement when deleting queued item fails"))
             }
         }
     }
@@ -241,8 +244,8 @@ public final class ShareViewController: UIViewController {
                     return
                 }
             }
-            self.model.openError = "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library."
-            self.announceVoiceOver("Couldn't open ReaderPod automatically.")
+            self.model.openError = String(localized: "Couldn't open ReaderPod automatically. Switch to ReaderPod to view your library.", comment: "Alert body when Share Extension cannot launch the host app")
+            self.announceVoiceOver(String(localized: "Couldn't open ReaderPod automatically.", comment: "VoiceOver announcement when Share Extension cannot launch the host app"))
         }
     }
 
@@ -608,7 +611,7 @@ private struct InstantShareSheetView: View {
                         if model.state == .saved {
                             actionCircle(
                                 icon: isConfirmingDelete ? "checkmark" : "trash",
-                                label: isConfirmingDelete ? "Confirm" : (model.alreadyInLibrary ? "Cancel Update" : "Remove"),
+                                label: removeActionLabel,
                                 active: isConfirmingDelete,
                                 destructive: true
                             ) {
@@ -618,8 +621,8 @@ private struct InstantShareSheetView: View {
                                 } else {
                                     isConfirmingDelete = true
                                     model.statusFeedback = model.alreadyInLibrary
-                                        ? "Tap Confirm to cancel update"
-                                        : "Tap Confirm to remove"
+                                        ? String(localized: "Tap Confirm to cancel update", comment: "Prompt confirming cancellation of pending library update")
+                                        : String(localized: "Tap Confirm to remove", comment: "Prompt confirming removal of newly saved item")
                                 }
                             }
                         }
@@ -649,9 +652,13 @@ private struct InstantShareSheetView: View {
                         ) {
                             isConfirmingDelete = false
                             model.isFavorite.toggle()
-                            model.statusFeedback = model.isFavorite
-                                ? (model.state == .saved ? "Added to Favorites" : "Will favorite on Read Now")
-                                : "Removed from Favorites"
+                            if model.isFavorite {
+                                model.statusFeedback = model.state == .saved
+                                    ? String(localized: "Added to Favorites", comment: "Status feedback after favoriting a saved item")
+                                    : String(localized: "Will favorite on Read Now", comment: "Status feedback when favorite will apply on Read Now")
+                            } else {
+                                model.statusFeedback = String(localized: "Removed from Favorites", comment: "Status feedback after unfavoriting an item")
+                            }
                             onUpdateMetadata()
                         }
 
@@ -663,8 +670,8 @@ private struct InstantShareSheetView: View {
                             isConfirmingDelete = false
                             model.isArchived.toggle()
                             model.statusFeedback = model.isArchived
-                                ? "Will save to Archive"
-                                : "Will save to Queue"
+                                ? String(localized: "Will save to Archive", comment: "Status feedback when item is routed to Archive")
+                                : String(localized: "Will save to Queue", comment: "Status feedback when item is routed to Queue")
                             onUpdateMetadata()
                         }
                     }
@@ -683,9 +690,10 @@ private struct InstantShareSheetView: View {
                     selectedTags: $model.tags,
                     suggestedTags: model.libraryTags,
                     onCommit: {
+                        let bundleLocale = Locale(identifier: Bundle.main.preferredLocalizations.first ?? "en")
                         model.statusFeedback = model.tags.isEmpty
                             ? nil
-                            : (model.tags.count == 1 ? "1 tag selected" : "\(model.tags.count) tags selected")
+                            : String(localized: "\(model.tags.count) tags selected", locale: bundleLocale, comment: "Status feedback reporting how many tags are selected")
                         onUpdateMetadata()
                     }
                 )
@@ -695,9 +703,13 @@ private struct InstantShareSheetView: View {
                 ShareNoteEditorSheet(
                     note: $model.note,
                     onCommit: {
-                        model.statusFeedback = model.note.isEmpty
-                            ? "Note cleared"
-                            : (model.state == .saved ? "Note saved" : "Will save note on Read Now")
+                        if model.note.isEmpty {
+                            model.statusFeedback = String(localized: "Note cleared", comment: "Status feedback when a note is cleared")
+                        } else {
+                            model.statusFeedback = model.state == .saved
+                                ? String(localized: "Note saved", comment: "Status feedback when a note is saved")
+                                : String(localized: "Will save note on Read Now", comment: "Status feedback when note will be saved on Read Now")
+                        }
                         onUpdateMetadata()
                     }
                 )
@@ -758,13 +770,15 @@ private struct InstantShareSheetView: View {
                     .foregroundStyle(.primary)
             }
         case .saved:
-            Text(
-                model.alreadyInLibrary
-                    ? "Already in ReaderPod"
-                    : "Saved to ReaderPod"
-            )
-                .font(.title3.weight(.bold))
-                .foregroundStyle(.primary)
+            Group {
+                if model.alreadyInLibrary {
+                    Text("Already in ReaderPod")
+                } else {
+                    Text("Saved to ReaderPod")
+                }
+            }
+            .font(.title3.weight(.bold))
+            .foregroundStyle(.primary)
         case .needsAppHandoff:
             Text("Not Saved Yet")
                 .font(.title3.weight(.bold))
@@ -803,7 +817,7 @@ private struct InstantShareSheetView: View {
                         if model.isFavorite {
                             Button {
                                 model.isFavorite = false
-                                model.statusFeedback = "Removed from Favorites"
+                                model.statusFeedback = String(localized: "Removed from Favorites", comment: "Status feedback after unfavoriting an item")
                                 onUpdateMetadata()
                             } label: {
                                 HStack(spacing: 4) {
@@ -824,7 +838,7 @@ private struct InstantShareSheetView: View {
                         if model.isArchived {
                             Button {
                                 model.isArchived = false
-                                model.statusFeedback = "Will save to Queue"
+                                model.statusFeedback = String(localized: "Will save to Queue", comment: "Status feedback when item is routed to Queue")
                                 onUpdateMetadata()
                             } label: {
                                 HStack(spacing: 4) {
@@ -845,11 +859,11 @@ private struct InstantShareSheetView: View {
                         ForEach(model.tags, id: \.self) { tag in
                             Button {
                                 model.tags.removeAll { $0 == tag }
-                                model.statusFeedback = "Removed #\(tag)"
+                                model.statusFeedback = String(localized: "Removed #\(tag)", comment: "Status feedback when a tag chip is removed")
                                 onUpdateMetadata()
                             } label: {
                                 HStack(spacing: 4) {
-                                    Text("#\(tag)")
+                                    Text(verbatim: "#\(tag)")
                                         .font(.caption.weight(.medium))
                                     Image(systemName: "xmark")
                                         .font(.system(size: 9, weight: .bold))
@@ -894,32 +908,45 @@ private struct InstantShareSheetView: View {
         }()
     }
 
+    private var removeActionLabel: LocalizedStringKey {
+        if isConfirmingDelete {
+            return "Confirm"
+        }
+        if model.alreadyInLibrary {
+            return "Cancel Update"
+        }
+        return "Remove"
+    }
+
     private var primaryButtonTitle: String {
         switch model.state {
-        case .noLink: return "Dismiss"
-        case .needsAppHandoff, .failed: return "Read Now & Save"
-        default: return "Read Now"
+        case .noLink:
+            return String(localized: "Dismiss", comment: "Primary button to dismiss Share Extension when no link was found")
+        case .needsAppHandoff, .failed:
+            return String(localized: "Read Now & Save", comment: "Primary button to open ReaderPod and save the shared link")
+        default:
+            return String(localized: "Read Now", comment: "Primary button to open the newly saved article in ReaderPod")
         }
     }
 
     private var dismissHint: String {
         switch model.state {
         case .saving:
-            return "Saving…"
+            return String(localized: "Saving…", comment: "Dismiss hint while share save is in progress")
         case .needsAppHandoff:
-            return "Dismissing won't save — tap Read Now & Save to open in ReaderPod"
+            return String(localized: "Dismissing won't save — tap Read Now & Save to open in ReaderPod", comment: "Dismiss hint when saving requires opening the host app")
         case .noLink:
-            return "Tap anywhere to close"
+            return String(localized: "Tap anywhere to close", comment: "Dismiss hint when no web link was found")
         case .failed:
-            return "Tap Read Now & Save to open directly in ReaderPod"
+            return String(localized: "Tap Read Now & Save to open directly in ReaderPod", comment: "Dismiss hint when offline save failed")
         case .saved:
-            return "Tap anywhere to dismiss"
+            return String(localized: "Tap anywhere to dismiss", comment: "Dismiss hint after item is saved")
         }
     }
 
     private func actionCircle(
         icon: String,
-        label: String,
+        label: LocalizedStringKey,
         active: Bool,
         destructive: Bool = false,
         action: @escaping () -> Void
@@ -1034,9 +1061,15 @@ private struct ShareTagPickerSheet: View {
                         }
 
                         if !allVisibleTags.isEmpty {
-                            Text(normalizedQuery.isEmpty ? "All Tags" : "Matching Tags")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.secondary)
+                            Group {
+                                if normalizedQuery.isEmpty {
+                                    Text("All Tags")
+                                } else {
+                                    Text("Matching Tags")
+                                }
+                            }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.secondary)
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 92), spacing: 8)], alignment: .leading, spacing: 8) {
                                 ForEach(allVisibleTags, id: \.self) { tag in
@@ -1053,7 +1086,7 @@ private struct ShareTagPickerSheet: View {
                                                 Image(systemName: "checkmark")
                                                     .font(.system(size: 11, weight: .bold))
                                             }
-                                            Text(tag)
+                                            Text(verbatim: tag)
                                                 .font(.subheadline.weight(.medium))
                                                 .lineLimit(1)
                                         }

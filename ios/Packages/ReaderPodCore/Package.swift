@@ -3,6 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "ReaderPodCore",
+    defaultLocalization: "en",
     platforms: [
         .iOS(.v18),
         .macOS(.v15)
@@ -21,6 +22,9 @@ let package = Package(
             dependencies: [
                 .product(name: "GRDB", package: "GRDB.swift"),
                 .product(name: "Markdown", package: "swift-markdown")
+            ],
+            resources: [
+                .process("Resources")
             ]
         ),
         .target(

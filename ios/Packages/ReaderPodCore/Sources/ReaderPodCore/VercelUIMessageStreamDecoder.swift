@@ -90,7 +90,10 @@ public struct VercelUIMessageStreamDecoder: Sendable {
             guard let entries = object["data"]?.arrayValue else { return nil }
             return .dataFollowUps(entries.compactMap(\.stringValue))
         case "error":
-            return .error(object["errorText"]?.stringValue ?? "Unknown stream error")
+            return .error(
+                object["errorText"]?.stringValue
+                    ?? String(localized: "Unknown stream error", bundle: .module, comment: "Fallback error message for AI response streaming")
+            )
         case "finish":
             return .finish(finishReason: object["finishReason"]?.stringValue)
         case "abort":

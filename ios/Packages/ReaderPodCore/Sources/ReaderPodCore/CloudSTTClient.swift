@@ -233,7 +233,7 @@ public enum CloudSTTClient {
         var streamedSegments: [CloudSTTSegment] = []
         var doneResult: CloudSTTResult? = nil
         var lastStage = "transcribing"
-        var lastMessage = "Transcribing audio…"
+        var lastMessage = String(localized: "Transcribing audio…", bundle: .module, comment: "Live progress message while transcribing audio")
         let decoder = JSONDecoder()
 
         func processEvent(_ event: SSEEvent) async -> CloudSTTError? {
@@ -388,7 +388,7 @@ public enum CloudSTTClient {
         }
 
         guard let decoded = try? JSONDecoder().decode(DoneOrJSONResponseDTO.self, from: buffer) else {
-            return .failure(.serverError(statusCode, "Invalid transcription JSON response."))
+            return .failure(.serverError(statusCode, String(localized: "Invalid transcription JSON response.", bundle: .module, comment: "Error message when transcription response JSON is invalid")))
         }
 
         let cleanedSegments = (decoded.segments ?? []).filter { !$0.text.isEmpty }
