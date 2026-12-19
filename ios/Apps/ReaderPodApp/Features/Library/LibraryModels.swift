@@ -313,10 +313,13 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
         return effectivePublisherDisplayName
     }
 
+    var readingLengthSortKey: Int { estimatedMinutes > 0 ? estimatedMinutes : .max }
+
     /// True when reading-time metadata should be displayed in list rows and accessibility labels.
     /// Hidden on paywalled handoff items holding fewer than 3 authentic prose blocks so `"1 min"`
     /// never misrepresents a full magazine or newspaper piece.
     public var shouldDisplayReadingTime: Bool {
+        guard estimatedMinutes > 0 else { return false }
         guard accessState == .paywallPreview else { return true }
         let proseBlocks = blocks.filter {
             $0.blockType != "image"
@@ -349,7 +352,7 @@ public struct LibraryItemViewModel: Identifiable, Equatable, Hashable, Sendable 
             progressRatio: progressRatio,
             savedVia: savedVia.rawValue,
             importStatus: importStatus,
-            wordCount: max(1, estimatedMinutes * 220),
+            wordCount: max(0, estimatedMinutes * 220),
             contentVersion: max(1, contentVersion),
             bodyCompleteness: bodyCompleteness.rawValue,
             publishedAt: publishedAt,

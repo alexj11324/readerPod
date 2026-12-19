@@ -352,7 +352,7 @@ public enum LiveWebArticleExtractor {
                     summary: "",
                     heroImageURL: nil,
                     blocks: [],
-                    estimatedReadingMinutes: 1,
+                    estimatedReadingMinutes: 0,
                     audioStreamURL: nil,
                     isPodcast: false,
                     discoveredFeedURL: nil,
@@ -739,7 +739,10 @@ public enum LiveWebArticleExtractor {
                 .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .flatMap { $0.isEmpty ? nil : URL(string: $0) }
             let publishedAt = parseEdgeISO8601Date(decoded.published_at)
-            let readingMinutes = max(1, decoded.estimated_reading_minutes ?? max(1, Int(ceil(Double(totalWordCount(in: blocks)) / 225.0))))
+            let fullBody = !isPaywallHandoff && !isFetchFailed && !isPartialExtraction
+            let bodyMinutes = fullBody ? Int(ceil(Double(totalWordCount(in: blocks)) / 225)) : 0
+            let reportedMinutes = decoded.estimated_reading_minutes ?? 0
+            let readingMinutes = reportedMinutes > 0 ? reportedMinutes : bodyMinutes
 
             var seenSuggestedTags = Set<String>()
             let suggestedTags = (decoded.suggested_tags ?? [])
@@ -1221,7 +1224,7 @@ public enum LiveWebArticleExtractor {
                 summary: summary,
                 heroImageURL: heroURL,
                 blocks: blocks,
-                estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 80)) / 225.0))),
+                estimatedReadingMinutes: Int(ceil(Double(wordCount) / 225.0)),
                 audioStreamURL: nil,
                 isPodcast: false,
                 authorAvatarURL: authorAvatarURL,
@@ -1317,7 +1320,7 @@ public enum LiveWebArticleExtractor {
             summary: paragraphs.first ?? cleanTitle,
             heroImageURL: heroURL,
             blocks: blocks,
-            estimatedReadingMinutes: max(1, Int(ceil(Double(max(wordCount, 50)) / 225.0))),
+            estimatedReadingMinutes: Int(ceil(Double(wordCount) / 225.0)),
             audioStreamURL: nil,
             isPodcast: false,
             authorAvatarURL: authorAvatarURL,
@@ -1796,9 +1799,9 @@ public enum LiveWebArticleExtractor {
 
             let durationMinutes: Int = {
                 if let ms = targetEpisode?.trackTimeMillis, ms > 0 {
-                    return max(1, ms / 60_000)
+                    return Int(ceil(Double(ms) / 60_000))
                 }
-                return 25
+                return 0
             }()
             let audioURL = targetEpisode?.episodeUrl.flatMap(URL.init(string:))
             let artworkURL = (targetEpisode?.artworkUrl600 ?? show?.artworkUrl600).flatMap(URL.init(string:))
@@ -2244,8 +2247,7 @@ public enum LiveWebArticleExtractor {
             if lengthSeconds > 0 {
                 return max(1, Int(ceil(Double(lengthSeconds) / 60.0)))
             }
-            let wc = totalWordCount(in: blocks)
-            return max(1, Int(ceil(Double(wc) / 225.0)))
+            return 0
         }()
         let cleanShortDescription: String? = {
             let firstLine = shortDescription
@@ -2543,7 +2545,7 @@ public enum LiveWebArticleExtractor {
             summary: summary,
             heroImageURL: nil,
             blocks: [block],
-            estimatedReadingMinutes: 15,
+            estimatedReadingMinutes: 0,
             audioStreamURL: url,
             isPodcast: true
         )
@@ -2615,7 +2617,7 @@ public enum LiveWebArticleExtractor {
 
         let blocks = buildContentBlocks(from: rawBlocks)
         let wordCount = totalWordCount(in: blocks)
-        let minutes = max(1, Int(ceil(Double(wordCount) / 225.0)))
+        let minutes = Int(ceil(Double(wordCount) / 225.0))
         let summary = firstParagraphSummary(in: blocks) ?? episodeTitle
 
         return ExtractedWebArticle(
@@ -2624,7 +2626,7 @@ public enum LiveWebArticleExtractor {
             summary: summary,
             heroImageURL: heroImageURL,
             blocks: blocks,
-            estimatedReadingMinutes: delegate.enclosureURL != nil ? max(10, minutes) : minutes,
+            estimatedReadingMinutes: delegate.enclosureURL == nil && delegate.episodeContent != nil ? minutes : 0,
             audioStreamURL: delegate.enclosureURL,
             isPodcast: delegate.enclosureURL != nil
         )
@@ -2814,7 +2816,8 @@ public enum LiveWebArticleExtractor {
             rawBlocks.append(item)
         }
 
-        if rawBlocks.filter({ $0.type != "image" && $0.type != "cover" }).isEmpty {
+        let hasExtractedText = rawBlocks.contains { $0.type != "image" && $0.type != "cover" && !$0.text.isEmpty }
+        if !hasExtractedText {
             if let metaDescription, !metaDescription.isEmpty {
                 rawBlocks.append(("paragraph", nil, metaDescription, nil))
             } else {
@@ -2824,7 +2827,7 @@ public enum LiveWebArticleExtractor {
 
         let blocks = buildContentBlocks(from: rawBlocks)
         let wordCount = totalWordCount(in: blocks)
-        let estimatedMinutes = max(1, Int(ceil(Double(wordCount) / 225.0)))
+        let estimatedMinutes = hasExtractedText ? Int(ceil(Double(wordCount) / 225)) : 0
         let summary = firstParagraphSummary(in: blocks) ?? metaDescription ?? resolvedTitle
 
         return ExtractedWebArticle(

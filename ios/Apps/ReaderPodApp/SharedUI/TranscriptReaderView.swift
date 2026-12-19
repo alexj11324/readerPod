@@ -530,9 +530,11 @@ public struct TranscriptReaderView: View {
 
             HStack(spacing: 8) {
                 Text(liveItem.authorsDisplay)
-                Text(verbatim: "·")
-                    .accessibilityHidden(true)
-                Text("\(liveItem.estimatedMinutes) min")
+                if liveItem.shouldDisplayReadingTime {
+                    Text(verbatim: "·")
+                        .accessibilityHidden(true)
+                    Text("\(liveItem.estimatedMinutes) min")
+                }
             }
             .font(.subheadline)
             .foregroundStyle(.secondary)

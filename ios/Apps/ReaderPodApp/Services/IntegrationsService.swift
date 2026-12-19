@@ -317,7 +317,7 @@ public struct GmailNewsletterDTO: Decodable, Identifiable, Sendable, Equatable {
         blocks: [ContentBlock]? = nil,
         heroImageURL: String? = nil,
         wordCount: Int = 0,
-        estimatedReadMinutes: Int = 1,
+        estimatedReadMinutes: Int = 0,
         source: String = "gmail",
         url: String? = nil
     ) {
@@ -334,7 +334,7 @@ public struct GmailNewsletterDTO: Decodable, Identifiable, Sendable, Equatable {
         self.blocks = blocks
         self.heroImageURL = heroImageURL
         self.wordCount = wordCount
-        self.estimatedReadMinutes = max(1, estimatedReadMinutes)
+        self.estimatedReadMinutes = max(0, estimatedReadMinutes)
         self.source = source
         self.url = url
     }
@@ -401,8 +401,8 @@ public struct GmailNewsletterDTO: Decodable, Identifiable, Sendable, Equatable {
         let decodedWords = (try? container.decodeIfPresent(Int.self, forKey: .wordCount)) ?? fallbackWords
         self.wordCount = max(0, decodedWords)
         let decodedMinutes = (try? container.decodeIfPresent(Int.self, forKey: .estimatedReadMinutes))
-            ?? max(1, Int((Double(max(1, decodedWords)) / 220.0).rounded()))
-        self.estimatedReadMinutes = max(1, decodedMinutes)
+            ?? Int(ceil(Double(max(0, decodedWords)) / 220))
+        self.estimatedReadMinutes = max(0, decodedMinutes)
         self.source = (try? container.decodeIfPresent(String.self, forKey: .source)) ?? "gmail"
         self.url = (try? container.decodeIfPresent(String.self, forKey: .url))
             ?? (try? container.decodeIfPresent(String.self, forKey: .canonicalURL))

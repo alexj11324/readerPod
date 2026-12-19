@@ -359,7 +359,7 @@ struct DiscoverWritersView: View {
     }
 }
 
-// MARK: - Popular on ReaderPod / Category List (Figma 32:1785)
+// MARK: - Suggested Writers / Category List (Figma 32:1785)
 
 struct WriterCategoryListView: View {
     let category: WriterCategory
@@ -1075,13 +1075,6 @@ struct FeedDetailView: View {
         }
     }
 
-    private func estimatedPreviewMinutes(for entry: RSSFeedEntry) -> Int {
-        guard entry.bodyCompleteness == .full else { return 0 }
-        let text = entry.paragraphs.joined(separator: " ")
-        let wordCount = text.split(whereSeparator: \.isWhitespace).count
-        return max(1, wordCount / 220)
-    }
-
     private func previewMetadataLine(for entry: RSSFeedEntry) -> String {
         var parts: [String] = []
         if let author = entry.author?.trimmingCharacters(in: .whitespacesAndNewlines), !author.isEmpty {
@@ -1090,7 +1083,7 @@ struct FeedDetailView: View {
         if let pubDate = entry.publishedAt {
             parts.append(EditorialDateFormatter.shortLabel(for: pubDate))
         }
-        let mins = estimatedPreviewMinutes(for: entry)
+        let mins = entry.estimatedReadingMinutes
         if mins > 0 {
             parts.append(String(localized: "\(mins) min"))
         }
@@ -1122,7 +1115,7 @@ struct FeedDetailView: View {
             detectedLanguage: "en",
             translatedTitle: nil,
             translatedSummary: nil,
-            readingTimeMinutes: max(1, min(60, estimatedPreviewMinutes(for: entry))),
+            readingTimeMinutes: entry.estimatedReadingMinutes,
             coverImageURL: coverImageURL,
             editorialTone: .slate,
             topics: [],

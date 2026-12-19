@@ -142,7 +142,12 @@ public final class LibraryStore: Sendable {
         case .dateAdded:
             orderSQL = "ORDER BY isPinned DESC, savedAt DESC"
         case .length:
-            orderSQL = "ORDER BY isPinned DESC, COALESCE(durationSeconds, wordCount) ASC, savedAt DESC"
+            orderSQL = """
+                ORDER BY isPinned DESC,
+                    CASE WHEN durationSeconds > 0 THEN durationSeconds / 60.0
+                         WHEN wordCount > 0 THEN wordCount / 220.0 END ASC NULLS LAST,
+                    savedAt DESC
+                """
         case .publishDate:
             orderSQL = "ORDER BY isPinned DESC, publishedAt DESC, savedAt DESC"
         }
@@ -160,7 +165,7 @@ public final class LibraryStore: Sendable {
         }
 
         if let maxMinutes {
-            records = records.filter { $0.estimatedMinutes <= maxMinutes }
+            records = records.filter { $0.estimatedMinutes > 0 && $0.estimatedMinutes <= maxMinutes }
         }
 
         return records

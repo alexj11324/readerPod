@@ -260,7 +260,7 @@ public struct AuthorDetailView: View {
                 sourceDomain: effectiveDomain, authors: item.authors.isEmpty ? [displayName] : item.authors,
                 primaryAuthorID: item.authorID ?? effectiveID, authorAvatarURL: item.authorAvatarURL ?? avatarURL?.absoluteString,
                 title: item.title, summary: item.summary, detectedLanguage: "en",
-                translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(1, item.estimatedMinutes),
+                translatedTitle: nil, translatedSummary: nil, readingTimeMinutes: max(0, item.estimatedMinutes),
                 coverImageURL: ArticleEditorialMetadata.heroImageURL(for: item)?.absoluteString,
                 editorialTone: .slate, topics: item.tags, reasonKind: .favoriteAuthor,
                 reasonLabel: String(localized: "From \(displayName)"), publishedAt: item.publishedAt ?? item.savedAt, blocks: item.blocks,
