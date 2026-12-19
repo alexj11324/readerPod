@@ -51,6 +51,17 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertEqual(verifiedPro?.tier, .pro)
     }
 
+    func testProductIdentifierCannotElevateOrReplaceTheActiveEntitlement() {
+        let sandbox = entitlement("probe", .pro, sandbox: true).isActiveInCurrentEnvironment
+        let plusOnProSKU = entitlement("plus", .pro, sandbox: sandbox, days: 12)
+        let plus = LiveServicesManager.subscriptionVerification(from: info([plusOnProSKU]), allowingFree: false)
+        XCTAssertEqual(plus?.tier, .plus)
+        XCTAssertEqual(plus?.expiresAt, plusOnProSKU.expirationDate)
+
+        let unrelated = entitlement("other", .pro, sandbox: sandbox)
+        XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([unrelated]), allowingFree: false))
+    }
+
     func testUnverifiedOrDeviceOnlyCustomerIsNotProofOfAnAccountSubscription() {
         for verification in [RevenueCat.VerificationResult.notRequested, .failed, .verifiedOnDevice] {
             XCTAssertNil(LiveServicesManager.subscriptionVerification(from: info([], verification: verification), allowingFree: true))
