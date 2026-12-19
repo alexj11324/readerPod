@@ -13,9 +13,12 @@ import Testing
         ("GET", "publishers/brand?domain=fixture.invalid", .publisher),
         ("GET", "authors/avatar/fixture.png", .artwork),
         ("GET", "publishers/asset/fixture.png", .artwork),
+        ("GET", "media/image?url=https%3A%2F%2Fcdnfile.sspai.com%2Fsample.jpg&ref=https%3A%2F%2Fsspai.com%2F", .artwork),
         ("GET", "reader-audio/audio/voices?lang=en", .voices),
         ("POST", "reader-audio/audio/synthesize", .synthesis),
         ("POST", "feeds/fetch", .feed),
+        ("GET", "feeds/directory?langs=zh-Hans,en&category=trending", .feed),
+        ("POST", "feeds/resolve", .feed),
         ("POST", "extract", .extract)
     ]
     for (method, path, purpose) in examples {

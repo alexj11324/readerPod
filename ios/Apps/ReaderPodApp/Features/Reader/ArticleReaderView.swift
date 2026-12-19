@@ -271,11 +271,11 @@ public struct ArticleReaderView: View {
                             } else if isPaywallHandoff {
                                 articleHeader(isPaywallHandoff: true)
                                 ArticleReaderHeroMediaSection(
-                                    heroVideo: nil, heroBannerURL: heroBannerURL, heroLoadFailed: heroLoadFailed,
+                                    heroVideo: nil, heroBannerURL: heroBannerURL, articleRefererURL: articleRefererURL, heroLoadFailed: heroLoadFailed,
                                     caption: ArticleEditorialMetadata.heroCaption(for: currentItem), theme: theme,
                                     onPlayVideo: { activeFullScreenMedia = .video($0) },
                                     onImageLoadFailed: { heroLoadFailed = true },
-                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0) }
+                                    onOpenFullScreenImage: { activeFullScreenMedia = .image($0, referer: articleRefererURL) }
                                 )
                                 PaywallPreviewHandoffSection(
                                     item: currentItem, previewBlocks: previewTextBlocks, appearance: store.appearance, theme: theme,

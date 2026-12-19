@@ -21,6 +21,7 @@ public struct InboxListView: View {
 
     private enum InboxActiveSheet: String, Identifiable {
         case filterPopover
+        case feedLanguagesPicker
 
         var id: String { rawValue }
     }
@@ -28,6 +29,10 @@ public struct InboxListView: View {
     private var isBulkSelecting: Bool { editMode.isEditing }
     @State private var activeSheet: InboxActiveSheet? = nil
     @State private var isPushingFollowing: Bool = false
+    @State private var pushedTrendingDirectoryItem: FeedDirectoryItemDTO? = nil
+    @State private var trendingFollowAlertMessage: String? = nil
+    @State private var languagePreferences = LanguagePreferences.shared
+    @State private var feedDirectory = FeedDirectoryService.shared
     @State private var gmailHealth: GmailConnectionHealth = IntegrationsService.gmailConnectionHealth
     @State private var isShowingBulkTagPrompt: Bool = false
     @State private var bulkTagInput: String = ""
@@ -143,8 +148,21 @@ public struct InboxListView: View {
                                         .padding(.horizontal, 16)
                                         .padding(.top, 8)
                                 }
-                                minimalEmptyState
-                                    .containerRelativeFrame(.vertical)
+                                if !isInboxLocked && store.subscriptions.isEmpty {
+                                    FeedsZeroSubscriptionsEmptyView(
+                                        store: store,
+                                        preferences: languagePreferences,
+                                        directory: feedDirectory,
+                                        gmailHealth: gmailHealth,
+                                        onTapLanguagePicker: { activeSheet = .feedLanguagesPicker },
+                                        onSelectFeed: { pushedTrendingDirectoryItem = $0 },
+                                        onFollowError: { trendingFollowAlertMessage = $0 },
+                                        onFollowSuccess: { showStatusToast($0) }
+                                    )
+                                } else {
+                                    minimalEmptyState
+                                        .containerRelativeFrame(.vertical)
+                                }
                             }
                         }
                     }
@@ -288,6 +306,16 @@ public struct InboxListView: View {
         .navigationDestination(isPresented: $isPushingFollowing) {
             SubscriptionsView(store: store, usesSplitDetailSelection: usesSplitDetailSelection)
                 .toolbarVisibility(.hidden, for: .tabBar)
+        }
+        .navigationDestination(item: $pushedTrendingDirectoryItem) { item in
+            FeedDetailView(
+                store: store,
+                directoryItem: item,
+                rsshubEnabled: feedDirectory.rsshubEnabled,
+                usesSplitDetailSelection: usesSplitDetailSelection,
+                onToast: { showStatusToast($0) }
+            )
+            .toolbarVisibility(.hidden, for: .tabBar)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if hasBottomInsetContent {
@@ -456,6 +484,11 @@ public struct InboxListView: View {
                 )
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+            case .feedLanguagesPicker:
+                FeedLanguagesPickerSheet(
+                    preferences: languagePreferences,
+                    directory: feedDirectory
+                )
             }
         }
         .onAppear {
@@ -504,6 +537,14 @@ public struct InboxListView: View {
         } message: {
             let count = unreadInboxItems.count
             Text("Mark \(count) unread \(count == 1 ? "item" : "items") in your Feeds as read?")
+        }
+        .alert(
+            "Couldn't Follow Feed",
+            isPresented: Binding(get: { trendingFollowAlertMessage != nil }, set: { if !$0 { trendingFollowAlertMessage = nil } })
+        ) {
+            Button("OK", role: .cancel) { trendingFollowAlertMessage = nil }
+        } message: {
+            Text(trendingFollowAlertMessage ?? "")
         }
     }
 
@@ -1000,6 +1041,7 @@ private struct InboxArticleRowView: View {
         HStack(alignment: .top, spacing: 12) {
             EntityLeadingArtworkView(
                 descriptor: imageDescriptor,
+                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                 size: 40,
                 cornerRadius: 8
             )

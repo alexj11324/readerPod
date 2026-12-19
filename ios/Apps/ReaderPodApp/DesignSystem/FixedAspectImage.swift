@@ -376,6 +376,8 @@ public final class RemoteImageCache: @unchecked Sendable {
         var activeReferer = refererURL
         var usedArticleReferer = (refererURL != nil)
         var retriedWithReferer = false
+        var terminalDirectOutcome: ImageLoadOutcome?
+        var shouldAttemptEdgeProxy = false
 
         for attempt in 0...1 {
             if Task.isCancelled {
@@ -400,7 +402,7 @@ public final class RemoteImageCache: @unchecked Sendable {
             } catch {
                 let relCat = ReliabilityErrorCategory.classify(error)
                 let detCat = FeedRefreshErrorCategory.classify(error)
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: relCat,
@@ -408,10 +410,13 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                // Only rescue via Edge proxy on timeouts or upstream network/TLS drops — never when device is offline or cancelled.
+                shouldAttemptEdgeProxy = (detCat != .offline && detCat != .cancelled)
+                break
             }
 
             guard let http = response as? HTTPURLResponse else {
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: .network,
@@ -419,6 +424,8 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = true
+                break
             }
 
             if !(200...299).contains(http.statusCode) {
@@ -435,7 +442,7 @@ public final class RemoteImageCache: @unchecked Sendable {
                     retriedWithReferer = true
                     continue
                 }
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: ReliabilityErrorCategory.fromHTTPStatus(http.statusCode),
@@ -444,11 +451,13 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = (http.statusCode == 403 || http.statusCode == 401)
+                break
             }
 
             let contentType = http.value(forHTTPHeaderField: "Content-Type")
             guard ImageRefererPolicy.isAcceptableImageMIME(contentType) else {
-                return ImageLoadOutcome(
+                terminalDirectOutcome = ImageLoadOutcome(
                     image: nil,
                     cacheSource: .network,
                     errorCategory: .invalidMIME,
@@ -457,6 +466,8 @@ public final class RemoteImageCache: @unchecked Sendable {
                     usedArticleReferer: usedArticleReferer,
                     retriedWithReferer: retriedWithReferer
                 )
+                shouldAttemptEdgeProxy = true
+                break
             }
 
             guard !Task.isCancelled else {
@@ -495,7 +506,22 @@ public final class RemoteImageCache: @unchecked Sendable {
             )
         }
 
-        return ImageLoadOutcome(
+        // Defense-in-depth fallback: ONLY after direct fetch + Referer retry fail with 403/401/timeout/invalidMIME,
+        // attempt a single authenticated Edge media proxy fetch (`GET /v1/media/image?url=...&ref=...`).
+        if shouldAttemptEdgeProxy,
+           !Task.isCancelled,
+           let rescued = await loadViaEdgeMediaProxy(
+               imageURL: fetchURL,
+               refererURL: activeReferer ?? refererURL,
+               diskKey: diskKey,
+               memoryKey: memoryKey,
+               maxPixelSize: maxPixelSize,
+               usedArticleReferer: usedArticleReferer
+           ) {
+            return rescued
+        }
+
+        return terminalDirectOutcome ?? ImageLoadOutcome(
             image: nil,
             cacheSource: .network,
             errorCategory: .unknown,
@@ -503,6 +529,65 @@ public final class RemoteImageCache: @unchecked Sendable {
             usedArticleReferer: usedArticleReferer,
             retriedWithReferer: retriedWithReferer
         )
+    }
+
+    /// Single-attempt authenticated Edge image proxy fallback (`GET /v1/media/image?url=<encoded>&ref=<encoded>`)
+    /// routed through `LiveServicesManager.dataForProductRead(..., purpose: .artwork)` (AGENTS.md D6 compliant).
+    private func loadViaEdgeMediaProxy(
+        imageURL: URL,
+        refererURL: URL?,
+        diskKey: String,
+        memoryKey: String,
+        maxPixelSize: Int,
+        usedArticleReferer: Bool
+    ) async -> ImageLoadOutcome? {
+        guard !Task.isCancelled,
+              !LiveServicesManager.isFirstPartyAPILocation(imageURL),
+              let lease = await LiveServicesManager.productReadLease else {
+            return nil
+        }
+        let apiBase = LiveServicesManager.apiBaseURL
+        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
+        let endpoint = versionedBase.appendingPathComponent("media/image")
+        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var queryItems = [URLQueryItem(name: "url", value: imageURL.absoluteString)]
+        if let ref = refererURL ?? ImageRefererPolicy.apexOriginFallback(forImageURL: imageURL) {
+            queryItems.append(URLQueryItem(name: "ref", value: ref.absoluteString))
+        }
+        comps.queryItems = queryItems
+        guard let proxyURL = comps.url else { return nil }
+
+        var request = URLRequest(url: proxyURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
+        request.httpMethod = "GET"
+        request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        do {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request,
+                purpose: .artwork,
+                expectedLease: lease
+            )
+            guard !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode),
+                  ImageRefererPolicy.isAcceptableImageMIME(http.value(forHTTPHeaderField: "Content-Type")),
+                  let image = Self.decodeDownsampledImage(from: data, maxPixelSize: maxPixelSize) else {
+                return nil
+            }
+            store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+            return ImageLoadOutcome(
+                image: image,
+                cacheSource: .network,
+                errorCategory: nil,
+                detailedErrorCategory: nil,
+                httpStatus: http.statusCode,
+                usedArticleReferer: usedArticleReferer || (refererURL != nil),
+                retriedWithReferer: true
+            )
+        } catch {
+            return nil
+        }
     }
 
     /// Off-MainActor ImageIO downsampling & immediate pixel buffer decode so Core Animation
@@ -636,6 +721,7 @@ public final class RemoteImageCache: @unchecked Sendable {
 public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>: View {
     private struct LoadTaskID: Equatable {
         let url: URL
+        let refererURL: URL?
         let retryID: Int
     }
 
@@ -709,7 +795,7 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
                 Color.clear
             }
         }
-        .task(id: LoadTaskID(url: url, retryID: retryID)) {
+        .task(id: LoadTaskID(url: url, refererURL: refererURL, retryID: retryID)) {
             let isManualRetry = retryID > 0
             // Do not re-emit telemetry on unchanged memory-cache hits during scroll/re-appearance.
             if !isManualRetry && loadedURL == url && loadedImage != nil {

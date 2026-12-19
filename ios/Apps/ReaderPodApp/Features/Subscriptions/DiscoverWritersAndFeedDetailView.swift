@@ -39,19 +39,13 @@ struct DiscoverWritersView: View {
     }
 
     private var resolvedURLCandidate: (domain: String, feedURL: String)? {
-        guard !trimmedQuery.isEmpty else { return nil }
-        let candidateString: String
-        if trimmedQuery.lowercased().hasPrefix("http://") || trimmedQuery.lowercased().hasPrefix("https://") {
-            candidateString = trimmedQuery
-        } else if trimmedQuery.contains(".") && !trimmedQuery.contains(" ") {
-            candidateString = "https://\(trimmedQuery)"
-        } else {
+        guard !trimmedQuery.isEmpty,
+              FeedURLValidator.looksLikeFeedOrSiteInput(trimmedQuery),
+              let normalized = FeedURLValidator.normalizedFeedURL(trimmedQuery, allowBareDomain: true) else {
             return nil
         }
-        guard let url = URL(string: candidateString), let host = url.host?.lowercased(), host.contains(".") else {
-            return nil
-        }
-        return (domain: host, feedURL: url.absoluteString)
+        let domain = FeedURLValidator.siteDomain(forFeedURL: normalized) ?? normalized
+        return (domain: domain, feedURL: normalized)
     }
 
     private var matchingWriters: [SuggestedWriter] {
@@ -497,6 +491,7 @@ struct WriterCategoryListView: View {
 struct FeedDetailView: View {
     @Bindable var store: ReaderPodAppStore
     let target: FeedDetailTarget
+    let directoryItem: FeedDirectoryItemDTO?
     let usesSplitDetailSelection: Bool
     let onToast: (String) -> Void
 
@@ -539,31 +534,68 @@ struct FeedDetailView: View {
     ) {
         self.store = store
         self.target = target
+        self.directoryItem = nil
+        self.usesSplitDetailSelection = usesSplitDetailSelection
+        self.onToast = onToast
+    }
+
+    init(
+        store: ReaderPodAppStore,
+        directoryItem: FeedDirectoryItemDTO,
+        rsshubEnabled: Bool = FeedDirectoryService.shared.rsshubEnabled,
+        usesSplitDetailSelection: Bool = false,
+        onToast: @escaping (String) -> Void
+    ) {
+        self.store = store
+        self.directoryItem = directoryItem
+        self.target = .customURL(
+            domain: directoryItem.siteDomain,
+            feedURL: directoryItem.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+        )
         self.usesSplitDetailSelection = usesSplitDetailSelection
         self.onToast = onToast
     }
 
     private var effectiveFeedURL: String { resolvedFeedURL ?? target.feedURL }
     private var effectiveTitle: String {
+        if let directoryItem, !directoryItem.title.isEmpty {
+            return directoryItem.title
+        }
         if case .customURL = target, let resolvedFeedTitle, !resolvedFeedTitle.isEmpty { return resolvedFeedTitle }
         return target.title
     }
 
-    private var activeSubscription: FeedSubscriptionItem? {
-        let normalizedEffective = FeedURLMatcher.normalize(effectiveFeedURL)
-        let normalizedTargetURL = FeedURLMatcher.normalize(target.feedURL)
+    private var effectiveFallbackFeedURL: String? {
+        directoryItem?.fallbackFeedURL
+    }
 
-        // 1. Always match strictly by normalized feedURL first so multi-author feeds never collide.
+    private var activeSubscription: FeedSubscriptionItem? {
+        let normalizedEffective = AuthorIdentityMatcher.normalizedFeedURL(effectiveFeedURL)
+        let normalizedTargetURL = AuthorIdentityMatcher.normalizedFeedURL(target.feedURL)
+        let normalizedPrimaryDirURL = directoryItem.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) }
+        let normalizedFallbackDirURL = directoryItem?.fallbackFeedURL.map(AuthorIdentityMatcher.normalizedFeedURL)
+
+        // 1. Always match strictly by normalized feedURL first so multi-author feeds & rsshub:// routes never collide.
         if !normalizedEffective.isEmpty || !normalizedTargetURL.isEmpty,
            let byFeedURL = store.subscriptions.first(where: {
-               let subNorm = FeedURLMatcher.normalize($0.feedURL)
+               let subNorm = AuthorIdentityMatcher.normalizedFeedURL($0.feedURL)
                return (!normalizedEffective.isEmpty && subNorm == normalizedEffective)
                    || (!normalizedTargetURL.isEmpty && subNorm == normalizedTargetURL)
+                   || (normalizedPrimaryDirURL?.isEmpty == false && subNorm == normalizedPrimaryDirURL)
+                   || (normalizedFallbackDirURL?.isEmpty == false && subNorm == normalizedFallbackDirURL)
            }) {
             return byFeedURL
         }
 
         // 2. Fallback rules scoped by target kind (never colliding across shared multi-author domains).
+        if let directoryItem {
+            if let authorID = directoryItem.authorID?.lowercased(), !authorID.isEmpty,
+               let byAuthor = store.subscriptions.first(where: { $0.authorID?.lowercased() == authorID }) {
+                return byAuthor
+            }
+            return nil
+        }
+
         switch target {
         case .subscription(let sub):
             return store.subscriptions.first { $0.id == sub.id }
@@ -711,8 +743,20 @@ struct FeedDetailView: View {
 
                     VStack(spacing: 4) {
                         Text(effectiveTitle).font(.system(size: 24, weight: .bold)).foregroundStyle(.primary).multilineTextAlignment(.center)
+                        if let subtitle = directoryItem?.subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+                                .padding(.horizontal, DesignTokens.Spacing.xl)
+                        }
                         if !target.domain.isEmpty {
-                            Text(target.domain).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                            Text(FeedURLValidator.isRssHubScheme(effectiveFeedURL) ? effectiveFeedURL : target.domain)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                     }
 
@@ -720,6 +764,19 @@ struct FeedDetailView: View {
                         if let sub = activeSubscription {
                             store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
                             showLocalToast("Unfollowed \(effectiveTitle)") { store.restoreSubscription(sub) }
+                        } else if let directoryItem {
+                            if store.subscribeFeed(
+                                urlString: effectiveFeedURL,
+                                title: directoryItem.title,
+                                sourceKind: directoryItem.resolvedFollowedSourceKind,
+                                authorID: directoryItem.authorID,
+                                siteDomainOverride: directoryItem.siteDomain,
+                                fallbackFeedURL: directoryItem.fallbackFeedURL
+                            ) {
+                                showLocalToast("Following \(directoryItem.title)")
+                            } else {
+                                feedErrorAlertMessage = "Couldn't subscribe to \"\(directoryItem.title)\". Please verify the feed URL and try again."
+                            }
                         } else if case .customURL = target {
                             Task { @MainActor in await followCustomFeedWithDiscovery() }
                         } else if store.subscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
@@ -886,7 +943,7 @@ struct FeedDetailView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .navigationTitle(target.title)
+        .navigationTitle(effectiveTitle)
         .navigationBarTitleDisplayMode(.inline)
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(item: $activeReaderItem) { item in
@@ -914,7 +971,11 @@ struct FeedDetailView: View {
         guard !isResolvingFollow else { return }
         isResolvingFollow = true
         defer { isResolvingFollow = false }
-        switch await store.validateAndSubscribeFeed(urlString: effectiveFeedURL, title: effectiveTitle) {
+        switch await store.validateAndSubscribeFeed(
+            urlString: effectiveFeedURL,
+            title: effectiveTitle,
+            fallbackFeedURL: effectiveFallbackFeedURL
+        ) {
         case .success(let subscription):
             resolvedFeedURL = subscription.feedURL
             resolvedFeedTitle = subscription.title
@@ -937,7 +998,8 @@ struct FeedDetailView: View {
                 etag: isRetry ? nil : feedState.etag,
                 lastModified: isRetry ? nil : feedState.lastModified,
                 discover: true,
-                operationID: timer.operationID
+                operationID: timer.operationID,
+                fallbackFeedURL: effectiveFallbackFeedURL
             )
             guard !Task.isCancelled else {
                 feedState.applyFailure(category: .cancelled, requestID: result.requestID)

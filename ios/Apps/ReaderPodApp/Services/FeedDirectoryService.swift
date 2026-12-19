@@ -1,0 +1,418 @@
+import Foundation
+import Observation
+import OSLog
+import ReaderPodCore
+
+// MARK: - Canonical Discovery Categories
+
+public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable {
+    case trending = "trending"
+    case aiTech = "ai-tech"
+    case engineering = "engineering"
+    case science = "science"
+    case finance = "finance"
+    case design = "design"
+    case news = "news"
+    case culture = "culture"
+    case channelsVideo = "channels-video"
+    case writers = "writers"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .trending: return "Trending"
+        case .aiTech: return "AI & Tech"
+        case .engineering: return "Engineering"
+        case .science: return "Science"
+        case .finance: return "Finance"
+        case .design: return "Design"
+        case .news: return "News"
+        case .culture: return "Culture"
+        case .channelsVideo: return "Channels & Video"
+        case .writers: return "Writers"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .trending: return "flame"
+        case .aiTech: return "cpu"
+        case .engineering: return "chevron.left.forwardslash.chevron.right"
+        case .science: return "atom"
+        case .finance: return "chart.line.uptrend.xyaxis"
+        case .design: return "paintpalette"
+        case .news: return "newspaper"
+        case .culture: return "book"
+        case .channelsVideo: return "play.rectangle"
+        case .writers: return "person.2"
+        }
+    }
+
+    /// Maps backend category aliases cleanly so both `"tech"` and `"ai-tech"` match `.aiTech`.
+    public func matches(categorySlug raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch self {
+        case .trending:
+            return lower == "trending" || lower == "featured"
+        case .aiTech:
+            return lower == "ai-tech" || lower == "ai" || lower == "tech" || lower == "technology"
+        case .engineering:
+            return lower == "engineering" || lower == "programming" || lower == "dev" || lower == "developer"
+        case .science:
+            return lower == "science" || lower == "research"
+        case .finance:
+            return lower == "finance" || lower == "business" || lower == "economics"
+        case .design:
+            return lower == "design" || lower == "product" || lower == "ux"
+        case .news:
+            return lower == "news" || lower == "world"
+        case .culture:
+            return lower == "culture" || lower == "essays" || lower == "humanities"
+        case .channelsVideo:
+            return lower == "channels-video" || lower == "video" || lower == "channel" || lower == "channels" || lower == "podcast"
+        case .writers:
+            return lower == "writers" || lower == "writer" || lower == "blogs" || lower == "newsletter"
+        }
+    }
+}
+
+// MARK: - FeedDirectoryService (Edge-First + Disk Cache + Bundled Offline Fallback)
+
+/// Loads ReaderPod's curated multi-language RSS & RSSHub directory from Cloudflare Edge
+/// (`GET /v1/feeds/directory`) and performs live URL/keyword auto-discovery (`POST /v1/feeds/resolve`)
+/// strictly via `LiveServicesManager.dataForProductRead` (AGENTS.md D6 — zero bare `URLSession.shared`).
+///
+/// Offline & pre-deploy resilience:
+/// - Persists the latest Edge directory JSON inside the Caches directory (never `UserDefaults` — D3).
+/// - Seamlessly falls back to the bundled `feed-directory-v1.json` when offline or if Edge hasn't
+///   deployed `/v1/feeds/directory` yet, advertising `rsshubEnabled = false` so entries with
+///   `fallbackFeedURL` (e.g. 少数派) remain immediately subscribable and auto-upgrade to `rsshub://`
+///   once Edge advertises `capabilities.rsshub_enabled == true`.
+@Observable
+@MainActor
+public final class FeedDirectoryService {
+    public static let shared = FeedDirectoryService()
+
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FeedDirectoryService")
+    private nonisolated static let cacheFileName = "feed-directory-cache-v1.json"
+    private static let cacheTTL: TimeInterval = 15 * 60
+
+    public private(set) var items: [FeedDirectoryItemDTO] = []
+    public private(set) var routeBuilders: [PlatformRouteBuilderDTO] = []
+    public private(set) var availableLanguages: [FeedDirectoryLanguageCountDTO] = []
+    public private(set) var rsshubEnabled: Bool = false
+    public private(set) var isLoadingDirectory: Bool = false
+    public private(set) var isLoadedFromEdge: Bool = false
+
+    private var lastEdgeFetchAt: Date? = nil
+    private var didLoadInitialFallback: Bool = false
+
+    private init() {}
+
+    /// Ensures the directory has data (loading disk cache or bundled `feed-directory-v1.json` off-MainActor)
+    /// and refreshes from Edge `GET /v1/feeds/directory` when stale or forced.
+    public func loadDirectoryIfNeeded(forceRefresh: Bool = false) async {
+        if !didLoadInitialFallback {
+            didLoadInitialFallback = true
+            let localSnapshot = await Self.loadDiskOrBundledSnapshot()
+            if let localSnapshot {
+                applySnapshot(localSnapshot, fromEdge: false)
+            }
+        }
+
+        if !forceRefresh,
+           isLoadedFromEdge,
+           let lastFetch = lastEdgeFetchAt,
+           Date().timeIntervalSince(lastFetch) < Self.cacheTTL {
+            return
+        }
+
+        guard !isLoadingDirectory else { return }
+        isLoadingDirectory = true
+        defer { isLoadingDirectory = false }
+
+        guard let lease = LiveServicesManager.productReadLease else {
+            return
+        }
+
+        let apiBase = LiveServicesManager.apiBaseURL
+        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
+        let endpoint = versionedBase.appendingPathComponent("feeds/directory")
+        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        comps.queryItems = [
+            URLQueryItem(name: "langs", value: "all"),
+            URLQueryItem(name: "category", value: "all"),
+            URLQueryItem(name: "limit", value: "200")
+        ]
+        guard let url = comps.url else { return }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request,
+                purpose: .feed,
+                expectedLease: lease
+            )
+            guard !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 else {
+                return
+            }
+            let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data)
+            guard !decoded.items.isEmpty else { return }
+            applySnapshot(decoded, fromEdge: true)
+            lastEdgeFetchAt = Date()
+            // detached-justification: offload bounded JSON cache write strictly off MainActor.
+            Task.detached(priority: .utility) {
+                Self.writeDiskCache(data)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            Self.logger.debug("Edge /v1/feeds/directory unavailable; using local directory fallback: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Calls `POST /v1/feeds/resolve` for live URL `<link rel="alternate">` discovery, RSSHub Radar
+    /// route detection, and server-side keyword/namespace lookup. Returns `nil` cleanly when offline
+    /// or when Edge hasn't deployed `/v1/feeds/resolve` yet so the UI smoothly uses local filtering.
+    public func resolveFeeds(input: String, langs: [String]?) async -> FeedResolveResponseDTO? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 2,
+              let lease = LiveServicesManager.productReadLease else {
+            return nil
+        }
+
+        let apiBase = LiveServicesManager.apiBaseURL
+        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
+        let endpoint = versionedBase.appendingPathComponent("feeds/resolve")
+        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        do {
+            let body = FeedResolveRequestDTO(input: trimmed, langs: langs)
+            request.httpBody = try JSONEncoder().encode(body)
+            let (data, response) = try await LiveServicesManager.dataForProductRead(
+                request,
+                purpose: .feed,
+                expectedLease: lease
+            )
+            guard !Task.isCancelled,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 else {
+                return nil
+            }
+            return try JSONDecoder().decode(FeedResolveResponseDTO.self, from: data)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            Self.logger.debug("Edge /v1/feeds/resolve fallback: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    // MARK: - Local Filtering & Ranking Queries
+
+    /// Returns directory feeds filtered by active language selection (`nil` = all languages)
+    /// and category, ordered by `featuredRank` ascending while keeping user-selected languages prioritized.
+    public func filteredItems(
+        languages: [String]?,
+        category: FeedDirectoryCategory,
+        query: String = "",
+        limit: Int? = nil
+    ) -> [FeedDirectoryItemDTO] {
+        let normalizedFilterSet: Set<String>? = languages.map { codes in
+            Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+        }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        let matching = items.filter { item in
+            guard item.isAvailable(rsshubEnabled: rsshubEnabled) else { return false }
+
+            if let langSet = normalizedFilterSet, !langSet.isEmpty {
+                let itemLang = LanguagePreferences.normalizeLanguageCode(item.language)
+                if !langSet.contains(itemLang) {
+                    return false
+                }
+            }
+
+            if needle.isEmpty {
+                let matchesCat: Bool
+                if category == .writers {
+                    matchesCat = item.sourceKind.lowercased() == "writer"
+                        || item.categories.contains(where: { category.matches(categorySlug: $0) })
+                } else {
+                    matchesCat = item.categories.contains(where: { category.matches(categorySlug: $0) })
+                }
+                if !matchesCat { return false }
+            } else {
+                let matchesQuery = item.title.lowercased().contains(needle)
+                    || item.subtitle.lowercased().contains(needle)
+                    || item.siteDomain.lowercased().contains(needle)
+                    || item.feedURL.lowercased().contains(needle)
+                    || item.categories.contains(where: { $0.lowercased().contains(needle) })
+                if !matchesQuery { return false }
+            }
+
+            return true
+        }
+
+        let orderedLangs = (languages ?? []).map(LanguagePreferences.normalizeLanguageCode)
+        let sorted = matching.sorted { lhs, rhs in
+            let lRank = lhs.featuredRank ?? 999
+            let rRank = rhs.featuredRank ?? 999
+            if lRank != rRank {
+                return lRank < rRank
+            }
+            let lLangIdx = orderedLangs.firstIndex(of: LanguagePreferences.normalizeLanguageCode(lhs.language)) ?? 99
+            let rLangIdx = orderedLangs.firstIndex(of: LanguagePreferences.normalizeLanguageCode(rhs.language)) ?? 99
+            if lLangIdx != rLangIdx {
+                return lLangIdx < rLangIdx
+            }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
+
+        if let limit, limit > 0 {
+            return Array(sorted.prefix(limit))
+        }
+        return sorted
+    }
+
+    /// Convenience helper for Trending feeds (used by both `AddSourcesView` and `InboxListView` empty state).
+    public func trendingItems(languages: [String]?, limit: Int = 8) -> [FeedDirectoryItemDTO] {
+        let primary = filteredItems(languages: languages, category: .trending, limit: limit)
+        if !primary.isEmpty {
+            return primary
+        }
+        // If the user picked a niche ISO-639 language with 0 trending entries, fall back to all items in that language,
+        // and finally to global trending so the section is never mysteriously blank.
+        if let languages, !languages.isEmpty {
+            let langSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
+            let anyInLang = items
+                .filter { $0.isAvailable(rsshubEnabled: rsshubEnabled) && langSet.contains(LanguagePreferences.normalizeLanguageCode($0.language)) }
+                .sorted { ($0.featuredRank ?? 999) < ($1.featuredRank ?? 999) }
+            if !anyInLang.isEmpty {
+                return Array(anyInLang.prefix(limit))
+            }
+        }
+        return filteredItems(languages: nil, category: .trending, limit: limit)
+    }
+
+    /// Returns the number of curated feeds available for a given BCP-47 language code.
+    public func feedCount(forLanguageCode code: String) -> Int {
+        let normalized = LanguagePreferences.normalizeLanguageCode(code)
+        if let entry = availableLanguages.first(where: { LanguagePreferences.normalizeLanguageCode($0.code) == normalized }) {
+            return entry.count
+        }
+        return items.filter {
+            $0.isAvailable(rsshubEnabled: rsshubEnabled)
+                && LanguagePreferences.normalizeLanguageCode($0.language) == normalized
+        }.count
+    }
+
+    /// Returns route builders available under current Edge capabilities and language preference.
+    public func visibleRouteBuilders(languages: [String]?) -> [PlatformRouteBuilderDTO] {
+        let filtered = routeBuilders.filter { builder in
+            if builder.isRssHubTemplate && !rsshubEnabled {
+                return false
+            }
+            return true
+        }
+        guard let languages, !languages.isEmpty else { return filtered }
+        let langSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
+        return filtered.sorted { lhs, rhs in
+            let lMatches = lhs.languages.contains { langSet.contains(LanguagePreferences.normalizeLanguageCode($0)) }
+            let rMatches = rhs.languages.contains { langSet.contains(LanguagePreferences.normalizeLanguageCode($0)) }
+            if lMatches != rMatches { return lMatches }
+            return false
+        }
+    }
+
+    // MARK: - Snapshot & Disk Cache Plumbing
+
+    private func applySnapshot(_ response: FeedDirectoryResponseDTO, fromEdge: Bool) {
+        self.items = response.items
+        self.routeBuilders = response.routeBuilders
+        self.rsshubEnabled = response.capabilities.rsshubEnabled
+        if !response.availableLanguages.isEmpty {
+            self.availableLanguages = response.availableLanguages
+        } else {
+            self.availableLanguages = Self.computeLanguageCounts(
+                items: response.items,
+                rsshubEnabled: response.capabilities.rsshubEnabled
+            )
+        }
+        if fromEdge {
+            self.isLoadedFromEdge = true
+        }
+    }
+
+    private nonisolated static func computeLanguageCounts(
+        items: [FeedDirectoryItemDTO],
+        rsshubEnabled: Bool
+    ) -> [FeedDirectoryLanguageCountDTO] {
+        var counts: [String: Int] = [:]
+        for item in items where item.isAvailable(rsshubEnabled: rsshubEnabled) {
+            let code = LanguagePreferences.normalizeLanguageCode(item.language)
+            counts[code, default: 0] += 1
+        }
+        return counts
+            .map { FeedDirectoryLanguageCountDTO(code: $0.key, count: $0.value) }
+            .sorted { lhs, rhs in
+                if lhs.count != rhs.count { return lhs.count > rhs.count }
+                return lhs.code < rhs.code
+            }
+    }
+
+    private nonisolated static func cacheFileURL() -> URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent(cacheFileName)
+    }
+
+    private nonisolated static func writeDiskCache(_ data: Data) {
+        let fileURL = cacheFileURL()
+        try? FileManager.default.createDirectory(
+            at: fileURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    /// Loads cached Edge response from disk (if valid) or falls back to the bundled `feed-directory-v1.json`.
+    /// Runs off MainActor so SwiftUI views never block on disk I/O (AGENTS.md Rule 60).
+    private nonisolated static func loadDiskOrBundledSnapshot() async -> FeedDirectoryResponseDTO? {
+        // detached-justification: decode cached or bundled JSON off MainActor to keep Frame-0 smooth.
+        await Task.detached(priority: .userInitiated) {
+            let diskURL = cacheFileURL()
+            if let data = try? Data(contentsOf: diskURL),
+               let cached = try? JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data),
+               !cached.items.isEmpty {
+                return cached
+            }
+            guard let bundledURL = Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json")
+                ?? Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json", subdirectory: "Resources"),
+                  let data = try? Data(contentsOf: bundledURL),
+                  let bundle = try? JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: data) else {
+                return nil
+            }
+            let counts = computeLanguageCounts(items: bundle.items, rsshubEnabled: false)
+            return FeedDirectoryResponseDTO(
+                contractVersion: bundle.contractVersion,
+                capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
+                availableLanguages: counts,
+                availableCategories: FeedDirectoryCategory.allCases.map(\.rawValue),
+                items: bundle.items,
+                routeBuilders: bundle.routeBuilders
+            )
+        }.value
+    }
+}

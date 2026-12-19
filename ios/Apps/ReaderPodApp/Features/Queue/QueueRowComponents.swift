@@ -223,6 +223,7 @@ public struct PublicationMonogramView: View {
     public var body: some View {
         EntityLeadingArtworkView(
             descriptor: ArticleEditorialMetadata.rowImageDescriptor(for: item),
+            artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
             size: 40,
             cornerRadius: 10
         )
@@ -277,6 +278,7 @@ public struct LibraryRowView: View {
         HStack(alignment: .top, spacing: 12) {
             EntityLeadingArtworkView(
                 descriptor: imageDescriptor,
+                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
                 size: 40,
                 cornerRadius: 10
             )

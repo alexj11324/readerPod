@@ -3144,7 +3144,8 @@ public final class ReaderPodAppStore {
 
     public func validateAndSubscribeFeed(
         urlString: String,
-        title: String? = nil
+        title: String? = nil,
+        fallbackFeedURL: String? = nil
     ) async -> Result<FeedSubscriptionItem, Error> {
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: isOfflineMode)
@@ -3153,7 +3154,7 @@ public final class ReaderPodAppStore {
             sourceType: .rss,
             networkState: networkState
         )
-        guard let inputURL = normalizedWebURL(from: urlString) else {
+        guard let normalizedInput = FeedURLValidator.normalizedFeedURL(urlString, allowBareDomain: true) else {
             LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
                 operationID: timer.operationID,
                 sourceType: .rss,
@@ -3165,22 +3166,27 @@ public final class ReaderPodAppStore {
         }
         do {
             let (parsed, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
-                from: inputURL.absoluteString,
-                maxEntries: 12
+                from: normalizedInput,
+                maxEntries: 12,
+                fallbackFeedURL: fallbackFeedURL
             )
-            let normalizedFeedURL = resolvedURL.absoluteString
-            let cleanHost = (resolvedURL.host ?? inputURL.host ?? "")
-                .lowercased()
-                .replacingOccurrences(of: "www.", with: "")
+            let normalizedFeedURL = FeedURLValidator.normalizedFeedURL(resolvedURL.absoluteString, allowBareDomain: false)
+                ?? resolvedURL.absoluteString
+            let parsedSiteDomain = parsed.siteURL.flatMap { FeedURLValidator.siteDomain(forFeedURL: $0) }
+            let cleanHost = parsedSiteDomain
+                ?? FeedURLValidator.siteDomain(forFeedURL: normalizedFeedURL)
+                ?? FeedURLValidator.siteDomain(forFeedURL: normalizedInput)
+                ?? ""
             let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
             let parsedTitle = parsed.feedTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedTitle = (parsedTitle?.isEmpty == false ? parsedTitle : nil)
                 ?? (customTitle?.isEmpty == false ? customTitle : nil)
                 ?? cleanHost
 
+            let normalizedFeedKey = AuthorIdentityMatcher.normalizedFeedURL(normalizedFeedURL)
             let subscription: FeedSubscriptionItem
             if let idx = subscriptions.firstIndex(where: {
-                $0.feedURL.caseInsensitiveCompare(normalizedFeedURL) == .orderedSame
+                AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) == normalizedFeedKey
             }) {
                 subscriptions[idx].status = .active
                 subscriptions[idx].consecutiveFailures = 0
@@ -3297,6 +3303,8 @@ public final class ReaderPodAppStore {
         sourceKind: FollowedSourceKind? = nil,
         authorID: String? = nil,
         authorAvatarURL: String? = nil,
+        siteDomainOverride: String? = nil,
+        fallbackFeedURL: String? = nil,
         telemetryTimer: ReliabilityOperationTimer? = nil
     ) -> Bool {
         let timer = telemetryTimer ?? ReliabilityOperationTimer()
@@ -3309,8 +3317,7 @@ public final class ReaderPodAppStore {
                 networkState: networkState
             )
         }
-        guard let url = normalizedWebURL(from: urlString),
-              let host = url.host?.lowercased() else {
+        guard let normalizedFeedURL = FeedURLValidator.normalizedFeedURL(urlString, allowBareDomain: true) else {
             LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
                 operationID: timer.operationID,
                 sourceType: telemetrySourceType,
@@ -3321,11 +3328,13 @@ public final class ReaderPodAppStore {
             bannerMessage = "Enter a valid feed URL."
             return false
         }
-        let normalizedFeedURL = url.absoluteString
         let normalizedFeedKey = AuthorIdentityMatcher.normalizedFeedURL(normalizedFeedURL)
-        let cleanHost = host.replacingOccurrences(of: "www.", with: "")
+        let explicitDomain = siteDomainOverride.map(AuthorIdentityMatcher.normalizedDomain(from:))
+        let cleanHost = (explicitDomain?.isEmpty == false ? explicitDomain : nil)
+            ?? FeedURLValidator.siteDomain(forFeedURL: normalizedFeedURL)
+            ?? ""
         let customTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedTitle = customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? cleanHost
+        let resolvedTitle = customTitle.flatMap { $0.isEmpty ? nil : $0 } ?? (cleanHost.isEmpty ? normalizedFeedURL : cleanHost)
         let cleanAuthorID = authorID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let effectiveAuthorID = (cleanAuthorID?.isEmpty == false) ? cleanAuthorID : nil
         let resolvedKind = sourceKind ?? AuthorIdentityMatcher.inferSourceKind(
@@ -3362,8 +3371,8 @@ public final class ReaderPodAppStore {
             subscriptionID = newSub.id
         }
 
-        // Asynchronously fetch the live RSS/Atom XML feed and ingest entries into Inbox + sync backend.
-        let usedHostAsTitle = (customTitle == nil || customTitle?.isEmpty == true || customTitle?.caseInsensitiveCompare(host) == .orderedSame || customTitle?.caseInsensitiveCompare(cleanHost) == .orderedSame)
+        // Asynchronously fetch the live RSS/Atom/RSSHub feed and ingest entries into Inbox + sync backend.
+        let usedHostAsTitle = (customTitle == nil || customTitle?.isEmpty == true || customTitle?.caseInsensitiveCompare(cleanHost) == .orderedSame)
         Task { [weak self] in
             guard let self else { return }
             let countBefore = self.items.count
@@ -3372,7 +3381,8 @@ public final class ReaderPodAppStore {
                 feedURL: normalizedFeedURL,
                 fallbackDomain: cleanHost,
                 fallbackTitle: resolvedTitle,
-                allowTitleUpdate: usedHostAsTitle
+                allowTitleUpdate: usedHostAsTitle,
+                fallbackFeedURL: fallbackFeedURL
             )
             let addedCount = max(0, self.items.count - countBefore)
             LiveServicesManager.reliabilityTelemetry.recordSourceAddCompleted(
@@ -3451,10 +3461,15 @@ public final class ReaderPodAppStore {
         feedURL: String,
         fallbackDomain: String,
         fallbackTitle: String,
-        allowTitleUpdate: Bool
+        allowTitleUpdate: Bool,
+        fallbackFeedURL: String? = nil
     ) async {
         do {
-            let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: feedURL, maxEntries: 12)
+            let parsed = try await RSSFeedFetcher.shared.fetchFeed(
+                from: feedURL,
+                maxEntries: 12,
+                fallbackFeedURL: fallbackFeedURL
+            )
             let inserted = ingestParsedFeed(
                 parsed,
                 subscriptionID: subscriptionID,
@@ -3560,6 +3575,20 @@ public final class ReaderPodAppStore {
             let wordCount = blocks.reduce(0) { $0 + $1.plainText.split(whereSeparator: \.isWhitespace).count }
             let estimatedMinutes = isVerifiedFull ? max(2, min(45, max(1, wordCount / 220))) : 3
 
+            let coverURL: URL? = {
+                let raw = entry.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let raw, !raw.isEmpty, let url = URL(string: raw),
+                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    return url
+                }
+                if let firstImg = entry.blocks.first(where: { $0.blockType == "image" && ($0.mediaRef?.isEmpty == false) })?.mediaRef,
+                   let url = URL(string: firstImg),
+                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" {
+                    return url
+                }
+                return nil
+            }()
+
             let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
                 articleID: "art-\(stableID)",
@@ -3588,8 +3617,17 @@ public final class ReaderPodAppStore {
                 transcriptSegments: [],
                 savedVia: .rss,
                 bodyCompleteness: entry.bodyCompleteness,
-                contentVersion: entry.contentVersion
+                contentVersion: entry.contentVersion,
+                discoveryCoverURL: coverURL
             ))
+            if let coverURL {
+                PodcastArtworkCache.store(
+                    url: coverURL,
+                    itemID: newItem.id,
+                    canonicalURL: newItem.canonicalURL,
+                    title: newItem.title
+                )
+            }
             nextInboxOrder -= 10.0
             items.insert(newItem, at: 0)
             persist(newItem, includeContent: isVerifiedFull && !blocks.isEmpty)

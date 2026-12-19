@@ -588,6 +588,7 @@ private struct SimilarArticleTileButton: View {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
                 FixedAspectImage(
                     url: card.coverImageURL.flatMap(URL.init(string:)),
+                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: card.canonicalURL),
                     aspectRatio: tileAspectRatio,
                     cornerRadius: DesignTokens.Radius.md,
                     contentMode: .fill,

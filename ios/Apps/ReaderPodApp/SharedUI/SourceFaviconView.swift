@@ -171,6 +171,7 @@ public struct SourceFaviconView: View {
     public let domain: String
     public let fallbackTitle: String
     public let artworkURL: URL?
+    public let artworkRefererURL: URL?
     public let size: CGFloat
     public let cornerRadius: CGFloat
     public let isCircular: Bool
@@ -215,6 +216,7 @@ public struct SourceFaviconView: View {
         domain: String,
         fallbackTitle: String = "",
         artworkURL: URL? = nil,
+        artworkRefererURL: URL? = nil,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10,
         isCircular: Bool = false,
@@ -223,6 +225,7 @@ public struct SourceFaviconView: View {
         self.domain = domain
         self.fallbackTitle = fallbackTitle
         self.artworkURL = artworkURL
+        self.artworkRefererURL = artworkRefererURL
         self.size = size
         self.cornerRadius = cornerRadius
         self.isCircular = isCircular
@@ -313,6 +316,7 @@ public struct SourceFaviconView: View {
             if let effectiveArtworkURL {
                 CachedRemoteImage(
                     url: effectiveArtworkURL,
+                    refererURL: artworkRefererURL,
                     content: { image in
                         image
                             .resizable()

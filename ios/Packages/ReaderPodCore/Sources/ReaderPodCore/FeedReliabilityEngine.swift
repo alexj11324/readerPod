@@ -50,6 +50,9 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
               !raw.isEmpty else {
             return .unknown
         }
+        if raw == "rsshub_unavailable" {
+            return .http5xx
+        }
         return FeedRefreshErrorCategory(rawValue: raw) ?? .unknown
     }
 
@@ -343,6 +346,7 @@ public struct EdgeFeedFetchResponseDTO: Codable, Equatable, Sendable {
     public let upstreamStatus: Int
     public let fetchedAt: String
     public let requestID: String?
+    public let discoveredVia: String?
     public let entries: [EdgeFeedEntryDTO]
 
     enum CodingKeys: String, CodingKey {
@@ -365,7 +369,373 @@ public struct EdgeFeedFetchResponseDTO: Codable, Equatable, Sendable {
         case upstreamStatus = "upstream_status"
         case fetchedAt = "fetched_at"
         case requestID = "request_id"
+        case discoveredVia = "discovered_via"
         case entries
+    }
+}
+
+// MARK: - Multi-Language Feed Directory & Auto-Discovery Resolve Wire DTOs (`/v1/feeds/directory`, `/v1/feeds/resolve`)
+
+public struct FeedDirectoryCapabilitiesDTO: Codable, Equatable, Hashable, Sendable {
+    public let rsshubEnabled: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case rsshubEnabled = "rsshub_enabled"
+    }
+
+    public init(rsshubEnabled: Bool) {
+        self.rsshubEnabled = rsshubEnabled
+    }
+}
+
+public struct FeedDirectoryLanguageCountDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let code: String
+    public let count: Int
+
+    public var id: String { code }
+
+    public init(code: String, count: Int) {
+        self.code = code
+        self.count = count
+    }
+}
+
+public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let feedURL: String
+    public let fallbackFeedURL: String?
+    public let siteURL: String
+    public let siteDomain: String
+    public let language: String
+    public let categories: [String]
+    public let sourceKind: String
+    public let transport: String
+    public let authorID: String?
+    public let featuredRank: Int?
+    public let subscriberCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case subtitle
+        case feedURL = "feed_url"
+        case fallbackFeedURL = "fallback_feed_url"
+        case siteURL = "site_url"
+        case siteDomain = "site_domain"
+        case language
+        case categories
+        case sourceKind = "source_kind"
+        case transport
+        case authorID = "author_id"
+        case featuredRank = "featured_rank"
+        case subscriberCount = "subscriber_count"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        feedURL: String,
+        fallbackFeedURL: String? = nil,
+        siteURL: String,
+        siteDomain: String,
+        language: String,
+        categories: [String],
+        sourceKind: String = "feed",
+        transport: String = "direct_rss",
+        authorID: String? = nil,
+        featuredRank: Int? = nil,
+        subscriberCount: Int? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.feedURL = feedURL
+        self.fallbackFeedURL = fallbackFeedURL
+        self.siteURL = siteURL
+        self.siteDomain = siteDomain
+        self.language = language
+        self.categories = categories
+        self.sourceKind = sourceKind
+        self.transport = transport
+        self.authorID = authorID
+        self.featuredRank = featuredRank
+        self.subscriberCount = subscriberCount
+    }
+
+    public var isRssHub: Bool {
+        transport == "rsshub" || FeedURLValidator.isRssHubScheme(feedURL)
+    }
+
+    /// Returns the feed URL to subscribe/preview given Edge's live `rsshub_enabled` capability.
+    /// When `rsshub_enabled == false`, seamlessly falls back to `fallbackFeedURL` if provided.
+    public func effectiveFeedURL(rsshubEnabled: Bool) -> String {
+        if isRssHub, !rsshubEnabled, let fallback = fallbackFeedURL, !fallback.isEmpty {
+            return fallback
+        }
+        return feedURL
+    }
+
+    /// Whether this item can be fetched right now given Edge's `rsshub_enabled` capability.
+    public func isAvailable(rsshubEnabled: Bool) -> Bool {
+        if !isRssHub || rsshubEnabled {
+            return true
+        }
+        return fallbackFeedURL?.isEmpty == false
+    }
+
+    public var resolvedFollowedSourceKind: FollowedSourceKind {
+        switch sourceKind.lowercased() {
+        case "writer": return .writer
+        case "newsletter": return .newsletter
+        default: return .feed
+        }
+    }
+
+    /// Clean human-readable URL/route label for Folo-style directory rows.
+    public var displayRouteSubtitle: String {
+        if isRssHub {
+            return feedURL
+        }
+        let cleaned = feedURL
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .replacingOccurrences(of: "www.", with: "")
+        return cleaned.hasSuffix("/") ? String(cleaned.dropLast()) : cleaned
+    }
+}
+
+public struct PlatformRouteBuilderDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let platform: String
+    public let icon: String
+    public let placeholder: String
+    public let example: String
+    public let hint: String
+    public let routeTemplate: String
+    public let siteDomain: String
+    public let languages: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case platform
+        case icon
+        case placeholder
+        case example
+        case hint
+        case routeTemplate = "route_template"
+        case siteDomain = "site_domain"
+        case languages
+    }
+
+    public init(
+        id: String,
+        platform: String,
+        icon: String,
+        placeholder: String,
+        example: String,
+        hint: String,
+        routeTemplate: String,
+        siteDomain: String,
+        languages: [String]
+    ) {
+        self.id = id
+        self.platform = platform
+        self.icon = icon
+        self.placeholder = placeholder
+        self.example = example
+        self.hint = hint
+        self.routeTemplate = routeTemplate
+        self.siteDomain = siteDomain
+        self.languages = languages
+    }
+
+    public var isRssHubTemplate: Bool {
+        FeedURLValidator.isRssHubScheme(routeTemplate)
+    }
+
+    public func buildRouteURL(from rawInput: String) -> String? {
+        FeedURLValidator.buildRouteURL(
+            template: routeTemplate,
+            rawInput: rawInput,
+            siteDomain: siteDomain
+        )
+    }
+}
+
+/// Bundled SSOT JSON file payload (`shared/feed-directory-v1.json` / `feed-directory-v1.json`).
+public struct FeedDirectoryBundleDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let items: [FeedDirectoryItemDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case items
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        items: [FeedDirectoryItemDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.items = items
+        self.routeBuilders = routeBuilders
+    }
+}
+
+/// Live Edge `GET /v1/feeds/directory` wire response DTO.
+public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let capabilities: FeedDirectoryCapabilitiesDTO
+    public let availableLanguages: [FeedDirectoryLanguageCountDTO]
+    public let availableCategories: [String]
+    public let items: [FeedDirectoryItemDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case capabilities
+        case availableLanguages = "available_languages"
+        case availableCategories = "available_categories"
+        case items
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        capabilities: FeedDirectoryCapabilitiesDTO,
+        availableLanguages: [FeedDirectoryLanguageCountDTO],
+        availableCategories: [String],
+        items: [FeedDirectoryItemDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.capabilities = capabilities
+        self.availableLanguages = availableLanguages
+        self.availableCategories = availableCategories
+        self.items = items
+        self.routeBuilders = routeBuilders
+    }
+}
+
+/// Live Edge `POST /v1/feeds/resolve` request payload.
+public struct FeedResolveRequestDTO: Codable, Equatable, Sendable {
+    public let input: String
+    public let langs: [String]?
+
+    public init(input: String, langs: [String]? = nil) {
+        self.input = input
+        self.langs = langs
+    }
+}
+
+public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let subtitle: String
+    public let feedURL: String
+    public let fallbackFeedURL: String?
+    public let siteURL: String
+    public let siteDomain: String
+    public let language: String?
+    public let categories: [String]
+    public let sourceKind: String
+    public let transport: String
+    public let discoveredVia: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case subtitle
+        case feedURL = "feed_url"
+        case fallbackFeedURL = "fallback_feed_url"
+        case siteURL = "site_url"
+        case siteDomain = "site_domain"
+        case language
+        case categories
+        case sourceKind = "source_kind"
+        case transport
+        case discoveredVia = "discovered_via"
+    }
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        feedURL: String,
+        fallbackFeedURL: String? = nil,
+        siteURL: String,
+        siteDomain: String,
+        language: String? = nil,
+        categories: [String] = [],
+        sourceKind: String = "feed",
+        transport: String = "direct_rss",
+        discoveredVia: String = "directory"
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.feedURL = feedURL
+        self.fallbackFeedURL = fallbackFeedURL
+        self.siteURL = siteURL
+        self.siteDomain = siteDomain
+        self.language = language
+        self.categories = categories
+        self.sourceKind = sourceKind
+        self.transport = transport
+        self.discoveredVia = discoveredVia
+    }
+
+    public var isRssHub: Bool {
+        transport == "rsshub" || FeedURLValidator.isRssHubScheme(feedURL)
+    }
+
+    public func toDirectoryItemDTO() -> FeedDirectoryItemDTO {
+        FeedDirectoryItemDTO(
+            id: id,
+            title: title,
+            subtitle: subtitle,
+            feedURL: feedURL,
+            fallbackFeedURL: fallbackFeedURL,
+            siteURL: siteURL,
+            siteDomain: siteDomain,
+            language: language ?? "en",
+            categories: categories,
+            sourceKind: sourceKind,
+            transport: transport
+        )
+    }
+}
+
+/// Live Edge `POST /v1/feeds/resolve` wire response DTO.
+public struct FeedResolveResponseDTO: Codable, Equatable, Sendable {
+    public let contractVersion: Int
+    public let queryKind: String
+    public let candidates: [FeedResolveCandidateDTO]
+    public let routeBuilders: [PlatformRouteBuilderDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case contractVersion = "contract_version"
+        case queryKind = "query_kind"
+        case candidates
+        case routeBuilders = "route_builders"
+    }
+
+    public init(
+        contractVersion: Int = 1,
+        queryKind: String,
+        candidates: [FeedResolveCandidateDTO],
+        routeBuilders: [PlatformRouteBuilderDTO]
+    ) {
+        self.contractVersion = contractVersion
+        self.queryKind = queryKind
+        self.candidates = candidates
+        self.routeBuilders = routeBuilders
     }
 }
 
