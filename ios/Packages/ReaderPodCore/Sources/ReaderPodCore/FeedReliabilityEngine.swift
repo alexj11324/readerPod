@@ -415,6 +415,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
     public let authorID: String?
     public let featuredRank: Int?
     public let subscriberCount: Int?
+    public let originSource: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -431,6 +432,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         case authorID = "author_id"
         case featuredRank = "featured_rank"
         case subscriberCount = "subscriber_count"
+        case originSource = "origin_source"
     }
 
     public init(
@@ -447,7 +449,8 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         transport: String = "direct_rss",
         authorID: String? = nil,
         featuredRank: Int? = nil,
-        subscriberCount: Int? = nil
+        subscriberCount: Int? = nil,
+        originSource: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -463,6 +466,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         self.authorID = authorID
         self.featuredRank = featuredRank
         self.subscriberCount = subscriberCount
+        self.originSource = originSource
     }
 
     public var isRssHub: Bool {
@@ -504,6 +508,145 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
             .replacingOccurrences(of: "http://", with: "")
             .replacingOccurrences(of: "www.", with: "")
         return cleaned.hasSuffix("/") ? String(cleaned.dropLast()) : cleaned
+    }
+
+    /// Compact single-line domain or short `rsshub://` route for minimalist directory rows.
+    /// - Direct HTTP(S) feeds show the clean host (e.g. `openai.com`, `sspai.com`, `sebastianraschka.com`).
+    /// - Active `rsshub://` routes show a crisp short route (e.g. `rsshub://github/trending`, `rsshub://sspai/index`).
+    public func cleanDisplayDomain(rsshubEnabled: Bool) -> String {
+        let effective = effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+        if FeedURLValidator.isRssHubScheme(effective) {
+            return Self.compactRssHubDisplayRoute(effective)
+        }
+        let trimmedDomain = siteDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = trimmedDomain.isEmpty
+            ? (FeedURLValidator.siteDomain(forFeedURL: effective) ?? effective)
+            : trimmedDomain
+        return Self.compactSiteDomain(resolved)
+    }
+
+    /// Round-robin interleaves items across normalized language buckets so no single language
+    /// dominates the top of multi-language discovery lists (`Popular`, category views, etc.).
+    public static func interleavedByLanguage(
+        _ items: [FeedDirectoryItemDTO],
+        preferredLanguages: [String]?,
+        normalizeLanguage: (String) -> String
+    ) -> [FeedDirectoryItemDTO] {
+        guard items.count > 1 else { return items }
+
+        var buckets: [String: [FeedDirectoryItemDTO]] = [:]
+        for item in items {
+            let code = normalizeLanguage(item.language)
+            buckets[code, default: []].append(item)
+        }
+
+        for key in buckets.keys {
+            buckets[key]?.sort { lhs, rhs in
+                let lRank = lhs.featuredRank ?? 999
+                let rRank = rhs.featuredRank ?? 999
+                if lRank != rRank { return lRank < rRank }
+                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+            }
+        }
+
+        guard buckets.count > 1 else {
+            return buckets.values.first ?? items
+        }
+
+        var orderedKeys: [String] = []
+        var seenKeys = Set<String>()
+        if let preferredLanguages {
+            for raw in preferredLanguages {
+                let normalized = normalizeLanguage(raw)
+                if buckets[normalized] != nil, seenKeys.insert(normalized).inserted {
+                    orderedKeys.append(normalized)
+                }
+            }
+        }
+
+        let remainingKeys = buckets.keys
+            .filter { !seenKeys.contains($0) }
+            .sorted { lhs, rhs in
+                let lItems = buckets[lhs] ?? []
+                let rItems = buckets[rhs] ?? []
+                let lBest = lItems.first?.featuredRank ?? 999
+                let rBest = rItems.first?.featuredRank ?? 999
+                if lBest != rBest { return lBest < rBest }
+                if lItems.count != rItems.count { return lItems.count > rItems.count }
+                return lhs < rhs
+            }
+        orderedKeys.append(contentsOf: remainingKeys)
+
+        var result: [FeedDirectoryItemDTO] = []
+        result.reserveCapacity(items.count)
+        var round = 0
+        var addedAny = true
+        while addedAny {
+            addedAny = false
+            for key in orderedKeys {
+                if let bucket = buckets[key], round < bucket.count {
+                    result.append(bucket[round])
+                    addedAny = true
+                }
+            }
+            round += 1
+        }
+        return result
+    }
+
+    private static func compactSiteDomain(_ raw: String) -> String {
+        var host = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if host.hasPrefix("https://") {
+            host = String(host.dropFirst("https://".count))
+        } else if host.hasPrefix("http://") {
+            host = String(host.dropFirst("http://".count))
+        }
+        if let slashIndex = host.firstIndex(of: "/") {
+            host = String(host[..<slashIndex])
+        }
+        for prefix in ["www.", "m.", "feeds.", "feed.", "rss."] where host.hasPrefix(prefix) {
+            let candidate = String(host.dropFirst(prefix.count))
+            if candidate.contains(".") {
+                host = candidate
+            }
+        }
+        let labels = host.split(separator: ".").map(String.init)
+        if labels.count >= 3, host.count > 24,
+           ["magazine", "newsletter", "articles"].contains(labels[0]) {
+            return labels.dropFirst().joined(separator: ".")
+        }
+        return host
+    }
+
+    private static func compactRssHubDisplayRoute(_ raw: String) -> String {
+        guard let parsed = FeedURLValidator.parseRssHubRoute(raw) else {
+            let stripped = raw.split(separator: "?", maxSplits: 1).first.map(String.init) ?? raw
+            return stripped.hasSuffix("/") ? String(stripped.dropLast()) : stripped
+        }
+        let pathOnly = parsed.path.split(separator: "?", maxSplits: 1).first.map(String.init) ?? parsed.path
+        let segments = pathOnly.split(separator: "/").map(String.init)
+        guard !segments.isEmpty else {
+            return "rsshub://\(parsed.namespace)"
+        }
+        if segments.count == 1 {
+            return "rsshub://\(parsed.namespace)/\(segments[0])"
+        }
+        let entityContainers: Set<String> = [
+            "user", "channel", "board", "release", "subreddit", "space", "tag", "u", "c"
+        ]
+        if entityContainers.contains(segments[0].lowercased()) {
+            return "rsshub://\(parsed.namespace)/\(segments[0])/\(segments[1])"
+        }
+        if segments.count == 2 {
+            let twoSegment = "rsshub://\(parsed.namespace)/\(segments[0])/\(segments[1])"
+            let trailingQualifiers: Set<String> = [
+                "24h", "daily", "weekly", "monthly", "any", "all", "global", "latest"
+            ]
+            if twoSegment.count <= 24 && !trailingQualifiers.contains(segments[1].lowercased()) {
+                return twoSegment
+            }
+        }
+        return "rsshub://\(parsed.namespace)/\(segments[0])"
     }
 }
 

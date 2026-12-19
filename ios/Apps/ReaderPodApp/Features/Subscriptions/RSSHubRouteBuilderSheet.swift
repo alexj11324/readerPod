@@ -1,14 +1,13 @@
 import ReaderPodCore
 import SwiftUI
 
-// MARK: - Shared Folo-Style Ranked Feed Directory Row (Reused by AddSourcesView & Feeds Empty State)
+// MARK: - Shared Minimalist 2-Line Feed Directory Row (Reused by AddSourcesView & Feeds Empty State)
 
-/// Clean native content-layer feed discovery row (zero Liquid Glass, strict 4-Class Image Separation,
-/// canonical DesignTokens, >= 44pt interactive Follow/Following toggle, zero fabricated subscriber counts).
+/// Clean native content-layer feed discovery row (zero Liquid Glass, zero fake rank numbers,
+/// zero inline language pills, strict 4-Class Image Separation, canonical DesignTokens,
+/// >= 44pt interactive Follow/Following toggle, zero fabricated subscriber counts).
 struct FeedDirectoryRow: View {
     let item: FeedDirectoryItemDTO
-    let rank: Int?
-    let showLanguageBadge: Bool
     let isFollowing: Bool
     let isResolving: Bool
     let rsshubEnabled: Bool
@@ -19,8 +18,6 @@ struct FeedDirectoryRow: View {
 
     init(
         item: FeedDirectoryItemDTO,
-        rank: Int? = nil,
-        showLanguageBadge: Bool = false,
         isFollowing: Bool,
         isResolving: Bool,
         rsshubEnabled: Bool,
@@ -28,8 +25,6 @@ struct FeedDirectoryRow: View {
         onTapRow: (() -> Void)? = nil
     ) {
         self.item = item
-        self.rank = rank
-        self.showLanguageBadge = showLanguageBadge
         self.isFollowing = isFollowing
         self.isResolving = isResolving
         self.rsshubEnabled = rsshubEnabled
@@ -37,21 +32,30 @@ struct FeedDirectoryRow: View {
         self.onTapRow = onTapRow
     }
 
-    private var isTopThreeRank: Bool {
-        guard let rank else { return false }
-        return (1...3).contains(rank)
+    /// Source-compatibility initializer for unowned search subviews (`AddSourcesCategoryView`).
+    /// Rank columns and inline language pills are intentionally removed across all directory rows.
+    init(
+        item: FeedDirectoryItemDTO,
+        rank _: Int?,
+        showLanguageBadge _: Bool,
+        isFollowing: Bool,
+        isResolving: Bool,
+        rsshubEnabled: Bool,
+        onToggleFollow: @escaping () -> Void,
+        onTapRow: (() -> Void)? = nil
+    ) {
+        self.init(
+            item: item,
+            isFollowing: isFollowing,
+            isResolving: isResolving,
+            rsshubEnabled: rsshubEnabled,
+            onToggleFollow: onToggleFollow,
+            onTapRow: onTapRow
+        )
     }
 
-    private var effectiveSubtitleRoute: String {
-        let effective = item.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
-        if FeedURLValidator.isRssHubScheme(effective) {
-            return effective
-        }
-        let cleaned = effective
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-            .replacingOccurrences(of: "www.", with: "")
-        return cleaned.hasSuffix("/") ? String(cleaned.dropLast()) : cleaned
+    private var cleanSubtitleDomain: String {
+        item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled)
     }
 
     var body: some View {
@@ -72,11 +76,11 @@ struct FeedDirectoryRow: View {
                     } else {
                         Text(isFollowing ? "Following" : "Follow")
                             .font(DesignTokens.Typography.footnote.weight(.semibold))
-                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
                 .foregroundStyle(isFollowing ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
-                .padding(.horizontal, DesignTokens.Spacing.sm + 4)
+                .padding(.horizontal, DesignTokens.Spacing.md)
                 .frame(minWidth: 74, minHeight: 32)
                 .background(
                     isFollowing
@@ -96,39 +100,19 @@ struct FeedDirectoryRow: View {
     }
 
     private var rowLabelContent: some View {
-        HStack(spacing: DesignTokens.Spacing.sm + 2) {
-            if let rank {
-                Text("\(rank)")
-                    .font(DesignTokens.Typography.subheadlineSemibold.monospacedDigit())
-                    .foregroundStyle(isTopThreeRank ? DesignTokens.Colors.accent : DesignTokens.Colors.textSecondary)
-                    .frame(width: 20, alignment: .center)
-                    .accessibilityLabel("Rank \(rank)")
-            }
-
+        HStack(spacing: DesignTokens.Spacing.md) {
             leadingIcon
 
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(item.title)
                     .font(DesignTokens.Typography.body.weight(.semibold))
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
 
-                HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
-                    Text(effectiveSubtitleRoute)
-                        .font(.caption)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if showLanguageBadge {
-                        Text(LanguagePreferences.shortDisplayName(for: item.language))
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color(.tertiarySystemFill), in: Capsule())
-                            .fixedSize()
-                    }
-                }
+                Text(cleanSubtitleDomain)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Spacer(minLength: 0)
@@ -147,15 +131,15 @@ struct FeedDirectoryRow: View {
                 authorName: item.title,
                 domain: item.siteDomain,
                 authorID: resolvedAuthorID,
-                size: 42,
-                cornerRadius: 21,
+                size: 40,
+                cornerRadius: 20,
                 isCircular: true
             )
         } else {
             SourceFaviconView(
                 domain: item.siteDomain,
                 fallbackTitle: item.title,
-                size: 42,
+                size: 40,
                 cornerRadius: DesignTokens.Radius.sm,
                 preferSiteIconOnly: true
             )
@@ -393,42 +377,16 @@ public struct RSSHubRouteBuilderSheet: View {
     }
 }
 
-// MARK: - Shared Add Sources Discovery Subviews (Language + Category Bar, Route Builder Strip, Ranked Directory Section)
+// MARK: - Shared Add Sources Discovery Subviews (Uniform Category Bar & Minimal Grouped Directory Card)
 
-struct FeedDirectoryLanguageAndCategoryBar: View {
-    let languagePillLabel: String
+struct FeedDirectoryCategoryBar: View {
     @Binding var selectedCategory: FeedDirectoryCategory
-    let onTapLanguagePicker: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: DesignTokens.Spacing.sm) {
-                Button(action: onTapLanguagePicker) {
-                    HStack(spacing: DesignTokens.Spacing.xs) {
-                        Image(systemName: "globe")
-                            .font(DesignTokens.Typography.captionSemibold)
-                        Text(languagePillLabel)
-                            .font(DesignTokens.Typography.footnote.weight(.semibold))
-                            .lineLimit(1)
-                        Image(systemName: "chevron.down")
-                            .font(.caption2.weight(.bold))
-                    }
-                    .foregroundStyle(DesignTokens.Colors.accent)
-                    .padding(.horizontal, DesignTokens.Spacing.md)
-                    .frame(minHeight: 34)
-                    .background(
-                        DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
-                        in: Capsule()
-                    )
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Feed languages: \(languagePillLabel)")
-                .accessibilityIdentifier("add_sources.language_picker")
-
                 ForEach(FeedDirectoryCategory.allCases) { category in
                     let isSelected = selectedCategory == category
                     Button {
@@ -438,6 +396,7 @@ struct FeedDirectoryLanguageAndCategoryBar: View {
                     } label: {
                         Text(category.title)
                             .font(DesignTokens.Typography.footnote.weight(.semibold))
+                            .fixedSize()
                             .foregroundStyle(isSelected ? DesignTokens.Colors.systemBackground : DesignTokens.Colors.textPrimary)
                             .padding(.horizontal, DesignTokens.Spacing.md)
                             .frame(minHeight: 34)
@@ -462,100 +421,50 @@ struct FeedDirectoryLanguageAndCategoryBar: View {
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
         }
-        .padding(.bottom, DesignTokens.Spacing.xs)
-        .background(DesignTokens.Colors.groupedSurface)
+        .background(DesignTokens.Colors.canvas(for: colorScheme))
     }
 }
 
-struct FeedRouteBuilderQuickStrip: View {
-    let builders: [PlatformRouteBuilderDTO]
-    let onSelectBuilder: (String?) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack {
-                Text("Follow by Platform Handle")
-                    .font(DesignTokens.Typography.footnote.weight(.semibold))
-                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-                Spacer()
-                Button {
-                    onSelectBuilder(nil)
-                } label: {
-                    Text("Custom")
-                        .font(DesignTokens.Typography.footnote.weight(.semibold))
-                        .foregroundStyle(DesignTokens.Colors.accent)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("addSources.routeBuilder.openAll")
-            }
-            .padding(.horizontal, DesignTokens.Spacing.lg)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    ForEach(builders) { builder in
-                        Button {
-                            onSelectBuilder(builder.id)
-                        } label: {
-                            HStack(spacing: DesignTokens.Spacing.xs) {
-                                Image(systemName: builder.icon)
-                                    .font(DesignTokens.Typography.caption)
-                                    .foregroundStyle(DesignTokens.Colors.accent)
-                                Text(builder.platform)
-                                    .font(DesignTokens.Typography.footnote.weight(.medium))
-                                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            }
-                            .padding(.horizontal, DesignTokens.Spacing.md)
-                            .frame(minHeight: 36)
-                            .background(DesignTokens.Colors.groupedSurface, in: Capsule())
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(
-                                        DesignTokens.Colors.hairlineBorder(for: colorScheme),
-                                        lineWidth: DesignTokens.Border.hairline
-                                    )
-                            )
-                            .frame(minHeight: 44)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("addSources.routeBuilder.\(builder.id)")
-                    }
-                }
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-            }
-        }
-    }
-}
-
-struct FeedDirectoryRankedListSection: View {
+struct FeedDirectoryListSection: View {
     let title: String
     let emptyCategoryTitle: String
+    let languageLabel: String
     let items: [FeedDirectoryItemDTO]
-    let showRank: Bool
-    let showLanguageBadge: Bool
     let isLoading: Bool
     let rsshubEnabled: Bool
     let isFollowing: (FeedDirectoryItemDTO) -> Bool
     let isResolving: (FeedDirectoryItemDTO) -> Bool
     let onToggleFollow: (FeedDirectoryItemDTO) -> Void
     let onTapRow: (FeedDirectoryItemDTO) -> Void
+    let onTapLanguageFilter: () -> Void
     let onShowAllLanguages: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-            HStack {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
                 Text(title)
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
-                Spacer()
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: DesignTokens.Spacing.xs)
+
                 if isLoading && items.isEmpty {
                     ProgressView().controlSize(.small)
+                } else {
+                    Button(action: onTapLanguageFilter) {
+                        Text(languageLabel)
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .fixedSize()
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Filter feed languages: \(languageLabel)")
+                    .accessibilityIdentifier("addSources.section.languageCaption")
                 }
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -566,10 +475,13 @@ struct FeedDirectoryRankedListSection: View {
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+
                     Button(action: onShowAllLanguages) {
                         Text("Show All Languages")
                             .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(DesignTokens.Colors.accent)
+                            .fixedSize()
                             .padding(.horizontal, DesignTokens.Spacing.lg)
                             .frame(minHeight: 44)
                             .background(
@@ -588,8 +500,6 @@ struct FeedDirectoryRankedListSection: View {
                     ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
                         FeedDirectoryRow(
                             item: item,
-                            rank: showRank ? (index + 1) : nil,
-                            showLanguageBadge: showLanguageBadge,
                             isFollowing: isFollowing(item),
                             isResolving: isResolving(item),
                             rsshubEnabled: rsshubEnabled,
@@ -601,7 +511,7 @@ struct FeedDirectoryRankedListSection: View {
 
                         if index < items.count - 1 {
                             Divider()
-                                .padding(.leading, showRank ? 96 : 70)
+                                .padding(.leading, 68)
                         }
                     }
                 }
@@ -623,12 +533,12 @@ struct FeedDirectoryRankedListSection: View {
     }
 }
 
-// MARK: - Compact Trending Section for Feeds Empty State (Zero-Subscription Discovery)
+// MARK: - Compact Popular Section for Feeds Empty State (Zero-Subscription Discovery)
 
 /// Shown inside `InboxListView` when the user is entitled to Feeds and follows zero feeds/writers.
-/// Reuses `FeedDirectoryService` + `FeedDirectoryRow` directly — zero duplicate row clones,
+/// Reuses `FeedDirectoryService` + rank-free 2-line `FeedDirectoryRow` directly — zero duplicate row clones,
 /// zero `.readerPodGlass*` on content cards, zero fabricated subscriber counts.
-struct FeedsEmptyTrendingSection: View {
+struct FeedsEmptyPopularSection: View {
     @Bindable var store: ReaderPodAppStore
     @Bindable var preferences: LanguagePreferences
     @Bindable var directory: FeedDirectoryService
@@ -641,18 +551,14 @@ struct FeedsEmptyTrendingSection: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var resolvingKeys: Set<String> = []
 
-    private var trendingItems: [FeedDirectoryItemDTO] {
-        directory.trendingItems(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 8)
-    }
-
-    private var showLanguageBadge: Bool {
-        preferences.feedDiscoveryShowAllLanguages || preferences.feedDiscoveryLanguages.count > 1
+    private var popularItems: [FeedDirectoryItemDTO] {
+        directory.popularItems(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-            HStack(spacing: DesignTokens.Spacing.sm) {
-                Text("Trending")
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+                Text("Popular")
                     .font(DesignTokens.Typography.sectionHeader)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .fixedSize()
@@ -660,23 +566,17 @@ struct FeedsEmptyTrendingSection: View {
                 Button(action: onTapLanguagePicker) {
                     HStack(spacing: DesignTokens.Spacing.xs) {
                         Image(systemName: "globe")
-                            .font(.caption2.weight(.semibold))
+                            .font(DesignTokens.Typography.caption)
                         Text(preferences.feedDiscoveryPillLabel)
-                            .font(DesignTokens.Typography.captionSemibold)
+                            .font(DesignTokens.Typography.footnote)
                             .fixedSize()
                     }
-                    .foregroundStyle(DesignTokens.Colors.accent)
-                    .padding(.horizontal, DesignTokens.Spacing.sm)
-                    .frame(minHeight: 28)
-                    .background(
-                        DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.20 : 0.12),
-                        in: Capsule()
-                    )
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Trending feed languages: \(preferences.feedDiscoveryPillLabel)")
+                .accessibilityLabel("Popular feed languages: \(preferences.feedDiscoveryPillLabel)")
                 .accessibilityIdentifier("feeds.empty.trending.language_picker")
 
                 Spacer(minLength: DesignTokens.Spacing.xs)
@@ -694,25 +594,23 @@ struct FeedsEmptyTrendingSection: View {
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
 
-            if trendingItems.isEmpty && directory.isLoadingDirectory {
+            if popularItems.isEmpty && directory.isLoadingDirectory {
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     ProgressView().controlSize(.small)
-                    Text("Loading trending feeds…")
+                    Text("Loading popular feeds…")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .padding(.vertical, DesignTokens.Spacing.md)
-            } else if !trendingItems.isEmpty {
+            } else if !popularItems.isEmpty {
                 VStack(spacing: 0) {
-                    ForEach(Array(trendingItems.enumerated()), id: \.element.id) { index, item in
+                    ForEach(Array(popularItems.enumerated()), id: \.element.id) { index, item in
                         let existing = matchingSubscription(for: item)
                         let effectiveURL = item.effectiveFeedURL(rsshubEnabled: directory.rsshubEnabled)
                         let key = AuthorIdentityMatcher.normalizedFeedURL(effectiveURL)
                         FeedDirectoryRow(
                             item: item,
-                            rank: index + 1,
-                            showLanguageBadge: showLanguageBadge,
                             isFollowing: existing != nil,
                             isResolving: resolvingKeys.contains(key),
                             rsshubEnabled: directory.rsshubEnabled,
@@ -723,12 +621,12 @@ struct FeedsEmptyTrendingSection: View {
                                 onSelectFeed(item)
                             }
                         )
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .accessibilityIdentifier("feeds.empty.trending.row.\(item.id)")
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .accessibilityIdentifier("feeds.empty.popular.row.\(item.id)")
 
-                        if index < trendingItems.count - 1 {
+                        if index < popularItems.count - 1 {
                             Divider()
-                                .padding(.leading, 88)
+                                .padding(.leading, 68)
                         }
                     }
                 }
@@ -797,7 +695,7 @@ struct FeedsEmptyTrendingSection: View {
 }
 
 /// Complete zero-subscription empty state for the Feeds tab (`InboxListView`):
-/// concise intro + primary Add Feeds/Newsletters triggers + compact Trending discovery list.
+/// concise intro + primary Add Feeds/Newsletters triggers + calm Popular discovery list.
 struct FeedsZeroSubscriptionsEmptyView: View {
     @Bindable var store: ReaderPodAppStore
     @Bindable var preferences: LanguagePreferences
@@ -815,11 +713,13 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                     Text("No Feed Updates")
                         .font(.title3.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
 
                     Text("Follow writers, newsletters, or RSS feeds to receive new issues here.")
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                         .padding(.horizontal, DesignTokens.Spacing.xl)
                 }
 
@@ -832,6 +732,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                     } label: {
                         Text("Add Feeds")
                             .font(DesignTokens.Typography.subheadlineSemibold)
+                            .fixedSize()
                             .foregroundStyle(DesignTokens.Colors.systemBackground)
                             .padding(.horizontal, DesignTokens.Spacing.lg)
                             .frame(minHeight: 44)
@@ -853,6 +754,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
                     } label: {
                         Text(gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Newsletters")
                             .font(DesignTokens.Typography.subheadlineSemibold)
+                            .fixedSize()
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
                             .padding(.horizontal, DesignTokens.Spacing.lg)
                             .frame(minHeight: 44)
@@ -866,7 +768,7 @@ struct FeedsZeroSubscriptionsEmptyView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, DesignTokens.Spacing.xl)
 
-            FeedsEmptyTrendingSection(
+            FeedsEmptyPopularSection(
                 store: store,
                 preferences: preferences,
                 directory: directory,

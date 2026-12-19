@@ -306,18 +306,25 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "add_sources"]
         app.launch()
 
-        let languagePill = app.buttons["add_sources.language_picker"].firstMatch
-        XCTAssertTrue(languagePill.waitForExistence(timeout: 6), "Multi-language picker pill must appear in Add Sources")
-        XCTAssertTrue(languagePill.isHittable, "Language picker pill must be hittable")
-        snap("add_sources_trending")
+        let languageButton = app.buttons["add_sources.language_picker"].firstMatch
+        XCTAssertTrue(languageButton.waitForExistence(timeout: 6), "Streamlined toolbar language filter button must appear in Add Sources")
+        XCTAssertTrue(languageButton.isHittable, "Toolbar language filter button must be hittable")
 
-        languagePill.tap()
+        let popularChip = app.buttons["addSources.categoryChip.popular"].firstMatch
+        XCTAssertTrue(popularChip.waitForExistence(timeout: 5), "Popular category chip must appear in Add Sources")
+        XCTAssertTrue(app.staticTexts["Popular"].firstMatch.waitForExistence(timeout: 5), "Popular section header must appear")
+        XCTAssertFalse(app.staticTexts["Trending Feeds"].exists, "Legacy 'Trending Feeds' header must not appear")
+        XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
+        XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
+        snap("add_sources_popular")
+
+        languageButton.tap()
         let doneButton = app.buttons["feedLanguages.doneButton"].firstMatch
         XCTAssertTrue(doneButton.waitForExistence(timeout: 5), "Language picker sheet must present with Done action")
         snap("add_sources_languages")
         doneButton.tap()
 
-        XCTAssertTrue(languagePill.waitForExistence(timeout: 5), "Language picker sheet must dismiss cleanly")
+        XCTAssertTrue(languageButton.waitForExistence(timeout: 5), "Language picker sheet must dismiss cleanly")
         try app.performAccessibilityAudit(for: .textClipped) { issue in
             // iOS 27's native UISearchBar placeholder reports a system-internal textClipped audit
             // on the SearchField itself; keep strict .textClipped enforcement on all app views.
@@ -330,9 +337,16 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "feeds_empty"]
         app.launch()
 
+        let popularHeader = app.staticTexts["Popular"].firstMatch
+        XCTAssertTrue(popularHeader.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular section")
+        XCTAssertFalse(app.staticTexts["Trending"].exists, "Legacy 'Trending' header must not appear in Feeds empty state")
+        XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Feeds empty state")
+
+        let languageTrigger = app.buttons["feeds.empty.trending.language_picker"].firstMatch
+        XCTAssertTrue(languageTrigger.waitForExistence(timeout: 4), "Quiet language filter trigger must appear beside Popular")
         let seeAll = app.buttons["feeds.empty.trending.see_all"].firstMatch
-        XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Trending See All action")
-        snap("feeds_empty_trending")
+        XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular See All action")
+        snap("feeds_empty_popular")
         try app.performAccessibilityAudit(for: .textClipped)
     }
     /// At large type the checkout scrolls; it must not pin a screen-height footer
