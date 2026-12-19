@@ -62,6 +62,7 @@ export interface FolioChatGenerationParams {
   resolveBlockId?: (locatorId: string) => string;
   preAdmission?: EdgeLiveAdmissionHandle;
   abortSignal?: AbortSignal;
+  omitLogPayload?: boolean;
 }
 
 export type FolioChatStreamEvent =
@@ -99,6 +100,7 @@ function createChatModel(params: FolioChatGenerationParams, streaming: boolean) 
     action: streaming ? "folio:qa_structured_stream" : "folio:qa_structured",
     trigger: "user_tap_folio",
     preAdmission: params.preAdmission,
+    omitLogPayload: params.omitLogPayload,
   });
 }
 
