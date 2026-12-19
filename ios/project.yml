@@ -12,11 +12,13 @@ fileGroups:
 
 configs:
   Debug: debug
+  Development: debug
   Staging: release
   Release: release
 
 configFiles:
   Debug: Config/Debug.xcconfig
+  Development: Config/Development.xcconfig
   Staging: Config/Staging.xcconfig
   Release: Config/Release.xcconfig
 
@@ -31,6 +33,10 @@ settings:
     STRING_CATALOG_GENERATE_SYMBOLS: YES
     CLANG_CXX_LANGUAGE_STANDARD: "gnu++20"
     GCC_C_LANGUAGE_STANDARD: gnu17
+    READERPOD_APP_GROUP: group.app.readerpod.shared
+    READERPOD_APP_SCHEME: readerpod
+    READERPOD_APP_DISPLAY_NAME: ReaderPod
+    READERPOD_SHARE_DISPLAY_NAME: Save to ReaderPod
 
 packages:
   ReaderPodCore:
@@ -81,6 +87,26 @@ targets:
       - target: ShareExtension
         embed: true
     preBuildScripts:
+      - name: Require isolated ReaderPod Dev config
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          [ "${CONFIGURATION:-}" = "Development" ] || exit 0
+          case "${CLERK_PUBLISHABLE_KEY:-}" in
+            pk_test_?*) ;;
+            *) echo "error: ReaderPod Dev requires its Clerk development publishable key."; exit 1 ;;
+          esac
+          case "${REVENUECAT_PUBLIC_API_KEY:-}" in
+            test_?*) ;;
+            *) echo "error: ReaderPod Dev requires a RevenueCat Test Store key."; exit 1 ;;
+          esac
+          case "${API_BASE_URL:-}" in
+            https://getreaderpod.app*|https://readerpod-edge-gateway.orvilo-preview.workers.dev*)
+              echo "error: ReaderPod Dev cannot use the production API."; exit 1 ;;
+            https://?*) ;;
+            *) echo "error: ReaderPod Dev requires an independently configured HTTPS development API."; exit 1 ;;
+          esac
+
       - name: Validate Release Production Client Keys (Fail-Fast)
         basedOnDependencyAnalysis: false
         script: |
@@ -160,11 +186,14 @@ targets:
         API_BASE_URL: "$(API_BASE_URL)"
         READERPOD_ENVIRONMENT: "$(READERPOD_ENVIRONMENT)"
         APP_STORE_ID: "$(APP_STORE_ID)"
+        CFBundleDisplayName: "$(READERPOD_APP_DISPLAY_NAME)"
+        READERPOD_APP_GROUP: "$(READERPOD_APP_GROUP)"
+        READERPOD_APP_SCHEME: "$(READERPOD_APP_SCHEME)"
         CFBundleURLTypes:
-          - CFBundleURLName: app.readerpod.ios
+          - CFBundleURLName: "$(PRODUCT_BUNDLE_IDENTIFIER)"
             CFBundleURLSchemes:
-              - app.readerpod.ios
-              - readerpod
+              - "$(PRODUCT_BUNDLE_IDENTIFIER)"
+              - "$(READERPOD_APP_SCHEME)"
         UIAppFonts:
           - Newsreader-Regular.ttf
           - Literata-Regular.ttf
@@ -206,6 +235,16 @@ targets:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_ALLOWED: YES
+      configs:
+        Development:
+          PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.dev
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG READERPOD_DEV
+          READERPOD_APP_GROUP: group.app.readerpod.dev.shared
+          READERPOD_APP_SCHEME: readerpod-dev
+          READERPOD_APP_DISPLAY_NAME: ReaderPod Dev
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Apple Development
+          PROVISIONING_PROFILE_SPECIFIER: "$(READERPOD_DEV_APP_PROFILE)"
 
   ShareExtension:
     type: app-extension
@@ -221,7 +260,9 @@ targets:
     info:
       path: Apps/ShareExtension/Info.plist
       properties:
-        CFBundleDisplayName: Save to ReaderPod
+        CFBundleDisplayName: "$(READERPOD_SHARE_DISPLAY_NAME)"
+        READERPOD_APP_GROUP: "$(READERPOD_APP_GROUP)"
+        READERPOD_APP_SCHEME: "$(READERPOD_APP_SCHEME)"
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
@@ -246,6 +287,15 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         CODE_SIGNING_ALLOWED: YES
         APPLICATION_EXTENSION_API_ONLY: YES
+      configs:
+        Development:
+          PRODUCT_BUNDLE_IDENTIFIER: app.readerpod.ios.dev.share
+          READERPOD_APP_GROUP: group.app.readerpod.dev.shared
+          READERPOD_APP_SCHEME: readerpod-dev
+          READERPOD_SHARE_DISPLAY_NAME: Save to ReaderPod Dev
+          CODE_SIGN_STYLE: Manual
+          CODE_SIGN_IDENTITY: Apple Development
+          PROVISIONING_PROFILE_SPECIFIER: "$(READERPOD_DEV_SHARE_PROFILE)"
 
   ReaderPodAppTests:
     type: bundle.unit-test
@@ -317,6 +367,17 @@ schemes:
         - path: TestPlans/UBSan.xctestplan
         - path: TestPlans/ReleasePerformance.xctestplan
         - path: TestPlans/DiagnosticDeep.xctestplan
+  ReaderPodDev:
+    build:
+      targets:
+        ReaderPodApp: [run, analyze]
+        ShareExtension: [run, analyze]
+    run:
+      config: Development
+    analyze:
+      config: Development
+    archive:
+      config: Development
   ReaderPodReleasePerformance:
     build:
       targets:

@@ -4,7 +4,7 @@
 <dict>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.app.readerpod.shared</string>
+		<string>$(READERPOD_APP_GROUP)</string>
 	</array>
 	<key>com.apple.developer.applesignin</key>
 	<array>

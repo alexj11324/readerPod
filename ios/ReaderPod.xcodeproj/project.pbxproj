@@ -426,6 +426,7 @@
 		C111F57F9FAB447E3F39730C /* AuthorIdentityAndIATests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AuthorIdentityAndIATests.swift; sourceTree = "<group>"; };
 		C388707C2A6E1753661DFA4B /* Vollkorn-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Vollkorn-Regular.ttf"; sourceTree = "<group>"; };
 		C426756D527D9EE79E1813AC /* LibrarySearchChrome.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LibrarySearchChrome.swift; sourceTree = "<group>"; };
+		C6CAD5B92FB7CB8CA3B54FD5 /* Development.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Development.xcconfig; sourceTree = "<group>"; };
 		C7AE296333E5B1E6C6E37D8F /* fish_en_ethan.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_ethan.png; sourceTree = "<group>"; };
 		C88B9FA3356D324C2E35CAD9 /* EBGaramond-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "EBGaramond-Regular.ttf"; sourceTree = "<group>"; };
 		C92608690AFE15F146D53C0A /* ReaderPodLayoutStabilityUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodLayoutStabilityUITests.swift; sourceTree = "<group>"; };
@@ -846,6 +847,7 @@
 			isa = PBXGroup;
 			children = (
 				32CA9825EF34671B7D4C9AAB /* Debug.xcconfig */,
+				C6CAD5B92FB7CB8CA3B54FD5 /* Development.xcconfig */,
 				010DA6528EF452305BFBF8DD /* Release.xcconfig */,
 				472C65B8E83CFF086BC702B6 /* Staging.xcconfig */,
 			);
@@ -978,6 +980,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = 579123CB9A276DAFC16F7D9A /* Build configuration list for PBXNativeTarget "ReaderPodApp" */;
 			buildPhases = (
+				57A11C60C5D65A788F0A23EB /* Require isolated ReaderPod Dev config */,
 				7C195D3FC4FF0AE602F1AE25 /* Validate Release Production Client Keys (Fail-Fast) */,
 				534F60670EB10C4AC4047BF8 /* Sources */,
 				9199BBAAFDD9DD733B091D25 /* Resources */,
@@ -1060,12 +1063,6 @@
 					20103D80FF48A79375DAA8CA = {
 						ProvisioningStyle = Automatic;
 						TestTargetID = 93188134D0466F5E5D7AAFF5;
-					};
-					93188134D0466F5E5D7AAFF5 = {
-						ProvisioningStyle = Automatic;
-					};
-					9C69DA76D8D75BC98ABB41C4 = {
-						ProvisioningStyle = Automatic;
 					};
 					DC4286A686026066C130C369 = {
 						ProvisioningStyle = Automatic;
@@ -1194,6 +1191,25 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		57A11C60C5D65A788F0A23EB /* Require isolated ReaderPod Dev config */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Require isolated ReaderPod Dev config";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "set -eu\n[ \"${CONFIGURATION:-}\" = \"Development\" ] || exit 0\ncase \"${CLERK_PUBLISHABLE_KEY:-}\" in\n  pk_test_?*) ;;\n  *) echo \"error: ReaderPod Dev requires its Clerk development publishable key.\"; exit 1 ;;\nesac\ncase \"${REVENUECAT_PUBLIC_API_KEY:-}\" in\n  test_?*) ;;\n  *) echo \"error: ReaderPod Dev requires a RevenueCat Test Store key.\"; exit 1 ;;\nesac\ncase \"${API_BASE_URL:-}\" in\n  https://getreaderpod.app*|https://readerpod-edge-gateway.orvilo-preview.workers.dev*)\n    echo \"error: ReaderPod Dev cannot use the production API.\"; exit 1 ;;\n  https://?*) ;;\n  *) echo \"error: ReaderPod Dev requires an independently configured HTTPS development API.\"; exit 1 ;;\nesac\n";
+		};
 		7C195D3FC4FF0AE602F1AE25 /* Validate Release Production Client Keys (Fail-Fast) */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -1453,6 +1469,80 @@
 			};
 			name = Release;
 		};
+		2306F06561D5EB33B8C9E3A1 /* Development */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = C6CAD5B92FB7CB8CA3B54FD5 /* Development.xcconfig */;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				ENABLE_USER_SCRIPT_SANDBOXING = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				READERPOD_APP_DISPLAY_NAME = ReaderPod;
+				READERPOD_APP_GROUP = group.app.readerpod.shared;
+				READERPOD_APP_SCHEME = readerpod;
+				READERPOD_SHARE_DISPLAY_NAME = "Save to ReaderPod";
+				SDKROOT = iphoneos;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_STRICT_CONCURRENCY = complete;
+				SWIFT_TREAT_WARNINGS_AS_ERRORS = YES;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Development;
+		};
 		2787209CB7FE953A90C74BE7 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1529,6 +1619,10 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				READERPOD_APP_DISPLAY_NAME = ReaderPod;
+				READERPOD_APP_GROUP = group.app.readerpod.shared;
+				READERPOD_APP_SCHEME = readerpod;
+				READERPOD_SHARE_DISPLAY_NAME = "Save to ReaderPod";
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -1539,6 +1633,47 @@
 				SWIFT_VERSION = 6.0;
 			};
 			name = Staging;
+		};
+		39255A094482655AA0E18755 /* Development */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_ENTITLEMENTS = Apps/ReaderPodApp/ReaderPodApp.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 6;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Apps/ReaderPodApp/Info.plist;
+				INFOPLIST_KEY_API_BASE_URL = "$(API_BASE_URL)";
+				INFOPLIST_KEY_APP_STORE_ID = "$(APP_STORE_ID)";
+				INFOPLIST_KEY_CLERK_PUBLISHABLE_KEY = "$(CLERK_PUBLISHABLE_KEY)";
+				INFOPLIST_KEY_POSTHOG_HOST = "$(POSTHOG_HOST)";
+				INFOPLIST_KEY_POSTHOG_PROJECT_TOKEN = "$(POSTHOG_PROJECT_TOKEN)";
+				INFOPLIST_KEY_REVENUECAT_PUBLIC_API_KEY = "$(REVENUECAT_PUBLIC_API_KEY)";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.dev;
+				PRODUCT_NAME = ReaderPod;
+				PROVISIONING_PROFILE_SPECIFIER = "$(READERPOD_DEV_APP_PROFILE)";
+				READERPOD_APP_DISPLAY_NAME = "ReaderPod Dev";
+				READERPOD_APP_GROUP = group.app.readerpod.dev.shared;
+				READERPOD_APP_SCHEME = "readerpod-dev";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG READERPOD_DEV";
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Development;
 		};
 		43D23672A80A7A216B23E787 /* Staging */ = {
 			isa = XCBuildConfiguration;
@@ -1703,6 +1838,10 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				READERPOD_APP_DISPLAY_NAME = ReaderPod;
+				READERPOD_APP_GROUP = group.app.readerpod.shared;
+				READERPOD_APP_SCHEME = readerpod;
+				READERPOD_SHARE_DISPLAY_NAME = "Save to ReaderPod";
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -1736,6 +1875,28 @@
 			};
 			name = Release;
 		};
+		87D697758C0EE427A0A30122 /* Development */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.uitests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_TARGET_NAME = ReaderPodApp;
+			};
+			name = Development;
+		};
 		8FF42F15D35E0215D8CBF4F8 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -1757,6 +1918,35 @@
 				TEST_TARGET_NAME = ReaderPodApp;
 			};
 			name = Debug;
+		};
+		9752F8857D479B8A6A1D20BD /* Development */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_ENTITLEMENTS = Apps/ShareExtension/ShareExtension.entitlements;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 6;
+				INFOPLIST_FILE = Apps/ShareExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.0.1;
+				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.dev.share;
+				PROVISIONING_PROFILE_SPECIFIER = "$(READERPOD_DEV_SHARE_PROFILE)";
+				READERPOD_APP_GROUP = group.app.readerpod.dev.shared;
+				READERPOD_APP_SCHEME = "readerpod-dev";
+				READERPOD_SHARE_DISPLAY_NAME = "Save to ReaderPod Dev";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Development;
 		};
 		9A93D541259A9EB6A3E5CE9A /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -1855,6 +2045,10 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
+				READERPOD_APP_DISPLAY_NAME = ReaderPod;
+				READERPOD_APP_GROUP = group.app.readerpod.shared;
+				READERPOD_APP_SCHEME = readerpod;
+				READERPOD_SHARE_DISPLAY_NAME = "Save to ReaderPod";
 				SDKROOT = iphoneos;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -1901,6 +2095,28 @@
 			};
 			name = Debug;
 		};
+		F6993660CDF50A8BCA2B9B57 /* Development */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				CODE_SIGNING_ALLOWED = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Automatic;
+				GENERATE_INFOPLIST_FILE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@loader_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.tests;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/ReaderPod.app/ReaderPod";
+			};
+			name = Development;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -1908,6 +2124,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				8FF42F15D35E0215D8CBF4F8 /* Debug */,
+				87D697758C0EE427A0A30122 /* Development */,
 				80486E84B9560A4AA99329BA /* Release */,
 				43D23672A80A7A216B23E787 /* Staging */,
 			);
@@ -1918,6 +2135,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				C9A94CAAB49215F24D17FC8D /* Debug */,
+				39255A094482655AA0E18755 /* Development */,
 				5C4FFCCF0C775AD55C53667E /* Release */,
 				13AB68311A3C1D17953E8736 /* Staging */,
 			);
@@ -1928,6 +2146,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				2787209CB7FE953A90C74BE7 /* Debug */,
+				9752F8857D479B8A6A1D20BD /* Development */,
 				9A93D541259A9EB6A3E5CE9A /* Release */,
 				7498C5F863F23A9687C41506 /* Staging */,
 			);
@@ -1938,6 +2157,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				611A66144C17B64975CDC290 /* Debug */,
+				F6993660CDF50A8BCA2B9B57 /* Development */,
 				1504920C8A0068E567AD9E4E /* Release */,
 				B8975A1B113792087D974F74 /* Staging */,
 			);
@@ -1948,6 +2168,7 @@
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				7F4E3EDCC77527D10CAF37FA /* Debug */,
+				2306F06561D5EB33B8C9E3A1 /* Development */,
 				BECECD367876EE6C9BF52D06 /* Release */,
 				3096184DF9E8FD894C643C66 /* Staging */,
 			);

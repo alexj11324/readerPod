@@ -11,6 +11,7 @@ Thumbs.db
 !.env.example
 ios/Config/Local.xcconfig
 ios/Config/Local.Release.xcconfig
+ios/Config/Local.Development.xcconfig
 *.pem
 *.key
 *.p12

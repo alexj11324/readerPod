@@ -357,6 +357,9 @@ config_files = {
     "Staging": os.path.join(root_dir, "ios", "Config", "Staging.xcconfig"),
     "Release": os.path.join(root_dir, "ios", "Config", "Release.xcconfig"),
 }
+dev_xcconfig_path = os.path.join(root_dir, "ios", "Config", "Development.xcconfig")
+if os.path.exists(dev_xcconfig_path):
+    config_files["Development"] = dev_xcconfig_path
 for cfg_name, cfg_path in config_files.items():
     if not os.path.exists(cfg_path):
         fail("SUPPLY_CHAIN_XCCONFIG_ISOLATION", rel(cfg_path), f"Missing ios/Config/{cfg_name}.xcconfig")
@@ -371,6 +374,13 @@ for cfg_name, cfg_path in config_files.items():
             fail("SUPPLY_CHAIN_XCCONFIG_ISOLATION", rel(cfg_path), "Debug.xcconfig must set READERPOD_ENVIRONMENT = debug")
         if re.search(r"\b(?:pk_live_|sk_live_)", raw_non_comments):
             fail("SUPPLY_CHAIN_XCCONFIG_ISOLATION", rel(cfg_path), "Debug.xcconfig must never contain live production keys (pk_live_/sk_live_)")
+
+    elif cfg_name == "Development":
+        if kv.get("READERPOD_ENVIRONMENT", (0, ""))[1] != "debug":
+            fail("SUPPLY_CHAIN_XCCONFIG_ISOLATION", rel(cfg_path), "Development.xcconfig must set READERPOD_ENVIRONMENT = debug")
+        for forbidden in ("pk_live_", "sk_live_", "getreaderpod.app", "orvilo-preview"):
+            if forbidden in raw_non_comments:
+                fail("SUPPLY_CHAIN_XCCONFIG_ISOLATION", rel(cfg_path), f"Development.xcconfig must never contain production token '{forbidden}'")
 
     elif cfg_name == "Staging":
         if kv.get("READERPOD_ENVIRONMENT", (0, ""))[1] != "staging":
@@ -457,14 +467,98 @@ for label, doc, p in [
         if "NSPrivacyAccessedAPICategoryUserDefaults" not in cats:
             fail("SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS", p, f"{label} PrivacyInfo.xcprivacy must declare NSPrivacyAccessedAPICategoryUserDefaults")
 
+def parse_ios_project_yml(path: str) -> dict:
+    configs: list[str] = []
+    config_files_map: dict[str, str] = {}
+    project_base: dict[str, str] = {}
+    project_configs: dict[str, dict[str, str]] = {}
+    target_base: dict[str, dict[str, str]] = {}
+    target_configs: dict[str, dict[str, dict[str, str]]] = {}
+
+    stack: list[tuple[int, str]] = []
+    block_indent: int | None = None
+    with open(path, encoding="utf-8") as f:
+        for raw_line in f:
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            indent = len(raw_line) - len(raw_line.lstrip(" "))
+            if block_indent is not None:
+                if indent > block_indent:
+                    continue
+                block_indent = None
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            if stripped.startswith("-"):
+                if re.search(r":\s*[|>][+-]?\s*$", stripped):
+                    block_indent = indent
+                continue
+            m = re.match(r"^([A-Za-z0-9_.-]+):(?:\s+(.*))?$", stripped)
+            if not m:
+                continue
+            key, val_raw = m.group(1), (m.group(2) or "").strip()
+            if val_raw in ("|", ">", "|-", ">-", "|+", ">+"):
+                block_indent = indent
+                continue
+            if not val_raw:
+                stack.append((indent, key))
+                continue
+            if len(val_raw) >= 2 and val_raw[0] == val_raw[-1] and val_raw[0] in ("'", '"'):
+                val = val_raw[1:-1]
+            else:
+                val = re.sub(r"\s+#.*$", "", val_raw).strip()
+            path_keys = [k for _, k in stack] + [key]
+            if len(path_keys) == 2 and path_keys[0] == "configs":
+                configs.append(key)
+            elif len(path_keys) == 2 and path_keys[0] == "configFiles":
+                config_files_map[key] = val
+            elif len(path_keys) == 3 and path_keys[0] == "settings" and path_keys[1] == "base":
+                project_base[key] = val
+            elif len(path_keys) == 4 and path_keys[0] == "settings" and path_keys[1] == "configs":
+                project_configs.setdefault(path_keys[2], {})[key] = val
+            elif len(path_keys) == 5 and path_keys[0] == "targets" and path_keys[2] == "settings" and path_keys[3] == "base":
+                target_base.setdefault(path_keys[1], {})[key] = val
+            elif len(path_keys) == 6 and path_keys[0] == "targets" and path_keys[2] == "settings" and path_keys[3] == "configs":
+                target_configs.setdefault(path_keys[1], {}).setdefault(path_keys[4], {})[key] = val
+
+    return {
+        "configs": configs,
+        "config_files": config_files_map,
+        "project_base": project_base,
+        "project_configs": project_configs,
+        "target_base": target_base,
+        "target_configs": target_configs,
+    }
+
+
+BUILD_SETTING_RE = re.compile(r"^\$\(([A-Z][A-Z0-9_]*)\)$")
+
+
+def resolve_ios_build_setting(proj: dict, target: str, cfg: str, var_name: str, xcconfig_cache: dict) -> str:
+    for mapping in (
+        proj["target_configs"].get(target, {}).get(cfg, {}),
+        proj["target_base"].get(target, {}),
+        proj["project_configs"].get(cfg, {}),
+    ):
+        if var_name in mapping:
+            return mapping[var_name]
+    cfg_rel = proj["config_files"].get(cfg)
+    if cfg_rel:
+        if cfg not in xcconfig_cache:
+            cfg_full = os.path.join(root_dir, "ios", cfg_rel)
+            xcconfig_cache[cfg] = parse_xcconfig(cfg_full) if os.path.exists(cfg_full) else {}
+        if var_name in xcconfig_cache[cfg]:
+            return xcconfig_cache[cfg][var_name][1]
+    return proj["project_base"].get(var_name, "")
+
+
 app_ent = load_plist_strict(os.path.join(root_dir, "ios", "Apps", "ReaderPodApp", "ReaderPodApp.entitlements"), "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS")
 ext_ent = load_plist_strict(os.path.join(root_dir, "ios", "Apps", "ShareExtension", "ShareExtension.entitlements"), "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS")
 forbidden_ent_keys = ("get-task-allow", "com.apple.security.get-task-allow", "com.apple.security.cs.disable-library-validation")
-app_groups = set()
-ext_groups = set()
-for label, doc, p, group_target in [
-    ("ReaderPodApp", app_ent, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements", app_groups),
-    ("ShareExtension", ext_ent, "ios/Apps/ShareExtension/ShareExtension.entitlements", ext_groups),
+raw_groups_by_target: dict[str, list[str]] = {}
+for label, doc, p in [
+    ("ReaderPodApp", app_ent, "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements"),
+    ("ShareExtension", ext_ent, "ios/Apps/ShareExtension/ShareExtension.entitlements"),
 ]:
     if not doc:
         continue
@@ -472,17 +566,98 @@ for label, doc, p, group_target in [
         if doc.get(fk) is True:
             fail("SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS", p, f"{label} entitlements must not enable debug/unsafe key '{fk}'")
     groups = doc.get("com.apple.security.application-groups")
-    if not isinstance(groups, list) or not groups or not all(isinstance(g, str) and g.startswith("group.") for g in groups):
-        fail("SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS", p, f"{label} entitlements must declare valid com.apple.security.application-groups (group.*)")
+    if (
+        not isinstance(groups, list)
+        or not groups
+        or not all(
+            isinstance(g, str) and ((g.startswith("group.") and "$(" not in g) or bool(BUILD_SETTING_RE.match(g)))
+            for g in groups
+        )
+    ):
+        fail(
+            "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+            p,
+            f"{label} entitlements must declare valid com.apple.security.application-groups (group.* or $(BUILD_SETTING))",
+        )
     else:
-        group_target.update(groups)
+        raw_groups_by_target[label] = groups
 
-if app_groups and ext_groups and not (app_groups & ext_groups):
-    fail(
-        "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
-        "ios/Apps/ShareExtension/ShareExtension.entitlements",
-        f"ReaderPodApp ({sorted(app_groups)}) and ShareExtension ({sorted(ext_groups)}) do not share a common App Group identifier.",
+if "ReaderPodApp" in raw_groups_by_target and "ShareExtension" in raw_groups_by_target:
+    uses_build_setting = any(
+        bool(BUILD_SETTING_RE.match(g))
+        for groups in raw_groups_by_target.values()
+        for g in groups
     )
+    if not uses_build_setting:
+        app_groups = set(raw_groups_by_target["ReaderPodApp"])
+        ext_groups = set(raw_groups_by_target["ShareExtension"])
+        if not (app_groups & ext_groups):
+            fail(
+                "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                "ios/Apps/ShareExtension/ShareExtension.entitlements",
+                f"ReaderPodApp ({sorted(app_groups)}) and ShareExtension ({sorted(ext_groups)}) do not share a common App Group identifier.",
+            )
+    else:
+        if not os.path.exists(ios_project_yml_path):
+            fail(
+                "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                "ios/project.yml",
+                "Parameterized App Group entitlements require ios/project.yml to resolve per-configuration group.* values.",
+            )
+        else:
+            proj = parse_ios_project_yml(ios_project_yml_path)
+            if not proj["configs"]:
+                fail(
+                    "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                    "ios/project.yml",
+                    "ios/project.yml must declare build configs to resolve parameterized App Group entitlements.",
+                )
+            else:
+                xcconfig_cache: dict = {}
+                resolved_by_cfg: dict[str, dict[str, set[str]]] = {}
+                for cfg in proj["configs"]:
+                    resolved_by_cfg[cfg] = {}
+                    for label, p in [
+                        ("ReaderPodApp", "ios/Apps/ReaderPodApp/ReaderPodApp.entitlements"),
+                        ("ShareExtension", "ios/Apps/ShareExtension/ShareExtension.entitlements"),
+                    ]:
+                        resolved_set: set[str] = set()
+                        valid_target_cfg = True
+                        for g in raw_groups_by_target[label]:
+                            m = BUILD_SETTING_RE.match(g)
+                            val = resolve_ios_build_setting(proj, label, cfg, m.group(1), xcconfig_cache) if m else g
+                            if not val.startswith("group.") or "$(" in val:
+                                fail(
+                                    "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                                    p,
+                                    f"{label} entitlements entry '{g}' resolved to invalid App Group '{val or '<unset>'}' in '{cfg}' configuration (must start with group.).",
+                                )
+                                valid_target_cfg = False
+                            else:
+                                resolved_set.add(val)
+                        if valid_target_cfg:
+                            resolved_by_cfg[cfg][label] = resolved_set
+                    if "ReaderPodApp" in resolved_by_cfg[cfg] and "ShareExtension" in resolved_by_cfg[cfg]:
+                        app_g = resolved_by_cfg[cfg]["ReaderPodApp"]
+                        ext_g = resolved_by_cfg[cfg]["ShareExtension"]
+                        if not (app_g & ext_g):
+                            fail(
+                                "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                                "ios/Apps/ShareExtension/ShareExtension.entitlements",
+                                f"ReaderPodApp ({sorted(app_g)}) and ShareExtension ({sorted(ext_g)}) do not share a common App Group identifier in '{cfg}' configuration.",
+                            )
+                if (
+                    "Development" in resolved_by_cfg
+                    and "Release" in resolved_by_cfg
+                    and "ReaderPodApp" in resolved_by_cfg["Development"]
+                    and "ReaderPodApp" in resolved_by_cfg["Release"]
+                    and (resolved_by_cfg["Development"]["ReaderPodApp"] & resolved_by_cfg["Release"]["ReaderPodApp"])
+                ):
+                    fail(
+                        "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS",
+                        "ios/project.yml",
+                        f"Development App Group ({sorted(resolved_by_cfg['Development']['ReaderPodApp'])}) must be isolated from Release App Group ({sorted(resolved_by_cfg['Release']['ReaderPodApp'])}).",
+                    )
 
 app_info = load_plist_strict(os.path.join(root_dir, "ios", "Apps", "ReaderPodApp", "Info.plist"), "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS")
 ext_info = load_plist_strict(os.path.join(root_dir, "ios", "Apps", "ShareExtension", "Info.plist"), "SUPPLY_CHAIN_PRIVACY_AND_ENTITLEMENTS")
@@ -503,7 +678,7 @@ for label, doc, p in [
 print(
     f"ReaderPod Gate C Supply Chain, License & Release Guard checked "
     f"lockfiles (npm={len((infra_lock_data or {}).get('packages', {}))}, uv={len((backend_lock_data or {}).get('package', []))}, spm={len((spm_resolved_data or {}).get('pins', []))}), "
-    f"3 xcconfigs, 2 PrivacyInfo manifests, 2 entitlements, 2 Info.plists "
+    f"{len(config_files)} xcconfigs, 2 PrivacyInfo manifests, 2 entitlements, 2 Info.plists "
     f"(approved server-only LGPL exceptions: {', '.join(sorted(APPROVED_SERVER_LGPL_EXCEPTIONS))})."
 )
 if violations > 0:

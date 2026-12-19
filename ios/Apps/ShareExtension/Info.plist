@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Save to ReaderPod</string>
+	<string>$(READERPOD_SHARE_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -41,5 +41,9 @@
 		<key>NSExtensionPrincipalClass</key>
 		<string>$(PRODUCT_MODULE_NAME).ShareViewController</string>
 	</dict>
+	<key>READERPOD_APP_GROUP</key>
+	<string>$(READERPOD_APP_GROUP)</string>
+	<key>READERPOD_APP_SCHEME</key>
+	<string>$(READERPOD_APP_SCHEME)</string>
 </dict>
 </plist>
