@@ -101,7 +101,6 @@ public struct OnboardingView: View {
                         onExplorePro: onExplorePro,
                         onImportFile: onImportFile
                     )
-                    .toolbar(.hidden, for: .navigationBar)
                 }
         }
         .onAppear {

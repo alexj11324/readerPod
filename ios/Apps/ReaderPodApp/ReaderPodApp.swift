@@ -1059,10 +1059,12 @@ private struct AdaptiveRootView: View {
             )
         case .required:
             let owner = store.onboardingOwner
-            OnboardingPostCarouselFlow(mode: .getStarted, initialStep: .pickTopics,
-                onDismissToCarousel: nil, onComplete: { store.finishAccountOnboarding(for: owner) }, onExplorePro: {},
-                onImportFile: { url in try await store.importSelectedFile(at: url) })
-                .id(owner?.session)
+            NavigationStack {
+                OnboardingPostCarouselFlow(mode: .getStarted, initialStep: .pickTopics,
+                    onDismissToCarousel: nil, onComplete: { store.finishAccountOnboarding(for: owner) }, onExplorePro: {},
+                    onImportFile: { url in try await store.importSelectedFile(at: url) })
+            }
+            .id(owner?.session)
         case .checking, .saving:
             ProgressView("Syncing your account…")
         case .lookupUnavailable, .saveUnavailable:

@@ -36,6 +36,9 @@ public struct AuthorDetailView: View {
     @State private var isResolvingFollow: Bool = false
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var activeAlert: AuthorAlert? = nil
+    #if canImport(MessageUI) && canImport(UIKit)
+    @State private var mailComposerPayload: MailComposerPayload? = nil
+    #endif
     @State private var liveEssays: [DiscoverCardItem] = []
     @State private var isLoadingFeed: Bool = false
     @State private var isRefreshingInBackground: Bool = false
@@ -485,6 +488,16 @@ public struct AuthorDetailView: View {
         } message: { _ in
             Text("Please email support@getreaderpod.app to report an issue with \(displayAuthorName).")
         }
+        #if canImport(MessageUI) && canImport(UIKit)
+        .sheet(item: $mailComposerPayload) { payload in
+            MailComposerSheet(payload: payload) { result in
+                if result == .sent {
+                    showToast(String(localized: "Report sent"))
+                }
+            }
+            .ignoresSafeArea()
+        }
+        #endif
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { followPillView }
             ToolbarItem(placement: .topBarTrailing) {
@@ -1041,6 +1054,17 @@ public struct AuthorDetailView: View {
     }
 
     private func reportAuthorIssue() {
+        #if canImport(MessageUI) && canImport(UIKit)
+        if MailComposerSheet.canSendMail {
+            let draft = AuthorDirectory.reportIssueMailDraft(authorName: displayAuthorName, domain: cachedNormalizedDomain)
+            mailComposerPayload = MailComposerPayload(
+                recipients: [draft.recipient],
+                subject: draft.subject,
+                body: draft.body
+            )
+            return
+        }
+        #endif
         guard let mailURL = AuthorDirectory.reportIssueMailURL(authorName: displayAuthorName, domain: cachedNormalizedDomain) else {
             activeAlert = .mailUnavailable; return
         }

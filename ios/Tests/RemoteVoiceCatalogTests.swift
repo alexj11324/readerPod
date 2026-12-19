@@ -74,6 +74,89 @@ final class RemoteVoiceCatalogTests: XCTestCase {
         XCTAssertEqual(TTSVoiceCatalog.normalizedLanguageCode("zh-yue-HK"), "yue")
     }
 
+    func testExplicitlySelectedUnavailableVoiceFailsHonestlyInsteadOfSilentFallback() async throws {
+        let catalog = RemoteVoiceCatalog()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        try catalog.acceptCatalog(
+            response(state: "complete", defaultID: "standard-a",
+                     voices: [("standard-a", "edge_tts"), ("pro-a", "fish_audio")]),
+            forLanguageCode: "en"
+        )
+        let retiredChoice = try JSONEncoder().encode(["user-1": ["en": "retired-voice-id"]])
+        let result = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "en",
+            accountID: "user-1",
+            frontierAllowed: true,
+            prefersFrontierByDefault: true,
+            explicitPreferences: retiredChoice,
+            defaults: defaults,
+            catalog: catalog
+        )
+        guard case .failure(.unavailable) = result else {
+            return XCTFail("Expected explicit unavailable voice to fail honestly instead of silently playing another voice, got \(result)")
+        }
+    }
+
+    func testAudioSeekPlannerNeverJumpsBackToZeroOnForwardSkipOrFailureState() {
+        // 1. Single long block (60s), currently at 10s, unbuffered/streaming: +30s MUST advance to 40s, NEVER 0:00.
+        let singleBlockPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 60,
+            blockDurations: [60],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: false,
+            currentBlockDecodedDuration: 0,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertNotNil(singleBlockPlan)
+        XCTAssertEqual(singleBlockPlan?.targetBlockIndex, 0)
+        XCTAssertEqual(singleBlockPlan?.targetElapsedSeconds ?? -1, 40, accuracy: 0.01)
+        XCTAssertEqual(singleBlockPlan?.offsetWithinTargetBlock ?? -1, 40, accuracy: 0.01)
+
+        // 2. Multi-block article where block 0 is 50s and still streaming at 10s: +30s advances to block 1 (50s), NEVER restarts block 0 at 0s.
+        let multiBlockStreamingPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 120,
+            blockDurations: [50, 40, 30],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: false,
+            currentBlockDecodedDuration: 0,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertEqual(multiBlockStreamingPlan?.targetBlockIndex, 1)
+        XCTAssertGreaterThanOrEqual(multiBlockStreamingPlan?.targetElapsedSeconds ?? 0, 50)
+
+        // 3. Buffered block at 10s: +30s seeks cleanly inside block to 40s.
+        let bufferedPlan = AudioSeekPlanner.planSkip(
+            delta: 30,
+            currentElapsed: 10,
+            totalSeconds: 120,
+            blockDurations: [60, 60],
+            currentBlockIndex: 0,
+            isCurrentBlockBufferedSeekable: true,
+            currentBlockDecodedDuration: 60,
+            currentBlockPlaybackTime: 10
+        )
+        XCTAssertEqual(bufferedPlan?.targetBlockIndex, 0)
+        XCTAssertEqual(bufferedPlan?.canSeekWithinCurrentBufferedBlock, true)
+        XCTAssertEqual(bufferedPlan?.targetElapsedSeconds ?? -1, 40, accuracy: 0.01)
+
+        // 4. Failed / unavailable playback state blocks seeking cleanly (never resets elapsedSeconds to 0).
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        controller.elapsedSeconds = 10
+        controller.totalSeconds = 60
+        controller.finishCloudTTSFailure(.unavailable("Voice unavailable"))
+        XCTAssertFalse(controller.isSeekable)
+        XCTAssertFalse(controller.canSkipForward)
+        XCTAssertFalse(controller.canSkipBackward)
+        XCTAssertNotNil(controller.presentedPlaybackAlert)
+        controller.skipForward(seconds: 30)
+        XCTAssertEqual(controller.elapsedSeconds, 10, accuracy: 0.001)
+    }
+
     private func response(
         language: String = "en", state: String?, defaultID: String? = nil, voices: [(id: String, provider: String)]
     ) throws -> Data {

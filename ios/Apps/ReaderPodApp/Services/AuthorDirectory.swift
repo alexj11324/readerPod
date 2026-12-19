@@ -1595,13 +1595,25 @@ public enum AuthorDirectory {
         }
     }
 
+    public nonisolated static func reportIssueMailDraft(
+        authorName: String,
+        domain: String
+    ) -> (recipient: String, subject: String, body: String) {
+        (
+            recipient: "support@getreaderpod.app",
+            subject: String(localized: "ReaderPod Author Issue: \(authorName)"),
+            body: String(localized: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n")
+        )
+    }
+
     public nonisolated static func reportIssueMailURL(authorName: String, domain: String) -> URL? {
+        let draft = reportIssueMailDraft(authorName: authorName, domain: domain)
         var components = URLComponents()
         components.scheme = "mailto"
-        components.path = "support@getreaderpod.app"
+        components.path = draft.recipient
         components.queryItems = [
-            URLQueryItem(name: "subject", value: String(localized: "ReaderPod Author Issue: \(authorName)")),
-            URLQueryItem(name: "body", value: String(localized: "Author: \(authorName)\nDomain: \(domain)\n\nDescribe the issue:\n"))
+            URLQueryItem(name: "subject", value: draft.subject),
+            URLQueryItem(name: "body", value: draft.body)
         ]
         return components.url
     }

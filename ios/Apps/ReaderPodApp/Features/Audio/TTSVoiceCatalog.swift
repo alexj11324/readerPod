@@ -730,10 +730,24 @@ public enum TTSVoiceCatalog {
             .filter { $0.supports(languageCode: language) }
         let preferences = explicitVoicePreferences(explicitPreferences ?? defaults.data(forKey: explicitVoicePreferencesKey))
         let preferenceOwnerID = accountID ?? localFallbackAccountID
-        if let selectedID = preferences[preferenceOwnerID]?[language],
-           let voice = voices.first(where: { $0.id == selectedID }),
-           frontierAllowed || voice.provider.tier != .premium {
-            return .success(voice)
+        let explicitVoiceID = preferences[preferenceOwnerID]?[language]
+            ?? (accountID != nil ? preferences[localFallbackAccountID]?[language] : nil)
+        if let selectedID = explicitVoiceID {
+            if let voice = voices.first(where: { $0.id == selectedID }) {
+                if frontierAllowed || voice.provider.tier != .premium {
+                    return .success(voice)
+                }
+                // User's Pro entitlement is inactive; fall through to their Standard voice tier cleanly.
+            } else {
+                // Explicitly selected voice is unavailable/disabled in this language catalog.
+                // NEVER silently substitute a different voice behind the user's back.
+                let missingName = catalog.voiceDisplayName(forID: selectedID)
+                    ?? bundledVoices.first(where: { $0.id == selectedID })?.displayName
+                if let missingName, !missingName.isEmpty {
+                    return .failure(.unavailable(String(localized: "\(missingName) is currently unavailable. Choose another voice to listen.")))
+                }
+                return .failure(.unavailable(String(localized: "Your selected voice is currently unavailable. Choose another voice to listen.")))
+            }
         }
         if frontierAllowed && prefersFrontierByDefault {
             if let firstPro = voices.first(where: { $0.provider.tier == .premium }) {
@@ -853,6 +867,10 @@ public final class RemoteVoiceCatalog {
             return nil
         }
         return match.languageCodes.first
+    }
+
+    internal func voiceDisplayName(forID id: String) -> String? {
+        allFetchedByID[id]?.displayName
     }
 
     public func reload(forLanguageCode langCode: String) async {
@@ -1081,7 +1099,9 @@ public struct VoicePickerSheet: View {
                                 let isFrontierVoice = voice.provider.tier == .premium
                                 let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
                                 let isFrontierLocked = isFrontierVoice && !canUseFrontier
-                                let isSelected = !isFrontierLocked && controller.selectedVoiceName == voice.displayName
+                                let isSelected = !isFrontierLocked
+                                    && (controller.activeVoice?.id == voice.id
+                                        || (controller.activeVoice == nil && !controller.selectedVoiceName.isEmpty && controller.selectedVoiceName == voice.displayName))
 
                                 HStack(spacing: 12) {
                                     Button {
@@ -1259,54 +1279,6 @@ public struct VoicePickerSheet: View {
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-}
-
-/// Playback error banner displayed inside `FullAudioPlayerSheet`.
-struct AudioPlayerErrorBannerView: View {
-    let failure: AudioPlaybackFailure
-    let onRetry: () -> Void
-
-    var body: some View {
-        HStack(spacing: DesignTokens.Spacing.md) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(DesignTokens.Typography.subheadline)
-                .foregroundStyle(.orange)
-                .accessibilityHidden(true)
-
-            Text(failure.message)
-                .font(DesignTokens.Typography.caption.weight(.medium))
-                .foregroundStyle(Color.white)
-                .fixedSize(horizontal: false, vertical: true)
-                .multilineTextAlignment(.leading)
-
-            Spacer(minLength: DesignTokens.Spacing.xs)
-
-            if failure.canRetry {
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(DesignTokens.Typography.captionSemibold)
-                        .foregroundStyle(DesignTokens.Colors.obsidianCanvas)
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.vertical, DesignTokens.Spacing.sm)
-                        .background(Color.white.opacity(0.92), in: Capsule())
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Retry playback")
-            }
-        }
-        .padding(.horizontal, DesignTokens.Spacing.lg)
-        .padding(.vertical, DesignTokens.Spacing.xs)
-        .background(
-            DesignTokens.Colors.obsidianSurface.opacity(0.88),
-            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
-                .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
-        )
     }
 }
 
