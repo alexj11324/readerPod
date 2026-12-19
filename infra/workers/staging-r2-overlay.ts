@@ -162,15 +162,21 @@ export function assertStagingDatabaseIsolation(
   if (!dbUrl) {
     return;
   }
-  let hostname = "";
+  let parsed: URL;
   try {
-    hostname = new URL(dbUrl).hostname.toLowerCase();
+    parsed = new URL(dbUrl);
   } catch {
     throw new Error("Staging safety guard: DATABASE_URL is not a valid URL.");
   }
-  if (!hostname.includes(expectedBranchToken.toLowerCase())) {
+  const token = expectedBranchToken.toLowerCase();
+  const username = parsed.username.toLowerCase();
+  const hostname = parsed.hostname.toLowerCase();
+  // PlanetScale for Postgres encodes the branch ID in the role username
+  // (`<role>.<branch_id>@<region>.pg.psdb.cloud`) or in dedicated hostnames.
+  const matchesBranch = username.endsWith(`.${token}`) || hostname.includes(token);
+  if (!matchesBranch) {
     throw new Error(
-      `Staging safety guard: refusing to boot staging Django container against DATABASE_URL host '${hostname}' (expected branch token '${expectedBranchToken}').`
+      `Staging safety guard: refusing to boot staging Django container against DATABASE_URL (expected branch token '${expectedBranchToken}' in PlanetScale role username or host).`
     );
   }
 }

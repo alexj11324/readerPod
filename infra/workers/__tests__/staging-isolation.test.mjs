@@ -190,12 +190,33 @@ test("createStagingReadOnlyOverlayBucket never writes/deletes/lists prod and iso
 });
 
 test("assertStagingDatabaseIsolation fails closed if staging points at non-staging PlanetScale branch", () => {
+  // Real PlanetScale Postgres username-encoded branch ID (`<role>.<branch_id>@...pg.psdb.cloud`)
+  assert.doesNotThrow(() =>
+    assertStagingDatabaseIsolation({
+      READERPOD_ENVIRONMENT: "staging",
+      STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING: "11y9icfa49xj",
+      DATABASE_URL: "postgresql://postgres.11y9icfa49xj:pass@us-east-4.pg.psdb.cloud/postgres?sslmode=verify-full",
+    })
+  );
+
+  // Dedicated host-encoded branch ID
   assert.doesNotThrow(() =>
     assertStagingDatabaseIsolation({
       READERPOD_ENVIRONMENT: "staging",
       STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING: "11y9icfa49xj",
       DATABASE_URL: "postgresql://user:pass@11y9icfa49xj.us-east-4.pg.psdb.cloud/postgres?sslmode=verify-full",
     })
+  );
+
+  // Rejects PlanetScale production `main` branch username
+  assert.throws(
+    () =>
+      assertStagingDatabaseIsolation({
+        READERPOD_ENVIRONMENT: "staging",
+        STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING: "11y9icfa49xj",
+        DATABASE_URL: "postgresql://postgres.5ta06fo7s4ua:pass@us-east-4.pg.psdb.cloud/postgres?sslmode=verify-full",
+      }),
+    /Staging safety guard: refusing to boot staging Django container/
   );
 
   assert.throws(
