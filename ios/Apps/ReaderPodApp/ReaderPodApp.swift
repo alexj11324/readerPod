@@ -248,7 +248,7 @@ struct ReaderPodApp: App {
                     if transitionedToOnline && isSceneActive {
                         reconnectFlushTask?.cancel()
                         reconnectFlushTask = Task { @MainActor in
-                            if store.onboardingRoute == .offlineCompleted || store.onboardingRoute == .lookupUnavailable {
+                            if store.onboardingRoute == .cachedCompleted || store.onboardingRoute == .lookupUnavailable {
                                 await store.resolveOnboarding(for: store.onboardingOwner)
                             }
                             _ = await store.flushPendingImports()
@@ -1096,7 +1096,7 @@ private struct AdaptiveRootView: View {
                 }
                 Button("Sign Out") { Task { await store.signOut() } }
             }
-        case .completed, .offlineCompleted:
+        case .completed, .cachedCompleted:
             Group {
                 if horizontalSizeClass == .regular {
                     iPadRootSplitView(store: store)
