@@ -104,7 +104,7 @@ test("mid-stream response.body.cancel() NEVER poisons R2 with all-zero bytes", a
   resetFishNativeConcurrencyForTests();
   const bucket = makeMemoryR2();
   const pendingWrites = [];
-  const ctx = { waitUntil(p) { pendingWrites.push(p); }, passThroughOnException() {} };
+  const ctx = { waitUntil(p) { pendingWrites.push(p); } };
 
   const chunk1 = makeValidMp3Payload(2048);
   let releaseSecondChunk;
