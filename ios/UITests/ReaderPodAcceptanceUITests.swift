@@ -194,10 +194,18 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "search"]
         app.launch()
 
-        let searchField = app.searchFields.firstMatch
-        let fallbackField = app.textFields.firstMatch
-        let field = searchField.waitForExistence(timeout: 5) ? searchField : fallbackField
-        XCTAssertTrue(field.waitForExistence(timeout: 5), "Search field should appear")
+        let dock = app.buttons["readerpod.search.navigation"].firstMatch
+        let isPhone = UIDevice.current.userInterfaceIdiom == .phone
+        let field = isPhone ? app.textFields["readerpod.search.field"].firstMatch : app.searchFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 8), "Search must be visible without a reveal gesture")
+        if isPhone {
+            XCTAssertTrue(dock.exists, "The layout includes a context button beside the search field")
+            XCTAssertTrue(app.staticTexts["Content Types"].exists)
+            XCTAssertTrue(app.buttons["Recents"].exists || app.staticTexts["Recents"].exists)
+            XCTAssertGreaterThan(field.frame.midY, app.windows.firstMatch.frame.midY)
+            XCTAssertEqual(field.frame.midY, dock.frame.midY, accuracy: 8)
+            snap("p05_figma_search_home")
+        }
         field.tap()
         field.typeText("river")
 
