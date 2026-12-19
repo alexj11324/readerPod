@@ -270,7 +270,7 @@ struct ConnectionsSettingsView: View {
                             Text("API Access")
                                 .font(DesignTokens.Typography.body)
                                 .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            Text("REST API & cURL")
+                            Text("REST API, MCP & cURL")
                                 .font(DesignTokens.Typography.caption)
                                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 .lineLimit(1)

@@ -413,6 +413,38 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
         )
     }
 
+    // MARK: - Folio Reading Memory (`MEMORY.md`)
+
+    public func getFolioMemory() async throws -> FolioMemoryDocumentDTO {
+        try await sendJSON(
+            method: "GET",
+            path: "/folio/memory",
+            expectedStatuses: [200]
+        )
+    }
+
+    public func updateFolioMemory(_ payload: FolioMemoryUpdateRequest) async throws -> FolioMemoryDocumentDTO {
+        let body = try Self.makeEncoder().encode(payload)
+        return try await sendJSON(
+            method: "PUT",
+            path: "/folio/memory",
+            body: body,
+            expectedStatuses: [200]
+        )
+    }
+
+    public func distillFolioMemory(
+        _ payload: FolioMemoryDistillRequest = FolioMemoryDistillRequest()
+    ) async throws -> FolioMemoryDistillResponseDTO {
+        let body = try Self.makeEncoder().encode(payload)
+        return try await sendJSON(
+            method: "POST",
+            path: "/folio/memory/distill",
+            body: body,
+            expectedStatuses: [200]
+        )
+    }
+
     // MARK: - Request Execution
 
     private func buildRequest(
