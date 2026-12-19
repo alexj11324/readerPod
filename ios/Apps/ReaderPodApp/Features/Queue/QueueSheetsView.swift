@@ -256,60 +256,63 @@ struct ImportLibrarySheet: View {
     }
 }
 
-// MARK: - Native Share Sheet setup
-
-struct SetUpLinkSavingSheet: View {
-    let onClose: () -> Void
+/// Incoming URLs are entered here, never sent to an outgoing share sheet.
+struct QueueSaveLinkForm: View {
+    let onSave: (String) -> Bool
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var invalid = false
+    @FocusState private var isEditing: Bool
 
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.title.weight(.medium))
+            Form {
+                Section {
+                    TextField("", text: $input)
+                        .foregroundStyle(Color(uiColor: .label))
+                        .keyboardType(.URL)
+                        .textContentType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .accessibilityLabel("Web address")
+                        .accessibilityIdentifier("queue.saveLink.url")
+                        .focused($isEditing)
+                        .submitLabel(.done)
+                        .onSubmit(save)
+                        .onChange(of: input) { _, _ in invalid = false }
+                } header: {
+                    Text("Web address")
+                        .font(.headline)
+                        .foregroundStyle(Color(uiColor: .label))
+                        .textCase(nil)
+                } footer: {
+                    if invalid {
+                        Text("Enter a valid web address.")
                             .foregroundStyle(.primary)
-                            .accessibilityHidden(true)
-                        Text("Save links to your Queue")
-                            .font(.title2.bold())
-                            .accessibilityAddTraits(.isHeader)
-                        Text("In Safari or another app, tap Share and choose ReaderPod.")
-                            .foregroundStyle(.secondary)
-                        Text("If ReaderPod isn’t visible, scroll through the apps and tap More.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                    }
-                    .fixedSize(horizontal: false, vertical: true)
-
-                    if let sampleShareURL = URL(string: "https://getreaderpod.app/") {
-                        ShareLink(item: sampleShareURL) {
-                            Label("Open Share Sheet", systemImage: "square.and.arrow.up")
-                                .font(.headline)
-                                .foregroundStyle(Color(uiColor: .systemBackground))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, DesignTokens.Spacing.md)
-                                .padding(.vertical, DesignTokens.Spacing.sm)
-                                .frame(maxWidth: .infinity, minHeight: 44)
-                                .background(Color.primary, in: Capsule())
-                                .contentShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("queue.shareSetup.nativeSheet")
-                        .accessibilityHint("Opens the system share sheet with an example link.")
+                            .accessibilityIdentifier("queue.saveLink.error")
                     }
                 }
-                .frame(maxWidth: 520, alignment: .leading)
-                .padding(DesignTokens.Spacing.xxl)
-                .frame(maxWidth: .infinity)
             }
-            .navigationTitle("Share to ReaderPod")
+            .navigationTitle("Save a link")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .accessibilityIdentifier("queue.saveLink.cancel")
+                }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onClose)
+                    Button("Save", action: save)
+                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("queue.saveLink.submit")
                 }
             }
+            .onAppear { isEditing = true }
         }
+        .presentationDetents([.large])
+    }
+
+    private func save() {
+        if onSave(input) { dismiss() } else { invalid = true }
     }
 }
 

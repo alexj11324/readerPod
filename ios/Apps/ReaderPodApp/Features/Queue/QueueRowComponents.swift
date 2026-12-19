@@ -22,7 +22,6 @@ public struct QueueOverflowMenu: View {
     public let showSortOptions: Bool
     public let showReadStatusFilters: Bool
     public let canSelectItems: Bool
-    public let onOpenFromPhone: () -> Void
     public let onOpenTags: () -> Void
     public let onOpenImport: () -> Void
     public let onOpenArchive: (() -> Void)?
@@ -36,7 +35,6 @@ public struct QueueOverflowMenu: View {
         showSortOptions: Bool,
         showReadStatusFilters: Bool = true,
         canSelectItems: Bool = true,
-        onOpenFromPhone: @escaping () -> Void = {},
         onOpenTags: @escaping () -> Void = {},
         onOpenImport: @escaping () -> Void = {},
         onOpenArchive: (() -> Void)? = nil,
@@ -49,7 +47,6 @@ public struct QueueOverflowMenu: View {
         self.showSortOptions = showSortOptions
         self.showReadStatusFilters = showReadStatusFilters
         self.canSelectItems = canSelectItems
-        self.onOpenFromPhone = onOpenFromPhone
         self.onOpenTags = onOpenTags
         self.onOpenImport = onOpenImport
         self.onOpenArchive = onOpenArchive
@@ -91,12 +88,6 @@ public struct QueueOverflowMenu: View {
                     Text(store.previewStyle.label)
                 } icon: {
                     Image(systemName: "list.bullet")
-                }
-            }
-
-            Section("Ways to Save") {
-                Button(action: onOpenFromPhone) {
-                    Label("From Phone", systemImage: "iphone")
                 }
             }
 

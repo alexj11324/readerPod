@@ -188,3 +188,7 @@ and failed results must not be mistaken for an active load.
 ### Search source artwork (#678)
 
 Keep the Sources rows and names unchanged. Show the verified publisher favicon: reuse bundled or previously cached artwork; on a cold miss, contact only the named public publisher's HTTPS origin for its favicon, then cache the real image. Do not send private library domains to a favicon aggregator or trigger cold brand enrichment; do not send article paths, cookies, credentials or referrers to the publisher. A true miss or failed safe fetch uses the globe. Never synthesize an icon.
+
+### Incoming saves in Queue (#679)
+
+A new reader can learn how to save a web article **into** Queue: start on the article in Safari, open its Share menu, and choose ReaderPod. The Queue explanation is informational, not a button: it must not share a sample URL, present an outbound activity sheet, or simulate iOS app choices. Existing saved articles remain the primary content. An empty Queue explains its own state and offers a genuine URL import action. Its native form keeps a visible web-address label and a reachable Cancel action even with the keyboard open at the largest Dynamic Type size. Filtered, read, editing and loading states must not show first-save guidance. Dismissing the hint does not mark the share extension as set up.

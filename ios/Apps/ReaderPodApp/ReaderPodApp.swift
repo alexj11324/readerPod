@@ -21,21 +21,10 @@ struct ReaderPodApp: App {
     @State private var pendingCoverAfterDismiss: RootFullScreenCover? = nil
     @State private var pendingSheetAfterCoverDismiss: RootSheet? = nil
     @State private var pendingCoverAfterSheetDismiss: RootFullScreenCover? = nil
-    @State private var saveLinkInput: String = ""
-    @State private var invalidLinkErrorMessage: String?
-    @State private var isPendingInvalidLinkAlert: Bool = false
-    @State private var invalidLinkAlertTask: Task<Void, Never>?
     @State private var isSheetContentMounted: Bool = false
     @State private var sheetWatchdogTask: Task<Void, Never>?
     @State private var signInPresentationTask: Task<Void, Never>?
     @State private var isSceneActive: Bool = true
-
-    private var isShowingInvalidLinkAlert: Binding<Bool> {
-        Binding(
-            get: { invalidLinkErrorMessage != nil },
-            set: { if !$0 { invalidLinkErrorMessage = nil } }
-        )
-    }
 
     private enum RootSheet: Identifiable, Equatable {
         case paywallNotice(LibraryItemViewModel)
@@ -43,6 +32,7 @@ struct ReaderPodApp: App {
         case proPaywall
         case promoOffer(ResolvedStoreKitPromoOffer)
         case subscriptions
+        case saveLink
         case addSources(SourceAddRoute)
         case signIn(reauthenticate: Bool)
 
@@ -56,6 +46,8 @@ struct ReaderPodApp: App {
                 return "proPaywall"
             case .promoOffer(let offer):
                 return "promoOffer-\(offer.id)"
+            case .saveLink:
+                return "saveLink"
             case .subscriptions:
                 return "subscriptions"
             case .addSources(let route):
@@ -131,7 +123,7 @@ struct ReaderPodApp: App {
         if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
            screenIdx + 1 < launchArguments.count {
             let screen = launchArguments[screenIdx + 1]
-            if screen == "queue" || screen == "queue_share_setup" {
+            if screen == "queue" || (screen == "queue_share_setup" && !launchArguments.contains("--empty-queue")) {
                 initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
             } else if screen == "inbox" || screen == "discover" {
                 initialStore.isDebugProOverrideEnabled = true
@@ -268,50 +260,17 @@ struct ReaderPodApp: App {
             .onContinueUserActivity(SpotlightActivityRouter.searchableItemActivityType) { userActivity in
                 handleSpotlightUserActivity(userActivity)
             }
-            .alert("Save a link to your Queue", isPresented: $store.isPresentingSaveLinkSheet) {
-                TextField("Enter or paste a URL", text: $saveLinkInput)
-                    .keyboardType(.URL)
-                    .textContentType(.URL)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                Button("Cancel", role: .cancel) {
-                    invalidLinkAlertTask?.cancel()
-                    isPendingInvalidLinkAlert = false
-                    saveLinkInput = ""
-                }
-                Button("Save Link") {
-                    attemptSaveLink(saveLinkInput)
-                }
-            }
-            .alert("Invalid Link", isPresented: isShowingInvalidLinkAlert) {
-                Button("Edit Link") {
-                    isPendingInvalidLinkAlert = true
-                    invalidLinkErrorMessage = nil
-                    invalidLinkAlertTask?.cancel()
-                    invalidLinkAlertTask = Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(500))
-                        guard !Task.isCancelled else { return }
-                        isPendingInvalidLinkAlert = false
-                        store.isPresentingSaveLinkSheet = true
-                    }
-                }
-                Button("Cancel", role: .cancel) {
-                    invalidLinkAlertTask?.cancel()
-                    isPendingInvalidLinkAlert = false
-                    invalidLinkErrorMessage = nil
-                    saveLinkInput = ""
-                }
-            } message: {
-                Text(invalidLinkErrorMessage ?? "Please enter a valid web address.")
-            }
+
     }
 
     @ViewBuilder
     private var rootModalHostView: some View {
         rootLifecycleView
             .onChange(of: store.isPresentingSaveLinkSheet) { _, isPresented in
-                    if !isPresented && invalidLinkErrorMessage == nil && !isPendingInvalidLinkAlert {
-                        saveLinkInput = ""
+                    if isPresented {
+                        presentSheet(.saveLink)
+                    } else if activeSheet == .saveLink {
+                        activeSheet = nil
                     }
                 }
                 .onChange(of: store.pendingPaywallNoticeItem) { _, newItem in
@@ -422,6 +381,8 @@ struct ReaderPodApp: App {
                 .sheet(item: $activeSheet, onDismiss: handleSheetDismiss) { sheet in
                     Group {
                         switch sheet {
+                        case .saveLink:
+                            QueueSaveLinkForm(onSave: attemptSaveLink)
                         case .paywallNotice(let paywallItem):
                             PaywallSavedNoticeSheet(
                                 item: paywallItem,
@@ -603,6 +564,8 @@ struct ReaderPodApp: App {
             presentSheet(.addSources(route))
         } else if store.isPresentingSubscriptions {
             presentSheet(.subscriptions)
+        } else if store.isPresentingSaveLinkSheet {
+            presentSheet(.saveLink)
         }
     }
 
@@ -621,7 +584,6 @@ struct ReaderPodApp: App {
             && !store.isPresentingOnboardingReplay
             && !store.isPresentingRootAudioSheet
             && store.pendingPaywallNoticeItem == nil
-            && invalidLinkErrorMessage == nil
     }
 
     private func scheduleCalmGrowthEvaluation(delayMilliseconds: Int) {
@@ -747,6 +709,10 @@ struct ReaderPodApp: App {
         lastPresentedSheet = nil
 
         switch dismissedSheet {
+        case .saveLink:
+            if pendingSheetAfterDismiss != .saveLink {
+                store.isPresentingSaveLinkSheet = false
+            }
         case .paywallNotice(let item):
             if store.pendingPaywallNoticeItem?.id == item.id {
                 store.pendingPaywallNoticeItem = nil
@@ -875,11 +841,8 @@ struct ReaderPodApp: App {
     }
 
     private func dismissTransientOverlaysForNavigation() {
-        invalidLinkAlertTask?.cancel()
         signInPresentationTask?.cancel()
         sheetWatchdogTask?.cancel()
-        invalidLinkErrorMessage = nil
-        isPendingInvalidLinkAlert = false
         pendingSheetAfterDismiss = nil
         pendingCoverAfterDismiss = nil
         pendingSheetAfterCoverDismiss = nil
@@ -932,30 +895,15 @@ struct ReaderPodApp: App {
         #endif
     }
 
-    private func attemptSaveLink(_ raw: String) {
+    private func attemptSaveLink(_ raw: String) -> Bool {
         var candidate = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !candidate.isEmpty else {
-            saveLinkInput = ""
-            return
-        }
-        if !candidate.contains("://") {
-            candidate = "https://\(candidate)"
-        }
-        if store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil {
-            invalidLinkAlertTask?.cancel()
-            isPendingInvalidLinkAlert = false
-            saveLinkInput = ""
-        } else {
+        guard !candidate.isEmpty else { return false }
+        if !candidate.contains("://") { candidate = "https://\(candidate)" }
+        guard store.saveURL(candidate, tags: [], note: "", xSaveMode: nil) != nil else {
             store.bannerMessage = nil
-            isPendingInvalidLinkAlert = true
-            invalidLinkAlertTask?.cancel()
-            invalidLinkAlertTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(550))
-                guard !Task.isCancelled else { return }
-                invalidLinkErrorMessage = "Please enter a valid web address."
-                isPendingInvalidLinkAlert = false
-            }
+            return false
         }
+        return true
     }
 
     private static func networkOfflineStream() -> AsyncStream<Bool> {

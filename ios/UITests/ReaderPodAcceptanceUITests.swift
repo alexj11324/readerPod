@@ -60,44 +60,30 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         return XCTWaiter.wait(for: [expectation], timeout: timeout)
     }
 
-    // MARK: - Page 1: Save Link (Invalid URL -> Native Alert, Real URL -> Saved to Queue)
+    // MARK: - Page 1: Save Link (invalid input stays editable; valid URL enters Queue)
 
     @MainActor
-    func testPage01_SaveLink_InvalidAlert_And_RealURL() throws {
-        app.launchArguments = ["--acceptance-screen", "save_link"]
+    func testPage01_SaveLink_InlineValidation_And_RealURL() throws {
+        app.launchArguments = ["--acceptance-screen", "queue_share_setup", "--empty-queue"]
         app.launch()
+        app.buttons["Enter or paste a link"].tap()
+        let field = app.textFields["queue.saveLink.url"]
+        let submit = app.buttons["queue.saveLink.submit"]
+        XCTAssertTrue(field.waitForExistence(timeout: 8))
+        XCTAssertFalse(submit.isEnabled)
+        field.tap()
+        field.typeText("https://")
+        submit.tap()
+        XCTAssertTrue(app.staticTexts["queue.saveLink.error"].waitForExistence(timeout: 4))
+        XCTAssertEqual(field.value as? String, "https://")
 
-        let saveAlert = app.alerts["Save a link to your Queue"]
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 8), "Native Save Link alert should appear")
-
-        let urlField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(urlField.waitForExistence(timeout: 5), "Save Link URL field should appear")
-        urlField.tap()
-        urlField.typeText("not-a-url")
-        saveAlert.buttons["Save Link"].tap()
-
-        let invalidAlert = app.alerts["Invalid Link"]
-        XCTAssertTrue(invalidAlert.waitForExistence(timeout: 6), "Invalid URL should trigger native 'Invalid Link' alert")
-        snap("p01_invalid_alert")
-        let dismissInvalidBtn = invalidAlert.buttons["Edit Link"].exists
-            ? invalidAlert.buttons["Edit Link"]
-            : invalidAlert.buttons["OK"]
-        dismissInvalidBtn.tap()
-        waitForElementToDisappear(invalidAlert, timeout: 4)
-
-        // Native Save Link alert re-opens with previous input preserved; clear and enter real URL
-        XCTAssertTrue(saveAlert.waitForExistence(timeout: 5), "Save Link alert should reopen after dismissing Invalid Link")
-        let retryField = saveAlert.textFields.firstMatch
-        XCTAssertTrue(retryField.waitForExistence(timeout: 4), "Save Link URL field should reappear")
-        retryField.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
-        let existingLength = (retryField.value as? String)?.count ?? 15
-        retryField.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: max(15, existingLength + 5)))
-        retryField.typeText("https://paulgraham.com/read.html")
-        snap("p01_valid_url_typed")
-
-        saveAlert.buttons["Save Link"].tap()
-        waitForElementToDisappear(saveAlert, timeout: 6)
-        snap("p01_after_save")
+        field.tap()
+        field.typeText("example.org/readerpod-save")
+        XCTAssertFalse(app.staticTexts["queue.saveLink.error"].exists)
+        snap("05_candidate_entry_typed")
+        submit.tap()
+        XCTAssertEqual(waitForElementToDisappear(field), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.waitForExistence(timeout: 6))
     }
 
     // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
@@ -135,7 +121,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     }
 
     @MainActor
-    func testQueueShareSetupShowsNativeShareSheet() throws {
+    func testQueueShowsDismissibleSafariSavingHintWithoutShareAction() throws {
         app.launchArguments = [
             "--acceptance-screen", "queue_share_setup",
             "-readerpod.getStartedDismissed", "NO",
@@ -143,22 +129,51 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         ]
         app.launch()
 
-        let setup = app.buttons["queue.shareSetup.open"]
-        XCTAssertTrue(setup.waitForExistence(timeout: 12))
-        snap("queue_share_setup_card")
-        setup.tap()
+        let hint = app.descendants(matching: .any)["queue.incomingSave.hint"].firstMatch
+        XCTAssertTrue(hint.waitForExistence(timeout: 12))
+        XCTAssertFalse(app.buttons["queue.shareSetup.open"].exists)
+        XCTAssertFalse(app.buttons["queue.shareSetup.nativeSheet"].exists)
+        XCTAssertTrue(hint.label.contains("In Safari, tap Share, then choose ReaderPod."))
+        XCTAssertFalse(app.buttons["queue.incomingSave.hint"].exists)
+        let dismiss = app.buttons["queue.incomingSave.dismiss"]
+        XCTAssertGreaterThanOrEqual(dismiss.frame.width, 44)
+        XCTAssertGreaterThanOrEqual(dismiss.frame.height, 44)
+        snap("01_candidate_queue")
 
-        let open = app.buttons["queue.shareSetup.nativeSheet"]
-        XCTAssertTrue(open.waitForExistence(timeout: 6))
-        XCTAssertFalse(app.staticTexts["AirDrop"].exists, "The guide must not render a fake app picker")
-        snap("queue_share_setup_guide")
-        open.tap()
+        dismiss.tap()
+        XCTAssertEqual(waitForElementToDisappear(hint), .completed)
+        XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.exists)
+        snap("02_candidate_dismissed")
+    }
 
-        let copyAction = app.descendants(matching: .any).matching(
-            NSPredicate(format: "label == 'Copy' OR label == 'Copy Link'")
-        ).firstMatch
-        XCTAssertTrue(copyAction.waitForExistence(timeout: 8), "The native activity sheet exposes Copy")
-        snap("queue_share_setup_system_share_sheet")
+    @MainActor
+    func testQueueEmptyExplainsIncomingSaveAndOffersRealPaste() throws {
+        app.launchArguments = [
+            "--acceptance-screen", "queue_share_setup", "--empty-queue",
+            "-readerpod.getStartedDismissed", "NO",
+            "-readerpod.hasEnabledSaveFromPhone", "NO"
+        ]
+        app.launch()
+
+        XCTAssertTrue(app.staticTexts["No saved articles yet"].waitForExistence(timeout: 12))
+        XCTAssertTrue(app.staticTexts["In Safari, tap Share, then choose ReaderPod."].exists)
+        XCTAssertFalse(app.buttons["queue.incomingSave.dismiss"].exists)
+        snap("03_candidate_empty")
+
+        app.buttons["Enter or paste a link"].tap()
+        let input = app.textFields["queue.saveLink.url"]
+        XCTAssertTrue(input.waitForExistence(timeout: 5))
+        XCTAssertTrue(input.isHittable)
+        let keyboard = app.keyboards.firstMatch
+        let cancel = app.buttons["queue.saveLink.cancel"]
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Web address"].exists)
+        XCTAssertTrue(cancel.isHittable)
+        XCTAssertLessThan(cancel.frame.maxY, keyboard.frame.minY)
+        snap("04_candidate_manual_entry")
+        cancel.tap()
+        XCTAssertEqual(waitForElementToDisappear(input), .completed)
+        try app.performAccessibilityAudit(for: .textClipped)
     }
 
     // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
