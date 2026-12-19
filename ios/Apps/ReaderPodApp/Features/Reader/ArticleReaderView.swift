@@ -60,6 +60,7 @@ public struct ArticleReaderView: View {
     @State var cachedAuthorAvatarURL: URL? = nil
     @State var openTracker = ReaderOpenTelemetryTracker()
     @State var imagePrefetchCoordinator = ImagePrefetchCoordinator()
+    @State var hnStore = HackerNewsDiscussionStore()
     @Namespace var mediaZoomNamespace
 
     public init(
@@ -286,6 +287,10 @@ public struct ArticleReaderView: View {
         return ZStack(alignment: .bottom) {
             theme.backgroundColor(for: systemColorScheme).ignoresSafeArea()
 
+            if hnStore.readerMode == .hn {
+                hackerNewsDiscussionContent
+                    .toolbarColorScheme(theme.preferredColorScheme, for: .navigationBar)
+            } else {
             ScrollView {
                 VStack(spacing: 0) {
                     if showBrandMasthead {
@@ -519,6 +524,7 @@ public struct ArticleReaderView: View {
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.84)) { bottomPillState.bottomOverscroll = 0 }
                     }
                 }
+            }
 
                 // Bottom Overlay: Toast / Mini Player / Floating Pills
                 VStack(spacing: 10) {
@@ -558,7 +564,7 @@ public struct ArticleReaderView: View {
                             }
                             .padding(.horizontal, 14)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                        } else if !isAwaitingExtraction {
+                        } else if !isAwaitingExtraction && hnStore.readerMode == .article {
                             bottomFloatingPills
                         }
                     }
@@ -571,6 +577,7 @@ public struct ArticleReaderView: View {
                     isAwaitingExtraction: isAwaitingExtraction
                 )
             }
+            .safeAreaInset(edge: .top, spacing: 0) { hnDualCoreHeaderSwitcher }
     }
 
     private func applyReaderLifecycleModifiers<Content: View>(
@@ -581,6 +588,7 @@ public struct ArticleReaderView: View {
             .readerNativeFindHost(controller: findController)
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: notebookRecallTaskKey) { await runNotebookRecall() }
+            .task(id: hnLookupTaskKey) { await runHNLookupIfEligible() }
             .task(id: readerArticleTaskKey) {
                 let taskKey = readerArticleTaskKey
                 guard !ReaderLoadingFixture.isActive, completedExtractionTaskKey != taskKey else { return }
@@ -647,7 +655,7 @@ public struct ArticleReaderView: View {
                 previewItem = nil; completedExtractionTaskKey = nil
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
-                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset()
+                scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
                 resetRelatedNotesState()
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages()

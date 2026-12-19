@@ -62,6 +62,11 @@ import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./fe
 import { handleFeedDirectoryGet, handleFeedResolvePost } from "./feed-directory";
 import { handleMediaImageProxy } from "./media-image-proxy";
 import {
+  handleHNDigest,
+  handleHNLookup,
+  handleHNTranslateComments,
+} from "./hacker-news";
+import {
   extractPersonalApiToken,
   handleForwardingInbox,
   handleInboundForwardedEmail,
@@ -203,6 +208,12 @@ import {
   buildSummarySystemInstruction,
   type TranslationContentFormat,
 } from "./prompts";
+import {
+  handleFolioMemoryRoute,
+  loadFolioPromptMemoryForUser,
+  wrapReaderMemoryForPrompt,
+} from "./folio-memory";
+import { handleMcpRequest } from "./mcp-server";
 
 export interface Env
   extends Omit<IngestionEnv, "IMPORT_QUEUE" | "RSS_QUEUE">,
@@ -320,6 +331,9 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   publishers: 40,
   feeds: 60,
   media: 120,
+  hn: 60,
+  folio_memory: 60,
+  mcp: 120,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -1125,7 +1139,10 @@ export function checkEdgeRateLimit(
     | "authors"
     | "publishers"
     | "feeds"
-    | "media",
+    | "media"
+    | "hn"
+    | "folio_memory"
+    | "mcp",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -2336,7 +2353,8 @@ export async function handleLiveCoReaderAsk(
   request: Request,
   env: Env,
   forceSummaryMode: boolean = false,
-  ctx?: Pick<ExecutionContext, "waitUntil">
+  ctx?: Pick<ExecutionContext, "waitUntil">,
+  authenticatedUserId?: string
 ): Promise<Response> {
   try {
     const body = (await request.json()) as {
@@ -2536,7 +2554,15 @@ export async function handleLiveCoReaderAsk(
     // The legacy outbound SSE adapter below is only an iOS compatibility bridge; upstream
     // Vertex/OpenAI-compatible SSE parsing and marker extraction are no longer used here.
     const allowExternalContext = body.allow_external_context !== false;
-    const qaInstructions = buildFolioQaAISystemInstruction(languageDirective, allowExternalContext);
+    const readerMemory = authenticatedUserId
+      ? await loadFolioPromptMemoryForUser(env.CONTENT_BUCKET, authenticatedUserId)
+      : null;
+    const wrappedReaderMemory = readerMemory ? wrapReaderMemoryForPrompt(readerMemory) : "";
+    const qaInstructions = buildFolioQaAISystemInstruction(
+      languageDirective,
+      allowExternalContext,
+      wrappedReaderMemory.length > 0
+    );
     const qaMessages: ModelMessage[] = [];
     for (const turn of history) {
       qaMessages.push({
@@ -2544,9 +2570,11 @@ export async function handleLiveCoReaderAsk(
         content: turn.content,
       });
     }
+    const memoryContextPrefix = wrappedReaderMemory ? `${wrappedReaderMemory}\n\n` : "";
     qaMessages.push({
       role: "user",
       content:
+        `${memoryContextPrefix}` +
         `Article Title: ${body.article_title || "(Untitled)"}\n` +
         `<article_blocks>\n${compactArticleBlocks}\n</article_blocks>\n\n` +
         `Reader Question: ${question}`,
@@ -2558,6 +2586,7 @@ export async function handleLiveCoReaderAsk(
       messages: qaMessages,
       blockTextById,
       resolveBlockId: resolveCanonicalCitation,
+      omitLogPayload: wrappedReaderMemory.length > 0,
     };
 
     if (wantsSseStream) {
@@ -4935,7 +4964,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (
       request.method === "POST" &&
-      (url.pathname === "/v1/co-reader/co-reader/ask" || url.pathname === "/v1/ai/coreader/ask")
+      (url.pathname === "/v1/co-reader/co-reader/ask" ||
+        url.pathname === "/v1/ai/coreader/ask" ||
+        url.pathname === "/v1/ai/folio/chat")
     ) {
       const limited = checkEdgeRateLimit(request, env, "coreader");
       if (limited) return limited;
@@ -4952,12 +4983,110 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         estimatedOutputUnits: 1024,
       });
       if (!quotaGate.allowed) return quotaGate.response;
-      const resp = await handleLiveCoReaderAsk(request, env, false, ctx);
+      const resp = await handleLiveCoReaderAsk(request, env, false, ctx, productSubject);
       await scheduleR2Write(
         ctx,
         reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
       );
       return resp;
+    }
+    if (endpointPath === "/v1/folio/memory" || endpointPath === "/v1/folio/memory/distill") {
+      const limited = checkEdgeRateLimit(request, env, "folio_memory");
+      if (limited) return limited;
+      const isDistill = request.method === "POST" && endpointPath === "/v1/folio/memory/distill";
+      const quotaGate = isDistill
+        ? await enforceEdgeUserQuota({
+            env,
+            userId: productSubject,
+            skuId: "google_vertex_ai:gemini-3.8-flash",
+            capability: "folio",
+            estimatedUnits: Math.max(512, Math.ceil(Number(request.headers.get("Content-Length") || 2048) / 3)),
+            estimatedOutputUnits: 512,
+          })
+        : null;
+      if (quotaGate && !quotaGate.allowed) return quotaGate.response;
+
+      const authHeader = request.headers.get("Authorization");
+      const workerSecret = getConfiguredWorkerSecret(env);
+      const forwardedUserId = verifiedApiUserId ?? (workerSecret ? productSubject : undefined);
+      const fetchBackend =
+        env.DJANGO_BACKEND || containerFetchOverride
+          ? (backendReq: Request) => {
+              const headers = new Headers(backendReq.headers);
+              if (authHeader && !headers.has("Authorization")) {
+                headers.set("Authorization", authHeader);
+              }
+              return fetchDjangoContainer(
+                env,
+                buildContainerForwardRequest(new Request(backendReq, { headers }), {
+                  verifiedApiUserId: forwardedUserId,
+                  workerSecret,
+                })
+              );
+            }
+          : undefined;
+
+      const memoryResp = await handleFolioMemoryRoute(request, env, {
+        authenticatedUserId: productSubject,
+        authType: verifiedApiUserId ? "personal_api_token" : "bearer",
+        tokenScopes: verifiedApiTokenScopes,
+        fetchBackend,
+      });
+      if (quotaGate) {
+        await scheduleR2Write(
+          ctx,
+          reconcileEdgeUserQuota(quotaGate, {
+            succeeded: Boolean(memoryResp?.ok),
+            actualMicroUsd: memoryResp?.ok ? undefined : 0,
+          })
+        );
+      }
+      if (memoryResp) return memoryResp;
+    }
+    if (endpointPath === "/v1/mcp") {
+      const limited = checkEdgeRateLimit(request, env, "mcp");
+      if (limited) return limited;
+      const authHeader = request.headers.get("Authorization");
+      const workerSecret = getConfiguredWorkerSecret(env);
+      const forwardedUserId = verifiedApiUserId ?? (workerSecret ? productSubject : undefined);
+      const hasBackend = Boolean(env.DJANGO_BACKEND || containerFetchOverride);
+      const fetchBackend = hasBackend
+        ? (backendReq: Request) => {
+            const headers = new Headers(backendReq.headers);
+            if (authHeader && !headers.has("Authorization")) {
+              headers.set("Authorization", authHeader);
+            }
+            return fetchDjangoContainer(
+              env,
+              buildContainerForwardRequest(new Request(backendReq, { headers }), {
+                verifiedApiUserId: forwardedUserId,
+                workerSecret,
+              })
+            );
+          }
+        : undefined;
+      const importUrl = hasBackend
+        ? (importReq: Request) => {
+            const headers = new Headers(importReq.headers);
+            if (authHeader && !headers.has("Authorization")) {
+              headers.set("Authorization", authHeader);
+            }
+            return handleLibraryImportWithEdgeSSOT(
+              new Request(importReq, { headers }),
+              env,
+              ctx,
+              forwardedUserId
+            );
+          }
+        : undefined;
+
+      return handleMcpRequest(request, env, {
+        authenticatedUserId: productSubject,
+        authType: verifiedApiUserId ? "personal_api_token" : "bearer",
+        tokenScopes: verifiedApiTokenScopes,
+        fetchBackend,
+        importUrl,
+      });
     }
     if (
       request.method === "POST" &&
@@ -4982,6 +5111,65 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       await scheduleR2Write(
         ctx,
         reconcileEdgeUserQuota(quotaGate, { succeeded: resp.ok, actualMicroUsd: resp.ok ? undefined : 0 })
+      );
+      return resp;
+    }
+    if (request.method === "GET" && url.pathname === "/v1/hn/lookup") {
+      const limited = checkEdgeRateLimit(request, env, "hn");
+      if (limited) return limited;
+      return handleHNLookup(request, env, ctx);
+    }
+    if (request.method === "POST" && url.pathname === "/v1/hn/digest") {
+      const limited = checkEdgeRateLimit(request, env, "coreader");
+      if (limited) return limited;
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: productSubject,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: 3000,
+        estimatedOutputUnits: 1200,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleHNDigest(request, env, ctx);
+      const isZeroCostHit =
+        resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
+        resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, {
+          succeeded: resp.ok,
+          actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
+        })
+      );
+      return resp;
+    }
+    if (request.method === "POST" && url.pathname === "/v1/hn/translate-comments") {
+      const limited = checkEdgeRateLimit(request, env, "translation");
+      if (limited) return limited;
+      const estInputTokens = Math.max(
+        512,
+        Math.ceil(Number(request.headers.get("Content-Length") || 4096) / 3)
+      );
+      const quotaGate = await enforceEdgeUserQuota({
+        env,
+        userId: productSubject,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        estimatedUnits: estInputTokens,
+        estimatedOutputUnits: estInputTokens,
+      });
+      if (!quotaGate.allowed) return quotaGate.response;
+      const resp = await handleHNTranslateComments(request, env, ctx);
+      const isZeroCostHit =
+        resp.headers.get("X-ReaderPod-Cache") === "HIT" ||
+        resp.headers.get("X-ReaderPod-Cost-MicroUSD") === "0";
+      await scheduleR2Write(
+        ctx,
+        reconcileEdgeUserQuota(quotaGate, {
+          succeeded: resp.ok,
+          actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
+        })
       );
       return resp;
     }

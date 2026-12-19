@@ -33,6 +33,10 @@ struct ImportLibraryView: View {
     @Bindable var store: ReaderPodAppStore
     let forwardingAddress: String
     @State private var isPresentingFileImporter: Bool = false
+    @State private var isPresentingSupportedApps: Bool = false
+    @State private var isAnalyzingFile: Bool = false
+    @State private var isCommittingImport: Bool = false
+    @State private var pendingPreview: FileImportPreview?
     @State private var importAlertTitle: String = ""
     @State private var importAlertMessage: String = ""
     @State private var importAlertAllowRetry: Bool = false
@@ -54,7 +58,7 @@ struct ImportLibraryView: View {
                         assetName: nil,
                         fallbackSymbol: "tray.and.arrow.down",
                         title: String(localized: "Import a Library"),
-                        subtitle: String(localized: "Bring saved articles and highlights into ReaderPod.")
+                        subtitle: String(localized: "Bring saved articles, highlights, and feeds from 16+ apps into ReaderPod.")
                     )
 
                     HStack(spacing: DesignTokens.Spacing.sm) {
@@ -74,32 +78,68 @@ struct ImportLibraryView: View {
                     isPresentingFileImporter = true
                 } label: {
                     HStack(spacing: DesignTokens.Spacing.sm) {
-                        Image(systemName: "doc.badge.plus")
-                            .font(DesignTokens.Typography.subheadlineSemibold)
-                        Text("Choose File to Import")
+                        if isAnalyzingFile {
+                            ProgressView()
+                                .tint(DesignTokens.Colors.systemBackground)
+                            Text("Analyzing File…")
+                        } else {
+                            Image(systemName: "doc.badge.plus")
+                                .font(DesignTokens.Typography.subheadlineSemibold)
+                            Text("Choose File to Import")
+                        }
                     }
                 }
                 .buttonStyle(IntegrationPrimaryButtonStyle())
+                .disabled(isAnalyzingFile || isCommittingImport)
+                .accessibilityIdentifier("import.library.chooseFile")
                 .listRowInsets(EdgeInsets(top: DesignTokens.Spacing.xs, leading: 0, bottom: DesignTokens.Spacing.xs, trailing: 0))
                 .listRowBackground(Color.clear)
             } footer: {
-                Text("Import directly on this device from Pocket, Instapaper, Readwise, Omnivore, Kindle Clippings, OPML, JSON, HTML, PDF, EPUB, TXT, or Markdown.")
+                Text("Auto-detects Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, Raindrop.io, Wallabag, GoodLinks, Pinboard, Kindle, OPML, browser bookmarks, ZIP bundles, PDF, EPUB, and Markdown.")
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: .infinity)
             }
 
             Section {
+                Button {
+                    isPresentingSupportedApps = true
+                } label: {
+                    HStack(spacing: DesignTokens.Spacing.md) {
+                        ConnectionBrandIcon(assetName: nil, fallbackSymbol: "square.grid.2x2")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Supported Apps (16+)")
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            Text("Readwise, Pocket, Instapaper, Omnivore, Cubox, Matter, and more")
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(2)
+                        }
+                        Spacer(minLength: DesignTokens.Spacing.sm)
+                        Image(systemName: "chevron.right")
+                            .font(DesignTokens.Typography.captionSemibold)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.vertical, 2)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("import.library.supportedApps")
+            }
+
+            Section {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     ImportStepCardHeader(number: "1", title: "Export from your current app")
-                    Text("Download your saved links, highlights, or feeds as CSV, HTML, OPML, JSON, or Kindle My Clippings.txt from Pocket, Instapaper, Readwise, Omnivore, or your RSS reader.")
+                    Text("Export your library as a ZIP archive, CSV, HTML, JSON, OPML, Markdown, or Kindle My Clippings.txt from any supported reading or RSS app.")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
                 .padding(.vertical, DesignTokens.Spacing.xs)
 
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                    ImportStepCardHeader(number: "2", title: "Choose the file in ReaderPod")
-                    Text("Tap Choose File to Import above and pick your export file—or any local PDF, EPUB, Markdown, or text document—from the Files app.")
+                    ImportStepCardHeader(number: "2", title: "Preview detected items")
+                    Text("Choose the file from Files. ReaderPod inspects it locally on this device and shows exact article, highlight, feed, and duplicate counts before importing.")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
@@ -107,7 +147,7 @@ struct ImportLibraryView: View {
 
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     ImportStepCardHeader(number: "3", title: "Read right away in your library")
-                    Text("Articles, highlights, notes, PDFs, EPUBs, and OPML feed subscriptions are parsed locally and added directly to your Queue and Feeds.")
+                    Text("Tags, archived state, notes, highlights, PDFs, EPUBs, and OPML subscriptions are preserved cleanly in your Queue, Archive, Notebook, and Feeds.")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
@@ -130,40 +170,7 @@ struct ImportLibraryView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                activeImportTask?.cancel()
-                activeImportTask = Task {
-                    defer {
-                        if !Task.isCancelled {
-                            activeImportTask = nil
-                        }
-                    }
-                    do {
-                        let summary = try await store.importSelectedFile(at: url)
-                        guard !Task.isCancelled else { return }
-                        if summary.totalAdded == 0 {
-                            importAlertTitle = String(localized: "Nothing Imported")
-                            importAlertMessage = String(localized: "No new articles, highlights, or feeds were found in this file.")
-                            importAlertAllowRetry = true
-                        } else {
-                            importAlertTitle = String(localized: "Import Complete")
-                            importAlertMessage = Self.formattedImportSummary(
-                                articlesAdded: summary.itemsAdded,
-                                highlightsAdded: summary.highlightsAdded,
-                                feedsAdded: summary.feedsAdded
-                            )
-                            importAlertAllowRetry = false
-                        }
-                        isPresentingImportAlert = true
-                    } catch is CancellationError {
-                        return
-                    } catch {
-                        guard !Task.isCancelled else { return }
-                        importAlertTitle = String(localized: "Couldn’t Import File")
-                        importAlertMessage = Self.friendlyImportErrorMessage(for: error)
-                        importAlertAllowRetry = true
-                        isPresentingImportAlert = true
-                    }
-                }
+                startInspectingFile(at: url)
             case .failure:
                 importAlertTitle = String(localized: "Couldn’t Import File")
                 importAlertMessage = String(localized: "ReaderPod couldn’t open the selected file. Please choose another file.")
@@ -171,9 +178,32 @@ struct ImportLibraryView: View {
                 isPresentingImportAlert = true
             }
         }
+        .sheet(item: $pendingPreview) { preview in
+            ImportPreviewConfirmationSheet(
+                preview: preview,
+                isImporting: isCommittingImport,
+                onConfirm: {
+                    commitPreview(preview)
+                },
+                onCancel: {
+                    preview.cleanupStagedFile()
+                    pendingPreview = nil
+                }
+            )
+            .onDisappear {
+                if !isCommittingImport {
+                    preview.cleanupStagedFile()
+                }
+            }
+        }
+        .sheet(isPresented: $isPresentingSupportedApps) {
+            SupportedImportAppsSheet()
+        }
         .onDisappear {
             activeImportTask?.cancel()
             activeImportTask = nil
+            pendingPreview?.cleanupStagedFile()
+            pendingPreview = nil
         }
         .alert(importAlertTitle, isPresented: $isPresentingImportAlert) {
             if importAlertAllowRetry {
@@ -189,45 +219,75 @@ struct ImportLibraryView: View {
         }
     }
 
-    private static func friendlyImportErrorMessage(for error: Error) -> String {
-        if let importError = error as? FileImportError, let description = importError.errorDescription {
-            return description
-        }
-        let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain {
-            switch nsError.code {
-            case NSFileReadNoPermissionError:
-                return String(localized: "ReaderPod doesn’t have permission to open this file. Move it to iCloud Drive or On My iPhone and try again.")
-            case NSFileReadNoSuchFileError:
-                return String(localized: "The selected file could not be found. Make sure it’s downloaded to this device and try again.")
-            case NSFileReadCorruptFileError:
-                return String(localized: "This file appears damaged or unreadable. Try exporting a fresh copy and importing again.")
-            default:
-                break
+    private func startInspectingFile(at url: URL) {
+        activeImportTask?.cancel()
+        pendingPreview?.cleanupStagedFile()
+        pendingPreview = nil
+        isAnalyzingFile = true
+
+        activeImportTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    isAnalyzingFile = false
+                    activeImportTask = nil
+                }
+            }
+            do {
+                let preview = try await store.prepareFileImportPreview(at: url)
+                guard !Task.isCancelled else {
+                    preview.cleanupStagedFile()
+                    return
+                }
+                pendingPreview = preview
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                importAlertTitle = String(localized: "Couldn’t Import File")
+                importAlertMessage = ImportFlowPresentationHelpers.friendlyErrorMessage(for: error)
+                importAlertAllowRetry = true
+                isPresentingImportAlert = true
             }
         }
-        return String(localized: "ReaderPod couldn’t read this file. Make sure it’s a supported export format and choose another file.")
     }
 
-    private static func formattedImportSummary(articlesAdded: Int, highlightsAdded: Int, feedsAdded: Int = 0) -> String {
-        if feedsAdded > 0 && articlesAdded == 0 && highlightsAdded == 0 {
-            return String(localized: "Subscribed to \(feedsAdded) feeds.")
+    private func commitPreview(_ preview: FileImportPreview) {
+        guard !isCommittingImport else { return }
+        activeImportTask?.cancel()
+        isCommittingImport = true
+
+        activeImportTask = Task {
+            defer {
+                if !Task.isCancelled {
+                    isCommittingImport = false
+                    activeImportTask = nil
+                }
+            }
+            do {
+                let summary = try await store.commitImportPreview(preview)
+                guard !Task.isCancelled else { return }
+                pendingPreview = nil
+                if summary.totalAdded == 0 {
+                    importAlertTitle = String(localized: "Nothing Imported")
+                    importAlertMessage = ImportFlowPresentationHelpers.formattedCompletionMessage(for: summary)
+                    importAlertAllowRetry = summary.duplicatesSkipped == 0
+                } else {
+                    importAlertTitle = String(localized: "Import Complete")
+                    importAlertMessage = ImportFlowPresentationHelpers.formattedCompletionMessage(for: summary)
+                    importAlertAllowRetry = false
+                }
+                isPresentingImportAlert = true
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                pendingPreview = nil
+                importAlertTitle = String(localized: "Couldn’t Import File")
+                importAlertMessage = ImportFlowPresentationHelpers.friendlyErrorMessage(for: error)
+                importAlertAllowRetry = true
+                isPresentingImportAlert = true
+            }
         }
-        var parts: [String] = []
-        if articlesAdded > 0 {
-            parts.append(String(localized: "\(articlesAdded) articles"))
-        }
-        if highlightsAdded > 0 {
-            parts.append(String(localized: "\(highlightsAdded) highlights"))
-        }
-        if feedsAdded > 0 {
-            parts.append(String(localized: "\(feedsAdded) feeds"))
-        }
-        guard !parts.isEmpty else {
-            return String(localized: "No new articles, highlights, or feeds were found in this file.")
-        }
-        let summaryList = parts.formatted(.list(type: .and))
-        return String(localized: "Imported \(summaryList) into your library.")
     }
 }
 

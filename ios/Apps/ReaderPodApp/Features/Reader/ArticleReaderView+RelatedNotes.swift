@@ -19,7 +19,10 @@ extension ArticleReaderView {
         if !relatedNoteMatches.isEmpty,
            !isRelatedNotesDismissed,
            !isAwaitingExtraction,
+           hnStore.readerMode == .article,
            !findController.isNavigatorVisible {
+            let baseTopPadding: CGFloat = showBrandMasthead && !isScrolledPastMasthead ? 74 : 8
+            let topPadding: CGFloat = baseTopPadding + (hnStore.hasDiscussion ? 48 : 0)
             RelatedNotesPillView(
                 matchCount: relatedNoteMatches.count,
                 onOpen: { activeSheet = .relatedNotes },
@@ -29,9 +32,10 @@ extension ArticleReaderView {
                     }
                 }
             )
-            .padding(.top, showBrandMasthead && !isScrolledPastMasthead ? 74 : 8)
+            .padding(.top, topPadding)
             .padding(.horizontal, DesignTokens.Spacing.lg)
             .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: isScrolledPastMasthead)
+            .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: hnStore.hasDiscussion)
             .transition(
                 reduceMotion
                     ? .opacity

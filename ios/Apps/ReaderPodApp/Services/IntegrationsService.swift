@@ -2192,6 +2192,74 @@ public actor IntegrationsService {
         }
     }
 
+    // MARK: - Folio Memory (`MEMORY.md`)
+
+    public func fetchFolioMemory() async throws -> FolioMemoryDocumentDTO {
+        let request = try await makeAuthenticatedProductRequest(
+            path: "folio/memory",
+            method: "GET",
+            signInMessage: String(localized: "Sign in to your ReaderPod account to view and edit Folio Memory.")
+        )
+        let (data, statusCode) = try await execute(request)
+        guard (200...299).contains(statusCode) else {
+            throw IntegrationsError.serverError(
+                statusCode: statusCode,
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to load Folio Memory.")
+            )
+        }
+        return try JSONDecoder().decode(FolioMemoryDocumentDTO.self, from: data)
+    }
+
+    public func saveFolioMemory(
+        contentMarkdown: String,
+        autoInjectEnabled: Bool
+    ) async throws -> FolioMemoryDocumentDTO {
+        var request = try await makeAuthenticatedProductRequest(
+            path: "folio/memory",
+            method: "PUT",
+            signInMessage: String(localized: "Sign in to your ReaderPod account to save Folio Memory.")
+        )
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONEncoder().encode(
+            FolioMemoryUpdateRequest(
+                contentMarkdown: contentMarkdown,
+                autoInjectEnabled: autoInjectEnabled
+            )
+        )
+        let (data, statusCode) = try await execute(request)
+        guard (200...299).contains(statusCode) else {
+            throw IntegrationsError.serverError(
+                statusCode: statusCode,
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to save Folio Memory.")
+            )
+        }
+        return try JSONDecoder().decode(FolioMemoryDocumentDTO.self, from: data)
+    }
+
+    public func distillFolioMemory(
+        recentHighlights: [FolioMemoryHighlightInput] = []
+    ) async throws -> FolioMemoryDistillResponseDTO {
+        var request = try await makeAuthenticatedProductRequest(
+            path: "folio/memory/distill",
+            method: "POST",
+            signInMessage: String(localized: "Sign in to your ReaderPod account to suggest Folio Memory updates.")
+        )
+        request.timeoutInterval = 35
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let payload = FolioMemoryDistillRequest(
+            recentHighlights: recentHighlights.isEmpty ? nil : recentHighlights
+        )
+        request.httpBody = try JSONEncoder().encode(payload)
+        let (data, statusCode) = try await execute(request)
+        guard (200...299).contains(statusCode) else {
+            throw IntegrationsError.serverError(
+                statusCode: statusCode,
+                message: parseServerMessage(from: data) ?? String(localized: "Unable to generate Folio Memory suggestions.")
+            )
+        }
+        return try JSONDecoder().decode(FolioMemoryDistillResponseDTO.self, from: data)
+    }
+
     // MARK: - Private HTTP Helpers
 
     private struct ServerErrorEnvelope: Decodable {
