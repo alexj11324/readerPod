@@ -40,7 +40,7 @@ public enum FeedURLValidator {
     }
 
     /// Protocol-adapter map from RSSHub route namespaces to upstream web origins.
-    /// Used to derive canonical HTTPS `site_url` / favicon domains for `rsshub://` routes.
+    /// Aligned 1:1 with Edge `infra/workers/rsshub-route.ts` and Django `backend/apps/ingestion/feed_url.py`.
     private static let rssHubNamespaceDomains: [String: String] = [
         "sspai": "sspai.com",
         "github": "github.com",
@@ -50,48 +50,38 @@ public enum FeedURLValidator {
         "zhihu": "zhihu.com",
         "36kr": "36kr.com",
         "v2ex": "v2ex.com",
-        "nasa": "nasa.gov",
         "ithome": "ithome.com",
         "juejin": "juejin.cn",
-        "weibo": "weibo.com",
-        "douban": "douban.com",
-        "xiaohongshu": "xiaohongshu.com",
+        "nasa": "apod.nasa.gov",
         "reddit": "reddit.com",
-        "hackernews": "news.ycombinator.com",
-        "arxiv": "arxiv.org",
-        "substack": "substack.com",
-        "medium": "medium.com",
         "twitter": "x.com",
-        "x": "x.com",
+        "medium": "medium.com",
+        "substack": "substack.com",
+        "guokr": "guokr.com",
+        "woshipm": "woshipm.com",
+        "douban": "douban.com",
+        "cls": "cls.cn",
+        "wallstreetcn": "wallstreetcn.com",
+        "thepaper": "thepaper.cn",
+        "ptt": "ptt.cc",
+        "note": "note.com",
+        "velog": "velog.io",
+        "weibo": "weibo.com",
+        "xiaohongshu": "xiaohongshu.com",
+        "arxiv": "arxiv.org",
+        "hackernews": "news.ycombinator.com",
         "producthunt": "producthunt.com",
-        "lobsters": "lobste.rs",
-        "zenn": "zenn.dev",
-        "qiita": "qiita.com",
-        "hatena": "b.hatena.ne.jp",
-        "geeknews": "news.hada.io",
-        "gcores": "gcores.com",
-        "ifanr": "ifanr.com",
-        "infoq": "infoq.cn",
-        "jiqizhixin": "jiqizhixin.com",
-        "qbitai": "qbitai.com",
-        "ruanyifeng": "ruanyifeng.com",
-        "tieba": "tieba.baidu.com",
-        "wechat": "mp.weixin.qq.com",
-        "mp": "mp.weixin.qq.com",
-        "dockerhub": "hub.docker.com",
-        "npm": "npmjs.com",
-        "pypi": "pypi.org",
         "huggingface": "huggingface.co",
         "mastodon": "mastodon.social",
-        "bluesky": "bsky.app",
-        "twitch": "twitch.tv",
-        "podcasts": "podcasts.apple.com",
-        "apple": "apple.com"
+        "bsky": "bsky.app"
     ]
 
     private static let blockedRssHubNamespaces: Set<String> = [
         "api",
         "__internal",
+        "internal",
+        "healthz",
+        "metrics",
         "robots.txt",
         "favicon.ico"
     ]
@@ -105,10 +95,11 @@ public enum FeedURLValidator {
 
     /// Strictly parses and validates an `rsshub://<namespace>/<path>` URL.
     ///
-    /// Rules (mirroring Edge `infra/workers/rsshub-route.ts`):
+    /// Rules (mirroring Edge `infra/workers/rsshub-route.ts` and Django `backend/apps/ingestion/feed_url.py`):
     /// - Namespace: `^[a-z0-9][a-z0-9_-]{0,48}$` (case-insensitive on input, normalized lowercase).
     /// - Path: 1..512 non-whitespace chars, no `#`, `<`, `>`, or control chars, no `//`, no `.` or `..` segments.
-    /// - Blocks admin/internal routes (`api`, `__internal`, `/api/...`, `/__internal/...`).
+    /// - Blocks admin/internal namespaces (`api`, `__internal`, `internal`, `healthz`, `metrics`, `robots.txt`, `favicon.ico`)
+    ///   and `/__internal/...` probes in the first path segment.
     public static func parseRssHubRoute(_ raw: String) -> ParsedRssHubRoute? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.lowercased().hasPrefix("rsshub://") else { return nil }
@@ -134,7 +125,8 @@ public enum FeedURLValidator {
         if let qIdx = rawPathAndQuery.firstIndex(of: "?") {
             pathPart = String(rawPathAndQuery[..<qIdx])
             let q = String(rawPathAndQuery[rawPathAndQuery.index(after: qIdx)...])
-            queryPart = q.isEmpty ? nil : q
+            guard !q.isEmpty else { return nil }
+            queryPart = q
         } else {
             pathPart = rawPathAndQuery
             queryPart = nil
@@ -162,18 +154,20 @@ public enum FeedURLValidator {
             if segStr.isEmpty || segStr == "." || segStr == ".." {
                 return nil
             }
-            let lowerSeg = segStr.lowercased()
-            if lowerSeg.contains("..") || lowerSeg == "__internal" {
+            guard let decoded = segStr.removingPercentEncoding else {
                 return nil
             }
-            // Reject percent-encoded traversal or slashes (%2e, %2f, %5c)
-            if lowerSeg.contains("%2e") || lowerSeg.contains("%2f") || lowerSeg.contains("%5c") {
+            if decoded == "."
+                || decoded == ".."
+                || decoded.contains("/")
+                || decoded.contains("\\")
+                || !decoded.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) {
                 return nil
             }
         }
 
         let firstSegLower = String(segments[0]).lowercased()
-        if firstSegLower == "api" || firstSegLower == "__internal" {
+        if firstSegLower == "__internal" {
             return nil
         }
 

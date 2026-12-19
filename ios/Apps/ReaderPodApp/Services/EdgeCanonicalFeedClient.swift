@@ -163,9 +163,9 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         fallbackFeedURL: String?
     ) async throws -> CanonicalFeedResult {
         let isRssHub = FeedURLValidator.isRssHubScheme(feedURL)
-        let apiBase = LiveServicesManager.apiBaseURL
-        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
-        let edgeEndpoint = versionedBase.appendingPathComponent("feeds/fetch")
+        guard let edgeEndpoint = LiveServicesManager.v1Endpoint("feeds/fetch") else {
+            throw RSSFeedFetcherError.invalidURL
+        }
         var request = URLRequest(url: edgeEndpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -15,11 +15,15 @@ import {
   RSSHUB_KEEP_WARM_HEADER,
 } from "../rsshub-container.ts";
 import {
+  BLOCKED_RSSHUB_NAMESPACES,
+  READERPOD_FEED_UA,
+  RSSHUB_RAW_R2_CACHE_PREFIX,
   isRssHubUrl,
   matchProtocolRssHubRoutes,
   normalizeRssHubRoutePathToUrl,
   parseSafeRssHubUrl,
   resolveRssHubUpstreamOrigin,
+  sha256Hex,
 } from "../rsshub-route.ts";
 import {
   RssIngestionWorkflow,
@@ -129,7 +133,7 @@ const SSPAI_RSSHUB_XML = `<?xml version="1.0" encoding="UTF-8"?>
 </rss>`;
 
 describe("RSSHub Route Grammar Validator & Origin Mapper (rsshub-route.ts)", () => {
-  it("accepts valid rsshub://<namespace>/<path> routes and normalizes trailing slashes & namespace casing", () => {
+  it("accepts valid rsshub://<namespace>/<path> routes and normalizes trailing slashes & namespace casing", async () => {
     assert.equal(isRssHubUrl("rsshub://sspai/index"), true);
     assert.equal(isRssHubUrl("https://sspai.com/feed"), false);
 
@@ -147,13 +151,24 @@ describe("RSSHub Route Grammar Validator & Origin Mapper (rsshub-route.ts)", () 
     assert.equal(yt.upstreamSiteUrl, "https://www.youtube.com/");
 
     assert.equal(normalizeRssHubRoutePathToUrl("/github/trending/daily/any"), "rsshub://github/trending/daily/any");
+    assert.equal(parseSafeRssHubUrl("rsshub://nasa/apod")?.siteDomain, "apod.nasa.gov");
+    assert.equal(parseSafeRssHubUrl("rsshub://bsky/profile/bsky.app")?.siteDomain, "bsky.app");
+    assert.equal(READERPOD_FEED_UA, "ReaderPod/1.0 (+https://getreaderpod.app)");
+    assert.equal(
+      await buildRssHubRawCacheKey("rsshub://sspai/index"),
+      `${RSSHUB_RAW_R2_CACHE_PREFIX}${await sha256Hex("rsshub://sspai/index")}.xml`
+    );
   });
 
   it("blocks admin/internal namespaces, path traversal, double slashes, and control characters", () => {
     const rejected = [
+      ...Array.from(BLOCKED_RSSHUB_NAMESPACES, (ns) => `rsshub://${ns}/probe`),
       "rsshub://api/radar/rules",
       "rsshub://__internal/stop",
       "rsshub://internal/status",
+      "rsshub://healthz/check",
+      "rsshub://metrics/prom",
+      "rsshub://sspai/__internal/debug",
       "rsshub://sspai/../api/namespace",
       "rsshub://sspai/%2e%2e/api",
       "rsshub://sspai//index",
@@ -166,6 +181,7 @@ describe("RSSHub Route Grammar Validator & Origin Mapper (rsshub-route.ts)", () 
     for (const bad of rejected) {
       assert.equal(parseSafeRssHubUrl(bad), null, `Expected rejection for ${bad}`);
     }
+    assert.ok(parseSafeRssHubUrl("rsshub://github/api/changelog"), "Valid nested /api path segment should be allowed");
   });
 
   it("derives canonical HTTPS upstream origin and never returns rsshub:// or internal container hosts", () => {

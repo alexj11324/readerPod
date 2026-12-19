@@ -51,19 +51,32 @@ struct FeedURLValidatorTests {
         #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://zhihu/hot") == "zhihu.com")
         #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://36kr/newsflashes") == "36kr.com")
         #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://v2ex/topics/hot") == "v2ex.com")
-        #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://nasa/apod") == "nasa.gov")
+        #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://nasa/apod") == "apod.nasa.gov")
+        #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://bsky/profile/bsky.app") == "bsky.app")
+        #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://cls/telegraph") == "cls.cn")
+        #expect(FeedURLValidator.siteDomain(forFeedURL: "rsshub://ptt/bbs/Tech_Job") == "ptt.cc")
+        // Personal blogs are no longer hardcoded in the protocol map (fail-closed siteDomain = nil on ParsedRssHubRoute)
+        #expect(FeedURLValidator.parseRssHubRoute("rsshub://ruanyifeng/blog")?.siteDomain == nil)
+        #expect(FeedURLValidator.parseRssHubRoute("rsshub://gcores/category/1")?.siteDomain == nil)
+        // Nested /api segment under a valid namespace is allowed (matching TS & Python)
+        #expect(FeedURLValidator.parseRssHubRoute("rsshub://github/api/changelog")?.canonicalURL == "rsshub://github/api/changelog")
 
         // Reject traversal, double slashes, admin/internal paths, whitespace, fragments, and invalid namespaces
         let invalidRoutes = [
             "rsshub://",
             "rsshub://sspai",
             "rsshub://sspai/",
+            "rsshub://sspai/index?",
             "rsshub://sspai/../admin",
             "rsshub://sspai/%2e%2e/secret",
             "rsshub://sspai//index",
             "rsshub://api/radar/rules",
             "rsshub://__internal/health",
-            "rsshub://sspai/api/secret",
+            "rsshub://internal/status",
+            "rsshub://healthz/check",
+            "rsshub://metrics/prom",
+            "rsshub://robots.txt/x",
+            "rsshub://favicon.ico/x",
             "rsshub://sspai/__internal/debug",
             "rsshub://-badns/path",
             "rsshub://sspai/index#frag",

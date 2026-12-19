@@ -2,7 +2,12 @@ import { getContainer } from "@cloudflare/containers";
 import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
 import { fetchRawRssHubRoute } from "../workers/feed-fetch";
 import type { RssHubContainerNamespace } from "../workers/rsshub-container";
-import { isRssHubUrl, parseSafeRssHubUrl } from "../workers/rsshub-route";
+import {
+  RSSHUB_RAW_R2_CACHE_PREFIX,
+  isRssHubUrl,
+  parseSafeRssHubUrl,
+  sha256Hex,
+} from "../workers/rsshub-route";
 
 export const RSS_POLL_QUEUE_NAME = "readerpod-rss-poll";
 export const IMPORT_JOBS_QUEUE_NAME = "readerpod-import-jobs";
@@ -29,14 +34,7 @@ export interface IngestionEnv {
   WORKER_SHARED_SECRET?: string;
 }
 
-export const RSSHUB_RAW_R2_CACHE_PREFIX = "feeds/rsshub-raw/v1/";
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
+export { RSSHUB_RAW_R2_CACHE_PREFIX };
 
 export async function buildRssHubRawCacheKey(canonicalRssHubUrl: string): Promise<string> {
   return `${RSSHUB_RAW_R2_CACHE_PREFIX}${await sha256Hex(canonicalRssHubUrl.toLowerCase())}.xml`;

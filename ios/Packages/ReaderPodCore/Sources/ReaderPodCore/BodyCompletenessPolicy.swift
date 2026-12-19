@@ -80,6 +80,30 @@ public enum BodyCompletenessPolicy {
         return false
     }
 
+    /// Determines whether an RSS 2.0 `<description>` carries a full, non-truncated HTML body
+    /// when `<content:encoded>` is absent (exact 3-stack parity with Edge `feed-parser.ts`
+    /// and Django `backend/apps/ingestion/service.py`).
+    public static func shouldPromoteRSSDescription(
+        summaryHTML: String?,
+        summaryText: String?
+    ) -> Bool {
+        guard let summaryHTML else { return false }
+        let trimmedHTML = summaryHTML.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedText = (summaryText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHTML.isEmpty, !trimmedText.isEmpty else { return false }
+        guard !hasTruncationSignal(rawHTML: trimmedHTML, plainText: trimmedText) else { return false }
+        if trimmedText.count >= 240 {
+            return true
+        }
+        if trimmedText.count >= 120 {
+            let richBlockTagRegex = #/<(?:p|img|h[1-6]|figure|blockquote|ul|ol|pre)\b/#.ignoresCase()
+            if trimmedHTML.matches(of: richBlockTagRegex).count >= 2 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Classifies an RSS/Atom/JSON Feed entry's body completeness without trusting non-empty blocks
     /// or truncated `content:encoded` fields as full articles.
     public static func classifyFeedEntry(

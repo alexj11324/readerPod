@@ -8,6 +8,11 @@ import {
   DEFAULT_PAYWALL_ALLOWLIST_DOMAINS,
   KNOWN_PAYWALLED_DOMAINS,
 } from "../extract.ts";
+import {
+  BLOCKED_RSSHUB_NAMESPACES,
+  RSSHUB_NAMESPACE_ORIGIN_MAP,
+  RSSHUB_RAW_R2_CACHE_PREFIX,
+} from "../rsshub-route.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKERS_DIR = path.resolve(__dirname, "..");
@@ -28,6 +33,32 @@ function extractPythonStringSet(source, constantName) {
     items.push(m[1]);
   }
   return items.sort();
+}
+
+function extractSwiftStringSet(source, constantName) {
+  const re = new RegExp(`${constantName}[^=]*=\\s*\\[([\\s\\S]*?)\\]`);
+  const match = re.exec(source);
+  assert.ok(match, `Could not locate ${constantName} in Swift source`);
+  const items = [];
+  const strRe = /"([^"]+)"/g;
+  let m;
+  while ((m = strRe.exec(match[1])) !== null) {
+    items.push(m[1]);
+  }
+  return items.sort();
+}
+
+function extractStringDict(source, constantName, openDelim, closeDelim) {
+  const re = new RegExp(`${constantName}[^=]*=\\s*\\${openDelim}([\\s\\S]*?)\\${closeDelim}`);
+  const match = re.exec(source);
+  assert.ok(match, `Could not locate ${constantName}`);
+  const out = {};
+  const pairRe = /"([^"]+)"\s*:\s*"([^"]+)"/g;
+  let m;
+  while ((m = pairRe.exec(match[1])) !== null) {
+    out[m[1]] = m[2];
+  }
+  return out;
 }
 
 describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () => {
@@ -322,5 +353,97 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
         "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json must stay in exact sync with shared/feed-directory-v1.json"
       );
     }
+  });
+
+  it("RSSHub blocked namespaces, origin maps, R2 prefix, and anti-hardcoding invariants stay 100% synced across TS, Python, and Swift", () => {
+    const pyFeedUrl = readText("backend/apps/ingestion/feed_url.py");
+    const swiftValidator = readText("ios/Packages/ReaderPodCore/Sources/ReaderPodCore/FeedURLValidator.swift");
+
+    // 1. Exact 7-entry blocked namespace parity across TS, Python, and Swift
+    const tsBlocked = [...BLOCKED_RSSHUB_NAMESPACES].sort();
+    const pyBlocked = extractPythonStringSet(pyFeedUrl, "_BLOCKED_RSSHUB_NAMESPACES");
+    const swiftBlocked = extractSwiftStringSet(swiftValidator, "blockedRssHubNamespaces");
+    assert.deepEqual(
+      tsBlocked,
+      ["__internal", "api", "favicon.ico", "healthz", "internal", "metrics", "robots.txt"],
+      "TS BLOCKED_RSSHUB_NAMESPACES must contain the exact 7 canonical blocked namespaces"
+    );
+    assert.deepEqual(
+      pyBlocked,
+      tsBlocked,
+      "Python _BLOCKED_RSSHUB_NAMESPACES drifted from TS BLOCKED_RSSHUB_NAMESPACES"
+    );
+    assert.deepEqual(
+      swiftBlocked,
+      tsBlocked,
+      "Swift blockedRssHubNamespaces drifted from TS BLOCKED_RSSHUB_NAMESPACES"
+    );
+
+    // 2. Exact 3-way namespace origin map parity (keys + normalized host domains)
+    const tsDomains = Object.fromEntries(
+      Object.entries(RSSHUB_NAMESPACE_ORIGIN_MAP)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([ns, entry]) => [ns, entry.siteDomain])
+    );
+    const pyRawUrls = extractStringDict(pyFeedUrl, "RSSHUB_NAMESPACE_SITE_URLS", "{", "}");
+    const pyDomains = Object.fromEntries(
+      Object.entries(pyRawUrls)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([ns, url]) => [ns, new URL(url).hostname.toLowerCase().replace(/^www\./, "")])
+    );
+    const swiftRawDomains = extractStringDict(swiftValidator, "rssHubNamespaceDomains", "[", "]");
+    const swiftDomains = Object.fromEntries(
+      Object.entries(swiftRawDomains).sort(([a], [b]) => a.localeCompare(b))
+    );
+    assert.deepEqual(
+      pyDomains,
+      tsDomains,
+      "Python RSSHUB_NAMESPACE_SITE_URLS drifted from TS RSSHUB_NAMESPACE_ORIGIN_MAP"
+    );
+    assert.deepEqual(
+      swiftDomains,
+      tsDomains,
+      "Swift rssHubNamespaceDomains drifted from TS RSSHUB_NAMESPACE_ORIGIN_MAP"
+    );
+    assert.equal(tsDomains.nasa, "apod.nasa.gov");
+    assert.equal(tsDomains.bsky, "bsky.app");
+
+    // 3. R2 raw RSSHub XML cache prefix parity & zero duplicated sha256Hex in feed-fetch / rss-ingestion
+    assert.ok(
+      pyFeedUrl.includes(`RSSHUB_RAW_R2_CACHE_PREFIX = "${RSSHUB_RAW_R2_CACHE_PREFIX}"`),
+      "Python RSSHUB_RAW_R2_CACHE_PREFIX drifted from TS rsshub-route.ts"
+    );
+    assert.equal(
+      /\basync\s+function\s+sha256Hex\b/.test(readText("infra/workers/feed-fetch.ts")),
+      false,
+      "feed-fetch.ts must import sha256Hex from ./rsshub-route instead of duplicating it"
+    );
+    assert.equal(
+      /\basync\s+function\s+sha256Hex\b/.test(readText("infra/workflows/rss-ingestion.ts")),
+      false,
+      "rss-ingestion.ts must import sha256Hex from ../workers/rsshub-route instead of duplicating it"
+    );
+
+    // 4. feed-directory.ts must never fabricate https://${...}.com/ domains for unknown RSSHub namespaces
+    const feedDirSrc = readText("infra/workers/feed-directory.ts");
+    assert.equal(
+      /`https:\/\/\$\{[^}]+\}\.com\/`/.test(feedDirSrc),
+      false,
+      "feed-directory.ts must fail closed with empty site_url rather than fabricating https://${ns}.com/"
+    );
+
+    // 5. iOS anti-hardcoding & dead interactive glass cleanup guards
+    const fixedImgSrc = readText("ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift");
+    assert.equal(
+      /mmbiz\.qpic\.cn|qpic\.cn/.test(fixedImgSrc),
+      false,
+      "FixedAspectImage.swift must not hardcode CDN hotlink Referer branches (D9)"
+    );
+    const glassSrc = readText("ios/Apps/ReaderPodApp/DesignSystem/LiquidGlassModifiers.swift");
+    assert.equal(
+      /readerPodGlassInteractiveTab|readerPodGlassSurface/.test(glassSrc),
+      false,
+      "LiquidGlassModifiers.swift must not retain dead interactive glass modifiers"
+    );
   });
 });

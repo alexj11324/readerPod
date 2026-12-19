@@ -140,7 +140,7 @@ struct SubscriptionStatusView: View {
                 }
                 if store.paidSubscriptionTier.isPaid {
                     Button {
-                        if let url = URL(string: "https://apps.apple.com/account/subscriptions") { openURL(url) }
+                        if let url = ReaderPodLegalURLs.manageSubscriptions { openURL(url) }
                     } label: {
                         SettingsActionRow(icon: "creditcard", title: "Manage Subscription in App Store", trailingSystemImage: "arrow.up.right")
                     }
@@ -153,8 +153,8 @@ struct SubscriptionStatusView: View {
                     Button {
                         guard let account = LiveServicesManager.productReadLease else {
                             canRetryRestore = false
-                            alertTitle = "Sign In Required"
-                            alertMessage = "Sign in to your ReaderPod account before redeeming an offer code."
+                            alertTitle = LiveServicesManager.CheckoutBlock.signInRequired.title
+                            alertMessage = LiveServicesManager.offerCodeSignInRequiredMessage
                             isPresentingAlert = true
                             return
                         }

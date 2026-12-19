@@ -14,6 +14,7 @@ import {
   handleFeedDirectoryGet,
   handleFeedResolvePost,
   normalizeCategorySlug,
+  normalizeLanguageCode,
 } from "../feed-directory.ts";
 import {
   RADAR_CACHE_R2_KEY,
@@ -449,5 +450,32 @@ describe("Multi-Language Feed Directory (GET /v1/feeds/directory) & Resolver (PO
     assert.equal(kwData.query_kind, "keyword");
     assert.ok(kwData.candidates.some((c) => c.feed_url.startsWith("rsshub://youtube/")));
     assert.ok(kwData.route_builders.some((b) => b.id === "youtube-handle"));
+  });
+
+  it("normalizes BCP-47 language codes generically (parity with Swift) and fails closed on unknown RSSHub namespace site_url", async () => {
+    assert.equal(normalizeLanguageCode("zh-Hans-CN"), "zh-Hans");
+    assert.equal(normalizeLanguageCode("zh_CN"), "zh-Hans");
+    assert.equal(normalizeLanguageCode("cmn"), "zh-Hans");
+    assert.equal(normalizeLanguageCode("cmn-Hant-TW"), "zh-Hant");
+    assert.equal(normalizeLanguageCode("zh-Hant-HK"), "zh-Hant");
+    assert.equal(normalizeLanguageCode("en-US"), "en");
+    assert.equal(normalizeLanguageCode("it-IT"), "it");
+    assert.equal(normalizeLanguageCode("nl-NL"), "nl");
+    assert.equal(normalizeLanguageCode("all"), "all");
+    assert.equal(normalizeLanguageCode("*"), "all");
+
+    const unknownResp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "rsshub://unknown-custom-ns/latest" }),
+      }),
+      {}
+    );
+    assert.equal(unknownResp.status, 200);
+    const unknownData = await unknownResp.json();
+    assert.equal(unknownData.query_kind, "rsshub");
+    assert.equal(unknownData.candidates[0]?.site_url, "", "Must fail closed rather than fabricating https://<ns>.com/");
+    assert.equal(unknownData.candidates[0]?.site_domain, "unknown-custom-ns");
   });
 });

@@ -33,11 +33,13 @@ import {
 } from "./author-rsshub";
 import { fetchFromRssHubContainer } from "./rsshub-container";
 import {
+  READERPOD_FEED_UA,
   isRssHubUrl,
   matchProtocolRssHubRoutes,
   normalizeRssHubRoutePathToUrl,
   parseSafeRssHubUrl,
   resolveRssHubUpstreamOrigin,
+  sha256Hex,
   type ParsedRssHubRoute,
 } from "./rsshub-route";
 
@@ -49,7 +51,6 @@ const RSSHUB_FETCH_TIMEOUT_MS = 15_000;
 const FEED_DISCOVERY_CANDIDATE_TIMEOUT_MS = 8_000;
 const MAX_DISCOVERY_CANDIDATES = 4;
 const MAX_FEED_BODY_BYTES = 4 * 1024 * 1024;
-const READERPOD_FEED_UA = "ReaderPod/1.0 (+https://getreaderpod.app)";
 const SAFE_REQUEST_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const TRACKING_QUERY_PARAMS = new Set([
   "utm_source",
@@ -578,13 +579,6 @@ interface CachedRssHubFeedPayload {
   etag: string | null;
   last_modified: string | null;
   document: CanonicalFeedDocument;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 export async function buildRssHubFeedCacheKey(canonicalRssHubUrl: string): Promise<string> {

@@ -57,6 +57,14 @@ RSSHUB_NAMESPACE_SITE_URLS: dict[str, str] = {
     "ptt": "https://www.ptt.cc/",
     "note": "https://note.com/",
     "velog": "https://velog.io/",
+    "weibo": "https://weibo.com/",
+    "xiaohongshu": "https://www.xiaohongshu.com/",
+    "arxiv": "https://arxiv.org/",
+    "hackernews": "https://news.ycombinator.com/",
+    "producthunt": "https://www.producthunt.com/",
+    "huggingface": "https://huggingface.co/",
+    "mastodon": "https://mastodon.social/",
+    "bsky": "https://bsky.app/",
 }
 
 

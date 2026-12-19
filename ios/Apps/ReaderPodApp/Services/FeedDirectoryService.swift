@@ -138,10 +138,8 @@ public final class FeedDirectoryService {
             return
         }
 
-        let apiBase = LiveServicesManager.apiBaseURL
-        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
-        let endpoint = versionedBase.appendingPathComponent("feeds/directory")
-        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/directory"),
+              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
         comps.queryItems = [
             URLQueryItem(name: "langs", value: "all"),
             URLQueryItem(name: "category", value: "all"),
@@ -196,10 +194,8 @@ public final class FeedDirectoryService {
         }
         guard let lease = LiveServicesManager.productReadLease else { return }
 
-        let apiBase = LiveServicesManager.apiBaseURL
-        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
-        let endpoint = versionedBase.appendingPathComponent("feeds/directory")
-        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
+        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/directory"),
+              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
         comps.queryItems = [
             URLQueryItem(name: "langs", value: langParam),
             URLQueryItem(name: "category", value: FeedDirectoryCategory.podcasts.rawValue),
@@ -258,9 +254,7 @@ public final class FeedDirectoryService {
             return nil
         }
 
-        let apiBase = LiveServicesManager.apiBaseURL
-        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
-        let endpoint = versionedBase.appendingPathComponent("feeds/resolve")
+        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/resolve") else { return nil }
         var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -28,6 +28,7 @@ import { discoverAlternateFeedUrlsFromHtml, resolveSafeRequestId } from "./feed-
 import { isSafePublicHttpUrl, parseCanonicalFeed, stripHtmlToPlainText } from "./feed-parser";
 import { fetchFromRssHubContainer } from "./rsshub-container";
 import {
+  READERPOD_FEED_UA,
   isRssHubUrl,
   matchProtocolRssHubRoutes,
   normalizeRssHubRoutePathToUrl,
@@ -95,7 +96,6 @@ const RSSHUB_ROUTES_FETCH_TIMEOUT_MS = 4_000;
 const RSSHUB_LIVE_ROUTES_CAP = 24;
 const RESOLVE_FETCH_TIMEOUT_MS = 8_000;
 const RESOLVE_MAX_HTML_BYTES = 512 * 1024;
-const READERPOD_DIRECTORY_UA = "ReaderPod/1.0 (+https://getreaderpod.app)";
 
 export type FeedSourceKind = "feed" | "writer" | "newsletter" | "podcast" | "video" | "channel";
 export type FeedTransportKind = "direct_rss" | "rsshub";
@@ -260,29 +260,26 @@ export function isRssHubEnabled(env?: FeedDirectoryEnv): boolean {
   return resolveRssHubTransport(env).kind !== "none";
 }
 
-function normalizeLanguageCode(raw: string): string {
+export function normalizeLanguageCode(raw: string): string {
   const cleaned = raw.trim().replace(/_/g, "-");
   if (!cleaned) return "";
   const lower = cleaned.toLowerCase();
   if (lower === "all" || lower === "*") return "all";
-  if (lower === "zh" || lower === "zh-cn" || lower === "zh-sg" || lower === "zh-hans" || lower === "cmn") {
+  const parts = lower.split("-").filter(Boolean);
+  const primary = parts[0] || "";
+  if (!primary) return "";
+  if (primary === "zh" || primary === "cmn") {
+    if (
+      parts.includes("hant") ||
+      parts.includes("tw") ||
+      parts.includes("hk") ||
+      parts.includes("mo")
+    ) {
+      return "zh-Hant";
+    }
     return "zh-Hans";
   }
-  if (lower === "zh-tw" || lower === "zh-hk" || lower === "zh-mo" || lower === "zh-hant") {
-    return "zh-Hant";
-  }
-  if (lower.startsWith("en-")) return "en";
-  if (lower.startsWith("ja-")) return "ja";
-  if (lower.startsWith("ko-")) return "ko";
-  if (lower.startsWith("es-")) return "es";
-  if (lower.startsWith("fr-")) return "fr";
-  if (lower.startsWith("de-")) return "de";
-  if (lower.startsWith("pt-")) return "pt";
-  if (lower.startsWith("ru-")) return "ru";
-  if (lower.startsWith("ar-")) return "ar";
-  const parts = cleaned.split("-");
-  if (parts.length === 1) return parts[0].toLowerCase();
-  return `${parts[0].toLowerCase()}-${parts.slice(1).join("-")}`;
+  return primary;
 }
 
 function parseLanguageFilter(raw: string | string[] | null | undefined): string[] | null {
@@ -589,7 +586,7 @@ async function fetchJsonWithTimeout<T>(
       redirect: "follow",
       signal: controller.signal,
       headers: {
-        "User-Agent": READERPOD_DIRECTORY_UA,
+        "User-Agent": READERPOD_FEED_UA,
         Accept: "application/json",
       },
     });
@@ -861,8 +858,8 @@ function parseRssHubPopularRoutesPayload(
     const resolvedLang = nsLang === "all" ? "en" : nsLang;
     const nsOrigin = resolveRssHubUpstreamOrigin(namespaceKey, null);
 
-    let siteUrl = nsOrigin.siteUrl || `https://${namespaceKey}.com/`;
-    let siteDomain = nsOrigin.siteDomain || `${namespaceKey}.com`;
+    let siteUrl = nsOrigin.siteUrl ?? "";
+    let siteDomain = nsOrigin.siteDomain ?? namespaceKey;
     if (typeof ns.url === "string" && ns.url.trim()) {
       const candidate = /^https?:\/\//i.test(ns.url.trim()) ? ns.url.trim() : `https://${ns.url.trim()}`;
       if (isSafePublicHttpUrl(candidate)) {
@@ -979,7 +976,7 @@ export async function fetchRssHubPopularRoutes(
         resp = await fetchFromRssHubContainer(env, apiPath, {
           timeoutMs: RSSHUB_ROUTES_FETCH_TIMEOUT_MS,
           accept: "application/json",
-          userAgent: READERPOD_DIRECTORY_UA,
+          userAgent: READERPOD_FEED_UA,
         });
       } else {
         const controller = new AbortController();
@@ -990,7 +987,7 @@ export async function fetchRssHubPopularRoutes(
             redirect: "follow",
             signal: controller.signal,
             headers: {
-              "User-Agent": READERPOD_DIRECTORY_UA,
+              "User-Agent": READERPOD_FEED_UA,
               Accept: "application/json",
             },
           });
@@ -1317,7 +1314,7 @@ export async function handleFeedResolvePost(
         subtitle: parsedRoute.canonicalUrl,
         feed_url: parsedRoute.canonicalUrl,
         fallback_feed_url: null,
-        site_url: origin.siteUrl || `https://${parsedRoute.namespace}.com/`,
+        site_url: origin.siteUrl ?? "",
         site_domain: origin.siteDomain || parsedRoute.namespace,
         language: null,
         categories: [],
@@ -1428,7 +1425,7 @@ export async function handleFeedResolvePost(
         redirect: "follow",
         signal: controller.signal,
         headers: {
-          "User-Agent": READERPOD_DIRECTORY_UA,
+          "User-Agent": READERPOD_FEED_UA,
           Accept:
             "application/atom+xml, application/rss+xml, application/feed+json, application/xml, text/xml;q=0.9, text/html;q=0.8, */*;q=0.7",
         },

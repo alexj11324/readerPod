@@ -633,10 +633,12 @@ struct StoreKitPricingContractTests {
         #expect(followingSrc.contains(".proFeatureGate("))
         #expect(voiceCatalogSrc.contains("hasFrontierTTSAccess"))
 
-        // Must keep Restore Purchases + Privacy + Terms (App Store Guidelines 3.1.1 / 3.1.2)
+        // Must keep Restore Purchases + Privacy + Terms via canonical ReaderPodLegalURLs (App Store Guidelines 3.1.1 / 3.1.2)
         #expect(src.contains("Restore Purchases"))
-        #expect(src.contains("https://getreaderpod.app/privacy"))
-        #expect(src.contains("https://getreaderpod.app/terms"))
+        #expect(src.contains("ReaderPodLegalURLs.privacy"))
+        #expect(src.contains("ReaderPodLegalURLs.terms"))
+        #expect(ReaderPodLegalURLs.privacy?.absoluteString == "https://getreaderpod.app/privacy")
+        #expect(ReaderPodLegalURLs.terms?.absoluteString == "https://getreaderpod.app/terms")
 
         // Negative checks: ZERO hardcoded currency price literals or hardcoded discount percentages
         let hardcodedPricePattern = #""[^"\\\n]*[\$€£¥]\s*[0-9]+(?:\.[0-9]{1,2})?"#
@@ -837,8 +839,8 @@ struct StoreKitPricingContractTests {
         // Must retain Restore Purchases, Offer Code Redemption, Privacy, Terms, and dynamic renewal disclosure
         #expect(promoSrc.contains("Restore Purchases"))
         #expect(promoSrc.contains("offerCodeRedemption"))
-        #expect(promoSrc.contains("https://getreaderpod.app/privacy"))
-        #expect(promoSrc.contains("https://getreaderpod.app/terms"))
+        #expect(promoSrc.contains("ReaderPodLegalURLs.privacy"))
+        #expect(promoSrc.contains("ReaderPodLegalURLs.terms"))
         #expect(promoSrc.contains("presentation.renewalDisclosureText"))
 
         // Zero hardcoded currency literals or hardcoded discount percentages

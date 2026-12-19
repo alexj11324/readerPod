@@ -1210,26 +1210,13 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             .filter { !$0.isEmpty }
             .joined(separator: "\n")
 
-        // RSS 2.0 full-HTML <description> promotion (matches Edge feed-parser.ts & Django service.py):
-        // RSSHub routes (e.g. rsshub://sspai/index) emit full HTML bodies inside <description> with no <content:encoded>.
-        // Promote when non-truncated AND rich (>= 240 chars OR multiple block/image tags with >= 120 chars),
-        // while keeping truncated teasers (e.g. sspai.com/feed ending with `...查看全文`) strictly `.summaryOnly`.
-        let promotedDescriptionAsContent: Bool = {
-            guard entryContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  !entrySummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                return false
-            }
-            guard !BodyCompletenessPolicy.hasTruncationSignal(rawHTML: entrySummary, plainText: summaryFullPlainText) else {
-                return false
-            }
-            if summaryFullPlainText.count >= 240 {
-                return true
-            }
-            let hasRichBlocksOrImages = summaryBlocks.count >= 2
-                || summaryBlocks.contains(where: { $0.blockType == "image" })
-                || Self.hasMultipleStructuralBlockTags(in: entrySummary)
-            return hasRichBlocksOrImages && summaryFullPlainText.count >= 120
-        }()
+        // RSS 2.0 full-HTML <description> promotion (SSOT in BodyCompletenessPolicy, matching Edge & Django).
+        let promotedDescriptionAsContent: Bool =
+            entryContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: entrySummary,
+                summaryText: summaryFullPlainText
+            )
 
         let effectiveContentHTML: String? = {
             if !entryContent.isEmpty { return entryContent }
@@ -1285,11 +1272,6 @@ private final class FeedXMLParserDelegate: NSObject, XMLParserDelegate {
             contentVersion: 1
         )
         entries.append(entry)
-    }
-
-    private static func hasMultipleStructuralBlockTags(in html: String) -> Bool {
-        let matches = html.matches(of: #/<(?:p|img|h[1-6]|figure|blockquote|ul|ol|pre|table)\b/#.ignoresCase())
-        return matches.count >= 2
     }
 
     private static func normalizedCoverURL(_ raw: String) -> String {

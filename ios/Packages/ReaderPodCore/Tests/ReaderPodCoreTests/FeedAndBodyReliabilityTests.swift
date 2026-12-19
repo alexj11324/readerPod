@@ -36,6 +36,52 @@ struct FeedAndBodyReliabilityTests {
         #expect(fullCompleteness.isVerifiedFull == true)
     }
 
+    @Test("RSS 2.0 description promotion matches Edge & Django 3-stack thresholds and tag list")
+    func rssDescriptionPromotionMatchesCrossStackPolicy() {
+        let mediumText = String(repeating: "A", count: 140)
+        let longText = String(repeating: "B", count: 250)
+
+        // >= 240 chars without truncation promotes cleanly
+        #expect(
+            BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: "<div>\(longText)</div>",
+                summaryText: longText
+            ) == true
+        )
+
+        // 120..<240 chars with >= 2 canonical block/image tags promotes
+        #expect(
+            BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: "<p>\(mediumText)</p><p>Second block.</p>",
+                summaryText: "\(mediumText) Second block."
+            ) == true
+        )
+
+        // Single <img> with 120..<240 chars MUST NOT promote (strict parity with TS/Python >= 2 tags)
+        #expect(
+            BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: "<img src=\"https://example.com/a.jpg\" />\(mediumText)",
+                summaryText: mediumText
+            ) == false
+        )
+
+        // <table> tags are NOT in the TS/Python rich-description tag list (no table drift)
+        #expect(
+            BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: "<table><tr><td>\(mediumText)</td></tr></table><table><tr><td>Row</td></tr></table>",
+                summaryText: mediumText
+            ) == false
+        )
+
+        // Any truncation marker blocks promotion regardless of length or block count
+        #expect(
+            BodyCompletenessPolicy.shouldPromoteRSSDescription(
+                summaryHTML: "<p>\(longText)</p><p><a href=\"https://example.com\">查看全文</a></p>",
+                summaryText: "\(longText) 查看全文"
+            ) == false
+        )
+    }
+
     @Test("Legacy partial extraction access state never resolves to verified full")
     func legacyPartialExtractionNeverResolvesFull() {
         let blocks = (0..<3).map {

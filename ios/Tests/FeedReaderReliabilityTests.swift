@@ -213,6 +213,31 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["en-US"]), ["en"])
         XCTAssertEqual(LanguagePreferences.defaultFeedDiscoveryLanguages(from: ["ja-JP", "en-US"]), ["ja", "en"])
 
+        // Verify Locale-driven displayName/shortDisplayName and cmn normalization parity with Edge
+        XCTAssertEqual(LanguagePreferences.normalizeLanguageCode("cmn"), "zh-Hans")
+        XCTAssertEqual(LanguagePreferences.normalizeLanguageCode("cmn-Hant-TW"), "zh-Hant")
+        XCTAssertEqual(LanguagePreferences.normalizeLanguageCode("it-IT"), "it")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "zh-Hans"), "简体中文")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "zh-Hant"), "繁體中文")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "en"), "English")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "ja"), "日本語")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "ko"), "한국어")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "es"), "Español")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "fr"), "Français")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "de"), "Deutsch")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "pt"), "Português")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "ru"), "Русский")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "ar"), "العربية")
+        XCTAssertEqual(LanguagePreferences.displayName(for: "it"), "Italiano")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "zh-Hans"), "简体中文")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "zh-Hant"), "繁體中文")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "ja"), "日本語")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "ko"), "한국어")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "ar"), "العربية")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "en"), "EN")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "fr"), "FR")
+        XCTAssertEqual(LanguagePreferences.shortDisplayName(for: "ru"), "RU")
+
         let prefs = LanguagePreferences(defaults: defaults)
         prefs.feedDiscoveryShowAllLanguages = false
         prefs.feedDiscoveryLanguages = ["zh-Hans", "en"]

@@ -762,7 +762,7 @@ public struct ProPaywallView: View {
 
                 if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
 
-                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                if let privacyURL = ReaderPodLegalURLs.privacy {
                     Link(destination: privacyURL) {
                         Text("Privacy")
                             .font(DesignTokens.Typography.footnote)
@@ -775,7 +775,7 @@ public struct ProPaywallView: View {
 
                 if !dynamicTypeSize.isAccessibilitySize { footerDotSeparator }
 
-                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                if let termsURL = ReaderPodLegalURLs.terms {
                     Link(destination: termsURL) {
                         Text("Terms")
                             .font(DesignTokens.Typography.footnote)

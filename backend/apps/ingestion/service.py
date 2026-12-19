@@ -32,8 +32,8 @@ from apps.library.storage import content_store
 
 MAX_BACKOFF_MINUTES = 24 * 60
 ERROR_STATUS_FAILURE_THRESHOLD = 3
-DEFAULT_USER_AGENT = "ReaderPodBot/0.2 (+https://readerpod.example/bot)"
-MAX_FEED_RESPONSE_BYTES = 1024 * 1024
+DEFAULT_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)"
+MAX_FEED_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_FEED_REDIRECT_HOPS = 5
 
 

@@ -155,7 +155,7 @@ public struct PromotionalOfferPopupView: View {
 
                         Text(presentation.subheadline)
                             .font(DesignTokens.Typography.footnote)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -325,11 +325,11 @@ public struct PromotionalOfferPopupView: View {
             if let endDate = presentation.campaignEndDate {
                 Text("·")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                     .accessibilityHidden(true)
                 Text("Ends \(endDate.formatted(date: .abbreviated, time: .omitted))")
                     .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(.white.opacity(0.84))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
             }
         }
         .foregroundStyle(.white)
@@ -353,7 +353,7 @@ public struct PromotionalOfferPopupView: View {
                         .foregroundStyle(.white)
                     Text(presentation.billingPeriodLabel)
                         .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.white.opacity(0.68))
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                 }
 
                 Spacer(minLength: DesignTokens.Spacing.sm)
@@ -386,14 +386,14 @@ public struct PromotionalOfferPopupView: View {
 
                 Text(presentation.primaryPriceSuffix)
                     .font(DesignTokens.Typography.subheadlineMedium)
-                    .foregroundStyle(.white.opacity(0.82))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                     .lineLimit(1)
 
                 if let struckRegular = presentation.struckThroughRegularPrice {
                     Text(struckRegular)
                         .font(DesignTokens.Typography.subheadline)
-                        .strikethrough(true, color: .white.opacity(0.55))
-                        .foregroundStyle(.white.opacity(0.55))
+                        .strikethrough(true, color: DesignTokens.Colors.obsidianMutedText)
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .monospacedDigit()
                         .lineLimit(1)
                 }
@@ -401,7 +401,7 @@ public struct PromotionalOfferPopupView: View {
 
             Text(presentation.offerTermSummary)
                 .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(.white.opacity(0.80))
+                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
@@ -440,7 +440,7 @@ public struct PromotionalOfferPopupView: View {
                             .foregroundStyle(.white)
                         Text(row.subtitle)
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.74))
+                            .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -493,7 +493,7 @@ public struct PromotionalOfferPopupView: View {
             Button(action: closePopup) {
                 Text("Not Now")
                     .font(DesignTokens.Typography.subheadlineMedium)
-                    .foregroundStyle(.white.opacity(0.74))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .contentShape(Rectangle())
             }
@@ -503,7 +503,7 @@ public struct PromotionalOfferPopupView: View {
 
             Text(presentation.renewalDisclosureText)
                 .font(.caption2)
-                .foregroundStyle(.white.opacity(0.68))
+                .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
 
@@ -513,7 +513,7 @@ public struct PromotionalOfferPopupView: View {
                 } label: {
                     Text(isRestoring ? "Restoring…" : "Restore Purchases")
                         .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(.white.opacity(0.76))
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                 }
@@ -547,7 +547,7 @@ public struct PromotionalOfferPopupView: View {
                     } label: {
                         Text(isSyncingOfferCode ? "Redeeming…" : "Redeem Code")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .lineLimit(1)
                             .minimumScaleFactor(0.78)
                             .frame(minHeight: 44)
@@ -559,11 +559,11 @@ public struct PromotionalOfferPopupView: View {
 
                 dotSeparator
 
-                if let privacyURL = URL(string: "https://getreaderpod.app/privacy") {
+                if let privacyURL = ReaderPodLegalURLs.privacy {
                     Link(destination: privacyURL) {
                         Text("Privacy")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -571,11 +571,11 @@ public struct PromotionalOfferPopupView: View {
 
                 dotSeparator
 
-                if let termsURL = URL(string: "https://getreaderpod.app/terms") {
+                if let termsURL = ReaderPodLegalURLs.terms {
                     Link(destination: termsURL) {
                         Text("Terms")
                             .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(.white.opacity(0.76))
+                            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -603,7 +603,7 @@ public struct PromotionalOfferPopupView: View {
     private var dotSeparator: some View {
         Text("·")
             .font(DesignTokens.Typography.caption)
-            .foregroundStyle(.white.opacity(0.45))
+            .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
             .accessibilityHidden(true)
     }
 
@@ -722,7 +722,7 @@ extension ResolvedStoreKitPromoOffer {
         let regularDecimal = Decimal(string: "89.99") ?? 89.99
         let promoDecimal = Decimal(string: "59.99") ?? 59.99
         let product = PromoStoreProductSnapshot(
-            productID: "app.readerpod.pro.annual",
+            productID: ReaderPodSubscriptionCatalog.proAnnualProductID,
             displayName: "ReaderPod Pro Annual",
             localizedPriceString: regularDecimal.formatted(.currency(code: currencyCode)),
             price: regularDecimal,

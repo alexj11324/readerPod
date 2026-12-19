@@ -288,33 +288,23 @@ public final class RemoteImageCache: @unchecked Sendable {
         lock.unlock()
     }
 
+    private static let imageUserAgent =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1 ReaderPod/1.0 (+https://getreaderpod.app)"
+
     private func makeImageRequest(
         fetchURL: URL,
         refererURL: URL?,
         bypassCache: Bool
     ) -> URLRequest {
-        let lowerHost = fetchURL.host?.lowercased() ?? ""
         var request = URLRequest(
             url: fetchURL,
             cachePolicy: bypassCache ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad,
             timeoutInterval: 15
         )
         request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        if lowerHost.contains("wikimedia.org") || lowerHost.contains("wikipedia.org") {
-            request.setValue(
-                "ReaderPod/1.0 (https://getreaderpod.app; ios)",
-                forHTTPHeaderField: "User-Agent"
-            )
-        } else {
-            request.setValue(
-                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
-                forHTTPHeaderField: "User-Agent"
-            )
-        }
+        request.setValue(Self.imageUserAgent, forHTTPHeaderField: "User-Agent")
         if let refererURL {
             request.setValue(refererURL.absoluteString, forHTTPHeaderField: "Referer")
-        } else if lowerHost.contains("mmbiz.qpic.cn") || lowerHost.contains("qpic.cn") {
-            request.setValue("https://mp.weixin.qq.com/", forHTTPHeaderField: "Referer")
         }
         return request
     }
@@ -546,10 +536,8 @@ public final class RemoteImageCache: @unchecked Sendable {
               let lease = await LiveServicesManager.productReadLease else {
             return nil
         }
-        let apiBase = LiveServicesManager.apiBaseURL
-        let versionedBase = apiBase.path.contains("/v1") ? apiBase : apiBase.appendingPathComponent("v1")
-        let endpoint = versionedBase.appendingPathComponent("media/image")
-        guard var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+        guard let endpoint = LiveServicesManager.v1Endpoint("media/image"),
+              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return nil
         }
         var queryItems = [URLQueryItem(name: "url", value: imageURL.absoluteString)]

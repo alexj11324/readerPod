@@ -258,6 +258,18 @@ public enum LiveServicesManager {
         return URL(string: "readerpod-unconfigured:/v1") ?? URL(fileURLWithPath: "/dev/null")
     }
 
+    /// Builds a canonical `/v1/<path>` URL from `apiBaseURL` without duplicating the `/v1` segment.
+    nonisolated public static func v1Endpoint(_ path: String) -> URL? {
+        let trimmed = path.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        guard !trimmed.isEmpty else { return nil }
+        let versionedBase = apiBaseURL.pathComponents.contains("v1")
+            ? apiBaseURL
+            : apiBaseURL.appendingPathComponent("v1")
+        return trimmed.split(separator: "/").reduce(versionedBase) { partial, segment in
+            partial.appendingPathComponent(String(segment))
+        }
+    }
+
     private nonisolated static func configuredEndpoint(_ raw: String?, isDebug: Bool) -> URL? {
         guard let raw, !raw.contains("$("),
               let url = URL(string: raw, encodingInvalidCharacters: false),
@@ -1127,7 +1139,7 @@ public enum LiveServicesManager {
     static func subscriptionOffering(from offerings: Offerings) -> Offering? {
         #if DEBUG
         if usesRevenueCatTestStore {
-            return offerings.offering(identifier: "readerpod_dev_test_store")
+            return offerings.offering(identifier: ReaderPodSubscriptionCatalog.devTestStoreOfferingID)
         }
         #endif
         return offerings.current
@@ -1203,10 +1215,19 @@ public enum LiveServicesManager {
             // Ignore unrelated Test Store entitlements so `allowingFree` returns `.free` instead of trapping in `.unavailable`.
             entitlements = info.entitlements.activeInAnyEnvironment.filter {
                 $0.value.store == .testStore && $0.value.isSandbox
-                    && ($0.key == "dev_pro" || $0.key == "dev_plus")
+                    && ($0.key == ReaderPodSubscriptionCatalog.devProEntitlementID
+                        || $0.key == ReaderPodSubscriptionCatalog.devPlusEntitlementID)
             }
-            tier = entitlements["dev_pro"] != nil ? .pro : (entitlements["dev_plus"] != nil ? .plus : .free)
-            entitlementID = "dev_" + tier.rawValue
+            if entitlements[ReaderPodSubscriptionCatalog.devProEntitlementID] != nil {
+                tier = .pro
+                entitlementID = ReaderPodSubscriptionCatalog.devProEntitlementID
+            } else if entitlements[ReaderPodSubscriptionCatalog.devPlusEntitlementID] != nil {
+                tier = .plus
+                entitlementID = ReaderPodSubscriptionCatalog.devPlusEntitlementID
+            } else {
+                tier = .free
+                entitlementID = ""
+            }
         }
         #endif
         guard tier.isPaid else {
@@ -1387,13 +1408,9 @@ public enum LiveServicesManager {
     }
 
     private static func requestBackendAccountErasure(bearerToken: String) async throws {
-        let versionedBase = apiBaseURL.path.contains("/v1")
-            ? apiBaseURL
-            : apiBaseURL.appendingPathComponent("v1")
-        let endpoint = versionedBase
-            .appendingPathComponent("sync")
-            .appendingPathComponent("account")
-            .appendingPathComponent("erasure-requests")
+        guard let endpoint = v1Endpoint("sync/account/erasure-requests") else {
+            throw AccountDeletionError.serverErasureFailed(statusCode: nil)
+        }
         let payload = AccountErasureRequestPayload(
             confirmation_phrase: "DELETE MY ACCOUNT",
             recent_auth_token: bearerToken
@@ -1426,10 +1443,9 @@ public enum LiveServicesManager {
     }
 
     private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
-        let versionedBase = apiBaseURL.path.contains("/v1")
-            ? apiBaseURL
-            : apiBaseURL.appendingPathComponent("v1")
-        let listEndpoint = versionedBase.appendingPathComponent("integrations").appendingPathComponent("tokens")
+        guard let listEndpoint = v1Endpoint("integrations/tokens") else {
+            throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
+        }
         var listRequest = URLRequest(url: listEndpoint)
         listRequest.httpMethod = "GET"
         listRequest.timeoutInterval = 12

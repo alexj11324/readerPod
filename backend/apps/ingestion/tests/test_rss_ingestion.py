@@ -958,12 +958,26 @@ def test_rsshub_feed_url_canonicalization_subscription_and_r2_staged_poll(
     for bad_route in (
         "rsshub://api/radar/rules",
         "rsshub://__internal/stop",
+        "rsshub://internal/status",
+        "rsshub://healthz/check",
+        "rsshub://metrics/prom",
+        "rsshub://robots.txt/x",
+        "rsshub://favicon.ico/x",
+        "rsshub://sspai/__internal/debug",
         "rsshub://sspai/../api/namespace",
         "rsshub://sspai//index",
         "rsshub://sspai/",
     ):
         with pytest.raises(UnsafeURLError):
             canonicalize_feed_url(bad_route)
+
+    from apps.ingestion.feed_url import resolve_rsshub_site_url
+
+    assert resolve_rsshub_site_url("rsshub://nasa/apod") == "https://apod.nasa.gov/"
+    assert resolve_rsshub_site_url("rsshub://bsky/profile/bsky.app") == "https://bsky.app/"
+    assert resolve_rsshub_site_url("rsshub://unknown-ns/feed") == ""
+    assert ingestion_service.DEFAULT_USER_AGENT == "ReaderPod/1.0 (+https://getreaderpod.app)"
+    assert ingestion_service.MAX_FEED_RESPONSE_BYTES == 4 * 1024 * 1024
 
     # 3. Subscribing to rsshub://sspai/index persists cleanly even when RSSHUB_BASE_URL is unset
     #    (zero DB migration; FeedSource.canonical_feed_url stores canonical rsshub:// URI).

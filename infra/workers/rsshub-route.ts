@@ -7,12 +7,16 @@
  */
 
 import { isSafePublicHttpUrl } from "./feed-parser";
+export { sha256Hex } from "./r2-cache";
+
+export const READERPOD_FEED_UA = "ReaderPod/1.0 (+https://getreaderpod.app)";
+export const RSSHUB_RAW_R2_CACHE_PREFIX = "feeds/rsshub-raw/v1/";
 
 const RSSHUB_SCHEME_PREFIX = "rsshub://";
 const RSSHUB_GRAMMAR_RE = /^rsshub:\/\/([a-z0-9][a-z0-9_-]{0,48})\/([^\s#<>]{1,512})$/i;
 const CONTROL_OR_BACKSLASH_RE = /[\u0000-\u001f\u007f\\]/;
 
-const BLOCKED_RSSHUB_NAMESPACES = new Set([
+export const BLOCKED_RSSHUB_NAMESPACES = new Set([
   "api",
   "__internal",
   "internal",
@@ -27,7 +31,7 @@ const BLOCKED_RSSHUB_NAMESPACES = new Set([
  * always receives a canonical HTTPS upstream `site_url` as `baseUrl` (never `rsshub://` or
  * `http://rsshub.internal`), ensuring relative `<img src>` and `ImageRefererPolicy` work cleanly.
  */
-const RSSHUB_NAMESPACE_ORIGIN_MAP: Record<string, { siteUrl: string; siteDomain: string }> = {
+export const RSSHUB_NAMESPACE_ORIGIN_MAP: Record<string, { siteUrl: string; siteDomain: string }> = {
   sspai: { siteUrl: "https://sspai.com/", siteDomain: "sspai.com" },
   github: { siteUrl: "https://github.com/", siteDomain: "github.com" },
   youtube: { siteUrl: "https://www.youtube.com/", siteDomain: "youtube.com" },
@@ -135,7 +139,7 @@ export function parseSafeRssHubUrl(raw: string | null | undefined): ParsedRssHub
     return null;
   }
 
-  // Block `/<ns>/api/...` or `/__internal/...` style internal probes in the first segment too
+  // Block `/__internal/...` style internal probes in the first segment too
   const firstSegment = normalizedPathname.split("/")[0]?.toLowerCase() ?? "";
   if (firstSegment === "__internal") {
     return null;

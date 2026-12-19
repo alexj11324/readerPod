@@ -283,18 +283,28 @@ for path in swift_files:
             emit("NO_FOREACH_INDICES", path, i + 1, f"Avoid ForEach(.indices, id: \\.self): {s}")
 
 # R28: RevenueCat Billing Security Gates (Account-bound reinstall recovery + Fail-Closed Trial Eligibility + Restore + Live Stream)
+legal_urls_path = os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources", "ReaderPodCore", "SubscriptionTier.swift")
+legal_urls_valid = False
+if os.path.exists(legal_urls_path):
+    ltxt = open(legal_urls_path, encoding="utf-8").read()
+    legal_urls_valid = "https://getreaderpod.app/privacy" in ltxt and "https://getreaderpod.app/terms" in ltxt
+
 paywall_path = os.path.join(app_dir, "SharedUI", "ProPaywallView.swift")
 if os.path.exists(paywall_path):
     ptxt = open(paywall_path, encoding="utf-8").read()
+    has_paywall_privacy = "/privacy" in ptxt or (legal_urls_valid and "ReaderPodLegalURLs.privacy" in ptxt)
+    has_paywall_terms = "/terms" in ptxt or (legal_urls_valid and "ReaderPodLegalURLs.terms" in ptxt)
     if "introductoryDiscount" in ptxt and "checkTrialOrIntroDiscountEligibility" not in ptxt:
         emit("REQUIRE_FAIL_CLOSED_TRIAL_ELIGIBILITY", paywall_path, 1, "ProPaywallView must verify trial eligibility via checkTrialOrIntroDiscountEligibility (fail-closed)")
-    if ("restoreProPurchases" not in ptxt and "restoreSubscriptionTier" not in ptxt) or "/privacy" not in ptxt or "/terms" not in ptxt:
+    if ("restoreProPurchases" not in ptxt and "restoreSubscriptionTier" not in ptxt) or not has_paywall_privacy or not has_paywall_terms:
         emit("REQUIRE_PAYWALL_RESTORE_AND_LEGAL_LINKS", paywall_path, 1, "ProPaywallView must retain Restore Purchases, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 promo_popup_path = os.path.join(app_dir, "SharedUI", "PromotionalOfferPopupView.swift")
 if os.path.exists(promo_popup_path):
     pmtxt = open(promo_popup_path, encoding="utf-8").read()
-    if "LiveServicesManager.restoreSubscriptionTier()" not in pmtxt or "/privacy" not in pmtxt or "/terms" not in pmtxt or "offerCodeRedemption" not in pmtxt:
+    has_promo_privacy = "/privacy" in pmtxt or (legal_urls_valid and "ReaderPodLegalURLs.privacy" in pmtxt)
+    has_promo_terms = "/terms" in pmtxt or (legal_urls_valid and "ReaderPodLegalURLs.terms" in pmtxt)
+    if "LiveServicesManager.restoreSubscriptionTier()" not in pmtxt or not has_promo_privacy or not has_promo_terms or "offerCodeRedemption" not in pmtxt:
         emit("REQUIRE_PROMO_POPUP_COMPLIANCE_LINKS", promo_popup_path, 1, "PromotionalOfferPopupView must retain Restore Purchases, Offer Code Redemption, Privacy, and Terms links (Guideline 3.1.1/3.1.2)")
 
 services_path = os.path.join(app_dir, "Services", "LiveServicesManager.swift")

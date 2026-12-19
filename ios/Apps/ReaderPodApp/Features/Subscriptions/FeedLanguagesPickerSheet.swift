@@ -4,8 +4,8 @@ import SwiftUI
 // MARK: - Multi-Language Feed Discovery Picker Sheet
 
 /// Native multi-select language sheet for RSS & RSSHub discovery.
-/// Allows toggling "All Languages", picking any combination of 12 primary languages (with live feed
-/// counts), or adding any ISO-639 language via a searchable picker.
+/// Allows toggling "All Languages", picking any combination of languages available in the
+/// feed directory (with live feed counts), or adding any ISO-639 language via a searchable picker.
 public struct FeedLanguagesPickerSheet: View {
     @Bindable var preferences: LanguagePreferences
     @Bindable var directory: FeedDirectoryService
@@ -21,8 +21,42 @@ public struct FeedLanguagesPickerSheet: View {
         self.directory = directory
     }
 
+    /// Primary feed languages derived dynamically from `directory.availableLanguages`
+    /// (device preferred languages surfaced first, then ordered by live feed count).
+    private var primaryLanguages: [String] {
+        var countsByCode: [String: Int] = [:]
+        for entry in directory.availableLanguages where entry.count > 0 {
+            let normalized = LanguagePreferences.normalizeLanguageCode(entry.code)
+            guard !normalized.isEmpty, normalized != "und" else { continue }
+            countsByCode[normalized] = max(countsByCode[normalized] ?? 0, entry.count)
+        }
+        guard !countsByCode.isEmpty else {
+            return LanguagePreferences.sanitizeDiscoveryLanguages(
+                preferences.feedDiscoveryLanguages + LanguagePreferences.defaultFeedDiscoveryLanguages()
+            )
+        }
+
+        var ordered: [String] = []
+        var seen = Set<String>()
+        for preferred in Locale.preferredLanguages {
+            let normalized = LanguagePreferences.normalizeLanguageCode(preferred)
+            if countsByCode[normalized] != nil, seen.insert(normalized).inserted {
+                ordered.append(normalized)
+            }
+        }
+        let remaining = countsByCode
+            .filter { !seen.contains($0.key) }
+            .sorted { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key < rhs.key
+            }
+            .map(\.key)
+        ordered.append(contentsOf: remaining)
+        return ordered
+    }
+
     private var customSelectedLanguages: [String] {
-        let primarySet = Set(LanguagePreferences.primaryFeedDiscoveryLanguages)
+        let primarySet = Set(primaryLanguages)
         return preferences.feedDiscoveryLanguages.filter { !primarySet.contains($0) }
     }
 
@@ -53,7 +87,7 @@ public struct FeedLanguagesPickerSheet: View {
                 }
 
                 Section {
-                    ForEach(LanguagePreferences.primaryFeedDiscoveryLanguages, id: \.self) { code in
+                    ForEach(primaryLanguages, id: \.self) { code in
                         languageRow(code: code)
                     }
                 } header: {
@@ -104,7 +138,15 @@ public struct FeedLanguagesPickerSheet: View {
                 }
             }
             .navigationDestination(isPresented: $isShowingAllISOLanguages) {
-                OtherISOLanguagePickerView(preferences: preferences)
+                OtherISOLanguagePickerView(
+                    preferences: preferences,
+                    excludedLanguages: Set(primaryLanguages)
+                )
+            }
+            .task {
+                if directory.availableLanguages.isEmpty {
+                    await directory.loadDirectoryIfNeeded()
+                }
             }
         }
         .presentationDetents([.medium, .large])
@@ -162,8 +204,12 @@ public struct FeedLanguagesPickerSheet: View {
 
 private struct OtherISOLanguagePickerView: View {
     @Bindable var preferences: LanguagePreferences
+    let excludedLanguages: Set<String>
+
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.locale) private var locale
     @State private var searchText: String = ""
+    @State private var isoOptions: [ISOLanguageOption] = []
 
     private struct ISOLanguageOption: Identifiable, Hashable {
         let code: String
@@ -173,24 +219,28 @@ private struct OtherISOLanguagePickerView: View {
         var id: String { code }
     }
 
-    private static let allISOOptions: [ISOLanguageOption] = {
-        let primarySet = Set(LanguagePreferences.primaryFeedDiscoveryLanguages)
+    private static func buildISOOptions(
+        for locale: Locale,
+        excluding excludedLanguages: Set<String>
+    ) -> [ISOLanguageOption] {
         var seen = Set<String>()
         var options: [ISOLanguageOption] = []
         for langCode in Locale.LanguageCode.isoLanguageCodes {
             let raw = langCode.identifier
             let normalized = LanguagePreferences.normalizeLanguageCode(raw)
             guard normalized.count >= 2,
-                  !primarySet.contains(normalized),
+                  !excludedLanguages.contains(normalized),
                   seen.insert(normalized).inserted else {
                 continue
             }
-            let localized = Locale.current.localizedString(forLanguageCode: normalized) ?? normalized.uppercased()
-            let native = Locale(identifier: normalized).localizedString(forLanguageCode: normalized) ?? localized
+            let localized = locale.localizedString(forIdentifier: normalized)
+                ?? locale.localizedString(forLanguageCode: normalized)
+                ?? normalized.uppercased()
+            let native = LanguagePreferences.displayName(for: normalized)
             options.append(
                 ISOLanguageOption(
                     code: normalized,
-                    nativeName: native.localizedCapitalized,
+                    nativeName: native,
                     localizedName: localized.localizedCapitalized
                 )
             )
@@ -198,12 +248,22 @@ private struct OtherISOLanguagePickerView: View {
         return options.sorted {
             $0.localizedName.localizedCaseInsensitiveCompare($1.localizedName) == .orderedAscending
         }
-    }()
+    }
+
+    private var optionsReloadKey: String {
+        "\(locale.identifier)|\(excludedLanguages.sorted().joined(separator: ","))"
+    }
+
+    private var activeOptions: [ISOLanguageOption] {
+        isoOptions.isEmpty
+            ? Self.buildISOOptions(for: locale, excluding: excludedLanguages)
+            : isoOptions
+    }
 
     private var filteredOptions: [ISOLanguageOption] {
         let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return Self.allISOOptions }
-        return Self.allISOOptions.filter {
+        guard !needle.isEmpty else { return activeOptions }
+        return activeOptions.filter {
             $0.code.lowercased().contains(needle)
                 || $0.nativeName.lowercased().contains(needle)
                 || $0.localizedName.lowercased().contains(needle)
@@ -255,5 +315,8 @@ private struct OtherISOLanguagePickerView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "Search language or ISO code"
         )
+        .task(id: optionsReloadKey) {
+            isoOptions = Self.buildISOOptions(for: locale, excluding: excludedLanguages)
+        }
     }
 }

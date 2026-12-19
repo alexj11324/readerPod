@@ -57,12 +57,6 @@ public final class LanguagePreferences {
     private static let feedDiscoveryShowAllKey = "readerpod.feeds.discoveryShowAllLanguages.v1"
     private nonisolated static let autoTranslateKeyPrefix = "readerpod.lang.autoTranslate."
 
-    /// Primary curated feed discovery languages surfaced at the top of `FeedLanguagesPickerSheet`.
-    public nonisolated static let primaryFeedDiscoveryLanguages: [String] = [
-        "en", "zh-Hans", "zh-Hant", "ja", "ko",
-        "es", "fr", "de", "pt", "ru", "ar", "it"
-    ]
-
     private let defaults: UserDefaults
 
     /// When `true`, `preferredReadingLanguage` dynamically follows `Locale.preferredLanguages`.
@@ -240,24 +234,16 @@ public final class LanguagePreferences {
     }
 
     /// Compact native badge label for language pills & multi-language feed rows.
+    /// Non-Latin/non-Cyrillic scripts (e.g. Han, Japanese, Korean, Arabic) render in their
+    /// native script via Apple Foundation `Locale`; Latin/Cyrillic codes render uppercased (`EN`, `FR`, `RU`).
     public nonisolated static func shortDisplayName(for code: ArticleLanguageCode) -> String {
         let normalized = normalizeLanguageCode(code)
-        switch normalized {
-        case "zh-Hans": return "简体中文"
-        case "zh-Hant": return "繁體中文"
-        case "en": return "EN"
-        case "ja": return "日本語"
-        case "ko": return "한국어"
-        case "es": return "ES"
-        case "fr": return "FR"
-        case "de": return "DE"
-        case "pt": return "PT"
-        case "ru": return "RU"
-        case "ar": return "العربية"
-        case "it": return "IT"
-        default:
+        guard let script = Locale.Language(identifier: normalized).script,
+              script != .latin,
+              script != .cyrillic else {
             return normalized.uppercased()
         }
+        return displayName(for: normalized)
     }
 
     // MARK: - Offline Article Language Detection (~1ms via NaturalLanguage)
@@ -410,30 +396,21 @@ public final class LanguagePreferences {
         }
     }
 
-    /// Returns a clean native display name for an `ArticleLanguageCode` (e.g., `"English"`, `"简体中文"`, `"Deutsch"`).
+    /// Returns a clean native display name for an `ArticleLanguageCode` (e.g., `"English"`, `"简体中文"`, `"Deutsch"`)
+    /// dynamically via Apple Foundation `Locale`.
     public nonisolated static func displayName(for code: ArticleLanguageCode) -> String {
         let normalized = normalizeLanguageCode(code)
-        switch normalized {
-        case "zh-Hans": return "简体中文"
-        case "zh-Hant": return "繁體中文"
-        case "en": return "English"
-        case "ja": return "日本語"
-        case "ko": return "한국어"
-        case "fr": return "Français"
-        case "de": return "Deutsch"
-        case "es": return "Español"
-        case "pt": return "Português"
-        case "ru": return "Русский"
-        case "ar": return "العربية"
-        case "it": return "Italiano"
-        default:
-            let native = Locale(identifier: normalized).localizedString(forLanguageCode: normalized)
-            let fallback = Locale.current.localizedString(forIdentifier: normalized)
-            return (native ?? fallback)?.capitalized ?? normalized.uppercased()
+        if let native = Locale(identifier: normalized).localizedString(forIdentifier: normalized), !native.isEmpty {
+            return native.localizedCapitalized
         }
+        if let fallback = Locale.current.localizedString(forIdentifier: normalized), !fallback.isEmpty {
+            return fallback.localizedCapitalized
+        }
+        return normalized.uppercased()
     }
 
-    /// Normalizes BCP-47 locale/language tags into canonical `ArticleLanguageCode` values.
+    /// Normalizes BCP-47 locale/language tags into canonical `ArticleLanguageCode` values
+    /// (parity with Edge `infra/workers/feed-directory.ts`).
     public nonisolated static func normalizeLanguageCode(_ raw: String) -> ArticleLanguageCode {
         let cleaned = raw
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -441,20 +418,15 @@ public final class LanguagePreferences {
         guard !cleaned.isEmpty else { return "en" }
 
         let lower = cleaned.lowercased()
-        if lower.hasPrefix("zh") {
-            if lower.contains("hant") || lower.contains("-tw") || lower.contains("-hk") || lower.contains("-mo") {
+        let parts = lower.split(separator: "-").map(String.init)
+        guard let primary = parts.first, !primary.isEmpty else { return "en" }
+        if primary == "zh" || primary == "cmn" {
+            if parts.contains("hant") || parts.contains("tw") || parts.contains("hk") || parts.contains("mo") {
                 return "zh-Hant"
             }
             return "zh-Hans"
         }
-
-        let primary = lower.split(separator: "-").first.map(String.init) ?? lower
-        switch primary {
-        case "en", "ja", "ko", "fr", "de", "es", "pt", "it", "ru", "ar", "hi", "nl", "sv", "tr", "vi", "th":
-            return primary
-        default:
-            return primary
-        }
+        return primary
     }
 
     private nonisolated static func mapNLLanguage(_ language: NLLanguage) -> ArticleLanguageCode {
