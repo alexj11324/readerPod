@@ -326,10 +326,24 @@ function extractFirstEditorialImageFromHtml(html: string | null, baseUrl: string
     if ((w !== null && w <= 2) || (h !== null && h <= 2)) continue;
     if (w !== null && h !== null && w <= 32 && h <= 32) continue;
 
-    const srcMatch = /\b(?:data-src|data-lazy-src|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i.exec(tag);
-    const rawSrc = srcMatch?.[1] || srcMatch?.[2] || srcMatch?.[3] || "";
-    if (!rawSrc || TRACKING_IMG_RE.test(rawSrc)) continue;
-    const resolved = resolveFeedUrl(decodeHtmlEntitiesBasic(rawSrc), baseUrl);
+    const attrPriority = ["data-original", "data-src", "data-lazy-src", "src"];
+    let rawSrc = "";
+    for (const attrName of attrPriority) {
+      const attrRe = new RegExp(
+        `\\b${attrName}\\s*=\\s*(?:"([^"]+)"|'([^']+)'|([^\\s>]+))`,
+        "i"
+      );
+      const attrMatch = attrRe.exec(tag);
+      const val = (attrMatch?.[1] || attrMatch?.[2] || attrMatch?.[3] || "").trim();
+      if (val && !val.startsWith("data:")) {
+        rawSrc = val;
+        break;
+      }
+    }
+    if (!rawSrc) continue;
+    const decoded = decodeHtmlEntitiesBasic(rawSrc);
+    if (!decoded || TRACKING_IMG_RE.test(decoded)) continue;
+    const resolved = resolveFeedUrl(decoded, baseUrl);
     if (resolved && !TRACKING_IMG_RE.test(resolved)) {
       return resolved;
     }
@@ -488,6 +502,31 @@ export function hasTruncationSignal(rawHtml: string | null, plainText: string): 
   if (!trimmedText) return false;
   if (TRUNCATION_TEXT_SUFFIX_RE.test(trimmedText)) return true;
   if (rawHtml && TRUNCATION_LINK_HTML_RE.test(rawHtml.trim())) return true;
+  return false;
+}
+
+const RICH_DESCRIPTION_BLOCK_TAG_RE = /<(?:p|img|h[1-6]|figure|blockquote|ul|ol|pre)\b/gi;
+
+/**
+ * Determines whether an RSS 2.0 `<description>` carries a full, non-truncated HTML body
+ * (as emitted by RSSHub routes like `rsshub://sspai/index` when `<content:encoded>` is absent).
+ * Never promotes truncated summaries (e.g. `...查看全文`, `Read more`, ellipsis) or short teasers.
+ */
+export function shouldPromoteRssDescriptionToContent(
+  summaryHtml: string | null,
+  summaryText: string | null
+): boolean {
+  if (!summaryHtml) return false;
+  const trimmedText = (summaryText || "").trim();
+  if (!trimmedText) return false;
+  if (hasTruncationSignal(summaryHtml, trimmedText)) return false;
+  if (trimmedText.length >= 240) {
+    return true;
+  }
+  if (trimmedText.length >= 120) {
+    const blockMatches = summaryHtml.match(RICH_DESCRIPTION_BLOCK_TAG_RE);
+    if (blockMatches && blockMatches.length >= 2) return true;
+  }
   return false;
 }
 
@@ -1051,12 +1090,19 @@ function parseFeedDocument(
     seenUrlKeys.add(urlKey);
 
     const contentNs = item.content as { encoded?: string } | undefined;
-    const contentHtml =
+    const rawContentHtml =
       typeof contentNs?.encoded === "string" && contentNs.encoded.trim() ? contentNs.encoded.trim() : null;
     const summaryHtml = extractTextValue(item.description) || (itunes?.summary ? itunes.summary.trim() : null);
-    const contentText = contentHtml ? stripHtmlToPlainText(contentHtml) : null;
     const parsedSummary = summaryHtml ? extractHtmlSummaryTextAndSpans(summaryHtml, entryUrl) : null;
     const summaryText = parsedSummary ? parsedSummary.text : null;
+    const promotedDescription =
+      !rawContentHtml && shouldPromoteRssDescriptionToContent(summaryHtml, summaryText) ? summaryHtml : null;
+    const contentHtml = rawContentHtml ?? promotedDescription;
+    const contentText = contentHtml
+      ? promotedDescription
+        ? summaryText
+        : stripHtmlToPlainText(contentHtml)
+      : null;
     const { hasFullContent, completeness } = classifyBodyCompleteness(contentHtml, contentText, summaryText);
     const summaryRichSpans =
       completeness === "summary_only" && parsedSummary ? parsedSummary.spans : [];

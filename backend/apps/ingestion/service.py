@@ -1,4 +1,5 @@
 import calendar
+import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -9,16 +10,25 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from uuid import UUID
 
 import httpx
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url, detect_source_type
+from apps.ingestion.feed_url import (
+    canonicalize_feed_url,
+    is_rsshub_url,
+    parse_rsshub_feed_url,
+    resolve_rsshub_site_url,
+    rsshub_raw_r2_key,
+)
 from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.api import validate_safe_public_url
 from apps.library.import_processing import article_has_stored_content
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.storage import content_store
 
 MAX_BACKOFF_MINUTES = 24 * 60
 ERROR_STATUS_FAILURE_THRESHOLD = 3
@@ -70,8 +80,90 @@ def validate_feed_fetch_url(raw_url: str) -> str:
     return urlunsplit((parsed.scheme.lower(), parsed.netloc, parsed.path or "/", parsed.query, ""))
 
 
+def _configured_rsshub_base_url() -> str:
+    raw = getattr(settings, "RSSHUB_BASE_URL", "") or os.environ.get("RSSHUB_BASE_URL", "")
+    clean = str(raw or "").strip().rstrip("/")
+    if not clean:
+        return ""
+    parsed = urlsplit(clean)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return clean
+
+
+def _fetch_rsshub_feed(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+    """Resolve an `rsshub://` feed from R2 staged payload (written by RssIngestionWorkflow) or RSSHUB_BASE_URL."""
+    try:
+        canonical_url, _namespace, route_path = parse_rsshub_feed_url(url)
+    except UnsafeURLError as exc:
+        raise FeedFetchError(f"Unsafe rsshub:// feed URL: {exc}", error_code="unsafe_url") from exc
+
+    # 1. Check R2 staged raw XML written by `RssIngestionWorkflow` (container-to-container bridge).
+    raw_key = rsshub_raw_r2_key(canonical_url)
+    try:
+        staged_body = content_store.get_text(raw_key)
+    except Exception:
+        staged_body = None
+    if staged_body and staged_body.strip():
+        return FetchedFeedResponse(
+            status_code=200,
+            body=staged_body,
+            etag=etag,
+            last_modified=last_modified,
+        )
+
+    # 2. Fall back to HTTP `RSSHUB_BASE_URL` when explicitly configured.
+    rsshub_base = _configured_rsshub_base_url()
+    if not rsshub_base:
+        raise FeedFetchError(
+            "RSSHub transport is not configured for direct Django fetch.",
+            error_code="rsshub_unavailable",
+        )
+
+    target_url = f"{rsshub_base}{route_path}"
+    headers = {
+        "User-Agent": DEFAULT_USER_AGENT,
+        "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml",
+    }
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=True) as client:
+            with client.stream("GET", target_url, headers=headers) as resp:
+                body = ""
+                if resp.status_code == 200:
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_bytes(chunk_size=64 * 1024):
+                        total += len(chunk)
+                        if total > MAX_FEED_RESPONSE_BYTES:
+                            raise FeedFetchError(
+                                f"Feed response exceeded {MAX_FEED_RESPONSE_BYTES} bytes",
+                                error_code="response_too_large",
+                            )
+                        chunks.append(chunk)
+                    encoding = resp.encoding or "utf-8"
+                    body = b"".join(chunks).decode(encoding, errors="replace")
+                return FetchedFeedResponse(
+                    status_code=resp.status_code,
+                    body=body,
+                    etag=resp.headers.get("ETag", ""),
+                    last_modified=resp.headers.get("Last-Modified", ""),
+                )
+    except httpx.TimeoutException as exc:
+        raise FeedFetchError(f"RSSHub request timed out: {canonical_url}", error_code="timeout") from exc
+    except httpx.HTTPError as exc:
+        raise FeedFetchError(f"RSSHub request failed: {exc}", error_code="network_error") from exc
+
+
 def default_feed_fetcher(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
-    """Fetch an RSS/Atom feed with conditional headers, redirect SSRF checks, and a byte cap."""
+    """Fetch an RSS/Atom feed (or `rsshub://` route) with conditional headers, SSRF checks, and a byte cap."""
+    if is_rsshub_url(url):
+        return _fetch_rsshub_feed(url, etag=etag, last_modified=last_modified)
+
     headers = {"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"}
     if etag:
         headers["If-None-Match"] = etag
@@ -219,10 +311,34 @@ def classify_body_completeness(
     return False, "empty"
 
 
+_RICH_DESCRIPTION_BLOCK_TAG_RE = re.compile(
+    r"<(?:p|img|h[1-6]|figure|blockquote|ul|ol|pre)\b",
+    re.IGNORECASE,
+)
+
+
+def should_promote_rss_description(summary_html: str, summary_text: str) -> bool:
+    """Promote rich non-truncated RSS 2.0 `<description>` HTML (e.g. RSSHub) to `content_html`."""
+    if not summary_html:
+        return False
+    trimmed = (summary_text or "").strip()
+    if not trimmed:
+        return False
+    if has_truncation_signal(summary_html, trimmed):
+        return False
+    if len(trimmed) >= 240:
+        return True
+    if len(trimmed) >= 120 and len(_RICH_DESCRIPTION_BLOCK_TAG_RE.findall(summary_html)) >= 2:
+        return True
+    return False
+
+
 def extract_visible_entry_text(entry: Any) -> tuple[str, bool, str]:
     """
-    Prefer `content:encoded` / Atom `<content>` over `<summary>` when richer, strip HTML
-    markup and raw URLs so word_count reflects visible body prose (Content G — Issue #38).
+    Prefer `content:encoded` / Atom `<content>` over `<summary>` when richer, and promote
+    non-truncated full-HTML RSS 2.0 `<description>` bodies (such as RSSHub `sspai/index`)
+    when `<content:encoded>` is absent. Strip HTML markup and raw URLs so word_count
+    reflects visible body prose (Content G — Issue #38).
     Returns `(plain_text, has_full_content, content_html)`.
     """
     content_html = ""
@@ -241,6 +357,9 @@ def extract_visible_entry_text(entry: Any) -> tuple[str, bool, str]:
 
     content_text = _clean(content_html) if content_html else ""
     summary_text = _clean(summary_html) if summary_html else ""
+    if not content_html and should_promote_rss_description(summary_html, summary_text):
+        content_html = summary_html
+        content_text = summary_text
     has_full, _completeness = classify_body_completeness(content_html, content_text, summary_text)
     primary = content_text if len(content_text) >= len(summary_text) else summary_text
     return primary, has_full, content_html
@@ -290,7 +409,12 @@ def _ingest_parsed_entries(
     entries_skipped = 0
 
     feed_meta = getattr(parsed, "feed", {}) or {}
-    feed_base = (feed_meta.get("link") or feed.canonical_feed_url or "").strip()
+    feed_base = (
+        feed_meta.get("link")
+        or feed.site_url
+        or (resolve_rsshub_site_url(feed.canonical_feed_url) if is_rsshub_url(feed.canonical_feed_url) else feed.canonical_feed_url)
+        or ""
+    ).strip()
 
     for entry in getattr(parsed, "entries", []):
         raw_link = (entry.get("link") or "").strip()
@@ -449,7 +573,7 @@ def poll_feed_source(
     fetch_fn = fetcher or default_feed_fetcher
 
     try:
-        validate_safe_public_url(feed.canonical_feed_url, resolve_dns=False)
+        canonicalize_feed_url(feed.canonical_feed_url, resolve_dns=False)
     except UnsafeURLError:
         return _apply_poll_failure(feed, error_code="unsafe_url", now=current_time)
 
@@ -506,8 +630,10 @@ def poll_feed_source(
         if feed_title:
             feed.title = feed_title[:255]
         site_url = (feed_meta.get("link") or "").strip()
-        if site_url:
+        if site_url and site_url.startswith(("http://", "https://")):
             feed.site_url = site_url
+        elif not feed.site_url and is_rsshub_url(feed.canonical_feed_url):
+            feed.site_url = resolve_rsshub_site_url(feed.canonical_feed_url)
         if response.etag:
             feed.etag = response.etag[:255]
         if response.last_modified:
@@ -564,9 +690,8 @@ def subscribe_user_to_feed(
     fetcher: FeedFetcher | None = None,
     now: datetime | None = None,
 ) -> FeedSubscription:
-    """Validate and subscribe a user to an RSS/Atom feed, ingesting initial entries into Inbox."""
-    safe_url = validate_safe_public_url(feed_url, resolve_dns=False)
-    canonical_feed_url, _ = canonicalize_url(safe_url)
+    """Validate and subscribe a user to an RSS/Atom or `rsshub://` feed, ingesting initial entries into Inbox."""
+    canonical_feed_url, _ = canonicalize_feed_url(feed_url, resolve_dns=False)
     current_time = now or timezone.now()
 
     feed = FeedSource.objects.filter(canonical_feed_url=canonical_feed_url).first()
@@ -575,33 +700,47 @@ def subscribe_user_to_feed(
 
     if feed is None:
         fetch_fn = fetcher or default_feed_fetcher
-        response = fetch_fn(canonical_feed_url, "", "")
-        if response.status_code != 200:
-            raise FeedFetchError(
-                f"Feed returned HTTP {response.status_code}",
-                error_code=f"http_{response.status_code}",
-            )
-        import feedparser
+        try:
+            response = fetch_fn(canonical_feed_url, "", "")
+        except FeedFetchError as exc:
+            # For validated `rsshub://` subscriptions when Django cannot directly reach
+            # `RssHubContainer` (which is Worker-bound), persist the FeedSource so the
+            # Cloudflare `RssIngestionWorkflow` polls it on the next cycle instead of rejecting
+            # cloud sync for valid `rsshub://` feeds.
+            if is_rsshub_url(canonical_feed_url) and exc.error_code == "rsshub_unavailable" and fetcher is None:
+                response = None
+            else:
+                raise
+        if response is not None:
+            if response.status_code != 200:
+                raise FeedFetchError(
+                    f"Feed returned HTTP {response.status_code}",
+                    error_code=f"http_{response.status_code}",
+                )
+            import feedparser
 
-        parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
-        feed_meta = getattr(parsed, "feed", {}) or {}
-        feed_title = (feed_meta.get("title") or "").strip()
-        entries = getattr(parsed, "entries", [])
-        if getattr(parsed, "bozo", False) and not feed_title and not entries:
-            raise InvalidFeedError("URL did not return a valid RSS or Atom feed.")
-        if not feed_title and not entries:
-            raise InvalidFeedError("Feed is empty or not a recognized RSS/Atom document.")
+            parsed = feedparser.parse(strip_unsafe_xml_declarations(response.body))
+            feed_meta = getattr(parsed, "feed", {}) or {}
+            feed_title = (feed_meta.get("title") or "").strip()
+            entries = getattr(parsed, "entries", [])
+            if getattr(parsed, "bozo", False) and not feed_title and not entries:
+                raise InvalidFeedError("URL did not return a valid RSS or Atom feed.")
+            if not feed_title and not entries:
+                raise InvalidFeedError("Feed is empty or not a recognized RSS/Atom document.")
 
     with transaction.atomic():
         if feed is None:
             feed_meta = getattr(parsed, "feed", {}) or {}
+            resolved_site = (feed_meta.get("link") or "").strip()
+            if not resolved_site.startswith(("http://", "https://")) and is_rsshub_url(canonical_feed_url):
+                resolved_site = resolve_rsshub_site_url(canonical_feed_url)
             feed = FeedSource.objects.create(
                 canonical_feed_url=canonical_feed_url,
                 title=(feed_meta.get("title") or canonical_feed_url).strip()[:255],
-                site_url=(feed_meta.get("link") or "").strip(),
+                site_url=resolved_site,
                 etag=(response.etag if response else "")[:255],
                 last_modified=(response.last_modified if response else "")[:255],
-                last_polled_at=current_time,
+                last_polled_at=current_time if response is not None else None,
                 next_poll_at=current_time,
             )
 
