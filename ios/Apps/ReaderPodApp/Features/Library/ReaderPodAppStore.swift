@@ -9,7 +9,7 @@ import UserNotifications
 @MainActor
 @Observable
 public final class ReaderPodAppStore {
-    public static let appGroupIdentifier = "group.app.readerpod.shared"
+    public static let appGroupIdentifier = Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_GROUP") as? String ?? ""
     public static weak var current: ReaderPodAppStore?
     private static let seedVersionKey = "readerpod.seedVersion"
     private static let kindleEmailDefaultsKey = "readerpod.connections.kindleEmail"

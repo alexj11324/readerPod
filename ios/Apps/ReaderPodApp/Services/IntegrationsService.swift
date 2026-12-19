@@ -1364,6 +1364,11 @@ public actor IntegrationsService {
     }
 
     public func fetchGmailConnectURL() async throws -> URL? {
+        #if READERPOD_DEV
+        // The current Gmail gateway always uses the App Store build’s callback.
+        // Do not initiate a flow that could hand Dev data to that bundle.
+        return nil
+        #else
         let request = try await makeRequest(path: "integrations/gmail/connect", method: "GET")
         let (data, statusCode) = try await execute(request)
         guard (200...299).contains(statusCode) else {
@@ -1379,6 +1384,7 @@ public actor IntegrationsService {
             return nil
         }
         return URL(string: raw)
+        #endif
     }
 
     private struct GmailSendersResponse: Decodable {

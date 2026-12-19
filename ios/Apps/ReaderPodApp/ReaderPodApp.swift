@@ -523,7 +523,8 @@ struct ReaderPodApp: App {
     }
 
     private func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "readerpod" else { return }
+        guard let scheme = Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_SCHEME") as? String,
+              url.scheme?.lowercased() == scheme else { return }
         let host = url.host?.lowercased()
         if host == "debug" || host == "screen" {
             return
@@ -533,7 +534,10 @@ struct ReaderPodApp: App {
             return
         }
         if host == "article" {
-            handleSpotlightDeepLinkURL(url)
+            // The internal Spotlight parser uses the canonical article reference scheme.
+            guard var articleURL = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return }
+            articleURL.scheme = CoreSpotlightIndexingPolicy.deepLinkScheme
+            if let normalizedURL = articleURL.url { handleSpotlightDeepLinkURL(normalizedURL) }
             return
         }
         guard host == "save",
@@ -1059,7 +1063,8 @@ private struct AdaptiveRootView: View {
             DebugNavigationBridge.shared.startListeningIfNeeded()
         }
         .onOpenURL { url in
-            guard url.scheme?.lowercased() == "readerpod" else { return }
+            guard let scheme = Bundle.main.object(forInfoDictionaryKey: "READERPOD_APP_SCHEME") as? String,
+                  url.scheme?.lowercased() == scheme else { return }
             let pathComponents = url.pathComponents.filter { $0 != "/" }
             if url.host?.lowercased() == "debug", pathComponents.count >= 2, pathComponents[0] == "screen" {
                 applyDebugRoute(pathComponents[1])

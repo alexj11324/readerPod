@@ -8,6 +8,8 @@
 	<string>$(APP_STORE_ID)</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>$(READERPOD_APP_DISPLAY_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -24,11 +26,11 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>app.readerpod.ios</string>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>app.readerpod.ios</string>
-				<string>readerpod</string>
+				<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+				<string>$(READERPOD_APP_SCHEME)</string>
 			</array>
 		</dict>
 	</array>
@@ -42,6 +44,10 @@
 	<string>$(POSTHOG_HOST)</string>
 	<key>POSTHOG_PROJECT_TOKEN</key>
 	<string>$(POSTHOG_PROJECT_TOKEN)</string>
+	<key>READERPOD_APP_GROUP</key>
+	<string>$(READERPOD_APP_GROUP)</string>
+	<key>READERPOD_APP_SCHEME</key>
+	<string>$(READERPOD_APP_SCHEME)</string>
 	<key>READERPOD_ENVIRONMENT</key>
 	<string>$(READERPOD_ENVIRONMENT)</string>
 	<key>REVENUECAT_PUBLIC_API_KEY</key>
