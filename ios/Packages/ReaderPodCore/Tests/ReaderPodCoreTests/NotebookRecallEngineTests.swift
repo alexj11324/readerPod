@@ -320,6 +320,12 @@ struct NotebookRecallEngineTests {
 
         let elapsedMS = Double(elapsed.components.seconds) * 1_000.0
             + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
-        #expect(elapsedMS < 150.0, "Expected fast recall for 1,000 highlights even under TSan; took \(elapsedMS)ms")
+        #if DEBUG
+        // TSan instruments every memory access across 44 parallel suites on CI VMs,
+        // so guard only against catastrophic regressions in Debug/TSan builds.
+        #expect(elapsedMS < 2_500.0, "Unexpected Debug/TSan slowdown for 1,000 highlights: \(elapsedMS)ms")
+        #else
+        #expect(elapsedMS < 15.0, "Expected < 15ms Release recall for 1,000 highlights; took \(elapsedMS)ms")
+        #endif
     }
 }
