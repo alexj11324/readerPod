@@ -53,7 +53,7 @@ extension ArticleReaderView {
         guard isAudioActiveOnThisArticle,
               let locatorID = (notification.userInfo?["locatorID"] as? String) ?? activeAudioLocatorID else { return }
         if notification.userInfo?["alreadySaved"] as? Bool == true {
-            showToast(icon: "highlighter", message: "Highlighted spoken passage")
+            showToast(icon: "highlighter", message: String(localized: "Highlighted spoken passage"))
             return
         }
         guard let block = displayBlocks.first(where: { $0.locatorID == locatorID }) else { return }
@@ -83,6 +83,6 @@ extension ArticleReaderView {
                 presentationStyle: existing?.presentationStyle ?? .highlight
             )
         }
-        showToast(icon: "highlighter", message: "Highlighted spoken passage")
+        showToast(icon: "highlighter", message: String(localized: "Highlighted spoken passage"))
     }
 }

@@ -40,10 +40,12 @@ public struct AccessStateBannerView: View {
                     .foregroundStyle(.primary)
             }
 
-            Text(detailText)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            if let detailText {
+                Text(detailText)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             HStack(spacing: 10) {
                 Button {
@@ -98,7 +100,7 @@ public struct AccessStateBannerView: View {
         }
     }
 
-    private var titleText: String {
+    private var titleText: LocalizedStringKey {
         switch accessState {
         case .paywallPreview: return "Subscriber-Only Article"
         case .partialExtraction: return "Preview Only"
@@ -108,7 +110,7 @@ public struct AccessStateBannerView: View {
         }
     }
 
-    private var detailText: String {
+    private var detailText: LocalizedStringKey? {
         switch accessState {
         case .paywallPreview:
             return "Sign in on the publisher's site to read the full article with your subscription."
@@ -119,7 +121,7 @@ public struct AccessStateBannerView: View {
         case .unsupportedFormat:
             return "View this file directly in Safari."
         case .publicFull, .authorizedFull:
-            return ""
+            return nil
         }
     }
 }
@@ -145,7 +147,7 @@ struct ArticleLoadingSkeletonView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             ForEach(0..<3, id: \.self) { _ in
-                Text("Article content is loading. The text and layout will be available once the reader has the article.")
+                Text(verbatim: "Article content is loading. The text and layout will be available once the reader has the article.")
                     .font(appearance.fontFamily.bodyFont(size: CGFloat(appearance.fontSize)))
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -201,7 +203,7 @@ struct EmbeddedTweetCardView: View {
         let date = Date(timeIntervalSince1970: ts)
         let datePart = date.formatted(date: .abbreviated, time: .omitted)
         let timePart = date.formatted(date: .omitted, time: .shortened)
-        return "Posted \(datePart) at \(timePart)"
+        return String(localized: "Posted \(datePart) at \(timePart)")
     }
 
     private func isLongTweetText(_ text: String) -> Bool {
@@ -241,7 +243,7 @@ struct EmbeddedTweetCardView: View {
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                         .lineLimit(1)
-                    Text("@\(payload.screenName)")
+                    Text(verbatim: "@\(payload.screenName)")
                         .font(.footnote)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .lineLimit(1)
@@ -378,13 +380,13 @@ struct EmbeddedTweetCardView: View {
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                     .lineLimit(1)
 
-                Text("@\(quoted.screenName)")
+                Text(verbatim: "@\(quoted.screenName)")
                     .font(.footnote)
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .lineLimit(1)
 
                 if let ts = quoted.createdTimestamp {
-                    Text("· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
+                    Text(verbatim: "· \(Date(timeIntervalSince1970: ts).formatted(date: .abbreviated, time: .omitted))")
                         .font(.caption)
                         .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .lineLimit(1)

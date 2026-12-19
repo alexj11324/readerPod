@@ -410,7 +410,7 @@ struct ReaderContentBlockView: View {
         case "list_item":
             let indentLevel = max(0, (block.level ?? 1) - 1)
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("•")
+                Text(verbatim: "•")
                     .font(.body.weight(.semibold))
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
