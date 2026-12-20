@@ -531,7 +531,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
   });
 
 
-  it("retains the full lawful catalog past 2500 during a conditional refresh", async () => {
+  for (const size of [3, 2499, 2500, 2501, 2503]) it(
+    "retains " + size + " lawful works during a validated conditional refresh", async () => {
     resetDiscoverCacheForTests();
     const bucket = makeMemoryR2Bucket();
     const source = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "quanta-magazine");
@@ -549,10 +550,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       assert.ok(seed.items.length > 0, "seed an existing source identity");
       const older = "2019-01-01T12:00:00.000Z";
       const newest = "2026-01-01T12:00:00.000Z";
-      const retained = Array.from({ length: 2503 }, (_, i) => ({
+      const retained = Array.from({ length: size }, (_, i) => ({
         ...seed.items[0], id: `retained-${i}`,
         canonical_url: `https://www.quantamagazine.org/archive-story-${i}/`,
-        published_at: i === 2 ? newest : older,
+        published_at: i === size - 1 ? newest : older,
         discovered_at: older,
       }));
       const withdrawn = { ...retained[0], id: "inactive-previous", source_slug: "withdrawn-fixture",
@@ -570,7 +571,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       };
       const result = await refreshDiscoverCatalog({ CONTENT_BUCKET: bucket }, undefined, [source], options);
       assert.deepEqual(observedValidators, ['"initial"']);
-      const expected = [retained[2], ...retained.filter((_, i) => i !== 2)].map(x => x.id);
+      const expected = [retained.at(-1), ...retained.slice(0, -1)].map(x => x.id);
       assert.deepEqual(result.items.map(x => x.id), expected, "newest first, stable ties, lawful old tail preserved, unusable lineage removed");
       const saved = await (await bucket.get("discover/catalog_v1.json")).json();
       assert.deepEqual(saved.items.map(x => x.id), expected);

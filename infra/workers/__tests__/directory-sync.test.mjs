@@ -1409,3 +1409,25 @@ export const FEED_INFO_LIST = createFeedInfoList([
     assert.ok(chunksPulled <= 12, `Must cap streaming read near 1 MiB, pulled ${chunksPulled} chunks`);
   });
 });
+
+it("directory jobs preserve source order across failures and never exceed the requested parallelism", async () => {
+  for (const limit of [1, 2, DIRECTORY_MAX_OUTBOUND_CONCURRENCY]) {
+    for (const count of [0, 1, 4, 5, 6, 17, 43]) {
+      const inputs = Array.from({ length: count }, (_, i) => i);
+      let active = 0;
+      let peak = 0;
+      const results = await mapWithConcurrency(inputs, limit, async index => {
+        active++;
+        peak = Math.max(active, peak);
+        for (let n = 1; n <= 1 + index % 4; n++) await Promise.resolve();
+        active--;
+        if (index % 4 === 2) throw new Error("offline " + index);
+        return index;
+      });
+      assert.equal(active, 0);
+      assert.equal(peak, Math.min(limit, count));
+      assert.deepEqual(results.map(result => result.status === "fulfilled" ? result.value : result.reason.message),
+        inputs.map(index => index % 4 === 2 ? "offline " + index : index));
+    }
+  }
+});

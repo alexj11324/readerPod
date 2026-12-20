@@ -4718,14 +4718,17 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.ok(latest.items.some(x => x.source_domain === resume.domain && x.canonical_url !== old[resume.domain]));
 });
 
-test("single feed with >700 items (1051) drains backlog across feed rotation without dropping tails or re-reviewing Day-1 items", async t => {
+for (const total of [699, 700, 701, 1051]) test(
+  "rotation after " + total + " arrivals drains all unreviewed work without a second charge", async t => {
+  const reviewed = Math.min(total, 700);
+  const pending = total - reviewed;
   const f = await setup(t, []);
   const source = {
     slug: "large-tail", domain: "large-tail.example.org", feedUrl: "https://large-tail.example.org/rss",
     adapter: "rss", name: "Synthetic Large Archive", topics: ["science"], kind: "publisher",
     isActive: true, qualityWeight: 0.8, dailyCandidateBudget: 10,
   };
-  const day1Urls = Array.from({ length: 1051 }, (_, i) => "https://large-tail.example.org/articles/day1-" + i);
+  const day1Urls = Array.from({ length: total }, (_, i) => "https://large-tail.example.org/articles/day1-" + i);
   const day2Urls = Array.from({ length: 5 }, (_, i) => "https://large-tail.example.org/articles/day2-" + i);
   let activeUrls = day1Urls;
   let feedVersion = 1;
@@ -4741,22 +4744,22 @@ test("single feed with >700 items (1051) drains backlog across feed rotation wit
   const assessedCount = () => f.assessments.reduce((sum, state) => sum + Object.keys(state.articles).length, 0);
 
   const day1 = await refreshDiscoverCatalog(f.env, undefined, [source], { dailyRunDate: day });
-  assert.equal(day1.item_count, 1051, "all 1051 items captured without 700-row truncation");
-  assert.equal(day1.jev_total_assessed_count, 700, "bounded 700-item per-run review work budget");
-  assert.equal(day1.feed_review_pending, 351, "remaining 351 tail items queued as pending");
-  assert.equal(assessedCount(), 700);
+  assert.equal(day1.item_count, total);
+  assert.equal(day1.jev_total_assessed_count, reviewed);
+  assert.equal(day1.feed_review_pending, pending);
+  assert.equal(assessedCount(), reviewed);
   const outbox1 = await f.read("discover/pg_sync_outbox/" + encodeURIComponent("full:" + day) + ".json");
-  assert.equal(outbox1.captured_items.length, 1051);
+  assert.equal(outbox1.captured_items.length, total);
 
-  // Feed rotates completely on Day 2: all 1051 Day-1 items leave the RSS XML!
+  // No original story appears on the second day.
   activeUrls = day2Urls;
   feedVersion = 2;
   const nextDay = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
   const day2 = await refreshDiscoverCatalog(f.env, undefined, [source], { dailyRunDate: nextDay });
-  assert.equal(day2.items.length, 356, "all 351 unassessed Day-1 tails survive rotation alongside 5 fresh Day-2 items");
-  assert.equal(day2.jev_total_assessed_count, 356);
+  assert.equal(day2.items.length, pending + day2Urls.length);
+  assert.equal(day2.jev_total_assessed_count, pending + day2Urls.length);
   assert.equal(day2.feed_review_pending, 0);
-  assert.equal(assessedCount(), 700 + 356, "Day-1 already-assessed 700 items are never re-reviewed");
+  assert.equal(assessedCount(), total + day2Urls.length);
 });
 
 test("701 active ordinary RSS sources visit every zero-allocation source and drain the 701st cleanly on 304", async t => {

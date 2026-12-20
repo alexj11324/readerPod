@@ -2586,3 +2586,58 @@ def test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit(cat
         assert ledger.items_created == latest_run
         assert ledger.jev_input_tokens == latest_run * 101
         assert ledger.per_source_metrics["edge_snapshot"]["failed_source_slugs"] == ["failed-source"]
+
+
+@pytest.mark.parametrize("same_projection", [True, False])
+@pytest.mark.parametrize("lag_minutes", [1, 7, 29, 59])
+def test_durable_run_times_correct_only_the_matching_legacy_projection(catalog_sync_client, same_projection, lag_minutes):
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    payload = _payload("https://www.bbc.com/news/articles/audit-identity")
+    for attempt, trusted in enumerate([False, True, True, False]):
+        minute = 0 if trusted else lag_minutes
+        identity = "new" if same_projection or not trusted else "other"
+        payload["run"] = _edge_run_payload(
+            f"2026-12-10T06:{minute:02}:00Z",
+            item_count=12 if identity == "new" else 9,
+            jev_input_tokens=720 if identity == "new" else 501,
+            completion_time_source="daily_run_marker" if trusted else None,
+            item_identity_fingerprint=identity,
+        )
+        response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+        assert response.status_code == 200, response.content
+        ledger = DiscoverDailyRunLedger.objects.get(run_date=payload["run_date"])
+        expected_minute = 0 if same_projection and attempt else lag_minutes
+        assert ledger.completed_at == datetime(2026, 12, 10, 6, expected_minute, tzinfo=UTC)
+        assert ledger.items_created == 12
+        assert ledger.jev_input_tokens == 720
+
+
+@pytest.mark.parametrize("missing", list(_complete_jev_answers()))
+def test_decision_requires_all_answers_then_replays_exactly_once(catalog_sync_client, missing):
+    headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
+    url = f"https://www.bbc.com/news/articles/assessment-{missing}"
+    payload = _payload(url)
+    item = payload["items"][0]
+    answers = _complete_jev_answers()
+    partial = {key: value for key, value in answers.items() if key != missing}
+    item.update(
+        jev_evidence_hash="c" * 64, jev_input_tokens=987, jev_output_tokens=23,
+        jev_request_correlation_id=f"assessment-{missing}", jev_evidence_level="excerpt",
+        jev_model_id="jev-1.14.0", jev_primary_topic="science", jev_secondary_topics=["technology"],
+    )
+    decision_id = None
+    for step, evidence in enumerate([partial, answers, partial, dict(reversed(list(answers.items())))]):
+        item["jev_answers"] = evidence
+        response = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+        assert response.status_code == 200, response.content
+        decisions = ArticleDecision.objects.filter(catalog_item__canonical_url=url)
+        if not step:
+            assert not decisions.exists()
+            continue
+        decision = decisions.get()
+        assert decision.answers_json == answers
+        assert decision.input_tokens == 987 and decision.output_tokens == 23
+        assert decision.request_correlation_id == f"assessment-{missing}"
+        if decision_id is not None:
+            assert decision.pk == decision_id
+        decision_id = decision.pk

@@ -522,3 +522,47 @@ describe("Issue #294 • single pagination owner, bounded proofs, and request-sc
     }
   });
 });
+
+it("arbitrary window overlap reuses each successful check only inside that request", async t => {
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  const items = Array.from({ length: 37 }, (_, i) => makeArticle(i, now, { domains: 37 }));
+  const grant = servingFixture(items);
+  const snapshot = {
+    version: 1, automated: true, generated_at: at, run_completed_at: at,
+    daily_run_date: at.slice(0, 10), item_count: items.length, items,
+  };
+  const heads = [];
+  const verified = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (String(url).endsWith("/v1/discover/catalog/reading-candidates")) verified.push(...JSON.parse(init.body).ids);
+    return grant.verify(url, init);
+  });
+  const env = {
+    CONTENT_BUCKET: {
+      async get(key) {
+        return key === PUBLISHED_READING_KEY ? { key, uploaded: new Date(now), json: async () => snapshot } : null;
+      },
+      async head(key) { heads.push(key); return { key, uploaded: new Date(now) }; },
+      async list() { assert.fail("window must not scan all storage"); },
+    },
+    DISCOVER_AUTOMATIC_READING: "true", DISCOVER_PUBLIC_READING: "true", ...grant.env,
+  };
+  for (const stride of [1, 2, 7, 13, 16, 37]) {
+    heads.length = verified.length = 0;
+    const requestCache = createDiscoverRequestProofCache();
+    const distinct = new Set();
+    for (let start = 0; start < items.length; start += stride) {
+      const page = items.slice(start, start + 13);
+      const urls = new Set(page.map(row => row.canonical_url));
+      const proof = await prepareBoundedReadingFilter(env, snapshot, { urls, maxWindowSize: 200, requestCache });
+      const allowed = await wholeWindowAuthority(env, snapshot, page, requestCache);
+      assert.ok(proof.ready && allowed && page.every(row => proof.eligible(row) && allowed(row)));
+      for (const url of urls) distinct.add(readingKey(url));
+      assert.equal(heads.length, distinct.size);
+      assert.equal(verified.length, distinct.size);
+    }
+    assert.deepEqual(new Set(heads), distinct);
+    assert.equal(new Set(verified).size, distinct.size);
+  }
+});
