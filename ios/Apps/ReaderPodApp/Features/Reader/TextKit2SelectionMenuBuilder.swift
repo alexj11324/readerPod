@@ -1,3 +1,4 @@
+import CoreText
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -424,6 +425,313 @@ public enum TextKit2SelectionMenuBuilder {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         return UIReferenceLibraryViewController.dictionaryHasDefinition(forTerm: trimmed)
+    }
+}
+
+/// Signal-driven CoreText / OpenType CJK optical punctuation squeezing (`chws` contextual half-width
+/// first when supported by the typeface, falling back to `kTextSpacingType` `palt`/`halt` via
+/// `CTFontCopyFeatures`). Fails safely to the original font when a typeface lacks the table.
+@MainActor
+enum ReaderCJKTypographySupport {
+    enum PunctuationMode: Equatable {
+        case none
+        case contextualHalfWidth
+        case altProportional
+        case altHalfWidth
+    }
+
+    private static var modeCache: [String: PunctuationMode] = [:]
+
+    static func applyOpticalPunctuationCompression(to font: UIFont) -> (font: UIFont, compressed: Bool) {
+        let mode = resolvedPunctuationMode(for: font)
+        guard mode != .none else { return (font, false) }
+        let featureSettings = makeFeatureSettings(for: mode)
+        let existing = (font.fontDescriptor.object(forKey: .featureSettings) as? [[UIFontDescriptor.FeatureKey: Any]]) ?? []
+        let descriptor = font.fontDescriptor.addingAttributes([
+            .featureSettings: existing + featureSettings
+        ])
+        let featured = UIFont(descriptor: descriptor, size: font.pointSize)
+        guard featured.lineHeight.isFinite, featured.lineHeight > 0 else {
+            return (font, false)
+        }
+        return (featured, true)
+    }
+
+    static func applyOpticalPunctuationDescriptor(to descriptor: UIFontDescriptor, size: CGFloat) -> UIFontDescriptor {
+        let candidate = UIFont(descriptor: descriptor, size: size)
+        let (featured, compressed) = applyOpticalPunctuationCompression(to: candidate)
+        return compressed ? featured.fontDescriptor : descriptor
+    }
+
+    static func resolvedPunctuationMode(for font: UIFont) -> PunctuationMode {
+        let key = font.fontName
+        if let cached = modeCache[key] {
+            return cached
+        }
+        let detected = detectPunctuationMode(for: font)
+        if modeCache.count >= 64 {
+            modeCache.removeAll(keepingCapacity: true)
+        }
+        modeCache[key] = detected
+        return detected
+    }
+
+    private static func detectPunctuationMode(for font: UIFont) -> PunctuationMode {
+        let probeSize: CGFloat = 17.0
+        let probeSample = "”。"
+        let baseCT = CTFontCreateWithFontDescriptor(font.fontDescriptor as CTFontDescriptor, probeSize, nil)
+        let plainLine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: probeSample, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): baseCT])
+        )
+        let plainWidth = CTLineGetTypographicBounds(plainLine, nil, nil, nil)
+
+        // 1. Prefer W3C CLREQ contextual half-width spacing (`chws`): compresses adjacent pairs
+        //    (`”“`, `”（`, `”。《`, `），`) without cramping standalone commas or full stops.
+        let chwsSettings: [[CFString: Any]] = [
+            [kCTFontOpenTypeFeatureTag: "chws", kCTFontOpenTypeFeatureValue: 1]
+        ]
+        let chwsDesc = CTFontDescriptorCreateCopyWithAttributes(
+            font.fontDescriptor as CTFontDescriptor,
+            [kCTFontFeatureSettingsAttribute: chwsSettings] as CFDictionary
+        )
+        let chwsCT = CTFontCreateWithFontDescriptor(chwsDesc, probeSize, nil)
+        let chwsLine = CTLineCreateWithAttributedString(
+            NSAttributedString(string: probeSample, attributes: [NSAttributedString.Key(kCTFontAttributeName as String): chwsCT])
+        )
+        let chwsWidth = CTLineGetTypographicBounds(chwsLine, nil, nil, nil)
+        if plainWidth.isFinite, chwsWidth.isFinite, chwsWidth > 0, chwsWidth < plainWidth - 0.5 {
+            return .contextualHalfWidth
+        }
+
+        // 2. Fall back to font-advertised `kTextSpacingType` selectors (`palt` then `halt`).
+        if let features = CTFontCopyFeatures(baseCT) as? [[String: Any]] {
+            for feature in features {
+                guard let typeID = feature[kCTFontFeatureTypeIdentifierKey as String] as? Int,
+                      typeID == Int(kTextSpacingType),
+                      let selectors = feature[kCTFontFeatureTypeSelectorsKey as String] as? [[String: Any]] else {
+                    continue
+                }
+                let selectorIDs = Set(selectors.compactMap { $0[kCTFontFeatureSelectorIdentifierKey as String] as? Int })
+                if selectorIDs.contains(Int(kAltProportionalTextSelector)) {
+                    return .altProportional
+                }
+                if selectorIDs.contains(Int(kAltHalfWidthTextSelector)) {
+                    return .altHalfWidth
+                }
+            }
+        }
+        return .none
+    }
+
+    private static func makeFeatureSettings(for mode: PunctuationMode) -> [[UIFontDescriptor.FeatureKey: Any]] {
+        switch mode {
+        case .none:
+            return []
+        case .contextualHalfWidth:
+            return [[
+                UIFontDescriptor.FeatureKey(rawValue: kCTFontOpenTypeFeatureTag as String): "chws",
+                UIFontDescriptor.FeatureKey(rawValue: kCTFontOpenTypeFeatureValue as String): 1
+            ]]
+        case .altProportional:
+            return [[
+                .type: kTextSpacingType,
+                .selector: kAltProportionalTextSelector
+            ]]
+        case .altHalfWidth:
+            return [[
+                .type: kTextSpacingType,
+                .selector: kAltHalfWidthTextSelector
+            ]]
+        }
+    }
+}
+
+extension TextKit2ParagraphView {
+    /// Deterministically resolves each annotation against this paragraph's text and track via
+    /// `HighlightAnchorResolver`. Unresolved anchors are skipped cleanly (NEVER expanded to
+    /// the whole paragraph and NEVER blindly bound to the first duplicate occurrence).
+    func resolveHighlights(
+        in fullText: String,
+        annotations: [ReaderAnnotation]
+    ) -> [ResolvedHighlight] {
+        guard !fullText.isEmpty, !annotations.isEmpty else { return [] }
+        let effectiveLocatorID = locatorID.isEmpty ? (annotations.first?.locatorID ?? "") : locatorID
+
+        var results: [ResolvedHighlight] = []
+        results.reserveCapacity(annotations.count)
+
+        for ann in annotations {
+            let anchor = ann.highlightAnchor(articleDetectedLanguage: articleDetectedLanguage)
+            let resolution = HighlightAnchorResolver.resolve(
+                anchor: anchor,
+                in: fullText,
+                targetLocatorID: effectiveLocatorID,
+                targetTrack: track,
+                targetLanguage: track == .translation ? viewLanguage : nil,
+                locatorAliases: locatorAliases
+            )
+            guard resolution.isResolved, let utf16Range = resolution.utf16Range else {
+                continue
+            }
+            let hasNote = !ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let backend = TextKit2HighlightPresentation.renderBackend(
+                color: ann.color,
+                style: ann.presentationStyle
+            )
+            results.append(
+                ResolvedHighlight(
+                    annotation: ann,
+                    quote: ann.quotedText,
+                    range: utf16Range.nsRange,
+                    color: ann.color,
+                    style: ann.presentationStyle,
+                    hasNote: hasNote,
+                    backend: backend
+                )
+            )
+        }
+        return results
+    }
+
+    func applyNativeHighlights(
+        to attributed: NSMutableAttributedString,
+        highlights: [ResolvedHighlight]
+    ) {
+        for item in highlights {
+            TextKit2HighlightPresentation.applyAttributes(
+                to: attributed,
+                range: item.range,
+                color: item.color,
+                style: item.style,
+                hasNote: item.hasNote
+            )
+        }
+    }
+
+    /// Maintains a single tight glyph-bound `CAShapeLayer` ONLY for `.yellow` highlights
+    /// (ADR-0047 minimal justified exception). Native `.blue`/`.green`/`.pink` highlights
+    /// and explicit `.underline` annotations allocate zero `CAShapeLayer`s.
+    func updateMinimalYellowBackdropLayer(
+        on textView: UITextView,
+        coordinator: Coordinator,
+        highlights: [ResolvedHighlight],
+        isDarkSurface: Bool
+    ) {
+        TextKit2SpokenWordBackdrop.updateYellowHighlights(
+            on: textView,
+            layerSlot: &coordinator.yellowBackdropLayer,
+            ranges: highlights.compactMap { $0.backend == .minimalTightBackdrop && $0.range.length > 0 ? $0.range : nil },
+            isDarkSurface: isDarkSurface
+        )
+    }
+
+    func applySpokenColors(
+        to attributed: NSMutableAttributedString,
+        spokenRange: NSRange?,
+        primaryColor: UIColor,
+        dimmedColor: UIColor
+    ) {
+        TextKit2SpokenWordBackdrop.applySpokenColors(
+            to: attributed,
+            spokenRange: spokenRange,
+            primaryColor: primaryColor,
+            dimmedColor: dimmedColor
+        )
+    }
+
+    func applyRichSpans(to attributed: NSMutableAttributedString, baseFont: UIFont) {
+        let maxLength = attributed.length
+        guard maxLength > 0, !richSpans.isEmpty else { return }
+
+        for span in richSpans {
+            let start = max(0, min(span.start, maxLength))
+            let end = max(start, min(span.end, maxLength))
+            let length = end - start
+            guard length > 0 else { continue }
+            let range = NSRange(location: start, length: length)
+
+            switch span.kind {
+            case "bold":
+                var runs: [(NSRange, UIFont)] = []
+                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
+                    runs.append((subrange, (value as? UIFont) ?? baseFont))
+                }
+                for (subrange, currentFont) in runs {
+                    if let styled = fontWithAddedTrait(currentFont, trait: .traitBold) {
+                        attributed.addAttribute(.font, value: styled, range: subrange)
+                    } else {
+                        attributed.addAttribute(.strokeWidth, value: -2.0, range: subrange)
+                    }
+                }
+
+            case "italic":
+                var runs: [(NSRange, UIFont)] = []
+                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
+                    runs.append((subrange, (value as? UIFont) ?? baseFont))
+                }
+                for (subrange, currentFont) in runs {
+                    if let styled = fontWithAddedTrait(currentFont, trait: .traitItalic) {
+                        attributed.addAttribute(.font, value: styled, range: subrange)
+                    } else {
+                        attributed.addAttribute(.obliqueness, value: 0.16, range: subrange)
+                    }
+                }
+
+            case "code", "inline_code":
+                let monoSize = max(12, baseFont.pointSize * 0.88)
+                let monoFont = UIFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
+                attributed.addAttributes(
+                    [
+                        .font: monoFont,
+                        .backgroundColor: UIColor.secondarySystemFill
+                    ],
+                    range: range
+                )
+
+            case "strike":
+                attributed.addAttribute(
+                    .strikethroughStyle,
+                    value: NSUnderlineStyle.single.rawValue,
+                    range: range
+                )
+
+            case "link":
+                if let safeHref = MarkdownBlockProjector.sanitizedLinkURL(span.href),
+                   let url = URL(string: safeHref) {
+                    attributed.addAttributes(
+                        [
+                            .link: url,
+                            .underlineStyle: NSUnderlineStyle.single.rawValue
+                        ],
+                        range: range
+                    )
+                }
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func fontWithAddedTrait(
+        _ existingFont: UIFont,
+        trait: UIFontDescriptor.SymbolicTraits
+    ) -> UIFont? {
+        let descriptor = existingFont.fontDescriptor
+        let combined = descriptor.symbolicTraits.union(trait)
+        guard let styled = descriptor.withSymbolicTraits(combined) else {
+            return nil
+        }
+        var extraAttributes: [UIFontDescriptor.AttributeName: Any] = [:]
+        if let cascade = descriptor.object(forKey: .cascadeList) as? [UIFontDescriptor],
+           !cascade.isEmpty {
+            extraAttributes[.cascadeList] = cascade
+        }
+        if let features = descriptor.object(forKey: .featureSettings) {
+            extraAttributes[.featureSettings] = features
+        }
+        let finalDescriptor = extraAttributes.isEmpty ? styled : styled.addingAttributes(extraAttributes)
+        return UIFont(descriptor: finalDescriptor, size: existingFont.pointSize)
     }
 }
 #endif

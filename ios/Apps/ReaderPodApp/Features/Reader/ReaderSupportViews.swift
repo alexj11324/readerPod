@@ -145,7 +145,7 @@ struct ArticleLoadingSkeletonView: View {
     let appearance: ReaderAppearanceSettings
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: appearance.paragraphSpacing(isCJKDominant: false)) {
             ForEach(0..<3, id: \.self) { _ in
                 Text(verbatim: "Article content is loading. The text and layout will be available once the reader has the article.")
                     .font(appearance.fontFamily.bodyFont(size: CGFloat(appearance.fontSize)))
@@ -737,10 +737,6 @@ public struct PaywallPreviewHandoffSection: View {
         theme.backgroundColor(for: systemColorScheme)
     }
 
-    private var bodyFont: Font {
-        appearance.pairedBodyFont(size: appearance.fontSize)
-    }
-
     private var cleanPreviewParagraphs: [String] {
         let fromBlocks = previewBlocks
             .map { (displayText?($0) ?? $0.plainText).trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -757,15 +753,15 @@ public struct PaywallPreviewHandoffSection: View {
 
     public var body: some View {
         let paragraphs = cleanPreviewParagraphs
+        let hasCJKPreview = paragraphs.contains { ReaderTypographyMetrics.isCJKDominant($0) }
         let shouldFadeBottom = paragraphs.count >= 2 || (paragraphs.first?.count ?? 0) >= 220
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.xl) {
             if !paragraphs.isEmpty {
                 ZStack(alignment: .bottom) {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                    VStack(alignment: .leading, spacing: appearance.paragraphSpacing(isCJKDominant: hasCJKPreview)) {
                         ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
-                            Text(paragraph)
-                                .font(bodyFont)
-                                .lineSpacing(appearance.lineSpacing)
+                            Text(appearance.pairedBodyAttributed(paragraph))
+                                .lineSpacing(appearance.effectiveSwiftUILineSpacing(for: paragraph))
                                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
                                 .fixedSize(horizontal: false, vertical: true)
                         }
