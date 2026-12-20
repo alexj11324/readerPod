@@ -82,7 +82,7 @@ function createInMemoryR2Bucket() {
   };
 }
 
-function makeOpenAICompatibleJsonResponse(payload) {
+function makeOpenAICompatibleJsonResponse(payload, finishReason = "stop") {
   return Response.json({
     id: "chatcmpl-test",
     object: "chat.completion",
@@ -92,14 +92,14 @@ function makeOpenAICompatibleJsonResponse(payload) {
       {
         index: 0,
         message: { role: "assistant", content: JSON.stringify(payload) },
-        finish_reason: "stop",
+        finish_reason: finishReason,
       },
     ],
     usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
   });
 }
 
-function makeOpenAICompatibleSseResponse(contentPieces, includeFinishReason = true) {
+function makeOpenAICompatibleSseResponse(contentPieces, includeFinishReason = true, finishReason = "stop") {
   const frames = contentPieces.map(
     (content) =>
       `data: ${JSON.stringify({
@@ -117,7 +117,7 @@ function makeOpenAICompatibleSseResponse(contentPieces, includeFinishReason = tr
         object: "chat.completion.chunk",
         created: Math.floor(Date.now() / 1000),
         model: "google-vertex-ai/google/gemini-3.8-flash",
-        choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+        choices: [{ index: 0, delta: {}, finish_reason: finishReason }],
         usage: { prompt_tokens: 128, completion_tokens: 64, total_tokens: 192 },
       })}\n\n`
     );
@@ -2398,6 +2398,45 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
+  for (const protocol of ["json", "legacy", "vercel-ui-v1"]) {
+    for (const reason of ["length", "content_filter", null]) {
+      it("unfinished Folio answers never confirm citations or follow-ups, protocol=" + protocol + " reason=" + reason, async t => {
+        const answer = {
+          answerMarkdown: "A plausible but unconfirmed answer.",
+          citedBlockIds: ["s1"],
+          suggestedFollowUps: ["How was the first result measured?", "Why was a second test needed?"],
+        };
+        t.mock.method(globalThis, "fetch", async () => protocol === "json"
+          ? makeOpenAICompatibleJsonResponse(answer, reason)
+          : makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify(answer), 7), reason !== null, reason));
+        const headers = new Headers({ "Content-Type": "application/json" });
+        if (protocol !== "json") headers.set("Accept", "text/event-stream");
+        if (protocol === "vercel-ui-v1") headers.set("X-ReaderPod-AI-Protocol", protocol);
+        const request = new Request("https://api.readerpod.app/v1/co-reader/co-reader/ask", {
+          method: "POST", headers,
+          body: JSON.stringify({
+            article_title: "Navigation", question: "What was measured?",
+            blocks: [{ locator_id: "s1", plain_text: "A ship crossed the ocean." }],
+          }),
+        });
+        const response = await handleLiveCoReaderAsk(request, { CF_AIG_TOKEN: "test-token" }, false);
+        if (protocol === "json") {
+          assert.equal(response.status, 502);
+          const body = await response.json();
+          assert.equal(body.answer_markdown, undefined);
+          assert.equal(body.citations, undefined);
+          assert.equal(body.suggested_follow_ups, undefined);
+        } else {
+          const events = await parseSseEvents(response);
+          assert.equal(events.filter(e => e.type === "error").length, 1);
+          const successful = ["finish", "done", "data-citations", "data-follow-ups"];
+          if (protocol === "legacy") successful.push("delta");
+          assert.deepEqual(events.filter(e => successful.includes(e.type)), []);
+        }
+      });
+    }
+  }
+
   it("handleLiveCoReaderAsk legacy SSE buffers invalid answers instead of letting old clients render them as successful", async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async () => {
@@ -2712,6 +2751,67 @@ ${normalizeCacheText(cachedSrc)}`);
       globalThis.fetch = originalFetch;
     }
   });
+
+  for (const streaming of [false, true]) {
+    for (const reason of ["length", "content_filter", null]) {
+      it("unfinished summaries stay retryable without replacing a good copy, stream=" + streaming + " reason=" + reason, async t => {
+        const bucket = createInMemoryR2Bucket();
+        const background = [];
+        const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket };
+        const ctx = { waitUntil: task => background.push(task) };
+        let outcome = reason;
+        let requests = 0;
+        t.mock.method(globalThis, "fetch", async () => {
+          requests++;
+          const output = { bullets: [
+            outcome === "stop" ? "The verified response is complete." : "The unfinished response looks complete.",
+            "Each remaining example is a complete sentence.",
+            "A valid shape does not indicate final success.",
+            "Store this answer only after the provider completes.",
+          ] };
+          return streaming
+            ? makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify(output), requests + 2),
+              outcome !== null, outcome)
+            : makeOpenAICompatibleJsonResponse(output, outcome);
+        });
+        const ask = async (force = false) => {
+          const request = new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: streaming ? "text/event-stream" : "application/json" },
+            body: JSON.stringify({
+              article_title: "History of ocean navigation", response_language: "en", force_refresh: force,
+              blocks: [{ locator_id: "s1", plain_text: "A sample history of ocean navigation and measurement." }],
+            }),
+          });
+          const response = await handleLiveCoReaderAsk(request, env, true, ctx);
+          const events = streaming ? await parseSseEvents(response) : [await response.json()];
+          await Promise.all(background.splice(0));
+          const done = streaming ? events.filter(event => event.type === "done") : events.filter(e => e.answer_markdown);
+          if (outcome !== "stop") {
+            assert.equal(done.length, 0);
+            if (streaming) assert.equal(events.filter(e => e.type === "error").length, 1);
+            else assert.equal(response.status, 502);
+          } else {
+            assert.equal(response.status, 200);
+            assert.equal(done.length, 1);
+            assert.match(done[0].answer_markdown, /verified response/);
+          }
+        };
+        await ask();
+        assert.equal(bucket.store.size, 0);
+        outcome = "stop";
+        await ask();
+        assert.equal(requests, 2);
+        assert.equal(bucket.store.size, 1);
+        outcome = reason;
+        await ask(true);
+        assert.equal(requests, 3);
+        outcome = "stop";
+        await ask();
+        assert.equal(requests, 3);
+      });
+    }
+  }
 
   it("handleLiveCoReaderAsk (summary SSE) rejects marker-contaminated structured output without caching it", async () => {
     const originalFetch = globalThis.fetch;
