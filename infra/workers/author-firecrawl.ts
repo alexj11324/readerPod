@@ -39,7 +39,7 @@ import {
   type JevEnv,
   type JevQuestion,
 } from "./jev";
-import { isRetiredSubstackArchive, shouldStripArticleQueryParam } from "./author-url";
+import { isExcludedAuthorWork, isRetiredSubstackArchive, shouldStripArticleQueryParam } from "./author-url";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
@@ -1639,6 +1639,7 @@ export function isCleanAuthorWorkItem(
   const rawTitle = typeof article.title === "string" ? article.title.trim() : "";
   const rawUrl = typeof article.url === "string" ? article.url.trim() : "";
   if (!rawTitle || !rawUrl) return false;
+  if (isExcludedAuthorWork(article.content_kind, rawUrl)) return false;
   if (SOCIAL_SHARE_HOSTS_OR_PATHS_RE.test(rawUrl)) return false;
   if (FEED_URL_HINT_RE.test(rawUrl)) return false;
 
