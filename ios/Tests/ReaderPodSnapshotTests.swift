@@ -1293,6 +1293,34 @@ final class DiscoverPublicationTimeTests: XCTestCase {
 
 @MainActor
 final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
+    private func withIsolatedTranslationDefaults(_ body: () -> Void) {
+        let defaults = UserDefaults.standard
+        let savedPreferredLayout = defaults.string(forKey: ReaderTranslationPolicy.preferredLayoutDefaultsKey)
+        let savedDisabledLanguages = defaults.stringArray(forKey: ReaderTranslationPolicy.disabledAutoTranslateLanguagesKey)
+        let savedEnabledLanguages = defaults.stringArray(forKey: ReaderTranslationPolicy.enabledAutoTranslateLanguagesKey)
+        ReaderTranslationPolicy.clearPerLanguageOverrides()
+        ReaderTranslationPolicy.setPreferredTranslationLayout(.bilingual)
+        defer {
+            ReaderTranslationPolicy.clearPerLanguageOverrides()
+            if let savedPreferredLayout {
+                defaults.set(savedPreferredLayout, forKey: ReaderTranslationPolicy.preferredLayoutDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: ReaderTranslationPolicy.preferredLayoutDefaultsKey)
+            }
+            if let savedDisabledLanguages {
+                defaults.set(savedDisabledLanguages, forKey: ReaderTranslationPolicy.disabledAutoTranslateLanguagesKey)
+            } else {
+                defaults.removeObject(forKey: ReaderTranslationPolicy.disabledAutoTranslateLanguagesKey)
+            }
+            if let savedEnabledLanguages {
+                defaults.set(savedEnabledLanguages, forKey: ReaderTranslationPolicy.enabledAutoTranslateLanguagesKey)
+            } else {
+                defaults.removeObject(forKey: ReaderTranslationPolicy.enabledAutoTranslateLanguagesKey)
+            }
+        }
+        body()
+    }
+
     func testTranslationGenerationRequiresExplicitApprovalEvenInTranslatedDisplayMode() {
         XCTAssertFalse(
             ReaderTranslationPolicy.allowsTranslationGenerationRequest(
@@ -1300,7 +1328,7 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
                 languageMode: .fullTranslation,
                 needsTranslation: true
             ),
-            "Cache-displayed translation mode must never start network generation on open/refresh/sync."
+            "Unapproved translated display mode must never start network generation on refresh/sync."
         )
         XCTAssertFalse(
             ReaderTranslationPolicy.allowsTranslationGenerationRequest(
@@ -1322,8 +1350,222 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
                 languageMode: .bilingual,
                 needsTranslation: true
             ),
-            "After an explicit Translate action, lazy continuation in the same translation session remains allowed."
+            "After explicit Translate or foreground opt-in Auto-Translate, lazy continuation in the same translation session remains allowed."
         )
+    }
+
+    func testDefaultAutoTranslateOffNeverGeneratesOnArticleOpen() {
+        withIsolatedTranslationDefaults {
+            XCTAssertFalse(
+                LanguageAudioPreferences().autoTranslateArticles,
+                "Auto-Translate must remain OFF by default so new users never incur implicit translation calls."
+            )
+            let decision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                articleLanguage: "en",
+                targetLanguage: .zhHans,
+                globalAutoTranslate: false,
+                currentMode: .original,
+                hasUserDisabledTranslation: false,
+                canRunFullArticleFeatures: true,
+                hasPlaceholderOnlyBlocks: false
+            )
+            XCTAssertEqual(decision, .init(displayMode: .original, authorizesTranslationGeneration: false))
+            XCTAssertFalse(
+                ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                    translationGenerationApproved: decision.authorizesTranslationGeneration,
+                    languageMode: decision.displayMode,
+                    needsTranslation: true
+                )
+            )
+        }
+    }
+
+    func testExplicitGlobalAutoTranslateEntersPreferredLayoutAndAuthorizesForegroundGeneration() {
+        withIsolatedTranslationDefaults {
+            for preferredLayout in [ReaderLanguageMode.bilingual, .fullTranslation] {
+                ReaderTranslationPolicy.setPreferredTranslationLayout(preferredLayout)
+                let decision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "en",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: false
+                )
+                XCTAssertEqual(
+                    decision,
+                    .init(displayMode: preferredLayout, authorizesTranslationGeneration: true),
+                    "Explicit global Auto-Translate opt-in must enter \(preferredLayout.rawValue) and authorize foreground translation on foreign prose open."
+                )
+                XCTAssertTrue(
+                    ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                        translationGenerationApproved: decision.authorizesTranslationGeneration,
+                        languageMode: decision.displayMode,
+                        needsTranslation: true
+                    )
+                )
+            }
+        }
+    }
+
+    func testPerLanguageOptInAuthorizesOnlySelectedSourceLanguageWhenGlobalIsOff() {
+        withIsolatedTranslationDefaults {
+            ReaderTranslationPolicy.setPreferredTranslationLayout(.fullTranslation)
+            ReaderTranslationPolicy.setAutoTranslate(true, for: "en")
+
+            let englishDecision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                articleLanguage: "en",
+                targetLanguage: .zhHans,
+                globalAutoTranslate: false,
+                currentMode: .original,
+                hasUserDisabledTranslation: false,
+                canRunFullArticleFeatures: true,
+                hasPlaceholderOnlyBlocks: false
+            )
+            XCTAssertEqual(
+                englishDecision,
+                .init(displayMode: .fullTranslation, authorizesTranslationGeneration: true)
+            )
+
+            let frenchDecision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                articleLanguage: "fr",
+                targetLanguage: .zhHans,
+                globalAutoTranslate: false,
+                currentMode: .original,
+                hasUserDisabledTranslation: false,
+                canRunFullArticleFeatures: true,
+                hasPlaceholderOnlyBlocks: false
+            )
+            XCTAssertEqual(
+                frenchDecision,
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+        }
+    }
+
+    func testPerLanguageDisableOverrideBlocksAutoTranslateEvenWhenGlobalIsOn() {
+        withIsolatedTranslationDefaults {
+            ReaderTranslationPolicy.setPreferredTranslationLayout(.bilingual)
+            ReaderTranslationPolicy.setAutoTranslate(false, for: "en")
+
+            let englishDecision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                articleLanguage: "en",
+                targetLanguage: .zhHans,
+                globalAutoTranslate: true,
+                currentMode: .original,
+                hasUserDisabledTranslation: false,
+                canRunFullArticleFeatures: true,
+                hasPlaceholderOnlyBlocks: false
+            )
+            XCTAssertEqual(
+                englishDecision,
+                .init(displayMode: .original, authorizesTranslationGeneration: false),
+                "Explicit per-language opt-out must override global Auto-Translate."
+            )
+
+            let japaneseDecision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                articleLanguage: "ja",
+                targetLanguage: .zhHans,
+                globalAutoTranslate: true,
+                currentMode: .original,
+                hasUserDisabledTranslation: false,
+                canRunFullArticleFeatures: true,
+                hasPlaceholderOnlyBlocks: false
+            )
+            XCTAssertEqual(
+                japaneseDecision,
+                .init(displayMode: .bilingual, authorizesTranslationGeneration: true)
+            )
+        }
+    }
+
+    func testSameLanguageUserDisablePaywallAndPlaceholderBlocksNeverAuthorizeAutoTranslate() {
+        withIsolatedTranslationDefaults {
+            // 1. Same-language article
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "zh-Hans",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: false
+                ),
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+
+            // 2. User manually disabled translation on this article
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "en",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: true,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: false
+                ),
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+
+            // 3. Paywall preview / non-prose article
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "en",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: false,
+                    hasPlaceholderOnlyBlocks: false
+                ),
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+
+            // 4. Placeholder-only blocks (queued/failed/summary stub)
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "en",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: true
+                ),
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+
+            // 5. Undetermined language fails closed
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "und",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: true,
+                    currentMode: .original,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: false
+                ),
+                .init(displayMode: .original, authorizesTranslationGeneration: false)
+            )
+
+            // 6. Existing translated display mode (e.g. cached fixture) does not spuriously authorize network generation
+            XCTAssertEqual(
+                ReaderTranslationPolicy.resolveInitialOpenDecision(
+                    articleLanguage: "en",
+                    targetLanguage: .zhHans,
+                    globalAutoTranslate: false,
+                    currentMode: .bilingual,
+                    hasUserDisabledTranslation: false,
+                    canRunFullArticleFeatures: true,
+                    hasPlaceholderOnlyBlocks: false
+                ),
+                .init(displayMode: .bilingual, authorizesTranslationGeneration: false)
+            )
+        }
     }
 
     func testCacheOnlyTargetLanguageChangeFallsBackToOriginalWhenUncached() {
@@ -1355,7 +1597,7 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
         )
     }
 
-    func testAutomaticTranslationModeRequiresCompleteCachedTitleAndEveryBlock() {
+    func testCacheCompletenessCheckRequiresCachedTitleAndEveryBlock() {
         let blocks = [
             ContentBlock(
                 locatorID: "blk_test_cached_1",
@@ -1378,7 +1620,7 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
                 blocks: blocks,
                 targetLanguage: .zhHans
             ),
-            "A fully cached/offline translation may be shown automatically without any network generation."
+            "A fully cached/offline translation satisfies cache-only display after an external target-language sync."
         )
         XCTAssertFalse(
             ReaderTranslationPolicy.hasCompleteCachedTranslation(
@@ -1387,11 +1629,11 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
                 blocks: blocks,
                 targetLanguage: .zhHans
             ),
-            "A missing title translation must keep automatic mode in original instead of triggering generation on open."
+            "A missing title translation fails closed for cache-only display."
         )
     }
 
-    func testAutomaticTranslationModeRejectsAnyUncachedBodyBlock() {
+    func testCacheCompletenessCheckRejectsAnyUncachedBodyBlock() {
         let blocks = [
             ContentBlock(
                 locatorID: "blk_test_cached_3",
@@ -1414,7 +1656,7 @@ final class ReaderTranslationTriggerBoundaryTests: XCTestCase {
                 blocks: blocks,
                 targetLanguage: .zhHans
             ),
-            "Even one uncached body block must prevent open-triggered automatic translation display."
+            "Even one uncached body block fails closed for cache-only display."
         )
     }
 }

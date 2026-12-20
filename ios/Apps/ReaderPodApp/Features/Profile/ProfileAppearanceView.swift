@@ -151,7 +151,7 @@ struct LanguageAudioSettingsView: View {
             .accessibilityIdentifier("settings.language.preferred")
 
             Toggle(isOn: $store.languagePreferences.autoTranslateArticles) {
-                Text("Auto-Show Translations")
+                Text("Auto-Translate")
                     .font(DesignTokens.Typography.body)
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
             }
@@ -184,18 +184,18 @@ struct LanguageAudioSettingsView: View {
                 .sorted()
             if !disabled.isEmpty {
                 let disabledList = disabled.formatted(.list(type: .and))
-                return String(localized: "Shows saved translations automatically in other languages except \(disabledList); new translations still require tapping Translate.")
+                return String(localized: "Automatically translates articles in other languages when you open them, except \(disabledList).")
             }
-            return String(localized: "Shows saved translations automatically when you open articles; new translations still require tapping Translate.")
+            return String(localized: "Automatically translates articles in other languages when you open them.")
         }
         let enabled = ReaderTranslationPolicy.enabledAutoTranslateLanguages
             .map { LanguagePreferences.displayName(for: $0) }
             .sorted()
         if !enabled.isEmpty {
             let enabledList = enabled.formatted(.list(type: .and))
-            return String(localized: "Always showing saved translations for \(enabledList). Turn on Auto-Show Translations to use saved translations for all other languages.")
+            return String(localized: "Always auto-translating \(enabledList) when you open articles. Turn on Auto-Translate to translate all other languages.")
         }
-        return String(localized: "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically.")
+        return String(localized: "Choose your preferred layout for 1-tap translation, or turn on Auto-Translate to translate articles in other languages when you open them.")
     }
 
     // MARK: - Section 2 · Audio

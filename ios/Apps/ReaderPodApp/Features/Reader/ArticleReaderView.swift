@@ -32,7 +32,7 @@ public struct ArticleReaderView: View {
     @State var pushedReaderArticle: LibraryItemViewModel? = nil
 
     @State var languageMode: ReaderLanguageMode = .original
-    @State private var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
+    @State var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
     @State private var hasUserDisabledTranslation: Bool = false
     @State var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var citationFlashLocatorID: String?
@@ -49,7 +49,7 @@ public struct ArticleReaderView: View {
     @State private var didApplyDefaultReaderMode: Bool = false
     @State private var isConfirmingDelete: Bool = false
     @State private var isExtractingContent: Bool = false
-    @State private var hasCompletedExtractionCheck: Bool = false
+    @State var hasCompletedExtractionCheck: Bool = false
     @State private var heroLoadFailed: Bool = false
     @State var isScrolledPastMasthead: Bool = false
     @State private var resolvedMastheadIsDarkSurface: Bool? = nil
@@ -592,6 +592,7 @@ public struct ArticleReaderView: View {
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
             .task(id: notebookRecallTaskKey) { await runNotebookRecall() }
             .task(id: hnLookupTaskKey) { await runHNLookupIfEligible() }
+            .task(id: translationRequestTaskKey) { await requestLiveTranslationsIfNeeded() }
             .task(id: readerArticleTaskKey) {
                 let taskKey = readerArticleTaskKey
                 guard !ReaderLoadingFixture.isActive, completedExtractionTaskKey != taskKey else { return }
@@ -611,9 +612,6 @@ public struct ArticleReaderView: View {
                 }
                 if !didApplyDefaultReaderMode {
                     didApplyDefaultReaderMode = true
-                    if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
-                        applyInitialTranslationMode()
-                    }
                     if store.pendingJumpLocatorID == nil {
                         if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
                             scrollMetrics.activeLocatorID = activeID
@@ -626,6 +624,9 @@ public struct ArticleReaderView: View {
                             scrollMetrics.scrollOffsetY = 64
                             proxy.scrollTo(savedLocator, anchor: .center)
                         }
+                    }
+                    if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
+                        applyInitialTranslationMode()
                     }
                 }
                 syncAudioFollowOverlayState()
@@ -655,15 +656,21 @@ public struct ArticleReaderView: View {
             }
             .onChange(of: readerArticleTaskKey) { oldArticleID, _ in LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID) }
             .onChange(of: item.id) { _, _ in
-                previewItem = nil; completedExtractionTaskKey = nil
+                previewItem = nil; completedExtractionTaskKey = nil; languageMode = .original; didApplyDefaultReaderMode = false
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
                 scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
+                if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks { applyInitialTranslationMode() }
             }
-            .onChange(of: displayBlocks.count) { _, _ in prefetchUpcomingArticleImages() }
+            .onChange(of: displayBlocks.count) { _, newCount in
+                prefetchUpcomingArticleImages()
+                if newCount > 0 && !hasPlaceholderOnlyBlocks && languageMode == .original && !hasUserDisabledTranslation {
+                    applyInitialTranslationMode()
+                }
+            }
             .onChange(of: store.audioPlayer.isExpandedPlayerPresented) { _, isPresented in
                 if isPresented {
                     if case .audioPlayer = activeSheet {} else { activeSheet = .audioPlayer }
@@ -691,6 +698,7 @@ public struct ArticleReaderView: View {
             .onChange(of: targetLanguage) { oldLang, newLang in
                 LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: oldLang)
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
+                    translationGenerationApprovedTargetLanguage = nil
                     languageMode = .original
                 } else if languageMode == .bilingual || languageMode == .fullTranslation {
                     if translationGenerationApprovedTargetLanguage == newLang {
@@ -752,7 +760,7 @@ public struct ArticleReaderView: View {
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     if !isAwaitingExtraction {
-                        if canRunProseFeature, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
+                        if canRunFullArticleFeatures, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
                             readerTranslateButton
                         }
                         if !isBookmarked { readerBookmarkButton }
@@ -812,7 +820,7 @@ public struct ArticleReaderView: View {
 
     private func toggleOrStopTranslation() {
         if languageMode != .original || LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage) {
-            hasUserDisabledTranslation = true
+            hasUserDisabledTranslation = true; translationGenerationApprovedTargetLanguage = nil
             LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
             withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
         } else {
@@ -853,7 +861,7 @@ public struct ArticleReaderView: View {
             onToggleTranslate: { toggleOrStopTranslation() },
             onSelectMode: { mode in
                 if mode == .original {
-                    hasUserDisabledTranslation = true
+                    hasUserDisabledTranslation = true; translationGenerationApprovedTargetLanguage = nil
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
                 } else {
                     hasUserDisabledTranslation = false
@@ -865,6 +873,7 @@ public struct ArticleReaderView: View {
             onSelectTargetLanguage: { lang in
                 store.languagePreferences.preferredReadLanguage = lang
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: lang) {
+                    translationGenerationApprovedTargetLanguage = nil
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
                     withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
                 } else if languageMode == .original {
@@ -985,23 +994,22 @@ public struct ArticleReaderView: View {
 
     private func applyInitialTranslationMode() {
         detectedArticleLanguage = LanguagePreferences.detectArticleLanguage(title: liveItem.title, blocks: displayBlocks)
-        if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
-            languageMode = .original
-        } else if languageMode == .original && !hasUserDisabledTranslation {
-            let automaticMode = ReaderTranslationPolicy.initialDisplayMode(
-                articleLanguage: detectedArticleLanguage,
-                targetLanguage: targetLanguage,
-                globalAutoTranslate: store.languagePreferences.autoTranslateArticles
-            )
-            // Auto-translate preferences may display only a complete authorized cache. Opening an
-            // article is never a generation trigger; a miss stays original until the user taps Translate.
-            let hasCompleteCachedTranslation = ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                articleID: liveItem.articleID,
-                title: liveItem.title,
-                blocks: displayBlocks,
-                targetLanguage: targetLanguage
-            )
-            languageMode = automaticMode != .original && hasCompleteCachedTranslation ? automaticMode : .original
+        let decision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+            articleLanguage: detectedArticleLanguage,
+            targetLanguage: targetLanguage,
+            globalAutoTranslate: store.languagePreferences.autoTranslateArticles,
+            currentMode: languageMode,
+            hasUserDisabledTranslation: hasUserDisabledTranslation,
+            canRunFullArticleFeatures: canRunFullArticleFeatures,
+            hasPlaceholderOnlyBlocks: hasPlaceholderOnlyBlocks
+        )
+        if decision.authorizesTranslationGeneration {
+            translationGenerationApprovedTargetLanguage = targetLanguage
+        } else if decision.displayMode == .original {
+            translationGenerationApprovedTargetLanguage = nil
+        }
+        if languageMode != decision.displayMode {
+            languageMode = decision.displayMode
         }
     }
 
@@ -1051,7 +1059,7 @@ public struct ArticleReaderView: View {
             languageMode: languageMode,
             needsTranslation: LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
         ) else { return }
-        guard canRunProseFeature, !(hasPlaceholderOnlyBlocks && !hasCompletedExtractionCheck) else { return }
+        guard canRunFullArticleFeatures, !hasPlaceholderOnlyBlocks else { return }
         let anchorIdx = scrollMetrics.translationAnchorIndex(
             blocks: displayBlocks,
             fallbackLocatorID: scrollMetrics.firstVisibleLocatorID ?? scrollMetrics.activeLocatorID
