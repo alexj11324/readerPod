@@ -25,7 +25,7 @@ import { authorFetch } from "./author-budget";
  */
 
 import { parseHTML } from "linkedom/worker";
-import { parseCanonicalFeed } from "./feed-parser";
+import { parseCompleteCanonicalFeed } from "./feed-parser";
 import { substackChannel } from "./rss-only";
 import { canonicalizeArticleUrlForDedup, MAX_PERSISTED_AUTHOR_ARTICLES } from "./author-registry";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
@@ -745,6 +745,20 @@ export function feedChannelMetadataBelongsToAuthor(
   );
 }
 
+// A writer's own column may carry sporadic guest posts. Their explicit credits
+// exclude those posts without disqualifying unsigned entries from the column.
+export function isNamedAuthorColumn(url: string, authorName: string): boolean {
+  try {
+    const match = new URL(url).pathname.match(
+      /\/(?:authors?|contributors?|writers?|people|profiles?|by|staff|team|columnists?)\/([^/]+)(?:\/|$)/i
+    );
+    const target = normalizedAuthorNameForFeed(authorName);
+    return Boolean(target && match && normalizedAuthorNameForFeed(decodeURIComponent(match[1])) === target);
+  } catch {
+    return false;
+  }
+}
+
 function layer1ArticleMatchesTargetByline(
   article: Layer1Article,
   input: {
@@ -757,9 +771,9 @@ function layer1ArticleMatchesTargetByline(
   const target = (input.authorName || "").trim();
   if (!target) return true;
   const explicitBylines = (article.byline_authors || []).filter((name) => Boolean(name && name.trim()));
-  // Missing bylines are neutral in a single-author/no-byline feed, but cannot be attributed
-  // in a mixed feed where other writers are explicitly signed.
-  if (explicitBylines.length === 0) return !input.hasConflictingExplicitAuthorEvidence;
+  if (explicitBylines.length === 0) {
+    return !input.hasConflictingExplicitAuthorEvidence || isNamedAuthorColumn(article.evidence_url || "", target);
+  }
   return explicitBylines.some((name) => authorNamesMatchForFeed(target, name, { feedUrl: article.evidence_url, channelIdentityNames: input.channelIdentityNames }));
 }
 
@@ -803,12 +817,9 @@ export function parseFeedDocument(
   // MAX_PERSISTED_AUTHOR_ARTICLES because capping a 500-item author archive feed at 30
   // is exactly the exact-30 completion fingerprint Issue #12 forbids.
   const limit = Math.max(1, maxArticles);
-  const scanLimit = 1000;
-  const canonical = parseCanonicalFeed(rawText, feedUrl, {
-    contentType,
-    maxEntries: scanLimit,
-    includeGenerator: true,
-  });
+  // A publisher feed can contain thousands of unrelated posts before the first
+  // target byline. Apply the caller's limit to matches, inside the parser's byte budget.
+  const canonical = parseCompleteCanonicalFeed(rawText, feedUrl, undefined, contentType);
   if (!canonical) return null;
 
   // A publication can redirect its native feed to a custom domain or vice versa.
@@ -839,9 +850,17 @@ export function parseFeedDocument(
     hasConflictingExplicitAuthorEvidence,
   };
   for (const entry of canonical.entries) {
+    // Atom/JSON can inherit the channel author. It is not an explicit article credit.
+    const credits = entry.has_explicit_authorship ? entry.authors : [];
     authorEvidenceNames.push(...entry.authors);
     authorEvidenceGroups.push([...entry.authors]);
     if (articles.length >= limit) continue;
+    // A named column can omit repeated signatures, but an inherited credit
+    // naming a different writer still rules the item out.
+    if (targetName && !entry.has_explicit_authorship && entry.authors.length &&
+        !entry.authors.some(name => authorNamesMatchForFeed(targetName, name, { feedUrl, channelIdentityNames }))) {
+      continue;
+    }
     const audioUrl =
       entry.podcast?.audio_url ||
       entry.enclosures.find((enclosure) => {
@@ -864,7 +883,7 @@ export function parseFeedDocument(
       content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
       audio_url: audioUrl,
       evidence_url: feedUrl,
-      byline_authors: entry.authors.length > 0 ? [...entry.authors] : undefined,
+      byline_authors: credits.length > 0 ? [...credits] : undefined,
     };
     // Filter explicit wrong-author rows and noise before occupying the limited feed slots;
     // otherwise catalog/event rows or mismatched bylines can starve valid older target works.

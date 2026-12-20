@@ -177,9 +177,7 @@ def test_feed_alone_and_guessing_the_requested_name_do_not_prove_authorship(clie
         work(1, byline_authors=["By Later Writer and another contributor"]),
         work(1),
     ]:
-        assert_refused(
-            client, snapshot(articles=[work(0, byline_authors=["Later Writer"]), invalid])
-        )
+        assert_refused(client, snapshot(articles=[invalid]))
     assert not AuthorArticle.objects.exists()
     assert not AuthorProfile.objects.exclude(pk=first.pk).exists()
 
@@ -449,3 +447,122 @@ def test_namesake_registered_on_a_secondary_site_is_not_a_new_identity(client):
     )
     assert AuthorProfile.objects.count() == 1
     assert not owner.articles.exists()
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_shared_publication_only_credits_proven_works_under_replay(client, seed):
+    """#190, #200, #420. Neither publication ownership nor a namesake proves a byline."""
+    from random import Random
+
+    rng = Random(seed)
+    PublisherProfile.objects.create(domain=DOMAIN, display_name="Shared paper", is_multi_author=True)
+    name = "Ada Writer"
+    rows = []
+    expected = set()
+    for index in range(rng.randint(6, 20)):
+        names = ["Ada Other", "Different Writer"]
+        if index == 0 or (index > 1 and rng.choice([True, False])):
+            names.insert(rng.randrange(3), name.upper())
+            expected.add(work(index)["url"])
+        rows.append(work(index, byline_authors=names))
+    rows.extend([
+        work("guess", author_name=name),
+        work("other", author_name=name, byline_authors=["Different Writer"]),
+        work("ambiguous", byline_authors=["By Ada Writer and another contributor"]),
+        work("unknown"),
+    ])
+    old = work("old", byline_authors=[name])
+    payload = snapshot(name=name, articles=[old], enrichment_status="ready")
+    assert client.post(PATH, headers=AUTH, json=payload).status_code == 200
+    expected.add(old["url"])
+    for _ in range(3):
+        rng.shuffle(rows)
+        response = client.post(PATH, headers=AUTH, json={**payload, "articles": rows})
+        assert response.status_code == 200, response.content
+        assert response.json()["article_count"] == len(expected)
+        assert response.json()["enrichment_status"] == "partial"
+        profile = AuthorProfile.objects.get(pk=payload["author_id"])
+        assert sorted(profile.articles.values_list("canonical_url", flat=True)) == sorted(expected)
+        assert not profile.personal_website
+        assert not profile.same_as_urls
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_unsigned_shared_works_require_existing_credit_or_author_page(client, seed):
+    from random import Random
+
+    rng = Random(seed)
+    PublisherProfile.objects.create(domain=DOMAIN, display_name="Shared paper", is_multi_author=True)
+    name = "Ada Writer"
+    address = f"https://{DOMAIN}/writers/ada-{seed}"
+    indices = rng.sample(range(10000), rng.randint(2, 8))
+    initial = [work(i, byline_authors=[name]) for i in indices]
+    payload = snapshot(name=name, profile_url=address, articles=initial)
+    response = client.post(PATH, headers=AUTH, json=payload)
+    assert response.status_code == 200, response.content
+
+    # A shared feed alone cannot prove a new credit. The already credited rows may be unsigned.
+    replay = [work(i) for i in reversed(indices)]
+    new = work(10000 + seed, evidence_url=payload["feed_url"])
+    response = client.post(PATH, headers=AUTH, json={**payload, "articles": [*replay, new]})
+    assert response.status_code == 200, response.content
+    profile = AuthorProfile.objects.get(pk=payload["author_id"])
+    assert profile.articles.count() == len(initial)
+
+    # Correcting the evidence must allow the next update, including the previously rejected URL.
+    new["evidence_url"] = address
+    replay.insert(rng.randrange(len(replay) + 1), new)
+    response = client.post(PATH, headers=AUTH, json={**payload, "articles": replay})
+    assert response.status_code == 200, response.content
+    assert sorted(profile.articles.values_list("canonical_url", flat=True)) == sorted(
+        row["url"] for row in replay
+    )
+
+
+def test_partial_bibliography_extends_previous_pages_without_pruning(client):
+    name = "Ada Writer"
+    payload = snapshot(name=name, articles=[work(1, byline_authors=[name])])
+    payload["bibliography_incomplete"] = True
+    for page in (1, 2, 2, 3):
+        payload["articles"] = [work(page, byline_authors=[name])]
+        response = client.post(PATH, headers=AUTH, json=payload)
+        assert response.status_code == 200, response.content
+        assert response.json()["article_count"] == page
+
+
+def test_namesake_on_same_publication_requires_author_specific_evidence_per_work(client):
+    owner = writer(name="Ada Writer")
+    upsert_author_identity(author=owner, domain=DOMAIN, profile_url=f"https://{DOMAIN}/writers/first")
+    address = f"https://{DOMAIN}/writers/second"
+    payload = snapshot(
+        name=owner.display_name,
+        profile_url=address,
+        articles=[
+            work("ambiguous", byline_authors=[owner.display_name]),
+            work("proven", byline_authors=[owner.display_name], evidence_url=address),
+        ],
+    )
+    response = client.post(PATH, headers=AUTH, json=payload)
+    assert response.status_code == 200, response.content
+    assert not owner.articles.exists()
+    assert AuthorArticle.objects.get(author_id=payload["author_id"]).canonical_url == work("proven")["url"]
+
+
+@pytest.mark.parametrize("section", ["authors", "writers", "by"])
+def test_column_without_repeated_byline_survives_guest_entries(client, section):
+    column = f"https://{DOMAIN}/{section}/ada-writer/feed?page=4"
+    payload = snapshot(
+        name="Ada Writer",
+        articles=[
+            work("unsigned", evidence_url=column),
+            work("guest", evidence_url=column, byline_authors=["Other Writer"]),
+            work("coauthored", byline_authors=["Other Writer", "Ada Writer"]),
+            work("elsewhere", evidence_url=column.replace(DOMAIN, "other.example")),
+            work("similar", evidence_url=column.replace("ada-writer", "ada-writer-jr")),
+        ],
+    )
+    response = client.post(PATH, headers=AUTH, json=payload)
+    assert response.status_code == 200, response.content
+    assert set(AuthorArticle.objects.values_list("canonical_url", flat=True)) == {
+        work("unsigned")["url"], work("coauthored")["url"]
+    }

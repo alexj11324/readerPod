@@ -192,3 +192,7 @@ Use a management command over the existing completed ledger, sharing the authent
 ## #299: final publisher exposure
 
 Use one reusable integer selector and canonical publisher identity at the current daily recommendation/response boundaries. Embed the slate and same-day already-issued independent keys in the existing CAS-protected authority object, beside rather than in place of its complete eligibility `items`; use the existing closed daily report to retain completed slate history. Gate recommendation membership separately from public body authorization or explicit publisher browsing. Apply the same ceiling after egress filtering and merge, preserve opaque continuation through examined candidate windows, and verify with isolated Linux fixtures. No new service, data store, transport, compute, production record changes, or source permission changes.
+
+### Author column collection (#12)
+
+Use the complete byte-bounded feed parser before limiting matches. Carry original per-work credits and evidence through archive pagination. Screen the identity once, then filter individual works in order using a single lookup for historical credits. Skip destructive reconciliation for partial inputs.

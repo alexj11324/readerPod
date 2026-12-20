@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from django.db.models import Q
 
@@ -18,7 +19,7 @@ from apps.discovery.registry import (
 from apps.extraction.security import assert_safe_public_url, canonicalize_url
 
 if TYPE_CHECKING:
-    from apps.discovery.author_api import AuthorUpsertRequestSchema
+    from apps.discovery.author_api import AuthorArticleUpsertSchema, AuthorUpsertRequestSchema
 
 _PUBLICATION_PATHS = {"", "feed", "feed.xml", "rss", "rss.xml", "atom", "atom.xml", "index.xml"}
 
@@ -81,29 +82,38 @@ def _shared_publications(payload: AuthorUpsertRequestSchema, domain: str) -> set
     return shared
 
 
-def _verify_works(
+def _named_column(url: str | None, domain: str, name: str) -> bool:
+    """Accept unsigned entries from the named writer’s own column, including later pages."""
+    if not url or not domain or normalize_domain(url) != domain:
+        return False
+    try:
+        path = urlsplit(url).path
+    except ValueError:
+        return False
+    match = re.search(
+        r"/(?:authors?|contributors?|writers?|people|profiles?|by|staff|team|columnists?)/([^/]+)(?:/|$)",
+        path,
+        re.I,
+    )
+    if not match:
+        return False
+    slug = unquote(match[1]).replace("-", " ").replace("_", " ")
+    return bool(name) and normalize_author_name(slug) == name
+
+
+def _verified_works(
     payload: AuthorUpsertRequestSchema,
     domain: str,
     shared: set[str],
     known: AuthorProfile | None,
     aliases: list[str],
     profile: str | None,
-) -> None:
-    """Account for shared works, including those on secondary publications."""
-    works = payload.articles
-    if domain not in shared:
-        works = [
-            work
-            for work in works
-            if normalize_domain(work.url) in shared
-            or _publication_domain(work.evidence_url) in shared
-        ]
-        if not works:
-            return
+) -> list[AuthorArticleUpsertSchema]:
+    """Validate identity once and admit each independently evidenced work in input order."""
     name = normalize_author_name(payload.display_name)
     personal_sources = set()
     sources = [*aliases, *(feed.source_url for feed in payload.source_feeds)]
-    if known and sources:
+    if shared and known and sources:
         personal_sources = set(
             AuthorIdentity.objects.filter(
                 author=known,
@@ -124,40 +134,56 @@ def _verify_works(
         except ValueError as exc:
             raise AuthorIdentityConflict from exc
     hosts = shared | {"www." + host for host in shared}
-    if not personal_sources and (
-        not works
-        or AuthorProfile.objects.filter(
+    namesake = bool(hosts) and (
+        AuthorProfile.objects.filter(
             Q(primary_domain__in=hosts) | Q(identities__domain__in=hosts),
             normalized_name=name,
         )
         .exclude(pk=payload.author_id)
         .exists()
-    ):
+    )
+    if domain in shared and not personal_sources and (not payload.articles or namesake):
         raise AuthorIdentityConflict
 
-    unsigned = set()
-    for work in works:
-        # author_name can be a feed-wide fallback. Only explicit bylines
-        # independently identify a new work on a shared publication.
+    accepted: set[int] = set()
+    pending: dict[int, str] = {}
+    for index, work in enumerate(payload.articles):
+        # A contrary explicit credit outweighs both a feed default and a previously seen URL.
         bylines = {normalize_author_name(value) for value in work.byline_authors or []} - {""}
-        if bylines:
-            if name not in bylines:
-                raise AuthorIdentityConflict
+        if bylines and name not in bylines:
             continue
-        if work.author_name and normalize_author_name(work.author_name) != name:
-            raise AuthorIdentityConflict
-        if personal_sources and hash_identity_url(work.evidence_url) in personal_sources:
+        if not bylines and work.author_name and normalize_author_name(work.author_name) != name:
             continue
-        if not known:
-            raise AuthorIdentityConflict
-        try:
-            unsigned.add(canonicalize_url(assert_safe_public_url(work.url))[1])
-        except ValueError as exc:
-            raise AuthorIdentityConflict from exc
-    if unsigned and AuthorArticle.objects.filter(
-        author=known, url_hash__in=unsigned
-    ).count() != len(unsigned):
+        on_shared_site = domain in shared or (
+            shared and (
+                normalize_domain(work.url) in shared
+                or _publication_domain(work.evidence_url) in shared
+            )
+        )
+        if not on_shared_site or (bylines and not namesake):
+            accepted.add(index)
+        elif personal_sources and hash_identity_url(work.evidence_url) in personal_sources:
+            accepted.add(index)
+        elif not namesake and _named_column(work.evidence_url, domain, name):
+            accepted.add(index)
+        elif known:
+            # A feed-wide author_name does not prove a new credit. Check existing
+            # links in one query so a mixed batch cannot trigger per-work lookups.
+            try:
+                pending[index] = canonicalize_url(assert_safe_public_url(work.url))[1]
+            except ValueError:
+                continue
+
+    if pending:
+        prior = set(
+            AuthorArticle.objects.filter(author=known, url_hash__in=set(pending.values()))
+            .values_list("url_hash", flat=True)
+        )
+        accepted.update(i for i, key in pending.items() if key in prior)
+
+    if payload.articles and not accepted:
         raise AuthorIdentityConflict
+    return [work for i, work in enumerate(payload.articles) if i in accepted]
 
 
 def screen_author_snapshot(payload: AuthorUpsertRequestSchema) -> AuthorUpsertRequestSchema:
@@ -175,18 +201,26 @@ def screen_author_snapshot(payload: AuthorUpsertRequestSchema) -> AuthorUpsertRe
             raise AuthorIdentityConflict
 
     shared = _shared_publications(payload, domain)
-    if not shared:
-        return payload
 
     def shared_url(url: str | None) -> bool:
         return _publication_domain(url) in shared
 
     profile = None if shared_url(payload.profile_url) else payload.profile_url
     aliases = [url for url in payload.same_as if not shared_url(url)]
-    _verify_works(payload, domain, shared, known, aliases, profile)
+    articles = _verified_works(payload, domain, shared, known, aliases, profile)
+    updates = {}
+    if payload.bibliography_incomplete or len(articles) != len(payload.articles):
+        updates = {
+            "articles": articles,
+            "enrichment_status": "partial",
+            "bibliography_incomplete": True,
+        }
+    if not shared:
+        return payload.model_copy(update=updates) if updates else payload
 
     return payload.model_copy(
         update={
+            **updates,
             "domain": domain,
             "is_personal_site": False if domain in shared else payload.is_personal_site,
             "profile_url": profile,
