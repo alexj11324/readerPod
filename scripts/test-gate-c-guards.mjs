@@ -991,6 +991,28 @@ runCase("gate-c:share-metadata", "Safari exports one link and title without insp
   }
 });
 
+runCase("gate-c:handoff-and-playback", "Share handoff waits for writes and playback respects mute and dismissal", () => {
+  const read = file => fs.readFileSync(path.join(REPO_ROOT, "ios/Apps", file), "utf8");
+  const share = read("ShareExtension/ShareViewController.swift");
+  const handoff = share.slice(share.indexOf("func openInMainApp()"), share.indexOf("private func announceVoiceOver"));
+  const saved = handoff.indexOf("await inFlight?.value");
+  const scene = handoff.indexOf("await windowScene.open(");
+  const fallback = handoff.indexOf("await context.open(");
+  assert.ok(saved >= 0 && saved < scene && scene < fallback);
+  assert.ok(handoff.indexOf("openError = String(localized:", fallback) > fallback, "report failure when neither route opens the app");
+
+  const appearance = read("ReaderPodApp/Features/Profile/ProfileAppearanceView.swift");
+  assert.match(appearance, /\.onDisappear\s*\{\s*store\.audioPlayer\.stopVoicePreview\(\)/);
+  const media = read("ReaderPodApp/Features/Reader/ReaderContentBlockView.swift");
+  assert.match(media, /@State private var isMuted:\s*Bool\s*=\s*true/);
+  assert.match(media, /isMuted\.toggle\(\)\s*queuePlayer\?\.isMuted\s*=\s*isMuted/);
+  const autoplay = media.slice(media.indexOf("func startAutoPlayIfNeeded()"));
+  for (const name of ["existing", "player"]) {
+    const muted = autoplay.indexOf(name + ".isMuted = isMuted");
+    assert.ok(muted >= 0 && muted < autoplay.indexOf(name + ".play()"));
+  }
+});
+
 runCase("gate-c:ordered-dithering", "Bayer tiles have one threshold per cell and preserve premultiplied color", () => {
   const metal = fs.readFileSync(path.join(REPO_ROOT,
     "ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/Dithering.metal"), "utf8");

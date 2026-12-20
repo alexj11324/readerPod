@@ -2004,3 +2004,23 @@ extension ReaderPodSnapshotTests {
         }
     }
 }
+
+extension ReaderPodSnapshotTests {
+    func testEditorialLabelsDistinguishPastYearsAndUseCalendarDatesOutsideTheWeek() throws {
+        let calendar = Calendar.current
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12)))
+        var labels = Set<String>()
+        for years in [-40, -12, -2, -1, 0, 1, 5] {
+            let date = try XCTUnwrap(calendar.date(byAdding: .year, value: years, to: now))
+            let label = EditorialDateFormatter.calendarDateLabel(for: date, now: now)
+            XCTAssertTrue(labels.insert(label).inserted)
+            if years != 0 {
+                XCTAssertEqual(label, date.formatted(.dateTime.month(.abbreviated).day().year()))
+                XCTAssertEqual(EditorialDateFormatter.inboxBucketLabel(for: date, now: now), label)
+                XCTAssertEqual(EditorialDateFormatter.shortLabel(for: date, now: now), label)
+            } else {
+                XCTAssertEqual(label, date.formatted(.dateTime.month(.abbreviated).day()))
+            }
+        }
+    }
+}

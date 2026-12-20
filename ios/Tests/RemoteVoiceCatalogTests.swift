@@ -319,3 +319,33 @@ extension RemoteVoiceCatalogTests {
         }
     }
 }
+
+extension RemoteVoiceCatalogTests {
+    func testImmediateVoiceSwitchAndRepeatedDismissalLeaveNoPendingPreview() throws {
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        let available = TTSVoiceCatalog.voices(forLanguageCode: "en", provider: .edgeTTS)
+        let first = try XCTUnwrap(available.first)
+        let second = try XCTUnwrap(available.first { $0.id != first.id })
+
+        // Keep the main actor for the sequence. A pending preview is cancelled
+        // synchronously before any synthesizer task can start.
+        for steps in 1...8 {
+            for index in 0..<steps {
+                let voice = index.isMultiple(of: 2) ? first : second
+                controller.previewVoice(voice)
+                XCTAssertEqual(controller.previewState, .loading(voice.id))
+                XCTAssertEqual(controller.previewingVoiceID, voice.id)
+            }
+            if steps.isMultiple(of: 2) {
+                controller.previewVoice(second)
+                XCTAssertEqual(controller.previewState, .idle)
+            }
+            for _ in 0..<3 {
+                controller.stopVoicePreview()
+                XCTAssertNil(controller.previewingVoiceID)
+                XCTAssertEqual(controller.previewState, .idle)
+            }
+        }
+    }
+}
