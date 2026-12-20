@@ -26,6 +26,7 @@ import {
   feedUrlMatchesProfilePrefix,
   isAuthorScopedFeedUrl,
   isFeedAuthoredByTarget,
+  isNamedAuthorColumn,
   isXTimelineRssHubRoute,
   mergeLayer1AuthorDiscoveryResults,
   parseFeedDocument,
@@ -5951,6 +5952,15 @@ async function enqueueIncompleteAuthorRevalidation(
   }
 }
 
+function feedCredits(item: Layer1Article) {
+  return {
+    byline_authors: item.byline_authors,
+    author_name: item.byline_authors?.length ? item.author_name : undefined,
+    evidence_url: item.evidence_url,
+    evidence_source_url: item.evidence_source_url,
+  };
+}
+
 export function createArticleAppender(
   maxCount = MAX_RESOLVED_ARTICLES,
   cleanOptions?: { authorName?: string | null; isPersonalSite?: boolean }
@@ -8522,6 +8532,7 @@ async function enrichXAuthor(
     ], layer1SourceFeeds);
     for (const a of seedNativeFeed.articles) {
       appendArticle({
+        ...feedCredits(a),
         title: a.title,
         url: a.url,
         published_at: a.published_at,
@@ -8991,6 +9002,7 @@ export async function harvestVerifiedNotableWorkSite(
   for (const article of layer1.articles) {
     if (hasConflictingFeedAuthor && !articleHasExplicitTargetByline(article)) continue;
     appendUnique(normalizeRegistryArticle({
+      ...feedCredits(article),
       title: article.title,
       url: article.url,
       published_at: article.published_at,
@@ -9780,6 +9792,7 @@ async function enrichMultiAuthorWriter(
     nextArchiveUrls.push(...independentArchiveFeeds.nextArchiveUrls.filter((url) => !nextArchiveUrls.includes(url)));
     for (const a of independentArchiveFeeds.articles) {
       appendArticle({
+        ...feedCredits(a),
         title: a.title,
         url: a.url,
         published_at: a.published_at,
@@ -9882,6 +9895,7 @@ async function enrichMultiAuthorWriter(
   }
   for (const a of layer1.articles) {
     appendArticle({
+      ...feedCredits(a),
       title: a.title,
       url: a.url,
       published_at: a.published_at,
@@ -9921,6 +9935,7 @@ async function enrichMultiAuthorWriter(
     });
     for (const a of seedNativeFeed.articles) {
       appendArticle({
+        ...feedCredits(a),
         title: a.title,
         url: a.url,
         published_at: a.published_at,
@@ -10184,6 +10199,7 @@ async function enrichMultiAuthorWriter(
           // Append native RSS articles FIRST so dated, cover-illustrated entries take top priority
           for (const a of postLayer1.articles) {
             appendArticle({
+              ...feedCredits(a),
               title: a.title,
               url: a.url,
               published_at: a.published_at,
@@ -10235,6 +10251,7 @@ async function enrichMultiAuthorWriter(
         nextArchiveUrls.push(...officialArchiveFeeds.nextArchiveUrls.filter((url) => !nextArchiveUrls.includes(url)));
         for (const a of officialArchiveFeeds.articles) {
           appendArticle({
+            ...feedCredits(a),
             title: a.title,
             url: a.url,
             published_at: a.published_at,
@@ -10800,6 +10817,7 @@ async function enrichPersonalSiteAuthor(
   if (!bio && layer1.bio) bio = layer1.bio;
   for (const a of layer1.articles) {
     appendArticle({
+      ...feedCredits(a),
       title: a.title,
       url: a.url,
       published_at: a.published_at,
@@ -10840,6 +10858,7 @@ async function enrichPersonalSiteAuthor(
     });
     for (const a of seedNativeFeed.articles) {
       appendArticle({
+        ...feedCredits(a),
         title: a.title,
         url: a.url,
         published_at: a.published_at,
@@ -10868,6 +10887,7 @@ async function enrichPersonalSiteAuthor(
     fetchedPageUrls.push(migration.feed.feedUrl);
     for (const a of migration.feed.articles) {
       appendArticle({
+        ...feedCredits(a),
         title: a.title,
         url: a.url,
         published_at: a.published_at,
@@ -11708,15 +11728,15 @@ export async function fetchIncrementalArchivePage(
         isPersonalSite: context.isPersonalSite,
       });
       if (parsed) {
-        const allowAllAuthors =
-          context.isPersonalSite || isAuthorScopedFeedUrl(finalUrl, context.authorName);
-        const filteredFeedItems = parsed.articles.filter((item) => {
-          if (allowAllAuthors) return true;
-          if (!item.author_name || !context.authorName) return false;
-          return !namesConflict(context.authorName, item.author_name);
-        });
+        // The feed parser already matched every explicit coauthor. Checking only
+        // primary_author again loses a work when the target is credited second.
+        const scoped = context.isPersonalSite || isNamedAuthorColumn(finalUrl, context.authorName || "");
+        const filteredFeedItems = parsed.articles.filter(item =>
+          scoped || (Boolean(context.authorName) && Boolean(item.byline_authors?.length))
+        );
         const articles = filteredFeedItems.map((a) =>
           normalizeRegistryArticle({
+            ...feedCredits(a),
             title: a.title,
             url: a.url,
             published_at: a.published_at,
@@ -11762,28 +11782,16 @@ export async function fetchIncrementalArchivePage(
     // legitimately omitted there. Rail/recommendation surface is excluded upstream by card
     // hygiene; what remains is authored-by-construction. Off-archive surfaces still require
     // exact card evidence.
-    const pageIsOwnAuthorArchive = (() => {
-      if (!exactTarget) return false;
-      try {
-        const path = new URL(finalUrl).pathname.toLowerCase();
-        const m = /\/(?:authors?|contributors?|writers?|people|profiles?|by|staff|team|columnists?)\/([a-z0-9-]+)/.exec(path);
-        if (!m) return false;
-        const slugName = m[1].replace(/-/g, " ").replace(/\s+/g, "");
-        return slugName === exactTarget.replace(/\s+/g, "");
-      } catch {
-        return false;
-      }
-    })();
+    const pageIsOwnAuthorArchive = Boolean(exactTarget && isNamedAuthorColumn(finalUrl, exactTarget));
     const cleanHtmlArticles = rawHtmlArticles
       .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
       .filter((art) => {
         if (!exactTarget) return true;
-        if (pageIsOwnAuthorArchive) return true;
-        if (normalizedExactPersonName(art.author_name) === exactTarget) return true;
-        const bylines = Array.isArray(art.byline_authors) ? art.byline_authors : [];
-        return bylines.some((name) => normalizedExactPersonName(name) === exactTarget);
+        const bylines = art.byline_authors || [];
+        if (bylines.length) return bylines.some(name => normalizedExactPersonName(name) === exactTarget);
+        return pageIsOwnAuthorArchive || normalizedExactPersonName(art.author_name) === exactTarget;
       })
-      .map(normalizeRegistryArticle);
+      .map(art => normalizeRegistryArticle({ ...art, evidence_url: art.evidence_url || finalUrl }));
     const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
     if (
       cleanHtmlArticles.length === 0 ||

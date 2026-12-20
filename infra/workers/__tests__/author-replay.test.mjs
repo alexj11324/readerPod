@@ -133,3 +133,15 @@ test("unrecorded refusals and all other HTTP failures remain retryable", async (
     assert.equal(receipts.size, 0);
   }
 });
+
+test("Replays mark every unfinished bibliography as non-destructive", async () => {
+  for (const status of ["partial", "completed", "pending"]) {
+    for (const exhausted of [true, false]) {
+      const {record, posts, deliver} = syncFixture();
+      record.enrichment_status = status;
+      record.bibliography_exhausted = exhausted;
+      await deliver();
+      assert.equal(posts[0].bibliography_incomplete, status !== "completed" || !exhausted);
+    }
+  }
+});

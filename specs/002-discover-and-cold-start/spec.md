@@ -338,3 +338,7 @@ Inspect one exact UTC partition and canonical publisher from the existing comple
 The Worker selects Worth Reading (Top Picks) from the current published recommendation catalog. Django no longer selects the old Top Picks or Timeless Classics shelves; generic requests for those old Django sections return `section_not_found`. Preserve historical editorial records and normally eligible catalog works. Keep Django's signed bodyless Top Picks completion response, personalized projections, other shelves, and current ranking unchanged.
 
 Verify against seeded historical records and a separate current publication, using two signed isolated readers. A completed article must disappear only for the reader who completed it. Normal protected publication and post-release verification stay separate; do not use production user activity or add a release gate to prove this change.
+
+## Author columns and mixed bibliographies (#12)
+
+A reader should receive the writer's works even when a guest entry arrives on the same page. Keep every explicitly credited coauthor. A matching named column on the writer's publication may supply an omitted byline. A contrary explicit credit wins over column membership. A shared feed alone cannot resolve namesakes. A filtered, unfinished or capped batch cannot remove older work by omission. Retain the existing refusal for conflicting identities and requests containing no admissible works. No guarantee of completeness extends beyond the available sources and existing storage limits.
