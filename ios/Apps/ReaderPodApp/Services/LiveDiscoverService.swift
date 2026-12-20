@@ -598,9 +598,15 @@ public actor LiveDiscoverService {
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveDiscoverService")
     private let httpClient: ResilientHTTPClient
+    private let interactiveHTTPClient: ResilientHTTPClient
 
-    public init(httpClient: ResilientHTTPClient = .shared) {
+    public init(
+        httpClient: ResilientHTTPClient = .shared,
+        interactiveHTTPClient: ResilientHTTPClient? = nil
+    ) {
         self.httpClient = httpClient
+        self.interactiveHTTPClient = interactiveHTTPClient
+            ?? (httpClient === ResilientHTTPClient.shared ? .interactive : httpClient)
     }
 
     public nonisolated static var cacheFileURL: URL? {
@@ -622,8 +628,13 @@ public actor LiveDiscoverService {
     }
 
     /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL.
-    public func fetchFeed(topics: [String] = [], forceRefresh: Bool = false) async -> LiveDiscoverFeedResponse? {
+    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL
+    /// and preserving the honest `AppNetworkErrorCategory` on failure.
+    public func fetchFeedResult(
+        topics: [String] = [],
+        forceRefresh: Bool = false,
+        isDeviceOffline: Bool = false
+    ) async -> Result<LiveDiscoverFeedResponse, AppNetworkErrorCategory> {
         let normalizedTopics = Self.normalizeTopics(topics)
         let topicsKey = normalizedTopics.joined(separator: ",")
 
@@ -632,12 +643,12 @@ public actor LiveDiscoverService {
            cached.topicsKey == topicsKey,
            Date().timeIntervalSince(cached.cachedAt) <= Self.cacheTTLSeconds,
            !cached.response.sections.isEmpty {
-            return cached.response
+            return .success(cached.response)
         }
 
         let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            return .failure(.serverUnavailable(statusCode: nil))
         }
 
         var queryItems: [URLQueryItem] = []
@@ -655,35 +666,71 @@ public actor LiveDiscoverService {
         }
 
         guard let requestURL = components.url else {
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            return .failure(.serverUnavailable(statusCode: nil))
         }
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
         request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
-        request.timeoutInterval = forceRefresh ? 25 : 15
+        request.timeoutInterval = forceRefresh ? 10 : 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
+        guard !Task.isCancelled else {
+            return .failure(.cancelled)
+        }
+
+        let client = forceRefresh ? interactiveHTTPClient : httpClient
+
         do {
-            let (data, response) = try await httpClient.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                Self.logger.warning("Live discover feed returned HTTP \(status)")
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            let (data, response) = try await client.data(for: request)
+            guard !Task.isCancelled else {
+                return .failure(.cancelled)
             }
-            let decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
+            guard let http = response as? HTTPURLResponse else {
+                return .failure(.serverUnavailable(statusCode: nil))
+            }
+            guard (200...299).contains(http.statusCode) else {
+                Self.logger.warning("Live discover feed returned HTTP \(http.statusCode)")
+                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+                let category = AppNetworkErrorCategory.classify(
+                    ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body),
+                    isDeviceOffline: isDeviceOffline
+                )
+                return .failure(category)
+            }
+            let decoded: LiveDiscoverFeedResponse
+            do {
+                decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
+            } catch {
+                Self.logger.warning("Live discover feed decode failed: \(error.localizedDescription, privacy: .public)")
+                return .failure(.decodeFailed)
+            }
             guard !decoded.sections.isEmpty else {
-                return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+                return .failure(.serverUnavailable(statusCode: nil))
             }
             Self.writeCacheEnvelope(
                 CachedDiscoverFeedEnvelope(cachedAt: Date(), topicsKey: topicsKey, response: decoded)
             )
-            return decoded
+            return .success(decoded)
         } catch {
-            Self.logger.warning("Live discover feed fetch failed: \(error.localizedDescription, privacy: .public)")
+            let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
+            if category.shouldPresentToUser {
+                Self.logger.warning("Live discover feed fetch failed (\(String(describing: category), privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            }
+            return .failure(category)
+        }
+    }
+
+    /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
+    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL.
+    public func fetchFeed(topics: [String] = [], forceRefresh: Bool = false) async -> LiveDiscoverFeedResponse? {
+        switch await fetchFeedResult(topics: topics, forceRefresh: forceRefresh) {
+        case .success(let response):
+            return response
+        case .failure:
             return forceRefresh ? nil : Self.readCacheEnvelope()?.response
         }
     }

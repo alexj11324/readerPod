@@ -438,6 +438,22 @@ struct QuotaErrorMappingTests {
         #expect(EdgeQuotaError.parse(error: nonQuota) == nil)
     }
 
+    @Test("Parses HTTP 503 MEMBERSHIP_UNAVAILABLE into calm EdgeQuotaError.membershipUnavailable")
+    func parses503MembershipUnavailable() throws {
+        let json = #"{"code":"MEMBERSHIP_UNAVAILABLE","message":"Subscription verification service temporarily unavailable."}"#
+        let parsed = try #require(EdgeQuotaError.parse(statusCode: 503, data: Data(json.utf8)))
+        #expect(parsed.errorCode == "MEMBERSHIP_UNAVAILABLE")
+        #expect(parsed.upgradeTier == nil)
+        #expect(parsed.retryAfterSeconds == nil)
+        assertCalmUserCopy(parsed)
+        #expect(!parsed.userMessage.contains("MEMBERSHIP_UNAVAILABLE"))
+        #expect(!parsed.userMessage.lowercased().contains("offline"))
+
+        let wrapped = ResilientHTTPClientError.httpStatus(statusCode: 503, body: json)
+        let fromResilient = try #require(EdgeQuotaError.parse(error: wrapped))
+        #expect(fromResilient == parsed)
+    }
+
     // MARK: - QuotaResponseParser Endpoint & Response Contract
 
     @Test("Builds /v1/quota/me endpoint safely and rejects remote cleartext HTTP")

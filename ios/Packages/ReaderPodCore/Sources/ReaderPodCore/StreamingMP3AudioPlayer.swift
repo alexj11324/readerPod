@@ -21,8 +21,12 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
     case unavailable(String)
 
     public var canRetry: Bool {
-        if case .retryable = self { return true }
-        return false
+        switch self {
+        case .retryable, .admission(.membershipUnavailable):
+            return true
+        case .unavailable, .admission:
+            return false
+        }
     }
 
     public var message: String {
@@ -54,6 +58,8 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
             return String(localized: "Usage limit reached", bundle: .module, comment: "Compact audio playback error when usage limit is exhausted")
         case .admission(.rateLimited):
             return String(localized: "Audio temporarily limited", bundle: .module, comment: "Compact audio playback error when rate limited")
+        case .admission(.membershipUnavailable):
+            return String(localized: "Membership check unavailable", bundle: .module, comment: "Compact audio playback error when membership verification is temporarily unavailable")
         }
     }
 }
@@ -476,14 +482,22 @@ public final class StreamingMP3AudioPlayer {
                     throw StreamingMP3Error.rejectedResponseHeader(rejectionReason)
                 }
                 guard (200...299).contains(http.statusCode) else {
-                    // Only Edge quota errors need the response body; successful audio still streams unchanged.
-                    if [402, 429].contains(http.statusCode), http.mimeType == "application/json" {
+                    // Parse structured Edge quota & membership verification errors; successful audio streams unchanged.
+                    if [402, 429, 503].contains(http.statusCode), http.mimeType == "application/json" {
                         let limit = 4_096
                         var body = Data()
                         for try await byte in bytes.prefix(limit + 1) {
                             body.append(byte)
                         }
                         if body.count <= limit, let quotaError = EdgeQuotaError.parse(response: http, data: body) {
+                            if case .membershipUnavailable = quotaError {
+                                let headerCode = http.value(forHTTPHeaderField: "X-ReaderPod-Error-Code")?
+                                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                                    .uppercased()
+                                if headerCode != "MEMBERSHIP_UNAVAILABLE" {
+                                    httpClient.revertCircuitBreakerFailure(for: request.url)
+                                }
+                            }
                             throw quotaError
                         }
                     }

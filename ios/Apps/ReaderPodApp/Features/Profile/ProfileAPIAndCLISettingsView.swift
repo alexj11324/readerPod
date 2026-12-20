@@ -21,7 +21,9 @@ struct APIAndCLISettingsView: View {
     @State private var isLoading: Bool = false
     @State private var isCreating: Bool = false
     @State private var requiresSignIn: Bool = false
+    @State private var hasLoadedTokens: Bool = false
     @State private var loadErrorMessage: String?
+    @State private var loadErrorCategory: AppNetworkErrorCategory?
     @State private var createErrorMessage: String?
     @State private var pendingRevokeToken: PersonalAPITokenDTO?
     @State private var failedRevokeToken: PersonalAPITokenDTO?
@@ -29,7 +31,10 @@ struct APIAndCLISettingsView: View {
     @State private var alertTitle: String = ""
     @State private var alertMessage: String?
 
-    private var isCreateDisabled: Bool { requiresSignIn || loadErrorMessage != nil || isLoading }
+    private var isCreateDisabled: Bool {
+        requiresSignIn
+            || (!hasLoadedTokens && tokens.isEmpty && (loadErrorMessage != nil || isLoading))
+    }
     private var isGenerateDisabled: Bool { newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating }
     private var isShowingAlert: Binding<Bool> { Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } }) }
     private var cliCurlSnippet: String? {
@@ -65,11 +70,19 @@ struct APIAndCLISettingsView: View {
                     }
                     .listRowBackground(Color.clear)
                 } else if let loadErrorMessage, tokens.isEmpty {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                        Text(loadErrorMessage).font(DesignTokens.Typography.subheadline).foregroundStyle(DesignTokens.Colors.textSecondary)
-                        Button("Try Again") { Task { await loadTokens() } }.font(DesignTokens.Typography.subheadlineSemibold)
+                    let presentation = loadErrorCategory?.presentation(context: .apiTokens)
+                    ContentUnavailableView {
+                        Label(
+                            presentation?.title ?? String(localized: "Couldn't Load API Tokens"),
+                            systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
+                        )
+                    } description: {
+                        Text(loadErrorMessage)
+                    } actions: {
+                        Button { Task { await loadTokens() } } label: { primaryActionPill("Try Again") }
+                            .buttonStyle(.plain)
                     }
-                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .listRowBackground(Color.clear)
                 } else if tokens.isEmpty {
                     ContentUnavailableView {
                         Label("No API Tokens", systemImage: "key")
@@ -82,6 +95,23 @@ struct APIAndCLISettingsView: View {
                     }
                     .listRowBackground(Color.clear)
                 } else {
+                    if let errorCategory = loadErrorCategory, errorCategory.shouldPresentToUser {
+                        let notice = errorCategory.presentation(context: .apiTokens)
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            Image(systemName: notice.systemImage)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .accessibilityHidden(true)
+                            Text(notice.message)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+                            Button("Retry") { Task { await loadTokens() } }
+                                .font(DesignTokens.Typography.footnote.weight(.semibold))
+                                .frame(minHeight: 44)
+                        }
+                    }
                     ForEach(tokens) { token in tokenRow(token) }
                 }
             }
@@ -356,21 +386,41 @@ struct APIAndCLISettingsView: View {
 
     private func markSignInRequired() {
         requiresSignIn = true
+        hasLoadedTokens = false
         tokens = []
     }
 
     @MainActor
     private func loadTokens() async {
         guard LiveServicesManager.currentUserID != nil else {
-            markSignInRequired(); loadErrorMessage = nil; return
+            markSignInRequired()
+            loadErrorMessage = nil
+            loadErrorCategory = nil
+            return
         }
-        isLoading = true; requiresSignIn = false; loadErrorMessage = nil
+        isLoading = true
+        requiresSignIn = false
+        loadErrorMessage = nil
+        loadErrorCategory = nil
         defer { isLoading = false }
         do {
-            tokens = try await IntegrationsService.shared.listAPITokens()
+            let fetched = try await IntegrationsService.shared.listAPITokens()
+            guard !Task.isCancelled else { return }
+            tokens = fetched
+            hasLoadedTokens = true
         } catch {
-            if isUnauthorizedError(error) { markSignInRequired() }
-            else { loadErrorMessage = String(localized: "Couldn’t load API tokens. Check your connection and try again.") }
+            guard !Task.isCancelled, !AppNetworkErrorCategory.isCancellation(error) else { return }
+            if isUnauthorizedError(error) {
+                markSignInRequired()
+            } else {
+                let category = AppNetworkErrorCategory.classify(
+                    error,
+                    isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                )
+                guard category.shouldPresentToUser else { return }
+                loadErrorCategory = category
+                loadErrorMessage = category.presentation(context: .apiTokens).message
+            }
         }
     }
 
@@ -385,11 +435,16 @@ struct APIAndCLISettingsView: View {
                 newTokenName = ""
                 await loadTokens()
             } catch {
+                guard !AppNetworkErrorCategory.isCancellation(error) else { return }
                 if isUnauthorizedError(error) {
                     markSignInRequired()
                     createErrorMessage = String(localized: "Sign in to your account to create an API token.")
                 } else {
-                    createErrorMessage = String(localized: "Couldn’t create token. Please try again.")
+                    let category = AppNetworkErrorCategory.classify(
+                        error,
+                        isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                    )
+                    createErrorMessage = category.presentation(context: .apiTokens).message
                 }
             }
         }
@@ -402,14 +457,19 @@ struct APIAndCLISettingsView: View {
                 tokens.removeAll { $0.id == token.id }
                 if newlyCreatedToken?.id == token.id { newlyCreatedToken = nil }
             } catch {
+                guard !AppNetworkErrorCategory.isCancellation(error) else { return }
                 if isUnauthorizedError(error) {
                     markSignInRequired(); alertRequiresSignIn = true; failedRevokeToken = nil
                     alertTitle = String(localized: "Sign In Required")
                     alertMessage = String(localized: "Sign in again to revoke API tokens.")
                 } else {
+                    let category = AppNetworkErrorCategory.classify(
+                        error,
+                        isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                    )
                     alertRequiresSignIn = false; failedRevokeToken = token
                     alertTitle = String(localized: "Revoke Failed")
-                    alertMessage = String(localized: "Couldn’t revoke \"\(token.name)\". Check your connection and try again.")
+                    alertMessage = category.presentation(context: .apiTokens).message
                 }
             }
         }

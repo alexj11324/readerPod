@@ -2,21 +2,28 @@ import Foundation
 
 /// The same private first-party session used by the protected native client.
 public enum ReaderPodURLSessions {
-    public static let api = ephemeralWithoutRedirects()
+    /// First-party API session with explicit bounded request (15s) and resource (30s) timeouts
+    /// so interactive calls never inherit Apple's 60s / 7-day defaults.
+    public static let api = ephemeralWithoutRedirects(requestTimeout: 15, resourceTimeout: 30)
 
     /// Unauthenticated publisher requests must not inherit app/browser credentials.
-    public static let publisherIcons = ephemeralWithoutRedirects(timeout: 5)
+    public static let publisherIcons = ephemeralWithoutRedirects(requestTimeout: 5, resourceTimeout: 5)
 
-    private static func ephemeralWithoutRedirects(timeout: TimeInterval? = nil) -> URLSession {
+    private static func ephemeralWithoutRedirects(
+        requestTimeout: TimeInterval? = nil,
+        resourceTimeout: TimeInterval? = nil
+    ) -> URLSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.urlCredentialStorage = nil
         configuration.httpCookieStorage = nil
         configuration.httpShouldSetCookies = false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        if let timeout {
-            configuration.timeoutIntervalForRequest = timeout
-            configuration.timeoutIntervalForResource = timeout
+        if let requestTimeout {
+            configuration.timeoutIntervalForRequest = requestTimeout
+        }
+        if let resourceTimeout {
+            configuration.timeoutIntervalForResource = resourceTimeout
         }
         return URLSession(configuration: configuration, delegate: RejectRedirects(), delegateQueue: nil)
     }

@@ -199,13 +199,34 @@ public enum RSSFeedFetcherError: Error, LocalizedError, Sendable {
 
 public final class RSSFeedFetcher: Sendable {
     public static let shared = RSSFeedFetcher()
+
+    /// Bounded local fallback fetcher (`maxRetries: 0`, 8s timeout) used when Edge canonical fetch
+    /// falls back to direct publisher XML parsing so slow feeds never trigger 3x retry hangs.
+    internal static let fastFallback = RSSFeedFetcher(
+        transport: ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 8,
+                maxRetries: 0,
+                baseBackoffSeconds: 0,
+                maxBackoffSeconds: 0,
+                jitterFactor: 0
+            )
+        ),
+        defaultTimeout: 8
+    )
+
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "RSSFeedFetcher")
     private static let userAgent = "ReaderPod/1.0 (+https://getreaderpod.app)"
 
     private let transport: any HTTPTransport
+    private let defaultTimeout: TimeInterval
 
-    public init(transport: any HTTPTransport = ResilientHTTPClient.shared) {
+    public init(
+        transport: any HTTPTransport = ResilientHTTPClient.shared,
+        defaultTimeout: TimeInterval = 15
+    ) {
         self.transport = transport
+        self.defaultTimeout = defaultTimeout
     }
 
     public func fetchFeed(
@@ -227,7 +248,7 @@ public final class RSSFeedFetcher: Sendable {
 
     internal func fetchFeedDirectly(from urlString: String, maxEntries: Int = 15) async throws -> ParsedRSSFeed {
         let url = try validatedHTTPURL(from: urlString)
-        let (data, finalURL) = try await fetchFeedData(from: url, timeout: 15)
+        let (data, finalURL) = try await fetchFeedData(from: url, timeout: defaultTimeout)
         return try parse(data: data, baseURL: finalURL, maxEntries: maxEntries)
     }
 
@@ -273,7 +294,7 @@ public final class RSSFeedFetcher: Sendable {
         var resolvedPageURL: URL = url
 
         do {
-            let (data, finalURL) = try await fetchFeedData(from: url, timeout: 15)
+            let (data, finalURL) = try await fetchFeedData(from: url, timeout: defaultTimeout)
             resolvedPageURL = finalURL
             if Self.looksLikeXMLFeed(data),
                let parsed = try? parse(data: data, baseURL: finalURL, maxEntries: maxEntries),
@@ -314,7 +335,7 @@ public final class RSSFeedFetcher: Sendable {
         var effectivePageURL = pageURL
 
         if html == nil {
-            var request = URLRequest(url: pageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var request = URLRequest(url: pageURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: min(12, defaultTimeout))
             request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
             request.setValue(
                 "text/html, application/xhtml+xml, application/rss+xml, application/atom+xml, application/xml;q=0.9, */*;q=0.8",
@@ -406,7 +427,8 @@ public final class RSSFeedFetcher: Sendable {
     }
 
     private func fetchFeedData(from url: URL, timeout: TimeInterval) async throws -> (Data, URL) {
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        let effectiveTimeout = min(timeout, defaultTimeout)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: effectiveTimeout)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue(
             "application/atom+xml, application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",

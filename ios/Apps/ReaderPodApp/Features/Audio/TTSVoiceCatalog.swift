@@ -831,6 +831,7 @@ public final class RemoteVoiceCatalog {
 
     public private(set) var loadingLanguages: Set<String> = []
     public private(set) var failedLanguages: Set<String> = []
+    public private(set) var failedCategoriesByLanguage: [String: AppNetworkErrorCategory] = [:]
     private var voicesByLanguage: [String: [TTSVoiceOption]] = [:]
     private var defaultStandardIDs: [String: String] = [:]
     private var allFetchedByID: [String: TTSVoiceOption] = [:]
@@ -908,13 +909,33 @@ public final class RemoteVoiceCatalog {
         request.timeoutInterval = 12
         do {
             let (data, response) = try await LiveServicesManager.dataForProductRead(request, purpose: .voices)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            guard !Task.isCancelled else { return }
+            guard let http = response as? HTTPURLResponse else {
                 failedLanguages.insert(normalized)
+                failedCategoriesByLanguage[normalized] = .serverUnavailable(statusCode: nil)
+                return
+            }
+            guard (200...299).contains(http.statusCode) else {
+                failedLanguages.insert(normalized)
+                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+                failedCategoriesByLanguage[normalized] = AppNetworkErrorCategory.classify(
+                    ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body),
+                    isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                )
                 return
             }
             try acceptCatalog(data, forLanguageCode: normalized)
         } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return
+            }
+            let category = AppNetworkErrorCategory.classify(
+                error,
+                isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+            )
+            guard category.shouldPresentToUser else { return }
             failedLanguages.insert(normalized)
+            failedCategoriesByLanguage[normalized] = category
         }
     }
 
@@ -927,10 +948,12 @@ public final class RemoteVoiceCatalog {
             voicesByLanguage[language] = incoming
             defaultStandardIDs[language] = envelope.default_voice_id
             failedLanguages.remove(language)
+            failedCategoriesByLanguage.removeValue(forKey: language)
         } else {
             let standard = voices(forLanguageCode: language, provider: .edgeTTS)
             voicesByLanguage[language] = incoming.filter { $0.provider != .edgeTTS } + standard
             failedLanguages.insert(language)
+            failedCategoriesByLanguage[language] = .serverUnavailable(statusCode: 503)
         }
         for voice in voicesByLanguage[language] ?? [] {
             allFetchedByID[voice.id] = voice
@@ -1066,15 +1089,21 @@ public struct VoicePickerSheet: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
+                        let failurePresentation = remoteCatalog.failedCategoriesByLanguage[normalizedActiveLanguageCode]?
+                            .presentation(context: .voices)
                         ContentUnavailableView {
                             Label(
-                                didFailLoadingVoices ? String(localized: "Couldn't Load Voices") : String(localized: "No Voices Available"),
-                                systemImage: didFailLoadingVoices ? "wifi.exclamationmark" : "waveform.slash"
+                                didFailLoadingVoices
+                                    ? (failurePresentation?.title ?? String(localized: "Couldn't Load Voices"))
+                                    : String(localized: "No Voices Available"),
+                                systemImage: didFailLoadingVoices
+                                    ? (failurePresentation?.systemImage ?? "exclamationmark.icloud")
+                                    : "waveform.slash"
                             )
                         } description: {
                             Text(
                                 didFailLoadingVoices
-                                    ? String(localized: "Check your internet connection and try loading voices again.")
+                                    ? (failurePresentation?.message ?? String(localized: "Voice catalog is temporarily unavailable. Please try again shortly."))
                                     : String(localized: "No voices are available for this language right now.")
                             )
                         } actions: {

@@ -372,7 +372,10 @@ public struct StarterPackDetailSheet: View {
         if result.isPartialFailure {
             return String(localized: "Followed \(result.succeededCount) of \(result.attemptedCount) sources. \(result.failedCount) couldn't be added.")
         }
-        return String(localized: "Couldn't follow \(result.failedCount) sources. Check your connection and try again.")
+        if result.primaryFailureCategory == .offline || store.isOfflineMode {
+            return String(localized: "You're offline. Connect to the internet to follow these sources.")
+        }
+        return String(localized: "Couldn't follow \(result.failedCount) sources right now. Tap to try again.")
     }
 
     private var sourcesSection: some View {

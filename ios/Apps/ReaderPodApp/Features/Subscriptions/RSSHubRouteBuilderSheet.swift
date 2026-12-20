@@ -583,21 +583,25 @@ struct FeedDirectoryListSection: View {
 
 // MARK: - Honest 2-State Offline Directory Views (State A Disk Cache Notice & State B Cold Start Unavailable)
 
-/// Subtle, restrained offline notice shown above last-refreshed real directory results (State A).
+/// Subtle, restrained stale-cache notice shown above last-refreshed real directory results (State A).
+/// Shows `wifi.slash` + "Offline · Showing saved sources" ONLY when `category == .offline`;
+/// uses honest server/timeout/auth icons and copy for all other failure categories.
 struct FeedDirectoryOfflineCacheNotice: View {
+    let category: AppNetworkErrorCategory
     let accessibilityPrefix: String
     let onRetry: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let presentation = category.presentation(context: .directory)
         HStack(spacing: DesignTokens.Spacing.xs) {
-            Image(systemName: "wifi.slash")
+            Image(systemName: presentation.systemImage)
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .accessibilityHidden(true)
 
-            Text("Offline · Showing saved sources")
+            Text(presentation.cachedNotice)
                 .font(DesignTokens.Typography.caption)
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -621,24 +625,21 @@ struct FeedDirectoryOfflineCacheNotice: View {
     }
 }
 
-/// Clean, Apple-native `ContentUnavailableView` for cold-start offline with no prior disk cache (State B).
+/// Clean, Apple-native `ContentUnavailableView` for cold-start failure with no prior disk cache (State B).
 struct FeedDirectoryColdStartUnavailableView: View {
-    let error: FeedDirectoryLoadError
+    let category: AppNetworkErrorCategory
     let accessibilityPrefix: String
     let onRetry: () -> Void
 
     var body: some View {
+        let presentation = category.presentation(context: .directory)
         ContentUnavailableView {
             Label(
-                error == .offline ? "You're Offline" : "Couldn't Load Sources",
-                systemImage: error == .offline ? "wifi.slash" : "exclamationmark.icloud"
+                presentation.title,
+                systemImage: presentation.systemImage
             )
         } description: {
-            Text(
-                error == .offline
-                    ? "Connect to the internet to browse and follow feeds, writers, and podcasts."
-                    : "We couldn't load the live source directory right now. Check your connection and try again."
-            )
+            Text(presentation.message)
         } actions: {
             Button(action: onRetry) {
                 Text("Try Again")
@@ -706,12 +707,13 @@ struct FeedsEmptyPopularSection: View {
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
 
-            if directory.isShowingOfflineCache && !popularItems.isEmpty {
-                FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "feeds.empty") {
+            if let staleCategory = directory.staleNoticeCategory, staleCategory.shouldPresentToUser, !popularItems.isEmpty {
+                FeedDirectoryOfflineCacheNotice(category: staleCategory, accessibilityPrefix: "feeds.empty") {
                     Task {
                         await directory.loadDirectoryIfNeeded(
                             languages: preferences.activeFeedDiscoveryFilterCodes,
-                            forceRefresh: true
+                            forceRefresh: true,
+                            isDeviceOffline: store.isOfflineMode
                         )
                     }
                 }
@@ -726,15 +728,16 @@ struct FeedsEmptyPopularSection: View {
                 }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
                 .padding(.vertical, DesignTokens.Spacing.md)
-            } else if directory.isColdStartUnavailable, let loadError = directory.lastLoadError {
+            } else if directory.isColdStartUnavailable, let errorCategory = directory.lastErrorCategory, errorCategory.shouldPresentToUser {
                 FeedDirectoryColdStartUnavailableView(
-                    error: loadError,
+                    category: errorCategory,
                     accessibilityPrefix: "feeds.empty"
                 ) {
                     Task {
                         await directory.loadDirectoryIfNeeded(
                             languages: preferences.activeFeedDiscoveryFilterCodes,
-                            forceRefresh: true
+                            forceRefresh: true,
+                            isDeviceOffline: store.isOfflineMode
                         )
                     }
                 }

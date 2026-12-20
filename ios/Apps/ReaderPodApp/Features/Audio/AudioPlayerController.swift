@@ -845,11 +845,27 @@ public final class AudioPlayerController: NSObject {
                         "error_category": category
                     ])
                     if self.previewState == .loading(voice.id) || self.previewState == .playing(voice.id) {
-                        self.previewState = .failed(
-                            voice.id,
-                            (error as? EdgeQuotaError).map(AudioPlaybackFailure.admission)
-                                ?? .retryable(String(localized: "Unable to load preview for \(voice.displayName). Check your connection and try again."))
-                        )
+                        let resolvedFailure: AudioPlaybackFailure
+                        if let quotaError = error as? EdgeQuotaError {
+                            resolvedFailure = .admission(quotaError)
+                        } else {
+                            let errCategory = AppNetworkErrorCategory.classify(
+                                error,
+                                isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                            )
+                            let previewMessage: String = switch errCategory {
+                            case .offline:
+                                String(localized: "You're offline. Connect to the internet to preview \(voice.displayName).")
+                            case .timedOut:
+                                String(localized: "Preview for \(voice.displayName) timed out. Tap to try again.")
+                            case .unauthorized:
+                                String(localized: "Your session expired. Sign in again to preview voices.")
+                            default:
+                                String(localized: "Unable to load preview for \(voice.displayName) right now. Please try again.")
+                            }
+                            resolvedFailure = .retryable(previewMessage)
+                        }
+                        self.previewState = .failed(voice.id, resolvedFailure)
                     }
                 }
             )
@@ -1606,6 +1622,7 @@ public final class AudioPlayerController: NSObject {
             case .tierRequired: return "tier_required"
             case .quotaExceeded: return "quota_exceeded"
             case .rateLimited: return "rate_limited"
+            case .membershipUnavailable: return "membership_unavailable"
             }
         }
         if let mp3Error = error as? StreamingMP3Error {
@@ -1861,6 +1878,10 @@ public final class AudioPlayerController: NSObject {
             onError: { [weak self] error in
                 guard let self, self.isPlaying, self.currentBlockIndex == blockIdx else { return }
                 let quotaError = error as? EdgeQuotaError
+                let errorCategory = AppNetworkErrorCategory.classify(
+                    error,
+                    isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                )
                 let category = Self.cloudTTSFailureCategory(error)
                 Self.logger.warning(
                     "Streaming Cloud TTS failed (attempt \(attempt)) for voice \(voice.id, privacy: .public): \(category, privacy: .public)"
@@ -1872,9 +1893,15 @@ public final class AudioPlayerController: NSObject {
                     "char_count": text.count,
                     "error_category": category
                 ])
-                // At most 1 bounded same-voice retry on transient failure; NEVER silently degrade
-                // to a different voice or Apple local AVSpeechSynthesizer.
-                if quotaError == nil, attempt < 2 {
+                // At most 1 bounded same-voice retry on transient failure; NEVER blind-retry
+                // structured quota/membership refusals (402/429/503 MEMBERSHIP_UNAVAILABLE),
+                // genuine offline errors, auth refusals, or cancellations, and NEVER silently
+                // degrade to a different voice or Apple local AVSpeechSynthesizer.
+                let shouldSkipRetry = quotaError != nil
+                    || errorCategory == .offline
+                    || errorCategory == .unauthorized
+                    || errorCategory == .cancelled
+                if !shouldSkipRetry, attempt < 2 {
                     self.activeSynthTask?.cancel()
                     self.activeSynthTask = Task { @MainActor [weak self] in
                         try? await Task.sleep(for: .milliseconds(400))
@@ -1890,10 +1917,21 @@ public final class AudioPlayerController: NSObject {
                     }
                     return
                 }
-                self.finishCloudTTSFailure(
-                    quotaError.map(AudioPlaybackFailure.admission)
-                        ?? .retryable(String(localized: "Couldn't load \(voice.displayName). Check your connection and tap to retry."))
-                )
+                if let quotaError {
+                    self.finishCloudTTSFailure(.admission(quotaError))
+                    return
+                }
+                let honestMessage: String = switch errorCategory {
+                case .offline:
+                    String(localized: "You're offline. Connect to the internet to play \(voice.displayName).")
+                case .timedOut:
+                    String(localized: "\(voice.displayName) timed out while loading. Tap to retry.")
+                case .unauthorized:
+                    String(localized: "Your session expired. Sign in again to play audio.")
+                default:
+                    String(localized: "Couldn't load \(voice.displayName) right now. Tap to retry.")
+                }
+                self.finishCloudTTSFailure(.retryable(honestMessage))
             }
         )
     }

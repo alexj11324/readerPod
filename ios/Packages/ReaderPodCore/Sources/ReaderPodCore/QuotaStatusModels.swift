@@ -453,7 +453,8 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
     }
 }
 
-/// Calm, user-safe domain error mapping for Cloudflare Edge HTTP `402` and `429` responses.
+/// Calm, user-safe domain error mapping for Cloudflare Edge HTTP `402`, `429`,
+/// and `503 MEMBERSHIP_UNAVAILABLE` responses.
 /// Guarantees that raw error JSON, HTML, or internal diagnostics are never surfaced in UI copy.
 public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
     /// HTTP 402 indicating the requested capability requires ReaderPod Plus or Pro.
@@ -481,12 +482,18 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         serverMessage: String?
     )
 
+    /// HTTP 503 with `code == "MEMBERSHIP_UNAVAILABLE"` indicating the backend membership
+    /// verification service could not confirm entitlement status right now.
+    case membershipUnavailable(serverMessage: String?)
+
     public var errorCode: String {
         switch self {
         case .tierRequired(_, _, let code, _),
              .quotaExceeded(_, _, _, _, let code, _),
              .rateLimited(_, let code, _):
             return code
+        case .membershipUnavailable:
+            return "MEMBERSHIP_UNAVAILABLE"
         }
     }
 
@@ -496,14 +503,14 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             return requiredTier == .free ? .plus : requiredTier
         case .quotaExceeded(_, let recommended, _, _, _, _):
             return recommended
-        case .rateLimited:
+        case .rateLimited, .membershipUnavailable:
             return nil
         }
     }
 
     public var retryAfterSeconds: Int? {
         switch self {
-        case .tierRequired:
+        case .tierRequired, .membershipUnavailable:
             return nil
         case .quotaExceeded(_, _, _, let seconds, _, _):
             return seconds
@@ -516,7 +523,7 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         switch self {
         case .quotaExceeded(_, _, let resetAt, _, _, _):
             return resetAt
-        case .tierRequired, .rateLimited:
+        case .tierRequired, .rateLimited, .membershipUnavailable:
             return nil
         }
     }
@@ -536,6 +543,8 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             return String(localized: "Usage Limit Reached", bundle: .module, comment: "Alert title when quota allowance is reached")
         case .rateLimited:
             return String(localized: "Too Many Requests", bundle: .module, comment: "Alert title when requests are temporarily rate limited")
+        case .membershipUnavailable:
+            return String(localized: "Membership Verification Unavailable", bundle: .module, comment: "Alert title when membership verification service is temporarily unavailable")
         }
     }
 
@@ -662,6 +671,14 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 locale: bundleLocale,
                 comment: "Rate limit message without an explicit retry delay"
             )
+
+        case .membershipUnavailable:
+            return String(
+                localized: "We couldn't verify your membership status right now. Please try again in a moment.",
+                bundle: .module,
+                locale: bundleLocale,
+                comment: "Error message when membership verification service is temporarily unavailable"
+            )
         }
     }
 
@@ -679,13 +696,26 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
 
     // MARK: - Parsers
 
-    /// Maps HTTP `402` and `429` Edge responses to a calm `EdgeQuotaError`.
-    /// Returns `nil` for all other HTTP status codes. Never throws or crashes on malformed input.
+    /// Maps HTTP `402`, `429`, and `503 MEMBERSHIP_UNAVAILABLE` Edge responses to a calm `EdgeQuotaError`.
+    /// Returns `nil` for all other HTTP status codes (including ordinary non-membership 503s).
+    /// Never throws or crashes on malformed input.
     public static func parse(
         statusCode: Int,
         data: Data?,
         retryAfterHeader: String? = nil
     ) -> EdgeQuotaError? {
+        if statusCode == 503 {
+            guard let payload = decodePayloadSafely(from: data) else {
+                return nil
+            }
+            let normalizedCode = payload.normalizedCode
+            let normalizedReason = payload.reasonRaw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+            guard normalizedCode == "MEMBERSHIP_UNAVAILABLE" || normalizedReason == "MEMBERSHIP_UNAVAILABLE" else {
+                return nil
+            }
+            return .membershipUnavailable(serverMessage: sanitizeServerMessage(payload.messageRaw))
+        }
+
         guard statusCode == 402 || statusCode == 429 else {
             return nil
         }

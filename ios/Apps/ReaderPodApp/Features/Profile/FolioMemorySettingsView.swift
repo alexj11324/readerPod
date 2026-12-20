@@ -37,7 +37,10 @@ struct FolioMemorySettingsView: View {
     @State private var isDistilling: Bool = false
     @State private var didJustSave: Bool = false
     @State private var requiresSignIn: Bool = false
+    @State private var hasLoadedDocument: Bool = false
     @State private var loadErrorMessage: String?
+    @State private var loadErrorCategory: AppNetworkErrorCategory?
+    @State private var refreshNoticeCategory: AppNetworkErrorCategory?
 
     @State private var isPresentingAddSheet: Bool = false
     @State private var addTargetSectionHeading: String = FolioMemoryDocumentCodec.defaultSectionHeadings[0]
@@ -65,8 +68,12 @@ struct FolioMemorySettingsView: View {
         currentMarkdownForSave != savedMarkdown || autoInjectEnabled != savedAutoInjectEnabled
     }
 
+    private var isEditorAvailable: Bool {
+        !requiresSignIn && (hasLoadedDocument || hasUnsavedChanges || loadErrorMessage == nil)
+    }
+
     private var canSave: Bool {
-        !isLoading && !requiresSignIn && loadErrorMessage == nil && !isSaving && !isOverByteLimit && hasUnsavedChanges
+        !isLoading && isEditorAvailable && !isSaving && !isOverByteLimit && hasUnsavedChanges
     }
 
     private var formattedByteUsage: String {
@@ -89,7 +96,7 @@ struct FolioMemorySettingsView: View {
 
     var body: some View {
         List {
-            if isLoading && lastUpdatedAt == nil && !hasUnsavedChanges {
+            if isLoading && !hasLoadedDocument && lastUpdatedAt == nil && !hasUnsavedChanges {
                 Section {
                     HStack(spacing: DesignTokens.Spacing.sm) {
                         ProgressView().controlSize(.small)
@@ -99,7 +106,7 @@ struct FolioMemorySettingsView: View {
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
                 }
-            } else if requiresSignIn {
+            } else if requiresSignIn && !hasUnsavedChanges {
                 Section {
                     ContentUnavailableView {
                         Label("Sign In Required", systemImage: "person.crop.circle.badge.exclamationmark")
@@ -116,20 +123,53 @@ struct FolioMemorySettingsView: View {
                     }
                     .listRowBackground(Color.clear)
                 }
-            } else if let loadErrorMessage {
+            } else if let loadErrorMessage, !hasLoadedDocument && !hasUnsavedChanges {
+                let presentation = loadErrorCategory?.presentation(context: .folioMemory)
                 Section {
-                    VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    ContentUnavailableView {
+                        Label(
+                            presentation?.title ?? String(localized: "Couldn't Load Folio Memory"),
+                            systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
+                        )
+                    } description: {
                         Text(loadErrorMessage)
-                            .font(DesignTokens.Typography.subheadline)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        Button("Try Again") {
+                    } actions: {
+                        Button {
                             Task { await loadMemory() }
+                        } label: {
+                            primaryActionPill("Try Again")
                         }
-                        .font(DesignTokens.Typography.subheadlineSemibold)
+                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .listRowBackground(Color.clear)
                 }
             } else {
+                if let noticeCategory = refreshNoticeCategory, noticeCategory.shouldPresentToUser {
+                    let notice = noticeCategory.presentation(context: .folioMemory)
+                    Section {
+                        HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+                            Image(systemName: notice.systemImage)
+                                .font(DesignTokens.Typography.subheadline)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .accessibilityHidden(true)
+
+                            Text(notice.message)
+                                .font(DesignTokens.Typography.footnote)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+
+                            Spacer(minLength: DesignTokens.Spacing.xs)
+
+                            Button("Retry") {
+                                Task { await loadMemory() }
+                            }
+                            .font(DesignTokens.Typography.footnote.weight(.semibold))
+                            .frame(minHeight: 44)
+                        }
+                        .accessibilityIdentifier("settings.folioMemory.refreshNotice")
+                    }
+                }
+
                 personalizationToggleSection
                 modeSwitcherSection
 
@@ -155,7 +195,7 @@ struct FolioMemorySettingsView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                if !requiresSignIn && loadErrorMessage == nil {
+                if isEditorAvailable {
                     Button {
                         Task { await saveMemory() }
                     } label: {
@@ -582,6 +622,10 @@ struct FolioMemorySettingsView: View {
         )
         lastUpdatedAt = doc.updatedAt
         maxBytes = doc.maxBytes > 0 ? doc.maxBytes : FolioMemoryDocumentCodec.maxUTF8Bytes
+        hasLoadedDocument = true
+        loadErrorMessage = nil
+        loadErrorCategory = nil
+        refreshNoticeCategory = nil
     }
 
     private func applyProposalToDraft(_ proposal: FolioMemoryDistillResponseDTO) {
@@ -607,21 +651,44 @@ struct FolioMemorySettingsView: View {
         guard LiveServicesManager.currentUserID != nil else {
             requiresSignIn = true
             loadErrorMessage = nil
+            loadErrorCategory = nil
+            refreshNoticeCategory = nil
             return
         }
         isLoading = true
         requiresSignIn = false
-        loadErrorMessage = nil
+        if !hasLoadedDocument && !hasUnsavedChanges {
+            loadErrorMessage = nil
+            loadErrorCategory = nil
+        }
+        refreshNoticeCategory = nil
         defer { isLoading = false }
 
         do {
             let doc = try await IntegrationsService.shared.fetchFolioMemory()
+            guard !Task.isCancelled else { return }
             applyDocument(doc)
         } catch {
+            guard !Task.isCancelled, !AppNetworkErrorCategory.isCancellation(error) else { return }
             if isUnauthorized(error) {
-                requiresSignIn = true
+                if hasLoadedDocument || hasUnsavedChanges {
+                    refreshNoticeCategory = .unauthorized
+                } else {
+                    requiresSignIn = true
+                }
             } else {
-                loadErrorMessage = String(localized: "Couldn’t load Folio Memory. Check your connection and try again.")
+                let category = AppNetworkErrorCategory.classify(
+                    error,
+                    isDeviceOffline: store?.isOfflineMode ?? false
+                )
+                guard category.shouldPresentToUser else { return }
+                if hasLoadedDocument || hasUnsavedChanges {
+                    // Never wipe loaded editor content or hide the Save button on refresh failure.
+                    refreshNoticeCategory = category
+                } else {
+                    loadErrorCategory = category
+                    loadErrorMessage = category.presentation(context: .folioMemory).message
+                }
             }
         }
     }

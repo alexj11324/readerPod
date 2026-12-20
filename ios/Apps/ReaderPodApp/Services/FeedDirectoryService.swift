@@ -191,8 +191,13 @@ public final class FeedDirectoryService {
     public private(set) var isLoadingDirectory: Bool = false
     public private(set) var isLoadedFromEdge: Bool = false
     public private(set) var hasLoadedDiskCache: Bool = false
-    public private(set) var isShowingOfflineCache: Bool = false
-    public private(set) var lastLoadError: FeedDirectoryLoadError? = nil
+    public private(set) var staleNoticeCategory: AppNetworkErrorCategory? = nil
+    public private(set) var lastErrorCategory: AppNetworkErrorCategory? = nil
+
+    public var lastLoadError: FeedDirectoryLoadError? {
+        guard let lastErrorCategory, lastErrorCategory.shouldPresentToUser else { return nil }
+        return lastErrorCategory == .offline ? .offline : .unavailable
+    }
 
     private let customCacheFileURL: URL?
     private let configLoader: @Sendable () -> FeedDirectoryConfigDTO?
@@ -213,7 +218,7 @@ public final class FeedDirectoryService {
 
     /// True when the directory has no live or cached content and a live fetch failed (State B).
     public var isColdStartUnavailable: Bool {
-        !isLoadingDirectory && !hasAnyLoadedContent && !isLoadedFromEdge && lastLoadError != nil
+        !isLoadingDirectory && !hasAnyLoadedContent && !isLoadedFromEdge && (lastErrorCategory?.shouldPresentToUser == true)
     }
 
     internal init(
@@ -243,10 +248,12 @@ public final class FeedDirectoryService {
     /// `GET /v1/feeds/directory?langs=<active>` enforcing strict content-language isolation.
     public func loadDirectoryIfNeeded(
         languages: [String]? = nil,
-        forceRefresh: Bool = false
+        forceRefresh: Bool = false,
+        isDeviceOffline: Bool? = nil
     ) async {
         let langsKey = Self.canonicalLangsKey(for: languages)
         let targetCacheURL = resolvedCacheFileURL()
+        let deviceOffline = isDeviceOffline ?? ReaderPodAppStore.current?.isOfflineMode ?? false
 
         if !didAttemptInitialDiskLoad {
             didAttemptInitialDiskLoad = true
@@ -289,7 +296,12 @@ public final class FeedDirectoryService {
         }
 
         do {
-            let responseData = try await fetchDirectoryPayload(langsKey: langsKey, category: "all", limit: 200)
+            let responseData = try await fetchDirectoryPayload(
+                langsKey: langsKey,
+                category: "all",
+                limit: 200,
+                timeoutInterval: forceRefresh ? 10 : 12
+            )
             guard !Task.isCancelled, fetchGeneration == myGeneration else { return }
 
             let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: responseData)
@@ -297,8 +309,8 @@ public final class FeedDirectoryService {
             applySnapshot(decoded, fromEdge: true, refreshedAt: now)
             lastFetchedLangsKey = langsKey
             lastEdgeFetchAt = now
-            lastLoadError = nil
-            isShowingOfflineCache = false
+            lastErrorCategory = nil
+            staleNoticeCategory = nil
 
             let updatedEnvelope = Self.mergingSnapshot(
                 decoded,
@@ -316,16 +328,18 @@ public final class FeedDirectoryService {
             }
         } catch is CancellationError {
             return
+        } catch let urlError as URLError where urlError.code == .cancelled {
+            return
         } catch {
             guard !Task.isCancelled, fetchGeneration == myGeneration else { return }
-            let category = FeedRefreshErrorCategory.classify(error)
-            let loadErr: FeedDirectoryLoadError = (category == .offline) ? .offline : .unavailable
-            lastLoadError = loadErr
+            let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: deviceOffline)
+            guard category.shouldPresentToUser else { return }
+            lastErrorCategory = category
             if let envelope = cachedEnvelope {
                 applyMatchingCachedSnapshot(from: envelope, languages: languages, langsKey: langsKey)
             }
-            isShowingOfflineCache = hasAnyLoadedContent
-            Self.logger.debug("Edge /v1/feeds/directory fetch failed (\(String(describing: loadErr), privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            staleNoticeCategory = hasAnyLoadedContent ? category : nil
+            Self.logger.debug("Edge /v1/feeds/directory fetch failed (\(String(describing: category), privacy: .public)): \(error.localizedDescription, privacy: .public)")
         }
     }
 
@@ -378,6 +392,8 @@ public final class FeedDirectoryService {
                 }
             }
         } catch is CancellationError {
+            return
+        } catch let urlError as URLError where urlError.code == .cancelled {
             return
         } catch {
             Self.logger.debug("Edge podcasts refresh skipped: \(error.localizedDescription, privacy: .public)")
@@ -448,6 +464,8 @@ public final class FeedDirectoryService {
             }
             return try JSONDecoder().decode(FeedResolveResponseDTO.self, from: data)
         } catch is CancellationError {
+            return nil
+        } catch let urlError as URLError where urlError.code == .cancelled {
             return nil
         } catch {
             Self.logger.debug("Edge /v1/feeds/resolve fallback: \(error.localizedDescription, privacy: .public)")
@@ -777,7 +795,8 @@ public final class FeedDirectoryService {
     private func fetchDirectoryPayload(
         langsKey: String,
         category: String,
-        limit: Int
+        limit: Int,
+        timeoutInterval: TimeInterval = 12
     ) async throws -> Data {
         let queryItems = [
             URLQueryItem(name: "langs", value: langsKey),
@@ -793,12 +812,16 @@ public final class FeedDirectoryService {
             }
             comps.queryItems = queryItems
             guard let url = comps.url else { throw URLError(.badURL) }
-            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutInterval)
             request.httpMethod = "GET"
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, response) = try await customDataLoader(request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw URLError(.badServerResponse)
+            guard let http = response as? HTTPURLResponse else {
+                throw ResilientHTTPClientError.invalidHTTPResponse
+            }
+            guard http.statusCode == 200 else {
+                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+                throw ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body)
             }
             return data
         }
@@ -812,8 +835,12 @@ public final class FeedDirectoryService {
             request.httpMethod = "GET"
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             let (data, response) = try await LiveServicesManager.productHTTP.data(for: request)
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-                throw URLError(.badServerResponse)
+            guard let http = response as? HTTPURLResponse else {
+                throw ResilientHTTPClientError.invalidHTTPResponse
+            }
+            guard http.statusCode == 200 else {
+                let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+                throw ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body)
             }
             return data
         }
@@ -829,7 +856,7 @@ public final class FeedDirectoryService {
         comps.queryItems = queryItems
         guard let url = comps.url else { throw URLError(.badURL) }
 
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutInterval)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
@@ -838,8 +865,12 @@ public final class FeedDirectoryService {
             purpose: .feed,
             expectedLease: lease
         )
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
-            throw URLError(.badServerResponse)
+        guard let http = response as? HTTPURLResponse else {
+            throw ResilientHTTPClientError.invalidHTTPResponse
+        }
+        guard http.statusCode == 200 else {
+            let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
+            throw ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body)
         }
         return data
     }

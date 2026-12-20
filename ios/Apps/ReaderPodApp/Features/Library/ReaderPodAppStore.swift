@@ -259,6 +259,7 @@ public final class ReaderPodAppStore {
     public var discoverRankingEngine: String? = nil
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
+    public var discoverErrorCategory: AppNetworkErrorCategory? = nil
     public var personalizationEnabled: Bool = true {
         didSet {
             guard !isHydratingPersistedState else { return }
@@ -360,7 +361,9 @@ public final class ReaderPodAppStore {
     private let apiBaseURL: URL?
     private let authTokenProvider: (any AuthTokenProvider)?
     private let apiClient: ReaderPodAPIClient?
+    private let interactiveAPIClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
+    @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
     internal let spotlightIndexService: CoreSpotlightIndexService
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
@@ -400,15 +403,24 @@ public final class ReaderPodAppStore {
             )
         }
         if let apiBaseURL {
+            let resolvedTokenProvider = authTokenProvider ?? StaticAuthTokenProvider(token: nil)
             let client = ReaderPodAPIClient(
                 baseURL: apiBaseURL,
-                tokenProvider: authTokenProvider ?? StaticAuthTokenProvider(token: nil),
+                tokenProvider: resolvedTokenProvider,
+                requireAuthToken: true
+            )
+            let interactiveClient = ReaderPodAPIClient(
+                baseURL: apiBaseURL,
+                tokenProvider: resolvedTokenProvider,
+                transport: ResilientHTTPClient.interactive,
                 requireAuthToken: true
             )
             self.apiClient = client
+            self.interactiveAPIClient = interactiveClient
             self.syncEngine = resolvedDatabase.map { OfflineImportSyncEngine(database: $0, apiClient: client) }
         } else {
             self.apiClient = nil
+            self.interactiveAPIClient = nil
             self.syncEngine = nil
         }
         self.previewOnboarding = overrideOnboardingCompleted
@@ -464,6 +476,9 @@ public final class ReaderPodAppStore {
             }
             Task { [weak self] in
                 await self?.refreshFromCloud()
+            }
+            Task { [weak self] in
+                await self?.fetchDiscoverFromCloud()
             }
         }
     }
@@ -578,6 +593,9 @@ public final class ReaderPodAppStore {
         )
         Task { [weak self] in
             await self?.refreshFromCloud()
+        }
+        Task { [weak self] in
+            await self?.fetchDiscoverFromCloud()
         }
     }
 
@@ -964,50 +982,70 @@ public final class ReaderPodAppStore {
     private var libraryRefreshCount = 0
     var isLoadingEmptyLibrary: Bool { libraryRefreshCount > 0 && items.isEmpty }
 
+    private nonisolated static func fetchRemoteLibraryPages(
+        using client: ReaderPodAPIClient,
+        isAdmitted: @escaping @Sendable () async -> Bool
+    ) async throws -> [LibraryItemDTO] {
+        var remoteDTOs: [LibraryItemDTO] = []
+        var seenDTOIDs = Set<String>()
+        var seenCursors = Set<String>()
+        var nextCursor: String?
+        var pageCount = 0
+
+        while pageCount < Self.cloudRefreshMaxPages, remoteDTOs.count < Self.cloudRefreshMaxItems {
+            try Task.checkCancellation()
+            let page: LibraryItemListResponseDTO
+            do {
+                page = try await client.listLibraryItems(
+                    query: LibraryItemsQuery(cursor: nextCursor)
+                )
+                guard await isAdmitted() else { throw CancellationError() }
+            } catch {
+                if pageCount == 0 {
+                    throw error
+                }
+                break
+            }
+            pageCount += 1
+            for dto in page.items {
+                guard remoteDTOs.count < Self.cloudRefreshMaxItems else { break }
+                if seenDTOIDs.insert(dto.id).inserted {
+                    remoteDTOs.append(dto)
+                }
+            }
+            guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !cursor.isEmpty,
+                  seenCursors.insert(cursor).inserted else {
+                break
+            }
+            nextCursor = cursor
+        }
+        return remoteDTOs
+    }
+
     public func refreshFromCloud() async {
         guard let fileOwnerLease = try? await LiveServicesManager.requireProductAdmission() else { return }
         libraryRefreshCount += 1
         defer { libraryRefreshCount -= 1 }
         reconcilePrivateDocuments(with: fileOwnerLease)
-        await fetchDiscoverFromCloud()
-        guard let apiClient, LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
+        guard let listClient = interactiveAPIClient ?? apiClient,
+              let contentClient = apiClient,
+              LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
+
+        // Run library metadata pagination and private document rows concurrently with interactive
+        // timeouts; NEVER wait on Discover, eager article body downloads, or queue healing inside
+        // pull-to-refresh so the Queue spinner completes in < 1–2 seconds.
+        async let privateRowsTask: Void = refreshPrivateDocumentRows(lease: fileOwnerLease)
+        async let remotePagesTask: [LibraryItemDTO] = Self.fetchRemoteLibraryPages(
+            using: listClient,
+            isAdmitted: { await MainActor.run { LiveServicesManager.hasProductAdmission(fileOwnerLease) } }
+        )
+
         do {
-            var remoteDTOs: [LibraryItemDTO] = []
-            var seenDTOIDs = Set<String>()
-            var seenCursors = Set<String>()
-            var nextCursor: String?
-            var pageCount = 0
+            let remoteDTOs = try await remotePagesTask
+            await privateRowsTask
+            guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
 
-            while pageCount < Self.cloudRefreshMaxPages, remoteDTOs.count < Self.cloudRefreshMaxItems {
-                guard !Task.isCancelled else { return }
-                let page: LibraryItemListResponseDTO
-                do {
-                    page = try await apiClient.listLibraryItems(
-                        query: LibraryItemsQuery(cursor: nextCursor)
-                    )
-                    guard LiveServicesManager.hasProductAdmission(fileOwnerLease) else { return }
-                } catch {
-                    if pageCount == 0 {
-                        throw error
-                    }
-                    break
-                }
-                pageCount += 1
-                for dto in page.items {
-                    guard remoteDTOs.count < Self.cloudRefreshMaxItems else { break }
-                    if seenDTOIDs.insert(dto.id).inserted {
-                        remoteDTOs.append(dto)
-                    }
-                }
-                guard let cursor = page.nextCursor?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !cursor.isEmpty,
-                      seenCursors.insert(cursor).inserted else {
-                    break
-                }
-                nextCursor = cursor
-            }
-
-            let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
             var existingByID: [String: LibraryItemViewModel] = [:]
             var existingByURL: [String: LibraryItemViewModel] = [:]
             existingByID.reserveCapacity(items.count)
@@ -1019,8 +1057,7 @@ public final class ReaderPodAppStore {
 
             var hydrated: [LibraryItemViewModel] = []
             hydrated.reserveCapacity(remoteDTOs.count)
-            var eagerContentFetchCount = 0
-            var fetchedWebEditions: [String: ArticleContentPayload] = [:]
+            var dtosNeedingBackgroundContent: [LibraryItemDTO] = []
             for dto in remoteDTOs {
                 guard !Task.isCancelled else { return }
                 // Owned file records use their independently authenticated typed pages.
@@ -1038,38 +1075,16 @@ public final class ReaderPodAppStore {
                     let hasSubstantialBody = existing.bodyCompleteness == .full || existing.blocks.count >= 3
                     return !isPlaceholder && hasSubstantialBody && existing.contentVersion >= dto.article.contentVersion
                 }()
-                var blocks: [ContentBlock] = []
+                let blocks: [ContentBlock]
                 if existingHasHydratedBlocks, let existing {
                     blocks = existing.blocks
-                } else if eagerContentFetchCount < Self.cloudRefreshMaxEagerContentFetches {
-                    eagerContentFetchCount += 1
-                    if let content = try? await apiClient.getArticleContent(itemID: dto.id, preferMarkdown: preferMarkdown) {
-                        guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
-                        if dto.article.sourceType != .web
-                            || (content.articleID == dto.articleID && content.contentVersion == dto.article.contentVersion) {
-                            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
-                                payload: content,
-                                preferMarkdown: preferMarkdown
-                            )
-                            blocks = projected.blocks
-                            if dto.article.sourceType == .web {
-                                if LibraryItemViewModel.hasReadableWebBody(blocks) {
-                                    fetchedWebEditions[dto.id] = content
-                                } else {
-                                    blocks = []
-                                }
-                            } else {
-                                persistArticleDocumentIfMarkdown(content)
-                            }
-                        }
+                } else {
+                    if dtosNeedingBackgroundContent.count < Self.cloudRefreshMaxEagerContentFetches {
+                        dtosNeedingBackgroundContent.append(dto)
                     }
-                } else if let existing, dto.article.sourceType != .web {
-                    blocks = existing.blocks
+                    blocks = (dto.article.sourceType != .web ? existing?.blocks : nil) ?? []
                 }
-                var vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
-                if fetchedWebEditions[dto.id] != nil {
-                    vm.bodyCompleteness = [.publicFull, .authorizedFull].contains(dto.article.accessState) ? .full : .partial
-                }
+                let vm = makeViewModel(from: dto, blocks: blocks, fallbackSummary: existing?.summary)
                 hydrated.append(vm)
             }
             guard LiveServicesManager.hasProductAdmission(fileOwnerLease), !Task.isCancelled else { return }
@@ -1100,15 +1115,8 @@ public final class ReaderPodAppStore {
                             || (existing.blocks.count > remote.blocks.count && existing.blocks.count > 3)
 
                         var updated = remote
-                        let fetchedEdition = existing.id == remote.id && existing.articleID == remote.articleID
-                            && existing.accessState == remote.accessState && existing.contentVersion > remote.contentVersion
-                            ? nil : fetchedWebEditions[remote.id]
                         if remote.sourceType == .web {
-                            // Do not prefer old prose just because a corrected edition is shorter.
-                            // An unavailable or skipped response must not acknowledge its version.
-                            if fetchedEdition == nil {
-                                updated.keepPreviousWebBody(existing)
-                            }
+                            updated.keepPreviousWebBody(existing)
                         } else if keepLocalContent {
                             updated.title = existing.title
                             updated.authors = existing.authors
@@ -1163,13 +1171,6 @@ public final class ReaderPodAppStore {
                         }
                         updated.queueOrder = existing.queueOrder
                         updated.savedAt = max(updated.savedAt, existing.savedAt)
-                        if let edition = fetchedEdition {
-                            do {
-                                try persistSyncedWebEdition(updated, edition: edition)
-                            } catch {
-                                updated.keepPreviousWebBody(existing)
-                            }
-                        }
                         if remote.sourceType == .web, updated.blocks.isEmpty, existing.articleID == remote.articleID,
                            existing.id != remote.id || existing.accessState != remote.accessState
                             || existing.savedVia != remote.savedVia {
@@ -1177,8 +1178,6 @@ public final class ReaderPodAppStore {
                             do {
                                 try libraryStore?.database.saveLibraryEdition(updated.toLocalRecord, blocks: [], document: nil)
                             } catch {
-                                // Keep the installed identity for the next retry. Do not show the
-                                // previous body's text after discovering it is no longer usable.
                                 failedWebInvalidations.insert(existing.id)
                                 var unresolved = existing
                                 unresolved.blocks = []
@@ -1189,23 +1188,15 @@ public final class ReaderPodAppStore {
                         merged[idx] = updated
                         if shouldPushLocalTags, Self.isCloudLibraryItemID(updated.id) {
                             let itemID = updated.id
-                            Task { [apiClient] in
-                                _ = try? await apiClient.updateLibraryItem(
+                            Task { [contentClient] in
+                                _ = try? await contentClient.updateLibraryItem(
                                     itemID: itemID,
                                     patch: UpdateLibraryItemPatch(tags: mergedTags)
                                 )
                             }
                         }
                     } else {
-                        var added = remote
-                        if let edition = fetchedWebEditions[remote.id] {
-                            do {
-                                try persistSyncedWebEdition(added, edition: edition)
-                            } catch {
-                                added.keepPreviousWebBody(nil)
-                            }
-                        }
-                        merged.append(added)
+                        merged.append(remote)
                     }
                 }
                 items = merged
@@ -1214,10 +1205,125 @@ public final class ReaderPodAppStore {
                     persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
                 }
             }
-            await refreshPrivateDocumentRows(lease: fileOwnerLease)
-            await healIncompleteQueueItems()
+
+            // Launch eager body hydration and queue healing strictly off the blocking `.refreshable` path.
+            scheduleBackgroundQueueHydration(
+                dtos: dtosNeedingBackgroundContent,
+                apiClient: contentClient,
+                lease: fileOwnerLease
+            )
         } catch {
-            // Stay gracefully on local cache when offline or unauthenticated
+            await privateRowsTask
+            // Stay gracefully on local cache when offline, cancelled, or unauthenticated
+        }
+    }
+
+    private func scheduleBackgroundQueueHydration(
+        dtos: [LibraryItemDTO],
+        apiClient: ReaderPodAPIClient,
+        lease: LiveServicesManager.ProductReadLease
+    ) {
+        backgroundQueueHydrationTask?.cancel()
+        let preferMarkdown = LiveServicesManager.isFeatureEnabled(.markdownFirstReader)
+        backgroundQueueHydrationTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            if !dtos.isEmpty {
+                let maxConcurrency = 4
+                await withTaskGroup(of: (LibraryItemDTO, ArticleContentPayload?).self) { group in
+                    var nextIndex = 0
+                    while nextIndex < min(maxConcurrency, dtos.count), !Task.isCancelled {
+                        let dto = dtos[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            let content = try? await apiClient.getArticleContent(
+                                itemID: dto.id,
+                                preferMarkdown: preferMarkdown
+                            )
+                            return (dto, content)
+                        }
+                    }
+
+                    for await (dto, content) in group {
+                        guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else {
+                            group.cancelAll()
+                            return
+                        }
+                        if let content {
+                            self.applyBackgroundHydratedContent(
+                                content,
+                                for: dto,
+                                preferMarkdown: preferMarkdown
+                            )
+                        }
+                        if nextIndex < dtos.count, !Task.isCancelled {
+                            let nextDTO = dtos[nextIndex]
+                            nextIndex += 1
+                            group.addTask {
+                                let nextContent = try? await apiClient.getArticleContent(
+                                    itemID: nextDTO.id,
+                                    preferMarkdown: preferMarkdown
+                                )
+                                return (nextDTO, nextContent)
+                            }
+                        }
+                    }
+                }
+            }
+            guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }
+            await self.healIncompleteQueueItems()
+        }
+    }
+
+    private func applyBackgroundHydratedContent(
+        _ content: ArticleContentPayload,
+        for dto: LibraryItemDTO,
+        preferMarkdown: Bool
+    ) {
+        guard let idx = items.firstIndex(where: { $0.id == dto.id }) else { return }
+        if dto.article.sourceType == .web {
+            guard content.articleID == dto.articleID,
+                  content.contentVersion == dto.article.contentVersion else {
+                return
+            }
+            let existing = items[idx]
+            if existing.articleID == dto.articleID
+                && existing.accessState == dto.article.accessState
+                && existing.contentVersion > dto.article.contentVersion {
+                return
+            }
+            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                payload: content,
+                preferMarkdown: preferMarkdown
+            )
+            guard LibraryItemViewModel.hasReadableWebBody(projected.blocks) else { return }
+            var updated = existing
+            updated.blocks = projected.blocks
+            updated.contentVersion = dto.article.contentVersion
+            updated.bodyCompleteness = [.publicFull, .authorizedFull].contains(dto.article.accessState) ? .full : .partial
+            do {
+                try persistSyncedWebEdition(updated, edition: content)
+                items[idx] = updated
+            } catch {
+                // Keep previous body intact on persistence failure
+            }
+        } else {
+            let projected = ArticleDocumentProjectionCache.shared.projectAndCache(
+                payload: content,
+                preferMarkdown: preferMarkdown
+            )
+            guard !projected.blocks.isEmpty else { return }
+            persistArticleDocumentIfMarkdown(content)
+            var updated = items[idx]
+            if updated.blocks.count < projected.blocks.count {
+                updated.blocks = projected.blocks
+                updated.contentVersion = max(updated.contentVersion, dto.article.contentVersion)
+                if updated.blocks.filter({ $0.blockType != "image" }).count >= 5 {
+                    updated.accessState = .publicFull
+                    updated.fallbackReason = nil
+                }
+                items[idx] = updated
+                persist(updated, includeContent: true)
+            }
         }
     }
 
@@ -1246,22 +1352,29 @@ public final class ReaderPodAppStore {
 
         isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
         discoverErrorMessage = nil
+        discoverErrorCategory = nil
         defer { isLoadingDiscover = false }
 
         let topics = preferredDiscoverTopics()
-        if let liveResponse = await LiveDiscoverService.shared.fetchFeed(
+        let result = await LiveDiscoverService.shared.fetchFeedResult(
             topics: topics,
-            forceRefresh: forceRefresh
-        ) {
-            applyLiveDiscoverResponse(liveResponse)
-            return
-        }
+            forceRefresh: forceRefresh,
+            isDeviceOffline: isOfflineMode
+        )
+        guard !Task.isCancelled else { return }
 
-        // Offline / unreachable fallback: keep disk-cached live feed if present; never inject hardcoded seed articles.
-        if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
-            discoverErrorMessage = String(localized: "Unable to reach Discover right now. Pull down to retry.")
-        } else if forceRefresh {
-            discoverErrorMessage = String(localized: "Offline — showing cached Discover feed.")
+        switch result {
+        case .success(let liveResponse):
+            applyLiveDiscoverResponse(liveResponse)
+        case .failure(let category):
+            guard category.shouldPresentToUser else { return }
+            discoverErrorCategory = category
+            let presentation = category.presentation(context: .discover)
+            if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+                discoverErrorMessage = presentation.message
+            } else if forceRefresh {
+                discoverErrorMessage = presentation.cachedNotice
+            }
         }
     }
 
@@ -1296,6 +1409,7 @@ public final class ReaderPodAppStore {
         discoverCatalog = mapped.catalogSections
         discoverRankingEngine = response.rankingEngine
         discoverErrorMessage = nil
+        discoverErrorCategory = nil
     }
 
     private func hydrateDiscoverPublisherBrands(_ cards: [DiscoverCardItem]) {
@@ -3132,12 +3246,12 @@ public final class ReaderPodAppStore {
 
     // MARK: - RSS Subscriptions & Live Feed Fetching
 
-    public static func friendlyFeedErrorMessage(for error: Error) -> String {
+    public static func friendlyFeedErrorMessage(for error: Error, isDeviceOffline: Bool = false) -> String {
         if let feedError = error as? RSSFeedFetcherError {
             return feedError.errorCategory.feedUserFacingMessage
                 ?? String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.")
         }
-        let category = FeedRefreshErrorCategory.classify(error)
+        let category = FeedRefreshErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
         return category.feedUserFacingMessage
             ?? String(localized: "Couldn't refresh this feed right now. Tap Retry to try again.")
     }
@@ -3399,8 +3513,15 @@ public final class ReaderPodAppStore {
         return true
     }
 
+    private enum FeedRefreshGroupEvent: Sendable {
+        case fetched(FeedSubscriptionItem, Result<ParsedRSSFeed, Error>)
+        case deadlineReached
+    }
+
     /// Pull-to-refresh entry point that fetches live RSS/Atom entries from all active subscriptions
-    /// and inserts deduplicated articles into Inbox (persisted to GRDB).
+    /// with bounded concurrency (`maxConcurrency = 6`) and a 12-second refresh deadline,
+    /// inserting deduplicated articles into Feeds (persisted to GRDB).
+    /// Cancellation (user pull cancel or deadline cancel) NEVER increments `consecutiveFailures`.
     @discardableResult
     public func refreshAllRSSFeeds() async -> Int {
         guard !isRefreshingFeeds else { return 0 }
@@ -3410,20 +3531,55 @@ public final class ReaderPodAppStore {
         let activeSubs = subscriptions.filter { $0.status != .paused }
         guard !activeSubs.isEmpty else { return 0 }
 
+        let maxConcurrency = 6
         var fetchedResults: [(FeedSubscriptionItem, Result<ParsedRSSFeed, Error>)] = []
-        await withTaskGroup(of: (FeedSubscriptionItem, Result<ParsedRSSFeed, Error>).self) { group in
-            for sub in activeSubs {
+        fetchedResults.reserveCapacity(activeSubs.count)
+
+        await withTaskGroup(of: FeedRefreshGroupEvent.self) { group in
+            // 12-second interactive refresh deadline so slow third-party feeds never hang pull-to-refresh.
+            group.addTask {
+                try? await Task.sleep(for: .seconds(12))
+                return .deadlineReached
+            }
+
+            var nextIndex = 0
+            let initialBatch = min(maxConcurrency, activeSubs.count)
+            while nextIndex < initialBatch && !Task.isCancelled {
+                let sub = activeSubs[nextIndex]
+                nextIndex += 1
                 group.addTask {
                     do {
                         let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: sub.feedURL, maxEntries: 10)
-                        return (sub, .success(parsed))
+                        return .fetched(sub, .success(parsed))
                     } catch {
-                        return (sub, .failure(error))
+                        return .fetched(sub, .failure(error))
                     }
                 }
             }
-            for await result in group {
-                fetchedResults.append(result)
+
+            var completedFeeds = 0
+            for await event in group {
+                switch event {
+                case .deadlineReached:
+                    group.cancelAll()
+                case .fetched(let sub, let result):
+                    fetchedResults.append((sub, result))
+                    completedFeeds += 1
+                    if completedFeeds >= activeSubs.count {
+                        group.cancelAll()
+                    } else if nextIndex < activeSubs.count && !Task.isCancelled {
+                        let nextSub = activeSubs[nextIndex]
+                        nextIndex += 1
+                        group.addTask {
+                            do {
+                                let parsed = try await RSSFeedFetcher.shared.fetchFeed(from: nextSub.feedURL, maxEntries: 10)
+                                return .fetched(nextSub, .success(parsed))
+                            } catch {
+                                return .fetched(nextSub, .failure(error))
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -3440,9 +3596,15 @@ public final class ReaderPodAppStore {
                 )
                 totalInserted += inserted
             case .failure(let error):
+                if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                    continue
+                }
                 if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
                     subscriptions[idx].consecutiveFailures += 1
-                    subscriptions[idx].lastErrorCode = Self.friendlyFeedErrorMessage(for: error)
+                    subscriptions[idx].lastErrorCode = Self.friendlyFeedErrorMessage(
+                        for: error,
+                        isDeviceOffline: isOfflineMode
+                    )
                     if subscriptions[idx].consecutiveFailures >= 3 {
                         subscriptions[idx].status = .error
                     }
@@ -3450,7 +3612,7 @@ public final class ReaderPodAppStore {
             }
         }
 
-        if totalInserted > 0 {
+        if totalInserted > 0 && !Task.isCancelled {
             bannerMessage = String(localized: "Fetched \(totalInserted) new articles from your feeds.")
         }
         return totalInserted
@@ -3470,6 +3632,7 @@ public final class ReaderPodAppStore {
                 maxEntries: 12,
                 fallbackFeedURL: fallbackFeedURL
             )
+            guard !Task.isCancelled else { return }
             let inserted = ingestParsedFeed(
                 parsed,
                 subscriptionID: subscriptionID,
@@ -3481,7 +3644,10 @@ public final class ReaderPodAppStore {
                 bannerMessage = String(localized: "Added \(inserted) articles to Feeds from \(parsed.feedTitle ?? fallbackTitle).")
             }
         } catch {
-            let friendly = Self.friendlyFeedErrorMessage(for: error)
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return
+            }
+            let friendly = Self.friendlyFeedErrorMessage(for: error, isDeviceOffline: isOfflineMode)
             if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
                 subscriptions[idx].consecutiveFailures += 1
                 subscriptions[idx].lastErrorCode = friendly
