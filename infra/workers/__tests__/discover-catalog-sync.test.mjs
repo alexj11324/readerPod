@@ -1640,7 +1640,7 @@ it("any rejected chunk resumes at the first unconfirmed URL and acknowledges the
           }
           if (payload.run) runs++;
           accepted.push(...payload.items.map(item => item.canonical_url));
-          return Response.json({ ok: true, skipped_items: 0 });
+          return Response.json(catalogReceipt(payload));
         });
         const deliver = () => handleDiscoverCatalogPgSyncQueue([{
           body, ack() { events.push("ack"); }, retry() { events.push("retry"); },
@@ -1668,7 +1668,7 @@ it("live leases absorb duplicate deliveries and expired leases allow one success
   const calls = [];
   t.mock.method(globalThis, "fetch", async (_url, init) => {
     calls.push(JSON.parse(init.body));
-    return Response.json({ ok: true, skipped_items: 0 });
+    return Response.json(catalogReceipt(JSON.parse(init.body)));
   });
   for (const overlapping of [1, 2, 7, 15]) {
     calls.length = 0;
