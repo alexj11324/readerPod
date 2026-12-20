@@ -2816,7 +2816,107 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
+  const summaryExamples = {
+    en: ["18% of the records have changed.", "2025 was a dry year.", "3.5 million trees survived.", "Rain returned in May."],
+    "zh-Hans": ["18%的记录有变动。", "2025年雨量偏少。", "3.5万棵树成活。", "五月开始恢复降雨。"],
+    ja: ["18%の記録が変更された。", "2025年は雨が少なかった。", "3.5万本の木が残った。", "五月に雨が戻った。"],
+  };
+  for (const [language, bullets] of Object.entries(summaryExamples)) {
+    it("summary delivery preserves the same claims and provider request across chunk sizes in " + language, async t => {
+      const calls = [];
+      let parts = 0;
+      t.mock.method(globalThis, "fetch", async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        return parts === 0
+          ? makeOpenAICompatibleJsonResponse({ bullets })
+          : makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify({ bullets }), parts));
+      });
+      let original;
+      for (parts of [0, 1, 3, 11, 1000]) {
+        const request = new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: parts ? "text/event-stream" : "application/json" },
+          body: JSON.stringify({
+            article_title: "Annual forestry report", response_language: language, force_refresh: true,
+            blocks: [{ locator_id: "results", plain_text: bullets.join(" ") }],
+          }),
+        });
+        const response = await handleLiveCoReaderAsk(request, { CF_AIG_TOKEN: "test-token" }, true);
+        assert.equal(response.status, 200);
+        const results = parts ? (await parseSseEvents(response)).filter(e => e.type === "done") : [await response.json()];
+        assert.equal(results.length, 1);
+        const answer = results[0].answer_markdown;
+        original ??= answer;
+        assert.equal(answer, original);
+        assert.deepEqual(answer.split("\n").filter(Boolean).map(line => line.replace(/^[-*] /, "")), bullets);
+        // ADR-0107 and spec 005 require these fields on the actual gateway request.
+        // This exercises the SDK conversion regardless of its internal option names.
+        assert.equal(calls.length, 1);
+        const sent = calls.pop();
+        assert.equal(sent.reasoning_effort, "low");
+        assert.equal(sent.response_format.type, "json_schema");
+        assert.equal(sent.response_format.json_schema.name, "article_summary");
+        assert.equal(Boolean(sent.stream), Boolean(parts));
+      }
+    });
+  }
+
   for (const streaming of [false, true]) {
+    it("only complete visible summaries can replace a good edition or be replayed, stream=" + streaming, async t => {
+      const valid = [
+        "工厂每年使用两万吨纸。", "再生纸占比增长到45%。",
+        "2026年的数据按季度更新。", "水耗下降了3.5个百分点。",
+      ];
+      const bucket = createInMemoryR2Bucket();
+      const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket };
+      const tasks = [];
+      const ctx = { waitUntil: task => tasks.push(task) };
+      let bullets = valid;
+      const calls = t.mock.method(globalThis, "fetch", async () => streaming
+        ? makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify({ bullets }), 7))
+        : makeOpenAICompatibleJsonResponse({ bullets }));
+      const ask = async (force, complete) => {
+        const request = new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: streaming ? "text/event-stream" : "application/json" },
+          body: JSON.stringify({
+            article_title: "Annual report", response_language: "zh-Hans", force_refresh: force,
+            blocks: [{ locator_id: "p1", plain_text: valid.join("") }],
+          }),
+        });
+        const response = await handleLiveCoReaderAsk(request, env, true, ctx);
+        const events = streaming ? await parseSseEvents(response) : [await response.json()];
+        await Promise.all(tasks.splice(0));
+        const answers = events.filter(event => streaming ? event.type === "done" : event.answer_markdown);
+        assert.equal(answers.length, complete ? 1 : 0);
+        if (complete) {
+          assert.equal(answers[0].answer_markdown, valid.map(text => "- " + text).join("\n"));
+        } else if (streaming) {
+          assert.equal(events.filter(event => event.type === "error").length, 1);
+        } else {
+          assert.equal(response.status, 502);
+        }
+      };
+
+      await ask(false, true);
+      const [key] = bucket.store.keys();
+      for (const [index, blank] of [" ".repeat(12), "1、       ", "\u200B".repeat(9), "• \t       "].entries()) {
+        bullets = valid.toSpliced(index, 1, blank);
+        await ask(true, false);
+        const afterFailure = calls.mock.callCount();
+        await ask(false, true);
+        assert.equal(calls.mock.callCount(), afterFailure, "the previous complete answer remains available");
+
+        const broken = { answer_markdown: bullets.map(text => "- " + text).join("\n") };
+        await bucket.put(key, JSON.stringify(broken));
+        bullets = valid.toSpliced(index, 0, blank);
+        await ask(false, true);
+        assert.equal(calls.mock.callCount(), afterFailure + 1, "a short cached answer needs one new request");
+        await ask(false, true);
+        assert.equal(calls.mock.callCount(), afterFailure + 1, "the corrected answer is reusable");
+      }
+    });
+
     for (const reason of ["length", "content_filter", null]) {
       it("unfinished summaries stay retryable without replacing a good copy, stream=" + streaming + " reason=" + reason, async t => {
         const bucket = createInMemoryR2Bucket();
