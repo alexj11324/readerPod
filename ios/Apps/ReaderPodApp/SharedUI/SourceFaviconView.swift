@@ -679,6 +679,14 @@ public struct AuthorPortraitAvatarView: View {
         AuthorIdentityMatcher.normalizedDomain(from: domain)
     }
 
+    private var sanitizedAuthorName: String {
+        let sanitized = AuthorIdentityMatcher.sanitizedDisplayName(
+            authorName,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain
+        )
+        return sanitized.isEmpty ? authorName.trimmingCharacters(in: .whitespacesAndNewlines) : sanitized
+    }
+
     private var effectiveAuthorID: String? {
         if let explicit = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
             return explicit
@@ -718,7 +726,7 @@ public struct AuthorPortraitAvatarView: View {
 
     private var shouldUsePersonalMonogramFallback: Bool {
         if isOrganization { return false }
-        let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = sanitizedAuthorName
         guard !trimmed.isEmpty, !(trimmed.contains(".") && !trimmed.contains(" ")) else { return false }
         if isPersonalSite { return true }
         if AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: trimmed, domain: cleanDomain) {
@@ -748,11 +756,13 @@ public struct AuthorPortraitAvatarView: View {
             : AnyShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
     }
 
-    private var monogramText: String {
-        let cleaned = authorName
+    internal var monogramText: String {
+        let cleaned = sanitizedAuthorName
             .replacingOccurrences(of: "@", with: "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let words = cleaned.split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+        let words = cleaned
+            .split(whereSeparator: { $0.isWhitespace || $0 == "-" })
+            .filter { $0.contains(where: { $0.isLetter || $0.isNumber }) }
         if words.count >= 2,
            let first = words.first?.first(where: { $0.isLetter || $0.isNumber }),
            let last = words.last?.first(where: { $0.isLetter || $0.isNumber }) {
@@ -765,8 +775,11 @@ public struct AuthorPortraitAvatarView: View {
     }
 
     private var monogramFont: Font {
-        if size >= 64 {
+        if size >= 76 {
             return .title.weight(.semibold)
+        }
+        if size >= 56 {
+            return .title2.weight(.semibold)
         }
         if size >= 36 {
             return .headline.weight(.semibold)

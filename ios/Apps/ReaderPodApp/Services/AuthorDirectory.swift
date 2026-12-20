@@ -399,7 +399,11 @@ public enum AuthorDirectory {
                refresh: refresh
            ) {
             if let cleanedAuthorHint,
-               !AuthorRegistryCacheStore.isAuthorNameCompatible(requested: cleanedAuthorHint, candidate: byID.displayName) {
+               !AuthorRegistryCacheStore.isAuthorNameCompatible(
+                   requested: cleanedAuthorHint,
+                   candidate: byID.displayName,
+                   domain: byID.domain.isEmpty ? normalized : byID.domain
+               ) {
                 // Fail-closed: if the ID returned a conflicting name, fall through to explicit domain+author resolve.
                 logger.warning("Author ID \(cleanedAuthorID, privacy: .public) name mismatch; falling back to /v1/authors/resolve")
             } else {
@@ -568,7 +572,11 @@ public enum AuthorDirectory {
             // (e.g. writer's canonical profile domain differs from the publication domain where the article was read).
             if let requestedAuthorHint,
                !requestedDomain.isEmpty,
-               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: requestedAuthorHint, candidate: entityProfile.displayName),
+               AuthorRegistryCacheStore.isAuthorNameCompatible(
+                   requested: requestedAuthorHint,
+                   candidate: entityProfile.displayName,
+                   domain: requestedDomain
+               ),
                (requestedDomain != effectiveDomain || requestedAuthorHint.caseInsensitiveCompare(entityProfile.displayName) != .orderedSame) {
                 recordWriterProfile(
                     domain: requestedDomain,
@@ -960,18 +968,44 @@ public enum AuthorDirectory {
     public nonisolated static func rowSourceLabel(
         sourceName: String,
         sourceDomain: String,
-        displayAuthorName: String
+        displayAuthorName: String,
+        fallbackSiteName: String? = nil
     ) -> String {
-        let trimmedSource = sourceName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedSource.isEmpty {
-            let isRedundantAuthorFallback = !sourceDomain.isEmpty
-                && AuthorRegistryCacheStore.isAuthorNameCompatible(requested: displayAuthorName, candidate: trimmedSource)
-                && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: displayAuthorName, domain: sourceDomain)
+        let cleanDomain = normalizedDomain(from: sourceDomain)
+        let cleanAuthor = AuthorIdentityMatcher.sanitizedDisplayName(
+            displayAuthorName,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain,
+            siteName: fallbackSiteName
+        )
+        let effectiveAuthor = cleanAuthor.isEmpty ? displayAuthorName : cleanAuthor
+        let cleanFallbackSite = fallbackSiteName?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if let sanitizedSource = AuthorIdentityMatcher.sanitizedPublicationSourceLabel(
+            sourceName,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain,
+            authorName: effectiveAuthor
+        ) {
+            let isRedundantAuthorFallback = !cleanDomain.isEmpty
+                && AuthorRegistryCacheStore.isAuthorNameCompatible(
+                    requested: effectiveAuthor,
+                    candidate: sanitizedSource,
+                    domain: cleanDomain
+                )
+                && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: effectiveAuthor, domain: cleanDomain)
             if !isRedundantAuthorFallback {
-                return trimmedSource
+                let lowerSource = sanitizedSource.lowercased()
+                let isRawDomainFallback = !cleanDomain.isEmpty
+                    && (lowerSource == cleanDomain || lowerSource == "www.\(cleanDomain)")
+                if isRawDomainFallback, let cleanFallbackSite, !cleanFallbackSite.isEmpty {
+                    return cleanFallbackSite
+                }
+                return sanitizedSource
             }
         }
-        return sourceDomain.isEmpty ? displayAuthorName : sourceDomain
+        if let cleanFallbackSite, !cleanFallbackSite.isEmpty {
+            return cleanFallbackSite
+        }
+        return cleanDomain.isEmpty ? effectiveAuthor : cleanDomain
     }
 
     public nonisolated static func essayMetadataLine(for essay: DiscoverCardItem, sourceLabel: String) -> String {

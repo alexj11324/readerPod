@@ -210,4 +210,21 @@ struct ReaderScrollPerformanceContractTests {
         #expect(metricsBody.contains("var activeLocatorID: String?"))
         #expect(metricsBody.contains("var pendingProgressBlock: ContentBlock?"))
     }
+
+    @Test func authorDetailViewEnforcesQuietZeroLayoutShiftBackgroundRefresh() throws {
+        let source = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/AuthorDetailView.swift")
+
+        // Silent background refresh when articles are visible must stay 100% quiet (zero inline row or layout jump)
+        #expect(!source.contains("Updating articles…"), "AuthorDetailView must not insert an inline 'Updating articles…' row between Articles and the first article")
+        #expect(!source.contains("Checking for latest articles…"), "AuthorDetailView must not insert an inline 'Checking for latest articles…' row between Articles and the first article")
+        #expect(!source.contains("isRefreshingInBackground"), "Silent background refreshes must remain 100% quiet without inline spinner state")
+
+        // Native pull-to-refresh, structural Divider, and canonical accessibility identifiers remain intact
+        #expect(source.contains(".refreshable { await loadAuthorProfileAndFeed(forceRefresh: true) }"))
+        #expect(source.contains("Divider()"))
+        for identifier in ["author.header.name", "author.header.subtitle", "author.header.bio", "author.detail.followButton"] {
+            #expect(source.contains("\"\(identifier)\""), "Missing required accessibilityIdentifier: \(identifier)")
+        }
+        #expect(source.components(separatedBy: .newlines).count <= 1200, "AuthorDetailView.swift must remain <= 1200 lines")
+    }
 }
