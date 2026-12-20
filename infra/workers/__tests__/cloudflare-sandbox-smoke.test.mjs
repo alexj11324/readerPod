@@ -975,3 +975,39 @@ describe("Isolated Cloudflare Linux Smoke (Issue #346 / PR #348)", () => {
     assert.equal(logs.entries.at(-1).stage, "cleanup_unconfirmed");
   });
 });
+
+it("cleanup always terminates within budget and never repeats the command across instance resets", async () => {
+  const slot = 1_765_888_200_000;
+  const cron = "30 12 16 12 *";
+  for (const budget of [1, 2, 3, 5]) {
+    for (let failures = 0; failures <= budget + 1; failures++) {
+      let clock = slot;
+      let attempts = 0;
+      const storage = createFakeStorage();
+      const container = createFakeContainer({
+        onDestroy() { if (++attempts <= failures) throw new Error("synthetic retry"); },
+      });
+      const logs = createLogCollector();
+      const instance = enabled => new SyntheticLinux(createFakeCtx(storage, container), {}, {
+        job: { enabled, slot: enabled ? slot : 0, cron: enabled ? cron : "", image: DEFAULT_IMAGE },
+        now: () => (clock += 500), logger: logs.logger, maxCleanupAttempts: budget, cleanupRetryDelayMs: 5_000,
+      });
+      let receipt = await instance(true).run(slot);
+      for (let step = 1; step < budget && receipt.cleanup === "pending"; step++) {
+        assert.equal(receipt.passed, false);
+        assert.notEqual(storage.alarm, null);
+        const recovered = instance(false);
+        await recovered.alarm();
+        receipt = await recovered.getReceipt(slot);
+      }
+      assert.equal(receipt.slot, slot);
+      assert.equal(receipt.cron, cron);
+      assert.equal(receipt.passed, failures < budget);
+      assert.equal(receipt.cleanup, failures < budget ? "confirmed" : "unconfirmed");
+      assert.equal(receipt.cleanupAttempts, Math.min(failures + 1, budget));
+      assert.equal(container.counts.execs, 1);
+      assert.equal(container.counts.starts, 1);
+      assert.equal(storage.alarm, null);
+    }
+  }
+});

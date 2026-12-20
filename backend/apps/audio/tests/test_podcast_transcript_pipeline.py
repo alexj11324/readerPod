@@ -854,3 +854,35 @@ def test_fish_stt_adapter_and_billing_fail_closed_after_promo_expiry(
         TranscriptResolver(existing_providers=[bad_provider]).resolve_with_status(
             canonical_url="https://podcasts.apple.com/us/podcast/demo/id123?i=456",
         )
+
+
+@pytest.mark.parametrize("frames", [31, 117, 300, 601])
+@pytest.mark.parametrize("frames_per_chunk", [7, 29, 115])
+def test_mp3_chunks_preserve_every_audio_frame_and_global_transcript_position(frames, frames_per_chunk):
+    raw = _make_synthetic_mp3(frames, with_id3_and_xing=False)
+    frame_bytes = len(raw) // frames
+    frame_budget = frames_per_chunk * frame_bytes
+    with_tags = _make_synthetic_mp3(frames, with_id3_and_xing=True)
+    # Force at least two chunks, so the leading container and seek metadata are stripped.
+    chunks = split_mp3_frames(with_tags, max_chunk_bytes=min(frame_budget, len(raw) - 1))
+    assert chunks and len(chunks) >= 2
+    assert b"".join(part.audio_bytes for part in chunks) == raw
+    results = []
+    # MPEG-1 Layer III has 1,152 samples per frame. Keep the independent
+    # sample clock unrounded so small per-chunk errors cannot accumulate.
+    samples = 0
+    for index, part in enumerate(chunks):
+        assert part.index == index and part.total == len(chunks)
+        assert part.offset_ms == round(samples * 1000 / 44_100)
+        assert 0 < len(part.audio_bytes) <= frame_budget
+        assert len(part.audio_bytes) % frame_bytes == 0
+        text = f"Chapter {index}."
+        results.append({
+            "text": text, "duration_seconds": part.duration_ms / 1000, "language": "en",
+            "segments": [{"start_ms": 0, "end_ms": part.duration_ms, "text": text, "speaker": "Speaker 1"}],
+        })
+        samples += len(part.audio_bytes) // frame_bytes * 1152
+    stitched = stitch_chunk_results(chunks, results)
+    assert [segment["start_ms"] for segment in stitched["segments"]] == [part.offset_ms for part in chunks]
+    assert [segment["text"] for segment in stitched["segments"]] == [row["text"] for row in results]
+    assert stitched["duration_seconds"] == pytest.approx(frames * 1152 / 44_100, abs=0.001)

@@ -680,31 +680,35 @@ describe("Discover persistent metadata enrichment queue", () => {
 
 });
 
-it("metadata uses the feed permalink without changing the deduplication key",async t=>{
-  const bucket=makeCasMemoryR2Bucket(), queue=makeMemoryQueue();
-  const url="https://journal.example.org/2026/12/news";
-  const item=catalogItem(url,{feed_trailing_slash:true});
-  const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
-  const run=new Date().toISOString().slice(0,10);
-  const result=await prepareDiscoverMetadataTasks(env,[item],run);
-  await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({version:1,daily_run_date:run,items:[item]}));
-  await result.send();
-  const task=queue.messages()[0].items[0];
-  assert.equal(task.task_key,await sha256Hex("discover-metadata-v1:"+url));
-  assert.equal(task.canonical_url,url);
-  assert.equal(task.feed_trailing_slash,true);
-  const seen=[];
-  t.mock.method(globalThis,"fetch",async input=>{
-    seen.push(typeof input==="string"?input:input.url||String(input));
-    return new Response('<html><head><title>Updated title from the same page</title></head><body><p>Open article</p></body></html>',{headers:{"Content-Type":"text/html"}});
-  });
-  const message={body:queue.messages()[0],attempts:1,ack(){this.done=true;},retry(){this.retryIssued=true;}};
-  await handleDiscoverMetadataEnrichQueue([message],env);
-  assert.equal(message.done,true);
-  assert.deepEqual(seen,[url+"/"]);
-  const stored=JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items;
-  assert.equal(stored[0].canonical_url,url);
-});
+for (const path of ["2026/12/news", "stories/67", "essay-title"]) {
+  for (const slash of [true, false]) {
+    it("metadata uses the feed permalink without changing the deduplication key for " + path + " slash=" + slash,async t=>{
+      const bucket=makeCasMemoryR2Bucket(), queue=makeMemoryQueue();
+      const url="https://journal.example.org/" + path;
+      const item=catalogItem(url,{feed_trailing_slash:slash});
+      const env={CONTENT_BUCKET:bucket,IMPORT_QUEUE:queue};
+      const run=new Date().toISOString().slice(0,10);
+      const result=await prepareDiscoverMetadataTasks(env,[item],run);
+      await bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({version:1,daily_run_date:run,items:[item]}));
+      await result.send();
+      const task=queue.messages()[0].items[0];
+      assert.equal(task.task_key,await sha256Hex("discover-metadata-v1:"+url));
+      assert.equal(task.canonical_url,url);
+      assert.equal(Boolean(task.feed_trailing_slash), slash);
+      const seen=[];
+      t.mock.method(globalThis,"fetch",async input=>{
+        seen.push(typeof input==="string"?input:input.url||String(input));
+        return new Response('<html><head><title>Updated title from the same page</title></head><body><p>Open article</p></body></html>',{headers:{"Content-Type":"text/html"}});
+      });
+      const message={body:queue.messages()[0],attempts:1,ack(){this.done=true;},retry(){this.retryIssued=true;}};
+      await handleDiscoverMetadataEnrichQueue([message],env);
+      assert.equal(message.done,true);
+      assert.deepEqual(seen,[slash ? url + "/" : url]);
+      const stored=JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items;
+      assert.equal(stored[0].canonical_url,url);
+    });
+  }
+}
 
 it("metadata will not follow a publisher address from HTTPS to HTTP",async t=>{
   const bucket=makeCasMemoryR2Bucket(),queue=makeMemoryQueue();
@@ -725,4 +729,44 @@ it("metadata will not follow a publisher address from HTTPS to HTTP",async t=>{
   assert.deepEqual(requested,[url]);
   assert.equal(job.done,true);
   assert.equal(JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0].metadata_enrichment_state,"access_restricted");
+});
+
+it("metadata batches are invariant under item order and never omit a domain or tail", async () => {
+  for (const size of [1, 6, 7, 19, 151, 343, 701]) {
+    for (const sources of [1, 7]) {
+      const urls = Array.from({ length: size }, (_, index) =>
+        "https://publisher-" + index % sources + ".example/articles/" + index);
+      let reference;
+      for (const input of [urls, [...urls].reverse()]) {
+        const queue = makeMemoryQueue();
+        const items = input.map(url => catalogItem(url));
+        const work = await prepareDiscoverMetadataTasks({ IMPORT_QUEUE: queue }, items, "2026-12-10", undefined);
+        await work.send();
+        const messages = queue.messages();
+        assert.equal(work.candidateCount, size);
+        for (const { items } of messages) {
+          assert.ok(items.length >= 1 && items.length <= 6);
+          assert.equal(new Set(items.map(item => new URL(item.canonical_url).host)).size, 1);
+        }
+        const flattened = messages.flatMap(message => message.items);
+        assert.deepEqual(flattened.map(item => item.canonical_url).sort(), [...urls].sort());
+        assert.equal(new Set(flattened.map(item => item.task_key)).size, size);
+        const keys = messages.map(message => message.batch_key);
+        reference ??= keys;
+        assert.deepEqual(keys, reference);
+      }
+    }
+  }
+});
+
+it("metadata retries wait until the recorded instant independent of the feed's usual age", () => {
+  const now = Date.parse("2026-12-10T01:00:00Z");
+  for (const state of ["succeeded", "no_cover", "access_restricted", "failed", "retryable_failed"]) {
+    for (const delta of [-86_400_000, -1, 0, 1, 86_400_000]) {
+      const item = catalogItem("https://publisher.example/articles/state", {
+        metadata_enrichment_state: state, metadata_next_retry_at: new Date(now + delta).toISOString(),
+      });
+      assert.equal(discoverMetadataNeedsEnrichment(item, now), delta <= 0);
+    }
+  }
 });
