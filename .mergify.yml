@@ -76,9 +76,16 @@ scopes:
           - .swiftlint.yml
           - .periphery.yml
           - scripts/ios-*.sh
+          - .github/workflows/ios-ci.yml
+          - .github/workflows/ios-diagnostics-nightly.yml
+          - .github/workflows/ios-release.yml
       backend:
         include:
           - backend/**/*
+          - .github/workflows/backend-ci.yml
+          - .github/workflows/build-readerpod-release.yml
+          - .github/workflows/deploy-readerpod-paired-protected.yml
+          - .github/workflows/readerpod-manual-discover-collect.yml
       edge:
         include:
           - infra/**/*
@@ -86,6 +93,11 @@ scopes:
           - scripts/extraction-regression-gate.sh
           - scripts/ai-eval-gate.mjs
           - scripts/synthetic-canary.sh
+          - .github/workflows/backend-ci.yml
+          - .github/workflows/synthetic-canary.yml
+          - .github/workflows/build-readerpod-release.yml
+          - .github/workflows/deploy-readerpod-paired-protected.yml
+          - .github/workflows/readerpod-manual-discover-collect.yml
       docs:
         include:
           - docs/**/*
@@ -119,12 +131,14 @@ scopes:
           - scripts/contract-check.sh
   barrier_files:
     include:
-      - .github/workflows/**/*
       - .mergify.yml
+      - .github/workflows/sdd-governance-check.yml
+      - .github/workflows/security-ci.yml
+      - .github/workflows/cancel-closed-pr-runs.yml
       - scripts/ci-governance-guard.sh
       - scripts/contract-check.sh
   capacities:
-    ios: 2
+    ios: 3
 
 priority_rules:
   - name: urgent hotfix
@@ -175,7 +189,7 @@ queue_rules:
     batch_size:
       min: 1
       max: 8
-    batch_max_wait_time: 10 s
+    batch_max_wait_time: 45 s
     queue_conditions:
       - base = main
       - -draft
