@@ -74,9 +74,9 @@ function extractRuntimeConfig(html: string): { apiUrl: string | null; apiKey: st
 function extractInitialRiver(html: string): {
   edges: Array<{ cursor: string; node: Record<string, unknown> }>;
   endCursor: string | null;
-  hasNextPage: boolean;
+  hasNextPage: boolean | null;
 } {
-  const empty = { edges: [], endCursor: null, hasNextPage: false };
+  const empty = { edges: [], endCursor: null, hasNextPage: null };
   const nextDataMatch = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
   if (!nextDataMatch) return empty;
   try {
@@ -99,11 +99,11 @@ function extractInitialRiver(html: string): {
       const riverObj = river?.river as Record<string, unknown> | undefined;
       const edges = riverObj?.edges;
       const pageInfo = riverObj?.pageInfo as Record<string, unknown> | undefined;
-      if (Array.isArray(edges) && edges.length > 0 && pageInfo) {
+      if (Array.isArray(edges)) {
         return {
           edges: edges as Array<{ cursor: string; node: Record<string, unknown> }>,
-          endCursor: (pageInfo.endCursor as string) ?? null,
-          hasNextPage: pageInfo.hasNextPage === true,
+          endCursor: typeof pageInfo?.endCursor === "string" ? pageInfo.endCursor : null,
+          hasNextPage: typeof pageInfo?.hasNextPage === "boolean" ? pageInfo.hasNextPage : null,
         };
       }
     }
@@ -186,6 +186,23 @@ export async function walkAtlanticAuthorArchive(options: {
   let cursor: string | null = options.startCursor ?? null;
   let hasNextPage = true;
   const seenUrls = new Set<string>();
+  const seenCursors = new Set(cursor ? [cursor] : []);
+  // A missing flag or a stalled cursor must leave the last good checkpoint
+  // available. Keep any readable articles even if the metadata is incomplete.
+  function advance(hasNext: unknown, next: unknown): boolean {
+    if (hasNext === false) {
+      hasNextPage = false;
+      return true;
+    }
+    if (hasNext !== true || typeof next !== "string" || !next.trim() || seenCursors.has(next)) {
+      result.failure = "transient";
+      return false;
+    }
+    seenCursors.add(next);
+    cursor = next;
+    result.lastCursor = next;
+    return true;
+  }
 
   try {
     if (!options.startCursor) {
@@ -226,9 +243,7 @@ export async function walkAtlanticAuthorArchive(options: {
           result.works.push(work);
         }
       }
-      cursor = initial.endCursor;
-      hasNextPage = initial.hasNextPage;
-      if (cursor) result.lastCursor = cursor;
+      if (!advance(initial.hasNextPage, initial.endCursor)) return result;
     }
 
     while (hasNextPage && result.pagesWalked < maxPages) {
@@ -291,13 +306,13 @@ export async function walkAtlanticAuthorArchive(options: {
       const river = (payload as Record<string, unknown>)?.data as Record<string, unknown> | undefined;
       const author = river?.author as Record<string, unknown> | undefined;
       const riverObj = author?.river as Record<string, unknown> | undefined;
-      const edges = Array.isArray(riverObj?.edges) ? (riverObj.edges as Array<{ cursor: string; node: Record<string, unknown> }>) : [];
       const pageInfo = riverObj?.pageInfo as Record<string, unknown> | undefined;
-      if (!pageInfo) {
+      if (!Array.isArray(riverObj?.edges)) {
         result.failure = "transient";
         return result;
       }
 
+      const edges = riverObj.edges as Array<{ cursor: string; node: Record<string, unknown> }>;
       result.pagesWalked += 1;
       for (const edge of edges) {
         const work = normalizeWork(edge.node ?? {});
@@ -320,9 +335,7 @@ export async function walkAtlanticAuthorArchive(options: {
           result.works.push(work);
         }
       }
-      cursor = (pageInfo.endCursor as string) ?? null;
-      if (cursor) result.lastCursor = cursor;
-      hasNextPage = pageInfo.hasNextPage === true && edges.length > 0;
+      if (!advance(pageInfo?.hasNextPage, pageInfo?.endCursor)) return result;
     }
 
     result.exhausted = !hasNextPage;
@@ -368,34 +381,25 @@ export async function walkPublisherDeepArchive(options: {
   resumeCursor?: string | null;
   deadlineMs?: number | null;
 }): Promise<PublisherDeepArchiveResult | null> {
+  const pageMatch = /^page:(\d+)$/.exec(options.resumeCursor || "");
+  const pageCursor = pageMatch && Number.isSafeInteger(Number(pageMatch[1])) ? Number(pageMatch[1]) : null;
   if (options.publisherDomain === "vox.com") {
     const slugMatch = /\/authors?\/([^/?#]+)/.exec(options.archiveUrl);
     if (!slugMatch) return null;
     const { walkVoxAuthorArchive } = await import("./author-vox-archive");
-    const pageCursor = options.resumeCursor && /^page:(\d+)$/.test(options.resumeCursor)
-      ? parseInt(options.resumeCursor.slice(5), 10)
-      : null;
     const walk = await walkVoxAuthorArchive({
       authorSlug: slugMatch[1],
       authorDisplayName: options.authorDisplayName,
       ...(pageCursor ? { startPage: pageCursor } : {}),
       ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
     });
-    const voxPages: string[] = [];
-    for (let p = 1; p <= walk.lastPage; p += 1) {
-      voxPages.push(
-        p === 1
-          ? `https://www.vox.com/authors/${slugMatch[1]}`
-          : `https://www.vox.com/authors/${slugMatch[1]}/archives/${p}`
-      );
-    }
     return {
       works: walk.works,
       exhausted: walk.exhausted,
-      lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
+      lastCursor: walk.exhausted ? null : `page:${walk.lastPage + 1}`,
       failure: walk.failure,
       adapter: "vox_ssr_archive_pages",
-      fetchedArchivePageUrls: Array.isArray(walk.fetchedPageUrls) && walk.fetchedPageUrls.length > 0 ? walk.fetchedPageUrls : voxPages,
+      fetchedArchivePageUrls: walk.fetchedPageUrls,
     };
   }
   if (
@@ -412,12 +416,13 @@ export async function walkPublisherDeepArchive(options: {
       if (feedId === null) return null;
       const walk = await walkAthleticAuthorArchive({
         authorFeedId: feedId,
+        startPage: pageCursor ?? 0,
         authorDisplayName: options.authorDisplayName,
       });
       return {
         works: walk.works,
         exhausted: walk.exhausted,
-        lastCursor: walk.exhausted ? null : `page:${walk.lastPage}`,
+        lastCursor: walk.exhausted ? null : `page:${walk.lastPage + 1}`,
         failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
         adapter: "theathletic_graphql_pages",
         fetchedArchivePageUrls: [options.archiveUrl],
@@ -454,15 +459,17 @@ export async function walkPublisherDeepArchive(options: {
       const { walkAeonAuthorArchive } = await import("./author-aeon-archive");
       const walk = await walkAeonAuthorArchive({
         authorSlug: slugMatch[1],
+        startCursor: options.resumeCursor,
+        deadlineMs: options.deadlineMs,
         authorDisplayName: options.authorDisplayName,
       });
       return {
         works: walk.works,
         exhausted: walk.exhausted,
-        lastCursor: null,
+        lastCursor: walk.lastCursor,
         failure: walk.failure === null ? "none" : /^http_(404|410)$/.test(walk.failure) ? "definitive" : "transient",
         adapter: "aeon_ssr_author_page",
-          fetchedArchivePageUrls: [options.archiveUrl],
+        fetchedArchivePageUrls: [options.archiveUrl],
       };
     } catch {
       return null;
@@ -473,17 +480,18 @@ export async function walkPublisherDeepArchive(options: {
     if (!slugMatch) return null;
     const walk = await walkAtlanticAuthorArchive({
       authorSlug: slugMatch[1],
+      startCursor: options.resumeCursor,
       authorDisplayName: options.authorDisplayName,
       ...(typeof options.deadlineMs === "number" ? { deadlineMs: options.deadlineMs } : {}),
     });
     return {
       works: walk.works,
       exhausted: walk.exhausted,
-      lastCursor: walk.lastCursor,
+      lastCursor: walk.exhausted ? null : walk.lastCursor,
       failure: walk.failure,
       adapter: "atlantic_graphql_cursor",
-        fetchedArchivePageUrls: [options.archiveUrl],
-      };
+      fetchedArchivePageUrls: [options.archiveUrl],
+    };
   }
   return null;
 }
