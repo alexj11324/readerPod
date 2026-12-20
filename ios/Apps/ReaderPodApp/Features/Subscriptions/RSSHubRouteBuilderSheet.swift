@@ -55,12 +55,16 @@ struct FeedDirectoryRow: View {
         )
     }
 
+    private var cleanDisplayTitle: String {
+        item.safeDisplayTitle(rsshubEnabled: rsshubEnabled)
+    }
+
     private var cleanSubtitleDomain: String {
         item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled)
     }
 
     private var rowAccessibilityLabel: String {
-        var parts = [item.title, cleanSubtitleDomain]
+        var parts = [cleanDisplayTitle, cleanSubtitleDomain]
         if let provenance = item.provenanceMetadataLine {
             parts.append(provenance)
         }
@@ -130,7 +134,7 @@ struct FeedDirectoryRow: View {
         }
         .buttonStyle(.plain)
         .disabled(isResolving)
-        .accessibilityLabel(isFollowing ? "Unfollow \(item.title)" : "Follow \(item.title)")
+        .accessibilityLabel(isFollowing ? "Unfollow \(cleanDisplayTitle)" : "Follow \(cleanDisplayTitle)")
         .accessibilityIdentifier("feedDirectory.followButton.\(item.id)")
     }
 
@@ -139,7 +143,7 @@ struct FeedDirectoryRow: View {
             leadingIcon
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(item.title)
+                Text(cleanDisplayTitle)
                     .font(DesignTokens.Typography.body.weight(.semibold))
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
                     .multilineTextAlignment(.leading)
@@ -170,14 +174,13 @@ struct FeedDirectoryRow: View {
     @ViewBuilder
     private var leadingIcon: some View {
         if item.resolvedFollowedSourceKind == .writer {
-            let resolvedAuthorID = item.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(
-                domain: item.siteDomain,
-                authorName: item.title
-            )
             AuthorPortraitAvatarView(
-                authorName: item.title,
+                authorName: cleanDisplayTitle,
                 domain: item.siteDomain,
-                authorID: resolvedAuthorID,
+                avatarURL: item.resolvedIconURL,
+                authorID: item.canonicalAuthorID,
+                allowPersonalSiteIconFallback: true,
+                feedURL: item.effectiveFeedURL(rsshubEnabled: rsshubEnabled),
                 size: 40,
                 cornerRadius: 10,
                 isCircular: false
@@ -185,10 +188,11 @@ struct FeedDirectoryRow: View {
         } else {
             SourceFaviconView(
                 domain: item.siteDomain,
-                fallbackTitle: item.title,
+                fallbackTitle: cleanDisplayTitle,
+                artworkURL: item.resolvedIconURL,
                 size: 40,
                 cornerRadius: 10,
-                preferSiteIconOnly: true
+                preferSiteIconOnly: item.resolvedIconURL == nil
             )
         }
     }
@@ -443,14 +447,23 @@ public struct RSSHubRouteBuilderSheet: View {
 // MARK: - Shared Add Sources Discovery Subviews (Uniform Category Bar & Minimal Grouped Directory Card)
 
 struct FeedDirectoryCategoryBar: View {
+    let categories: [FeedDirectoryCategory]
     @Binding var selectedCategory: FeedDirectoryCategory
 
     @Environment(\.colorScheme) private var colorScheme
 
+    init(
+        categories: [FeedDirectoryCategory] = FeedDirectoryCategory.allCases,
+        selectedCategory: Binding<FeedDirectoryCategory>
+    ) {
+        self.categories = categories
+        self._selectedCategory = selectedCategory
+    }
+
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: DesignTokens.Spacing.sm) {
-                ForEach(FeedDirectoryCategory.allCases) { category in
+                ForEach(categories) { category in
                     let isSelected = selectedCategory == category
                     Button {
                         withAnimation(.snappy(duration: 0.2)) {
@@ -684,88 +697,53 @@ struct FeedsEmptyPopularSection: View {
         directory.popularItems(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
     }
 
+    private var visibleWriterHydrationCandidates: [AuthorBatchLookupItem] {
+        popularItems
+            .filter { $0.resolvedFollowedSourceKind == .writer }
+            .prefix(25)
+            .map(\.writerBatchLookupItem)
+    }
+
+    private var writerHydrationTaskID: String {
+        visibleWriterHydrationCandidates.compactMap(\.authorID).joined(separator: ",")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-            HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
-                Text("Popular")
-                    .font(DesignTokens.Typography.sectionHeader)
-                    .foregroundStyle(DesignTokens.Colors.textPrimary)
-                    .fixedSize()
-
-                Spacer(minLength: DesignTokens.Spacing.xs)
-
-                Button(action: onTapSeeAll) {
-                    Text("See All")
-                        .font(DesignTokens.Typography.subheadlineSemibold)
-                        .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
+        if popularItems.count >= FeedDirectoryService.minimumAuthoritativePopularCount {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(alignment: .center, spacing: DesignTokens.Spacing.sm) {
+                    Text("Popular")
+                        .font(DesignTokens.Typography.sectionHeader)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .fixedSize()
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("feeds.empty.trending.see_all")
-            }
-            .padding(.horizontal, DesignTokens.Spacing.lg)
-
-            if let staleCategory = directory.staleNoticeCategory, staleCategory.shouldPresentToUser, !popularItems.isEmpty {
-                FeedDirectoryOfflineCacheNotice(category: staleCategory, accessibilityPrefix: "feeds.empty") {
-                    Task {
-                        await directory.loadDirectoryIfNeeded(
-                            languages: preferences.activeFeedDiscoveryFilterCodes,
-                            forceRefresh: true,
-                            isDeviceOffline: store.isOfflineMode
-                        )
-                    }
-                }
-            }
-
-            if popularItems.isEmpty && directory.isLoadingDirectory {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading popular feeds…")
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                }
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .padding(.vertical, DesignTokens.Spacing.md)
-            } else if directory.isColdStartUnavailable, let errorCategory = directory.lastErrorCategory, errorCategory.shouldPresentToUser {
-                FeedDirectoryColdStartUnavailableView(
-                    category: errorCategory,
-                    accessibilityPrefix: "feeds.empty"
-                ) {
-                    Task {
-                        await directory.loadDirectoryIfNeeded(
-                            languages: preferences.activeFeedDiscoveryFilterCodes,
-                            forceRefresh: true,
-                            isDeviceOffline: store.isOfflineMode
-                        )
-                    }
-                }
-                .padding(.top, DesignTokens.Spacing.sm)
-            } else if popularItems.isEmpty && !preferences.feedDiscoveryShowAllLanguages {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    Text("No \(preferences.feedDiscoveryPillLabel) feeds yet")
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
 
                     Spacer(minLength: DesignTokens.Spacing.xs)
 
-                    Button {
-                        preferences.feedDiscoveryShowAllLanguages = true
-                    } label: {
-                        Text("Show All Languages")
-                            .font(DesignTokens.Typography.footnote.weight(.semibold))
+                    Button(action: onTapSeeAll) {
+                        Text("See All")
+                            .font(DesignTokens.Typography.subheadlineSemibold)
                             .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
                             .fixedSize()
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityIdentifier("feeds.empty.popular.show_all_languages")
+                    .accessibilityIdentifier("feeds.empty.trending.see_all")
                 }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
-            } else if !popularItems.isEmpty {
+
+                if let staleCategory = directory.staleNoticeCategory, staleCategory.shouldPresentToUser {
+                    FeedDirectoryOfflineCacheNotice(category: staleCategory, accessibilityPrefix: "feeds.empty") {
+                        Task {
+                            await directory.loadDirectoryIfNeeded(
+                                languages: preferences.activeFeedDiscoveryFilterCodes,
+                                forceRefresh: true,
+                                isDeviceOffline: store.isOfflineMode
+                            )
+                        }
+                    }
+                }
+
                 VStack(spacing: 0) {
                     ForEach(Array(popularItems.enumerated()), id: \.element.id) { index, item in
                         let existing = matchingSubscription(for: item)
@@ -794,11 +772,13 @@ struct FeedsEmptyPopularSection: View {
                     }
                 }
             }
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityIdentifier("feeds.empty.trending")
-        .task(id: directoryReloadTaskID) {
-            await directory.loadDirectoryIfNeeded(languages: preferences.activeFeedDiscoveryFilterCodes)
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("feeds.empty.trending")
+            .task(id: writerHydrationTaskID) {
+                let candidates = visibleWriterHydrationCandidates
+                guard !candidates.isEmpty else { return }
+                _ = await AuthorDirectory.hydrateWritersBatch(candidates)
+            }
         }
     }
 
@@ -820,11 +800,20 @@ struct FeedsEmptyPopularSection: View {
         resolvingKeys.insert(key)
         defer { resolvingKeys.remove(key) }
 
+        let kind = item.resolvedFollowedSourceKind
+        let resolvedAvatar = kind == .writer
+            ? (item.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
+                authorID: item.canonicalAuthorID,
+                authorName: item.title,
+                domain: item.siteDomain
+            )?.absoluteString)
+            : nil
         let subscribed = store.subscribeFeed(
             urlString: targetURL,
             title: item.title,
-            sourceKind: item.resolvedFollowedSourceKind,
-            authorID: item.authorID,
+            sourceKind: kind,
+            authorID: kind == .writer ? item.canonicalAuthorID : item.authorID,
+            authorAvatarURL: resolvedAvatar,
             siteDomainOverride: item.siteDomain,
             fallbackFeedURL: item.fallbackFeedURL
         )
@@ -848,10 +837,15 @@ struct FeedsZeroSubscriptionsEmptyView: View {
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
 
-    @State private var selectedStarterPack: FeedStarterPackDTO? = nil
+    private var directoryReloadTaskID: String {
+        FeedDirectoryService.canonicalLangsKey(for: preferences.activeFeedDiscoveryFilterCodes)
+    }
 
-    private var visibleStarterPacks: [FeedStarterPackDTO] {
-        directory.visibleStarterPacks(languages: preferences.activeFeedDiscoveryFilterCodes)
+    private var hasAuthoritativePopularSection: Bool {
+        directory.popularItems(
+            languages: preferences.activeFeedDiscoveryFilterCodes,
+            limit: FeedDirectoryService.minimumAuthoritativePopularCount
+        ).count >= FeedDirectoryService.minimumAuthoritativePopularCount
     }
 
     private var introTitle: String {
@@ -931,37 +925,26 @@ struct FeedsZeroSubscriptionsEmptyView: View {
             .frame(maxWidth: .infinity)
             .padding(.top, DesignTokens.Spacing.xl)
 
-            StarterPacksCarouselSection(
-                store: store,
-                packs: visibleStarterPacks,
-                rsshubEnabled: directory.rsshubEnabled,
-                accessibilityPrefix: "feeds.empty",
-                onSelectPack: { selectedStarterPack = $0 }
-            )
-
-            FeedsEmptyPopularSection(
-                store: store,
-                preferences: preferences,
-                directory: directory,
-                onTapSeeAll: {
-                    store.sourceAddCoordinator.presentAddSources(
-                        tab: .feedsAndWriters,
-                        from: .inboxEmptyState
-                    )
-                },
-                onSelectFeed: onSelectFeed,
-                onFollowError: onFollowError,
-                onFollowSuccess: onFollowSuccess
-            )
+            if hasAuthoritativePopularSection {
+                FeedsEmptyPopularSection(
+                    store: store,
+                    preferences: preferences,
+                    directory: directory,
+                    onTapSeeAll: {
+                        store.sourceAddCoordinator.presentAddSources(
+                            tab: .feedsAndWriters,
+                            from: .inboxEmptyState
+                        )
+                    },
+                    onSelectFeed: onSelectFeed,
+                    onFollowError: onFollowError,
+                    onFollowSuccess: onFollowSuccess
+                )
+            }
         }
         .padding(.bottom, DesignTokens.Spacing.xxxl)
-        .sheet(item: $selectedStarterPack) { pack in
-            StarterPackDetailSheet(
-                store: store,
-                pack: pack,
-                rsshubEnabled: directory.rsshubEnabled,
-                onBatchFollowed: onFollowSuccess
-            )
+        .task(id: directoryReloadTaskID) {
+            await directory.loadDirectoryIfNeeded(languages: preferences.activeFeedDiscoveryFilterCodes)
         }
     }
 }

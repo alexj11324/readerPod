@@ -429,6 +429,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
     public let recentPosts7d: Int?
     public let lastPublishedAt: String?
     public let verifiedAt: String?
+    public let iconURL: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -453,6 +454,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         case recentPosts7d = "recent_posts_7d"
         case lastPublishedAt = "last_published_at"
         case verifiedAt = "verified_at"
+        case iconURL = "icon_url"
     }
 
     public init(
@@ -477,7 +479,8 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         provenanceSources: [String]? = nil,
         recentPosts7d: Int? = nil,
         lastPublishedAt: String? = nil,
-        verifiedAt: String? = nil
+        verifiedAt: String? = nil,
+        iconURL: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -501,6 +504,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         self.recentPosts7d = recentPosts7d
         self.lastPublishedAt = lastPublishedAt
         self.verifiedAt = verifiedAt
+        self.iconURL = iconURL
     }
 
     public init(from decoder: Decoder) throws {
@@ -527,6 +531,38 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         self.recentPosts7d = try container.decodeIfPresent(Int.self, forKey: .recentPosts7d)
         self.lastPublishedAt = try container.decodeIfPresent(String.self, forKey: .lastPublishedAt)
         self.verifiedAt = try container.decodeIfPresent(String.self, forKey: .verifiedAt)
+        self.iconURL = try container.decodeIfPresent(String.self, forKey: .iconURL)
+    }
+
+    /// Returns a validated HTTPS icon/artwork URL (`icon_url`, e.g. Apple Podcasts `artworkUrl600`
+    /// or verified publisher/author icon), strictly rejecting non-HTTPS schemes or empty hosts.
+    public var resolvedIconURL: URL? {
+        guard let raw = iconURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    /// Returns `true` when `title` is empty, a raw HTTP(S) URL, or an `"Unknown author (...)"` fallback.
+    public var isRawURLTitle: Bool {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let lower = trimmed.lowercased()
+        return lower.hasPrefix("http://")
+            || lower.hasPrefix("https://")
+            || lower.hasPrefix("unknown author (")
+    }
+
+    /// Safe human-readable display title that never renders a raw `http(s)://` URL.
+    public func safeDisplayTitle(rsshubEnabled: Bool) -> String {
+        guard isRawURLTitle else { return title }
+        let domain = cleanDisplayDomain(rsshubEnabled: rsshubEnabled)
+        return domain.isEmpty ? title : domain
     }
 
     /// Canonical cross-stack RFC-4122 UUID v5 author ID (uses server-supplied `authorID` when present).
@@ -1125,6 +1161,7 @@ public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiabl
     public let sourceKind: String
     public let transport: String
     public let discoveredVia: String
+    public let iconURL: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -1139,6 +1176,7 @@ public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiabl
         case sourceKind = "source_kind"
         case transport
         case discoveredVia = "discovered_via"
+        case iconURL = "icon_url"
     }
 
     public init(
@@ -1153,7 +1191,8 @@ public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiabl
         categories: [String] = [],
         sourceKind: String = "feed",
         transport: String = "direct_rss",
-        discoveredVia: String = "directory"
+        discoveredVia: String = "directory",
+        iconURL: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -1167,6 +1206,7 @@ public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiabl
         self.sourceKind = sourceKind
         self.transport = transport
         self.discoveredVia = discoveredVia
+        self.iconURL = iconURL
     }
 
     public var isRssHub: Bool {
@@ -1185,7 +1225,8 @@ public struct FeedResolveCandidateDTO: Codable, Equatable, Hashable, Identifiabl
             language: language ?? "en",
             categories: categories,
             sourceKind: sourceKind,
-            transport: transport
+            transport: transport,
+            iconURL: iconURL
         )
     }
 }

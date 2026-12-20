@@ -504,7 +504,17 @@ struct WriterNotificationsListView: View {
                                 HStack(spacing: DesignTokens.Spacing.md) {
                                     switch writer.category {
                                     case .writers:
-                                        AuthorPortraitAvatarView(authorName: writer.name, domain: writer.siteDomain, avatarURL: writer.authorAvatarURL.flatMap(URL.init(string:)), authorID: writer.authorID, size: 40, cornerRadius: 20, isCircular: true)
+                                        AuthorPortraitAvatarView(
+                                            authorName: writer.name,
+                                            domain: writer.siteDomain,
+                                            avatarURL: writer.authorAvatarURL.flatMap(URL.init(string:)),
+                                            authorID: writer.authorID,
+                                            allowPersonalSiteIconFallback: true,
+                                            feedURL: writer.feedURL,
+                                            size: 40,
+                                            cornerRadius: 20,
+                                            isCircular: true
+                                        )
                                     case .newsletters:
                                         NewsletterSenderBadgeView(senderName: writer.name, domain: writer.siteDomain, size: 40, cornerRadius: 10)
                                     case .feeds:

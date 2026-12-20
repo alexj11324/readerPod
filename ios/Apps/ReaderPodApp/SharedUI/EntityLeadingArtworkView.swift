@@ -13,6 +13,7 @@ public enum EntityRowImageDescriptor: Equatable, Sendable {
 public struct EntityLeadingArtworkView: View {
     public let descriptor: EntityRowImageDescriptor
     public let artworkRefererURL: URL?
+    public let allowPersonalSiteIconFallback: Bool
     public let size: CGFloat
     public let cornerRadius: CGFloat
     @Environment(\.redactionReasons) private var redactionReasons
@@ -20,11 +21,13 @@ public struct EntityLeadingArtworkView: View {
     public init(
         descriptor: EntityRowImageDescriptor,
         artworkRefererURL: URL? = nil,
+        allowPersonalSiteIconFallback: Bool = false,
         size: CGFloat = 40,
         cornerRadius: CGFloat = 10
     ) {
         self.descriptor = descriptor
         self.artworkRefererURL = artworkRefererURL
+        self.allowPersonalSiteIconFallback = allowPersonalSiteIconFallback
         self.size = size
         self.cornerRadius = cornerRadius
     }
@@ -59,6 +62,7 @@ public struct EntityLeadingArtworkView: View {
                 domain: domain,
                 avatarURL: avatarURL,
                 authorID: authorID,
+                allowPersonalSiteIconFallback: allowPersonalSiteIconFallback,
                 size: size,
                 cornerRadius: size / 2,
                 isCircular: true

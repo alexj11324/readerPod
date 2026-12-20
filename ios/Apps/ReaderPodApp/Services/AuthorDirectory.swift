@@ -48,6 +48,12 @@ public enum AuthorDirectory {
         cacheStore.profile(forAuthorID: authorID, authorName: authorName, domain: rawDomain)
     }
 
+    /// Thread-safe signal-driven check returning `true` if the local Author Registry cache has
+    /// observed a non-personal-site writer or multiple distinct writers on `rawDomain`.
+    public nonisolated static func hasMultiAuthorSignal(forDomain rawDomain: String) -> Bool {
+        cacheStore.hasMultiAuthorSignal(forDomain: rawDomain)
+    }
+
     // MARK: - Strict MainActor Directory Lookups & Persistence
 
     /// Bare-domain lookup — ONLY returns verified personal sites (`isPersonalSite == true`)

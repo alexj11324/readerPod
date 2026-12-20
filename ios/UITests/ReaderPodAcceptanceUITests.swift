@@ -415,6 +415,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Trending Feeds"].exists, "Legacy 'Trending Feeds' header must not appear")
         XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
+        XCTAssertFalse(app.otherElements["addSources.starterPacks"].exists, "Starter Packs carousel must not appear in Add Sources")
         snap("add_sources_popular")
 
         languageButton.tap()
@@ -464,6 +465,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Feeds empty state")
         XCTAssertFalse(app.buttons["inbox.toolbar.followingButton"].exists, "Empty Feeds must hide dead Following toolbar button")
         XCTAssertFalse(app.buttons["inbox.toolbar.moreButton"].exists, "Empty Feeds must hide disabled More toolbar button")
+        XCTAssertFalse(app.otherElements["feeds.empty.starterPacks"].exists, "Starter Packs carousel must not appear in Feeds empty state")
 
         XCTAssertFalse(
             app.buttons["feeds.empty.trending.language_picker"].exists,

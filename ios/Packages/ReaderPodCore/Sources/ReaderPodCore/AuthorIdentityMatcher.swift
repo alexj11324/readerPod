@@ -135,6 +135,40 @@ public enum AuthorIdentityMatcher {
         return candidate.trimmingCharacters(in: CharacterSet(charactersIn: ". "))
     }
 
+    /// Multi-tenant UGC / social / blogging / podcast hosting platform suffixes where a host's
+    /// favicon represents the shared hosting platform rather than an individual writer's site.
+    /// Strictly protocol/hosting platforms — NEVER editorial newspapers/magazines (AGENTS.md D9).
+    private static let multiTenantPlatformSuffixes: Set<String> = [
+        "substack.com",
+        "medium.com",
+        "x.com",
+        "twitter.com",
+        "youtube.com",
+        "youtu.be",
+        "github.com",
+        "zhihu.com",
+        "mp.weixin.qq.com",
+        "wordpress.com",
+        "blogspot.com",
+        "blogger.com",
+        "note.com",
+        "zenn.dev",
+        "qiita.com",
+        "hatenablog.com",
+        "hatenablog.jp",
+        "hatenadiary.com",
+        "hatenadiary.jp",
+        "podcasts.apple.com",
+        "open.spotify.com",
+        "beehiiv.com",
+        "ghost.io",
+        "notion.site",
+        "mirror.xyz",
+        "paragraph.xyz",
+        "reddit.com",
+        "linkedin.com"
+    ]
+
     /// Returns `true` if `rawDomain` is a shared-hosting / multi-author platform.
     public static func isSharedHostingDomain(_ rawDomain: String) -> Bool {
         let domain = normalizedDomain(from: rawDomain)
@@ -144,6 +178,23 @@ public enum AuthorIdentityMatcher {
         }
         for root in subdomainSharedHostingRoots where domain.hasSuffix(".\(root)") {
             return true
+        }
+        return false
+    }
+
+    /// Returns `true` when `rawDomain` (or any subdomain of it) belongs to a multi-tenant UGC,
+    /// social, blogging, or podcast hosting platform (e.g. `substack.com`, `foo.substack.com`,
+    /// `medium.com`, `x.com`, `wordpress.com`, `blogspot.com`, `hatenablog.com`, `zenn.dev`, `qiita.com`).
+    public static func isMultiTenantPlatformHost(_ rawDomain: String) -> Bool {
+        let domain = normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return false }
+        if isSharedHostingDomain(domain) {
+            return true
+        }
+        for suffix in multiTenantPlatformSuffixes {
+            if domain == suffix || domain.hasSuffix(".\(suffix)") {
+                return true
+            }
         }
         return false
     }

@@ -269,12 +269,9 @@ struct DiscoverWritersView: View {
                             } label: {
                                 VStack(spacing: 6) {
                                     AuthorPortraitAvatarView(
-                                        authorName: writer.title,
-                                        domain: writer.siteDomain,
-                                        authorID: writer.canonicalAuthorID,
-                                        size: 96,
-                                        cornerRadius: 48,
-                                        isCircular: true
+                                        authorName: writer.title, domain: writer.siteDomain, avatarURL: writer.resolvedIconURL,
+                                        authorID: writer.canonicalAuthorID, allowPersonalSiteIconFallback: true,
+                                        feedURL: effectiveFeedURL, size: 96, cornerRadius: 48, isCircular: true
                                     )
 
                                     VStack(spacing: 2) {
@@ -391,12 +388,9 @@ struct DiscoverWritersView: View {
             } label: {
                 HStack(spacing: 12) {
                     AuthorPortraitAvatarView(
-                        authorName: writer.title,
-                        domain: writer.siteDomain,
-                        authorID: writer.canonicalAuthorID,
-                        size: 44,
-                        cornerRadius: 22,
-                        isCircular: true
+                        authorName: writer.title, domain: writer.siteDomain, avatarURL: writer.resolvedIconURL,
+                        authorID: writer.canonicalAuthorID, allowPersonalSiteIconFallback: true,
+                        feedURL: effectiveFeedURL, size: 44, cornerRadius: 22, isCircular: true
                     )
                     VStack(alignment: .leading, spacing: 2) {
                         Text(writer.title)
@@ -446,10 +440,8 @@ struct DiscoverWritersView: View {
             title: writer.title,
             sourceKind: .writer,
             authorID: writer.canonicalAuthorID,
-            authorAvatarURL: AuthorAvatarCache.url(
-                authorID: writer.canonicalAuthorID,
-                authorName: writer.title,
-                domain: writer.siteDomain
+            authorAvatarURL: writer.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
+                authorID: writer.canonicalAuthorID, authorName: writer.title, domain: writer.siteDomain
             )?.absoluteString,
             siteDomainOverride: writer.siteDomain,
             fallbackFeedURL: writer.fallbackFeedURL
@@ -708,14 +700,30 @@ struct FeedDetailView: View {
     private var feedHeaderIcon: some View {
         switch target {
         case .subscription(let sub) where sub.sourceKind == .writer:
-            AuthorPortraitAvatarView(authorName: sub.title, domain: sub.siteDomain, avatarURL: sub.authorAvatarURL.flatMap(URL.init(string:)), authorID: sub.authorID, size: 88, cornerRadius: 44, isCircular: true)
+            AuthorPortraitAvatarView(
+                authorName: sub.title, domain: sub.siteDomain,
+                avatarURL: sub.authorAvatarURL.flatMap(URL.init(string:)) ?? directoryItem?.resolvedIconURL,
+                authorID: sub.authorID, allowPersonalSiteIconFallback: true, feedURL: sub.feedURL,
+                size: 88, cornerRadius: 44, isCircular: true
+            )
         case .subscription(let sub) where sub.sourceKind == .newsletter:
-            NewsletterSenderBadgeView(senderName: sub.title, domain: sub.siteDomain, size: 88, cornerRadius: 22)
+            NewsletterSenderBadgeView(
+                senderName: sub.title, domain: sub.siteDomain, iconURL: directoryItem?.resolvedIconURL,
+                size: 88, cornerRadius: 22
+            )
         default:
             if let directoryItem, directoryItem.resolvedFollowedSourceKind == .writer {
-                AuthorPortraitAvatarView(authorName: directoryItem.title, domain: directoryItem.siteDomain, authorID: directoryItem.canonicalAuthorID, size: 88, cornerRadius: 44, isCircular: true)
+                AuthorPortraitAvatarView(
+                    authorName: directoryItem.title, domain: directoryItem.siteDomain,
+                    avatarURL: directoryItem.resolvedIconURL, authorID: directoryItem.canonicalAuthorID,
+                    allowPersonalSiteIconFallback: true, feedURL: effectiveFeedURL,
+                    size: 88, cornerRadius: 44, isCircular: true
+                )
             } else {
-                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 88, cornerRadius: 22, isCircular: false, preferSiteIconOnly: true)
+                SourceFaviconView(
+                    domain: target.domain, fallbackTitle: target.title, artworkURL: directoryItem?.resolvedIconURL,
+                    size: 88, cornerRadius: 22, isCircular: false, preferSiteIconOnly: directoryItem?.resolvedIconURL == nil
+                )
             }
         }
     }
@@ -761,11 +769,18 @@ struct FeedDetailView: View {
                             store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
                             showLocalToast(String(localized: "Unfollowed \(effectiveTitle)")) { store.restoreSubscription(sub) }
                         } else if let directoryItem {
+                            let kind = directoryItem.resolvedFollowedSourceKind
+                            let resolvedAvatar = kind == .writer
+                                ? (directoryItem.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
+                                    authorID: directoryItem.canonicalAuthorID, authorName: directoryItem.title, domain: directoryItem.siteDomain
+                                )?.absoluteString)
+                                : nil
                             if store.subscribeFeed(
                                 urlString: effectiveFeedURL,
                                 title: directoryItem.title,
-                                sourceKind: directoryItem.resolvedFollowedSourceKind,
-                                authorID: directoryItem.authorID,
+                                sourceKind: kind,
+                                authorID: kind == .writer ? directoryItem.canonicalAuthorID : directoryItem.authorID,
+                                authorAvatarURL: resolvedAvatar,
                                 siteDomainOverride: directoryItem.siteDomain,
                                 fallbackFeedURL: directoryItem.fallbackFeedURL
                             ) {
@@ -869,7 +884,10 @@ struct FeedDetailView: View {
                                     HStack(alignment: .top, spacing: 8) {
                                         Button { openPreviewEntry(entry, index: row.index) } label: {
                                             HStack(alignment: .top, spacing: 12) {
-                                                SourceFaviconView(domain: target.domain, fallbackTitle: target.title, size: 40, cornerRadius: 10, isCircular: false, preferSiteIconOnly: true)
+                                                SourceFaviconView(
+                                                    domain: target.domain, fallbackTitle: target.title, artworkURL: directoryItem?.resolvedIconURL,
+                                                    size: 40, cornerRadius: 10, isCircular: false, preferSiteIconOnly: directoryItem?.resolvedIconURL == nil
+                                                )
                                                 VStack(alignment: .leading, spacing: 4) {
                                                     Text(entry.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
                                                     if !entry.summary.isEmpty {
@@ -951,7 +969,15 @@ struct FeedDetailView: View {
         }
         .onAppear { rebuildDerivedSnapshotIfNeeded() }
         .onChange(of: currentDerivedKey) { _, _ in rebuildDerivedSnapshotIfNeeded() }
-        .task(id: target.feedURL) { await loadLiveFeedPreview(trigger: "initial_open", isRetry: false) }
+        .task(id: target.feedURL) {
+            if let directoryItem, directoryItem.resolvedFollowedSourceKind == .writer {
+                _ = await AuthorDirectory.hydrateWritersBatch([directoryItem.writerBatchLookupItem])
+            } else if case .subscription(let sub) = target, sub.sourceKind == .writer {
+                let id = sub.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(domain: sub.siteDomain, authorName: sub.title)
+                _ = await AuthorDirectory.hydrateWritersBatch([AuthorBatchLookupItem(authorID: id, domain: sub.siteDomain, authorName: sub.title)])
+            }
+            await loadLiveFeedPreview(trigger: "initial_open", isRetry: false)
+        }
         .alert(
             "Unable to Follow Feed",
             isPresented: Binding(get: { feedErrorAlertMessage != nil }, set: { if !$0 { feedErrorAlertMessage = nil } })

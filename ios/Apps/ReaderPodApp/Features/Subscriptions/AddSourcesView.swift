@@ -34,13 +34,11 @@ public struct AddSourcesView: View {
     private enum AddSourcesModalSheet: Identifiable {
         case languagePicker
         case routeBuilder(initialBuilderID: String?)
-        case starterPack(FeedStarterPackDTO)
 
         var id: String {
             switch self {
             case .languagePicker: return "language-picker"
             case .routeBuilder(let id): return "route-builder-\(id ?? "default")"
-            case .starterPack(let pack): return "starter-pack-\(pack.id)"
             }
         }
     }
@@ -134,10 +132,24 @@ public struct AddSourcesView: View {
         FeedDirectoryService.canonicalLangsKey(for: activeLanguageFilter)
     }
 
-    private var categoryDirectoryItems: [FeedDirectoryItemDTO] {
-        feedDirectory.filteredItems(
+    private var visibleCategories: [FeedDirectoryCategory] {
+        feedDirectory.visibleCategories(languages: activeLanguageFilter)
+    }
+
+    private var effectiveSelectedCategory: FeedDirectoryCategory? {
+        if visibleCategories.contains(selectedCategory) {
+            return selectedCategory
+        }
+        return visibleCategories.first
+    }
+
+    private func categoryDirectoryItems(for category: FeedDirectoryCategory) -> [FeedDirectoryItemDTO] {
+        if category == .popular {
+            return feedDirectory.popularItems(languages: activeLanguageFilter, limit: 200)
+        }
+        return feedDirectory.filteredItems(
             languages: activeLanguageFilter,
-            category: selectedCategory,
+            category: category,
             query: ""
         )
     }
@@ -148,10 +160,6 @@ public struct AddSourcesView: View {
 
     private var visibleRouteBuilders: [PlatformRouteBuilderDTO] {
         feedDirectory.visibleRouteBuilders(languages: activeLanguageFilter)
-    }
-
-    private var visibleStarterPacks: [FeedStarterPackDTO] {
-        feedDirectory.visibleStarterPacks(languages: activeLanguageFilter)
     }
 
     private var matchingDirectoryItems: [FeedDirectoryItemDTO] {
@@ -213,17 +221,30 @@ public struct AddSourcesView: View {
 
     private var visibleHydrationCandidates: [AuthorBatchLookupItem] {
         if !trimmedQuery.isEmpty {
-            return matchingDirectoryWriters.prefix(25).map(\.writerBatchLookupItem)
+            var candidates = matchingDirectoryWriters.map(\.writerBatchLookupItem)
+            let resolvedWriters = remoteResolveCandidates
+                .map { $0.toDirectoryItemDTO() }
+                .filter { $0.resolvedFollowedSourceKind == .writer }
+                .map(\.writerBatchLookupItem)
+            candidates.append(contentsOf: resolvedWriters)
+            return Array(candidates.prefix(25))
         }
-        guard selectedCategory == .writers else { return [] }
-        return feedDirectory.filteredWriters(languages: activeLanguageFilter, limit: 25).map(\.writerBatchLookupItem)
+        guard let activeCategory = effectiveSelectedCategory else { return [] }
+        if activeCategory == .writers {
+            return feedDirectory.filteredWriters(languages: activeLanguageFilter, limit: 25).map(\.writerBatchLookupItem)
+        }
+        return categoryDirectoryItems(for: activeCategory)
+            .filter { $0.resolvedFollowedSourceKind == .writer }
+            .prefix(25)
+            .map(\.writerBatchLookupItem)
     }
 
     private var hydrationBatchTaskID: String {
         guard selectedTab == .feedsAndWriters else { return "newsletters" }
-        let writerDigest = visibleHydrationCandidates.prefix(6).compactMap(\.authorID).joined(separator: ",")
+        let writerDigest = visibleHydrationCandidates.prefix(12).compactMap(\.authorID).joined(separator: ",")
+        let activeSlug = effectiveSelectedCategory?.rawValue ?? "none"
         return trimmedQuery.isEmpty
-            ? "catalog-\(selectedCategory.rawValue)-\(directoryReloadTaskID)-\(writerDigest)"
+            ? "catalog-\(activeSlug)-\(directoryReloadTaskID)-\(writerDigest)"
             : "search:\(trimmedQuery.lowercased())-\(writerDigest)"
     }
 
@@ -346,13 +367,6 @@ public struct AddSourcesView: View {
                         initialBuilderID: initialID,
                         onFollowed: { showStatusBanner($0) }
                     )
-                case .starterPack(let pack):
-                    StarterPackDetailSheet(
-                        store: store,
-                        pack: pack,
-                        rsshubEnabled: feedDirectory.rsshubEnabled,
-                        onBatchFollowed: { showStatusBanner($0) }
-                    )
                 }
             }
             .overlay(alignment: .bottom) {
@@ -401,6 +415,11 @@ public struct AddSourcesView: View {
             #if DEBUG && targetEnvironment(simulator)
             AddSourcesSnapshotWitness.signal("surface-appeared")
             #endif
+        }
+        .onChange(of: visibleCategories) { _, updated in
+            if !updated.contains(selectedCategory), let first = updated.first {
+                selectedCategory = first
+            }
         }
         .task(id: directoryReloadTaskID) {
             await feedDirectory.loadDirectoryIfNeeded(languages: activeLanguageFilter)
@@ -468,8 +487,11 @@ public struct AddSourcesView: View {
 
     private var feedsAndWritersContent: some View {
         VStack(spacing: 0) {
-            if trimmedQuery.isEmpty {
-                FeedDirectoryCategoryBar(selectedCategory: $selectedCategory)
+            if trimmedQuery.isEmpty && !visibleCategories.isEmpty {
+                FeedDirectoryCategoryBar(
+                    categories: visibleCategories,
+                    selectedCategory: $selectedCategory
+                )
             }
 
             ScrollView {
@@ -507,8 +529,17 @@ public struct AddSourcesView: View {
                                 }
                             }
                             .padding(.top, DesignTokens.Spacing.xxl)
-                        } else if selectedCategory == .writers {
-                            if !dynamicWriterGroups.isEmpty {
+                        } else if feedDirectory.isLoadingDirectory && visibleCategories.isEmpty {
+                            HStack(spacing: DesignTokens.Spacing.sm) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading feeds…")
+                                    .font(DesignTokens.Typography.footnote)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            }
+                            .padding(.horizontal, DesignTokens.Spacing.lg)
+                            .padding(.vertical, DesignTokens.Spacing.md)
+                        } else if let activeCategory = effectiveSelectedCategory {
+                            if activeCategory == .writers {
                                 ForEach(dynamicWriterGroups) { group in
                                     AddSourcesWriterCarouselSection(
                                         group: group,
@@ -522,22 +553,23 @@ public struct AddSourcesView: View {
                             } else {
                                 directorySection(
                                     title: nil,
-                                    items: []
+                                    category: activeCategory,
+                                    items: categoryDirectoryItems(for: activeCategory)
                                 )
                             }
                         } else {
-                            if selectedCategory == .popular && !visibleStarterPacks.isEmpty {
-                                StarterPacksCarouselSection(
-                                    store: store,
-                                    packs: visibleStarterPacks,
-                                    rsshubEnabled: feedDirectory.rsshubEnabled,
-                                    accessibilityPrefix: "addSources",
-                                    onSelectPack: { activeModalSheet = .starterPack($0) }
-                                )
-                            }
-                            directorySection(
-                                title: (selectedCategory == .popular && !visibleStarterPacks.isEmpty) ? "Popular" : nil,
-                                items: categoryDirectoryItems
+                            AddSourcesEmptyLanguageActionsView(
+                                hasRouteBuilders: !visibleRouteBuilders.isEmpty,
+                                isShowingAllLanguages: languagePreferences.feedDiscoveryShowAllLanguages,
+                                onOpenRouteBuilder: {
+                                    activeModalSheet = .routeBuilder(initialBuilderID: visibleRouteBuilders.first?.id)
+                                },
+                                onOpenNewsletters: {
+                                    selectedTab = .newsletters
+                                },
+                                onShowAllLanguages: {
+                                    languagePreferences.feedDiscoveryShowAllLanguages = true
+                                }
                             )
                         }
                     } else {
@@ -605,11 +637,12 @@ public struct AddSourcesView: View {
 
     private func directorySection(
         title: LocalizedStringKey?,
+        category: FeedDirectoryCategory,
         items: [FeedDirectoryItemDTO]
     ) -> some View {
         FeedDirectoryListSection(
             title: title,
-            emptyCategoryTitle: selectedCategory.title,
+            emptyCategoryTitle: category.title,
             items: items,
             isLoading: feedDirectory.isLoadingDirectory,
             rsshubEnabled: feedDirectory.rsshubEnabled,
@@ -811,11 +844,11 @@ public struct AddSourcesView: View {
             sourceKind: kind,
             authorID: kind == .writer ? item.canonicalAuthorID : item.authorID,
             authorAvatarURL: kind == .writer
-                ? AuthorAvatarCache.url(
+                ? (item.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
                     authorID: item.canonicalAuthorID,
                     authorName: item.title,
                     domain: item.siteDomain
-                )?.absoluteString
+                )?.absoluteString)
                 : nil,
             siteDomainOverride: item.siteDomain,
             fallbackFeedURL: item.fallbackFeedURL,
