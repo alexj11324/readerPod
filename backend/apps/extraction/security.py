@@ -69,15 +69,29 @@ def _remove_dot_segments(path: str) -> str:
 
 def canonicalize_url(raw_url: str) -> tuple[str, str]:
     """Normalize a URL, strip known tracking parameters, and return (canonical_url, sha256_hash)."""
-    parsed = urlsplit(raw_url.strip())
+    try:
+        parsed = urlsplit(raw_url.strip())
+    except ValueError as exc:
+        raise UnsafeURLError(f"Malformed URL: {exc}") from exc
     scheme = parsed.scheme.lower()
     if scheme not in {"http", "https"}:
         raise UnsafeURLError(f"Unsupported URL scheme: {scheme or '<empty>'}")
     if not parsed.hostname:
         raise UnsafeURLError("URL missing hostname")
 
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise UnsafeURLError(f"Invalid URL port: {exc}") from exc
+
     host = parsed.hostname.lower()
-    port = f":{parsed.port}" if parsed.port and not ((scheme == "http" and parsed.port == 80) or (scheme == "https" and parsed.port == 443)) else ""
+    formatted_host = f"[{host}]" if ":" in host else host
+    port = (
+        f":{parsed_port}"
+        if parsed_port
+        and not ((scheme == "http" and parsed_port == 80) or (scheme == "https" and parsed_port == 443))
+        else ""
+    )
     path = parsed.path or "/"
     # Match WHATWG/Edge dot-segment normalization without treating a leading "//" in the path
     # as a hostname or collapsing significant repeated slashes inside the path.
@@ -93,7 +107,7 @@ def canonicalize_url(raw_url: str) -> tuple[str, str]:
     filtered_query.sort()
     query = urlencode(filtered_query, doseq=True)
 
-    canonical = urlunsplit((scheme, f"{host}{port}", path, query, ""))
+    canonical = urlunsplit((scheme, f"{formatted_host}{port}", path, query, ""))
     url_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return canonical, url_hash
 
@@ -102,8 +116,16 @@ def assert_safe_public_url(raw_url: str, resolve_dns: bool = False) -> str:
     """Block loopback, private, link-local, multicast, and reserved IP targets (SSRF guard)."""
     canonical, _ = canonicalize_url(raw_url)
     host = urlsplit(canonical).hostname or ""
+    if "%" in host:
+        raise UnsafeURLError(f"Blocked scoped IPv6 hostname: {host}")
+    host_clean = host.rstrip(".")
 
-    if host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
+    if (
+        host_clean in {"localhost", "localhost.localdomain"}
+        or host_clean.endswith(".localhost")
+        or host_clean.endswith(".local")
+        or host_clean.endswith(".internal")
+    ):
         raise UnsafeURLError(f"Blocked internal hostname: {host}")
 
     # Direct IP literal check
@@ -132,8 +154,11 @@ def assert_safe_public_url(raw_url: str, resolve_dns: bool = False) -> str:
 
 
 def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip.ipv4_mapped)
     return (
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_multicast

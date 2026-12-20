@@ -1054,15 +1054,16 @@ def list_library_items(
             items = [item for item in items if _matches_query(item, query_lower)]
 
         if sort == "manual":
-            items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp()))
+            items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp(), i.id))
         elif sort == "date_added":
-            items.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp()))
+            items.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp(), i.id))
         elif sort == "length":
             items.sort(
                 key=lambda i: (
                     not i.is_pinned,
                     _estimated_minutes(i.article),
                     -i.saved_at.timestamp(),
+                    i.id,
                 )
             )
         elif sort == "publish_date":
@@ -1072,6 +1073,7 @@ def list_library_items(
                     i.article.published_at is None,
                     -(i.article.published_at.timestamp()) if i.article.published_at else 0.0,
                     -i.saved_at.timestamp(),
+                    i.id,
                 )
             )
 
