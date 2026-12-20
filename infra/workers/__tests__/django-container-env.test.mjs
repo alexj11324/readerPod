@@ -187,3 +187,24 @@ describe("DjangoBackendContainer R2 & Migration Readiness Wiring", () => {
     assert.doesNotMatch(workflow.split("\n  publish-backend:")[1], /PROD_DATABASE_URL|manage\.py migrate/);
   });
 });
+
+it("optional storage, database and mail settings stay isolated across successive container starts", () => {
+  const settings = {
+    CF_ACCOUNT_ID: "fixture-account", CLOUDFLARE_R2_ENDPOINT: "https://storage.example.org",
+    CLOUDFLARE_R2_ACCESS_KEY_ID: "fixture-key", CLOUDFLARE_R2_SECRET_ACCESS_KEY: "fixture-value",
+    DATABASE_URL: "postgres://localhost/fixture", EMAIL_WORKER_SECRET: "synthetic-inbound",
+    READERPOD_NEWSLETTER_DOMAIN: "mail.getreaderpod.app", DJANGO_DEBUG: "false",
+  };
+  const keys = Object.keys(settings);
+  for (let mask = 0; mask < (1 << keys.length); mask++) {
+    const input = Object.fromEntries(keys.filter((_, i) => mask & (1 << i)).map(key => [key, settings[key]]));
+    const vars = new DjangoBackendContainer({}, input).envVars;
+    const fallback = input.CF_ACCOUNT_ID ? "https://fixture-account.r2.cloudflarestorage.com" : undefined;
+    assert.equal(vars.CLOUDFLARE_R2_ENDPOINT, input.CLOUDFLARE_R2_ENDPOINT ?? fallback);
+    assert.equal(vars.DJANGO_DEBUG, "false");
+    assert.notEqual(vars.DJANGO_AUTO_MIGRATE, "true");
+    for (const key of keys.filter(key => !["CLOUDFLARE_R2_ENDPOINT", "DJANGO_DEBUG"].includes(key))) {
+      assert.equal(vars[key], input[key], "setting " + key + " for combination " + mask);
+    }
+  }
+});

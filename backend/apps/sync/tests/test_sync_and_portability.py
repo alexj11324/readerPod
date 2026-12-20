@@ -1910,3 +1910,36 @@ def test_saved_read_replay_is_bound_to_observation_instant(sync_client, sync_use
     assert snapshot["snapshot_cursor"] == initial["server_seq"]
     assert len(snapshot["items"]) == 1
     assert snapshot["items"][0]["occurred_at"] == original
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("target", ["alice", "bob"])
+@pytest.mark.parametrize("count", [1, 2, 7])
+def test_erasing_either_reader_preserves_peer_and_public_versions(sync_users, target, count):
+    """Personal translations on the same public work have separate lifetimes."""
+    zone = CanonicalArticle.VisibilityZone
+    copies = []
+    for i in range(count):
+        article, _ = _seed_library_item(
+            sync_users["alice"], url=f"https://example.com/essay/{i}", visibility_zone=zone.PUBLIC
+        )
+        for name in [None, "bob", "alice"] if i % 2 else ["alice", "bob", None]:
+            artifact, keys = _seed_translation_bundle(
+                article=article,
+                visibility_zone=zone.PRIVATE if name else zone.PUBLIC,
+                owner=sync_users[name] if name else None,
+                translated_text=f"译稿 {name} {i}",
+            )
+            contents = {k: content_store.get_text(k) for k in keys}
+            assert all(contents.values())
+            copies.append((name, artifact.pk, contents))
+
+    report = _purge_owner_application_storage(user=sync_users[target])
+    assert report.r2_verified_empty
+    assert report.pg_rows_deleted["private_translations"] == count
+    for name, artifact_id, contents in copies:
+        retained = name != target
+        assert TranslationArtifact.objects.filter(pk=artifact_id).exists() == retained
+        assert TranslationSegment.objects.filter(artifact_id=artifact_id).exists() == retained
+        for key, before in contents.items():
+            assert content_store.get_text(key) == (before if retained else None)

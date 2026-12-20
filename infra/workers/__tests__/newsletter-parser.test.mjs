@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
+import { handleInboundForwardedEmail } from "../integrations.ts";
 import { parseMarkdownToCanonicalDocument } from "../markdown-content.ts";
 import {
   NEWSLETTER_CONTENT_FORMAT,
@@ -482,4 +483,80 @@ describe("Canonical Newsletter MIME & Semantic Parser (Content G — Issue #38, 
       doc.blocks.map((b) => b.locator_id)
     );
   });
+});
+
+it("Gmail and forwarded MIME yield identical private prose across encodings and scripts", async t => {
+  const external = t.mock.method(globalThis, "fetch", () => assert.fail("mail must be parsed offline"));
+  for (const text of ["An editorial letter", "书评与访谈", "Café e\u0301 📖", "مجلة العلوم"]) {
+    for (const repeats of [1, 3, 12]) {
+      const html = "<html><body>" + ("<p>" + text + " " + text + ".</p>").repeat(repeats) +
+        '<p><a href="https://journal.example/essays/12">Read the essay</a></p></body></html>';
+      const gmail = extractGmailStructuredBodies({
+        mimeType: "text/html", headers: [{ name: "Content-Type", value: "text/html; charset=utf-8" }],
+        body: { data: toBase64Url(html) },
+      });
+      const envelope = { id: "mail-test", threadId: "thread", title: "Newsletter", senderName: "Editor",
+        senderEmail: "editor@journal.example", receivedAt: "2026-12-01T00:00:00.000Z" };
+      const baseline = await normalizeNewsletterDocument({ ...envelope, source: "gmail", html: gmail.html, plain: gmail.plain });
+      assert.ok(baseline.markdown_body.includes(text.normalize("NFC")) || baseline.markdown_body.includes(text));
+      for (const encoding of ["base64", "8bit"]) {
+        const raw = ["From: Editor <editor@journal.example>", "Subject: Newsletter", "MIME-Version: 1.0",
+          "Content-Type: text/html; charset=utf-8", "Content-Transfer-Encoding: " + encoding, "",
+          encoding === "8bit" ? html : Buffer.from(html).toString("base64")].join("\r\n");
+        const fields = await parseRawEmailWithPostalMime(new TextEncoder().encode(raw));
+        const delivered = await normalizeNewsletterDocument({
+          ...envelope, source: "forwarding", html: fields.html, plain: fields.plain,
+        });
+        assert.equal(delivered.visibility_zone, "private");
+        assert.equal(delivered.markdown_body, baseline.markdown_body);
+        assert.equal(delivered.content_sha256, baseline.content_sha256);
+        assert.equal(delivered.word_count, baseline.word_count);
+        assert.equal(delivered.estimated_read_minutes, baseline.estimated_read_minutes);
+      }
+    }
+  }
+  assert.equal(external.mock.callCount(), 0);
+});
+
+it("forwarding preserves the assigned alias and only reports accepted messages as stored", async () => {
+  const raw = ["From: Editor <editor@journal.example>", "Message-ID: <issue-42@journal.example>",
+    "Subject: Fwd: Fw: Monthly journal", "Content-Type: text/plain; charset=utf-8", "",
+    "The editorial body for this edition."].join("\r\n");
+  for (const local of ["rp-aa", "RP-Reader12", "rp-first_last", "rp-" + "z".repeat(61)]) {
+    for (const to of [local + "@mail.getreaderpod.app", "Reader <" + local + "+latest@MAIL.GETREADERPOD.APP>"]) {
+      for (const status of ["queued", "ignored_duplicate", "unavailable", "unconfigured"]) {
+        const failures = [];
+        const deliveries = [];
+        const configured = status !== "unconfigured";
+        const message = {
+          to, from: "editor@journal.example",
+          headers: new Headers({ "Authentication-Results": "mx.example; spf=pass; dkim=pass" }),
+          get raw() {
+            assert.ok(configured, "read a message with no configured destination");
+            return new Response(raw).body;
+          },
+          setReject: reason => failures.push(reason),
+        };
+        const result = await handleInboundForwardedEmail(message,
+          configured ? { EMAIL_WORKER_SECRET: "fixture" } : {}, undefined, {
+            async fetchBackend(request) {
+              deliveries.push(await request.json());
+              return Response.json({ status, job_id: "issue-42" });
+            },
+          });
+        assert.equal(result.stored, status === "queued");
+        assert.equal(Boolean(result.duplicate), status === "ignored_duplicate");
+        assert.equal(failures.length, Number(status === "unavailable" || !configured));
+        assert.equal(deliveries.length, Number(configured));
+        if (!configured) continue;
+        const [payload] = deliveries;
+        assert.equal(payload.recipient_local_part, local.toLowerCase());
+        assert.equal(payload.subject, "Monthly journal");
+        assert.equal(payload.sender_email, "editor@journal.example");
+        assert.equal(payload.spf_pass, true);
+        assert.equal(payload.dkim_pass, true);
+        assert.match(payload.markdown_body, /editorial body/);
+      }
+    }
+  }
 });

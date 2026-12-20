@@ -542,6 +542,32 @@ assert pair_trial([],initial_drift=True)==(["recheck"],1,(m.Reason.POSITION,None
 for denial in (m.Reason.PROBE_401,m.Reason.PROBE_403):
     assert pair_trial([m.ReleaseStepError(denial)])==(["recheck","typed"],1,(denial,denial))
 
+def verify_bounded_rechecks():
+    """Only transient failures may continue. Every retry must recheck ownership."""
+    for count in range(9):
+        failures = [TimeoutError() if i % 2 == 0 else ConnectionResetError() for i in range(count)]
+        calls, waits, error = pair_trial(list(failures))
+        attempts = min(count + 1, 7)
+        assert calls == ["recheck", "typed"] * attempts
+        assert waits == attempts
+        assert (error is None) == (count < 7)
+        if count >= 7:
+            assert error == (m.Reason.TIMEOUT, m.Reason.TIMEOUT)
+        else:
+            for reason in (m.Reason.PROBE_PAIR, m.Reason.PROBE_503, m.Reason.PROBE_404):
+                calls, waits, error = pair_trial([*failures, m.ReleaseStepError(reason), TimeoutError()])
+                assert calls == ["recheck", "typed"] * attempts
+                assert waits == attempts
+                assert error == (m.Reason.TIMEOUT if count else reason, reason)
+        if count:
+            calls, waits, error = pair_trial(list(failures), competing=True)
+            assert calls == ["recheck", "typed", "recheck"]
+            assert waits == 2 and error == (m.Reason.TIMEOUT, m.Reason.POSITION)
+
+
+verify_bounded_rechecks()
+
+
 def retry_actual_transport(wrap):
     from contextlib import contextmanager
     challenges=[]

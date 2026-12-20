@@ -472,3 +472,40 @@ test("handleEntityResolve fails closed on cost kill switch before outbound AI tr
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Feed verification depends on the XML root across prolog combinations (#174, #175, #185)", async t => {
+  const parts = [
+    '<?xml version="1.0"?>',
+    '<?xml-stylesheet type="text/xsl" href="/style.xsl"?>',
+    '<!-- <rss> decoy -->',
+    '<!DOCTYPE ROOT [ <!ENTITY publisher "A > B"> ]>',
+  ];
+  let document;
+  let feedReads = 0;
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = new URL(input instanceof Request ? input.url : input);
+    if (url.pathname.includes("/compat/chat/completions")) {
+      return makeOpenAICompatibleJsonResponse({
+        display_name: "Example", is_personal_site: false, feed_url: urlForFeed,
+      });
+    }
+    if (url.href === urlForFeed) {
+      feedReads++;
+      return new Response(document, { headers: { "Content-Type": "application/xml" } });
+    }
+    return new Response("<html><title>example.com</title></html>", { headers: { "Content-Type": "text/html" } });
+  });
+  const urlForFeed = "https://example.com/feed";
+  for (let mask = 0; mask < 2 ** parts.length; mask++) {
+    const prolog = parts.filter((_, i) => mask & (1 << i)).join("\n");
+    for (const root of ["rss", "feed", "Feed", "feedback"]) {
+      document = prolog.replace("ROOT", root) + `\n<${root}><channel><rss/></channel></${root}>`;
+      const before = feedReads;
+      const response = await handleEntityResolve(makeResolveRequest("example.com"), { CF_AIG_TOKEN: "test-token" });
+      assert.equal(response.status, 200);
+      assert.equal(feedReads, before + 1);
+      const expected = ["rss", "feed"].includes(root) ? urlForFeed : null;
+      assert.equal((await response.json()).feed_url, expected, `mask=${mask} root=${root}`);
+    }
+  }
+});
