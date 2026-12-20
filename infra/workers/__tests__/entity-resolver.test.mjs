@@ -349,6 +349,40 @@ test("handleEntityResolve rejects capitalized non-Atom Feed roots", async () => 
   }
 });
 
+test("feed classification and the stable cache URL depend on the XML root after the prolog", async t => {
+  let xml;
+  const request = "https://journal.example/feed";
+  const writes = [];
+  const caches = globalThis.caches;
+  t.after(() => { globalThis.caches = caches; });
+  globalThis.caches = { default: {
+    match: async () => undefined,
+    put: async (key, value) => writes.push([new URL(key.url).pathname, (await value.clone().json()).feed_url]),
+  } };
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    if (url === "https://journal.example/") return new Response("<html><head><title>Journal</title></head></html>");
+    if (url === request) return Response.redirect("https://static.example/temporary-feed", 302);
+    if (url === "https://static.example/temporary-feed") return new Response(xml, { headers: { "Content-Type": "application/xml" } });
+    if (url.includes("/compat/chat/completions")) return makeOpenAICompatibleJsonResponse({
+      display_name: "Journal", is_personal_site: false, feed_url: request,
+    });
+    throw new Error("Unexpected source");
+  });
+  for (const prefix of [
+    "", "<?xml version='1.0'?><?xml-stylesheet type='text/xsl' href='/rss.xsl'?>",
+    "<!-- <not-feed/> -->", "<!DOCTYPE rss [<!-- > ] --><?note value='>'?><!ELEMENT rss ANY>]>",
+  ]) {
+    for (const root of ["rss", "feed", "rdf:RDF", "feedback", "Feed", "rss-not-a-feed"]) {
+      xml = prefix + "<" + root + "><rss/></" + root + ">";
+      const result = await handleEntityResolve(makeResolveRequest("journal.example"), { CF_AIG_TOKEN: "fixture" });
+      const expected = ["rss", "feed", "rdf:RDF"].includes(root) ? request : null;
+      assert.equal((await result.json()).feed_url, expected, xml);
+      assert.deepEqual(writes.at(-1), ["/v3/entities/journal.example", expected]);
+    }
+  }
+});
+
 test("handleEntityResolve caches stable candidate URLs instead of temporary redirect targets", async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async (input) => {

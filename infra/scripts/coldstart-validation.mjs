@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 // Local cold-start validation driver for Issue #12.
 //
 // Runs the REAL cold-start selection + enrichment pipeline end-to-end against live
@@ -44,7 +45,7 @@ function dumpStore(store, path) {
   fs.writeFileSync(path, JSON.stringify({ objects: Object.fromEntries(store) }));
 }
 
-function createFileBackedR2Bucket(store) {
+export function createFileBackedR2Bucket(store) {
   const encode = async (value) => {
     if (typeof value === "string") return Buffer.from(value, "utf8").toString("base64");
     if (value instanceof ArrayBuffer) return Buffer.from(value).toString("base64");
@@ -159,7 +160,7 @@ const fetchStats = {
 };
 const perSeedEnrichMs = new Map(); // seedKey -> elapsed wall-clock ms (last attempt)
 const _origFetch = globalThis.fetch;
-globalThis.fetch = async (input, init) => {
+const measuredFetch = async (input, init) => {
   const started = Date.now();
   const host = (() => { try { return new URL(typeof input === "string" ? input : input.url).host; } catch { return "unknown"; } })();
   try {
@@ -701,7 +702,11 @@ async function main() {
   console.log(`summary: ${summaryPath}`);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+// Importing the local bucket for a test must not install instrumentation or run a crawl.
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  globalThis.fetch = measuredFetch;
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
