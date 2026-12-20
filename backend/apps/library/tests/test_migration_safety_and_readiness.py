@@ -260,3 +260,61 @@ def test_parse_database_url_preserves_planetscale_sslmode_verify_full():
     assert sqlite_cfg["ENGINE"] == "django.db.backends.sqlite3"
     assert sqlite_cfg["CONN_MAX_AGE"] == 0
     assert "sslmode" not in sqlite_cfg.get("OPTIONS", {})
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stage", ["load", "leaves", "plan", "read"])
+@pytest.mark.parametrize("failure", [RuntimeError, TimeoutError, ValueError])
+def test_deep_health_never_reports_ready_when_schema_inspection_is_incomplete(monkeypatch, stage, failure):
+    """A successful database ping cannot certify an unknown migration state."""
+
+    def fail(*_args):
+        raise failure("synthetic database detail")
+
+    def broken_plan():
+        yield SimpleNamespace(app_label="library", name="first"), False
+        fail()
+
+    def executor(_connection):
+        if stage == "load":
+            fail()
+        graph = SimpleNamespace(leaf_nodes=fail if stage == "leaves" else lambda: [])
+        return SimpleNamespace(
+            loader=SimpleNamespace(graph=graph),
+            migration_plan=fail if stage == "plan" else lambda _targets: broken_plan(),
+        )
+
+    with override_settings(
+        CLOUDFLARE_R2_ENDPOINT="https://example.r2.cloudflarestorage.com",
+        CLOUDFLARE_R2_ACCESS_KEY_ID="test-key-id",
+        CLOUDFLARE_R2_SECRET_ACCESS_KEY="test-secret-key",
+    ):
+        client = TestClient(api)
+        with monkeypatch.context() as patch:
+            patch.setattr("django.db.migrations.executor.MigrationExecutor", executor)
+            response = client.get("/health/deep")
+        assert response.status_code == 503
+        body = response.json()
+        assert body["status"] == "degraded"
+        assert body["db_ok"] is True
+        assert body["degraded_reasons"] == ["migration_check_failed"]
+        assert "synthetic database detail" not in response.content.decode()
+        assert client.get("/health/deep").status_code == 200
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("count", [0, 1, 2, 7, 25, 101])
+def test_deep_health_only_accepts_a_complete_empty_migration_plan(monkeypatch, count):
+    rows = [SimpleNamespace(app_label="library", name=f"{i:04}_example") for i in range(count)]
+    monkeypatch.setattr(MigrationExecutor, "migration_plan", lambda self, targets: [(row, False) for row in rows])
+    with override_settings(
+        CLOUDFLARE_R2_ENDPOINT="https://example.r2.cloudflarestorage.com",
+        CLOUDFLARE_R2_ACCESS_KEY_ID="test-key-id",
+        CLOUDFLARE_R2_SECRET_ACCESS_KEY="test-secret-key",
+    ):
+        response = TestClient(api).get("/health/deep")
+    body = response.json()
+    assert response.status_code == (503 if count else 200)
+    assert body["pending_migrations_count"] == count
+    assert body["pending_migrations"] == [f"library.{row.name}" for row in rows]
+    assert body["degraded_reasons"] == (["pending_migrations"] if count else [])

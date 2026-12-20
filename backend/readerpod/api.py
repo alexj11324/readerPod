@@ -168,7 +168,10 @@ def deep_health(request):
     degraded_reasons: list[str] = []
     if not db_ok:
         degraded_reasons.append(f"db_unreachable:{db_error or 'unknown'}")
-    if db_ok and pending_migrations:
+    elif db_error:
+        # A successful ping says nothing about the migration plan if its inspection failed.
+        degraded_reasons.append("migration_check_failed")
+    elif pending_migrations:
         degraded_reasons.append("pending_migrations")
     if db_vendor != "sqlite" and not r2_enabled:
         degraded_reasons.append("r2_credentials_missing")
