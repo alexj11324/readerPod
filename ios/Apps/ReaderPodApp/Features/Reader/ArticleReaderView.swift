@@ -19,8 +19,12 @@ public struct ArticleReaderView: View {
 
     @Environment(\.colorScheme) private var systemColorScheme
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.accessibilityReduceMotion) var reduceMotion
 
     @State var activeSheet: ReaderActiveSheet? = nil
+    @State var pendingSheetAfterDismiss: ReaderActiveSheet? = nil
+    @State var relatedNoteMatches: [NotebookRecallMatch] = []
+    @State var isRelatedNotesDismissed: Bool = false
     @State private var activeFullScreenMedia: ReaderFullScreenMedia? = nil
     @State private var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
@@ -47,7 +51,7 @@ public struct ArticleReaderView: View {
     @State private var isExtractingContent: Bool = false
     @State private var hasCompletedExtractionCheck: Bool = false
     @State private var heroLoadFailed: Bool = false
-    @State private var isScrolledPastMasthead: Bool = false
+    @State var isScrolledPastMasthead: Bool = false
     @State private var resolvedMastheadIsDarkSurface: Bool? = nil
     @State private var depthLease = ReaderDepthLease()
     @State private var completedExtractionTaskKey: String? = nil
@@ -567,6 +571,12 @@ public struct ArticleReaderView: View {
                 }
                 .padding(.bottom, 10)
             }
+            .overlay(alignment: .top) {
+                relatedNotesFloatingOverlay(
+                    showBrandMasthead: showBrandMasthead,
+                    isAwaitingExtraction: isAwaitingExtraction
+                )
+            }
             .safeAreaInset(edge: .top, spacing: 0) { hnDualCoreHeaderSwitcher }
     }
 
@@ -577,6 +587,7 @@ public struct ArticleReaderView: View {
         content
             .readerNativeFindHost(controller: findController)
             .task(id: findSnapshotKey) { refreshFindSnapshot() }
+            .task(id: notebookRecallTaskKey) { await runNotebookRecall() }
             .task(id: hnLookupTaskKey) { await runHNLookupIfEligible() }
             .task(id: readerArticleTaskKey) {
                 let taskKey = readerArticleTaskKey
@@ -646,6 +657,7 @@ public struct ArticleReaderView: View {
                 findController.requestDismissFindNavigator(); findController.clearResults()
                 scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
+                resetRelatedNotesState()
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
             }
             .onChange(of: displayBlocks.count) { _, _ in prefetchUpcomingArticleImages() }
@@ -750,7 +762,12 @@ public struct ArticleReaderView: View {
                 readerAuthorDetailDestination()
             }
             .navigationDestination(item: $pushedReaderArticle) { article in
-                ArticleReaderView(item: article, store: store)
+                if article.isTranscriptItem {
+                    TranscriptReaderView(item: article, store: store)
+                        .toolbarVisibility(.hidden, for: .tabBar)
+                } else {
+                    ArticleReaderView(item: article, store: store)
+                }
             }
             .sheet(item: $activeSheet, onDismiss: handleReaderSheetDismiss) { sheet in
                 readerSheetContent(for: sheet, proxy: proxy)

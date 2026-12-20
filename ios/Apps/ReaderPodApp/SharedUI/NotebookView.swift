@@ -120,6 +120,9 @@ private struct ArticleNotebookContentView: View {
     @State private var editingArticleNoteItem: LibraryItemViewModel? = nil
     @State private var isConfirmingClearHighlights: Bool = false
     @State private var toastState: NotebookToastState? = nil
+    @State private var reviewRecords: [String: HighlightReviewRecord] = [:]
+    @State private var dailyReviewDeck: [HighlightReviewCandidate] = []
+    @State private var isPresentingDailyReviewSheet: Bool = false
 
     private struct NotebookToastState: Equatable {
         let id = UUID()
@@ -309,6 +312,15 @@ private struct ArticleNotebookContentView: View {
                             }
                         }
                     } else {
+                        if !dailyReviewDeck.isEmpty {
+                            NotebookDailyReviewCard(
+                                deck: dailyReviewDeck,
+                                onStartReview: {
+                                    isPresentingDailyReviewSheet = true
+                                }
+                            )
+                        }
+
                         ForEach(groupedAnnotations) { group in
                             VStack(alignment: .leading, spacing: 16) {
                                 Button {
@@ -493,7 +505,20 @@ private struct ArticleNotebookContentView: View {
                     .fontWeight(.semibold)
                 }
             } else if hasCopyableContent {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if !store.annotations.isEmpty {
+                        Button {
+                            if dailyReviewDeck.isEmpty {
+                                refreshDailyReviewDeck()
+                            }
+                            isPresentingDailyReviewSheet = true
+                        } label: {
+                            Image(systemName: "book.closed")
+                                .font(.body.weight(.semibold))
+                        }
+                        .accessibilityLabel("Daily Review")
+                        .accessibilityIdentifier("notebook.toolbar.dailyReview")
+                    }
                     notebookOptionsMenu
                 }
             }
@@ -503,6 +528,16 @@ private struct ArticleNotebookContentView: View {
         }
         .task {
             store.hydrateHighlightsFromGRDB()
+        }
+        .task(id: store.annotationsRevision) {
+            guard !isPresentedAsSheet else { return }
+            let records = await HighlightReviewStore.shared.allRecords()
+            reviewRecords = records
+            refreshDailyReviewDeck()
+            if !store.annotations.isEmpty {
+                let activeIDs = Set(store.annotations.map(\.id))
+                await HighlightReviewStore.shared.prune(keeping: activeIDs)
+            }
         }
         .onChange(of: item?.id) { _, _ in
             autoSavedItemID = nil
@@ -558,6 +593,72 @@ private struct ArticleNotebookContentView: View {
                 }
             )
         }
+        .sheet(isPresented: $isPresentingDailyReviewSheet) {
+            let candidates = buildReviewCandidates()
+            let deck = dailyReviewDeck.isEmpty
+                ? HighlightReviewEngine.dailyDeck(from: candidates)
+                : dailyReviewDeck
+            NotebookDailyReviewSheetView(
+                store: store,
+                initialDeck: deck,
+                allCandidates: candidates,
+                onOpenSource: { candidate in
+                    guard let targetItem = store.items.first(where: {
+                        (!candidate.itemID.isEmpty && $0.id == candidate.itemID)
+                            || (!candidate.articleID.isEmpty && $0.articleID == candidate.articleID)
+                    }) else {
+                        return
+                    }
+                    store.pendingJumpLocatorID = candidate.locatorID
+                    onOpenArticle?(targetItem)
+                },
+                onJumpToArticleLocator: { targetItem, locatorID in
+                    store.pendingJumpLocatorID = locatorID
+                    onOpenArticle?(targetItem)
+                },
+                onReviewRecorded: { annotationID, record in
+                    reviewRecords[annotationID] = record
+                    refreshDailyReviewDeck()
+                }
+            )
+        }
+    }
+
+    private func buildReviewCandidates() -> [HighlightReviewCandidate] {
+        let itemMetaByID = Dictionary(
+            store.items.map { ($0.id, ($0.title, $0.sourceDomain)) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let itemMetaByArticleID = Dictionary(
+            store.items.compactMap { item -> (String, (String, String))? in
+                guard !item.articleID.isEmpty else { return nil }
+                return (item.articleID, (item.title, item.sourceDomain))
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+
+        let raw: [HighlightReviewCandidate] = store.annotations.map { ann in
+            let fallback = itemMetaByID[ann.itemID] ?? itemMetaByArticleID[ann.articleID]
+            let title = ann.articleTitle.isEmpty ? (fallback?.0 ?? "") : ann.articleTitle
+            let domain = ann.sourceDomain.isEmpty ? (fallback?.1 ?? "") : ann.sourceDomain
+            return HighlightReviewCandidate(
+                annotationID: ann.id,
+                itemID: ann.itemID,
+                articleID: ann.articleID,
+                quote: ann.quotedText,
+                note: ann.noteBody,
+                articleTitle: title,
+                domain: domain,
+                locatorID: ann.locatorID,
+                highlightColor: ReaderPodCore.HighlightColor(rawValue: ann.color.rawValue) ?? .yellow,
+                createdAt: ann.createdAt
+            )
+        }
+        return HighlightReviewEngine.applyReviewRecords(reviewRecords, to: raw)
+    }
+
+    private func refreshDailyReviewDeck() {
+        dailyReviewDeck = HighlightReviewEngine.dailyDeck(from: buildReviewCandidates())
     }
 
     private var notebookOptionsMenu: some View {

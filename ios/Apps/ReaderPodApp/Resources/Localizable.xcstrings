@@ -2255,6 +2255,112 @@
         }
       }
     },
+    "%lld from Notebook": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld from Notebook"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld from Notebook"
+                }
+              }
+            }
+          }
+        },
+        "es": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld del cuaderno"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld del cuaderno"
+                }
+              }
+            }
+          }
+        },
+        "fr": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld du carnet"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld du carnet"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "ノートブックから %lld件"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "노트북 관련 %lld개"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 条相关摘录"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld 則相關摘錄"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "%lld highlights": {
       "localizations": {
         "en": {
@@ -3071,6 +3177,52 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "%lld of %lld": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld of %lld"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld de %lld"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld sur %lld"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld / %lld"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld / %lld"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %lld / %lld 条"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "第 %lld / %lld 則"
           }
         }
       }
@@ -7859,6 +8011,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "所有語音"
+          }
+        }
+      }
+    },
+    "All caught up for today": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All caught up for today"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ya estás al día por hoy"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous êtes à jour pour aujourd’hui"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日の振り返りは完了です"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오늘의 복습을 모두 마쳤습니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天的重温已完成"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今天的重溫已完成"
           }
         }
       }
@@ -16356,6 +16554,52 @@
         }
       }
     },
+    "Compare in Folio": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare in Folio"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparar en Folio"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Comparer dans Folio"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folio で比較する"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Folio에서 비교"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Folio 中对照"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在 Folio 中對照"
+          }
+        }
+      }
+    },
     "Compare plans or restore an existing subscription": {
       "localizations": {
         "en": {
@@ -16398,6 +16642,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "比較方案或回復現有訂閱"
+          }
+        }
+      }
+    },
+    "Compare this current article with a highlight I saved earlier from \"%@\":\n\"%@\"\nWhere do the two ideas agree, contrast, or build on each other?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare this current article with a highlight I saved earlier from \"%@\":\n\"%@\"\nWhere do the two ideas agree, contrast, or build on each other?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compara este artículo actual con un subrayado que guardé antes de «%@»:\n«%@»\n¿En qué coinciden, contrastan o se complementan ambas ideas?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare cet article avec un passage que j’ai enregistré plus tôt dans « %@ » :\n« %@ »\nEn quoi ces deux idées se rejoignent-elles, s’opposent-elles ou se complètent-elles ?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記事を、以前「%@」から保存した次のハイライトと比較してください：\n「%@」\n2つの考えはどの点で一致し、対立し、または発展していますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 읽고 있는 글과 이전에 \"%@\"에서 저장한 다음 하이라이트를 비교해 주세요:\n\"%@\"\n두 아이디어가 어디에서 일치하고, 대조되며, 서로 확장되는지 알려주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把当前这篇文章与我之前在《%@》中保存的这条摘录进行对照：\n“%@”\n这两种观点在哪些地方相互印证、存在分歧或彼此延伸？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請把目前這篇文章與我先前在〈%@〉中保存的這則摘錄進行對照：\n「%@」\n這兩種觀點在哪些地方相互印證、存在分歧或彼此延伸？"
+          }
+        }
+      }
+    },
+    "Compare this current article with a highlight and note I saved earlier from \"%@\":\n\"%@\"\nMy note: %@\nWhere do the two ideas agree, contrast, or build on each other?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare this current article with a highlight and note I saved earlier from \"%@\":\n\"%@\"\nMy note: %@\nWhere do the two ideas agree, contrast, or build on each other?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compara este artículo actual con un subrayado y una nota que guardé antes de «%@»:\n«%@»\nMi nota: %@\n¿En qué coinciden, contrastan o se complementan ambas ideas?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare cet article avec un passage et une note enregistrés plus tôt dans « %@ » :\n« %@ »\nMa note : %@\nEn quoi ces deux idées se rejoignent-elles, s’opposent-elles ou se complètent-elles ?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記事を、以前「%@」から保存した次のハイライトとメモと比較してください：\n「%@」\n私のメモ：%@\n2つの考えはどの点で一致し、対立し、または発展していますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 읽고 있는 글과 이전에 \"%@\"에서 저장한 다음 하이라이트 및 메모를 비교해 주세요:\n\"%@\"\n내 메모: %@\n두 아이디어가 어디에서 일치하고, 대조되며, 서로 확장되는지 알려주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把当前这篇文章与我之前在《%@》中保存的摘录和笔记进行对照：\n“%@”\n我的笔记：%@\n这两种观点在哪些地方相互印证、存在分歧或彼此延伸？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請把目前這篇文章與我先前在〈%@〉中保存的摘錄和筆記進行對照：\n「%@」\n我的筆記：%@\n這兩種觀點在哪些地方相互印證、存在分歧或彼此延伸？"
           }
         }
       }
@@ -17626,6 +17962,52 @@
         }
       }
     },
+    "Connected highlights from your earlier reading.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected highlights from your earlier reading."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Subrayados conectados de tus lecturas anteriores."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passages connectés issus de vos lectures précédentes."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "これまでの読書からつながるハイライトです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전 독서에서 연결된 하이라이트입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自你过往阅读的相关摘录与笔记。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "來自你過往閱讀的相關摘錄與筆記。"
+          }
+        }
+      }
+    },
     "Connected to articles you recently read": {
       "localizations": {
         "en": {
@@ -17668,6 +18050,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "與你最近閱讀的文章相關"
+          }
+        }
+      }
+    },
+    "Connected via %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connected via %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conectado por %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lié par %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連キーワード：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 키워드: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联词：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯詞：%@"
           }
         }
       }
@@ -23146,6 +23574,52 @@
         }
       }
     },
+    "Daily Review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Daily Review"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repaso diario"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relecture du jour"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日の振り返り"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오늘의 복습"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每日重温"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每日重溫"
+          }
+        }
+      }
+    },
     "Dark": {
       "localizations": {
         "en": {
@@ -25944,6 +26418,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "關閉導覽"
+          }
+        }
+      }
+    },
+    "Dismiss related notes": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dismiss related notes"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ocultar notas relacionadas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Masquer les notes liées"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連ハイライトを閉じる"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "관련 메모 닫기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关闭相关摘录提示"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關閉相關摘錄提示"
           }
         }
       }
@@ -31161,6 +31681,52 @@
         }
       }
     },
+    "Finish Review": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finish Review"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Finalizar repaso"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Terminer la relecture"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "振り返りを完了"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "복습 완료"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成重温"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "完成重溫"
+          }
+        }
+      }
+    },
     "Focuses the email address field": {
       "localizations": {
         "en": {
@@ -33623,6 +34189,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "來自 %@"
+          }
+        }
+      }
+    },
+    "From Your Notebook": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "From Your Notebook"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De tu cuaderno"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "De votre carnet"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ノートブックより"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내 노트에서"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "来自你的笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "來自你的筆記"
           }
         }
       }
@@ -36153,6 +36765,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "支援與意見回饋"
+          }
+        }
+      }
+    },
+    "Help me revisit this highlight and my note, sharpen the core insight, and suggest one follow-up idea to explore:\n\"%@\"\nMy note: %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Help me revisit this highlight and my note, sharpen the core insight, and suggest one follow-up idea to explore:\n\"%@\"\nMy note: %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ayúdame a repasar este subrayado y mi nota, precisa la idea clave y sugiere un tema para seguir explorando:\n«%@»\nMi nota: %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aide-moi à relire ce passage et ma note, affine l’idée essentielle et propose une piste à approfondir :\n« %@ »\nMa note : %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "次のハイライトと私のメモを振り返り、核心となる洞察を研ぎ澄ませ、さらに深掘りするアイデアを1つ提案してください：\n「%@」\n私のメモ：%@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다음 하이라이트와 내 메모를 함께 살펴보고 핵심 통찰을 다듬은 뒤, 더 탐구해 볼 아이디어 한 가지를 제안해 주세요:\n\"%@\"\n내 메모: %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帮我结合这条划线和我的笔记，提炼核心洞察，并给出一个值得延伸思考的方向：\n“%@”\n我的笔记：%@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "幫我結合這則劃線與我的筆記，提煉核心洞察，並提供一個值得延伸探索的想法：\n「%@」\n我的筆記：%@"
+          }
+        }
+      }
+    },
+    "Help me revisit this highlight from the article, explain why it matters, and suggest one follow-up idea to explore:\n\"%@\"": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Help me revisit this highlight from the article, explain why it matters, and suggest one follow-up idea to explore:\n\"%@\""
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ayúdame a repasar este subrayado del artículo, explica por qué es importante y sugiere una idea para seguir explorando:\n«%@»"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Aide-moi à relire ce passage de l’article, explique pourquoi il est important et propose une piste à approfondir :\n« %@ »"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記事の次のハイライトを振り返り、なぜ重要なのかを解説し、さらに深掘りするアイデアを1つ提案してください：\n「%@」"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 글의 다음 하이라이트를 다시 살펴보고 핵심 의미를 설명한 뒤, 더 탐구해 볼 아이디어 한 가지를 제안해 주세요:\n\"%@\""
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "帮我重温这篇文章里的这条划线，解释它的核心价值，并给出一个值得延伸思考的方向：\n“%@”"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "幫我重溫這篇文章裡的這則劃線，說明它的核心價值，並提供一個值得延伸探索的想法：\n「%@」"
           }
         }
       }
@@ -40321,6 +41025,52 @@
         }
       }
     },
+    "Keep & Next": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keep & Next"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Guardar y siguiente"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Garder et suivant"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "残して次へ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "유지하고 다음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留并继续"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "保留並繼續"
+          }
+        }
+      }
+    },
     "Keep Editing": {
       "localizations": {
         "en": {
@@ -41329,6 +42079,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "聆聽文章"
+          }
+        }
+      }
+    },
+    "Load More Highlights": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Load More Highlights"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cargar más subrayados"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Charger d’autres passages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "別のハイライトを読み込む"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 하이라이트 불러오기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "换一批划线重温"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "換一批劃線重溫"
           }
         }
       }
@@ -50929,6 +51725,52 @@
         }
       }
     },
+    "Open Highlight": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Highlight"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir subrayado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvrir le passage"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の箇所を開く"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원문 위치로 이동"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳转原处"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "跳轉原處"
+          }
+        }
+      }
+    },
     "Open Mail": {
       "localizations": {
         "en": {
@@ -51293,6 +52135,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "開啟分享選單"
+          }
+        }
+      }
+    },
+    "Open Source": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Open Source"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abrir fuente"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvrir la source"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "元の記事を開く"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "원문 열기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看原文"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟原文"
           }
         }
       }
@@ -52029,6 +52917,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "開啟音訊播放器。"
+          }
+        }
+      }
+    },
+    "Opens your daily highlight review deck": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens your daily highlight review deck"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abre las tarjetas de subrayados de hoy para repasar con calma"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre la sélection du jour pour relire vos passages au calme"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今日振り返るハイライトのカードデッキを開きます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오늘의 하이라이트 복습 카드를 엽니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开今日划线重温卡片，安静回顾过往摘录"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟今日劃線重溫卡片，安靜回顧過往摘錄"
           }
         }
       }
@@ -62595,6 +63529,52 @@
         }
       }
     },
+    "Review More": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Review More"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Repasar más"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Relire d’autres passages"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "さらに振り返る"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 살펴보기"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再重温一批"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再重溫一批"
+          }
+        }
+      }
+    },
     "Review proposed additions before saving": {
       "localizations": {
         "en": {
@@ -62683,6 +63663,112 @@
           "stringUnit": {
             "state": "translated",
             "value": "請在更新 Folio 記憶前檢視這些建議項目。"
+          }
+        }
+      }
+    },
+    "Revisit %lld Highlights": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Revisit %lld Highlight"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Revisit %lld Highlights"
+                }
+              }
+            }
+          }
+        },
+        "es": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Repasar %lld subrayado"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Repasar %lld subrayados"
+                }
+              }
+            }
+          }
+        },
+        "fr": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Relire %lld passage"
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Relire %lld passages"
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "%lld件のハイライトを振り返る"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "하이라이트 %lld개 다시 보기"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "重温 %lld 条划线"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "重溫 %lld 則劃線"
+                }
+              }
+            }
           }
         }
       }
@@ -68111,6 +69197,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "顯示播放選項。"
+          }
+        }
+      }
+    },
+    "Shows related highlights from your past reading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shows related highlights from your past reading"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Muestra subrayados relacionados de tus lecturas anteriores"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Affiche les passages liés issus de vos lectures précédentes"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "過去の読書から関連するハイライトを表示します"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전에 읽은 글에서 관련된 하이라이트를 표시합니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "查看过往阅读中与本文相关的摘录与笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "檢視過往閱讀中與本文相關的摘錄與筆記"
           }
         }
       }
@@ -89867,6 +90999,112 @@
         }
       }
     },
+    "You revisited %lld highlights from your library.": {
+      "localizations": {
+        "en": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "You revisited %lld highlight from your library."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "You revisited %lld highlights from your library."
+                }
+              }
+            }
+          }
+        },
+        "es": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Has repasado %lld subrayado de tu biblioteca."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Has repasado %lld subrayados de tu biblioteca."
+                }
+              }
+            }
+          }
+        },
+        "fr": {
+          "variations": {
+            "plural": {
+              "one": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Vous avez relu %lld passage de votre bibliothèque."
+                }
+              },
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "Vous avez relu %lld passages de votre bibliothèque."
+                }
+              }
+            }
+          }
+        },
+        "ja": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "ライブラリから%lld件のハイライトを振り返りました。"
+                }
+              }
+            }
+          }
+        },
+        "ko": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "라이브러리의 하이라이트 %lld개를 다시 살펴봤습니다."
+                }
+              }
+            }
+          }
+        },
+        "zh-Hans": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "你重温了个人知识库中的 %lld 条划线。"
+                }
+              }
+            }
+          }
+        },
+        "zh-Hant": {
+          "variations": {
+            "plural": {
+              "other": {
+                "stringUnit": {
+                  "state": "translated",
+                  "value": "你重溫了個人知識庫中的 %lld 則劃線。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "You're Offline": {
       "localizations": {
         "en": {
@@ -90507,6 +91745,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "你對 %@ 的 Google 授權已過期。請立即重新連結以恢復同步電子報。"
+          }
+        }
+      }
+    },
+    "Your Note": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your Note"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tu nota"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre note"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "あなたのメモ"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "내 메모"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的笔记"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的筆記"
           }
         }
       }
@@ -91519,6 +92803,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "額外驗證"
+          }
+        }
+      }
+    },
+    "an earlier article": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "an earlier article"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un artículo anterior"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "un article précédent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "以前に読んだ記事"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이전에 읽은 글"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前读过的一篇文章"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "之前讀過的一篇文章"
           }
         }
       }
