@@ -439,3 +439,28 @@ def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(dispo
     assert value["evidence_digest"] == _evidence()["digest"]
     assert value["outbox_fingerprint"] == "b" * 64
     assert value["settlement_digest"] == source["source_capture_digest"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("withdrawn", [True, False])
+@pytest.mark.parametrize("host", [ZERO.upper(), f"{ZERO}:443", f"{ZERO.upper()}:443"])
+@pytest.mark.parametrize("path", ["/feed", "/feed/", "/another-feed"])
+def test_source_review_uses_the_observed_feed_identity_even_after_relabeling(host, path, withdrawn):
+    from apps.discovery.public_metadata import directory_feed_key
+
+    _replicate()
+    recorded = _evidence()
+    alias = f"https://{host}{path}"
+    DiscoverySource.objects.create(
+        site_domain="previous-label.example.org", name="Historical publisher", feed_url=alias,
+        is_active=withdrawn, is_withdrawn=withdrawn,
+        feed_verified_at=datetime(2026, 12, 16, 4, tzinfo=UTC),
+    )
+    matches = path.rstrip("/") == "/feed"
+    assert (directory_feed_key(alias) == directory_feed_key(f"https://{ZERO}/feed")) is matches
+    if matches:
+        assert _evidence()["status"] in {"observation_incomplete", "enrollment_mismatch"}
+        with pytest.raises(ValueError):
+            record_source_review(**_action(expected_evidence=recorded["digest"]))
+    else:
+        assert _evidence() == recorded

@@ -34,6 +34,9 @@ test("native optional suffix is undefined, not an actual suffix request", async 
 });
 
 test("watchdog failure log is one bounded stage and code; never retry or echo upstream data", async t => {
+  // The same clock tick runs the separate synthetic publisher canary.
+  // Its availability must not change these failure receipts or reach live sites.
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
   const worker = (await import("../index.ts")).default;
   const sensitive = Object.assign(new Error("private content should never appear"), {name:"private name", cause:"private cause"});
   const log = t.mock.method(console, "error", () => {});

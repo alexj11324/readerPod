@@ -324,3 +324,46 @@ test("long headers use bounded ranges, no fixed number of pages and one page per
   assert.ok(reads.every(([key,,length])=>key!=="capture"||length<captureSize));
   assert.equal((await plan()).headers.get("if-none-match"),'"A"');
 });
+
+test("a publisher validator can advance only after every chunk has a durable receipt", async () => {
+  for (const count of [1, 24, 25, 26, 49, 50, 51, 77]) {
+    const keys = paths(count);
+    const etag = '"edition-' + count + '"';
+    const staged = await capturePublisher(env, source, grant, response(keys, etag), feed);
+    assert.equal(staged.kind, "stage");
+    assert.equal(staged.chunks.length, Math.ceil(count / 25));
+    for (const lost of staged.chunks.keys()) {
+      let pending = restart(staged.pending);
+      const committed = new Set();
+      const accept = async raw => {
+        for (const item of JSON.parse(raw).items) committed.add(item.canonical_url);
+        return positive(raw);
+      };
+      for (const [index, chunk] of staged.chunks.entries()) {
+        const plan = planPublisherPoll(env, source, grant, pending);
+        assert.equal(plan.kind, "resume");
+        assert.equal(plan.pending.page, index);
+        if (lost === index) {
+          await assert.rejects(observeNext(env, source, grant, pending, chunk, async raw => {
+            await accept(raw);
+            throw new Error("lost reply");
+          }), /lost reply/);
+          pending = restart(pending);
+          assert.equal(pending.page, index);
+        }
+        const next = await observeNext(env, source, grant, pending, chunk, accept);
+        if (index + 1 < staged.chunks.length) {
+          assert.equal(next.kind, "advance");
+          pending = restart(next.pending);
+        } else {
+          assert.equal(next.kind, "complete");
+          assert.deepEqual([...committed].sort(), keys.map(url));
+          const poll = planPublisherPoll(env, source, grant, undefined, restart(next.receipt));
+          assert.equal(poll.headers.get("if-none-match"), etag);
+          const result = await capturePublisher(env, source, grant, new Response(null, { status: 304 }), feed, next.receipt);
+          assert.equal(result.kind, "unchanged");
+        }
+      }
+    }
+  }
+});
