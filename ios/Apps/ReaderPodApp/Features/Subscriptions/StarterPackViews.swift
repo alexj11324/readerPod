@@ -173,14 +173,13 @@ private struct StarterPackCardView: View {
     @ViewBuilder
     private func starterPackPreviewIcon(for item: FeedDirectoryItemDTO) -> some View {
         if item.resolvedFollowedSourceKind == .writer {
-            let resolvedAuthorID = item.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(
-                domain: item.siteDomain,
-                authorName: item.title
-            )
             AuthorPortraitAvatarView(
                 authorName: item.title,
                 domain: item.siteDomain,
-                authorID: resolvedAuthorID,
+                avatarURL: item.resolvedIconURL,
+                authorID: item.canonicalAuthorID,
+                allowPersonalSiteIconFallback: true,
+                feedURL: item.feedURL,
                 size: 22,
                 cornerRadius: 6,
                 isCircular: false
@@ -189,9 +188,10 @@ private struct StarterPackCardView: View {
             SourceFaviconView(
                 domain: item.siteDomain,
                 fallbackTitle: item.title,
+                artworkURL: item.resolvedIconURL,
                 size: 22,
                 cornerRadius: 6,
-                preferSiteIconOnly: true
+                preferSiteIconOnly: item.resolvedIconURL == nil
             )
         }
     }
@@ -486,14 +486,13 @@ public struct StarterPackDetailSheet: View {
     @ViewBuilder
     private func sourceLeadingIcon(for item: FeedDirectoryItemDTO) -> some View {
         if item.resolvedFollowedSourceKind == .writer {
-            let resolvedAuthorID = item.authorID ?? AuthorIdentityMatcher.deterministicAuthorID(
-                domain: item.siteDomain,
-                authorName: item.title
-            )
             AuthorPortraitAvatarView(
                 authorName: item.title,
                 domain: item.siteDomain,
-                authorID: resolvedAuthorID,
+                avatarURL: item.resolvedIconURL,
+                authorID: item.canonicalAuthorID,
+                allowPersonalSiteIconFallback: true,
+                feedURL: item.effectiveFeedURL(rsshubEnabled: rsshubEnabled),
                 size: 40,
                 cornerRadius: 10,
                 isCircular: false
@@ -502,9 +501,10 @@ public struct StarterPackDetailSheet: View {
             SourceFaviconView(
                 domain: item.siteDomain,
                 fallbackTitle: item.title,
+                artworkURL: item.resolvedIconURL,
                 size: 40,
                 cornerRadius: 10,
-                preferSiteIconOnly: true
+                preferSiteIconOnly: item.resolvedIconURL == nil
             )
         }
     }

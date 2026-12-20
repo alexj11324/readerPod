@@ -62,12 +62,21 @@ public extension ReaderPodAppStore {
             networkState: networkState
         )
 
+        let resolvedWriterAvatar = resolvedKind == .writer
+            ? (item.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
+                authorID: item.canonicalAuthorID,
+                authorName: item.title,
+                domain: item.siteDomain
+            )?.absoluteString)
+            : nil
+
         guard LiveServicesManager.productReadLease != nil else {
             let subscribed = subscribeFeed(
                 urlString: normalizedFeedURL,
                 title: item.title,
                 sourceKind: resolvedKind,
-                authorID: item.authorID,
+                authorID: resolvedKind == .writer ? item.canonicalAuthorID : item.authorID,
+                authorAvatarURL: resolvedWriterAvatar,
                 siteDomainOverride: item.siteDomain,
                 fallbackFeedURL: item.fallbackFeedURL,
                 telemetryTimer: timer
@@ -119,7 +128,8 @@ public extension ReaderPodAppStore {
                     siteDomain: resolvedDomain,
                     status: .active,
                     sourceKind: resolvedKind,
-                    authorID: effectiveAuthorID
+                    authorID: resolvedKind == .writer ? (effectiveAuthorID ?? item.canonicalAuthorID) : effectiveAuthorID,
+                    authorAvatarURL: resolvedWriterAvatar
                 )
                 subscriptions.insert(newSub, at: 0)
                 subscription = newSub

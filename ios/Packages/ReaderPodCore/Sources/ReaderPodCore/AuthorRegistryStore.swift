@@ -601,6 +601,26 @@ public final class AuthorRegistryCacheStore: Sendable {
 
     // MARK: - Strict Lookups
 
+    /// Signal-driven check returning `true` when the local cache has already observed either
+    /// a non-personal-site writer (`isPersonalSite == false`) or 2+ distinct writers on `rawDomain`.
+    public func hasMultiAuthorSignal(forDomain rawDomain: String, now: Date = Date()) -> Bool {
+        let domain = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !domain.isEmpty else { return false }
+        let entries = loadEntries(now: now)
+        let prefix = "writer:\(domain):"
+        var distinctWriterKeys = Set<String>()
+        for (key, entry) in entries where key.hasPrefix(prefix) {
+            if !entry.profile.isPersonalSite {
+                return true
+            }
+            distinctWriterKeys.insert(key)
+            if distinctWriterKeys.count >= 2 {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Bare-domain lookup — ONLY returns verified personal sites (`isPersonalSite == true`) or
     /// curated personal-site seeds. NEVER returns a multi-author writer or non-personal publication.
     public func profile(forDomain rawDomain: String, now: Date = Date()) -> AuthorEntityProfile? {

@@ -561,4 +561,149 @@ struct FeedAndBodyReliabilityTests {
         #expect(legacyResponse.writers.isEmpty)
         #expect(legacyResponse.generatedAt == nil)
     }
+
+    @Test("FeedDirectoryItemDTO icon_url decoding/encoding, HTTPS-only resolvedIconURL, raw-URL title hygiene & multi-tenant host isolation")
+    func directoryItemIconURLAndHygieneContract() throws {
+        let podcastJSON = """
+        {
+          "id": "pod-acquired",
+          "title": "Acquired",
+          "subtitle": "Deep dives into great companies",
+          "feed_url": "https://feeds.transistor.fm/acquired",
+          "fallback_feed_url": null,
+          "site_url": "https://acquired.fm",
+          "site_domain": "acquired.fm",
+          "language": "en",
+          "categories": ["popular", "podcasts"],
+          "source_kind": "podcast",
+          "transport": "direct_rss",
+          "icon_url": "  https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/aa/bb/600x600bb.jpg  "
+        }
+        """
+        let decoded = try JSONDecoder().decode(FeedDirectoryItemDTO.self, from: Data(podcastJSON.utf8))
+        #expect(decoded.iconURL == "  https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/aa/bb/600x600bb.jpg  ")
+        #expect(decoded.resolvedIconURL?.absoluteString == "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/aa/bb/600x600bb.jpg")
+
+        // Round-trip encoding preserves `icon_url`
+        let encoded = try JSONEncoder().encode(decoded)
+        let encodedJSON = String(decoding: encoded, as: UTF8.self)
+        #expect(encodedJSON.contains("\"icon_url\""))
+        let roundTripped = try JSONDecoder().decode(FeedDirectoryItemDTO.self, from: encoded)
+        #expect(roundTripped.resolvedIconURL == decoded.resolvedIconURL)
+
+        // Legacy payload without `icon_url` decodes with nil
+        let legacyJSON = """
+        {
+          "id": "blog-futseyi",
+          "title": "謝懿 Shine",
+          "feed_url": "https://futseyi.com/feed/",
+          "site_domain": "futseyi.com"
+        }
+        """
+        let legacyDecoded = try JSONDecoder().decode(FeedDirectoryItemDTO.self, from: Data(legacyJSON.utf8))
+        #expect(legacyDecoded.iconURL == nil)
+        #expect(legacyDecoded.resolvedIconURL == nil)
+
+        // Strictly rejects non-HTTPS, malformed, or hostless icon URLs
+        let invalidIcons: [String?] = [
+            nil,
+            "",
+            "   ",
+            "http://insecure.example.com/icon.png",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://",
+            "not a url"
+        ]
+        for rawIcon in invalidIcons {
+            let item = FeedDirectoryItemDTO(
+                id: "invalid-icon",
+                title: "Test Feed",
+                subtitle: "",
+                feedURL: "https://example.org/feed.xml",
+                siteURL: "https://example.org",
+                siteDomain: "example.org",
+                language: "en",
+                categories: ["popular"],
+                iconURL: rawIcon
+            )
+            #expect(item.resolvedIconURL == nil, "Expected nil resolvedIconURL for '\(rawIcon ?? "nil")'")
+        }
+
+        // FeedResolveCandidateDTO forwards `icon_url` cleanly into FeedDirectoryItemDTO
+        let candidateJSON = """
+        {
+          "id": "cand-1",
+          "title": "Example Pod",
+          "subtitle": "Show",
+          "feed_url": "https://example.org/pod.xml",
+          "site_url": "https://example.org",
+          "site_domain": "example.org",
+          "categories": ["podcasts"],
+          "source_kind": "podcast",
+          "transport": "direct_rss",
+          "discovered_via": "directory",
+          "icon_url": "https://cdn.example.org/cover.jpg"
+        }
+        """
+        let candidate = try JSONDecoder().decode(FeedResolveCandidateDTO.self, from: Data(candidateJSON.utf8))
+        #expect(candidate.toDirectoryItemDTO().resolvedIconURL?.absoluteString == "https://cdn.example.org/cover.jpg")
+
+        // Raw-URL & "Unknown author (" title hygiene
+        let rawURLItem = FeedDirectoryItemDTO(
+            id: "bad-url-title",
+            title: "https://broken.example.com/feed.xml",
+            subtitle: "",
+            feedURL: "https://broken.example.com/feed.xml",
+            siteURL: "https://broken.example.com",
+            siteDomain: "broken.example.com",
+            language: "en",
+            categories: ["popular"]
+        )
+        #expect(rawURLItem.isRawURLTitle)
+        #expect(rawURLItem.safeDisplayTitle(rsshubEnabled: false) == "broken.example.com")
+        #expect(!legacyDecoded.isRawURLTitle)
+        #expect(legacyDecoded.safeDisplayTitle(rsshubEnabled: false) == "謝懿 Shine")
+
+        // Multi-tenant platform host classification (blocks shared platforms & subdomains, allows standalone personal blogs)
+        for shared in [
+            "substack.com", "newsletter.substack.com", "medium.com", "user.medium.com",
+            "x.com", "twitter.com", "youtube.com", "github.com", "zhihu.com", "zhuanlan.zhihu.com",
+            "mp.weixin.qq.com", "wordpress.com", "myblog.wordpress.com", "blogspot.com", "foo.blogspot.com",
+            "note.com", "zenn.dev", "qiita.com", "hatenablog.com", "dev.hatenablog.com", "podcasts.apple.com"
+        ] {
+            #expect(AuthorIdentityMatcher.isMultiTenantPlatformHost(shared), "Expected multi-tenant host: \(shared)")
+        }
+        for personal in ["futseyi.com", "blog.codingnow.com", "fatbobman.com", "paulgraham.com"] {
+            #expect(!AuthorIdentityMatcher.isMultiTenantPlatformHost(personal), "Expected standalone personal host: \(personal)")
+        }
+    }
+
+    @Test("AuthorRegistryCacheStore.hasMultiAuthorSignal detects non-personal-site and multi-writer domains")
+    func registryMultiAuthorSignal() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-multi-sig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = AuthorRegistryCacheStore(cacheDirectory: tempDir)
+
+        #expect(!store.hasMultiAuthorSignal(forDomain: "futseyi.com"))
+        #expect(!store.hasMultiAuthorSignal(forDomain: "theguardian.com"))
+
+        let guardianProfile = AuthorEntityProfile(
+            authorID: "auth-hannah-wohl",
+            domain: "theguardian.com",
+            displayName: "Hannah Wohl",
+            isPersonalSite: false,
+            avatarURL: nil,
+            feedURL: "https://www.theguardian.com/profile/hannah-wohl/rss",
+            articles: []
+        )
+        store.recordWriterProfile(
+            domain: "theguardian.com",
+            authorName: "Hannah Wohl",
+            authorID: "auth-hannah-wohl",
+            profile: guardianProfile
+        )
+        #expect(store.hasMultiAuthorSignal(forDomain: "theguardian.com"))
+        #expect(!store.hasMultiAuthorSignal(forDomain: "futseyi.com"))
+    }
 }
