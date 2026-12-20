@@ -25,29 +25,50 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
     }
 
     @MainActor
-    func testInboxDirectOneTapAddSources_AndTabSeparation_AndCleanDismiss() throws {
+    func testInboxConsolidatedAddSources_AndTabSeparation_AndCleanDismiss() throws {
         let stub = try FeedDirectoryTestHTTPStub()
         defer { stub.stop() }
         stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "inbox"]
         #if targetEnvironment(simulator)
-        let witness = AddSourcesRunnerWitness(app: app, route: "inbox-direct")
+        let witness = AddSourcesRunnerWitness(app: app, route: "inbox-consolidated")
         defer { witness.stop() }
         #endif
         app.launch()
 
-        let addBtn = app.buttons["inbox.toolbar.addSourcesButton"].firstMatch
-        XCTAssertTrue(addBtn.waitForExistence(timeout: 8), "Inbox toolbar must expose direct 1-tap + Add Sources button")
+        let entryControl = app.buttons.matching(
+            NSPredicate(format: "identifier == 'inbox.toolbar.followingButton' OR identifier == 'inbox.emptyState.addFeedsButton'")
+        ).firstMatch
+        XCTAssertTrue(
+            entryControl.waitForExistence(timeout: 8),
+            "Feeds must show either the Following toolbar button or the empty-state Add Source CTA"
+        )
 
-        // 1-tap + directly enters unified Add Sources without forcing detour through Following
-        addBtn.tap()
+        // Permanent regression lock: + Add Sources lives inside Following (and empty-state CTA), never on the Feeds toolbar.
+        let toolbarAddBtn = app.buttons["inbox.toolbar.addSourcesButton"].firstMatch
+        XCTAssertFalse(toolbarAddBtn.exists, "Feeds toolbar must not show redundant + Add Sources button")
+
+        let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
+        let emptyStateAddBtn = app.buttons["inbox.emptyState.addFeedsButton"].firstMatch
+        let returnAnchor: XCUIElement
+        if followingBtn.exists {
+            followingBtn.tap()
+            let followingAddBtn = app.buttons["following.toolbar.addSourcesButton"].firstMatch
+            XCTAssertTrue(followingAddBtn.waitForExistence(timeout: 6), "Following toolbar must expose + Add Sources trigger")
+            followingAddBtn.tap()
+            returnAnchor = followingAddBtn
+        } else {
+            XCTAssertTrue(emptyStateAddBtn.exists, "Empty Feeds must expose primary Add Source CTA")
+            emptyStateAddBtn.tap()
+            returnAnchor = emptyStateAddBtn
+        }
         #if targetEnvironment(simulator)
         witness.mark("strict-picker-begin")
         #endif
 
         let tabPicker = app.segmentedControls["addSources.tabPicker"].firstMatch
         let doneBtn = app.buttons["addSources.doneButton"].firstMatch
-        XCTAssertTrue(tabPicker.waitForExistence(timeout: 6), "Unified Add Sources sheet must open directly from Inbox +")
+        XCTAssertTrue(tabPicker.waitForExistence(timeout: 6), "Unified Add Sources sheet must open cleanly")
         #if targetEnvironment(simulator)
         witness.mark("strict-picker-returned")
         #endif
@@ -60,13 +81,13 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         let copyForwardingBtn = app.buttons["addSources.newsletters.copyForwardingButton"].firstMatch
         XCTAssertTrue(copyForwardingBtn.waitForExistence(timeout: 5), "Email Forwarding controls must appear inside Newsletters tab")
 
-        // Switch back to Feeds and dismiss cleanly back to Inbox
+        // Switch back to Feeds and dismiss cleanly
         let feedsSegment = tabPicker.buttons["Feeds"]
         XCTAssertTrue(feedsSegment.waitForExistence(timeout: 4))
         feedsSegment.tap()
 
         doneBtn.tap()
-        XCTAssertTrue(addBtn.waitForExistence(timeout: 5), "Dismissing Add Sources must return cleanly to Inbox")
+        XCTAssertTrue(returnAnchor.waitForExistence(timeout: 5), "Dismissing Add Sources must return cleanly")
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
@@ -84,9 +105,11 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         app.launch()
 
         let followingBtn = app.buttons["inbox.toolbar.followingButton"].firstMatch
+        let toolbarAddBtn = app.buttons["inbox.toolbar.addSourcesButton"].firstMatch
         if !followingBtn.waitForExistence(timeout: 4) {
             // Empty Feeds hides the empty Following button until at least one source is followed;
             // following a starter feed must also keep the Popular list visible (P0-1) and reveal Following.
+            XCTAssertFalse(toolbarAddBtn.exists, "Empty Feeds toolbar must not show redundant + Add Sources button")
             let starterFollow = app.buttons.matching(
                 NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
             ).firstMatch
@@ -94,6 +117,7 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
             starterFollow.tap()
         }
         XCTAssertTrue(followingBtn.waitForExistence(timeout: 6), "Following toolbar button must appear once a source is followed")
+        XCTAssertFalse(toolbarAddBtn.exists, "Populated Feeds toolbar must not show redundant + Add Sources button")
         followingBtn.tap()
 
         let followingAddBtn = app.buttons["following.toolbar.addSourcesButton"].firstMatch

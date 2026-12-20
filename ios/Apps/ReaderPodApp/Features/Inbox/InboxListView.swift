@@ -6,7 +6,7 @@ import UIKit
 /// Feeds lists new articles from subscriptions, newsletters, and followed writers.
 /// Matches Figma 04A (`28:306`): bold 20pt section headers (`Today`, `Yesterday`, `This week`, `Earlier`),
 /// relative age metadata (`18h ago`, `3d ago`), dismissible Gmail sync complete banner,
-/// `+` popover (`Add Newsletters > Connect Gmail / Via Forwarding`, `Add Feeds`),
+/// consolidated Add Sources entry inside Following (`SubscriptionsView`) and empty-state CTAs,
 /// dark `Sync your newsletters` mosaic screen, `Manage Gmail Sync` progress/connected/disconnect sheet,
 /// `Forward newsletters to your ReaderPod email` sheet, and minimal empty state.
 public struct InboxListView: View {
@@ -402,69 +402,54 @@ public struct InboxListView: View {
                     }
                 }
             } else {
-                if !isInboxLocked {
-                    let isEmptyOnboardingState = store.subscriptions.isEmpty && visibleItems.isEmpty && !store.inboxFilter.isActive
+                let isEmptyOnboardingState = store.subscriptions.isEmpty && visibleItems.isEmpty && !store.inboxFilter.isActive
+                if !isInboxLocked && !isEmptyOnboardingState {
                     ToolbarItemGroup(placement: .topBarTrailing) {
-                        if !isEmptyOnboardingState {
-                            Button {
-                                if usesSplitDetailSelection {
-                                    store.selectedSidebarDestination = .subscriptions
-                                } else {
-                                    isPushingFollowing = true
-                                }
-                            } label: {
-                                Label("Following", systemImage: "person.2")
-                            }
-                            .accessibilityLabel("Following")
-                            .accessibilityIdentifier("inbox.toolbar.followingButton")
-                        }
-
                         Button {
-                            store.sourceAddCoordinator.presentAddSources(
-                                tab: .feedsAndWriters,
-                                from: .inboxToolbar
-                            )
-                        } label: {
-                            Label("Add Sources", systemImage: "plus")
-                        }
-                        .accessibilityLabel("Add Sources")
-                        .accessibilityIdentifier("inbox.toolbar.addSourcesButton")
-
-                        if !isEmptyOnboardingState {
-                            Menu {
-                                Button {
-                                    activeSheet = .filterPopover
-                                } label: {
-                                    Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
-                                }
-
-                                if store.inboxFilter.isActive {
-                                    Button {
-                                        store.inboxFilter.reset()
-                                    } label: {
-                                        Label("Clear Filters", systemImage: "xmark.circle")
-                                    }
-                                }
-
-                                Button {
-                                    editMode = .active
-                                } label: {
-                                    Label("Select Items", systemImage: "checkmark.circle")
-                                }
-                                .disabled(visibleItems.isEmpty)
-
-                                Button {
-                                    isConfirmingMarkAllRead = true
-                                } label: {
-                                    Label("Mark All as Read", systemImage: "checklist.checked")
-                                }
-                                .disabled(unreadInboxItems.isEmpty)
-                            } label: {
-                                Label("More", systemImage: "ellipsis")
+                            if usesSplitDetailSelection {
+                                store.selectedSidebarDestination = .subscriptions
+                            } else {
+                                isPushingFollowing = true
                             }
-                            .accessibilityLabel("Feeds filter and selection options")
-                            .accessibilityIdentifier("inbox.toolbar.moreButton")
+                        } label: {
+                            Label("Following", systemImage: "person.2")
                         }
+                        .accessibilityLabel("Following")
+                        .accessibilityIdentifier("inbox.toolbar.followingButton")
+
+                        Menu {
+                            Button {
+                                activeSheet = .filterPopover
+                            } label: {
+                                Label("Filter Feeds", systemImage: "line.3.horizontal.decrease")
+                            }
+
+                            if store.inboxFilter.isActive {
+                                Button {
+                                    store.inboxFilter.reset()
+                                } label: {
+                                    Label("Clear Filters", systemImage: "xmark.circle")
+                                }
+                            }
+
+                            Button {
+                                editMode = .active
+                            } label: {
+                                Label("Select Items", systemImage: "checkmark.circle")
+                            }
+                            .disabled(visibleItems.isEmpty)
+
+                            Button {
+                                isConfirmingMarkAllRead = true
+                            } label: {
+                                Label("Mark All as Read", systemImage: "checklist.checked")
+                            }
+                            .disabled(unreadInboxItems.isEmpty)
+                        } label: {
+                            Label("More", systemImage: "ellipsis")
+                        }
+                        .accessibilityLabel("Feeds filter and selection options")
+                        .accessibilityIdentifier("inbox.toolbar.moreButton")
                     }
 
                     if #available(iOS 26.0, *) {
