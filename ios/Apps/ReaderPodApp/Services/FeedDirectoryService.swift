@@ -77,161 +77,294 @@ public enum FeedDirectoryCategory: String, CaseIterable, Identifiable, Sendable 
     }
 }
 
-// MARK: - FeedDirectoryService (Edge-First + Disk Cache + Bundled Offline Fallback)
+// MARK: - Dynamic Writer Grouping & Honest Offline State Models
 
-/// Loads ReaderPod's curated multi-language RSS & RSSHub directory from Cloudflare Edge
-/// (`GET /v1/feeds/directory`) and performs live URL/keyword auto-discovery (`POST /v1/feeds/resolve`)
-/// strictly via `LiveServicesManager.dataForProductRead` (AGENTS.md D6 — zero bare `URLSession.shared`).
+public struct DynamicWriterGroup: Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let writers: [FeedDirectoryItemDTO]
+
+    public init(id: String, title: String, writers: [FeedDirectoryItemDTO]) {
+        self.id = id
+        self.title = title
+        self.writers = writers
+    }
+}
+
+public enum FeedDirectoryLoadError: Equatable, Sendable {
+    case offline
+    case unavailable
+}
+
+/// Bounded JSON envelope persisted in Application Support (`feed_directory_last_refresh_v2.json` —
+/// NEVER `UserDefaults`, per AGENTS.md D3) storing the user's most recent live directory refreshes.
+public struct FeedDirectoryLastRefreshCache: Codable, Equatable, Sendable {
+    public static let currentSchemaVersion = 2
+    public static let maxSnapshots = 6
+    public static let maxCacheBytes = 2 * 1024 * 1024
+
+    public struct Entry: Codable, Equatable, Sendable {
+        public let langsKey: String
+        public let cachedAt: Date
+        public let response: FeedDirectoryResponseDTO
+
+        public init(langsKey: String, cachedAt: Date, response: FeedDirectoryResponseDTO) {
+            self.langsKey = langsKey
+            self.cachedAt = cachedAt
+            self.response = response
+        }
+    }
+
+    public let schemaVersion: Int
+    public let lastLangsKey: String
+    public let entries: [Entry]
+
+    public init(schemaVersion: Int = currentSchemaVersion, lastLangsKey: String, entries: [Entry]) {
+        self.schemaVersion = schemaVersion
+        self.lastLangsKey = lastLangsKey
+        self.entries = entries
+    }
+}
+
+// MARK: - Live Provenance Formatting Helper
+
+extension FeedDirectoryItemDTO {
+    /// Subtle, truthful provenance caption (e.g. `"Apple Podcasts #2 · 4 posts this week"`,
+    /// `"HN Top"`, or `"4 posts this week"`). Returns `nil` when no real provenance exists —
+    /// never fabricates ranks or counts.
+    public var provenanceMetadataLine: String? {
+        var parts: [String] = []
+        if let badge = sourceBadge?.trimmingCharacters(in: .whitespacesAndNewlines), !badge.isEmpty {
+            parts.append(badge)
+        }
+        if let count = recentPosts7d, count > 0 {
+            parts.append(String(localized: "\(count) posts this week"))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Canonical batch avatar lookup descriptor for dynamic writer cards and lists.
+    public var writerBatchLookupItem: AuthorBatchLookupItem {
+        AuthorBatchLookupItem(
+            authorID: canonicalAuthorID,
+            domain: siteDomain,
+            authorName: title
+        )
+    }
+}
+
+// MARK: - FeedDirectoryService (100% Live Edge + Honest 2-State Application Support Disk Cache)
+
+/// Loads ReaderPod's live dynamic multi-language RSS, Writers, Podcasts, and Topic Starter Packs
+/// directory from Cloudflare Edge (`GET /v1/feeds/directory?langs=...`) and performs live URL/keyword
+/// auto-discovery (`POST /v1/feeds/resolve`) strictly via `LiveServicesManager.dataForProductRead`
+/// (AGENTS.md D6 — zero bare `URLSession.shared`, zero hardcoded static publication catalogs — D9).
 ///
-/// Offline & pre-deploy resilience:
-/// - Persists the latest Edge directory JSON inside the Caches directory (never `UserDefaults` — D3).
-/// - Seamlessly falls back to the bundled `feed-directory-v1.json` when offline or if Edge hasn't
-///   deployed `/v1/feeds/directory` yet, advertising `rsshubEnabled = false` so entries with
-///   `fallbackFeedURL` (e.g. 少数派) remain immediately subscribable and auto-upgrade to `rsshub://`
-///   once Edge advertises `capabilities.rsshub_enabled == true`.
+/// Honest 2-State Offline Behavior:
+/// - **State A (Has Last-Refresh Disk Cache)**: Persists every successful live response into a bounded
+///   JSON file inside Application Support (`feed_directory_last_refresh_v2.json`, <= 2 MiB, never
+///   `UserDefaults` — D3). When offline or when refresh fails, displays the user's last refreshed real
+///   results with an honest offline indicator and zero fake static items.
+/// - **State B (Cold Start Offline — No Disk Cache Yet)**: Keeps `items`/`writers`/`starterPacks`
+///   empty and surfaces `isColdStartUnavailable == true` so UI renders an Apple-native
+///   `ContentUnavailableView` with a crisp Try Again action.
 @Observable
 @MainActor
 public final class FeedDirectoryService {
     public static let shared = FeedDirectoryService()
 
-    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "FeedDirectoryService")
-    private nonisolated static let cacheFileName = "feed-directory-cache-v1.json"
+    public typealias DataLoader = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "FeedDirectoryService")
+    internal nonisolated static let cacheFileName = "feed_directory_last_refresh_v2.json"
+    private nonisolated static let legacyCacheFileName = "feed-directory-cache-v1.json"
     private static let cacheTTL: TimeInterval = 15 * 60
 
     public private(set) var items: [FeedDirectoryItemDTO] = []
+    public private(set) var writers: [FeedDirectoryItemDTO] = []
     public private(set) var routeBuilders: [PlatformRouteBuilderDTO] = []
     public private(set) var starterPacks: [FeedStarterPackDTO] = []
     public private(set) var availableLanguages: [FeedDirectoryLanguageCountDTO] = []
     public private(set) var rsshubEnabled: Bool = false
+    public private(set) var generatedAt: String? = nil
+    public private(set) var lastRefreshedAt: Date? = nil
     public private(set) var isLoadingDirectory: Bool = false
     public private(set) var isLoadedFromEdge: Bool = false
+    public private(set) var hasLoadedDiskCache: Bool = false
+    public private(set) var isShowingOfflineCache: Bool = false
+    public private(set) var lastLoadError: FeedDirectoryLoadError? = nil
 
-    private var bundledFallbackStarterPacks: [FeedStarterPackDTO] = []
+    private let customCacheFileURL: URL?
+    private let configLoader: @Sendable () -> FeedDirectoryConfigDTO?
+    private let customDataLoader: DataLoader?
+
+    private var cachedEnvelope: FeedDirectoryLastRefreshCache? = nil
+    private var didAttemptInitialDiskLoad: Bool = false
+    private var lastFetchedLangsKey: String? = nil
     private var lastEdgeFetchAt: Date? = nil
     private var lastPodcastFetchKey: String? = nil
     private var lastPodcastFetchAt: Date? = nil
-    private var didLoadInitialFallback: Bool = false
+    private var activeFetchLangsKey: String? = nil
+    private var fetchGeneration: UInt64 = 0
 
-    private init() {}
+    public var hasAnyLoadedContent: Bool {
+        !items.isEmpty || !writers.isEmpty || !starterPacks.isEmpty
+    }
 
-    /// Ensures the directory has data (loading disk cache or bundled `feed-directory-v1.json` off-MainActor)
-    /// and refreshes from Edge `GET /v1/feeds/directory` when stale or forced.
-    public func loadDirectoryIfNeeded(forceRefresh: Bool = false) async {
-        if !didLoadInitialFallback {
-            didLoadInitialFallback = true
-            let localLoad = await Self.loadDiskOrBundledSnapshot()
-            if !localLoad.bundledStarterPacks.isEmpty {
-                bundledFallbackStarterPacks = localLoad.bundledStarterPacks
+    /// True when the directory has no live or cached content and a live fetch failed (State B).
+    public var isColdStartUnavailable: Bool {
+        !isLoadingDirectory && !hasAnyLoadedContent && !isLoadedFromEdge && lastLoadError != nil
+    }
+
+    internal init(
+        cacheFileURL: URL? = nil,
+        configLoader: (@Sendable () -> FeedDirectoryConfigDTO?)? = nil,
+        customDataLoader: DataLoader? = nil
+    ) {
+        self.customCacheFileURL = cacheFileURL
+        self.configLoader = configLoader ?? { Self.loadBundledConfig() }
+        self.customDataLoader = customDataLoader
+    }
+
+    /// Canonical deterministic key for a requested language filter (`"all"`, `"en"`, `"zh-Hans,en"`, etc.).
+    public nonisolated static func canonicalLangsKey(for languages: [String]?) -> String {
+        guard let languages, !languages.isEmpty else { return "all" }
+        var seen = Set<String>()
+        var normalized: [String] = []
+        for raw in languages {
+            let code = LanguagePreferences.normalizeLanguageCode(raw)
+            guard !code.isEmpty, code != "und", seen.insert(code).inserted else { continue }
+            normalized.append(code)
+        }
+        return normalized.isEmpty ? "all" : normalized.joined(separator: ",")
+    }
+
+    /// Loads last-refresh disk cache (State A) off-MainActor if present, then refreshes live from Edge
+    /// `GET /v1/feeds/directory?langs=<active>` enforcing strict content-language isolation.
+    public func loadDirectoryIfNeeded(
+        languages: [String]? = nil,
+        forceRefresh: Bool = false
+    ) async {
+        let langsKey = Self.canonicalLangsKey(for: languages)
+        let targetCacheURL = resolvedCacheFileURL()
+
+        if !didAttemptInitialDiskLoad {
+            didAttemptInitialDiskLoad = true
+            let localLoad = await Self.loadDiskCacheAndConfig(
+                cacheFileURL: targetCacheURL,
+                configLoader: configLoader
+            )
+            if routeBuilders.isEmpty, let configBuilders = localLoad.config?.routeBuilders, !configBuilders.isEmpty {
+                routeBuilders = configBuilders
             }
-            if let localSnapshot = localLoad.snapshot {
-                applySnapshot(localSnapshot, fromEdge: false)
+            if let envelope = localLoad.cache {
+                cachedEnvelope = envelope
+                applyMatchingCachedSnapshot(from: envelope, languages: languages, langsKey: langsKey)
             }
+        } else if lastFetchedLangsKey != langsKey, let envelope = cachedEnvelope {
+            applyMatchingCachedSnapshot(from: envelope, languages: languages, langsKey: langsKey)
         }
 
         if !forceRefresh,
            isLoadedFromEdge,
+           lastFetchedLangsKey == langsKey,
            let lastFetch = lastEdgeFetchAt,
            Date().timeIntervalSince(lastFetch) < Self.cacheTTL {
             return
         }
 
-        guard !isLoadingDirectory else { return }
-        isLoadingDirectory = true
-        defer { isLoadingDirectory = false }
-
-        guard let lease = LiveServicesManager.productReadLease else {
+        if isLoadingDirectory && activeFetchLangsKey == langsKey && !forceRefresh {
             return
         }
 
-        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/directory"),
-              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
-        comps.queryItems = [
-            URLQueryItem(name: "langs", value: "all"),
-            URLQueryItem(name: "category", value: "all"),
-            URLQueryItem(name: "limit", value: "200")
-        ]
-        guard let url = comps.url else { return }
-
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        fetchGeneration &+= 1
+        let myGeneration = fetchGeneration
+        activeFetchLangsKey = langsKey
+        isLoadingDirectory = true
+        defer {
+            if fetchGeneration == myGeneration {
+                isLoadingDirectory = false
+                activeFetchLangsKey = nil
+            }
+        }
 
         do {
-            let (data, response) = try await LiveServicesManager.dataForProductRead(
-                request,
-                purpose: .feed,
-                expectedLease: lease
+            let responseData = try await fetchDirectoryPayload(langsKey: langsKey, category: "all", limit: 200)
+            guard !Task.isCancelled, fetchGeneration == myGeneration else { return }
+
+            let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: responseData)
+            let now = Date()
+            applySnapshot(decoded, fromEdge: true, refreshedAt: now)
+            lastFetchedLangsKey = langsKey
+            lastEdgeFetchAt = now
+            lastLoadError = nil
+            isShowingOfflineCache = false
+
+            let updatedEnvelope = Self.mergingSnapshot(
+                decoded,
+                langsKey: langsKey,
+                cachedAt: now,
+                into: cachedEnvelope
             )
-            guard !Task.isCancelled,
-                  let http = response as? HTTPURLResponse,
-                  http.statusCode == 200 else {
-                return
-            }
-            let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data)
-            guard !decoded.items.isEmpty else { return }
-            applySnapshot(decoded, fromEdge: true)
-            lastEdgeFetchAt = Date()
-            // detached-justification: offload bounded JSON cache write strictly off MainActor.
+            cachedEnvelope = updatedEnvelope
+            hasLoadedDiskCache = true
+
+            // detached-justification: offload bounded Application Support JSON cache write strictly off MainActor.
             Task.detached(priority: .utility) {
-                Self.writeDiskCache(data)
+                Self.writeDiskCache(updatedEnvelope, to: targetCacheURL)
+                Self.removeLegacyCachesFileIfPresent()
             }
         } catch is CancellationError {
             return
         } catch {
-            Self.logger.debug("Edge /v1/feeds/directory unavailable; using local directory fallback: \(error.localizedDescription, privacy: .public)")
+            guard !Task.isCancelled, fetchGeneration == myGeneration else { return }
+            let category = FeedRefreshErrorCategory.classify(error)
+            let loadErr: FeedDirectoryLoadError = (category == .offline) ? .offline : .unavailable
+            lastLoadError = loadErr
+            if let envelope = cachedEnvelope {
+                applyMatchingCachedSnapshot(from: envelope, languages: languages, langsKey: langsKey)
+            }
+            isShowingOfflineCache = hasAnyLoadedContent
+            Self.logger.debug("Edge /v1/feeds/directory fetch failed (\(String(describing: loadErr), privacy: .public)): \(error.localizedDescription, privacy: .public)")
         }
     }
 
-    /// Optionally fetches live podcast recommendations (e.g. Apple Podcasts Top Charts via Edge
-    /// `GET /v1/feeds/directory?category=podcasts`) and merges them into the local catalog.
-    /// Fails silently so bundled podcasts always remain available offline.
+    /// Optionally fetches live podcast rankings (`GET /v1/feeds/directory?category=podcasts&langs=...`)
+    /// strictly isolated to `languages` and merges them into the live directory without foreign leakage.
     public func loadPodcastsIfNeeded(languages: [String]?) async {
-        let langParam: String
-        if let languages, !languages.isEmpty {
-            langParam = languages.map(LanguagePreferences.normalizeLanguageCode).joined(separator: ",")
-        } else {
-            langParam = "all"
-        }
-        if lastPodcastFetchKey == langParam,
+        let langsKey = Self.canonicalLangsKey(for: languages)
+        if lastPodcastFetchKey == langsKey,
            let lastFetch = lastPodcastFetchAt,
            Date().timeIntervalSince(lastFetch) < Self.cacheTTL {
             return
         }
-        guard let lease = LiveServicesManager.productReadLease else { return }
-
-        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/directory"),
-              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else { return }
-        comps.queryItems = [
-            URLQueryItem(name: "langs", value: langParam),
-            URLQueryItem(name: "category", value: FeedDirectoryCategory.podcasts.rawValue),
-            URLQueryItem(name: "limit", value: "30")
-        ]
-        guard let url = comps.url else { return }
-
-        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = "GET"
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
 
         do {
-            let (data, response) = try await LiveServicesManager.dataForProductRead(
-                request,
-                purpose: .feed,
-                expectedLease: lease
+            let data = try await fetchDirectoryPayload(
+                langsKey: langsKey,
+                category: FeedDirectoryCategory.podcasts.rawValue,
+                limit: 30
             )
-            guard !Task.isCancelled,
-                  let http = response as? HTTPURLResponse,
-                  http.statusCode == 200 else {
-                return
-            }
+            guard !Task.isCancelled else { return }
+
             let decoded = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data)
-            lastPodcastFetchKey = langParam
+            lastPodcastFetchKey = langsKey
             lastPodcastFetchAt = Date()
             guard !decoded.items.isEmpty else { return }
+
+            let allowedLangSet: Set<String>? = languages.flatMap { codes in
+                let normalized = Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+                return normalized.isEmpty ? nil : normalized
+            }
 
             var existingIDs = Set(items.map(\.id))
             var existingURLs = Set(items.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
             var appended: [FeedDirectoryItemDTO] = []
             for item in decoded.items {
+                if let allowedLangSet,
+                   !allowedLangSet.contains(LanguagePreferences.normalizeLanguageCode(item.language)) {
+                    continue
+                }
                 let normURL = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
                 guard !existingIDs.contains(item.id), !existingURLs.contains(normURL) else { continue }
                 existingIDs.insert(item.id)
@@ -240,34 +373,69 @@ public final class FeedDirectoryService {
             }
             if !appended.isEmpty {
                 items.append(contentsOf: appended)
-                availableLanguages = Self.computeLanguageCounts(items: items, rsshubEnabled: rsshubEnabled)
+                if availableLanguages.isEmpty {
+                    availableLanguages = Self.computeLanguageCounts(items: items, rsshubEnabled: rsshubEnabled)
+                }
             }
         } catch is CancellationError {
             return
         } catch {
-            Self.logger.debug("Edge podcasts refresh skipped; using bundled podcasts: \(error.localizedDescription, privacy: .public)")
+            Self.logger.debug("Edge podcasts refresh skipped: \(error.localizedDescription, privacy: .public)")
         }
     }
 
     /// Calls `POST /v1/feeds/resolve` for live URL `<link rel="alternate">` discovery, RSSHub Radar
-    /// route detection, and server-side keyword/namespace lookup. Returns `nil` cleanly when offline
-    /// or when Edge hasn't deployed `/v1/feeds/resolve` yet so the UI smoothly uses local filtering.
+    /// route detection, and server-side keyword/namespace lookup. Returns `nil` cleanly when offline.
     public func resolveFeeds(input: String, langs: [String]?) async -> FeedResolveResponseDTO? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2,
-              let lease = LiveServicesManager.productReadLease else {
-            return nil
-        }
-
-        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/resolve") else { return nil }
-        var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        guard trimmed.count >= 2 else { return nil }
 
         do {
             let body = FeedResolveRequestDTO(input: trimmed, langs: langs)
-            request.httpBody = try JSONEncoder().encode(body)
+            let bodyData = try JSONEncoder().encode(body)
+
+            if let customDataLoader {
+                let endpoint = LiveServicesManager.v1Endpoint("feeds/resolve") ?? LiveServicesManager.apiBaseURL.appendingPathComponent("feeds/resolve")
+                var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue("application/json", forHTTPHeaderField: "Accept")
+                request.httpBody = bodyData
+                let (data, response) = try await customDataLoader(request)
+                guard !Task.isCancelled,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200 else {
+                    return nil
+                }
+                return try JSONDecoder().decode(FeedResolveResponseDTO.self, from: data)
+            }
+
+            #if DEBUG && targetEnvironment(simulator)
+            if let stubURL = Self.acceptanceStubURL(path: "/v1/feeds/resolve", queryItems: nil) {
+                var request = URLRequest(url: stubURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+                request.httpMethod = "POST"
+                request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                request.setValue("application/json", forHTTPHeaderField: "Accept")
+                request.httpBody = bodyData
+                let (data, response) = try await LiveServicesManager.productHTTP.data(for: request)
+                guard !Task.isCancelled,
+                      let http = response as? HTTPURLResponse,
+                      http.statusCode == 200 else {
+                    return nil
+                }
+                return try JSONDecoder().decode(FeedResolveResponseDTO.self, from: data)
+            }
+            #endif
+
+            guard let lease = LiveServicesManager.productReadLease,
+                  let endpoint = LiveServicesManager.v1Endpoint("feeds/resolve") else {
+                return nil
+            }
+            var request = URLRequest(url: endpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            request.httpBody = bodyData
             let (data, response) = try await LiveServicesManager.dataForProductRead(
                 request,
                 purpose: .feed,
@@ -287,25 +455,53 @@ public final class FeedDirectoryService {
         }
     }
 
-    // MARK: - Local Filtering & Ranking Queries
+    // MARK: - Local Filtering & Ranking Queries (Strict Content-Language Isolation)
 
-    /// Returns directory feeds filtered by active language selection (`nil` = all languages)
-    /// and category, fairly round-robin interleaved across selected languages when browsing.
+    /// Returns directory feeds strictly filtered by active language selection (`nil` = All Languages)
+    /// and category, fairly round-robin interleaved across selected languages when multiple are opted in.
     public func filteredItems(
         languages: [String]?,
         category: FeedDirectoryCategory,
         query: String = "",
         limit: Int? = nil
     ) -> [FeedDirectoryItemDTO] {
-        let normalizedFilterSet: Set<String>? = languages.map { codes in
-            Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+        if category == .writers && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return filteredWriters(languages: languages, query: "", limit: limit)
+        }
+
+        let normalizedFilterSet: Set<String>? = languages.flatMap { codes in
+            let set = Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+            return set.isEmpty ? nil : set
         }
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        let matching = items.filter { item in
+        // When searching by keyword, include both `items` and `writers` deduplicated by feed URL.
+        let pool: [FeedDirectoryItemDTO]
+        if needle.isEmpty {
+            pool = items
+        } else {
+            var seenURLs = Set<String>()
+            var combined: [FeedDirectoryItemDTO] = []
+            combined.reserveCapacity(items.count + writers.count)
+            for item in items {
+                let key = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
+                if seenURLs.insert(key).inserted {
+                    combined.append(item)
+                }
+            }
+            for writer in writers {
+                let key = AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL)
+                if seenURLs.insert(key).inserted {
+                    combined.append(writer)
+                }
+            }
+            pool = combined
+        }
+
+        let matching = pool.filter { item in
             guard item.isAvailable(rsshubEnabled: rsshubEnabled) else { return false }
 
-            if let langSet = normalizedFilterSet, !langSet.isEmpty {
+            if let langSet = normalizedFilterSet {
                 let itemLang = LanguagePreferences.normalizeLanguageCode(item.language)
                 if !langSet.contains(itemLang) {
                     return false
@@ -348,10 +544,7 @@ public final class FeedDirectoryService {
                 let lPrefix = lhs.title.lowercased().hasPrefix(needle)
                 let rPrefix = rhs.title.lowercased().hasPrefix(needle)
                 if lPrefix != rPrefix { return lPrefix }
-                let lRank = lhs.featuredRank ?? 999
-                let rRank = rhs.featuredRank ?? 999
-                if lRank != rRank { return lRank < rRank }
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+                return FeedDirectoryItemDTO.hasHigherAuthority(lhs, rhs)
             }
         }
 
@@ -361,20 +554,113 @@ public final class FeedDirectoryService {
         return ordered
     }
 
-    /// Result returned by `popularResult(languages:limit:)` so callers never mislabel
-    /// global fallback feeds beneath an unrelated language code.
+    /// Returns dynamic live writers (`response.writers` + any `items` with `source_kind == "writer"`),
+    /// strictly isolated to `languages` when non-nil and deduplicated by canonical author ID / feed URL.
+    public func filteredWriters(
+        languages: [String]?,
+        query: String = "",
+        limit: Int? = nil
+    ) -> [FeedDirectoryItemDTO] {
+        let normalizedFilterSet: Set<String>? = languages.flatMap { codes in
+            let set = Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+            return set.isEmpty ? nil : set
+        }
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        var seenAuthorIDs = Set<String>()
+        var seenFeedKeys = Set<String>()
+        var combined: [FeedDirectoryItemDTO] = []
+
+        func appendIfUnique(_ candidate: FeedDirectoryItemDTO) {
+            guard candidate.isAvailable(rsshubEnabled: rsshubEnabled) else { return }
+            if let langSet = normalizedFilterSet {
+                let itemLang = LanguagePreferences.normalizeLanguageCode(candidate.language)
+                guard langSet.contains(itemLang) else { return }
+            }
+            if !needle.isEmpty {
+                let matches = candidate.title.lowercased().contains(needle)
+                    || candidate.subtitle.lowercased().contains(needle)
+                    || candidate.siteDomain.lowercased().contains(needle)
+                    || candidate.feedURL.lowercased().contains(needle)
+                guard matches else { return }
+            }
+            let authorKey = candidate.canonicalAuthorID.lowercased()
+            let feedKey = AuthorIdentityMatcher.normalizedFeedURL(candidate.feedURL)
+            guard !seenAuthorIDs.contains(authorKey), !seenFeedKeys.contains(feedKey) else { return }
+            seenAuthorIDs.insert(authorKey)
+            seenFeedKeys.insert(feedKey)
+            combined.append(candidate)
+        }
+
+        for writer in writers {
+            appendIfUnique(writer)
+        }
+        for item in items where item.sourceKind.lowercased() == "writer"
+            || item.categories.contains(where: { FeedDirectoryCategory.writers.matches(categorySlug: $0) }) {
+            appendIfUnique(item)
+        }
+
+        let ordered = FeedDirectoryItemDTO.interleavedByLanguage(
+            combined,
+            preferredLanguages: languages,
+            normalizeLanguage: LanguagePreferences.normalizeLanguageCode
+        )
+        if let limit, limit > 0 {
+            return Array(ordered.prefix(limit))
+        }
+        return ordered
+    }
+
+    /// Groups live dynamic writers cleanly into topic-first carousels (zero hardcoded NYT/Atlantic
+    /// English lists; strictly honors active language isolation).
+    public func groupedWriters(languages: [String]?) -> [DynamicWriterGroup] {
+        let allWriters = filteredWriters(languages: languages)
+        guard !allWriters.isEmpty else { return [] }
+
+        var groups: [DynamicWriterGroup] = []
+        let featured = Array(allWriters.prefix(12))
+        groups.append(
+            DynamicWriterGroup(
+                id: "featured-writers",
+                title: String(localized: "Featured Writers"),
+                writers: featured
+            )
+        )
+
+        let topicCategories: [FeedDirectoryCategory] = [
+            .aiTech, .engineering, .science, .finance, .design, .news, .culture
+        ]
+        for category in topicCategories {
+            let matching = allWriters.filter { writer in
+                writer.categories.contains(where: { category.matches(categorySlug: $0) })
+            }
+            if matching.count >= 2 && matching.count < allWriters.count {
+                groups.append(
+                    DynamicWriterGroup(
+                        id: "writers-\(category.rawValue)",
+                        title: category.title,
+                        writers: matching
+                    )
+                )
+            }
+        }
+        return groups
+    }
+
+    /// Result returned by `popularResult(languages:limit:)`.
+    /// Strict content-language isolation (#144): NEVER backfills foreign-language items when specific
+    /// language(s) are selected (`isGlobalFallback` is always `false`).
     public struct PopularFeedResult: Sendable {
         public let items: [FeedDirectoryItemDTO]
         public let isGlobalFallback: Bool
 
-        public init(items: [FeedDirectoryItemDTO], isGlobalFallback: Bool) {
+        public init(items: [FeedDirectoryItemDTO], isGlobalFallback: Bool = false) {
             self.items = items
             self.isGlobalFallback = isGlobalFallback
         }
     }
 
-    /// Returns Popular feeds matching `languages`, or global Popular feeds flagged with
-    /// `isGlobalFallback == true` when the selected languages currently have zero curated feeds.
+    /// Returns Popular feeds strictly matching `languages` (never leaking foreign-language feeds).
     public func popularResult(languages: [String]?, limit: Int = 6) -> PopularFeedResult {
         let primary = filteredItems(languages: languages, category: .popular, limit: limit)
         if !primary.isEmpty {
@@ -397,18 +683,14 @@ public final class FeedDirectoryService {
                     isGlobalFallback: false
                 )
             }
-            let global = filteredItems(languages: nil, category: .popular, limit: limit)
-            return PopularFeedResult(items: global, isGlobalFallback: !global.isEmpty)
+            return PopularFeedResult(items: [], isGlobalFallback: false)
         }
         return PopularFeedResult(items: [], isGlobalFallback: false)
     }
 
-    /// Convenience helper for Popular feeds matching `languages` (never silently returns
-    /// unrelated global feeds under a language filter; use `popularResult(languages:limit:)`
-    /// to render explicit Global Picks disclosure UI).
+    /// Convenience helper for Popular feeds strictly matching `languages`.
     public func popularItems(languages: [String]?, limit: Int = 6) -> [FeedDirectoryItemDTO] {
-        let result = popularResult(languages: languages, limit: limit)
-        return result.isGlobalFallback ? [] : result.items
+        popularResult(languages: languages, limit: limit).items
     }
 
     /// Backward-compatible alias for `popularItems(languages:limit:)`.
@@ -416,7 +698,7 @@ public final class FeedDirectoryService {
         popularItems(languages: languages, limit: limit)
     }
 
-    /// Returns the number of curated feeds available for a given BCP-47 language code.
+    /// Returns the number of live directory feeds available for a given BCP-47 language code.
     public func feedCount(forLanguageCode code: String) -> Int {
         let normalized = LanguagePreferences.normalizeLanguageCode(code)
         if let entry = availableLanguages.first(where: { LanguagePreferences.normalizeLanguageCode($0.code) == normalized }) {
@@ -428,12 +710,30 @@ public final class FeedDirectoryService {
         }.count
     }
 
-    /// Returns curated Starter Packs ordered so packs matching active discovery languages appear first,
-    /// keeping only sources currently available under Edge's `rsshubEnabled` capability.
+    /// Returns dynamic topic Starter Packs strictly isolated to `languages` (zero foreign-language
+    /// leakage for single-language users, keeping only sources subscribable under `rsshubEnabled`).
     public func visibleStarterPacks(languages: [String]?) -> [FeedStarterPackDTO] {
+        let allowedLangSet: Set<String>? = languages.flatMap { codes in
+            let normalized = Set(codes.map(LanguagePreferences.normalizeLanguageCode))
+            return normalized.isEmpty ? nil : normalized
+        }
+
         let usablePacks: [FeedStarterPackDTO] = starterPacks.compactMap { pack in
-            let usable = pack.availableItems(rsshubEnabled: rsshubEnabled)
+            let allAvailable = pack.availableItems(rsshubEnabled: rsshubEnabled)
+            let usable = pack.availableItems(
+                rsshubEnabled: rsshubEnabled,
+                allowedLanguages: allowedLangSet,
+                normalizeLanguage: LanguagePreferences.normalizeLanguageCode
+            )
             guard !usable.isEmpty else { return nil }
+            // If filtering down a multi-language cached pack to specific languages, mirror Edge's
+            // minimum >= 3 item quality floor so sparse 1-item packs are omitted rather than leaked.
+            if allowedLangSet != nil && usable.count < allAvailable.count && usable.count < 3 {
+                return nil
+            }
+            let effectiveLanguages = Array(
+                Set(usable.map { LanguagePreferences.normalizeLanguageCode($0.language) })
+            ).sorted()
             return FeedStarterPackDTO(
                 id: pack.id,
                 slug: pack.slug,
@@ -441,9 +741,10 @@ public final class FeedDirectoryService {
                 subtitle: pack.subtitle,
                 icon: pack.icon,
                 accentToken: pack.accentToken,
-                languages: pack.languages,
+                languages: effectiveLanguages.isEmpty ? pack.languages : effectiveLanguages,
                 itemIDs: usable.map(\.id),
-                items: usable
+                items: usable,
+                generatedAt: pack.generatedAt
             )
         }
         return FeedStarterPackDTO.orderedForLanguages(
@@ -453,7 +754,7 @@ public final class FeedDirectoryService {
         )
     }
 
-    /// Returns route builders available under current Edge capabilities and language preference.
+    /// Returns generic protocol route builders available under current Edge capabilities and language preference.
     public func visibleRouteBuilders(languages: [String]?) -> [PlatformRouteBuilderDTO] {
         let filtered = routeBuilders.filter { builder in
             if builder.isRssHubTemplate && !rsshubEnabled {
@@ -471,15 +772,119 @@ public final class FeedDirectoryService {
         }
     }
 
-    // MARK: - Snapshot & Disk Cache Plumbing
+    // MARK: - Network Fetch Plumbing
 
-    private func applySnapshot(_ response: FeedDirectoryResponseDTO, fromEdge: Bool) {
+    private func fetchDirectoryPayload(
+        langsKey: String,
+        category: String,
+        limit: Int
+    ) async throws -> Data {
+        let queryItems = [
+            URLQueryItem(name: "langs", value: langsKey),
+            URLQueryItem(name: "category", value: category),
+            URLQueryItem(name: "limit", value: String(limit))
+        ]
+
+        if let customDataLoader {
+            let base = LiveServicesManager.v1Endpoint("feeds/directory")
+                ?? LiveServicesManager.apiBaseURL.appendingPathComponent("feeds/directory")
+            guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else {
+                throw URLError(.badURL)
+            }
+            comps.queryItems = queryItems
+            guard let url = comps.url else { throw URLError(.badURL) }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            request.httpMethod = "GET"
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await customDataLoader(request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw URLError(.badServerResponse)
+            }
+            return data
+        }
+
+        #if DEBUG && targetEnvironment(simulator)
+        if Self.isAcceptanceOfflineStubForced() {
+            throw URLError(.notConnectedToInternet)
+        }
+        if let stubURL = Self.acceptanceStubURL(path: "/v1/feeds/directory", queryItems: queryItems) {
+            var request = URLRequest(url: stubURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            request.httpMethod = "GET"
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await LiveServicesManager.productHTTP.data(for: request)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+                throw URLError(.badServerResponse)
+            }
+            return data
+        }
+        #endif
+
+        guard let lease = LiveServicesManager.productReadLease else {
+            throw URLError(.userAuthenticationRequired)
+        }
+        guard let endpoint = LiveServicesManager.v1Endpoint("feeds/directory"),
+              var comps = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            throw URLError(.badURL)
+        }
+        comps.queryItems = queryItems
+        guard let url = comps.url else { throw URLError(.badURL) }
+
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.httpMethod = "GET"
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await LiveServicesManager.dataForProductRead(
+            request,
+            purpose: .feed,
+            expectedLease: lease
+        )
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private static func isAcceptanceOfflineStubForced() -> Bool {
+        let process = ProcessInfo.processInfo
+        guard process.arguments.contains("--acceptance-screen") else { return false }
+        return process.environment["READERPOD_TEST_DIRECTORY_OFFLINE"] == "1"
+    }
+
+    private static func acceptanceStubURL(path: String, queryItems: [URLQueryItem]?) -> URL? {
+        let process = ProcessInfo.processInfo
+        guard process.arguments.contains("--acceptance-screen"),
+              let rawPort = process.environment["READERPOD_TEST_DIRECTORY_PORT"],
+              let port = Int(rawPort),
+              (1024...65535).contains(port) else {
+            return nil
+        }
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = "127.0.0.1"
+        comps.port = port
+        comps.path = path
+        comps.queryItems = queryItems
+        return comps.url
+    }
+    #endif
+
+    // MARK: - Snapshot Hydration & Bounded Application Support Disk Cache
+
+    private func applySnapshot(
+        _ response: FeedDirectoryResponseDTO,
+        fromEdge: Bool,
+        refreshedAt: Date?
+    ) {
         self.items = response.items
-        self.routeBuilders = response.routeBuilders
+        self.writers = response.writers
+        if !response.routeBuilders.isEmpty {
+            self.routeBuilders = response.routeBuilders
+        }
         self.rsshubEnabled = response.capabilities.rsshubEnabled
+        self.generatedAt = response.generatedAt
         self.starterPacks = Self.resolveStarterPacks(
             from: response.starterPacks,
-            fallbackPacks: bundledFallbackStarterPacks,
             items: response.items
         )
         if !response.availableLanguages.isEmpty {
@@ -490,14 +895,86 @@ public final class FeedDirectoryService {
                 rsshubEnabled: response.capabilities.rsshubEnabled
             )
         }
+        if let refreshedAt {
+            self.lastRefreshedAt = refreshedAt
+        }
         if fromEdge {
             self.isLoadedFromEdge = true
         }
     }
 
+    private func applyMatchingCachedSnapshot(
+        from envelope: FeedDirectoryLastRefreshCache,
+        languages: [String]?,
+        langsKey: String
+    ) {
+        // 1. Exact cached match for the requested `langsKey`
+        if let exact = envelope.entries.first(where: { $0.langsKey == langsKey }) {
+            hasLoadedDiskCache = true
+            applySnapshot(exact.response, fromEdge: false, refreshedAt: exact.cachedAt)
+            return
+        }
+
+        // 2. Superset cached snapshot (e.g. `"all"` or `"zh-Hans,en"` when user narrows to `"zh-Hans"`),
+        // strictly filtered to `languages` so zero foreign-language items can ever leak.
+        guard let languages, !languages.isEmpty else {
+            if let latest = envelope.entries.first {
+                hasLoadedDiskCache = true
+                applySnapshot(latest.response, fromEdge: false, refreshedAt: latest.cachedAt)
+            }
+            return
+        }
+
+        let allowedSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
+        for entry in envelope.entries {
+            let matchingItems = entry.response.items.filter {
+                allowedSet.contains(LanguagePreferences.normalizeLanguageCode($0.language))
+            }
+            let matchingWriters = entry.response.writers.filter {
+                allowedSet.contains(LanguagePreferences.normalizeLanguageCode($0.language))
+            }
+            let matchingPacks: [FeedStarterPackDTO] = entry.response.starterPacks.compactMap { pack in
+                let filteredPackItems = pack.items.filter {
+                    allowedSet.contains(LanguagePreferences.normalizeLanguageCode($0.language))
+                }
+                guard !filteredPackItems.isEmpty else { return nil }
+                if filteredPackItems.count < pack.items.count && filteredPackItems.count < 3 {
+                    return nil
+                }
+                return FeedStarterPackDTO(
+                    id: pack.id,
+                    slug: pack.slug,
+                    title: pack.title,
+                    subtitle: pack.subtitle,
+                    icon: pack.icon,
+                    accentToken: pack.accentToken,
+                    languages: Array(allowedSet).sorted(),
+                    itemIDs: filteredPackItems.map(\.id),
+                    items: filteredPackItems,
+                    generatedAt: pack.generatedAt
+                )
+            }
+            if !matchingItems.isEmpty || !matchingWriters.isEmpty || !matchingPacks.isEmpty {
+                let filteredResponse = FeedDirectoryResponseDTO(
+                    contractVersion: entry.response.contractVersion,
+                    capabilities: entry.response.capabilities,
+                    availableLanguages: entry.response.availableLanguages,
+                    availableCategories: entry.response.availableCategories,
+                    items: matchingItems,
+                    writers: matchingWriters,
+                    routeBuilders: entry.response.routeBuilders,
+                    starterPacks: matchingPacks,
+                    generatedAt: entry.response.generatedAt
+                )
+                hasLoadedDiskCache = true
+                applySnapshot(filteredResponse, fromEdge: false, refreshedAt: entry.cachedAt)
+                return
+            }
+        }
+    }
+
     internal nonisolated static func resolveStarterPacks(
         from incoming: [FeedStarterPackDTO],
-        fallbackPacks: [FeedStarterPackDTO],
         items: [FeedDirectoryItemDTO]
     ) -> [FeedStarterPackDTO] {
         var itemsByID: [String: FeedDirectoryItemDTO] = [:]
@@ -505,16 +982,35 @@ public final class FeedDirectoryService {
         for item in items where itemsByID[item.id] == nil {
             itemsByID[item.id] = item
         }
-        let source = incoming.isEmpty ? fallbackPacks : incoming
-        return source.compactMap { pack in
+        return incoming.compactMap { pack in
             let hydrated = pack.hydrated(using: itemsByID)
             return hydrated.items.isEmpty ? nil : hydrated
         }
     }
 
-    private struct LocalSnapshotLoad: Sendable {
-        let snapshot: FeedDirectoryResponseDTO?
-        let bundledStarterPacks: [FeedStarterPackDTO]
+    private nonisolated static func mergingSnapshot(
+        _ response: FeedDirectoryResponseDTO,
+        langsKey: String,
+        cachedAt: Date,
+        into existing: FeedDirectoryLastRefreshCache?
+    ) -> FeedDirectoryLastRefreshCache {
+        var nextEntries = (existing?.entries ?? []).filter { $0.langsKey != langsKey }
+        nextEntries.insert(
+            FeedDirectoryLastRefreshCache.Entry(
+                langsKey: langsKey,
+                cachedAt: cachedAt,
+                response: response
+            ),
+            at: 0
+        )
+        if nextEntries.count > FeedDirectoryLastRefreshCache.maxSnapshots {
+            nextEntries = Array(nextEntries.prefix(FeedDirectoryLastRefreshCache.maxSnapshots))
+        }
+        return FeedDirectoryLastRefreshCache(
+            schemaVersion: FeedDirectoryLastRefreshCache.currentSchemaVersion,
+            lastLangsKey: langsKey,
+            entries: nextEntries
+        )
     }
 
     private nonisolated static func computeLanguageCounts(
@@ -534,73 +1030,111 @@ public final class FeedDirectoryService {
             }
     }
 
-    private nonisolated static func cacheFileURL() -> URL {
-        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+    private func resolvedCacheFileURL() -> URL {
+        if let customCacheFileURL {
+            return customCacheFileURL
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        let process = ProcessInfo.processInfo
+        if process.arguments.contains("--acceptance-screen"),
+           let isolation = process.environment["READERPOD_TEST_DIRECTORY_CACHE_ISOLATION"],
+           !isolation.isEmpty {
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("readerpod-dir-test-\(isolation)", isDirectory: true)
+                .appendingPathComponent(Self.cacheFileName)
+        }
+        #endif
+        return Self.defaultApplicationSupportCacheURL()
+    }
+
+    internal nonisolated static func defaultApplicationSupportCacheURL() -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        return caches
+        return appSupport
             .appendingPathComponent("ReaderPod", isDirectory: true)
             .appendingPathComponent(cacheFileName)
     }
 
-    private nonisolated static func writeDiskCache(_ data: Data) {
-        let fileURL = cacheFileURL()
-        try? FileManager.default.createDirectory(
-            at: fileURL.deletingLastPathComponent(),
-            withIntermediateDirectories: true
-        )
-        try? data.write(to: fileURL, options: .atomic)
+    private nonisolated static func removeLegacyCachesFileIfPresent() {
+        guard let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else {
+            return
+        }
+        let legacyURL = caches
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent(legacyCacheFileName)
+        if FileManager.default.fileExists(atPath: legacyURL.path) {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
     }
 
-    /// Loads cached Edge response from disk (if valid) or falls back to the bundled `feed-directory-v1.json`.
-    /// Runs off MainActor so SwiftUI views never block on disk I/O (AGENTS.md Rule 60).
-    private nonisolated static func loadDiskOrBundledSnapshot() async -> LocalSnapshotLoad {
-        // detached-justification: decode cached or bundled JSON off MainActor to keep Frame-0 smooth.
-        await Task.detached(priority: .userInitiated) {
-            let bundledBundle: FeedDirectoryBundleDTO? = {
-                guard let bundledURL = Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json")
-                    ?? Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json", subdirectory: "Resources"),
-                      let data = try? Data(contentsOf: bundledURL) else {
-                    return nil
+    private nonisolated static func writeDiskCache(
+        _ envelope: FeedDirectoryLastRefreshCache,
+        to fileURL: URL
+    ) {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        var candidate = envelope
+        while !candidate.entries.isEmpty {
+            guard let data = try? encoder.encode(candidate) else { return }
+            if data.count <= FeedDirectoryLastRefreshCache.maxCacheBytes {
+                do {
+                    try FileManager.default.createDirectory(
+                        at: fileURL.deletingLastPathComponent(),
+                        withIntermediateDirectories: true
+                    )
+                    try data.write(to: fileURL, options: .atomic)
+                } catch {
+                    logger.warning("Failed to persist feed directory last-refresh cache: \(error.localizedDescription, privacy: .public)")
                 }
-                return try? JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: data)
-            }()
-            let bundledHydratedPacks = bundledBundle?.hydratedStarterPacks() ?? []
-
-            let diskURL = cacheFileURL()
-            if let data = try? Data(contentsOf: diskURL),
-               let cached = try? JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: data),
-               !cached.items.isEmpty {
-                let resolvedPacks = resolveStarterPacks(
-                    from: cached.starterPacks,
-                    fallbackPacks: bundledHydratedPacks,
-                    items: cached.items
-                )
-                let mergedCached = FeedDirectoryResponseDTO(
-                    contractVersion: cached.contractVersion,
-                    capabilities: cached.capabilities,
-                    availableLanguages: cached.availableLanguages,
-                    availableCategories: cached.availableCategories,
-                    items: cached.items,
-                    routeBuilders: cached.routeBuilders,
-                    starterPacks: resolvedPacks
-                )
-                return LocalSnapshotLoad(snapshot: mergedCached, bundledStarterPacks: bundledHydratedPacks)
+                return
             }
-
-            guard let bundle = bundledBundle else {
-                return LocalSnapshotLoad(snapshot: nil, bundledStarterPacks: [])
+            if candidate.entries.count == 1 {
+                logger.warning("Skipping feed directory disk cache write (single snapshot exceeds 2 MiB cap)")
+                return
             }
-            let counts = computeLanguageCounts(items: bundle.items, rsshubEnabled: false)
-            let snapshot = FeedDirectoryResponseDTO(
-                contractVersion: bundle.contractVersion,
-                capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
-                availableLanguages: counts,
-                availableCategories: FeedDirectoryCategory.allCases.map(\.rawValue),
-                items: bundle.items,
-                routeBuilders: bundle.routeBuilders,
-                starterPacks: bundledHydratedPacks
+            candidate = FeedDirectoryLastRefreshCache(
+                schemaVersion: candidate.schemaVersion,
+                lastLangsKey: candidate.lastLangsKey,
+                entries: Array(candidate.entries.dropLast())
             )
-            return LocalSnapshotLoad(snapshot: snapshot, bundledStarterPacks: bundledHydratedPacks)
+        }
+    }
+
+    private nonisolated static func loadBundledConfig() -> FeedDirectoryConfigDTO? {
+        guard let configURL = Bundle.main.url(forResource: "feed-directory-config", withExtension: "json")
+            ?? Bundle.main.url(forResource: "feed-directory-config", withExtension: "json", subdirectory: "Resources"),
+              let data = try? Data(contentsOf: configURL) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(FeedDirectoryConfigDTO.self, from: data)
+    }
+
+    private struct LocalDiskAndConfigLoad: Sendable {
+        let cache: FeedDirectoryLastRefreshCache?
+        let config: FeedDirectoryConfigDTO?
+    }
+
+    /// Loads last-refresh disk cache from Application Support (if valid) and pure-structural
+    /// `route_builders` config strictly off MainActor (AGENTS.md Rule 60).
+    private nonisolated static func loadDiskCacheAndConfig(
+        cacheFileURL: URL,
+        configLoader: @escaping @Sendable () -> FeedDirectoryConfigDTO?
+    ) async -> LocalDiskAndConfigLoad {
+        // detached-justification: decode Application Support disk cache and structural route_builders off MainActor to keep Frame-0 smooth.
+        await Task.detached(priority: .userInitiated) {
+            let config = configLoader()
+            var loadedCache: FeedDirectoryLastRefreshCache? = nil
+            if let data = try? Data(contentsOf: cacheFileURL),
+               data.count <= FeedDirectoryLastRefreshCache.maxCacheBytes {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let decoded = try? decoder.decode(FeedDirectoryLastRefreshCache.self, from: data),
+                   decoded.schemaVersion == FeedDirectoryLastRefreshCache.currentSchemaVersion,
+                   !decoded.entries.isEmpty {
+                    loadedCache = decoded
+                }
+            }
+            return LocalDiskAndConfigLoad(cache: loadedCache, config: config)
         }.value
     }
 }

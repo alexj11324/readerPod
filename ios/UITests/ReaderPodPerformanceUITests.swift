@@ -218,7 +218,10 @@ final class ReaderPodPerformanceUITests: XCTestCase {
 
     @MainActor
     func testDiscoverWritersCarouselScrollAndResourcePerformance() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
         let app = XCUIApplication()
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "discover_writers"]
         app.launch()
 
@@ -376,9 +379,11 @@ final class ReaderPodPerformanceUITests: XCTestCase {
         in app: XCUIApplication,
         verticalContainer: XCUIElement
     ) -> XCUIElement {
-        let suggestedCarousel = app.scrollViews["discover.writers.carousel.Suggested Writers"].firstMatch
-        if suggestedCarousel.waitForExistence(timeout: 3) {
-            return suggestedCarousel
+        let dynamicCarousel = app.scrollViews.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'discover.writers.carousel.'")
+        ).firstMatch
+        if dynamicCarousel.waitForExistence(timeout: 4) {
+            return dynamicCarousel
         }
         return verticalContainer.scrollViews.firstMatch
     }

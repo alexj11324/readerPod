@@ -205,6 +205,7 @@
 		DED873ED4F74D29915571FAF /* VoiceOrbView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F859BE5321D88022312B08C8 /* VoiceOrbView.swift */; };
 		E058A3D52EEF78B183D168D2 /* mimo_zh_moli.png in Resources */ = {isa = PBXBuildFile; fileRef = 356803DC4D6D4BD882FDE992 /* mimo_zh_moli.png */; };
 		E15495A9F22E8511E6011A97 /* FeedDetailSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 722DB7C603B6E27C36D0920F /* FeedDetailSupport.swift */; };
+		E1737226D20F2A8DFED67D7B /* FeedDirectoryTestHTTPStub.swift in Sources */ = {isa = PBXBuildFile; fileRef = A45F1932284320AE34DB2007 /* FeedDirectoryTestHTTPStub.swift */; };
 		E1E6A158AB0BA8C478E7A137 /* edge_fr_henri.png in Resources */ = {isa = PBXBuildFile; fileRef = DBB6AC85E27111DC2303EFD1 /* edge_fr_henri.png */; };
 		E40FDBDBBDF0EA037573736C /* AppearanceSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAF1AE841242EA283199228E /* AppearanceSheetView.swift */; };
 		E51748540AE16BB5917D1ED0 /* edge_en_andrew.png in Resources */ = {isa = PBXBuildFile; fileRef = 846C6219F92F77A4E381D67F /* edge_en_andrew.png */; };
@@ -213,8 +214,8 @@
 		E6CA73BF249BD2C44AB14B1C /* ReaderPodNativeReaderUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F0FDF6A2581236649740EAC /* ReaderPodNativeReaderUITests.swift */; };
 		E87002FEC28A82B70ECA43F6 /* fish_en_nova.png in Resources */ = {isa = PBXBuildFile; fileRef = 573C73AD31CA49B7C4C2FF31 /* fish_en_nova.png */; };
 		EB9D7D1DE23D81E94DE95844 /* ArticleReaderView+HackerNews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19B4128A668D923BC83C957 /* ArticleReaderView+HackerNews.swift */; };
-		EBB82F76780A6E397E79F1C9 /* feed-directory-v1.json in Resources */ = {isa = PBXBuildFile; fileRef = EC17DC73804C7232D580AADF /* feed-directory-v1.json */; };
 		EBF0BC6580CD8ED30543D664 /* CoreSpotlightIndexServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17691E62F26A8A630BFB56AE /* CoreSpotlightIndexServiceTests.swift */; };
+		EC517D66893E48E43671A5CF /* feed-directory-config.json in Resources */ = {isa = PBXBuildFile; fileRef = A371FBE4CCD8EEE3EBC52379 /* feed-directory-config.json */; };
 		ECDAF538A93F920620CFB7CA /* OnboardingPostCarouselFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = FBE908CBAAAE8AF9BE3D7768 /* OnboardingPostCarouselFlow.swift */; };
 		ED2A0064BA2DE9058426930E /* LibraryMigration16FormatsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23DE06268ECEE5F99796C1BD /* LibraryMigration16FormatsTests.swift */; };
 		EDB89BF6BE5E5C8084A39CDA /* TextKit2ParagraphView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4EA9B98B9EF661086550AFB /* TextKit2ParagraphView.swift */; };
@@ -431,7 +432,9 @@
 		A08DE6039DF736B0F5FA7989 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		A145F3375D611286B68389FC /* edge_es_alvaro.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_es_alvaro.png; sourceTree = "<group>"; };
 		A2AB9981961091474A722084 /* FeedReaderReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedReaderReliabilityTests.swift; sourceTree = "<group>"; };
+		A371FBE4CCD8EEE3EBC52379 /* feed-directory-config.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "feed-directory-config.json"; sourceTree = "<group>"; };
 		A3D4F94A6EC55FF1BAC5F549 /* ReleasePerformance.xctestplan */ = {isa = PBXFileReference; path = ReleasePerformance.xctestplan; sourceTree = "<group>"; };
+		A45F1932284320AE34DB2007 /* FeedDirectoryTestHTTPStub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedDirectoryTestHTTPStub.swift; sourceTree = "<group>"; };
 		A7D688DF94E9E8EAF7B1C9B9 /* DiscoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoverView.swift; sourceTree = "<group>"; };
 		A85F73231CD22ECCB363A832 /* fish_en_adrian.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_adrian.png; sourceTree = "<group>"; };
 		AA022200CC369018386C4BC7 /* DesignTokens.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignTokens.swift; sourceTree = "<group>"; };
@@ -493,7 +496,6 @@
 		E97165A35EC6C14F4543E3BA /* mimo_en_mia.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_en_mia.png; sourceTree = "<group>"; };
 		E9AE285A97B021B6637F5E50 /* MailComposerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MailComposerSheet.swift; sourceTree = "<group>"; };
 		EBF9184590D3C2650894FF85 /* DiagnosticDeep.xctestplan */ = {isa = PBXFileReference; path = DiagnosticDeep.xctestplan; sourceTree = "<group>"; };
-		EC17DC73804C7232D580AADF /* feed-directory-v1.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = "feed-directory-v1.json"; sourceTree = "<group>"; };
 		EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextKit2NativeReaderTests.swift; sourceTree = "<group>"; };
 		F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodAcceptanceUITests.swift; sourceTree = "<group>"; };
 		F77F045B53BBA64E380122C0 /* edge_es_elvira.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_es_elvira.png; sourceTree = "<group>"; };
@@ -724,7 +726,7 @@
 		6072BAC7DF6DBBD337869E93 /* Resources */ = {
 			isa = PBXGroup;
 			children = (
-				EC17DC73804C7232D580AADF /* feed-directory-v1.json */,
+				A371FBE4CCD8EEE3EBC52379 /* feed-directory-config.json */,
 				73E17EE57661CBB3082E4642 /* InfoPlist.xcstrings */,
 				BA60DAE4AD4D579B0FBB38C0 /* Localizable.xcstrings */,
 				5B05A22B1C1CBBB55CC9017C /* Fonts */,
@@ -963,6 +965,7 @@
 		E828CB4BA6C6083A035812B5 /* UITests */ = {
 			isa = PBXGroup;
 			children = (
+				A45F1932284320AE34DB2007 /* FeedDirectoryTestHTTPStub.swift */,
 				F2528C4A8BB20EA5FD9A52AD /* ReaderPodAcceptanceUITests.swift */,
 				71A36027BF0D93AA8281BACE /* ReaderPodAccessibilityAndFuzzUITests.swift */,
 				4BF4ABBE30CC2E0463426BBC /* ReaderPodAuthorIdentityAndIAUITests.swift */,
@@ -1217,7 +1220,7 @@
 				34BADC38FC0052124F38F05A /* edge_ko_sunhi.png in Resources */,
 				C640117F2D85E12881FDD337 /* edge_zh_xiaoxiao.png in Resources */,
 				E68D65ABB580104A4FD54441 /* edge_zh_yunxi.png in Resources */,
-				EBB82F76780A6E397E79F1C9 /* feed-directory-v1.json in Resources */,
+				EC517D66893E48E43671A5CF /* feed-directory-config.json in Resources */,
 				F70D680C71E132EFBCDD46A8 /* fish_bohan.png in Resources */,
 				A5E6D1825E9C72692DE272E7 /* fish_chenghan.png in Resources */,
 				B1064B47D537DD42E077A9B1 /* fish_en_adrian.png in Resources */,
@@ -1298,6 +1301,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E1737226D20F2A8DFED67D7B /* FeedDirectoryTestHTTPStub.swift in Sources */,
 				37E7F9F24BCA91A00BC9C016 /* ReaderPodAcceptanceUITests.swift in Sources */,
 				7A0666C56B88A5B2160E6742 /* ReaderPodAccessibilityAndFuzzUITests.swift in Sources */,
 				F744E98054AB45E0CAF9A2EA /* ReaderPodAuthorIdentityAndIAUITests.swift in Sources */,

@@ -672,54 +672,13 @@ public struct SubscriptionsView: View {
 
 // MARK: - Supporting Models
 
-struct SuggestedWriter: Identifiable, Hashable, Sendable {
-    let id: String
-    let name: String
-    let domain: String
-    let feedURL: String
-    let category: WriterCategory
-
-    /// Canonical deterministic RFC-4122 UUID v5 matching Cloudflare Edge `computeCompositeAuthorId`.
-    var canonicalAuthorID: String {
-        AuthorIdentityMatcher.deterministicAuthorID(domain: domain, authorName: name)
-    }
-
-    var batchLookupItem: AuthorBatchLookupItem {
-        AuthorBatchLookupItem(
-            authorID: canonicalAuthorID,
-            domain: domain,
-            authorName: name
-        )
-    }
-}
-
-enum WriterCategory: String, CaseIterable, Identifiable, Sendable {
-    case suggested = "Suggested Writers"
-    case theAtlantic = "The Atlantic"
-    case techCommentators = "Tech Commentators"
-    case nytimes = "The New York Times"
-
-    var id: String { rawValue }
-    var localizedLabel: String {
-        switch self {
-        case .suggested: return String(localized: "Suggested Writers")
-        case .theAtlantic: return String(localized: "The Atlantic")
-        case .techCommentators: return String(localized: "Tech Commentators")
-        case .nytimes: return String(localized: "The New York Times")
-        }
-    }
-    var title: String { localizedLabel }
-}
-
 enum FeedDetailTarget: Hashable, Sendable {
     case subscription(FeedSubscriptionItem)
-    case suggested(SuggestedWriter)
     case customURL(domain: String, feedURL: String)
 
     var title: String {
         switch self {
         case .subscription(let sub): return sub.title
-        case .suggested(let writer): return writer.name
         case .customURL(let domain, _): return domain
         }
     }
@@ -727,7 +686,6 @@ enum FeedDetailTarget: Hashable, Sendable {
     var domain: String {
         switch self {
         case .subscription(let sub): return sub.siteDomain
-        case .suggested(let writer): return writer.domain
         case .customURL(let domain, _): return domain
         }
     }
@@ -735,49 +693,8 @@ enum FeedDetailTarget: Hashable, Sendable {
     var feedURL: String {
         switch self {
         case .subscription(let sub): return sub.feedURL
-        case .suggested(let writer): return writer.feedURL
         case .customURL(_, let url): return url
         }
-    }
-}
-
-enum DiscoverWritersCatalog {
-    static let all: [SuggestedWriter] = [
-        // Suggested Writers (Figma 32:1454 & 32:1785)
-        SuggestedWriter(id: "pop-1", name: "Tim Urban", domain: "waitbutwhy.com", feedURL: "https://waitbutwhy.com/feed", category: .suggested),
-        SuggestedWriter(id: "pop-2", name: "Stephen Wolfram", domain: "writings.stephenwolfram.com", feedURL: "https://writings.stephenwolfram.com/feed/", category: .suggested),
-        SuggestedWriter(id: "pop-3", name: "Morgan Housel", domain: "collabfund.com", feedURL: "https://collabfund.com/blog/rss/", category: .suggested),
-        SuggestedWriter(id: "pop-4", name: "Agnes Callard", domain: "thepointmag.com", feedURL: "https://thepointmag.com/feed/", category: .suggested),
-        SuggestedWriter(id: "pop-5", name: "Paul Graham", domain: "paulgraham.com", feedURL: "https://www.aaronsw.com/2002/feeds/pgessays.rss", category: .suggested),
-        SuggestedWriter(id: "pop-6", name: "Zeynep Tufekci", domain: "insight.substack.com", feedURL: "https://www.theinsight.org/feed", category: .suggested),
-        SuggestedWriter(id: "pop-7", name: "Tyler Cowen", domain: "marginalrevolution.com", feedURL: "https://marginalrevolution.com/feed", category: .suggested),
-        SuggestedWriter(id: "pop-8", name: "Scott Alexander", domain: "astralcodexten.com", feedURL: "https://www.astralcodexten.com/feed", category: .suggested),
-        SuggestedWriter(id: "pop-9", name: "David Perell", domain: "perell.com", feedURL: "https://perell.com/feed/", category: .suggested),
-        SuggestedWriter(id: "pop-10", name: "Nadia Asparouhova", domain: "nadia.xyz", feedURL: "https://nadia.xyz/rss.xml", category: .suggested),
-        SuggestedWriter(id: "pop-11", name: "Sam Altman", domain: "blog.samaltman.com", feedURL: "https://blog.samaltman.com/posts.atom", category: .suggested),
-        SuggestedWriter(id: "pop-12", name: "Simon Sarris", domain: "simonsarris.com", feedURL: "https://simonsarris.substack.com/feed", category: .suggested),
-
-        // The Atlantic (Figma 32:1454)
-        SuggestedWriter(id: "atl-1", name: "Annie Lowrey", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/annie-lowrey/", category: .theAtlantic),
-        SuggestedWriter(id: "atl-2", name: "Derek Thompson", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/derek-thompson/", category: .theAtlantic),
-        SuggestedWriter(id: "atl-3", name: "Helen Lewis", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/helen-lewis/", category: .theAtlantic),
-        SuggestedWriter(id: "atl-4", name: "David Frum", domain: "theatlantic.com", feedURL: "https://www.theatlantic.com/feed/author/david-frum/", category: .theAtlantic),
-
-        // Tech Commentators (Figma 32:1454)
-        SuggestedWriter(id: "tech-1", name: "John Luttig", domain: "luttig.substack.com", feedURL: "https://luttig.substack.com/feed", category: .techCommentators),
-        SuggestedWriter(id: "tech-2", name: "Elad Gil", domain: "blog.eladgil.com", feedURL: "https://blog.eladgil.com/feed", category: .techCommentators),
-        SuggestedWriter(id: "tech-3", name: "Ben Thompson", domain: "stratechery.com", feedURL: "https://stratechery.com/feed/", category: .techCommentators),
-        SuggestedWriter(id: "tech-4", name: "Fred Wilson", domain: "avc.com", feedURL: "https://avc.com/feed/", category: .techCommentators),
-
-        // The New York Times (Figma 32:1454)
-        SuggestedWriter(id: "nyt-1", name: "Thomas Friedman", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/thomas-l-friedman/rss.xml", category: .nytimes),
-        SuggestedWriter(id: "nyt-2", name: "Nicholas Kristof", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/nicholas-kristof/rss.xml", category: .nytimes),
-        SuggestedWriter(id: "nyt-3", name: "Ezra Klein", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/ezra-klein/rss.xml", category: .nytimes),
-        SuggestedWriter(id: "nyt-4", name: "David Brooks", domain: "nytimes.com", feedURL: "https://www.nytimes.com/svc/collections/v1/publish/https://www.nytimes.com/column/david-brooks/rss.xml", category: .nytimes)
-    ]
-
-    static func writers(in category: WriterCategory) -> [SuggestedWriter] {
-        all.filter { $0.category == category }
     }
 }
 

@@ -417,6 +417,13 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
     public let featuredRank: Int?
     public let subscriberCount: Int?
     public let originSource: String?
+    public let rank: Int?
+    public let authorityScore: Double?
+    public let sourceBadge: String?
+    public let provenanceSources: [String]?
+    public let recentPosts7d: Int?
+    public let lastPublishedAt: String?
+    public let verifiedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -434,6 +441,13 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         case featuredRank = "featured_rank"
         case subscriberCount = "subscriber_count"
         case originSource = "origin_source"
+        case rank
+        case authorityScore = "authority_score"
+        case sourceBadge = "source_badge"
+        case provenanceSources = "provenance_sources"
+        case recentPosts7d = "recent_posts_7d"
+        case lastPublishedAt = "last_published_at"
+        case verifiedAt = "verified_at"
     }
 
     public init(
@@ -451,7 +465,14 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         authorID: String? = nil,
         featuredRank: Int? = nil,
         subscriberCount: Int? = nil,
-        originSource: String? = nil
+        originSource: String? = nil,
+        rank: Int? = nil,
+        authorityScore: Double? = nil,
+        sourceBadge: String? = nil,
+        provenanceSources: [String]? = nil,
+        recentPosts7d: Int? = nil,
+        lastPublishedAt: String? = nil,
+        verifiedAt: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -468,6 +489,47 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         self.featuredRank = featuredRank
         self.subscriberCount = subscriberCount
         self.originSource = originSource
+        self.rank = rank
+        self.authorityScore = authorityScore
+        self.sourceBadge = sourceBadge
+        self.provenanceSources = provenanceSources
+        self.recentPosts7d = recentPosts7d
+        self.lastPublishedAt = lastPublishedAt
+        self.verifiedAt = verifiedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.title = try container.decode(String.self, forKey: .title)
+        self.subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        self.feedURL = try container.decode(String.self, forKey: .feedURL)
+        self.fallbackFeedURL = try container.decodeIfPresent(String.self, forKey: .fallbackFeedURL)
+        self.siteURL = try container.decodeIfPresent(String.self, forKey: .siteURL) ?? ""
+        self.siteDomain = try container.decodeIfPresent(String.self, forKey: .siteDomain) ?? ""
+        self.language = try container.decodeIfPresent(String.self, forKey: .language) ?? "en"
+        self.categories = try container.decodeIfPresent([String].self, forKey: .categories) ?? []
+        self.sourceKind = try container.decodeIfPresent(String.self, forKey: .sourceKind) ?? "feed"
+        self.transport = try container.decodeIfPresent(String.self, forKey: .transport) ?? "direct_rss"
+        self.authorID = try container.decodeIfPresent(String.self, forKey: .authorID)
+        self.featuredRank = try container.decodeIfPresent(Int.self, forKey: .featuredRank)
+        self.subscriberCount = try container.decodeIfPresent(Int.self, forKey: .subscriberCount)
+        self.originSource = try container.decodeIfPresent(String.self, forKey: .originSource)
+        self.rank = try container.decodeIfPresent(Int.self, forKey: .rank)
+        self.authorityScore = try container.decodeIfPresent(Double.self, forKey: .authorityScore)
+        self.sourceBadge = try container.decodeIfPresent(String.self, forKey: .sourceBadge)
+        self.provenanceSources = try container.decodeIfPresent([String].self, forKey: .provenanceSources)
+        self.recentPosts7d = try container.decodeIfPresent(Int.self, forKey: .recentPosts7d)
+        self.lastPublishedAt = try container.decodeIfPresent(String.self, forKey: .lastPublishedAt)
+        self.verifiedAt = try container.decodeIfPresent(String.self, forKey: .verifiedAt)
+    }
+
+    /// Canonical cross-stack RFC-4122 UUID v5 author ID (uses server-supplied `authorID` when present).
+    public var canonicalAuthorID: String {
+        if let explicit = authorID?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return explicit
+        }
+        return AuthorIdentityMatcher.deterministicAuthorID(domain: siteDomain, authorName: title)
     }
 
     public var isRssHub: Bool {
@@ -542,12 +604,7 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
         }
 
         for key in buckets.keys {
-            buckets[key]?.sort { lhs, rhs in
-                let lRank = lhs.featuredRank ?? 999
-                let rRank = rhs.featuredRank ?? 999
-                if lRank != rRank { return lRank < rRank }
-                return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
-            }
+            buckets[key]?.sort(by: Self.hasHigherAuthority)
         }
 
         guard buckets.count > 1 else {
@@ -570,9 +627,14 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
             .sorted { lhs, rhs in
                 let lItems = buckets[lhs] ?? []
                 let rItems = buckets[rhs] ?? []
-                let lBest = lItems.first?.featuredRank ?? 999
-                let rBest = rItems.first?.featuredRank ?? 999
-                if lBest != rBest { return lBest < rBest }
+                if let lTop = lItems.first, let rTop = rItems.first {
+                    let lScore = lTop.authorityScore ?? -1
+                    let rScore = rTop.authorityScore ?? -1
+                    if lScore != rScore { return lScore > rScore }
+                    let lBest = lTop.rank ?? lTop.featuredRank ?? Int.max
+                    let rBest = rTop.rank ?? rTop.featuredRank ?? Int.max
+                    if lBest != rBest { return lBest < rBest }
+                }
                 if lItems.count != rItems.count { return lItems.count > rItems.count }
                 return lhs < rhs
             }
@@ -593,6 +655,20 @@ public struct FeedDirectoryItemDTO: Codable, Equatable, Hashable, Identifiable, 
             round += 1
         }
         return result
+    }
+
+    /// Deterministic ranking comparator prioritizing live `authorityScore` (descending),
+    /// then live `rank` / `featuredRank` (ascending), then title (ascending).
+    public static func hasHigherAuthority(_ lhs: FeedDirectoryItemDTO, _ rhs: FeedDirectoryItemDTO) -> Bool {
+        if lhs.authorityScore != nil || rhs.authorityScore != nil {
+            let lScore = lhs.authorityScore ?? -1
+            let rScore = rhs.authorityScore ?? -1
+            if lScore != rScore { return lScore > rScore }
+        }
+        let lRank = lhs.rank ?? lhs.featuredRank ?? Int.max
+        let rRank = rhs.rank ?? rhs.featuredRank ?? Int.max
+        if lRank != rRank { return lRank < rRank }
+        return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
     }
 
     private static func compactSiteDomain(_ raw: String) -> String {
@@ -709,7 +785,7 @@ public struct PlatformRouteBuilderDTO: Codable, Equatable, Hashable, Identifiabl
     }
 }
 
-/// Curated editorial Starter Pack for one-tap batch feed subscriptions.
+/// Dynamic topic Starter Pack for one-tap batch feed subscriptions.
 public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
     public let id: String
     public let slug: String
@@ -720,6 +796,7 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
     public let languages: [String]
     public let itemIDs: [String]
     public let items: [FeedDirectoryItemDTO]
+    public let generatedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -731,6 +808,7 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
         case languages
         case itemIDs = "item_ids"
         case items
+        case generatedAt = "generated_at"
     }
 
     public init(
@@ -742,7 +820,8 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
         accentToken: String,
         languages: [String],
         itemIDs: [String],
-        items: [FeedDirectoryItemDTO] = []
+        items: [FeedDirectoryItemDTO] = [],
+        generatedAt: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -753,6 +832,7 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
         self.languages = languages
         self.itemIDs = itemIDs
         self.items = items
+        self.generatedAt = generatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -767,10 +847,10 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
         self.languages = try container.decodeIfPresent([String].self, forKey: .languages) ?? []
         self.itemIDs = try container.decodeIfPresent([String].self, forKey: .itemIDs) ?? []
         self.items = try container.decodeIfPresent([FeedDirectoryItemDTO].self, forKey: .items) ?? []
+        self.generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
     }
 
-    /// Hydrates `items` from `itemsByID` when decoded from bundled offline `feed-directory-v1.json`
-    /// (which stores canonical `item_ids` without duplicating full item payloads).
+    /// Hydrates `items` from `itemsByID` when a wire payload provides `item_ids` without inline `items`.
     public func hydrated(using itemsByID: [String: FeedDirectoryItemDTO]) -> FeedStarterPackDTO {
         if !items.isEmpty {
             return self
@@ -789,13 +869,28 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
             accentToken: accentToken,
             languages: languages,
             itemIDs: itemIDs,
-            items: resolved
+            items: resolved,
+            generatedAt: generatedAt
         )
     }
 
     /// Filters hydrated items to those currently subscribable given Edge's `rsshub_enabled` capability.
     public func availableItems(rsshubEnabled: Bool) -> [FeedDirectoryItemDTO] {
         items.filter { $0.isAvailable(rsshubEnabled: rsshubEnabled) }
+    }
+
+    /// Filters hydrated items strictly to those subscribable AND matching `allowedLanguages` (when non-nil),
+    /// ensuring zero foreign-language leakage for single-language or opted-in bilingual users.
+    public func availableItems(
+        rsshubEnabled: Bool,
+        allowedLanguages: Set<String>?,
+        normalizeLanguage: (String) -> String
+    ) -> [FeedDirectoryItemDTO] {
+        items.filter { item in
+            guard item.isAvailable(rsshubEnabled: rsshubEnabled) else { return false }
+            guard let allowedLanguages, !allowedLanguages.isEmpty else { return true }
+            return allowedLanguages.contains(normalizeLanguage(item.language))
+        }
     }
 
     /// Resolves the best localized title for a BCP-47 locale identifier (falls back cleanly to `"en"`).
@@ -915,51 +1010,29 @@ public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Se
     }
 }
 
-/// Bundled SSOT JSON file payload (`shared/feed-directory-v1.json` / `feed-directory-v1.json`).
-public struct FeedDirectoryBundleDTO: Codable, Equatable, Sendable {
+/// Pure structural configuration payload (`shared/feed-directory-config.json` / `feed-directory-config.json`).
+/// Contains ONLY generic protocol `route_builders` — strictly ZERO hardcoded publication names, feed URLs, or `item_ids`.
+public struct FeedDirectoryConfigDTO: Codable, Equatable, Sendable {
     public let contractVersion: Int
-    public let items: [FeedDirectoryItemDTO]
     public let routeBuilders: [PlatformRouteBuilderDTO]
-    public let starterPacks: [FeedStarterPackDTO]
 
     enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
-        case items
         case routeBuilders = "route_builders"
-        case starterPacks = "starter_packs"
     }
 
     public init(
-        contractVersion: Int = 1,
-        items: [FeedDirectoryItemDTO],
-        routeBuilders: [PlatformRouteBuilderDTO],
-        starterPacks: [FeedStarterPackDTO] = []
+        contractVersion: Int = 2,
+        routeBuilders: [PlatformRouteBuilderDTO]
     ) {
         self.contractVersion = contractVersion
-        self.items = items
         self.routeBuilders = routeBuilders
-        self.starterPacks = starterPacks
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.contractVersion = try container.decode(Int.self, forKey: .contractVersion)
-        self.items = try container.decode([FeedDirectoryItemDTO].self, forKey: .items)
-        self.routeBuilders = try container.decode([PlatformRouteBuilderDTO].self, forKey: .routeBuilders)
-        self.starterPacks = try container.decodeIfPresent([FeedStarterPackDTO].self, forKey: .starterPacks) ?? []
-    }
-
-    /// Hydrates bundled `starter_packs` offline against `items` in canonical `item_ids` order.
-    public func hydratedStarterPacks() -> [FeedStarterPackDTO] {
-        var itemsByID: [String: FeedDirectoryItemDTO] = [:]
-        itemsByID.reserveCapacity(items.count)
-        for item in items where itemsByID[item.id] == nil {
-            itemsByID[item.id] = item
-        }
-        return starterPacks.compactMap { pack in
-            let hydrated = pack.hydrated(using: itemsByID)
-            return hydrated.items.isEmpty ? nil : hydrated
-        }
+        self.contractVersion = try container.decodeIfPresent(Int.self, forKey: .contractVersion) ?? 2
+        self.routeBuilders = try container.decodeIfPresent([PlatformRouteBuilderDTO].self, forKey: .routeBuilders) ?? []
     }
 }
 
@@ -970,8 +1043,10 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
     public let availableLanguages: [FeedDirectoryLanguageCountDTO]
     public let availableCategories: [String]
     public let items: [FeedDirectoryItemDTO]
+    public let writers: [FeedDirectoryItemDTO]
     public let routeBuilders: [PlatformRouteBuilderDTO]
     public let starterPacks: [FeedStarterPackDTO]
+    public let generatedAt: String?
 
     enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
@@ -979,8 +1054,10 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
         case availableLanguages = "available_languages"
         case availableCategories = "available_categories"
         case items
+        case writers
         case routeBuilders = "route_builders"
         case starterPacks = "starter_packs"
+        case generatedAt = "generated_at"
     }
 
     public init(
@@ -989,27 +1066,33 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
         availableLanguages: [FeedDirectoryLanguageCountDTO],
         availableCategories: [String],
         items: [FeedDirectoryItemDTO],
+        writers: [FeedDirectoryItemDTO] = [],
         routeBuilders: [PlatformRouteBuilderDTO],
-        starterPacks: [FeedStarterPackDTO] = []
+        starterPacks: [FeedStarterPackDTO] = [],
+        generatedAt: String? = nil
     ) {
         self.contractVersion = contractVersion
         self.capabilities = capabilities
         self.availableLanguages = availableLanguages
         self.availableCategories = availableCategories
         self.items = items
+        self.writers = writers
         self.routeBuilders = routeBuilders
         self.starterPacks = starterPacks
+        self.generatedAt = generatedAt
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.contractVersion = try container.decode(Int.self, forKey: .contractVersion)
         self.capabilities = try container.decode(FeedDirectoryCapabilitiesDTO.self, forKey: .capabilities)
-        self.availableLanguages = try container.decode([FeedDirectoryLanguageCountDTO].self, forKey: .availableLanguages)
-        self.availableCategories = try container.decode([String].self, forKey: .availableCategories)
-        self.items = try container.decode([FeedDirectoryItemDTO].self, forKey: .items)
-        self.routeBuilders = try container.decode([PlatformRouteBuilderDTO].self, forKey: .routeBuilders)
+        self.availableLanguages = try container.decodeIfPresent([FeedDirectoryLanguageCountDTO].self, forKey: .availableLanguages) ?? []
+        self.availableCategories = try container.decodeIfPresent([String].self, forKey: .availableCategories) ?? []
+        self.items = try container.decodeIfPresent([FeedDirectoryItemDTO].self, forKey: .items) ?? []
+        self.writers = try container.decodeIfPresent([FeedDirectoryItemDTO].self, forKey: .writers) ?? []
+        self.routeBuilders = try container.decodeIfPresent([PlatformRouteBuilderDTO].self, forKey: .routeBuilders) ?? []
         self.starterPacks = try container.decodeIfPresent([FeedStarterPackDTO].self, forKey: .starterPacks) ?? []
+        self.generatedAt = try container.decodeIfPresent(String.self, forKey: .generatedAt)
     }
 }
 

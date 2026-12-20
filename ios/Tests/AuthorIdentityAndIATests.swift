@@ -262,19 +262,46 @@ struct AuthorIdentityAndIATests {
         #expect(coordinator.stateMachine.activeSheetDepth == 0)
     }
 
-    @Test("DiscoverWritersCatalog writers carry canonical cross-stack RFC-4122 UUID v5 authorIDs")
-    func discoverWritersCatalogCanonicalAuthorIDs() {
-        let annie = DiscoverWritersCatalog.all.first { $0.name == "Annie Lowrey" }
-        let derek = DiscoverWritersCatalog.all.first { $0.name == "Derek Thompson" }
-        let ezra = DiscoverWritersCatalog.all.first { $0.name == "Ezra Klein" }
-        let luttig = DiscoverWritersCatalog.all.first { $0.name == "John Luttig" }
-        let pg = DiscoverWritersCatalog.all.first { $0.name == "Paul Graham" }
+    @Test("Dynamic directory writers derive canonical cross-stack RFC-4122 UUID v5 authorIDs and honor explicit author_id")
+    func dynamicDirectoryWritersCanonicalAuthorIDs() {
+        let annie = FeedDirectoryItemDTO(
+            id: "writer-annie",
+            title: "Annie Lowrey",
+            subtitle: "Economics & policy",
+            feedURL: "https://example.org/annie/feed",
+            siteURL: "https://theatlantic.com",
+            siteDomain: "theatlantic.com",
+            language: "en",
+            categories: ["writers", "finance"],
+            sourceKind: "writer"
+        )
+        let derek = FeedDirectoryItemDTO(
+            id: "writer-derek",
+            title: "Derek Thompson",
+            subtitle: "Culture & work",
+            feedURL: "https://example.org/derek/feed",
+            siteURL: "https://theatlantic.com",
+            siteDomain: "theatlantic.com",
+            language: "en",
+            categories: ["writers", "culture"],
+            sourceKind: "writer"
+        )
+        let explicitWriter = FeedDirectoryItemDTO(
+            id: "writer-explicit",
+            title: "Explicit Author",
+            subtitle: "Essays",
+            feedURL: "https://example.org/explicit/feed",
+            siteURL: "https://example.org",
+            siteDomain: "example.org",
+            language: "en",
+            categories: ["writers"],
+            sourceKind: "writer",
+            authorID: "12345678-1234-5678-89ab-123456789abc"
+        )
 
-        #expect(annie?.canonicalAuthorID == "8df202c2-0637-5d5e-b30d-9c378744d786")
-        #expect(ezra?.canonicalAuthorID == "474b63a6-e462-59a2-930d-abb333a3e08a")
-        #expect(luttig?.canonicalAuthorID == "5b6f4a9d-f32b-5d92-8116-8b33bd84d743")
-        #expect(pg?.canonicalAuthorID == "a7618d94-72ce-5e98-a90a-1f0d92c4058b")
-        #expect(annie?.canonicalAuthorID != derek?.canonicalAuthorID)
+        #expect(annie.canonicalAuthorID == "8df202c2-0637-5d5e-b30d-9c378744d786")
+        #expect(annie.canonicalAuthorID != derek.canonicalAuthorID)
+        #expect(explicitWriter.canonicalAuthorID == "12345678-1234-5678-89ab-123456789abc")
     }
 
     @Test("PrimaryDestination exposes Discover · Feeds · Queue · Search while preserving persisted rawValues")

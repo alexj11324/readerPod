@@ -26,6 +26,9 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
     @MainActor
     func testInboxDirectOneTapAddSources_AndTabSeparation_AndCleanDismiss() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "inbox"]
         #if targetEnvironment(simulator)
         let witness = AddSourcesRunnerWitness(app: app, route: "inbox-direct")
@@ -70,6 +73,9 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
     @MainActor
     func testInboxToFollowingPush_AndSharedAddSourcesSheet() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "inbox"]
         #if targetEnvironment(simulator)
         let witness = AddSourcesRunnerWitness(app: app, route: "inbox-following")
@@ -111,6 +117,9 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
 
     @MainActor
     func testAddSourcesWriterSelectionOpensAuthorDetail_AndPassesAccessibilityAudit() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "add_sources"]
         #if targetEnvironment(simulator)
         let witness = AddSourcesRunnerWitness(app: app, route: "writers-direct")
@@ -127,21 +136,21 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         witness.mark("strict-picker-returned")
         #endif
 
-        // Switch to the Writers category chip in the upgraded multi-language Add Sources view
+        // Switch to the Writers category chip in the dynamic multi-language Add Sources view
         let writersChip = app.buttons["addSources.categoryChip.writers"].firstMatch
         XCTAssertTrue(writersChip.waitForExistence(timeout: 5), "Add Sources must expose the Writers category chip")
         writersChip.tap()
 
-        // Tap an Atlantic writer card (Annie Lowrey -> canonical author_id) and confirm AuthorDetailView opens
-        let annieCard = app.buttons["addSources.writerCard.8df202c2-0637-5d5e-b30d-9c378744d786"].firstMatch
-        if !annieCard.waitForExistence(timeout: 4) {
+        // Tap a live dynamic writer card (canonical author_id) and confirm AuthorDetailView opens
+        let writerCard = app.buttons["addSources.writerCard.\(FeedDirectoryTestHTTPStub.sampleWriterAuthorID)"].firstMatch
+        if !writerCard.waitForExistence(timeout: 4) {
             app.swipeUp()
         }
-        XCTAssertTrue(annieCard.waitForExistence(timeout: 5), "Add Sources must expose the canonical Annie Lowrey writer card")
-        annieCard.tap()
+        XCTAssertTrue(writerCard.waitForExistence(timeout: 6), "Add Sources must expose the live dynamic writer card")
+        writerCard.tap()
         let authorHeading = app.staticTexts["author.header.name"].firstMatch
         XCTAssertTrue(authorHeading.waitForExistence(timeout: 6), "Tapping a writer card must show the author profile heading")
-        XCTAssertEqual(authorHeading.label, "Annie Lowrey", "The selected card must open the canonical writer")
+        XCTAssertEqual(authorHeading.label, FeedDirectoryTestHTTPStub.sampleWriterName, "The selected card must open the canonical writer")
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }

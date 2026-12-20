@@ -219,121 +219,49 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     );
   });
 
-  it("SSOT shared/feed-directory-v1.json satisfies strict multi-language schema, zero fabricated counts, and valid URLs", () => {
-    const rawText = readText("shared/feed-directory-v1.json");
+  it("D9 zero-hardcoding guard: legacy feed-directory-v1.json is permanently removed and shared/iOS feed-directory-config.json stay pure-structural and synced", () => {
+    // 1. Legacy hardcoded publication directory files MUST NEVER reappear anywhere in shared/ or ios/.
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, "shared/feed-directory-v1.json")),
+      false,
+      "Legacy hardcoded shared/feed-directory-v1.json is permanently forbidden (AGENTS.md D9)"
+    );
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json")),
+      false,
+      "Legacy bundled ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json is permanently forbidden (AGENTS.md D9)"
+    );
+
+    // 2. Validate shared/feed-directory-config.json is strictly pure-structural (ZERO hardcoded publications/writers/item_ids/sparkles)
+    const rawText = readText("shared/feed-directory-config.json");
     assert.equal(
       rawText.includes("sparkles"),
       false,
-      "shared/feed-directory-v1.json must contain ZERO \"sparkles\" icons or references"
+      'shared/feed-directory-config.json must contain ZERO "sparkles" icons or references'
+    );
+    assert.equal(
+      rawText.includes('"item_ids"'),
+      false,
+      'shared/feed-directory-config.json must contain ZERO hardcoded "item_ids"'
+    );
+    assert.equal(
+      rawText.includes('"feed_url"'),
+      false,
+      'shared/feed-directory-config.json must contain ZERO hardcoded "feed_url" entries'
     );
 
     const raw = JSON.parse(rawText);
+    assert.equal(raw.schema_version, 1);
     assert.equal(raw.contract_version, 1);
-    assert.ok(Array.isArray(raw.items), "items must be an array");
-    assert.ok(
-      raw.items.length >= 150 && raw.items.length <= 200,
-      `Expected 150-200 curated items in shared/feed-directory-v1.json, got ${raw.items.length}`
-    );
+    assert.equal("items" in raw, false, "shared/feed-directory-config.json must contain ZERO hardcoded items");
+    assert.equal("writers" in raw, false, "shared/feed-directory-config.json must contain ZERO hardcoded writers");
+    assert.equal("starter_packs" in raw, false, "shared/feed-directory-config.json must contain starter_pack_recipes, not static starter_packs");
+
     assert.ok(Array.isArray(raw.route_builders), "route_builders must be an array");
     assert.ok(
       raw.route_builders.length >= 6 && raw.route_builders.length <= 8,
       `Expected 6-8 route_builders, got ${raw.route_builders.length}`
     );
-
-    const allowedKinds = new Set(["feed", "writer", "newsletter", "podcast", "video", "channel"]);
-    const allowedTransports = new Set(["direct_rss", "rsshub"]);
-    const allowedOriginSources = new Set([
-      "hn_popular_blogs",
-      "chinese_indie_blogs_isc",
-      "awesome_rss_cc0",
-      "kagi_smallweb",
-      "apple_podcasts_top",
-      "rsshub",
-      "editorial",
-    ]);
-    const seenIds = new Set();
-    const seenFeedUrls = new Set();
-    const seenFallbackFeedUrls = new Set();
-    const seenCategories = new Set();
-    const langCounts = new Map();
-
-    for (const item of raw.items) {
-      assert.equal(typeof item.id, "string");
-      assert.ok(item.id.length > 0 && !seenIds.has(item.id), `Duplicate or empty id: ${item.id}`);
-      seenIds.add(item.id);
-
-      assert.equal(typeof item.title, "string");
-      assert.ok(item.title.trim().length > 0, `Empty title on ${item.id}`);
-      assert.equal(typeof item.subtitle, "string");
-      assert.ok(item.subtitle.trim().length > 0, `Empty subtitle on ${item.id}`);
-
-      assert.equal(typeof item.feed_url, "string");
-      assert.ok(!seenFeedUrls.has(item.feed_url.toLowerCase()), `Duplicate feed_url: ${item.feed_url}`);
-      seenFeedUrls.add(item.feed_url.toLowerCase());
-
-      assert.ok(allowedTransports.has(item.transport), `Invalid transport on ${item.id}: ${item.transport}`);
-      if (item.transport === "rsshub") {
-        assert.match(item.feed_url, /^rsshub:\/\/[a-z0-9][a-z0-9_-]{0,48}\/[^\s#<>]+$/i);
-      } else {
-        assert.match(item.feed_url, /^https?:\/\//i);
-      }
-      if (item.fallback_feed_url !== null && item.fallback_feed_url !== undefined) {
-        assert.match(item.fallback_feed_url, /^https?:\/\//i, `Invalid fallback_feed_url on ${item.id}`);
-        const fbLower = item.fallback_feed_url.toLowerCase();
-        assert.ok(
-          !seenFallbackFeedUrls.has(fbLower),
-          `Duplicate non-null fallback_feed_url: ${item.fallback_feed_url}`
-        );
-        seenFallbackFeedUrls.add(fbLower);
-      }
-      assert.match(item.site_url, /^https?:\/\//i, `site_url must be http(s) on ${item.id}`);
-      assert.equal(typeof item.site_domain, "string");
-      assert.ok(item.site_domain.includes("."), `site_domain must be a domain on ${item.id}`);
-      assert.equal(typeof item.language, "string");
-      assert.ok(item.language.length >= 2, `Invalid language on ${item.id}`);
-      langCounts.set(item.language, (langCounts.get(item.language) || 0) + 1);
-      assert.ok(Array.isArray(item.categories) && item.categories.length > 0, `Missing categories on ${item.id}`);
-      assert.equal(
-        item.categories.includes("trending"),
-        false,
-        `Legacy "trending" category must be replaced with "popular" on ${item.id}`
-      );
-      for (const cat of item.categories) {
-        seenCategories.add(cat);
-      }
-      assert.ok(allowedKinds.has(item.source_kind), `Invalid source_kind on ${item.id}: ${item.source_kind}`);
-      assert.equal(typeof item.featured_rank, "number");
-      assert.ok(Number.isInteger(item.featured_rank) && item.featured_rank >= 1);
-      assert.equal(item.subscriber_count, null, `subscriber_count MUST always be null (no fabricated counts): ${item.id}`);
-      if (item.origin_source !== undefined) {
-        assert.ok(
-          allowedOriginSources.has(item.origin_source),
-          `Unexpected origin_source on ${item.id}: ${item.origin_source}`
-        );
-      }
-    }
-
-    for (const fbUrl of seenFallbackFeedUrls) {
-      assert.equal(
-        seenFeedUrls.has(fbUrl),
-        false,
-        `fallback_feed_url collides with another item's feed_url: ${fbUrl}`
-      );
-    }
-
-    assert.ok(seenCategories.has("popular"), 'shared/feed-directory-v1.json must include "popular" category');
-    assert.ok(seenCategories.has("podcasts"), 'shared/feed-directory-v1.json must include "podcasts" category');
-
-    for (const requiredLang of ["en", "zh-Hans", "zh-Hant", "ja", "ko", "es", "fr", "de", "pt", "ru", "ar"]) {
-      assert.ok((langCounts.get(requiredLang) || 0) >= 4, `Expected >=4 feeds for language ${requiredLang}`);
-    }
-
-    const sspai = raw.items.find((i) => i.id === "sspai-index");
-    assert.ok(sspai, "shared/feed-directory-v1.json must include sspai-index");
-    assert.equal(sspai.feed_url, "rsshub://sspai/index");
-    assert.equal(sspai.fallback_feed_url, "https://sspai.com/feed");
-    assert.ok(sspai.featured_rank > 1, "sspai-index must not be artificially pinned at featured_rank 1");
-
     const seenBuilderIds = new Set();
     for (const builder of raw.route_builders) {
       assert.ok(builder.id && !seenBuilderIds.has(builder.id), `Duplicate builder id: ${builder.id}`);
@@ -343,33 +271,87 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       assert.ok(Array.isArray(builder.languages) && builder.languages.length > 0);
     }
 
-    assert.ok(Array.isArray(raw.starter_packs), "starter_packs must be an array");
-    assert.ok(
-      raw.starter_packs.length >= 6 && raw.starter_packs.length <= 8,
-      `Expected 6-8 starter_packs, got ${raw.starter_packs.length}`
-    );
-    const seenPackIds = new Set();
-    for (const pack of raw.starter_packs) {
-      assert.ok(pack.id && !seenPackIds.has(pack.id), `Duplicate starter pack id: ${pack.id}`);
-      seenPackIds.add(pack.id);
-      assert.equal(pack.icon.includes("sparkles"), false, `Starter pack ${pack.id} must not use sparkles icon`);
-      assert.equal(pack.accent_token.includes("#"), false, `Starter pack ${pack.id} must use semantic accent_token`);
-      assert.ok(Array.isArray(pack.item_ids) && pack.item_ids.length > 0);
-      for (const itemId of pack.item_ids) {
-        assert.ok(seenIds.has(itemId), `Starter pack ${pack.id} references unknown item_id: ${itemId}`);
+    // 3. Validate 6 language-agnostic topic starter_pack_recipes across all 7 UI locales
+    assert.ok(Array.isArray(raw.starter_pack_recipes), "starter_pack_recipes must be an array");
+    assert.equal(raw.starter_pack_recipes.length, 6, "Expected exactly 6 language-agnostic starter_pack_recipes");
+    const requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"];
+    const regionBrandedIdRe = /(?:^|[-_])(china|cn|us|usa|uk|japan|jp|korea|kr|france|spain|english|chinese)(?:$|[-_])/i;
+    const seenRecipeIds = new Set();
+    for (const recipe of raw.starter_pack_recipes) {
+      assert.ok(recipe.id && !seenRecipeIds.has(recipe.id), `Duplicate recipe id: ${recipe.id}`);
+      seenRecipeIds.add(recipe.id);
+      assert.equal(
+        regionBrandedIdRe.test(recipe.id),
+        false,
+        `Starter pack recipe '${recipe.id}' must be language-agnostic, never region-branded`
+      );
+      assert.equal(recipe.icon.includes("sparkles"), false, `Recipe ${recipe.id} must not use sparkles icon`);
+      assert.equal(recipe.accent_token.includes("#"), false, `Recipe ${recipe.id} must use semantic accent_token`);
+      assert.equal("item_ids" in recipe, false, `Recipe ${recipe.id} must never hardcode item_ids`);
+      assert.ok(
+        Array.isArray(recipe.languages) && recipe.languages.length === 0,
+        `Recipe ${recipe.id} must have empty languages[] so it works dynamically for every user's active Content Languages`
+      );
+      assert.ok(recipe.min_items >= 3, `Recipe ${recipe.id} must require min_items >= 3`);
+      assert.equal(recipe.max_per_domain, 1, `Recipe ${recipe.id} must cap max_per_domain at 1`);
+      for (const locale of requiredLocales) {
+        assert.ok(
+          typeof recipe.title?.[locale] === "string" && recipe.title[locale].trim().length > 0,
+          `Recipe ${recipe.id} missing localized title for '${locale}'`
+        );
+        assert.ok(
+          typeof recipe.subtitle?.[locale] === "string" && recipe.subtitle[locale].trim().length > 0,
+          `Recipe ${recipe.id} missing localized subtitle for '${locale}'`
+        );
       }
     }
 
-    // If iOS bundled fallback exists in the tree, ensure exact JSON parity.
-    const iosResourcePath = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json");
-    if (fs.existsSync(iosResourcePath)) {
-      const iosRaw = JSON.parse(fs.readFileSync(iosResourcePath, "utf8"));
-      assert.deepEqual(
-        iosRaw,
-        raw,
-        "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json must stay in exact sync with shared/feed-directory-v1.json"
-      );
+    // 4. Validate authoritative_sources_manifest uses only compliant licenses
+    assert.ok(
+      Array.isArray(raw.authoritative_sources_manifest) && raw.authoritative_sources_manifest.length >= 10,
+      "authoritative_sources_manifest must declare authoritative upstream sources"
+    );
+    const allowedLicenses = new Set(["official_api", "MIT", "CC0-1.0"]);
+    for (const source of raw.authoritative_sources_manifest) {
+      assert.ok(allowedLicenses.has(source.license), `Non-compliant license '${source.license}' on ${source.id}`);
     }
+
+    // 5. Validate iOS bundled structural config exists, has ZERO hardcoded publications, and stays synced on route_builders
+    const iosConfigPath = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Resources/feed-directory-config.json");
+    assert.ok(fs.existsSync(iosConfigPath), "ios/Apps/ReaderPodApp/Resources/feed-directory-config.json must exist");
+    const iosConfigRaw = fs.readFileSync(iosConfigPath, "utf8");
+    assert.equal(iosConfigRaw.includes("sparkles"), false, "iOS feed-directory-config.json must not contain sparkles");
+    assert.equal(iosConfigRaw.includes('"item_ids"'), false, "iOS feed-directory-config.json must not contain item_ids");
+    assert.equal(iosConfigRaw.includes('"feed_url"'), false, "iOS feed-directory-config.json must not contain feed_url");
+    const iosConfig = JSON.parse(iosConfigRaw);
+    assert.equal("items" in iosConfig, false, "iOS feed-directory-config.json must not contain items");
+    assert.equal("writers" in iosConfig, false, "iOS feed-directory-config.json must not contain writers");
+    assert.equal("starter_packs" in iosConfig, false, "iOS feed-directory-config.json must not contain starter_packs");
+    assert.deepEqual(
+      iosConfig.route_builders,
+      raw.route_builders,
+      "ios/Apps/ReaderPodApp/Resources/feed-directory-config.json route_builders must stay in exact sync with shared/feed-directory-config.json"
+    );
+
+    // 6. Forbid reintroducing hardcoded iOS writer/author/fallback catalogs
+    const feedDirServiceSrc = readText("ios/Apps/ReaderPodApp/Services/FeedDirectoryService.swift");
+    const subscriptionsViewSrc = readText("ios/Apps/ReaderPodApp/Features/Subscriptions/SubscriptionsView.swift");
+    const authorDirSrc = readText("ios/Apps/ReaderPodApp/Services/AuthorDirectory.swift");
+    assert.equal(
+      /bundledFallbackDirectory|bundledFallbackStarterPacks|feed-directory-v1/.test(feedDirServiceSrc),
+      false,
+      "FeedDirectoryService.swift must never reintroduce bundled static fallback catalogs"
+    );
+    assert.equal(
+      /\bDiscoverWritersCatalog\b/.test(subscriptionsViewSrc),
+      false,
+      "SubscriptionsView.swift must never reintroduce hardcoded DiscoverWritersCatalog"
+    );
+    assert.equal(
+      /\b(?:let|var)\s+curatedSeeds\b|curatedSeedProfile/.test(authorDirSrc),
+      false,
+      "AuthorDirectory.swift must never reintroduce hardcoded curatedSeeds"
+    );
   });
 
   it("RSSHub blocked namespaces, origin maps, R2 prefix, and anti-hardcoding invariants stay 100% synced across TS, Python, and Swift", () => {

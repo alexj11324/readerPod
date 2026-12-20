@@ -2083,7 +2083,6 @@ public final class ReaderPodAppStore {
                 && !item.canonicalURL.isEmpty
                 && item.authorAvatarURL == nil
                 && AuthorAvatarCache.url(authorID: item.authorID, itemID: item.id, authorName: item.authorsDisplay, domain: item.sourceDomain) == nil
-                && AuthorDirectory.curatedSeedProfile(forDomain: item.sourceDomain)?.avatarURL == nil
         }
         for candidate in itemsMissingAvatar.prefix(8) {
             guard LiveServicesManager.hasProductAdmission(lease), !Task.isCancelled else { return }

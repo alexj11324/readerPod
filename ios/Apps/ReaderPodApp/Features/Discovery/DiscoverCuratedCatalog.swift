@@ -106,8 +106,12 @@ public enum ArticleEditorialMetadata {
             )
         }
 
-        let isVerifiedPersonalSite = AuthorDirectory.curatedSeedProfile(forDomain: effectiveDomain)?.isPersonalSite == true
-            || AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedAuthor)?.isPersonalSite == true
+        let cachedAuthorProfile = AuthorDirectory.cachedProfile(
+            forAuthorID: item.authorID,
+            authorName: trimmedAuthor.isEmpty ? nil : trimmedAuthor,
+            domain: cleanDomain.isEmpty ? nil : cleanDomain
+        )
+        let isVerifiedPersonalSite = cachedAuthorProfile?.isPersonalSite == true
         let isPublicationByline: Bool = {
             guard !isVerifiedPersonalSite else { return false }
             if trimmedAuthor.isEmpty { return true }
@@ -156,26 +160,15 @@ public enum ArticleEditorialMetadata {
                     avatarURL: cached
                 )
             }
-            if !cleanDomain.isEmpty,
-               let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
-               seed.isPersonalSite,
-               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedAuthor, candidate: seed.displayName),
-               let raw = seed.avatarURL,
-               let url = URL(string: raw) {
+            if let profile = cachedAuthorProfile,
+               profile.isPersonalSite,
+               AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedAuthor, candidate: profile.displayName),
+               let raw = profile.avatarURL,
+               let url = URL(string: raw),
+               !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
                 return .writerPortrait(
-                    authorID: seed.authorID ?? item.authorID,
-                    authorName: trimmedAuthor.isEmpty ? seed.displayName : trimmedAuthor,
-                    domain: cleanDomain,
-                    avatarURL: url
-                )
-            }
-            if let seed = AuthorDirectory.curatedSeedProfile(forAuthorName: trimmedAuthor),
-               seed.isPersonalSite,
-               let raw = seed.avatarURL,
-               let url = URL(string: raw) {
-                return .writerPortrait(
-                    authorID: seed.authorID ?? item.authorID,
-                    authorName: trimmedAuthor.isEmpty ? seed.displayName : trimmedAuthor,
+                    authorID: profile.authorID ?? item.authorID,
+                    authorName: trimmedAuthor.isEmpty ? profile.displayName : trimmedAuthor,
                     domain: cleanDomain,
                     avatarURL: url
                 )

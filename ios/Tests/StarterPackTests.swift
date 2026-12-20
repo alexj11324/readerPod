@@ -61,48 +61,228 @@ final class StarterPackTests: XCTestCase {
         )
     }
 
-    func testBundledOfflineFeedDirectoryDecodesAndHydratesAllStarterPacks() throws {
-        let bundledURL = try XCTUnwrap(
+    func testAppBundleShipsPureStructuralConfigWithoutHardcodedStaticDirectory() throws {
+        // Legacy hardcoded publication directory must NEVER be bundled in ReaderPodApp
+        XCTAssertNil(
             Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json")
                 ?? Bundle.main.url(forResource: "feed-directory-v1", withExtension: "json", subdirectory: "Resources"),
-            "Bundled feed-directory-v1.json must exist in ReaderPodApp bundle"
+            "Bundled static feed-directory-v1.json must be permanently removed (D9)"
         )
-        let data = try Data(contentsOf: bundledURL)
-        let bundle = try JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: data)
 
-        XCTAssertGreaterThanOrEqual(bundle.starterPacks.count, 6)
-        XCTAssertLessThanOrEqual(bundle.starterPacks.count, 8)
+        let configURL = try XCTUnwrap(
+            Bundle.main.url(forResource: "feed-directory-config", withExtension: "json")
+                ?? Bundle.main.url(forResource: "feed-directory-config", withExtension: "json", subdirectory: "Resources"),
+            "Pure structural feed-directory-config.json must exist in ReaderPodApp bundle"
+        )
+        let data = try Data(contentsOf: configURL)
+        let rawText = try XCTUnwrap(String(data: data, encoding: .utf8))
+        XCTAssertFalse(rawText.contains("sparkles"), "feed-directory-config.json must contain ZERO sparkles icons")
+        XCTAssertFalse(rawText.contains("\"items\""), "feed-directory-config.json must contain ZERO hardcoded items")
+        XCTAssertFalse(rawText.contains("\"writers\""), "feed-directory-config.json must contain ZERO hardcoded writers")
+        XCTAssertFalse(rawText.contains("\"item_ids\""), "feed-directory-config.json must contain ZERO hardcoded starter pack item_ids")
+        XCTAssertFalse(rawText.contains("\"feed_url\""), "feed-directory-config.json must contain ZERO hardcoded feed_url entries")
 
-        let hydrated = bundle.hydratedStarterPacks()
-        XCTAssertEqual(hydrated.count, bundle.starterPacks.count)
-
-        let validAccentTokens: Set<String> = ["indigo", "blue", "teal", "orange", "pink", "purple", "green", "mint"]
-        let requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
-
-        for pack in hydrated {
-            XCTAssertEqual(pack.items.count, pack.itemIDs.count, "Zero dangling item_ids allowed in \(pack.id)")
-            XCTAssertEqual(pack.items.map(\.id), pack.itemIDs, "Hydrated order must match item_ids in \(pack.id)")
-            XCTAssertFalse(pack.icon.contains("sparkles"), "sparkles icon forbidden in \(pack.id)")
-            XCTAssertTrue(validAccentTokens.contains(pack.accentToken), "Unknown accent_token in \(pack.id)")
-            XCTAssertEqual(
-                pack.availableItems(rsshubEnabled: false).count,
-                pack.items.count,
-                "Every starter pack item must be subscribable even offline/without RSSHub (\(pack.id))"
-            )
-            for locale in requiredLocales {
-                XCTAssertFalse(pack.localizedTitle(for: locale).isEmpty)
-                XCTAssertFalse(pack.localizedSubtitle(for: locale).isEmpty)
-            }
+        let config = try JSONDecoder().decode(FeedDirectoryConfigDTO.self, from: data)
+        XCTAssertGreaterThanOrEqual(config.routeBuilders.count, 6)
+        for builder in config.routeBuilders {
+            XCTAssertTrue(builder.routeTemplate.contains("{input}"), "Route builder \(builder.id) must contain {input}")
         }
+    }
 
-        // Offline fallback resolution hydrates packs even when an older Edge cache has starter_packs == []
-        let resolvedFallback = FeedDirectoryService.resolveStarterPacks(
-            from: [],
-            fallbackPacks: bundle.starterPacks,
-            items: bundle.items
+    func testLastRefreshDiskCachePersistsAndRestoresOfflineStateA() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-dir-state-a-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir.appendingPathComponent(FeedDirectoryService.cacheFileName)
+
+        let liveItem = FeedDirectoryItemDTO(
+            id: "live-hn-1",
+            title: "Systems Dispatch",
+            subtitle: "Distributed engineering notes",
+            feedURL: "https://systems.example.org/rss.xml",
+            siteURL: "https://systems.example.org",
+            siteDomain: "systems.example.org",
+            language: "en",
+            categories: ["popular", "engineering"],
+            sourceKind: "feed",
+            transport: "direct_rss",
+            rank: 1,
+            authorityScore: 95.0,
+            sourceBadge: "HN Top",
+            recentPosts7d: 4
         )
-        XCTAssertEqual(resolvedFallback.count, hydrated.count)
-        XCTAssertEqual(resolvedFallback.first?.items.count, hydrated.first?.items.count)
+        let liveWriter = FeedDirectoryItemDTO(
+            id: "live-writer-1",
+            title: "Ada Example",
+            subtitle: "Deep essays",
+            feedURL: "https://ada.example.org/feed.xml",
+            siteURL: "https://ada.example.org",
+            siteDomain: "ada.example.org",
+            language: "en",
+            categories: ["writers", "engineering"],
+            sourceKind: "writer",
+            transport: "direct_rss",
+            authorID: "11111111-2222-5333-8444-555555555555",
+            rank: 1,
+            authorityScore: 92.0,
+            sourceBadge: "Discover Verified",
+            recentPosts7d: 2
+        )
+        let livePack = makePack(id: "engineering", items: [liveItem, makeItem(id: "eng-2"), makeItem(id: "eng-3")])
+        let liveResponse = FeedDirectoryResponseDTO(
+            contractVersion: 1,
+            capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
+            availableLanguages: [FeedDirectoryLanguageCountDTO(code: "en", count: 3)],
+            availableCategories: ["popular", "engineering", "writers"],
+            items: [liveItem, makeItem(id: "eng-2"), makeItem(id: "eng-3")],
+            writers: [liveWriter],
+            routeBuilders: [],
+            starterPacks: [livePack],
+            generatedAt: "2026-12-20T00:00:00Z"
+        )
+        let payload = try JSONEncoder().encode(liveResponse)
+
+        let onlineService = FeedDirectoryService(
+            cacheFileURL: cacheURL,
+            configLoader: { nil },
+            customDataLoader: { req in
+                let url = req.url ?? URL(string: "https://getreaderpod.app/v1/feeds/directory")!
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (payload, http)
+            }
+        )
+
+        await onlineService.loadDirectoryIfNeeded(languages: ["en"])
+        XCTAssertTrue(onlineService.isLoadedFromEdge)
+        XCTAssertFalse(onlineService.isShowingOfflineCache)
+        XCTAssertFalse(onlineService.isColdStartUnavailable)
+        XCTAssertEqual(onlineService.items.first?.id, "live-hn-1")
+        XCTAssertEqual(onlineService.items.first?.sourceBadge, "HN Top")
+        XCTAssertEqual(onlineService.items.first?.recentPosts7d, 4)
+        XCTAssertEqual(onlineService.writers.map(\.id), ["live-writer-1"])
+        XCTAssertEqual(onlineService.starterPacks.map(\.id), ["engineering"])
+        XCTAssertEqual(onlineService.generatedAt, "2026-12-20T00:00:00Z")
+        XCTAssertTrue(liveItem.provenanceMetadataLine?.contains("HN Top") == true)
+
+        // Wait briefly for detached atomic write to finish before cold-reopening offline
+        for _ in 0..<40 where !FileManager.default.fileExists(atPath: cacheURL.path) {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path), "Last-refresh JSON cache must persist in Application Support path")
+
+        // State A: Cold restart offline restores the exact last-refreshed live results with honest offline indicator
+        let offlineService = FeedDirectoryService(
+            cacheFileURL: cacheURL,
+            configLoader: { nil },
+            customDataLoader: { _ in
+                throw URLError(.notConnectedToInternet)
+            }
+        )
+        await offlineService.loadDirectoryIfNeeded(languages: ["en"])
+        XCTAssertTrue(offlineService.hasLoadedDiskCache)
+        XCTAssertTrue(offlineService.isShowingOfflineCache)
+        XCTAssertFalse(offlineService.isColdStartUnavailable)
+        XCTAssertEqual(offlineService.lastLoadError, .offline)
+        XCTAssertEqual(offlineService.items.first?.id, "live-hn-1")
+        XCTAssertEqual(offlineService.writers.map(\.id), ["live-writer-1"])
+        XCTAssertEqual(offlineService.starterPacks.map(\.id), ["engineering"])
+    }
+
+    func testColdStartOfflineWithNoCacheReturnsHonestEmptyStateB() async {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-dir-state-b-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir.appendingPathComponent(FeedDirectoryService.cacheFileName)
+
+        let offlineColdService = FeedDirectoryService(
+            cacheFileURL: cacheURL,
+            configLoader: { nil },
+            customDataLoader: { _ in
+                throw URLError(.notConnectedToInternet)
+            }
+        )
+
+        await offlineColdService.loadDirectoryIfNeeded(languages: ["en"])
+        XCTAssertTrue(offlineColdService.items.isEmpty, "Cold-start offline must NEVER fabricate or load hardcoded static items")
+        XCTAssertTrue(offlineColdService.writers.isEmpty, "Cold-start offline must NEVER fabricate hardcoded static writers")
+        XCTAssertTrue(offlineColdService.starterPacks.isEmpty, "Cold-start offline must NEVER fabricate hardcoded starter packs")
+        XCTAssertFalse(offlineColdService.hasLoadedDiskCache)
+        XCTAssertFalse(offlineColdService.isShowingOfflineCache)
+        XCTAssertTrue(offlineColdService.isColdStartUnavailable)
+        XCTAssertEqual(offlineColdService.lastLoadError, .offline)
+    }
+
+    func testStrictContentLanguageIsolationPreventsForeignLeakage() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-dir-lang-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir.appendingPathComponent(FeedDirectoryService.cacheFileName)
+
+        let enItems = (1...3).map { makeItem(id: "en-\($0)", title: "English Feed \($0)", language: "en") }
+        let zhItems = (1...3).map { makeItem(id: "zh-\($0)", title: "中文源 \($0)", language: "zh-Hans") }
+        let enWriter = FeedDirectoryItemDTO(
+            id: "writer-en",
+            title: "English Writer",
+            subtitle: "Essays",
+            feedURL: "https://en-writer.example.org/feed",
+            siteURL: "https://en-writer.example.org",
+            siteDomain: "en-writer.example.org",
+            language: "en",
+            categories: ["writers"],
+            sourceKind: "writer"
+        )
+        let zhWriter = FeedDirectoryItemDTO(
+            id: "writer-zh",
+            title: "中文作者",
+            subtitle: "技术专栏",
+            feedURL: "https://zh-writer.example.cn/feed",
+            siteURL: "https://zh-writer.example.cn",
+            siteDomain: "zh-writer.example.cn",
+            language: "zh-Hans",
+            categories: ["writers"],
+            sourceKind: "writer"
+        )
+        let mixedPack = makePack(id: "ai-frontier", items: enItems + zhItems)
+        let response = FeedDirectoryResponseDTO(
+            contractVersion: 1,
+            capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
+            availableLanguages: [
+                FeedDirectoryLanguageCountDTO(code: "en", count: 3),
+                FeedDirectoryLanguageCountDTO(code: "zh-Hans", count: 3)
+            ],
+            availableCategories: ["popular", "writers"],
+            items: enItems + zhItems,
+            writers: [enWriter, zhWriter],
+            routeBuilders: [],
+            starterPacks: [mixedPack],
+            generatedAt: "2026-12-20T00:00:00Z"
+        )
+        let data = try JSONEncoder().encode(response)
+
+        let service = FeedDirectoryService(
+            cacheFileURL: cacheURL,
+            configLoader: { nil },
+            customDataLoader: { req in
+                let url = req.url ?? URL(string: "https://getreaderpod.app/v1/feeds/directory")!
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (data, http)
+            }
+        )
+        await service.loadDirectoryIfNeeded(languages: nil)
+
+        // Single-language zh-Hans user must receive ZERO English items, writers, or pack items
+        let zhPopular = service.popularItems(languages: ["zh-Hans"], limit: 10)
+        XCTAssertEqual(zhPopular.count, 3)
+        XCTAssertTrue(zhPopular.allSatisfy { $0.language == "zh-Hans" })
+
+        let zhWriters = service.filteredWriters(languages: ["zh-Hans"])
+        XCTAssertEqual(zhWriters.map(\.id), ["writer-zh"])
+
+        let zhPacks = service.visibleStarterPacks(languages: ["zh-Hans"])
+        XCTAssertEqual(zhPacks.count, 1)
+        XCTAssertTrue(zhPacks[0].items.allSatisfy { $0.language == "zh-Hans" })
+
+        // Single-language ja user with 0 matching items must NOT backfill foreign English/Chinese feeds
+        XCTAssertTrue(service.popularItems(languages: ["ja"], limit: 10).isEmpty)
+        XCTAssertTrue(service.filteredWriters(languages: ["ja"]).isEmpty)
+        XCTAssertTrue(service.visibleStarterPacks(languages: ["ja"]).isEmpty)
     }
 
     func testAlreadyFollowedCountingMatchesCanonicalAndFallbackURLs() throws {

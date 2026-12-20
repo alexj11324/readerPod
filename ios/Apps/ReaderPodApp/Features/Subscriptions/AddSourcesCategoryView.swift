@@ -4,42 +4,37 @@ import SwiftUI
 // MARK: - Add Sources Category Drill-Down (Strict Writer Portrait + AuthorDetailView Routing)
 
 struct AddSourcesWriterCategoryView: View {
-    let category: WriterCategory
+    let group: DynamicWriterGroup
+    let rsshubEnabled: Bool
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var resolvingIDs: Set<String> = []
     @State private var alertMessage: String? = nil
 
-    private var categoryWriters: [SuggestedWriter] {
-        DiscoverWritersCatalog.writers(in: category)
-    }
-
     var body: some View {
         List {
-            ForEach(categoryWriters) { writer in
+            ForEach(group.writers) { writer in
                 let targetID = writer.canonicalAuthorID
-                let existing = store.subscriptions.first { sub in
-                    sub.authorID?.lowercased() == targetID.lowercased()
-                        || AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL) == AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL)
-                }
+                let effectiveFeedURL = writer.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+                let existing = store.matchingSubscription(for: writer)
                 let isFollowed = existing != nil
                 let isResolving = resolvingIDs.contains(targetID)
 
                 HStack(spacing: DesignTokens.Spacing.md) {
                     NavigationLink {
                         AuthorDetailView(
-                            authorName: writer.name,
-                            sourceDomain: writer.domain,
+                            authorName: writer.title,
+                            sourceDomain: writer.siteDomain,
                             authorID: targetID,
-                            feedURLHint: writer.feedURL,
+                            feedURLHint: effectiveFeedURL,
                             store: store
                         )
                     } label: {
                         HStack(spacing: DesignTokens.Spacing.md) {
                             AuthorPortraitAvatarView(
-                                authorName: writer.name,
-                                domain: writer.domain,
+                                authorName: writer.title,
+                                domain: writer.siteDomain,
                                 authorID: targetID,
                                 size: 44,
                                 cornerRadius: 22,
@@ -47,15 +42,22 @@ struct AddSourcesWriterCategoryView: View {
                             )
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(writer.name)
+                                Text(writer.title)
                                     .font(DesignTokens.Typography.body.weight(.semibold))
                                     .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                    .lineLimit(1)
+                                    .fixedSize(horizontal: false, vertical: true)
 
-                                Text(writer.domain)
+                                Text(writer.cleanDisplayDomain(rsshubEnabled: rsshubEnabled))
                                     .font(DesignTokens.Typography.caption)
                                     .foregroundStyle(DesignTokens.Colors.textSecondary)
-                                    .lineLimit(1)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                if let provenance = writer.provenanceMetadataLine {
+                                    Text(provenance)
+                                        .font(DesignTokens.Typography.caption)
+                                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                             Spacer(minLength: 0)
                         }
@@ -72,6 +74,7 @@ struct AddSourcesWriterCategoryView: View {
                             } else {
                                 Text(isFollowed ? "Following" : "Follow")
                                     .font(DesignTokens.Typography.subheadlineSemibold)
+                                    .fixedSize()
                             }
                         }
                         .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
@@ -88,15 +91,16 @@ struct AddSourcesWriterCategoryView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isResolving)
+                    .accessibilityLabel(isFollowed ? "Unfollow \(writer.title)" : "Follow \(writer.title)")
                 }
                 .padding(.vertical, DesignTokens.Spacing.xs)
             }
         }
         .listStyle(.plain)
-        .navigationTitle(category.title)
+        .navigationTitle(group.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: category.id) {
-            _ = await AuthorDirectory.hydrateWritersBatch(categoryWriters.map(\.batchLookupItem))
+        .task(id: group.id) {
+            _ = await AuthorDirectory.hydrateWritersBatch(group.writers.prefix(25).map(\.writerBatchLookupItem))
         }
         .alert(
             "Couldn't Follow Writer",
@@ -108,7 +112,7 @@ struct AddSourcesWriterCategoryView: View {
         }
     }
 
-    private func toggleFollow(_ writer: SuggestedWriter, existing: FeedSubscriptionItem?) {
+    private func toggleFollow(_ writer: FeedDirectoryItemDTO, existing: FeedSubscriptionItem?) {
         if let existing {
             store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
             return
@@ -116,6 +120,7 @@ struct AddSourcesWriterCategoryView: View {
         let targetID = writer.canonicalAuthorID
         guard !resolvingIDs.contains(targetID) else { return }
         resolvingIDs.insert(targetID)
+        let effectiveFeedURL = writer.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
         let timer = ReliabilityOperationTimer()
         let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
         LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
@@ -125,36 +130,23 @@ struct AddSourcesWriterCategoryView: View {
         )
         Task { @MainActor in
             defer { resolvingIDs.remove(targetID) }
-            do {
-                let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
-                    from: writer.feedURL,
-                    maxEntries: 12
-                )
-                let cachedAvatar = AuthorAvatarCache.url(
-                    authorID: targetID,
-                    authorName: writer.name,
-                    domain: writer.domain
-                )?.absoluteString
-                let subscribed = store.subscribeFeed(
-                    urlString: resolvedURL.absoluteString,
-                    title: writer.name,
-                    sourceKind: .writer,
-                    authorID: targetID,
-                    authorAvatarURL: cachedAvatar,
-                    telemetryTimer: timer
-                )
-                if !subscribed {
-                    alertMessage = String(localized: "Couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
-                }
-            } catch {
-                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
-                    operationID: timer.operationID,
-                    sourceType: .rss,
-                    errorCategory: ReliabilityErrorCategory.classify(error),
-                    durationMS: timer.elapsedMilliseconds(),
-                    networkState: networkState
-                )
-                alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
+            let cachedAvatar = AuthorAvatarCache.url(
+                authorID: targetID,
+                authorName: writer.title,
+                domain: writer.siteDomain
+            )?.absoluteString
+            let subscribed = store.subscribeFeed(
+                urlString: effectiveFeedURL,
+                title: writer.title,
+                sourceKind: .writer,
+                authorID: targetID,
+                authorAvatarURL: cachedAvatar,
+                siteDomainOverride: writer.siteDomain,
+                fallbackFeedURL: writer.fallbackFeedURL,
+                telemetryTimer: timer
+            )
+            if !subscribed {
+                alertMessage = String(localized: "Couldn't subscribe to \"\(writer.title)\". Please verify the feed URL and try again.")
             }
         }
     }
@@ -341,24 +333,29 @@ struct AddSourcesEmailForwardingSection: View {
 // MARK: - Extracted Add Sources Search & Writer Carousel Subviews (Rule 6 Decomposition)
 
 struct AddSourcesWriterCarouselSection: View {
-    let category: WriterCategory
+    let group: DynamicWriterGroup
+    let rsshubEnabled: Bool
     @Bindable var store: ReaderPodAppStore
     let resolvingFeedKeys: Set<String>
-    let matchingSubscription: (SuggestedWriter) -> FeedSubscriptionItem?
-    let onToggleFollow: (SuggestedWriter, FeedSubscriptionItem?) -> Void
+    let matchingSubscription: (FeedDirectoryItemDTO) -> FeedSubscriptionItem?
+    let onToggleFollow: (FeedDirectoryItemDTO, FeedSubscriptionItem?) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        let categoryWriters = DiscoverWritersCatalog.writers(in: category)
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             NavigationLink {
-                AddSourcesWriterCategoryView(category: category, store: store)
+                AddSourcesWriterCategoryView(
+                    group: group,
+                    rsshubEnabled: rsshubEnabled,
+                    store: store
+                )
             } label: {
                 HStack(spacing: DesignTokens.Spacing.xs) {
-                    Text(category.title)
+                    Text(group.title)
                         .font(DesignTokens.Typography.sectionHeader)
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Image(systemName: "chevron.right")
                         .font(DesignTokens.Typography.footnote.weight(.bold))
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -369,11 +366,11 @@ struct AddSourcesWriterCarouselSection: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityIdentifier("addSources.category.\(category.id)")
+            .accessibilityIdentifier("addSources.category.\(group.id)")
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
-                    ForEach(categoryWriters) { writer in
+                    ForEach(group.writers) { writer in
                         writerCard(writer)
                     }
                 }
@@ -382,42 +379,47 @@ struct AddSourcesWriterCarouselSection: View {
         }
     }
 
-    private func writerCard(_ writer: SuggestedWriter) -> some View {
+    private func writerCard(_ writer: FeedDirectoryItemDTO) -> some View {
         let matchedSub = matchingSubscription(writer)
         let isFollowed = matchedSub != nil
-        let isResolving = resolvingFeedKeys.contains(writer.canonicalAuthorID)
+        let effectiveFeedURL = writer.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+        let key = AuthorIdentityMatcher.normalizedFeedURL(effectiveFeedURL)
+        let isResolving = resolvingFeedKeys.contains(key) || resolvingFeedKeys.contains(writer.canonicalAuthorID)
 
         return VStack(spacing: DesignTokens.Spacing.xs) {
             NavigationLink {
                 AuthorDetailView(
-                    authorName: writer.name,
-                    sourceDomain: writer.domain,
+                    authorName: writer.title,
+                    sourceDomain: writer.siteDomain,
                     authorID: writer.canonicalAuthorID,
-                    feedURLHint: writer.feedURL,
+                    feedURLHint: effectiveFeedURL,
                     store: store
                 )
             } label: {
                 VStack(spacing: DesignTokens.Spacing.xs) {
                     AuthorPortraitAvatarView(
-                        authorName: writer.name,
-                        domain: writer.domain,
+                        authorName: writer.title,
+                        domain: writer.siteDomain,
                         authorID: writer.canonicalAuthorID,
                         size: 86,
                         cornerRadius: 43,
                         isCircular: true
                     )
 
-                    Text(writer.name)
+                    Text(writer.title)
                         .font(DesignTokens.Typography.footnote.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
-                        .lineLimit(1)
-                        .frame(width: 108)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 112)
 
-                    Text(writer.domain)
+                    Text(writer.cleanDisplayDomain(rsshubEnabled: rsshubEnabled))
                         .font(.caption2)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .lineLimit(1)
-                        .frame(width: 108)
+                        .truncationMode(.middle)
+                        .frame(width: 112)
                 }
                 .contentShape(Rectangle())
             }
@@ -433,6 +435,7 @@ struct AddSourcesWriterCarouselSection: View {
                     } else {
                         Text(isFollowed ? "Following" : "Follow")
                             .font(DesignTokens.Typography.caption.weight(.semibold))
+                            .fixedSize()
                     }
                 }
                 .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
@@ -449,9 +452,9 @@ struct AddSourcesWriterCarouselSection: View {
             }
             .buttonStyle(.plain)
             .disabled(isResolving)
-            .accessibilityLabel(isFollowed ? "Unfollow \(writer.name)" : "Follow \(writer.name)")
+            .accessibilityLabel(isFollowed ? "Unfollow \(writer.title)" : "Follow \(writer.title)")
         }
-        .frame(width: 110)
+        .frame(width: 114)
     }
 }
 
@@ -465,14 +468,12 @@ struct AddSourcesSearchResultsView: View {
     let resolvingFeedKeys: Set<String>
     let remoteResolveCandidates: [FeedResolveCandidateDTO]
     let matchingDirectoryItems: [FeedDirectoryItemDTO]
-    let matchingSuggestedWriters: [SuggestedWriter]
+    let matchingDirectoryWriters: [FeedDirectoryItemDTO]
     let matchingFollowedSources: [FeedSubscriptionItem]
     let matchingDirectorySubscription: (FeedDirectoryItemDTO) -> FeedSubscriptionItem?
-    let matchingWriterSubscription: (SuggestedWriter) -> FeedSubscriptionItem?
     let onFollowCustomURL: (String, String) -> Void
     let onToggleDirectoryItem: (FeedDirectoryItemDTO, FeedSubscriptionItem?) -> Void
     let onOpenDirectoryItem: (FeedDirectoryItemDTO) -> Void
-    let onToggleWriter: (SuggestedWriter, FeedSubscriptionItem?) -> Void
     let onUnfollowSubscription: (FeedSubscriptionItem) -> Void
     let onShowToast: (String) -> Void
 
@@ -554,14 +555,14 @@ struct AddSourcesSearchResultsView: View {
                 }
             }
 
-            if !matchingSuggestedWriters.isEmpty {
+            if !matchingDirectoryWriters.isEmpty {
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                     Text("Writers")
                         .font(DesignTokens.Typography.footnote.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .padding(.horizontal, DesignTokens.Spacing.lg)
 
-                    ForEach(matchingSuggestedWriters) { writer in
+                    ForEach(matchingDirectoryWriters) { writer in
                         writerSearchRow(writer)
                     }
                 }
@@ -584,7 +585,7 @@ struct AddSourcesSearchResultsView: View {
                 && !isResolvingSearch
                 && remoteResolveCandidates.isEmpty
                 && matchingDirectoryItems.isEmpty
-                && matchingSuggestedWriters.isEmpty
+                && matchingDirectoryWriters.isEmpty
                 && matchingFollowedSources.isEmpty {
                 ContentUnavailableView {
                     Label("No Matching Feeds or Writers", systemImage: "magnifyingglass")
@@ -675,25 +676,27 @@ struct AddSourcesSearchResultsView: View {
         .padding(.vertical, DesignTokens.Spacing.xs)
     }
 
-    private func writerSearchRow(_ writer: SuggestedWriter) -> some View {
-        let existing = matchingWriterSubscription(writer)
+    private func writerSearchRow(_ writer: FeedDirectoryItemDTO) -> some View {
+        let existing = matchingDirectorySubscription(writer)
         let isFollowed = existing != nil
-        let isResolving = resolvingFeedKeys.contains(writer.canonicalAuthorID)
+        let effectiveFeedURL = writer.effectiveFeedURL(rsshubEnabled: rsshubEnabled)
+        let key = AuthorIdentityMatcher.normalizedFeedURL(effectiveFeedURL)
+        let isResolving = resolvingFeedKeys.contains(key) || resolvingFeedKeys.contains(writer.canonicalAuthorID)
 
         return HStack(spacing: DesignTokens.Spacing.md) {
             NavigationLink {
                 AuthorDetailView(
-                    authorName: writer.name,
-                    sourceDomain: writer.domain,
+                    authorName: writer.title,
+                    sourceDomain: writer.siteDomain,
                     authorID: writer.canonicalAuthorID,
-                    feedURLHint: writer.feedURL,
+                    feedURLHint: effectiveFeedURL,
                     store: store
                 )
             } label: {
                 HStack(spacing: DesignTokens.Spacing.md) {
                     AuthorPortraitAvatarView(
-                        authorName: writer.name,
-                        domain: writer.domain,
+                        authorName: writer.title,
+                        domain: writer.siteDomain,
                         authorID: writer.canonicalAuthorID,
                         size: 44,
                         cornerRadius: 22,
@@ -701,15 +704,22 @@ struct AddSourcesSearchResultsView: View {
                     )
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(writer.name)
+                        Text(writer.title)
                             .font(DesignTokens.Typography.body.weight(.semibold))
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
 
-                        Text("Writer · \(writer.domain)")
+                        Text("Writer · \(writer.cleanDisplayDomain(rsshubEnabled: rsshubEnabled))")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        if let provenance = writer.provenanceMetadataLine {
+                            Text(provenance)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     Spacer(minLength: 0)
                 }
@@ -718,7 +728,7 @@ struct AddSourcesSearchResultsView: View {
             .buttonStyle(.plain)
 
             Button {
-                onToggleWriter(writer, existing)
+                onToggleDirectoryItem(writer, existing)
             } label: {
                 Group {
                     if isResolving {
@@ -726,6 +736,7 @@ struct AddSourcesSearchResultsView: View {
                     } else {
                         Text(isFollowed ? "Following" : "Follow")
                             .font(DesignTokens.Typography.subheadlineSemibold)
+                            .fixedSize()
                     }
                 }
                 .foregroundStyle(isFollowed ? DesignTokens.Colors.textPrimary : DesignTokens.Colors.accent)
@@ -742,6 +753,7 @@ struct AddSourcesSearchResultsView: View {
             }
             .buttonStyle(.plain)
             .disabled(isResolving)
+            .accessibilityLabel(isFollowed ? "Unfollow \(writer.title)" : "Follow \(writer.title)")
         }
         .padding(.horizontal, DesignTokens.Spacing.lg)
         .padding(.vertical, DesignTokens.Spacing.xs)

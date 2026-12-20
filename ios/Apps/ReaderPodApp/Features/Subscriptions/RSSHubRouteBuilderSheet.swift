@@ -15,6 +15,7 @@ struct FeedDirectoryRow: View {
     let onTapRow: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         item: FeedDirectoryItemDTO,
@@ -58,49 +59,79 @@ struct FeedDirectoryRow: View {
         item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled)
     }
 
-    var body: some View {
-        HStack(spacing: DesignTokens.Spacing.sm) {
-            if let onTapRow {
-                Button(action: onTapRow) {
-                    rowLabelContent
-                }
-                .buttonStyle(.plain)
-            } else {
-                rowLabelContent
-            }
+    private var rowAccessibilityLabel: String {
+        var parts = [item.title, cleanSubtitleDomain]
+        if let provenance = item.provenanceMetadataLine {
+            parts.append(provenance)
+        }
+        return parts.joined(separator: ", ")
+    }
 
-            Button(action: onToggleFollow) {
-                Group {
-                    if isResolving {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(isFollowing ? "Following" : "Follow")
-                            .font(DesignTokens.Typography.footnote.weight(.semibold))
-                            .fixedSize()
-                    }
+    var body: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    rowTapSurface
+                    followToggleButton
                 }
-                .foregroundStyle(
-                    isFollowing
-                        ? DesignTokens.Colors.textPrimary
-                        : DesignTokens.Colors.readableLink(for: colorScheme)
-                )
-                .padding(.horizontal, DesignTokens.Spacing.md)
-                .frame(minWidth: 74, minHeight: 32)
-                .background(
-                    isFollowing
-                        ? Color(.tertiarySystemFill)
-                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
-                    in: Capsule()
-                )
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            } else {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    rowTapSurface
+                    followToggleButton
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(isResolving)
-            .accessibilityLabel(isFollowing ? "Unfollow \(item.title)" : "Follow \(item.title)")
-            .accessibilityIdentifier("feedDirectory.followButton.\(item.id)")
         }
         .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+
+    @ViewBuilder
+    private var rowTapSurface: some View {
+        if let onTapRow {
+            Button(action: onTapRow) {
+                rowLabelContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(rowAccessibilityLabel)
+            .accessibilityAddTraits(.isButton)
+        } else {
+            rowLabelContent
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(rowAccessibilityLabel)
+        }
+    }
+
+    private var followToggleButton: some View {
+        Button(action: onToggleFollow) {
+            Group {
+                if isResolving {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(isFollowing ? "Following" : "Follow")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(
+                isFollowing
+                    ? DesignTokens.Colors.textPrimary
+                    : DesignTokens.Colors.readableLink(for: colorScheme)
+            )
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .frame(minWidth: 74, minHeight: 32)
+            .background(
+                isFollowing
+                    ? Color(.tertiarySystemFill)
+                    : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
+                in: Capsule()
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isResolving)
+        .accessibilityLabel(isFollowing ? "Unfollow \(item.title)" : "Follow \(item.title)")
+        .accessibilityIdentifier("feedDirectory.followButton.\(item.id)")
     }
 
     private var rowLabelContent: some View {
@@ -111,15 +142,27 @@ struct FeedDirectoryRow: View {
                 Text(item.title)
                     .font(DesignTokens.Typography.body.weight(.semibold))
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(cleanSubtitleDomain)
                     .font(DesignTokens.Typography.caption)
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
-            }
 
-            Spacer(minLength: 0)
+                if let provenance = item.provenanceMetadataLine {
+                    Text(provenance)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .contentShape(Rectangle())
     }
@@ -538,11 +581,88 @@ struct FeedDirectoryListSection: View {
     }
 }
 
+// MARK: - Honest 2-State Offline Directory Views (State A Disk Cache Notice & State B Cold Start Unavailable)
+
+/// Subtle, restrained offline notice shown above last-refreshed real directory results (State A).
+struct FeedDirectoryOfflineCacheNotice: View {
+    let accessibilityPrefix: String
+    let onRetry: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: DesignTokens.Spacing.xs) {
+            Image(systemName: "wifi.slash")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .accessibilityHidden(true)
+
+            Text("Offline · Showing saved sources")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: DesignTokens.Spacing.xs)
+
+            Button(action: onRetry) {
+                Text("Retry")
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
+                    .fixedSize()
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("\(accessibilityPrefix).offlineCache.retryButton")
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("\(accessibilityPrefix).offlineCacheNotice")
+    }
+}
+
+/// Clean, Apple-native `ContentUnavailableView` for cold-start offline with no prior disk cache (State B).
+struct FeedDirectoryColdStartUnavailableView: View {
+    let error: FeedDirectoryLoadError
+    let accessibilityPrefix: String
+    let onRetry: () -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(
+                error == .offline ? "You're Offline" : "Couldn't Load Sources",
+                systemImage: error == .offline ? "wifi.slash" : "exclamationmark.icloud"
+            )
+        } description: {
+            Text(
+                error == .offline
+                    ? "Connect to the internet to browse and follow feeds, writers, and podcasts."
+                    : "We couldn't load the live source directory right now. Check your connection and try again."
+            )
+        } actions: {
+            Button(action: onRetry) {
+                Text("Try Again")
+                    .font(DesignTokens.Typography.subheadlineSemibold)
+                    .fixedSize()
+                    .foregroundStyle(DesignTokens.Colors.systemBackground)
+                    .padding(.horizontal, DesignTokens.Spacing.xl)
+                    .frame(minHeight: 44)
+                    .background(DesignTokens.Colors.textPrimary, in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("\(accessibilityPrefix).offline.retryButton")
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("\(accessibilityPrefix).offlineUnavailable")
+    }
+}
+
 // MARK: - Compact Popular Section for Feeds Empty State (Zero-Subscription Discovery)
 
 /// Shown inside `InboxListView` when the user is entitled to Feeds and follows zero feeds/writers.
-/// Reuses `FeedDirectoryService` + rank-free 2-line `FeedDirectoryRow` directly — zero duplicate row clones,
-/// zero `.readerPodGlass*` on content cards, zero fabricated subscriber counts.
+/// Reuses `FeedDirectoryService` + `FeedDirectoryRow` directly — zero duplicate row clones,
+/// zero `.readerPodGlass*` on content cards, zero fabricated subscriber counts, strict language isolation.
 struct FeedsEmptyPopularSection: View {
     @Bindable var store: ReaderPodAppStore
     @Bindable var preferences: LanguagePreferences
@@ -552,21 +672,15 @@ struct FeedsEmptyPopularSection: View {
     let onFollowError: (String) -> Void
     let onFollowSuccess: (String) -> Void
 
-    @State private var selectedStarterPack: FeedStarterPackDTO? = nil
-
-    private var visibleStarterPacks: [FeedStarterPackDTO] {
-        directory.visibleStarterPacks(languages: preferences.activeFeedDiscoveryFilterCodes)
-    }
-
     @Environment(\.colorScheme) private var colorScheme
     @State private var resolvingKeys: Set<String> = []
 
-    private var popularResult: FeedDirectoryService.PopularFeedResult {
-        directory.popularResult(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
+    private var directoryReloadTaskID: String {
+        FeedDirectoryService.canonicalLangsKey(for: preferences.activeFeedDiscoveryFilterCodes)
     }
 
     private var popularItems: [FeedDirectoryItemDTO] {
-        popularResult.items
+        directory.popularItems(languages: preferences.activeFeedDiscoveryFilterCodes, limit: 6)
     }
 
     var body: some View {
@@ -592,9 +706,42 @@ struct FeedsEmptyPopularSection: View {
             }
             .padding(.horizontal, DesignTokens.Spacing.lg)
 
-            if popularResult.isGlobalFallback {
+            if directory.isShowingOfflineCache && !popularItems.isEmpty {
+                FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "feeds.empty") {
+                    Task {
+                        await directory.loadDirectoryIfNeeded(
+                            languages: preferences.activeFeedDiscoveryFilterCodes,
+                            forceRefresh: true
+                        )
+                    }
+                }
+            }
+
+            if popularItems.isEmpty && directory.isLoadingDirectory {
                 HStack(spacing: DesignTokens.Spacing.sm) {
-                    Text("No \(preferences.feedDiscoveryPillLabel) feeds yet · Global Picks")
+                    ProgressView().controlSize(.small)
+                    Text("Loading popular feeds…")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+                .padding(.vertical, DesignTokens.Spacing.md)
+            } else if directory.isColdStartUnavailable, let loadError = directory.lastLoadError {
+                FeedDirectoryColdStartUnavailableView(
+                    error: loadError,
+                    accessibilityPrefix: "feeds.empty"
+                ) {
+                    Task {
+                        await directory.loadDirectoryIfNeeded(
+                            languages: preferences.activeFeedDiscoveryFilterCodes,
+                            forceRefresh: true
+                        )
+                    }
+                }
+                .padding(.top, DesignTokens.Spacing.sm)
+            } else if popularItems.isEmpty && !preferences.feedDiscoveryShowAllLanguages {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text("No \(preferences.feedDiscoveryPillLabel) feeds yet")
                         .font(DesignTokens.Typography.footnote)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -615,17 +762,6 @@ struct FeedsEmptyPopularSection: View {
                     .accessibilityIdentifier("feeds.empty.popular.show_all_languages")
                 }
                 .padding(.horizontal, DesignTokens.Spacing.lg)
-            }
-
-            if popularItems.isEmpty && directory.isLoadingDirectory {
-                HStack(spacing: DesignTokens.Spacing.sm) {
-                    ProgressView().controlSize(.small)
-                    Text("Loading popular feeds…")
-                        .font(DesignTokens.Typography.footnote)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                }
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .padding(.vertical, DesignTokens.Spacing.md)
             } else if !popularItems.isEmpty {
                 VStack(spacing: 0) {
                     ForEach(Array(popularItems.enumerated()), id: \.element.id) { index, item in
@@ -658,8 +794,8 @@ struct FeedsEmptyPopularSection: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("feeds.empty.trending")
-        .task {
-            await directory.loadDirectoryIfNeeded()
+        .task(id: directoryReloadTaskID) {
+            await directory.loadDirectoryIfNeeded(languages: preferences.activeFeedDiscoveryFilterCodes)
         }
     }
 
