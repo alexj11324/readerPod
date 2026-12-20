@@ -38,10 +38,7 @@ struct APIAndCLISettingsView: View {
     private var isGenerateDisabled: Bool { newTokenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating }
     private var isShowingAlert: Binding<Bool> { Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } }) }
     private var cliCurlSnippet: String? {
-        let baseURL = LiveServicesManager.apiBaseURL
-        guard baseURL.scheme?.lowercased() == "https" else { return nil }
-        let url = baseURL.appendingPathComponent("library").absoluteString.replacingOccurrences(of: "'", with: "%27")
-        return "curl -H 'Authorization: Bearer <YOUR_API_TOKEN>' '\(url)'"
+        ReaderPodLinks.libraryCommand(baseURL: LiveServicesManager.apiBaseURL)
     }
     private var mcpEndpointURL: URL? {
         MCPAgentConfigurationBuilder.mcpEndpointURL(from: LiveServicesManager.apiBaseURL)

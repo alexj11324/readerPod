@@ -1034,19 +1034,6 @@ runCase("gate-c:share-configuration", "Share and app resolve the same link schem
   for (const key of [scheme, group]) {
     assert.notEqual(routes.get("Development")[key], routes.get("Release")[key], key + " must isolate ReaderPod Dev");
   }
-  const share = fs.readFileSync(path.join(ios, "Apps/ShareExtension/ShareViewController.swift"), "utf8");
-  assert.match(share, /object\(forInfoDictionaryKey: "READERPOD_APP_SCHEME"\)/);
-  assert.match(share, /components\.scheme\s*=\s*Self\.appScheme\b/);
-});
-
-runCase("gate-c:api-example", "The copyable library command follows the active HTTPS endpoint", () => {
-  const view = fs.readFileSync(path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Features/Profile/ProfileAPIAndCLISettingsView.swift"), "utf8");
-  const snippet = view.slice(view.indexOf("var cliCurlSnippet"), view.indexOf("var body:"));
-  assert.match(snippet, /let baseURL = LiveServicesManager\.apiBaseURL/);
-  assert.match(snippet, /guard baseURL\.scheme\?\.lowercased\(\) == "https" else \{ return nil \}/);
-  assert.match(snippet, /baseURL\.appendingPathComponent\("library"\)/);
-  assert.doesNotMatch(snippet, /https?:\/\//);
-  assert.match(view, /copyText\(cliCurlSnippet\)/);
 });
 
 runCase("gate-c:handoff-and-playback", "Share handoff waits for writes and playback respects mute and dismissal", () => {

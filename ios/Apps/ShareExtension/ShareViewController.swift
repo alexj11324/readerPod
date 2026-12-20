@@ -204,9 +204,6 @@ public final class ShareViewController: UIViewController {
 
     private func openInMainApp() {
         model.openError = nil
-        var components = URLComponents()
-        components.scheme = Self.appScheme
-        components.host = "save"
         var queryItems: [URLQueryItem] = []
         if !model.sharedURL.isEmpty {
             queryItems.append(URLQueryItem(name: "url", value: model.sharedURL))
@@ -226,10 +223,7 @@ public final class ShareViewController: UIViewController {
         if model.isArchived {
             queryItems.append(URLQueryItem(name: "archive", value: "1"))
         }
-        if !queryItems.isEmpty {
-            components.queryItems = queryItems
-        }
-        guard let targetURL = components.url else {
+        guard let targetURL = ReaderPodLinks.saveURL(appScheme: Self.appScheme, queryItems: queryItems) else {
             dismissAfterPendingWrites()
             return
         }
