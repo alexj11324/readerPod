@@ -71,6 +71,7 @@ import {
   computeCompositeAuthorId,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
+  mergeRegistryArticlePair,
   disambiguateAuthorIdentityWithJev,
   enqueueAuthorEnrichJob,
   extractArticleOwnDomain,
@@ -5971,106 +5972,6 @@ export function createArticleAppender(
   const titleDomainsByKey = new Map<string, Set<string>>();
   const indexByXArticleId = new Map<string, number>();
 
-  const mergeInto = (existing: ResolvedAuthorArticle, incoming: ResolvedAuthorArticle) => {
-    // First-party byline provenance unions at the appender layer too: a shallow feed row
-    // already inside the appender must never suppress the archive adapter's exact
-    // publishedBylines for the same work — same union semantics as the registry merge,
-    // which stays as the second line of defense.
-    const existingBylines = Array.isArray((existing as { byline_authors?: string[] }).byline_authors)
-      ? ((existing as { byline_authors?: string[] }).byline_authors as string[])
-      : [];
-    const incomingBylines = Array.isArray((incoming as { byline_authors?: string[] }).byline_authors)
-      ? ((incoming as { byline_authors?: string[] }).byline_authors as string[])
-      : [];
-    if (incomingBylines.length > 0) {
-      const seen = new Set(existingBylines.map((n) => n.trim().toLowerCase().replace(/\s+/g, " ")));
-      const union = [...existingBylines];
-      for (const name of incomingBylines) {
-        const key = name.trim().toLowerCase().replace(/\s+/g, " ");
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        union.push(name.trim());
-      }
-      (existing as { byline_authors?: string[] }).byline_authors = union;
-    }
-    if (!(existing as { author_name?: string | null }).author_name && (incoming as { author_name?: string | null }).author_name) {
-      (existing as { author_name?: string | null }).author_name = (incoming as { author_name?: string | null }).author_name;
-    }
-    if (!existing.cover_image_url && incoming.cover_image_url) {
-      existing.cover_image_url = incoming.cover_image_url;
-    }
-    if (!existing.published_at && incoming.published_at) {
-      existing.published_at = incoming.published_at;
-    }
-    if (!existing.summary && incoming.summary) {
-      existing.summary = incoming.summary;
-    }
-    if (!existing.source_name && incoming.source_name) {
-      existing.source_name = incoming.source_name;
-    }
-    if (!existing.source_domain && incoming.source_domain) {
-      existing.source_domain = incoming.source_domain;
-    }
-    if (!existing.audio_url && incoming.audio_url) {
-      existing.audio_url = incoming.audio_url;
-    }
-    if (!existing.evidence_url && incoming.evidence_url) {
-      existing.evidence_url = incoming.evidence_url;
-    }
-    if (!existing.evidence_source_url && incoming.evidence_source_url) {
-      existing.evidence_source_url = incoming.evidence_source_url;
-    }
-    if (!existing.x_article_id && incoming.x_article_id) {
-      existing.x_article_id = incoming.x_article_id;
-    }
-    if (!existing.x_source_post_id && incoming.x_source_post_id) {
-      existing.x_source_post_id = incoming.x_source_post_id;
-    }
-    if (!existing.x_discovery_endpoint && incoming.x_discovery_endpoint) {
-      existing.x_discovery_endpoint = incoming.x_discovery_endpoint;
-    }
-    if (!existing.x_discovery_cursor && incoming.x_discovery_cursor) {
-      existing.x_discovery_cursor = incoming.x_discovery_cursor;
-    }
-    if (incoming.x_article_verified === true) {
-      existing.x_article_verified = true;
-    }
-    if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
-      existing.content_kind = "podcast";
-    }
-    // Kind/evidence precedence: a row re-verified by a deep archive/adapter carries a
-    // more specific kind and authoritative provenance than a first-screen sliding-feed
-    // row. Non-generic kinds outrank generic "article", and when the kind upgrades the
-    // archive evidence replaces the weaker feed provenance instead of first-write-wins.
-    const kindRank = (kind: string | undefined): number => {
-      switch (kind) {
-        case "newsletter": return 5;
-        case "x_article": return 5;
-        case "podcast": return 4;
-        case "video": return 4;
-        case "discussion": return 3;
-        case "qanda": return 3;
-        case "book": return 2;
-        case "excluded_non_article": return 1;
-        case "article": return 1;
-        default: return 0;
-      }
-    };
-    if (kindRank(incoming.content_kind) > kindRank(existing.content_kind)) {
-      existing.content_kind = incoming.content_kind;
-      if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
-      if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-    }
-    const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
-    if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
-      existing.author_attribution_precision_version = incomingAttributionVersion;
-    }
-    const incomingEvidenceAttemptVersion = incoming.author_attribution_evidence_attempted_version ?? 0;
-    if (incomingEvidenceAttemptVersion > (existing.author_attribution_evidence_attempted_version ?? 0)) {
-      existing.author_attribution_evidence_attempted_version = incomingEvidenceAttemptVersion;
-    }
-  };
-
   const append = (article: ResolvedAuthorArticle) => {
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
@@ -6114,7 +6015,11 @@ export function createArticleAppender(
       }
     }
     if (existingIdx !== undefined) {
-      mergeInto(articles[existingIdx], normalized);
+      // Retain the same object for callers holding the current work. The
+      // initial assembly and subsequent registry refresh must agree on which
+      // evidence wins, even when the first source was an inferred preview.
+      const existing = articles[existingIdx];
+      Object.assign(existing, mergeRegistryArticlePair(existing, normalized));
       if (xArticleIdKey && !indexByXArticleId.has(xArticleIdKey)) {
         indexByXArticleId.set(xArticleIdKey, existingIdx);
       }
