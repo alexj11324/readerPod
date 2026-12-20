@@ -34,6 +34,23 @@ describe("Bounded scheduled feed reads", () => {
     assert.equal(truncateXmlFeedAtCompleteEntry(rss, broken.length - 1), null);
   });
 
+  it("byte cuts through multilingual RSS keep exactly the last fully closed prefix", async () => {
+    const titles = ["第一篇", "Short essay", "Café 📚", "النشرة اليومية", "Änderungen"];
+    const entries = titles.map((title, i) => "<item><title>" + title + "</title><link>" +
+      "https://example.com/work/" + i + "</link></item>");
+    const source = head + entries.join("") + tail;
+    let prefix = bytes(head).length;
+    for (const [index, entry] of entries.entries()) {
+      const length = bytes(entry).length;
+      for (const cut of [0, 1, 14, 15, 16, length - 1, length]) {
+        const kept = await readFeedText(new Response(source), { maxBytes: prefix + cut });
+        const published = kept ? parseCanonicalFeed(kept, url).entries.map(row => row.title) : [];
+        assert.deepEqual(published, titles.slice(0, index + Number(cut === length)), "cut at " + (prefix + cut));
+      }
+      prefix += length;
+    }
+  });
+
   it("validates the same normalized XML as the canonical parser", async () => {
     const document = '<?xml version="1.0" encoding="UTF-8"?>\n' + rss;
     const prefixed = "\n\r\n  " + document;

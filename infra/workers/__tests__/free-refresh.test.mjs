@@ -178,13 +178,15 @@ test("publisher scope honors withdrawals, only fetches registered feeds and emit
   assert.equal(store.has("discover/catalog_v1.json"), false);
 });
 
-test("retry uses only previously failed registered publishers and records an empty attempt", async t => {
+for (const mask of [1, 2, 3])
+test("retry uses only previously failed registered publishers and records an empty attempt, mask=" + mask, async t => {
   const { env, store, sent, calls } = jevFixture(t);
   const parent = "a".repeat(32);
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", "../bad"), /invalid_retry_parent/);
   await assert.rejects(runJevRefresh(env, "bad", "publisher_feeds", parent), /no_failed_sources/);
+  const failed = ["techcrunch", "time-magazine"].filter((_, i) => mask & (1 << i));
   store.set("discover/jev-refresh/" + parent + "/complete.json", JSON.stringify({
-    failed_sources: ["techcrunch", "time-magazine", "fixture", "https://untrusted.example/"],
+    failed_sources: [...failed, "fixture", "https://untrusted.example/", ...failed],
   }));
   const visited = new Set();
   const original = globalThis.fetch;
@@ -201,9 +203,11 @@ test("retry uses only previously failed registered publishers and records an emp
   };
   t.after(() => { globalThis.fetch = original; });
   await runJevRefresh(env, "retry", "publisher_feeds", parent);
-  assert.deepEqual(visited, new Set(["https://techcrunch.com/feed/", "https://time.com/feed/"]));
+  const urls = {techcrunch:"https://techcrunch.com/feed/", "time-magazine":"https://time.com/feed/"};
+  assert.deepEqual(visited, new Set(failed.map(id => urls[id])));
   const report = JSON.parse(store.get("discover/jev-refresh/retry/failed.json"));
-  assert.deepEqual(report.source_failures, { techcrunch: "http_403", "time-magazine": "no_eligible_items" });
+  const errors = {techcrunch:"http_403", "time-magazine":"no_eligible_items"};
+  assert.deepEqual(report.source_failures, Object.fromEntries(failed.map(id => [id, errors[id]])));
   assert.equal(report.retryOf, parent);
   assert.equal(sent.length, 0);
   assert.equal(calls.length, 0);

@@ -184,3 +184,47 @@ test("handlePloySiteProxy serves versioned /privacy, /terms, and /support disclo
   }
   assert.equal(originCalls, 0);
 });
+
+test("public page variants resolve in at most one hop with matching metadata even during origin failures", async () => {
+  for (const route of ["/", "/privacy", "/terms", "/support"]) {
+    let reference;
+    for (const mask of Array.from({ length: 32 }, (_, i) => i)) {
+      const method = mask & 1 ? "HEAD" : "GET";
+      const protocol = mask & 2 ? "http" : "https";
+      const suffix = route !== "/" && mask & 4 ? "/" : "";
+      const query = mask & 8 ? "?utm_source=guide&lang=zh%2DHans" : "";
+      const expected = "https://getreaderpod.app" + route;
+      const request = new Request(protocol + "://getreaderpod.app" + route + suffix + query, { method });
+      let calls = 0;
+      const origin = async () => {
+        calls++;
+        if (mask & 16) throw new Error("offline");
+        return new Response("temporarily unavailable", { status: 500 + mask % 5 });
+      };
+      let response = await handlePloySiteProxy(request, DEFAULT_PLOY_SITE_ORIGIN, origin);
+      if (protocol === "http" || suffix) {
+        assert.equal(response.status, 308);
+        assert.equal(calls, 0);
+        assert.equal(response.headers.get("location"), expected + query);
+        response = await handlePloySiteProxy(new Request(expected + query, { method }), DEFAULT_PLOY_SITE_ORIGIN, origin);
+      }
+      assert.equal(response.status, 200);
+      assert.equal(calls, route === "/" ? 1 : 0);
+      const html = await response.text();
+      if (method === "HEAD") {
+        assert.equal(html, "");
+        continue;
+      }
+      reference ??= html;
+      assert.equal(html, reference);
+      if (route === "/") {
+        assert.match(html, /\bDiscover\b.*\bFeeds\b.*\bQueue\b.*\bSearch\b/s);
+      } else {
+        const schema = JSON.parse(html.match(/<script type="application\/ld\+json">(.+?)<\/script>/s)[1]);
+        assert.equal(schema.url, expected);
+        assert.ok(html.includes('<link rel="canonical" href="' + expected + '"'));
+        assert.ok(schema.name && schema.description);
+      }
+    }
+  }
+});

@@ -390,16 +390,23 @@ test("a rate-limited or ambiguous POST consumes at most one slot even if its rec
 });
 
 test("the paid switch and the global kill switch independently preserve free delivery and pending gaps",async t=>{
-  for(const overrides of [{FIRECRAWL_DAILY_ENABLED:"false"},{COST_KILL_SWITCH:"true"}]){
-    await t.test(JSON.stringify(overrides),async context=>{
-      const f=await setup(context,["free","render"]);
-      Object.assign(f.env,overrides);
-      await f.start();await f.drain();
-      const r=await f.read(base+"complete.json");
-      assert.equal(f.posts.length,0);
-      assert.equal(r.published.articles,1);
-      assert.equal(r.deferred,1);
-    });
+  for (const [free, pending] of [[1, 1], [3, 2], [7, 1]]) {
+    for (const overrides of [{FIRECRAWL_DAILY_ENABLED:"false"}, {COST_KILL_SWITCH:"true"},
+      {FIRECRAWL_DAILY_ENABLED:"false", COST_KILL_SWITCH:"true"}]) {
+      await t.test(JSON.stringify({free,pending,...overrides}), async context=>{
+        const available = Array.from({length:free}, (_, i) => "free-" + i);
+        const gaps = Array.from({length:pending}, (_, i) => "render-" + i);
+        const f=await setup(context, [...gaps,...available]);
+        Object.assign(f.env,overrides);
+        await f.start();await f.drain();
+        const r=await f.read(base+"complete.json");
+        assert.equal(f.posts.length,0);
+        assert.equal(r.published.articles,free);
+        assert.equal(r.deferred,pending);
+        const pool = await f.read(PUBLISHED_READING_KEY);
+        assert.deepEqual(pool.items.map(item => item.canonical_url.split("/").at(-1)).sort(), available);
+      });
+    }
   }
 });
 
@@ -2637,39 +2644,46 @@ async function nextPool(t,from,n) {
   return f;
 }
 
-test("one pool: 263 still-qualified older bodies + 72 approvals, not a daily replace; revoked/expired/missing stay out", async t=>{
-  const from=await priorPool(t,263);
-  const f=await nextPool(t,from,72);
-  const [a,b,c]=from.prior.items;
-  await f.bucket.delete(readingKey(a.canonical_url));
-  f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
-  f.items.push({...c,jev_triage_action:"suppress_from_discover"});
-  await f.save();
-  const jobs=await startFree(f);
-  assert.equal(jobs.length,72);
-  for(const job of jobs) await f.execute(job.body);
-  assert.deepEqual(f.tasks.map(v=>v.body.kind),["discover_publish"]);
-  await f.drain();
-  await f.execute(cycle);
-  const pool=await f.read(PUBLISHED_READING_KEY);
-  const receipt=await f.read(base+"complete.json");
-  const urls=new Set(pool.items.map(i=>i.canonical_url));
-  assert.equal(pool.item_count,332);
-  assert.equal(urls.size,332);
-  assert.equal(receipt.published.articles,72);
-  assert.equal(receipt.published.retained_articles,260);
-  assert.equal(receipt.published.pool_articles,332);
-  assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
-  assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
-  assert.equal(f.calls.length,72);
-  assert.equal(f.posts.length,0);
-  const before=await f.bucket.get(PUBLISHED_READING_KEY);
-  await f.execute(projection);
-  assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
-  f.directory.is_withdrawn=true;
-  await scheduleDailyReading(f.env,clock("06:00"));
-  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
-});
+for (const [older, added] of [[3, 1], [4, 7], [17, 2], [50, 51], [263, 72]]) {
+  test(`one pool: ${older} previous bodies + ${added} approvals exclude revoked/expired/missing items`, async t=>{
+    const retained = older - 3;
+    const expected = retained + added;
+    const from=await priorPool(t,older);
+    const f=await nextPool(t,from,added);
+    const [a,b,c]=from.prior.items;
+    await f.bucket.delete(readingKey(a.canonical_url));
+    f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
+    const additions = f.items.map(item => item.canonical_url);
+    assert.equal(additions.length, added);
+    f.items.push({...c,jev_triage_action:"suppress_from_discover"});
+    await f.save();
+    const jobs=await startFree(f);
+    assert.equal(jobs.length,added);
+    for(const job of jobs) await f.execute(job.body);
+    assert.deepEqual(f.tasks.map(v=>v.body.kind),["discover_publish"]);
+    await f.drain();
+    await f.execute(cycle);
+    const pool=await f.read(PUBLISHED_READING_KEY);
+    const receipt=await f.read(base+"complete.json");
+    const urls=new Set(pool.items.map(i=>i.canonical_url));
+    assert.equal(pool.item_count,expected);
+    assert.equal(urls.size,expected);
+    assert.equal(receipt.published.articles,added);
+    assert.equal(receipt.published.retained_articles,retained);
+    assert.equal(receipt.published.pool_articles,expected);
+    assert.ok(additions.every(url => urls.has(url)));
+    assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
+    assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
+    assert.equal(f.calls.length,added);
+    assert.equal(f.posts.length,0);
+    const before=await f.bucket.get(PUBLISHED_READING_KEY);
+    await f.execute(projection);
+    assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
+    f.directory.is_withdrawn=true;
+    await scheduleDailyReading(f.env,clock("06:00"));
+    assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
+  });
+}
 
 test("one pool: 498 of 540 receipts become readable before the pending 42, no provider or false completion",async t=>{
   const f=await setup(t,Array.from({length:540},(_,i)=>"approved-"+i));
@@ -2948,13 +2962,15 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
       assert.deepEqual(new Set(current),new Set(expected));
       assert.equal(new Set([...prefix.cards.map(c=>c.canonical_url),...current]).size,2+expected.length);
     };
-    f.verifyTimeout=true;
-    const interrupted=await visit(cursor);
-    assert.equal(interrupted.status,503);
-    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
-    assert.equal(interrupted.headers.get("Vary"),"Authorization");
-    assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
-    f.verifyTimeout=false;
+    for (const failure of ["verifyTimeout", "verifyDown", "verifyDown", "verifyTimeout"]) {
+      f[failure] = true;
+      const interrupted=await visit(cursor);
+      assert.equal(interrupted.status,503);
+      assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
+      assert.equal(interrupted.headers.get("Vary"),"Authorization");
+      assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
+      f[failure] = false;
+    }
     await complete([f.items[2].canonical_url,pg.canonical_url]);
     f.history.archive.length=0; // authoritative absence, not a transport error
     await complete([f.items[2].canonical_url]);
@@ -4646,7 +4662,8 @@ for (const mode of ["offline", "shutdown"]) {
 }
 
 
-test("#298 committed pending RSS survives a real pause without reviving withdrawn or reassigned identities", async t => {
+for (const pauseDays of [1, 2, 5])
+test("#298 committed pending RSS survives a real pause without reviving withdrawn or reassigned identities, days=" + pauseDays, async t => {
   const f = await setup(t, []);
   f.env.JEV_MONTHLY_BUDGET_USD = "0";
   const row = slug => ({
@@ -4685,17 +4702,19 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.equal(Object.keys(old).length, 5);
 
   step = 1;
-  requests.clear();
   for (const r of [resume, withdrawn, replaced, gone]) r.is_active = false;
-  const paused = await collect(1);
-  assert.deepEqual([...requests], [steady.feed_url]);
-  assert.ok(paused.items.every(x => x.source_domain === steady.domain));
-  assert.equal(f.assessments.length, 0);
+  for (let dayNumber = 1; dayNumber <= pauseDays; dayNumber++) {
+    requests.clear();
+    const paused = await collect(dayNumber);
+    assert.deepEqual([...requests], [steady.feed_url]);
+    assert.ok(paused.items.every(x => x.source_domain === steady.domain));
+    assert.equal(f.assessments.length, 0);
+  }
 
   step = 2;
   requests.clear();
   gone.is_active = true;
-  const missing = await collect(2);
+  const missing = await collect(pauseDays + 1);
   assert.deepEqual(new Set(requests), new Set([gone.feed_url, steady.feed_url]));
   assert.equal(missing.items.some(x => x.canonical_url === old[gone.domain]), false);
 
@@ -4705,7 +4724,7 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   withdrawn.is_withdrawn = true;
   replaced.is_active = true;
   replaced.feed_url += "/different-publication";
-  const latest = await collect(3);
+  const latest = await collect(pauseDays + 2);
   assert.ok(requests.has(resume.feed_url) && requests.has(replaced.feed_url));
   assert.equal(requests.has(withdrawn.feed_url), false);
   const offered = latest.items.map(x => x.canonical_url);
@@ -4718,14 +4737,17 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.ok(latest.items.some(x => x.source_domain === resume.domain && x.canonical_url !== old[resume.domain]));
 });
 
-test("single feed with >700 items (1051) drains backlog across feed rotation without dropping tails or re-reviewing Day-1 items", async t => {
+for (const total of [699, 700, 701, 1051]) test(
+  "rotation after " + total + " arrivals drains all unreviewed work without a second charge", async t => {
+  const reviewed = Math.min(total, 700);
+  const pending = total - reviewed;
   const f = await setup(t, []);
   const source = {
     slug: "large-tail", domain: "large-tail.example.org", feedUrl: "https://large-tail.example.org/rss",
     adapter: "rss", name: "Synthetic Large Archive", topics: ["science"], kind: "publisher",
     isActive: true, qualityWeight: 0.8, dailyCandidateBudget: 10,
   };
-  const day1Urls = Array.from({ length: 1051 }, (_, i) => "https://large-tail.example.org/articles/day1-" + i);
+  const day1Urls = Array.from({ length: total }, (_, i) => "https://large-tail.example.org/articles/day1-" + i);
   const day2Urls = Array.from({ length: 5 }, (_, i) => "https://large-tail.example.org/articles/day2-" + i);
   let activeUrls = day1Urls;
   let feedVersion = 1;
@@ -4741,22 +4763,22 @@ test("single feed with >700 items (1051) drains backlog across feed rotation wit
   const assessedCount = () => f.assessments.reduce((sum, state) => sum + Object.keys(state.articles).length, 0);
 
   const day1 = await refreshDiscoverCatalog(f.env, undefined, [source], { dailyRunDate: day });
-  assert.equal(day1.item_count, 1051, "all 1051 items captured without 700-row truncation");
-  assert.equal(day1.jev_total_assessed_count, 700, "bounded 700-item per-run review work budget");
-  assert.equal(day1.feed_review_pending, 351, "remaining 351 tail items queued as pending");
-  assert.equal(assessedCount(), 700);
+  assert.equal(day1.item_count, total);
+  assert.equal(day1.jev_total_assessed_count, reviewed);
+  assert.equal(day1.feed_review_pending, pending);
+  assert.equal(assessedCount(), reviewed);
   const outbox1 = await f.read("discover/pg_sync_outbox/" + encodeURIComponent("full:" + day) + ".json");
-  assert.equal(outbox1.captured_items.length, 1051);
+  assert.equal(outbox1.captured_items.length, total);
 
-  // Feed rotates completely on Day 2: all 1051 Day-1 items leave the RSS XML!
+  // No original story appears on the second day.
   activeUrls = day2Urls;
   feedVersion = 2;
   const nextDay = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
   const day2 = await refreshDiscoverCatalog(f.env, undefined, [source], { dailyRunDate: nextDay });
-  assert.equal(day2.items.length, 356, "all 351 unassessed Day-1 tails survive rotation alongside 5 fresh Day-2 items");
-  assert.equal(day2.jev_total_assessed_count, 356);
+  assert.equal(day2.items.length, pending + day2Urls.length);
+  assert.equal(day2.jev_total_assessed_count, pending + day2Urls.length);
   assert.equal(day2.feed_review_pending, 0);
-  assert.equal(assessedCount(), 700 + 356, "Day-1 already-assessed 700 items are never re-reviewed");
+  assert.equal(assessedCount(), total + day2Urls.length);
 });
 
 test("701 active ordinary RSS sources visit every zero-allocation source and drain the 701st cleanly on 304", async t => {
