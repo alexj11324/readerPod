@@ -63,7 +63,10 @@ export async function walkXArticles(options: {
   const works: XArticleWork[] = [];
   let cursor: string | null = options.startCursor || null;
   let pages = 0;
-  let consecutiveEmpty = 0;
+  const visited = new Set(cursor ? [cursor] : []);
+  const total = typeof options.officialArticleTotal === "number" &&
+    Number.isSafeInteger(options.officialArticleTotal) && options.officialArticleTotal >= 0
+      ? options.officialArticleTotal : null;
   const nextCursorOf = (data: Record<string, unknown>): string | null => {
     const cursorObj = (data as { cursor?: unknown }).cursor as Record<string, unknown> | undefined;
     return typeof cursorObj?.bottom === "string" && cursorObj.bottom ? cursorObj.bottom : null;
@@ -89,33 +92,12 @@ export async function walkXArticles(options: {
     clearTimeout(timer);
     pages += 1;
 
-    const articles = Array.isArray((data as { articles?: unknown }).articles)
-      ? ((data as { articles: unknown[] }).articles)
-      : Array.isArray((data as { results?: unknown }).results)
-        ? ((data as { results: unknown[] }).results)
-        : [];
-    if (articles.length === 0) {
-      consecutiveEmpty += 1;
-      // Positive exhaustion requires BOTH: at least one nonempty page was actually seen
-      // (a zero-first-page author is NEVER exhausted — zero controls must stay incomplete
-      // absent positive proof) AND three consecutive empty pages (the cursor bottom keeps
-      // mutating after results end, so a single empty page is only a weak signal).
-      const total = typeof options.officialArticleTotal === "number" ? options.officialArticleTotal : null;
-      // Tier-1 official-total exhaustion: zero-total authors complete on the first
-      // empty page; positive totals complete once the unique exact-author count
-      // reaches the official total. Cursor rotation alone never proves exhaustion.
-      if (total === 0) {
-        return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
-      }
-      if (total !== null && unionCount() >= total) {
-        return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
-      }
-      if (pages >= maxPages) break;
-      cursor = nextCursorOf(data) ?? cursor;
-      if (!cursor) break;
-      continue;
+    const articles = Array.isArray(data?.articles) ? data.articles : data?.results;
+    if (!data || !Array.isArray(articles)) {
+      return { works, exhausted: false, lastCursor: cursor, failure: "malformed_response", pagesWalked: pages };
     }
     for (const item of articles as Array<Record<string, unknown>>) {
+      if (!item || typeof item !== "object") continue;
       const postId = typeof item.id === "string" ? item.id : typeof item.post_id === "string" ? (item.post_id as string) : "";
       const authorObj = (item.author as Record<string, unknown> | undefined) ?? {};
       const rowAuthorId = typeof authorObj.id === "string" ? authorObj.id : typeof authorObj.id === "number" ? String(authorObj.id) : "";
@@ -158,9 +140,10 @@ export async function walkXArticles(options: {
         if (!Number.isFinite(ms) || ms < 315532800000) return null;
         return new Date(ms).toISOString();
       };
+      const unixDate = topCreatedTs === null ? null : new Date(topCreatedTs * 1000);
       const createdAt = validDate(nestedCreatedAtRaw)
         || validDate(topCreatedAt)
-        || (topCreatedTs !== null && topCreatedTs * 1000 >= 315532800000 ? new Date(topCreatedTs * 1000).toISOString() : null);
+        || (unixDate && unixDate.getTime() >= 315532800000 ? unixDate.toISOString() : null);
       // Dedupe key is the article entity id: one article entity can surface through
       // multiple source posts, and post-id dedupe alone would double-count it.
       const dedupeKey = articleEntityId || articleUrl || postId;
@@ -191,22 +174,22 @@ export async function walkXArticles(options: {
         exact_match_reason: exactAuthor ? "row_author_id_equals_target_uid" : "author_id_mismatch",
       });
     }
-    const totalAfter = typeof options.officialArticleTotal === "number" ? options.officialArticleTotal : null;
-    if (totalAfter !== null && unionCount() >= totalAfter) {
-      // Official total reached with exact-author unique rows: Tier-1 positive exhaustion.
+    // A cursor end alone cannot confirm a bibliography. Preserve every
+    // verified work while the official total is missing or contradictory.
+    if (total !== null && unionCount() === total && (total > 0 || articles.length === 0)) {
       return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
     }
     const nextCursor = nextCursorOf(data);
     if (!nextCursor) {
-      // Cursor genuinely null is traversal-end evidence, NOT count correctness proof.
-      // When the official total exists and the exact-author unique count falls short,
-      // enumeration lost rows (endpoint drift/identity error) — that is incomplete,
-      // never exhausted. Only a matching count (or unknown total) may close positively.
-      if (totalAfter !== null && unionCount() < totalAfter) {
-        return { works, exhausted: false, lastCursor: null, failure: "total_mismatch_cursor_end", pagesWalked: pages };
-      }
-      return { works, exhausted: true, lastCursor: null, failure: null, pagesWalked: pages };
+      const failure = total === null ? "official_total_unavailable" : "total_mismatch_cursor_end";
+      return { works, exhausted: false, lastCursor: null, failure, pagesWalked: pages };
     }
+    if (visited.has(nextCursor)) {
+      return { works, exhausted: false, lastCursor: cursor, failure: "cursor_not_advancing", pagesWalked: pages };
+    }
+    // Even a page without articles can advance. Save that cursor before
+    // checking the request budget so the next attempt starts after this page.
+    visited.add(nextCursor);
     cursor = nextCursor;
   }
   return { works, exhausted: false, lastCursor: cursor, failure: "max_pages_exceeded", pagesWalked: pages };
