@@ -2675,13 +2675,15 @@ export async function handleLiveCoReaderAsk(
       let summaryCacheKey: string | null = null;
 
       if (canUseSummaryCache) {
-        const first1500Chars = normalizeCacheText(
-          resolvedBlocks.map((b) => (b.plain_text || b.text || "").trim()).join(" ")
-        ).slice(0, 1500);
-        const articleTitleNorm = normalizeCacheText(body.article_title || "");
-        const hash = await sha256Hex(
-          `${FOLIO_SUMMARY_PROMPT_VERSION}|${summaryLang}|${articleTitleNorm}|${first1500Chars}`
-        );
+        // Match everything the model sees, including late corrections and
+        // Markdown-only changes. Keep field boundaries unambiguous even when
+        // a title or article contains a separator.
+        const hash = await sha256Hex(JSON.stringify([
+          FOLIO_SUMMARY_PROMPT_VERSION,
+          normalizeAIGatewayModelId(env.AI_GATEWAY_MODEL),
+          summaryLang,
+          userPrompt,
+        ]));
         summaryCacheKey = `cache/summaries/v2/${summaryLang}/${hash}.json`;
 
         if (body.force_refresh !== true && bucket) {
