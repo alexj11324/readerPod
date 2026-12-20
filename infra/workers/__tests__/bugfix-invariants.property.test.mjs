@@ -81,6 +81,16 @@ import {
   extractNearH1AuthorLinks,
   extractOriginMetadataFromHtml,
 } from "../extract.ts";
+import {
+  applySignalToProfile,
+  buildExposureFatigueLookup,
+  buildSectionItems,
+  canonicalizeUrl,
+  computeExposureFatiguePenalty,
+  handleDiscoverFeed,
+  recordServedImpressionsToProfile,
+  resetDiscoverCacheForTests,
+} from "../discover.ts";
 import { parseHTML } from "linkedom/worker";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
@@ -2750,6 +2760,407 @@ describe("Property Suite 6: Signal-Driven Near-<h1> Author Extraction Invariants
           const expectedAuthors = sample.explicitMetaAuthor ? [sample.explicitMetaAuthor] : [sample.realName];
           assert.deepEqual(origin.authors, expectedAuthors);
           assert.deepEqual(full.authors, expectedAuthors);
+        }
+      },
+    });
+  });
+});
+
+// ============================================================================
+// Suite 7: Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance
+// ============================================================================
+
+describe("Property Suite 7: Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance", () => {
+  it("Prop 7.1: recordServedImpressionsToProfile & applySignalToProfile(open) enforce TTL pruning, hard caps (400/300), canonical dedup, and purity (120 trials)", async () => {
+    const baseNowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const dayMs = 24 * 3_600_000;
+
+    await runProperty({
+      name: "seen_impressions & opened_urls bounded TTL/cap/purity invariants",
+      seedOffset: 0x701,
+      trials: 120,
+      generate(rng) {
+        const existingSeenCount = rng.int(0, 460);
+        const existingSeen = {};
+        for (let i = 0; i < existingSeenCount; i += 1) {
+          const ageDays = rng.bool(0.35) ? rng.int(15, 45) : rng.int(0, 13);
+          const url = `https://pub-${i}.example.org/story/${i}`;
+          existingSeen[url] = {
+            count: rng.int(1, 5),
+            last_seen_at: new Date(baseNowMs - ageDays * dayMs - i * 1000).toISOString(),
+          };
+        }
+        const servedCount = rng.int(1, 90);
+        const servedUrls = [];
+        for (let i = 0; i < servedCount; i += 1) {
+          const idx = rng.bool(0.5) ? rng.int(0, Math.max(0, existingSeenCount - 1)) : 1000 + i;
+          const suffix = rng.pick(["", "/", "?utm_source=feed", "?ref=discover#top"]);
+          servedUrls.push(`https://pub-${idx}.example.org/story/${idx}${suffix}`);
+          if (rng.bool(0.25)) {
+            servedUrls.push(`https://pub-${idx}.example.org/story/${idx}?utm_medium=dup`);
+          }
+        }
+
+        const existingOpenedCount = rng.int(0, 340);
+        const existingOpened = {};
+        for (let i = 0; i < existingOpenedCount; i += 1) {
+          const ageDays = rng.bool(0.3) ? rng.int(31, 90) : rng.int(0, 29);
+          existingOpened[`https://open-${i}.example.org/a/${i}`] = new Date(
+            baseNowMs - ageDays * dayMs - i * 1000
+          ).toISOString();
+        }
+        const newOpenUrl = `https://open-new-${rng.int(0, 50)}.example.org/post?utm_source=ios`;
+        return { existingSeen, servedUrls, existingOpened, newOpenUrl };
+      },
+      async check({ existingSeen, servedUrls, existingOpened, newOpenUrl }) {
+        const nowIso = new Date(baseNowMs).toISOString();
+        const existing = {
+          user_id: "prop-user",
+          updated_at: new Date(baseNowMs - 3600_000).toISOString(),
+          saved_urls: [],
+          dismissed_urls: [],
+          topic_weights: {},
+          source_weights: {},
+          recent_signals: [],
+          seen_impressions: existingSeen,
+          opened_urls: existingOpened,
+        };
+        const snapshotBefore = JSON.stringify(existing);
+
+        const updatedSeen = recordServedImpressionsToProfile(existing, "prop-user", servedUrls, nowIso);
+        assert.equal(JSON.stringify(existing), snapshotBefore, "recordServedImpressionsToProfile must be pure");
+        const seenEntries = Object.entries(updatedSeen.seen_impressions || {});
+        assert.ok(seenEntries.length <= 400, `seen_impressions exceeded cap 400: ${seenEntries.length}`);
+        for (const [key, entry] of seenEntries) {
+          assert.equal(key, canonicalizeUrl(key), `Non-canonical key persisted: ${key}`);
+          assert.ok(entry.count >= 1 && Number.isInteger(entry.count));
+          const ageMs = baseNowMs - Date.parse(entry.last_seen_at);
+          assert.ok(ageMs <= 14 * dayMs, `Expired seen_impressions entry survived TTL: ${key} ageMs=${ageMs}`);
+        }
+
+        // Every newly served canonical URL was stamped at nowIso (newest) so all <=400 unique served URLs must survive and increment by exactly 1.
+        const uniqueServed = new Set(servedUrls.map((u) => canonicalizeUrl(u)).filter(Boolean));
+        assert.ok(uniqueServed.size <= 400);
+        for (const key of uniqueServed) {
+          const prev = existingSeen[key];
+          const prevAgeMs = prev ? baseNowMs - Date.parse(prev.last_seen_at) : Infinity;
+          const expectedCount = prev && prevAgeMs <= 14 * dayMs ? prev.count + 1 : 1;
+          assert.equal(
+            updatedSeen.seen_impressions[key]?.count,
+            expectedCount,
+            `Duplicate aliases in one serve must increment ${key} exactly once`
+          );
+        }
+
+        const openedProfile = applySignalToProfile(existing, "prop-user", {
+          item_url: newOpenUrl,
+          signal: "open",
+          source_domain: "example.org",
+          topics: ["science"],
+          recorded_at: nowIso,
+        });
+        assert.equal(JSON.stringify(existing), snapshotBefore, "applySignalToProfile must be pure");
+        const openEntries = Object.entries(openedProfile.opened_urls || {});
+        assert.ok(openEntries.length <= 300, `opened_urls exceeded cap 300: ${openEntries.length}`);
+        for (const [key, iso] of openEntries) {
+          assert.equal(key, canonicalizeUrl(key), `Non-canonical opened_urls key: ${key}`);
+          const ageMs = baseNowMs - Date.parse(iso);
+          assert.ok(ageMs <= 30 * dayMs, `Expired opened_urls entry survived 30d TTL: ${key}`);
+        }
+        assert.equal(openedProfile.opened_urls[canonicalizeUrl(newOpenUrl)], nowIso);
+      },
+    });
+  });
+
+  it("Prop 7.2: computeExposureFatiguePenalty is bounded [0, 0.72], monotonic in count/recency, and never empties small pools (150 trials)", async () => {
+    const baseNowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const dayMs = 24 * 3_600_000;
+
+    await runProperty({
+      name: "exposure fatigue penalty bounds, decay monotonicity & small-pool safety",
+      seedOffset: 0x702,
+      trials: 150,
+      generate(rng) {
+        return {
+          saved: rng.bool(0.5),
+          openedAgeDays: rng.bool(0.6) ? rng.nextFloat() * 18 : null,
+          seenCount: rng.int(0, 6),
+          seenAgeDays: rng.nextFloat() * 11,
+          smallPoolSize: rng.int(2, 8),
+        };
+      },
+      async check({ saved, openedAgeDays, seenCount, seenAgeDays, smallPoolSize }) {
+        const url = "https://target.example.org/essay";
+        const makeProfile = (opts) => ({
+          user_id: "prop-pen",
+          updated_at: new Date(baseNowMs).toISOString(),
+          saved_urls: opts.saved ? [url] : [],
+          dismissed_urls: [],
+          topic_weights: {},
+          source_weights: {},
+          recent_signals: [],
+          opened_urls:
+            opts.openedAgeDays !== null
+              ? { [url]: new Date(baseNowMs - opts.openedAgeDays * dayMs).toISOString() }
+              : undefined,
+          seen_impressions:
+            opts.seenCount > 0
+              ? { [url]: { count: opts.seenCount, last_seen_at: new Date(baseNowMs - opts.seenAgeDays * dayMs).toISOString() } }
+              : undefined,
+        });
+
+        const evalPenalty = (opts) => {
+          const lookup = buildExposureFatigueLookup(makeProfile(opts), baseNowMs);
+          return lookup ? computeExposureFatiguePenalty(url, baseNowMs, lookup) : 0;
+        };
+
+        const p = evalPenalty({ saved, openedAgeDays, seenCount, seenAgeDays });
+        assert.ok(Number.isFinite(p) && p >= 0 && p <= 0.72, `Penalty out of bounds: ${p}`);
+
+        // Monotonicity in seen count (1 <= 2 <= 3 at same age).
+        const p1 = evalPenalty({ saved: false, openedAgeDays: null, seenCount: 1, seenAgeDays });
+        const p2 = evalPenalty({ saved: false, openedAgeDays: null, seenCount: 2, seenAgeDays });
+        const p3 = evalPenalty({ saved: false, openedAgeDays: null, seenCount: 3, seenAgeDays });
+        assert.ok(p1 <= p2 + 1e-12 && p2 <= p3 + 1e-12, `Seen penalty must be monotonic in count: ${p1}, ${p2}, ${p3}`);
+        if (seenAgeDays >= 7) {
+          assert.equal(p3, 0, "Seen penalty must decay to 0 at >= 7 days");
+        }
+
+        // Monotonicity in age (older never penalized more than newer).
+        if (seenCount > 0) {
+          const pNewer = evalPenalty({ saved: false, openedAgeDays: null, seenCount, seenAgeDays });
+          const pOlder = evalPenalty({ saved: false, openedAgeDays: null, seenCount, seenAgeDays: seenAgeDays + 1.5 });
+          assert.ok(pOlder <= pNewer + 1e-12, `Seen penalty must decay with age: newer=${pNewer} older=${pOlder}`);
+        }
+        if (openedAgeDays !== null) {
+          const oNewer = evalPenalty({ saved: false, openedAgeDays, seenCount: 0, seenAgeDays: 0 });
+          const oOlder = evalPenalty({ saved: false, openedAgeDays: openedAgeDays + 2, seenCount: 0, seenAgeDays: 0 });
+          assert.ok(oOlder <= oNewer + 1e-12, `Opened penalty must decay with age: newer=${oNewer} older=${oOlder}`);
+          if (openedAgeDays >= 14) assert.equal(oNewer, 0);
+        }
+
+        // Adding save never decreases penalty.
+        const pWithSave = evalPenalty({ saved: true, openedAgeDays, seenCount, seenAgeDays });
+        assert.ok(pWithSave >= p - 1e-12, `Adding save must not reduce fatigue penalty: ${p} -> ${pWithSave}`);
+
+        // Soft fatigue on a tiny pool NEVER drops articles or yields scores < 0.01.
+        const tinyArticles = Array.from({ length: smallPoolSize }, (_, idx) => ({
+          id: `tiny-${idx}`,
+          canonical_url: `https://tiny-${idx}.example.org/p`,
+          title: `Tiny Essay ${idx}`,
+          summary: "Substantive short essay.",
+          author_name: `Author ${idx}`,
+          author_slug: `author-${idx}`,
+          source_slug: `tiny-${idx}`,
+          source_name: `Tiny ${idx}`,
+          source_domain: `tiny-${idx}.example.org`,
+          cover_image_url: null,
+          detected_language: "en",
+          topics: ["science"],
+          reading_time_minutes: 8,
+          word_count: 1800,
+          published_at: new Date(baseNowMs - idx * 3_600_000).toISOString(),
+          discovered_at: new Date(baseNowMs).toISOString(),
+          quality_weight: 0.72,
+          jev_assessed: true,
+          jev_assessed_at: new Date(baseNowMs).toISOString(),
+          jev_content_format: "standalone_essay_or_report",
+          jev_composite_score: 0.72,
+          jev_triage_action: "pass",
+          jev_timeliness_type: "timely_discussion",
+        }));
+        const saturatedProfile = {
+          user_id: "prop-tiny",
+          updated_at: new Date(baseNowMs).toISOString(),
+          saved_urls: tinyArticles.map((a) => a.canonical_url),
+          dismissed_urls: [],
+          topic_weights: {},
+          source_weights: {},
+          recent_signals: [],
+          opened_urls: Object.fromEntries(tinyArticles.map((a) => [a.canonical_url, new Date(baseNowMs).toISOString()])),
+          seen_impressions: Object.fromEntries(
+            tinyArticles.map((a) => [a.canonical_url, { count: 10, last_seen_at: new Date(baseNowMs).toISOString() }])
+          ),
+        };
+        const ranked = buildSectionItems("top_picks", tinyArticles, {
+          nowMs: baseNowMs,
+          preferredTopics: new Set(),
+          profile: saturatedProfile,
+          applyExposureFatigue: true,
+        });
+        assert.equal(ranked.length, smallPoolSize, "Soft fatigue must never empty or shrink a small pool");
+        for (const row of ranked) {
+          assert.ok(row.score >= 0.01, `Score must stay >= 0.01 under max fatigue: ${row.score}`);
+        }
+      },
+    });
+  });
+
+  it("Prop 7.3: Randomized 150-210 item catalogs rotate dominant evergreen #1 out across 5 visits, reach past index 96, and preserve fresh-vs-evergreen balance (25 trials)", async () => {
+    const baseNowMs = Date.parse("2026-12-20T12:00:00.000Z");
+
+    await runProperty({
+      name: "multi-visit authenticated Discover rotation and freshness balance",
+      seedOffset: 0x703,
+      trials: 25,
+      generate(rng) {
+        const count = rng.int(150, 210);
+        const dominantAgeDays = rng.int(3, 12);
+        const freshCount = rng.int(20, 35);
+        const itemSpecs = [];
+        for (let i = 0; i < count; i += 1) {
+          if (i === 0) {
+            itemSpecs.push({
+              ageHours: dominantAgeDays * 24,
+              quality: 0.96,
+              timeliness: "evergreen_deep",
+              readingMinutes: 16,
+            });
+          } else if (i <= freshCount) {
+            itemSpecs.push({
+              ageHours: rng.int(1, 18),
+              quality: Number((0.84 + rng.nextFloat() * 0.05).toFixed(4)),
+              timeliness: "timely_discussion",
+              readingMinutes: rng.pick([5, 8, 12]),
+            });
+          } else {
+            itemSpecs.push({
+              ageHours: rng.int(24, 240),
+              quality: Number((0.76 + rng.nextFloat() * 0.12).toFixed(4)),
+              timeliness: rng.bool(0.5) ? "evergreen_deep" : "timely_discussion",
+              readingMinutes: rng.pick([5, 9, 15]),
+            });
+          }
+        }
+        return { count, itemSpecs };
+      },
+      async check({ count, itemSpecs }) {
+        resetDiscoverCacheForTests();
+        const realNow = Date.now;
+        let clockMs = baseNowMs;
+        Date.now = () => clockMs;
+
+        const nowIso = new Date(baseNowMs).toISOString();
+        const items = itemSpecs.map((spec, i) => ({
+          id: `prop-rot-${i}`,
+          canonical_url: `https://prop-pub-${i}.example.org/essay-${i}`,
+          title: `Property Essay ${i}`,
+          summary: `Detailed reporting for property essay ${i}.`,
+          author_name: `Writer ${i}`,
+          author_slug: `writer-${i}`,
+          source_slug: `prop-pub-${i}`,
+          source_name: `Prop Pub ${i}`,
+          source_domain: `prop-pub-${i}.example.org`,
+          cover_image_url: `https://cdn.example.org/prop-${i}.jpg`,
+          detected_language: "en",
+          topics: i % 2 === 0 ? ["science"] : ["tech"],
+          reading_time_minutes: spec.readingMinutes,
+          word_count: spec.readingMinutes * 220,
+          published_at: new Date(baseNowMs - spec.ageHours * 3_600_000).toISOString(),
+          discovered_at: nowIso,
+          quality_weight: spec.quality,
+          jev_assessed: true,
+          jev_assessed_at: nowIso,
+          jev_intel_version: "article_intel_v3",
+          jev_content_format: "standalone_essay_or_report",
+          jev_standalone_prob: 0.94,
+          jev_composite_score: spec.quality,
+          jev_triage_action: "pass",
+          jev_timeliness_type: spec.timeliness,
+        }));
+
+        const snapshot = {
+          version: 1,
+          generated_at: nowIso,
+          run_completed_at: nowIso,
+          daily_run_date: nowIso.slice(0, 10),
+          synced_sources: count,
+          item_count: count,
+          items,
+        };
+
+        const baseline = buildSectionItems("top_picks", items, {
+          nowMs: baseNowMs,
+          preferredTopics: new Set(),
+          profile: null,
+          preFiltered: true,
+        });
+        const baselineRank = new Map(baseline.map((row, idx) => [row.item.canonical_url, idx]));
+        const freshInTop25 = baseline
+          .slice(0, 25)
+          .filter((row) => row.item.jev_timeliness_type === "timely_discussion").length;
+        assert.ok(freshInTop25 >= 5, `Fresh today timely_discussion essays must appear in Top 25 (got ${freshInTop25})`);
+
+        const store = new Map();
+        store.set("discover/catalog_v1.json", JSON.stringify(snapshot));
+        const bucket = {
+          async get(key) {
+            if (!store.has(key)) return null;
+            const raw = store.get(key);
+            return { async json() { return JSON.parse(raw); }, async text() { return raw; } };
+          },
+          async put(key, value) {
+            store.set(key, typeof value === "string" ? value : String(value));
+            return { etag: "1" };
+          },
+        };
+
+        const loadProjection = async () =>
+          Response.json(
+            { sections: [], personalization_state: "personalized" },
+            {
+              headers: {
+                "X-ReaderPod-Discover-Policy": "completed-v3",
+                "X-ReaderPod-Discover-Completed-V3": "-",
+              },
+            }
+          );
+
+        try {
+          const visit1TopUrl = baseline[0].item.canonical_url;
+          let surfacedPast96 = 0;
+          const seenDistinct = new Set();
+
+          for (let visit = 1; visit <= 5; visit += 1) {
+            const tasks = [];
+            const resp = await handleDiscoverFeed(
+              new Request("https://api.readerpod.app/v1/discover/feed?user_id=prop_reader&limit_per_section=8", {
+                headers: { Authorization: "Bearer prop-token" },
+              }),
+              { CONTENT_BUCKET: bucket },
+              { waitUntil(p) { tasks.push(p); } },
+              loadProjection
+            );
+            assert.equal(resp.status, 200);
+            const body = await resp.json();
+            const topCards = body.sections.find((s) => s.slug === "top_picks").cards;
+            assert.ok(topCards.length > 0);
+            if (visit === 1) {
+              assert.equal(topCards[0].canonical_url, visit1TopUrl);
+            } else {
+              assert.notEqual(
+                topCards[0].canonical_url,
+                visit1TopUrl,
+                `Visit ${visit} must rotate Visit 1 #1 out of Top Picks position 0`
+              );
+            }
+            for (const sec of body.sections) {
+              for (const card of sec.cards) {
+                seenDistinct.add(card.canonical_url);
+                if ((baselineRank.get(card.canonical_url) ?? -1) >= 96) {
+                  surfacedPast96 += 1;
+                }
+              }
+            }
+            await Promise.all(tasks);
+            clockMs += 10 * 60_000;
+          }
+
+          assert.ok(surfacedPast96 > 0, `Expected items beyond index 96 to surface across 5 visits (got ${surfacedPast96})`);
+          assert.ok(seenDistinct.size >= 100, `Expected >=100 distinct items across 5 visits (got ${seenDistinct.size})`);
+        } finally {
+          Date.now = realNow;
+          resetDiscoverCacheForTests();
         }
       },
     });
