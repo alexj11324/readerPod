@@ -6,13 +6,17 @@ import { fileURLToPath } from "node:url";
 
 import {
   ALLOWED_MANIFEST_LICENSES,
+  APPLE_LOOKUP_BATCH_SIZE,
   DIRECTORY_DOMAIN_INDEX_R2_KEY,
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
+  DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
   DIRECTORY_PROBE_STATE_R2_KEY,
   DIRECTORY_REALTIME_REFRESH_MS,
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
+  DISCOVER_AUTHORITY_TIMEOUT_MS,
+  RSSHUB_SYNC_TIMEOUT_MS,
   STARTER_PACK_ACCENT_TOKENS,
   assembleDynamicStarterPacks,
   buildRankedDirectoryItems,
@@ -23,6 +27,7 @@ import {
   getFeedDirectoryConfig,
   isThirdPartyFeedProxyUrl,
   lookupDomainInIndex,
+  mapWithConcurrency,
   maybeRunScheduledDirectorySync,
   parseAuthorityFeedSource,
   parseDiscoverAuthorityPayload,
@@ -883,5 +888,337 @@ export const FEED_INFO_LIST = createFeedInfoList([
       { waitUntil() {} }
     );
     assert.equal(wrongSecretResp.status, 401);
+  });
+
+  it("mapWithConcurrency and syncLiveFeedDirectory strictly bound active outbound fetches <= 5 across registries, Apple, live sources, and probes", async () => {
+    assert.equal(DIRECTORY_MAX_OUTBOUND_CONCURRENCY, 5);
+
+    // 1. Standalone mapWithConcurrency bounds active work <= 5 and preserves order
+    let activePool = 0;
+    let maxActivePool = 0;
+    const inputs = Array.from({ length: 20 }, (_, i) => i + 1);
+    const settled = await mapWithConcurrency(inputs, 5, async (n) => {
+      activePool += 1;
+      maxActivePool = Math.max(maxActivePool, activePool);
+      await new Promise((resolve) => setTimeout(resolve, 8));
+      activePool -= 1;
+      return n * 2;
+    });
+    assert.ok(maxActivePool <= 5 && maxActivePool >= 2, `Expected peak concurrency in [2..5], got ${maxActivePool}`);
+    assert.deepEqual(
+      settled.map((r) => (r.status === "fulfilled" ? r.value : -1)),
+      inputs.map((n) => n * 2)
+    );
+
+    // 2. Full syncLiveFeedDirectory across 7 storefronts + 12 registries + live sources + probes NEVER exceeds 5 active outbound fetches
+    let syncActive = 0;
+    let syncMaxActive = 0;
+    let totalFetches = 0;
+    const bucket = createMemoryR2();
+    const boundedFetch = async (input) => {
+      const url = String(input);
+      syncActive += 1;
+      totalFetches += 1;
+      syncMaxActive = Math.max(syncMaxActive, syncActive);
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 6));
+        if (url.includes("zenn.dev/feed")) {
+          return new Response(
+            `<?xml version="1.0"?><rss version="2.0"><channel><title>Zenn</title><link>https://zenn.dev</link><item><title>P</title><link>https://zenn.dev/a/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
+            { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      } finally {
+        syncActive -= 1;
+      }
+    };
+
+    await syncLiveFeedDirectory(
+      { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example", WORKER_SHARED_SECRET: "sec" },
+      { mode: "full", fetchImpl: boundedFetch, probeBatchSize: 10, maxDomainDiscoveryProbes: 0 }
+    );
+    assert.ok(totalFetches >= 20, `Expected >= 20 outbound fetches in full sync, got ${totalFetches}`);
+    assert.ok(
+      syncMaxActive <= 5,
+      `syncLiveFeedDirectory must NEVER exceed 5 simultaneous outbound fetches, peaked at ${syncMaxActive}`
+    );
+
+    // 3. runRollingLivenessProbe also bounds active probes <= 5
+    let probeActive = 0;
+    let probeMaxActive = 0;
+    const probeCandidates = Array.from({ length: 14 }, (_, i) => ({
+      title: `Feed ${i}`,
+      subtitle: `f${i}.example.org`,
+      feed_url: `https://f${i}.example.org/rss.xml`,
+      site_url: `https://f${i}.example.org`,
+      site_domain: `f${i}.example.org`,
+      language: "en",
+      categories: ["engineering"],
+      source_kind: "feed",
+      transport: "direct_rss",
+      provenance: "tuan3w_awesome_tech_rss",
+    }));
+    await runRollingLivenessProbe(
+      probeCandidates,
+      { schema_version: 1, updated_at: "2026-12-19T00:00:00Z", entries: {} },
+      {
+        batchSize: 14,
+        fetchImpl: async () => {
+          probeActive += 1;
+          probeMaxActive = Math.max(probeMaxActive, probeActive);
+          try {
+            await new Promise((resolve) => setTimeout(resolve, 6));
+            return new Response(null, { status: 304 });
+          } finally {
+            probeActive -= 1;
+          }
+        },
+      }
+    );
+    assert.ok(probeMaxActive <= 5, `runRollingLivenessProbe peaked at ${probeMaxActive}, must be <= 5`);
+  });
+
+  it("DISCOVER_AUTHORITY_TIMEOUT_MS >= 15_000 and fetchDiscoverDirectoryAuthority logs structured console.warn on timeout and non-200", async () => {
+    assert.ok(
+      DISCOVER_AUTHORITY_TIMEOUT_MS >= 15_000,
+      `DISCOVER_AUTHORITY_TIMEOUT_MS must be >= 15_000ms, got ${DISCOVER_AUTHORITY_TIMEOUT_MS}`
+    );
+
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      warnings.push(args.map((a) => String(a)).join(" "));
+    };
+    try {
+      // Non-200 HTTP warning
+      const httpRes = await fetchDiscoverDirectoryAuthority(
+        { BACKEND_ORIGIN: "https://django.example", WORKER_SHARED_SECRET: "sec" },
+        async () => new Response("Bad Gateway", { status: 502 })
+      );
+      assert.deepEqual(httpRes, { sources: [], writers: [] });
+
+      // Timeout abort warning (short test timeout)
+      const timeoutRes = await fetchDiscoverDirectoryAuthority(
+        { BACKEND_ORIGIN: "https://django.example", WORKER_SHARED_SECRET: "sec" },
+        async (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+            });
+          }),
+        new Date(),
+        { timeoutMs: 25 }
+      );
+      assert.deepEqual(timeoutRes, { sources: [], writers: [] });
+    } finally {
+      console.warn = origWarn;
+    }
+
+    assert.ok(
+      warnings.some((w) => w.includes("directory_discover_authority_http_error") && w.includes("502")),
+      `Expected structured HTTP error warning, got: ${JSON.stringify(warnings)}`
+    );
+    assert.ok(
+      warnings.some((w) => w.includes("directory_discover_authority_timeout")),
+      `Expected structured timeout warning, got: ${JSON.stringify(warnings)}`
+    );
+  });
+
+  it("Apple Podcasts batches <= 15 IDs with clean headers, falls back to iTunes RSS top chart and iTunes Search exact-ID on lookup 403, and logs structured warnings", async () => {
+    assert.ok(APPLE_LOOKUP_BATCH_SIZE <= 15);
+
+    const lookupUrls = [];
+    const lookupHeaders = [];
+    const warnings = [];
+    const origWarn = console.warn;
+    console.warn = (...args) => {
+      warnings.push(args.map((a) => String(a)).join(" "));
+    };
+
+    try {
+      // 1. Verify batching <= 15 IDs & clean headers on 20 entries
+      const twentyEntries = Array.from({ length: 20 }, (_, i) => ({
+        id: String(2000 + i),
+        name: `Pod ${i}`,
+        artistName: `Host ${i}`,
+        url: `https://podcasts.apple.com/us/podcast/pod-${i}/id${2000 + i}`,
+      }));
+      await fetchApplePodcastsChartsForStorefront("us", {
+        includeGenres: false,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.includes("rss.applemarketingtools.com")) {
+            return Response.json({ feed: { results: twentyEntries } });
+          }
+          if (url.includes("itunes.apple.com/lookup")) {
+            lookupUrls.push(url);
+            lookupHeaders.push(init?.headers || {});
+            const idParam = new URL(url).searchParams.get("id") || "";
+            const ids = idParam.split(",").filter(Boolean);
+            assert.ok(ids.length <= 15, `Apple lookup batch must be <= 15 IDs, got ${ids.length}`);
+            return Response.json({
+              results: ids.map((id) => ({
+                collectionId: Number(id),
+                collectionName: `Pod ${id}`,
+                artistName: "Host",
+                feedUrl: `https://feeds.example.org/pod-${id}.xml`,
+              })),
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+      assert.equal(lookupUrls.length, 2, "20 entries must split into 2 lookup batches (15 + 5)");
+      assert.equal(lookupHeaders[0]["Accept"], "application/json");
+      assert.ok(lookupHeaders[0]["Accept-Language"]?.includes("en-US"));
+      assert.equal(
+        String(lookupHeaders[0]["User-Agent"] || "").includes("ReaderPod"),
+        false,
+        "Apple requests must use clean standard non-bot UA"
+      );
+
+      // 2. When rss.applemarketingtools.com fails AND lookup returns 403, fallback to iTunes RSS top chart + iTunes Search exact-ID!
+      const fallbackItems = await fetchApplePodcastsChartsForStorefront("us", {
+        includeGenres: false,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes("rss.applemarketingtools.com")) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          if (url.includes("itunes.apple.com/us/rss/toppodcasts/limit=25/json")) {
+            return Response.json({
+              feed: {
+                entry: [
+                  {
+                    id: { label: "https://podcasts.apple.com/us/podcast/daily/id3001", attributes: { "im:id": "3001" } },
+                    "im:name": { label: "Daily Fallback Show" },
+                    "im:artist": { label: "News Network" },
+                    category: { attributes: { label: "News" } },
+                  },
+                ],
+              },
+            });
+          }
+          if (url.includes("itunes.apple.com/lookup")) {
+            return new Response("Forbidden", { status: 403 });
+          }
+          if (url.includes("itunes.apple.com/search") && url.includes("media=podcast")) {
+            return Response.json({
+              results: [
+                {
+                  collectionId: 9999,
+                  collectionName: "Wrong Show",
+                  feedUrl: "https://feeds.example.org/wrong.xml",
+                },
+                {
+                  collectionId: 3001,
+                  collectionName: "Daily Fallback Show",
+                  artistName: "News Network",
+                  feedUrl: "https://feeds.example.org/daily-fallback.xml",
+                  primaryGenreName: "News",
+                },
+              ],
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      });
+      assert.equal(fallbackItems.length, 1);
+      assert.equal(fallbackItems[0].id, "apple-podcast-us-3001");
+      assert.equal(fallbackItems[0].feed_url, "https://feeds.example.org/daily-fallback.xml");
+    } finally {
+      console.warn = origWarn;
+    }
+
+    assert.ok(
+      warnings.some((w) => w.includes("directory_apple_lookup_http_error") && w.includes("403")),
+      `Expected structured 403 warning on Apple lookup, got: ${JSON.stringify(warnings)}`
+    );
+  });
+
+  it("fetchRssHubContainerPopularRoutes fetches primary paths concurrently within a shared 12s budget", async () => {
+    assert.ok(RSSHUB_SYNC_TIMEOUT_MS <= 12_000);
+    let concurrentCalls = 0;
+    let maxConcurrentCalls = 0;
+    let stopCalled = false;
+    const mockContainer = {
+      idFromName: () => ({}),
+      get: () => ({
+        fetch: async (req) => {
+          const u = new URL(req.url);
+          if (req.method === "POST" && u.pathname === "/__internal/stop") {
+            stopCalled = true;
+            return Response.json({ stopped: true });
+          }
+          concurrentCalls += 1;
+          maxConcurrentCalls = Math.max(maxConcurrentCalls, concurrentCalls);
+          await new Promise((resolve) => setTimeout(resolve, 35));
+          concurrentCalls -= 1;
+          if (u.pathname === "/api/category/popular") {
+            return Response.json({
+              github: {
+                name: "GitHub",
+                url: "github.com",
+                lang: "en",
+                categories: ["popular"],
+                routes: { "/trending": { name: "Trending", example: "/github/trending/daily/any" } },
+              },
+            });
+          }
+          return Response.json({});
+        },
+      }),
+    };
+
+    const startMs = Date.now();
+    const routes = await fetchRssHubContainerPopularRoutes({ RSSHUB_CONTAINER: mockContainer });
+    const elapsedMs = Date.now() - startMs;
+    assert.equal(routes.length, 1);
+    assert.equal(stopCalled, true);
+    assert.ok(maxConcurrentCalls >= 2, `Expected concurrent RSSHub category fetches, peaked at ${maxConcurrentCalls}`);
+    assert.ok(elapsedMs < 100, `Concurrent 35ms fetches should finish well under serial 105ms, took ${elapsedMs}ms`);
+  });
+
+  it("fetchTextWithTimeout uses bounded streaming reads (cancels oversized feed stream at 1 MiB cap without OOM)", async () => {
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const filler = new Uint8Array(128 * 1024).fill(32);
+    const hugeFeedStream = new ReadableStream({
+      pull(controller) {
+        chunksPulled += 1;
+        if (chunksPulled > 256) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(filler);
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+
+    const bucket = createMemoryR2();
+    await syncLiveFeedDirectory(
+      { CONTENT_BUCKET: bucket },
+      {
+        mode: "fast_bootstrap",
+        langs: ["ja"],
+        storefronts: [],
+        fetchImpl: async (input) => {
+          if (String(input).includes("zenn.dev/feed")) {
+            return new Response(hugeFeedStream, {
+              status: 200,
+              headers: { "Content-Type": "application/rss+xml" },
+            });
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      }
+    );
+    assert.equal(streamCancelled, true, "Oversized feed stream must be cancelled at 1 MiB cap");
+    assert.ok(chunksPulled <= 12, `Must cap streaming read near 1 MiB, pulled ${chunksPulled} chunks`);
   });
 });
