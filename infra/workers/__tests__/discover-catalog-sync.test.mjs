@@ -1565,3 +1565,116 @@ it("gives directory and lifecycle reads time for a cold start without widening o
   await fetchDiscoverCatalogGetJson(env, "/catalog/author-pending");
   assert.deepEqual(deadlines, [45000, 45000, 6000]);
 });
+
+it("any rejected chunk resumes at the first unconfirmed URL and acknowledges the audit exactly once", async t => {
+  const failures = [
+    () => { throw new Error("simulated cold start"); },
+    () => new Response(null, { status: 503 }),
+    () => new Response("truncated"),
+    () => Response.json({ ok: true }),
+    () => Response.json({ skipped_items: 1 }),
+  ];
+  for (const size of [1, 10, 11, 20, 21, 37]) {
+    for (let position = 0; position < size; position += 10) {
+      for (const [scenario, fail] of failures.entries()) {
+        const bucket = makeMemoryR2Bucket();
+        const body = {
+          kind: "discover_catalog_pg_sync", run_date: "2026-12-10",
+          sync_key: "full:history-" + [size, position, scenario].join("-"),
+          queued_at: new Date(Date.now() - 1000).toISOString(),
+        };
+        const key = "discover/pg_sync_outbox/" + encodeURIComponent(body.sync_key) + ".json";
+        const items = Array.from({ length: size }, (_, i) => ({
+          ...catalogItem, id: "row-" + i, canonical_url: catalogItem.canonical_url + "-" + i,
+        }));
+        await bucket.put(key, JSON.stringify({
+          ...body, captured_items: items,
+          run: { generated_at: "2026-12-10T05:00:00.000Z", completion_time_source: "run_completed_at" },
+        }));
+        const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal",
+          WORKER_SHARED_SECRET: "test-secret" };
+        const accepted = [];
+        const events = [];
+        let runs = 0;
+        let failed = false;
+        const mock = t.mock.method(globalThis, "fetch", async (_url, init) => {
+          const payload = JSON.parse(init.body);
+          assert.ok(payload.items.length > 0 && payload.items.length <= 10);
+          if (!failed && accepted.length === position) {
+            failed = true;
+            return fail();
+          }
+          if (payload.run) runs++;
+          accepted.push(...payload.items.map(item => item.canonical_url));
+          return Response.json({ ok: true, skipped_items: 0 });
+        });
+        const deliver = () => handleDiscoverCatalogPgSyncQueue([{
+          body, ack() { events.push("ack"); }, retry() { events.push("retry"); },
+        }], env, [source]);
+        try {
+          await deliver();
+          assert.deepEqual(events, ["retry"], body.sync_key);
+          assert.equal(bucket.store.has(key), true);
+          assert.deepEqual(accepted, items.slice(0, position).map(item => item.canonical_url));
+          await deliver();
+          await deliver();
+          assert.deepEqual(events, ["retry", "ack", "ack"], body.sync_key);
+          assert.deepEqual(accepted, items.map(item => item.canonical_url), body.sync_key);
+          assert.equal(runs, 1);
+          assert.equal(bucket.store.has(key), false);
+        } finally {
+          mock.mock.restore();
+        }
+      }
+    }
+  }
+});
+
+it("live leases absorb duplicate deliveries and expired leases allow one successful recovery", async t => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    calls.push(JSON.parse(init.body));
+    return Response.json({ ok: true, skipped_items: 0 });
+  });
+  for (const overlapping of [1, 2, 7, 15]) {
+    calls.length = 0;
+    const bucket = makeMemoryR2Bucket();
+    const body = { kind: "discover_catalog_pg_sync", sync_key: "full:lease-" + overlapping,
+      run_date: "2026-12-10", queued_at: new Date(Date.now() - 1000).toISOString() };
+    const suffix = encodeURIComponent(body.sync_key) + ".json";
+    const putLease = delta => bucket.put("discover/pg_sync_lease/" + suffix, JSON.stringify({
+      kind: "discover_catalog_pg_sync_lease", sync_key: body.sync_key, owner: "another-isolate",
+      acquired_at: new Date(Date.now() - 120_000).toISOString(),
+      expires_at: new Date(Date.now() + delta).toISOString(),
+    }));
+    await bucket.put("discover/pg_sync_outbox/" + suffix, JSON.stringify({ ...body, captured_items: [catalogItem] }));
+    const env = { CONTENT_BUCKET: bucket, BACKEND_ORIGIN: "https://django.example.internal", WORKER_SHARED_SECRET: "test" };
+    let acknowledged = 0;
+    const deliver = () => handleDiscoverCatalogPgSyncQueue([{
+      body, ack() { acknowledged++; }, retry() { assert.fail("unexpected retry"); },
+    }], env, [source]);
+    await putLease(60_000);
+    await Promise.all(Array.from({ length: overlapping }, deliver));
+    assert.equal(calls.length, 0);
+    assert.equal(acknowledged, overlapping);
+    await putLease(-60_000);
+    await deliver();
+    await deliver();
+    assert.equal(calls.length, 1);
+    assert.equal(acknowledged, overlapping + 2);
+  }
+});
+
+it("a cold backend backs off monotonically without losing an unreplicated job", async () => {
+  const delays = [];
+  for (let attempts = 1; attempts <= 12; attempts++) {
+    await handleDiscoverCatalogPgSyncQueue([{
+      body: { kind: "discover_catalog_pg_sync", sync_key: "full:retry", run_date: "2026-12-10" },
+      attempts, ack() { assert.fail("unavailable snapshot must retry"); },
+      retry({ delaySeconds }) { delays.push(delaySeconds); },
+    }], { CONTENT_BUCKET: makeMemoryR2Bucket(), BACKEND_ORIGIN: "https://django.example.internal" }, [source]);
+  }
+  assert.deepEqual(delays.slice(0, 3), [60, 120, 240]);
+  assert.equal(delays.length, 12);
+  assert.ok(delays.slice(3).every(delay => delay === 300));
+});
