@@ -10,7 +10,7 @@ import { canonicalizeSttCacheUrl } from "../stt-proxy.ts";
 import { isCantoneseVoice } from "../voices.ts";
 import { normalizePublisherDomain, hexToRgb, normalizeHexColor } from "../publisher-brand.ts";
 import { discoverOwnerPaywallUrl } from "../discover-owner-paywall.ts";
-import { extractArticleFromHtml, detectInterstitialOrRedirectShell, parseXStatusUrl } from "../extract.ts";
+import { extractArticleFromHtml, extractOriginMetadataFromHtml, detectInterstitialOrRedirectShell, parseXStatusUrl } from "../extract.ts";
 import { extractFigureCaptionsFromDom, parseMarkdownToCanonicalDocument, verifyMarkdownMarkerIntegrity } from "../markdown-content.ts";
 import { EdgeBudgetAdmissionGuard, assertExplicitUserTriggerForAI, buildPrivacyScopedEdgeCacheKey } from "../cost-budget-guard.ts";
 import { catalogItemIdentityFingerprint, catalogItemsFingerprint, catalogRunFingerprint } from "../discover-catalog-sync.ts";
@@ -248,4 +248,45 @@ property("Release arrival reports only the current version on the designated hea
     new Request(base, { method: "POST", headers }), new Request("https://other.example/health", { headers })]) {
     assert.equal(releaseArrivalHeaders(request, env), undefined);
   }
+});
+
+property("Publisher evidence survives arbitrary tag order and missing publication dates (#82, #641)", 82, (int, id) => {
+  const page = "https://journal.example/essay/" + id;
+  const title = "A field guide to migrating birds " + id;
+  const image = "https://cdn.example/photos/" + id + ".jpg";
+  const published = int(2) ? "2021-07-04T10:30:00Z" : null;
+  const meta = [
+    '<meta property="og:title" content="' + title + '">',
+    '<meta property="og:image" content="' + image + '">',
+    '<meta name="author" content="Ada Writer">',
+    '<meta property="og:site_name" content="The Journal">',
+    '<link rel="canonical" href="' + page + '">',
+  ];
+  if (published) meta.push('<meta property="article:published_time" content="' + published + '">');
+  const split = int(meta.length);
+  const markup = meta.slice(split).concat(meta.slice(0, split)).join("\n");
+  const document = '<html lang="en"><head>' + markup + '</head><body><article><h1>' + title +
+    '</h1><p>' + "We studied the habits of birds on the northern coast of Scotland. ".repeat(15) +
+    '</p></article></body></html>';
+  const result = extractOriginMetadataFromHtml(document, page);
+  assert.equal(result.canonical_url, page);
+  assert.equal(result.title, title);
+  assert.ok(result.authors.includes("Ada Writer"));
+  assert.equal(result.cover?.url, image);
+  assert.equal(result.published_at && Date.parse(result.published_at), published && Date.parse(published));
+  assert.equal(result.extraction_scope, "metadata_only");
+});
+
+property("Decorative initials stay attached while navigation and related links stay out of the article (#559)", 559, async (int, id) => {
+  const initial = String.fromCharCode(65 + int(26));
+  const lead = initial + "istory begins in a small town by the sea.";
+  const prose = "Residents recorded the changes they saw along the coast in their diaries every year. ".repeat(4);
+  const markup = '<html><head><title>Field work ' + id + '</title></head><body><nav>Navigation-' + id +
+    '</nav><main><article><h1>Field work ' + id + '</h1><p><span class="dropcap">' + initial +
+    "</span>" + lead.slice(1) + " " + prose + "</p><p>" + prose + '</p></article></main><footer>Related-' +
+    id + '</footer></body></html>';
+  const result = await extractArticleFromHtml(markup, "https://journal.example/story/" + id);
+  assert.ok(result.markdown_body.includes(lead));
+  assert.ok(!result.markdown_body.includes("Navigation-" + id));
+  assert.ok(!result.markdown_body.includes("Related-" + id));
 });

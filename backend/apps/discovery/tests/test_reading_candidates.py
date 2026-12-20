@@ -744,7 +744,8 @@ def test_reading_candidates_obey_feed_url_paywall_overlay_and_restore_active_onl
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == [101]
     paused_item.source.refresh_from_db()
     assert paused_item.source.is_active is False
-def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_plus_1(client):
+@pytest.mark.parametrize(("size", "noise"), [(1, 0), (3, 11), (20, 50), (40, 120), (40, 241)])
+def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_plus_1(client, size, noise):
     parent_author = AuthorProfile.objects.create(
         display_name="Parent Writer",
         normalized_name="parent writer",
@@ -770,18 +771,18 @@ def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_
             feed_url=f"https://noise-{i}.substack.com/feed",
             profile_url_hash="",
         )
-        for i in range(120)
+        for i in range(noise)
     ])
     make_articles(1, "blog.custom-parent.example", start=1)
     make_articles(1, "news.custom-feed.example", start=2)
-    make_articles(40, "open-journal.example", start=3)
-    requested = [str(UUID(int=i)) for i in range(1, 43)]
+    make_articles(size, "open-journal.example", start=3)
+    requested = [str(UUID(int=i)) for i in range(1, size + 3)]
 
     with CaptureQueriesContext(connection) as queries:
         result = page(client, "verify", ids=requested)
 
     assert len(queries) <= 4
-    assert ids(result) == list(range(3, 43))
+    assert ids(result) == list(range(3, size + 3))
     identity_sql = next(q["sql"] for q in queries if "discovery_author_identity" in q["sql"] and "substack" in q["sql"])
     assert ".substack.com/" in identity_sql
 

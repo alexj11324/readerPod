@@ -2637,39 +2637,46 @@ async function nextPool(t,from,n) {
   return f;
 }
 
-test("one pool: 263 still-qualified older bodies + 72 approvals, not a daily replace; revoked/expired/missing stay out", async t=>{
-  const from=await priorPool(t,263);
-  const f=await nextPool(t,from,72);
-  const [a,b,c]=from.prior.items;
-  await f.bucket.delete(readingKey(a.canonical_url));
-  f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
-  f.items.push({...c,jev_triage_action:"suppress_from_discover"});
-  await f.save();
-  const jobs=await startFree(f);
-  assert.equal(jobs.length,72);
-  for(const job of jobs) await f.execute(job.body);
-  assert.deepEqual(f.tasks.map(v=>v.body.kind),["discover_publish"]);
-  await f.drain();
-  await f.execute(cycle);
-  const pool=await f.read(PUBLISHED_READING_KEY);
-  const receipt=await f.read(base+"complete.json");
-  const urls=new Set(pool.items.map(i=>i.canonical_url));
-  assert.equal(pool.item_count,332);
-  assert.equal(urls.size,332);
-  assert.equal(receipt.published.articles,72);
-  assert.equal(receipt.published.retained_articles,260);
-  assert.equal(receipt.published.pool_articles,332);
-  assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
-  assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
-  assert.equal(f.calls.length,72);
-  assert.equal(f.posts.length,0);
-  const before=await f.bucket.get(PUBLISHED_READING_KEY);
-  await f.execute(projection);
-  assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
-  f.directory.is_withdrawn=true;
-  await scheduleDailyReading(f.env,clock("06:00"));
-  assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
-});
+for (const [older, added] of [[3, 1], [4, 7], [17, 2], [50, 51], [263, 72]]) {
+  test(`one pool: ${older} previous bodies + ${added} approvals exclude revoked/expired/missing items`, async t=>{
+    const retained = older - 3;
+    const expected = retained + added;
+    const from=await priorPool(t,older);
+    const f=await nextPool(t,from,added);
+    const [a,b,c]=from.prior.items;
+    await f.bucket.delete(readingKey(a.canonical_url));
+    f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
+    const additions = f.items.map(item => item.canonical_url);
+    assert.equal(additions.length, added);
+    f.items.push({...c,jev_triage_action:"suppress_from_discover"});
+    await f.save();
+    const jobs=await startFree(f);
+    assert.equal(jobs.length,added);
+    for(const job of jobs) await f.execute(job.body);
+    assert.deepEqual(f.tasks.map(v=>v.body.kind),["discover_publish"]);
+    await f.drain();
+    await f.execute(cycle);
+    const pool=await f.read(PUBLISHED_READING_KEY);
+    const receipt=await f.read(base+"complete.json");
+    const urls=new Set(pool.items.map(i=>i.canonical_url));
+    assert.equal(pool.item_count,expected);
+    assert.equal(urls.size,expected);
+    assert.equal(receipt.published.articles,added);
+    assert.equal(receipt.published.retained_articles,retained);
+    assert.equal(receipt.published.pool_articles,expected);
+    assert.ok(additions.every(url => urls.has(url)));
+    assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
+    assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
+    assert.equal(f.calls.length,added);
+    assert.equal(f.posts.length,0);
+    const before=await f.bucket.get(PUBLISHED_READING_KEY);
+    await f.execute(projection);
+    assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
+    f.directory.is_withdrawn=true;
+    await scheduleDailyReading(f.env,clock("06:00"));
+    assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
+  });
+}
 
 test("one pool: 498 of 540 receipts become readable before the pending 42, no provider or false completion",async t=>{
   const f=await setup(t,Array.from({length:540},(_,i)=>"approved-"+i));

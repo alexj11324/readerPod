@@ -726,3 +726,43 @@ it("metadata will not follow a publisher address from HTTPS to HTTP",async t=>{
   assert.equal(job.done,true);
   assert.equal(JSON.parse(bucket.store.get(DISCOVER_CATALOG_R2_KEY).raw).items[0].metadata_enrichment_state,"access_restricted");
 });
+
+it("metadata batches are invariant under item order and never omit a domain or tail", async () => {
+  for (const size of [1, 6, 7, 19, 151, 343, 701]) {
+    for (const sources of [1, 7]) {
+      const urls = Array.from({ length: size }, (_, index) =>
+        "https://publisher-" + index % sources + ".example/articles/" + index);
+      let reference;
+      for (const input of [urls, [...urls].reverse()]) {
+        const queue = makeMemoryQueue();
+        const items = input.map(url => catalogItem(url));
+        const work = await prepareDiscoverMetadataTasks({ IMPORT_QUEUE: queue }, items, "2026-12-10", undefined);
+        await work.send();
+        const messages = queue.messages();
+        assert.equal(work.candidateCount, size);
+        for (const { items } of messages) {
+          assert.ok(items.length >= 1 && items.length <= 6);
+          assert.equal(new Set(items.map(item => new URL(item.canonical_url).host)).size, 1);
+        }
+        const flattened = messages.flatMap(message => message.items);
+        assert.deepEqual(flattened.map(item => item.canonical_url).sort(), [...urls].sort());
+        assert.equal(new Set(flattened.map(item => item.task_key)).size, size);
+        const keys = messages.map(message => message.batch_key);
+        reference ??= keys;
+        assert.deepEqual(keys, reference);
+      }
+    }
+  }
+});
+
+it("metadata retries wait until the recorded instant independent of the feed's usual age", () => {
+  const now = Date.parse("2026-12-10T01:00:00Z");
+  for (const state of ["succeeded", "no_cover", "access_restricted", "failed", "retryable_failed"]) {
+    for (const delta of [-86_400_000, -1, 0, 1, 86_400_000]) {
+      const item = catalogItem("https://publisher.example/articles/state", {
+        metadata_enrichment_state: state, metadata_next_retry_at: new Date(now + delta).toISOString(),
+      });
+      assert.equal(discoverMetadataNeedsEnrichment(item, now), delta <= 0);
+    }
+  }
+});

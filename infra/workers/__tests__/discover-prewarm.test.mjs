@@ -985,3 +985,24 @@ test("iOS static boundary: zero implicit Cloud STT triggers and default-off auto
     "InlineArticleSummaryCard must default to collapsed so opening an article never auto-generates a summary"
   );
 });
+
+test("retired prewarm bursts acknowledge each delivery once, including duplicate URLs", t => {
+  const logs = t.mock.method(console, "info", () => {});
+  t.mock.method(globalThis, "fetch", () => assert.fail("retired work must stay offline"));
+  for (const size of [0, 1, 2, 19, 100]) {
+    const acknowledgements = Array(size).fill(0);
+    const urls = Array.from({ length: size }, (_, i) => "https://news.example/essay/" + ((i * 7) % 11));
+    const messages = urls.map((url, i) => ({
+      body: { kind: "discover_prewarm", url },
+      ack: () => { acknowledgements[i]++; },
+      retry: () => assert.fail("legacy delivery scheduled again"),
+    }));
+    const prior = logs.mock.callCount();
+    const summary = drainLegacyPrewarmMessages(messages);
+    assert.equal(summary.drained, size);
+    assert.equal(summary.reason, DISCOVER_PREWARM_DISABLED_REASON);
+    assert.deepEqual(summary.urls, urls);
+    assert.deepEqual(acknowledgements, Array(size).fill(1));
+    assert.equal(logs.mock.callCount() - prior, Number(size > 0));
+  }
+});
