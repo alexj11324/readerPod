@@ -1,3 +1,4 @@
+import { catalogReceipt } from "./fixtures/catalog-receipt.mjs";
 import { useProductFixture } from "./authenticated-product-fixture.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -320,7 +321,7 @@ for (const crossing of [false,true]) test(
         assert.deepEqual([counts.items_upserted,counts.blocked_items,counts.skipped_items],[data.items.length,0,0]);
         return Response.json(counts);
       }
-      return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
+      return Response.json(catalogReceipt(data));
     }
     assert.equal(u,feed);
     origins++;entered();await waitForOrigin;
@@ -457,7 +458,7 @@ for(const scenario of indexedScenarios) test("manual index preserves exact page 
       djangoWrites.push([data.sync_key, data.items.length]);
       return Response.json(counts);
     }
-    return Response.json({ok:true,items_upserted:data.items.length,blocked_items:0,skipped_items:0});
+    return Response.json(catalogReceipt(data));
   });
   if(scenario==="no-eligible-links"){
     assert.equal(await runManualDiscoverCollection(env,authorized(req)),"advanced");

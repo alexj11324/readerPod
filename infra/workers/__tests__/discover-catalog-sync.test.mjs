@@ -1,3 +1,4 @@
+import { catalogReceipt } from "./fixtures/catalog-receipt.mjs";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
@@ -252,7 +253,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     const message = {
@@ -317,7 +318,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const calls = [];
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const consume = async (body) => {
       const events = [];
@@ -380,7 +381,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     try {
@@ -517,7 +518,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     const message = {
@@ -606,7 +607,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     try {
@@ -678,7 +679,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     const message = {
@@ -717,9 +718,9 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (_url, init) => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const makeMessage = (events) => ({
       body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
@@ -763,9 +764,9 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:2026-12-10") + ".json";
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (_url, init) => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const makeMessage = (events) => ({
       body: { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10" },
@@ -819,9 +820,9 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
 
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (_url, init) => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const makeMessage = (events) => ({
       body: originalBody,
@@ -867,7 +868,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalBody = queue.messages[0].body;
 
     const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+    globalThis.fetch = async (_url, init) => Response.json(catalogReceipt(JSON.parse(init.body)));
     const makeMessage = (events) => ({
       body: originalBody,
       ack() { events.push("ack"); },
@@ -927,7 +928,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     try {
@@ -995,7 +996,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     try {
@@ -1054,7 +1055,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       const payload = JSON.parse(init.body);
       calls.push(payload);
       if (failSecondChunk && payload.items.length === 6) throw new Error("simulated worker timeout");
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     try {
       const firstEvents = [];
@@ -1110,7 +1111,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, init) => {
       calls.push(JSON.parse(init.body));
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     try {
@@ -1139,9 +1140,9 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     await bucket.put("discover/catalog_v1.json", JSON.stringify({ items: [catalogItem] }));
     const originalFetch = globalThis.fetch;
     let fetchCalls = 0;
-    globalThis.fetch = async () => {
+    globalThis.fetch = async (_url, init) => {
       fetchCalls += 1;
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     const message = {
@@ -1173,7 +1174,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
       calls.push({ url, init, body: JSON.parse(init.body) });
-      return new Response(JSON.stringify({ ok: true, skipped_items: 0 }), { status: 200 });
+      return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     const events = [];
     const message = {
@@ -1547,6 +1548,39 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     assert.equal(queue.messages[0].body.captured_items, undefined);
   });
 
+});
+
+it("unconfirmed catalog receipts retain the saved batch and retry it once before acknowledging duplicates", async t => {
+  let fault, requests;
+  t.mock.method(globalThis, "fetch", async (_, init) => {
+    const payload = JSON.parse(init.body);
+    requests.push(payload);
+    return Response.json({ ...catalogReceipt(payload), ...fault });
+  });
+  for (const invalid of [{ ok: false }, { skipped_items: -1 }, { items_upserted: 0 }, { sync_key: "other" }]) {
+    const bucket = makeMemoryR2Bucket();
+    const env = { CONTENT_BUCKET: bucket, WORKER_SHARED_SECRET: "test-only", BACKEND_ORIGIN: "https://backend.example.test" };
+    const body = { kind: "discover_catalog_pg_sync", sync_key: "full:2026-12-10", run_date: "2026-12-10",
+      queued_at: new Date(Date.now() - 1000).toISOString(), items_fingerprint: await catalogItemsFingerprint([catalogItem]) };
+    const key = "discover/pg_sync_outbox/" + encodeURIComponent(body.sync_key) + ".json";
+    await bucket.put(key, JSON.stringify({ ...body, captured_items: [catalogItem] }));
+    const events = [];
+    const send = () => handleDiscoverCatalogPgSyncQueue([{
+      body, ack() { events.push("ack"); }, retry() { events.push("retry"); },
+    }], env, [source]);
+    requests = [];
+    fault = invalid;
+    await send();
+    assert.deepEqual(events, ["retry"], JSON.stringify(invalid));
+    assert.ok(bucket.store.has(key));
+    fault = {};
+    await send();
+    await send();
+    assert.deepEqual(events, ["retry", "ack", "ack"]);
+    assert.equal(bucket.store.has(key), false);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(requests[0], requests[1]);
+  }
 });
 
 it("gives directory and lifecycle reads time for a cold start without widening other reads", async t => {
