@@ -161,4 +161,156 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
         XCTAssertEqual(recalled.count, 1)
         XCTAssertEqual(recalled.first?.highlight.annotationID, "mem-1")
     }
+
+    func testConnectionReasonChipsLocalizationIconsAndFolioPrompts() {
+        let requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
+        let nonEnglishLocales = ["zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
+        let forbiddenTerms = ["Flash", "闪电", "Walk", "Brain"]
+
+        // Verify restrained editorial SF Symbols (never bolt/sparkles)
+        XCTAssertEqual(NotebookRecallConnection.sameAuthor("Paul Graham").systemImageName, "person")
+        XCTAssertEqual(NotebookRecallConnection.sharedConcept("Liquid Glass").systemImageName, "link")
+        XCTAssertEqual(NotebookRecallConnection.sharedTag("swift").systemImageName, "tag")
+        XCTAssertEqual(NotebookRecallConnection.relatedPassage(["quorum"]).systemImageName, "text.quote")
+
+        for locale in requiredLocales {
+            let values = [
+                localized("Same author · \("Paul Graham")", locale: locale),
+                localized("Shared concept · \("Liquid Glass")", locale: locale),
+                localized("Shared topic · \("distributed-systems")", locale: locale),
+                localized("Related passage · \("quorum")", locale: locale),
+                localized("Related passage", locale: locale),
+                localized("Connection: both articles are by \("Paul Graham").", locale: locale),
+                localized("Connection: both discuss \("Liquid Glass").", locale: locale),
+                localized("Connection: both are tagged \("swift").", locale: locale),
+                localized("Connection: related ideas around \("quorum").", locale: locale)
+            ]
+            for val in values {
+                XCTAssertFalse(val.isEmpty, "Empty localization for \(locale)")
+                for forbidden in forbiddenTerms {
+                    XCTAssertFalse(val.localizedCaseInsensitiveContains(forbidden), "Forbidden term \(forbidden) in \(locale): \(val)")
+                }
+            }
+        }
+
+        for locale in nonEnglishLocales {
+            XCTAssertNotEqual(
+                localized("Same author · \("Paul Graham")", locale: locale),
+                "Same author · Paul Graham",
+                "Expected localized Same author chip for \(locale)"
+            )
+            XCTAssertNotEqual(
+                localized("Shared concept · \("Liquid Glass")", locale: locale),
+                "Shared concept · Liquid Glass",
+                "Expected localized Shared concept chip for \(locale)"
+            )
+            XCTAssertNotEqual(
+                localized("Shared topic · \("swift")", locale: locale),
+                "Shared topic · swift",
+                "Expected localized Shared topic chip for \(locale)"
+            )
+        }
+
+        // Verify Compare in Folio prompt carries connection context for Same Author & Shared Concept
+        let authorHighlight = NotebookRecallHighlight(
+            annotationID: "a-1",
+            itemID: "item-a",
+            articleID: "art-a",
+            articleTitle: "Maker's Schedule",
+            sourceDomain: "paulgraham.com",
+            locatorID: "blk_1",
+            quote: "One meeting can split an afternoon.",
+            note: "Guard deep reading mornings.",
+            authorName: "Paul Graham"
+        )
+        let authorMatch = NotebookRecallMatch(
+            highlight: authorHighlight,
+            score: 8.5,
+            matchedTerms: [],
+            isExactPhraseMatch: false,
+            connections: [.sameAuthor("Paul Graham")]
+        )
+        let authorPrompt = ArticleReaderView.buildRelatedNoteComparativePrompt(for: authorMatch)
+        XCTAssertTrue(authorPrompt.contains("Paul Graham"))
+        XCTAssertTrue(authorPrompt.contains("Maker's Schedule"))
+        XCTAssertTrue(authorPrompt.contains("Guard deep reading mornings."))
+
+        let conceptMatch = NotebookRecallMatch(
+            highlight: authorHighlight,
+            score: 9.2,
+            matchedTerms: ["Liquid Glass"],
+            isExactPhraseMatch: false,
+            connections: [.sharedConcept("Liquid Glass")]
+        )
+        let conceptPrompt = ArticleReaderView.buildRelatedNoteComparativePrompt(for: conceptMatch)
+        XCTAssertTrue(conceptPrompt.contains("Liquid Glass"))
+
+        // Verify RelatedNotesSheetView renders cleanly at AX3 Dynamic Type across all 4 connection kinds
+        let allKindMatches: [NotebookRecallMatch] = [
+            NotebookRecallMatch(
+                highlight: authorHighlight,
+                score: 9.5,
+                matchedTerms: [],
+                isExactPhraseMatch: false,
+                connections: [.sameAuthor("Paul Graham")]
+            ),
+            NotebookRecallMatch(
+                highlight: NotebookRecallHighlight(
+                    annotationID: "a-2",
+                    itemID: "item-b",
+                    articleID: "art-b",
+                    articleTitle: "Cloudflare Edge Systems",
+                    sourceDomain: "blog.cloudflare.com",
+                    locatorID: "blk_2",
+                    quote: "Cloudflare Workers eliminates regional cold starts."
+                ),
+                score: 8.4,
+                matchedTerms: ["Cloudflare Workers"],
+                isExactPhraseMatch: false,
+                connections: [.sharedConcept("Cloudflare Workers")]
+            ),
+            NotebookRecallMatch(
+                highlight: NotebookRecallHighlight(
+                    annotationID: "a-3",
+                    itemID: "item-c",
+                    articleID: "art-c",
+                    articleTitle: "Distributed Consensus",
+                    sourceDomain: "raft.github.io",
+                    locatorID: "blk_3",
+                    quote: "Quorum replication ensures safety.",
+                    tags: ["distributed-systems"]
+                ),
+                score: 7.4,
+                matchedTerms: ["distributed-systems"],
+                isExactPhraseMatch: false,
+                connections: [.sharedTag("distributed-systems")]
+            ),
+            NotebookRecallMatch(
+                highlight: NotebookRecallHighlight(
+                    annotationID: "a-4",
+                    itemID: "item-d",
+                    articleID: "art-d",
+                    articleTitle: "Memory Curves",
+                    sourceDomain: "sspai.com",
+                    locatorID: "blk_4",
+                    quote: "间隔重复与主动回忆结合对抗遗忘曲线。"
+                ),
+                score: 11.2,
+                matchedTerms: ["间隔重复", "主动回忆"],
+                isExactPhraseMatch: true,
+                connections: [.relatedPassage(["间隔重复", "主动回忆"])]
+            )
+        ]
+
+        verifyHostedLayout(
+            RelatedNotesSheetView(
+                currentArticleTitle: "Systems & Craft",
+                matches: allKindMatches,
+                canJumpToMatch: { _ in true },
+                onJumpToMatch: { _ in },
+                onCompareInFolio: { _ in }
+            )
+            .environment(\.dynamicTypeSize, .accessibility3)
+        )
+    }
 }
