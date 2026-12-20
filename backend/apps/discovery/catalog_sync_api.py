@@ -18,7 +18,7 @@ from django.db.models.functions import Lower
 from django.http import HttpResponse
 from django.utils import timezone
 from django.utils.text import slugify
-from ninja import Router, Schema, Status
+from ninja import Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
@@ -28,6 +28,12 @@ from apps.discovery.author_arrivals import (
     AuthorFeedDirectory,
     append_author_arrivals,
     author_feed_directory,
+)
+from apps.discovery.directory_authority import (
+    DEFAULT_SOURCES_LIMIT,
+    DEFAULT_WRITERS_LIMIT,
+    DirectoryAuthorityResponseSchema,
+    build_directory_authority,
 )
 from apps.discovery.jev.questions import CONTENT_FORMAT_CRITERIA, TIMELINESS_CRITERIA
 from apps.discovery.metadata_policy import (
@@ -791,6 +797,23 @@ def get_discover_catalog_source_states(request: Any):
             for source in _polling_sources(lifecycle_only=True)
         ],
     )
+
+
+@router.get(
+    "/catalog/directory-authority",
+    auth=worker_secret_auth,
+    response={200: DirectoryAuthorityResponseSchema},
+    operation_id="getDiscoverCatalogDirectoryAuthority",
+)
+def get_discover_catalog_directory_authority(
+    request: Any,
+    response: HttpResponse,
+    limit: int = Query(default=DEFAULT_SOURCES_LIMIT),
+    writers_limit: int = Query(default=DEFAULT_WRITERS_LIMIT),
+):
+    """Expose Zone A non-PII live source and writer authority metrics from PostgreSQL."""
+    response.headers["Cache-Control"] = "private, no-store"
+    return build_directory_authority(limit=limit, writers_limit=writers_limit)
 
 
 @router.get(
