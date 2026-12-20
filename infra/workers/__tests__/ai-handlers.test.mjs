@@ -1220,6 +1220,70 @@ ${normalizeCacheText(sourceText)}`);
     }
   });
 
+  for (const variant of ["later paragraph", "Markdown fragment", "model", "field boundary"]) {
+    it("summary reuse follows the actual article edition and request, varying " + variant, async t => {
+      const bucket = createInMemoryR2Bucket();
+      const tasks = [];
+      const ctx = { waitUntil: p => tasks.push(p) };
+      const outcomes = ["First version", "Other version"];
+      let calls = 0;
+      t.mock.method(globalThis, "fetch", async () => {
+        const label = outcomes[calls++] || "Private response";
+        return makeOpenAICompatibleJsonResponse({
+          bullets: [
+            label + " of the report on ocean temperatures.",
+            "The regional observations are measured every month.",
+            "The account includes monitoring vessel reports.",
+            "The comparison adjusts for the season of observation.",
+          ],
+        });
+      });
+      const ask = async (second, stream, privacy = {}) => {
+        const blocks = ["A", "B", "C"].map(letter => ({
+          locator_id: "p" + letter, plain_text: letter + " region. ".repeat(70),
+        }));
+        blocks.push({ locator_id: "end", plain_text: "The final observation was warm." });
+        let title = "Ocean temperatures";
+        let model = "google-vertex-ai/google/gemini-3.8-flash";
+        if (variant === "field boundary") {
+          title = second ? "Ocean" : "Ocean|north";
+          blocks.splice(0, blocks.length, { locator_id: "p", plain_text: second ? "north|study" : "study" });
+        } else if (second && variant === "later paragraph") {
+          blocks.at(-1).plain_text = "The final observation was cold.";
+        } else if (second && variant === "Markdown fragment") {
+          blocks[0].md_fragment = "**Field correction** " + blocks[0].plain_text;
+        } else if (second && variant === "model") {
+          model = "google-vertex-ai/google/other-summary-model";
+        }
+        const request = new Request("https://api.readerpod.app/v1/co-reader/co-reader/summary", {
+          method: "POST", headers: { "Content-Type": "application/json", Accept: stream ? "text/event-stream" : "application/json" },
+          body: JSON.stringify({ article_title: title, response_language: "en", blocks, ...privacy }),
+        });
+        const response = await handleLiveCoReaderAsk(request, {
+          CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, AI_GATEWAY_MODEL: model,
+        }, true, ctx);
+        assert.equal(response.status, 200);
+        const data = stream ? (await parseSseEvents(response)).find(e => e.type === "done") : await response.json();
+        await Promise.all(tasks.splice(0));
+        return data.answer_markdown;
+      };
+      const original = await ask(false, false);
+      const revised = await ask(true, false);
+      assert.match(original, /First version/);
+      assert.match(revised, /Other version/);
+      assert.equal(await ask(true, true), revised);
+      assert.equal(await ask(false, true), original);
+      assert.equal(calls, 2);
+      for (const privacy of [{ privacy_zone: "zone_b" }, { visibility_zone: "zone_c" }]) {
+        assert.match(await ask(false, false, privacy), /Private response/);
+      }
+      assert.equal(calls, 4);
+      assert.equal(bucket.store.size, 2);
+      assert.equal(await ask(false, false), original);
+      assert.equal(calls, 4);
+    });
+  }
+
   it("handleLiveCoReaderAsk (summary mode) caches in R2 and respects force_refresh", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
