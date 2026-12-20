@@ -636,10 +636,13 @@ export function parseCanonicalFeed(
 }
 
 export function parseCompleteCanonicalFeed(
-  text: string, feedUrl: string, onRawEntryCount?: (count: number) => void, contentType?: string
+  text: string, feedUrl: string, onRawEntryCount?: (count: number) => void, contentType?: string,
+  options?: { preserveDuplicateUrls?: boolean }
 ) {
   const entries: CanonicalFeedEntry[] = [];
-  const document = parseFeedDocument(text, feedUrl, { includeGenerator: true, onRawEntryCount, contentType }, entry => entries.push(entry));
+  const document = parseFeedDocument(text, feedUrl, {
+    includeGenerator: true, onRawEntryCount, contentType, preserveDuplicateUrls: options?.preserveDuplicateUrls,
+  }, entry => entries.push(entry));
   return document ? { ...document, entries } : null;
 }
 
@@ -675,7 +678,7 @@ export function parseAuthorFeed(text: string, feedUrl: string): AuthorFeedDocume
 function parseFeedDocument(
   rawText: string,
   feedUrl: string,
-  options: ParseCanonicalFeedOptions,
+  options: ParseCanonicalFeedOptions & { preserveDuplicateUrls?: boolean },
   project?: (entry: CanonicalFeedEntry) => void,
 ): CanonicalFeedDocument | null {
   if (!rawText || typeof rawText !== "string") return null;
@@ -723,7 +726,9 @@ function parseFeedDocument(
   const distinctAuthorSet = new Set<string>();
   const entries: CanonicalFeedEntry[] = [];
   const emit = project ?? ((entry: CanonicalFeedEntry) => { entries.push(entry); });
-  const seenUrlKeys = new Set<string>();
+  // Author columns must first check each byline. Other consumers still receive
+  // one entry per URL, even during a complete feed capture.
+  const seenUrlKeys = options.preserveDuplicateUrls ? null : new Set<string>();
 
   if (format === "json") {
     const title = stripHtmlToPlainText(extractTextValue(feed.title)) || null;
@@ -772,8 +777,8 @@ function parseFeedDocument(
       if (!url || !itemTitle) continue;
 
       const urlKey = feedEntryIdentity(url);
-      if (seenUrlKeys.has(urlKey)) continue;
-      seenUrlKeys.add(urlKey);
+      if (seenUrlKeys?.has(urlKey)) continue;
+      seenUrlKeys?.add(urlKey);
 
       const contentHtml = typeof item.content_html === "string" && item.content_html.trim() ? item.content_html.trim() : null;
       const contentText =
@@ -922,8 +927,8 @@ function parseFeedDocument(
       if (!entryUrl) continue;
 
       const urlKey = feedEntryIdentity(entryUrl);
-      if (seenUrlKeys.has(urlKey)) continue;
-      seenUrlKeys.add(urlKey);
+      if (seenUrlKeys?.has(urlKey)) continue;
+      seenUrlKeys?.add(urlKey);
 
       const contentHtml = extractTextValue(entry.content);
       const summaryHtml = extractTextValue(entry.summary);
@@ -1088,8 +1093,8 @@ function parseFeedDocument(
     if (!entryUrl) continue;
 
     const urlKey = feedEntryIdentity(entryUrl);
-    if (seenUrlKeys.has(urlKey)) continue;
-    seenUrlKeys.add(urlKey);
+    if (seenUrlKeys?.has(urlKey)) continue;
+    seenUrlKeys?.add(urlKey);
 
     const contentNs = item.content as { encoded?: string } | undefined;
     const rawContentHtml =
