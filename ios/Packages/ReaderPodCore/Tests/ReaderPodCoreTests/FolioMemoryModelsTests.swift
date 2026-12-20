@@ -191,4 +191,157 @@ struct FolioMemoryModelsTests {
         #expect(methods == ["GET", "PUT", "POST"])
         #expect(paths == ["/v1/folio/memory", "/v1/folio/memory", "/v1/folio/memory/distill"])
     }
+
+    @Test func provenanceEntriesRoundTripAndPreservePlainBullets() {
+        // Plain bullet stays untouched
+        let plain = FolioMemoryDocumentCodec.parseEntry(from: "Likes systems architecture")
+        #expect(plain == FolioMemoryEntry(text: "Likes systems architecture"))
+        #expect(!plain.hasProvenance)
+        #expect(FolioMemoryDocumentCodec.formatEntry(plain) == "Likes systems architecture")
+
+        // Cited bullet with ID, title (with brackets), and ISO timestamp normalizes & round-trips cleanly
+        let cited = FolioMemoryEntry(
+            text: "Prefers usage-based pricing over seat tiers",
+            sourceItemID: "item_123",
+            sourceTitle: "Pricing in AI [2026]",
+            recordedAt: "2026-12-19T14:22:00Z"
+        )
+        let formatted = FolioMemoryDocumentCodec.formatEntry(cited)
+        #expect(
+            formatted == "Prefers usage-based pricing over seat tiers · [Pricing in AI (2026)](readerpod://item/item_123) · 2026-12-19"
+        )
+        let reparsed = FolioMemoryDocumentCodec.parseEntry(from: formatted)
+        #expect(reparsed == FolioMemoryEntry(
+            text: "Prefers usage-based pricing over seat tiers",
+            sourceItemID: "item_123",
+            sourceTitle: "Pricing in AI (2026)",
+            recordedAt: "2026-12-19"
+        ))
+        #expect(reparsed.hasProvenance)
+
+        // Title-only CJK entry rejects traversal IDs and invalid calendar dates
+        let cjk = FolioMemoryEntry(
+            text: "偏好按用量计费模型",
+            sourceItemID: "../etc/passwd",
+            sourceTitle: "AI 产品定价策略",
+            recordedAt: "2026-02-31"
+        )
+        let formattedCJK = FolioMemoryDocumentCodec.formatEntry(cjk)
+        #expect(formattedCJK == "偏好按用量计费模型 · [AI 产品定价策略](readerpod://source)")
+        #expect(FolioMemoryDocumentCodec.parseEntry(from: formattedCJK) == FolioMemoryEntry(
+            text: "偏好按用量计费模型",
+            sourceItemID: nil,
+            sourceTitle: "AI 产品定价策略",
+            recordedAt: nil
+        ))
+
+        // Full document round-trip with mixed plain + cited bullets
+        let sections = [
+            FolioMemorySection(heading: "Background", items: ["Likes systems architecture"]),
+            FolioMemorySection(heading: "Current Focus", entries: [reparsed]),
+        ]
+        let md = FolioMemoryDocumentCodec.serialize(sections: sections)
+        let parsedSections = FolioMemoryDocumentCodec.parseSections(from: md)
+        #expect(parsedSections == sections)
+        #expect(parsedSections[1].entries.first?.sourceItemID == "item_123")
+        #expect(parsedSections[1].entries.first?.sourceTitle == "Pricing in AI (2026)")
+        #expect(parsedSections[1].entries.first?.recordedAt == "2026-12-19")
+    }
+
+    @Test func decodesCitedEntriesAndSupersedingDistillProposalsWithBackwardCompat() throws {
+        let citedMemoryJSON = """
+        {
+          "content_markdown": "# Reading Memory\\n\\n## Current Focus\\n- Prefers usage-based pricing · [Pricing in AI](readerpod://item/item_123) · 2026-12-19\\n",
+          "auto_inject_enabled": true,
+          "updated_at": "2026-12-19T19:00:00Z",
+          "sections": [
+            {
+              "heading": "Current Focus",
+              "items": ["Prefers usage-based pricing · [Pricing in AI](readerpod://item/item_123) · 2026-12-19"],
+              "entries": [
+                {
+                  "text": "Prefers usage-based pricing",
+                  "source_item_id": "item_123",
+                  "source_title": "Pricing in AI",
+                  "recorded_at": "2026-12-19"
+                }
+              ]
+            }
+          ],
+          "byte_length": 120,
+          "max_bytes": 16384,
+          "is_starter_template": false
+        }
+        """
+        let doc = try JSONDecoder().decode(FolioMemoryDocumentDTO.self, from: Data(citedMemoryJSON.utf8))
+        #expect(doc.sections.count == 1)
+        #expect(doc.sections[0].entries.first?.text == "Prefers usage-based pricing")
+        #expect(doc.sections[0].entries.first?.sourceItemID == "item_123")
+        #expect(doc.sections[0].entries.first?.sourceTitle == "Pricing in AI")
+        #expect(doc.sections[0].entries.first?.recordedAt == "2026-12-19")
+
+        let distillJSON = """
+        {
+          "proposed_markdown": "# Reading Memory\\n\\n## Current Focus\\n- Prefers usage-based pricing · [Pricing in AI](readerpod://item/item_123) · 2026-12-19\\n",
+          "additions": ["[Current Focus] Prefers usage-based pricing"],
+          "structured_additions": [{ "section": "Current Focus", "entry": "Prefers usage-based pricing" }],
+          "proposals": [
+            {
+              "action": "update",
+              "section": "Current Focus",
+              "text": "Prefers usage-based pricing",
+              "replaces_text": "Prefers seat-based SaaS pricing",
+              "source_item_id": "item_123",
+              "source_title": "Pricing in AI",
+              "recorded_at": "2026-12-19"
+            },
+            {
+              "action": "add",
+              "section": "Interests",
+              "text": "Tracks inference unit economics",
+              "replaces_text": null,
+              "source_item_id": "item_123",
+              "source_title": "Pricing in AI",
+              "recorded_at": "2026-12-19"
+            }
+          ],
+          "unchanged": false
+        }
+        """
+        let distill = try JSONDecoder().decode(FolioMemoryDistillResponseDTO.self, from: Data(distillJSON.utf8))
+        #expect(distill.proposals.count == 2)
+        #expect(distill.proposals[0].action == .update)
+        #expect(distill.proposals[0].replacesText == "Prefers seat-based SaaS pricing")
+        #expect(distill.proposals[0].sourceItemID == "item_123")
+        #expect(distill.proposals[1].action == .add)
+        #expect(distill.effectiveProposals.count == 2)
+
+        // Legacy response without `proposals` still synthesizes effectiveProposals cleanly
+        let legacyJSON = """
+        {
+          "proposed_markdown": "# Reading Memory\\n",
+          "additions": ["[Interests] Edge AI"],
+          "unchanged": false
+        }
+        """
+        let legacy = try JSONDecoder().decode(FolioMemoryDistillResponseDTO.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.proposals.isEmpty)
+        #expect(legacy.effectiveProposals.count == 1)
+        #expect(legacy.effectiveProposals[0].action == .add)
+        #expect(legacy.effectiveProposals[0].section == "Interests")
+        #expect(legacy.effectiveProposals[0].text == "Edge AI")
+
+        // Highlight input encodes item_id & created_at
+        let highlight = FolioMemoryHighlightInput(
+            quote: "Usage pricing wins",
+            note: "Core thesis",
+            articleTitle: "Pricing in AI",
+            itemID: "item_123",
+            createdAt: "2026-12-19"
+        )
+        let encodedData = try JSONEncoder().encode(highlight)
+        let encodedObj = try JSONSerialization.jsonObject(with: encodedData) as? [String: Any]
+        #expect(encodedObj?["item_id"] as? String == "item_123")
+        #expect(encodedObj?["created_at"] as? String == "2026-12-19")
+    }
 }
