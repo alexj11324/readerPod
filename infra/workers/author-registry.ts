@@ -17,9 +17,20 @@ import { authorFetch } from "./author-budget";
 
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
+import {
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+} from "./author-hygiene";
 import { isExcludedAuthorWork, isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import {  sha256Hex } from "./r2-cache";
+
+export {
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+};
 
 export const AUTHOR_REGISTRY_FRESH_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const AUTHOR_AVATAR_MAX_BYTES = 2 * 1024 * 1024; // 2 MB
@@ -701,7 +712,10 @@ function titleFromUrlSlug(url: string): string {
   }
 }
 
-export function normalizeRegistryArticle(article: RegistryAuthorArticle): RegistryAuthorArticle {
+export function normalizeRegistryArticle(
+  article: RegistryAuthorArticle,
+  options?: { authorName?: string | null }
+): RegistryAuthorArticle {
   // A URL is never a title: when upstream extraction fails, derive a readable slug-title
   // rather than persisting the raw URL string as the work's display title.
   if (typeof article.title === "string" && /^https?:\/\//i.test(article.title.trim()) && typeof article.url === "string") {
@@ -728,10 +742,18 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
       : null;
   const cleanSummary =
     typeof article.summary === "string" && article.summary.trim() ? article.summary.trim() : null;
-  const cleanSourceName =
+  const rawSourceName =
     typeof article.source_name === "string" && article.source_name.trim()
       ? article.source_name.trim()
-      : ownDomain;
+      : null;
+  const authorHintForSourceName =
+    options?.authorName ||
+    (typeof article.author_name === "string" && article.author_name.trim() ? article.author_name.trim() : null);
+  const sanitizedSourceName =
+    rawSourceName && authorHintForSourceName
+      ? sanitizeAuthorFeedSourceName(rawSourceName, authorHintForSourceName, ownDomain)
+      : rawSourceName;
+  const cleanSourceName = sanitizedSourceName || ownDomain;
   const cleanEvidenceUrl =
     typeof article.evidence_url === "string" &&
     (article.evidence_url.trim().startsWith("http://") || article.evidence_url.trim().startsWith("https://"))
@@ -871,8 +893,25 @@ export function healAuthorRegistryRecord(
   record: AuthorRegistryRecord
 ): AuthorRegistryHealResult {
   const rawArticles = Array.isArray(record.articles) ? record.articles : [];
+  const rawDisplayName = typeof record.display_name === "string" ? record.display_name : null;
+  const healedDisplayName =
+    rawDisplayName !== null
+      ? sanitizeAuthorDisplayName(rawDisplayName, record.domain) || rawDisplayName.trim()
+      : null;
+  const displayNameHealed =
+    rawDisplayName !== null && healedDisplayName !== null && healedDisplayName !== rawDisplayName;
+  const healedAuthorName = healedDisplayName || record.normalized_name || null;
+  const healedNormalizedName =
+    displayNameHealed && typeof record.normalized_name === "string" && healedDisplayName
+      ? normalizeAuthorKeyName(healedDisplayName)
+      : record.normalized_name;
+  const normalizedNameHealed =
+    typeof record.normalized_name === "string" &&
+    typeof healedNormalizedName === "string" &&
+    healedNormalizedName !== record.normalized_name;
+
   const cleanOptions = {
-    authorName: record.display_name || record.normalized_name || null,
+    authorName: healedAuthorName,
     isPersonalSite: Boolean(record.is_personal_site),
   };
   const expectedXHandle = [record.profile_url, ...(record.same_as || [])]
@@ -885,6 +924,7 @@ export function healAuthorRegistryRecord(
   const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
+  let sourceNameHealed = false;
 
   for (const raw of rawArticles) {
     if (
@@ -904,7 +944,12 @@ export function healAuthorRegistryRecord(
       droppedCount += 1;
       continue;
     }
-    const normalized = normalizeRegistryArticle(raw);
+    const normalized = normalizeRegistryArticle(raw, { authorName: healedAuthorName });
+    const rawSourceTrimmed = typeof raw.source_name === "string" ? raw.source_name.trim() : "";
+    const normSourceTrimmed = typeof normalized.source_name === "string" ? normalized.source_name.trim() : "";
+    if (rawSourceTrimmed && normSourceTrimmed && rawSourceTrimmed !== normSourceTrimmed) {
+      sourceNameHealed = true;
+    }
     const prevKind =
       typeof raw.content_kind === "string" ? raw.content_kind.trim().toLowerCase() : "";
     if (
@@ -943,6 +988,16 @@ export function healAuthorRegistryRecord(
   // keep deleted X posts visible in clients even though the rows are gone.
   const adjustedCount = cappedArticles.length;
 
+  const rawBio = typeof record.bio === "string" ? record.bio : null;
+  const healedBio =
+    rawBio !== null
+      ? sanitizeVerifiedAuthorBio(rawBio, cappedArticles, {
+          authorName: healedAuthorName,
+          domain: record.domain,
+        })
+      : null;
+  const bioHealed = rawBio !== null && healedBio !== rawBio;
+
   // Old records may still contain both a Substack API cursor and guessed
   // archive pages for the same publication (including custom domains).
   const pending = Array.isArray(record.next_archive_urls) ? record.next_archive_urls : [];
@@ -961,6 +1016,10 @@ export function healAuthorRegistryRecord(
   const active = pending.filter(entry =>
     !/^https?:\/\//i.test(entry) || !sources.has(normalizeRegistryDomain(entry)));
   const didHeal =
+    displayNameHealed ||
+    normalizedNameHealed ||
+    bioHealed ||
+    sourceNameHealed ||
     (rssOnly && (record.substack_rss_only !== true || record.bibliography_exhausted === true || record.enrichment_status === "completed")) ||
     active.length !== pending.length ||
     droppedCount > 0 || reclassifiedCount > 0 || adjustedCount !== rawArticleCount;
@@ -968,6 +1027,11 @@ export function healAuthorRegistryRecord(
   return {
     record: {
       ...record,
+      ...(displayNameHealed && healedDisplayName !== null ? { display_name: healedDisplayName } : {}),
+      ...(normalizedNameHealed && typeof healedNormalizedName === "string"
+        ? { normalized_name: healedNormalizedName }
+        : {}),
+      ...(bioHealed ? { bio: healedBio } : {}),
       ...(rssOnly ? { substack_rss_only: true, bibliography_exhausted: false, exhaustion_evidence: undefined,
         ...(record.enrichment_status === "completed" ? { enrichment_status: "partial" as const } : {}) } : {}),
       ...(pending.length ? { next_archive_urls: active } : {}),
@@ -2091,7 +2155,8 @@ async function lookupRegistryRecord(
   }
 
   const cleanDomain = normalizeRegistryDomain(input.domain);
-  const cleanName = (input.authorName || "").trim();
+  const rawName = (input.authorName || "").trim();
+  const cleanName = sanitizeAuthorDisplayName(rawName, cleanDomain) || rawName;
   const cleanHandle = (input.handle || "").trim().replace(/^@+/, "");
 
   // 2. Strict composite key lookup: authors/by-key/<domain>::<normalized_name>.json
@@ -2099,6 +2164,12 @@ async function lookupRegistryRecord(
     const compositeCandidates: string[] = [];
     if (cleanName) {
       compositeCandidates.push(authorRegistryByCompositeKey(cleanDomain, cleanName));
+    }
+    if (rawName && rawName !== cleanName) {
+      const rawKey = authorRegistryByCompositeKey(cleanDomain, rawName);
+      if (!compositeCandidates.includes(rawKey)) {
+        compositeCandidates.push(rawKey);
+      }
     }
     if (cleanHandle) {
       const handleKey = authorRegistryByCompositeKey(cleanDomain, cleanHandle);
@@ -2116,7 +2187,10 @@ async function lookupRegistryRecord(
           continue;
         }
         // Defense-in-depth: never return a conflicting human writer
-        if (cleanName && parsed.display_name && registryNamesConflict(cleanName, parsed.display_name)) {
+        const parsedCleanName = parsed.display_name
+          ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+          : "";
+        if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
           continue;
         }
         const canonical = await readRecordOrAliasById(bucket, parsed.author_id, input.strictRead);
@@ -2169,7 +2243,10 @@ async function lookupRegistryRecord(
         if (!ptr?.author_id) continue;
         const rec = await readIndexedAuthor(bucket, ptr.author_id, canon, input.strictRead);
         if (!rec) continue;
-        if (cleanName && rec.display_name && registryNamesConflict(cleanName, rec.display_name)) {
+        const recCleanName = rec.display_name
+          ? sanitizeAuthorDisplayName(rec.display_name, rec.domain || cleanDomain) || rec.display_name
+          : "";
+        if (cleanName && recCleanName && registryNamesConflict(cleanName, recCleanName)) {
           continue;
         }
         if (strongIdentityConflict(incomingSameAsSet, canonicalSameAsSet(rec.same_as))) {
@@ -2327,6 +2404,20 @@ function mergeAuthorRecordsForReconciliation(
     statusRank(a) >= statusRank(b) ? a : b;
   const revA = typeof winnerRecord.works_reconcile_revision === "number" ? winnerRecord.works_reconcile_revision : 0;
   const revB = typeof loserRecord.works_reconcile_revision === "number" ? loserRecord.works_reconcile_revision : 0;
+  const winnerCleanName = sanitizeAuthorDisplayName(winnerRecord.display_name, winnerRecord.domain);
+  const loserCleanName = sanitizeAuthorDisplayName(loserRecord.display_name, loserRecord.domain);
+  const mergedDisplayName = winnerCleanName || loserCleanName || winnerRecord.display_name || loserRecord.display_name;
+  const mergedNormalizedName = mergedDisplayName
+    ? normalizeAuthorKeyName(mergedDisplayName)
+    : winnerRecord.normalized_name || loserRecord.normalized_name;
+  const loserVerifiedBio = sanitizeVerifiedAuthorBio(loserRecord.bio, slicedArticles, {
+    authorName: mergedDisplayName,
+    domain: winnerRecord.domain,
+  });
+  const winnerVerifiedBio = sanitizeVerifiedAuthorBio(winnerRecord.bio, slicedArticles, {
+    authorName: mergedDisplayName,
+    domain: winnerRecord.domain,
+  });
   const mergedRecord: AuthorRegistryRecord = {
     ...winnerRecord,
     ...loserRecord,
@@ -2345,8 +2436,8 @@ function mergeAuthorRecordsForReconciliation(
     rsshub_route: pickRicher(loserRecord.rsshub_route, winnerRecord.rsshub_route),
     enrichment_layer: (winnerRecord.enrichment_layer || loserRecord.enrichment_layer) as typeof loserRecord.enrichment_layer,
     domain: winnerRecord.domain,
-    normalized_name: winnerRecord.normalized_name || loserRecord.normalized_name,
-    display_name: winnerRecord.display_name || loserRecord.display_name,
+    normalized_name: mergedNormalizedName,
+    display_name: mergedDisplayName,
     articles: slicedArticles,
     article_count: slicedArticles.length,
     same_as: mergedSameAs,
@@ -2410,7 +2501,7 @@ function mergeAuthorRecordsForReconciliation(
       }
       return merged.slice(0, 64);
     })(),
-    bio: pickRicher(loserRecord.bio, winnerRecord.bio),
+    bio: pickRicher(loserVerifiedBio, winnerVerifiedBio),
     avatar_source_url: pickRicher(loserRecord.avatar_source_url, winnerRecord.avatar_source_url),
     avatar_r2_key: pickRicher(loserRecord.avatar_r2_key, winnerRecord.avatar_r2_key),
     feed_url: pickRicher(loserRecord.feed_url, winnerRecord.feed_url),
@@ -2658,8 +2749,8 @@ export async function saveAuthorRegistryRecord(
   const publisherKeys: Array<{ domain: string; authorName: string }> = [];
   const incomingWinnerIds = new Set<string>();
   try {
-    const edgeDomain = normalizeRegistryDomain(record.domain || "");
-    const edgeSlug = normalizeAuthorKeySlug(record.display_name || record.normalized_name || "");
+    const edgeDomain = normalizeRegistryDomain(normalizedRecord.domain || "");
+    const edgeSlug = normalizeAuthorKeySlug(normalizedRecord.display_name || normalizedRecord.normalized_name || "");
     if (edgeDomain && edgeSlug) {
       const edgeKey = `authors/by-publisher-edge/${edgeDomain}/${edgeSlug}.json`;
       const edgeWinnerId = await resolvePublisherEdgeWinnerId(bucket, edgeKey, normalizedRecord, {
@@ -2741,7 +2832,7 @@ export async function saveAuthorRegistryRecord(
     // id and converges on the next verified save.
   }
 
-  const finalRecord = reconciledRecord;
+  const { record: finalRecord } = healAuthorRegistryRecord(reconciledRecord);
   finalRecord.works_snapshot_hash = await computeWorksSnapshotHash(finalRecord.articles);
 
   let reconcileRevision = typeof finalRecord.works_reconcile_revision === "number" ? finalRecord.works_reconcile_revision : 0;
@@ -2788,9 +2879,10 @@ export async function saveAuthorRegistryRecord(
   // 3. Extra composite keys (e.g. caller requested domain/name alias or X handle)
   for (const extra of [...(options.extraCompositeKeys || []), ...publisherKeys]) {
     const extraDomain = normalizeRegistryDomain(extra.domain);
-    const extraSlug = normalizeAuthorKeySlug(extra.authorName);
+    const cleanExtraAuthor = sanitizeAuthorDisplayName(extra.authorName, extraDomain) || extra.authorName;
+    const extraSlug = normalizeAuthorKeySlug(cleanExtraAuthor);
     if (!extraDomain || !extraSlug) continue;
-    const extraKey = authorRegistryByCompositeKey(extraDomain, extra.authorName);
+    const extraKey = authorRegistryByCompositeKey(extraDomain, cleanExtraAuthor);
     if (writtenCompositeKeys.has(extraKey)) continue;
     writtenCompositeKeys.add(extraKey);
     writes.push(bucket.put(extraKey, serialized, jsonMeta));
