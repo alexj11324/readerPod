@@ -17,7 +17,7 @@ struct AuthorEssayRowView: View {
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text(row.essay.title)
-                        .font(.headline.weight(.bold))
+                        .font(.headline.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .fixedSize(horizontal: false, vertical: true)
 
@@ -25,6 +25,7 @@ struct AuthorEssayRowView: View {
                         Text(row.essay.summary)
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .lineSpacing(2)
                             .lineLimit(2)
                     }
                 }
@@ -48,6 +49,7 @@ struct AuthorEssayRowView: View {
                     : String(localized: "Save \(row.essay.title) to Queue")
             )
         }
+        .padding(.vertical, DesignTokens.Spacing.md)
         .contextMenu {
             Button(action: onToggleSaved) {
                 Label(isSaved ? "Remove from Queue" : "Save to Queue", systemImage: isSaved ? "bookmark.slash" : "bookmark")

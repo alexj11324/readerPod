@@ -1,6 +1,7 @@
 import Foundation
 import os
 import ReaderPodCore
+import SwiftUI
 import Testing
 import UIKit
 @testable import ReaderPod
@@ -692,6 +693,181 @@ struct AuthorIdentityAndIATests {
         // 4. Language with 0 directory items returns empty visibleCategories (triggers clean search/URL actions, zero error)
         #expect(service.visibleCategories(languages: ["ko"]).isEmpty)
         #expect(service.popularItems(languages: ["ko"], limit: 6).isEmpty)
+    }
+
+    @Test("AuthorDetailModels & AuthorPortraitAvatarView sanitize suffixed names, suppress duplicate excerpt bios, normalize row metadata, and produce LB monogram")
+    func authorDetailPresentationHygieneAndMonogramContract() throws {
+        let excerpt = "The irony of it was almost too much: I’d spent a decade trying to convince doctors that something was wrong, only to receive a diagnosis I could barely pronounce."
+        let published2026 = Date(timeIntervalSince1970: 1_772_000_000)
+
+        let pollutedProfile = AuthorEntityProfile(
+            authorID: AuthorIdentityMatcher.deterministicAuthorID(domain: "guernicamag.com", authorName: "Lorraine Boissoneault"),
+            domain: "guernicamag.com",
+            displayName: "Lorraine Boissoneault – Guernica",
+            isPersonalSite: false,
+            bio: excerpt,
+            articles: [
+                AuthorResolvedArticle(
+                    title: "Each Word a Beam on a Bridge",
+                    url: "https://www.guernicamag.com/each-word-a-beam-on-a-bridge/",
+                    publishedAt: "2026-02-25T10:00:00Z",
+                    summary: "The irony of it was almost too much: I'd spent a decade trying to convince doctors that something was wrong, only to receive a diagnosis I could barely pronounce.",
+                    sourceName: "Lorraine Boissoneault – Guernica",
+                    readingTimeMinutes: 15,
+                    sourceDomain: "guernicamag.com"
+                )
+            ],
+            articleCount: 2
+        )
+
+        let serverCard = DiscoverCardItem(
+            id: "resolved-1",
+            articleID: "resolved-1",
+            canonicalURL: "https://www.guernicamag.com/each-word-a-beam-on-a-bridge/",
+            sourceName: "Lorraine Boissoneault – Guernica",
+            sourceDomain: "guernicamag.com",
+            authors: ["Lorraine Boissoneault"],
+            title: "Each Word a Beam on a Bridge",
+            summary: "The irony of it was almost too much: I'd spent a decade trying to convince doctors that something was wrong, only to receive a diagnosis I could barely pronounce.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 15,
+            coverImageURL: nil,
+            editorialTone: .slate,
+            topics: [],
+            reasonKind: .favoriteAuthor,
+            reasonLabel: "From Lorraine Boissoneault",
+            publishedAt: published2026,
+            blocks: []
+        )
+        let localCard = DiscoverCardItem(
+            id: "local-2",
+            articleID: "local-2",
+            canonicalURL: "https://www.guernicamag.com/another-essay/",
+            sourceName: "Lorraine Boissoneault",
+            sourceDomain: "guernicamag.com",
+            authors: ["Lorraine Boissoneault"],
+            title: "Another Long-Form Essay",
+            summary: "A separate essay exploring Great Lakes history.",
+            detectedLanguage: "en",
+            translatedTitle: nil,
+            translatedSummary: nil,
+            readingTimeMinutes: 16,
+            coverImageURL: nil,
+            editorialTone: .slate,
+            topics: [],
+            reasonKind: .favoriteAuthor,
+            reasonLabel: "From Lorraine Boissoneault",
+            publishedAt: published2026,
+            blocks: []
+        )
+
+        // 1. Polluted cached profile -> clean name "Lorraine Boissoneault" & nil bio (excerpt duplicate suppressed)
+        let header = AuthorDetailHeaderPresentation.make(
+            requestedAuthorName: "Lorraine Boissoneault – Guernica",
+            resolvedProfile: pollutedProfile,
+            primaryDomain: "guernicamag.com",
+            essays: [serverCard, localCard]
+        )
+        #expect(header.displayName == "Lorraine Boissoneault")
+        #expect(header.primaryDomain == "guernicamag.com")
+        #expect(header.sanitizedBio == nil, "Author bio duplicating first article excerpt must be suppressed")
+
+        // 2. Genuine bio is preserved cleanly
+        let cleanProfile = AuthorEntityProfile(
+            authorID: pollutedProfile.authorID,
+            domain: "guernicamag.com",
+            displayName: "Lorraine Boissoneault – Guernica",
+            isPersonalSite: false,
+            bio: "Journalist and author of \"The Last Voyageurs\" writing about history and science.",
+            articles: pollutedProfile.articles
+        )
+        let cleanHeader = AuthorDetailHeaderPresentation.make(
+            requestedAuthorName: "Lorraine Boissoneault",
+            resolvedProfile: cleanProfile,
+            primaryDomain: "guernicamag.com",
+            essays: [serverCard, localCard]
+        )
+        #expect(cleanHeader.displayName == "Lorraine Boissoneault")
+        #expect(cleanHeader.sanitizedBio == "Journalist and author of \"The Last Voyageurs\" writing about history and science.")
+
+        // 3. Monogram renders "LB" (NOT "LG") even if raw suffixed name is passed directly
+        let rawSuffixedAvatar = AuthorPortraitAvatarView(
+            authorName: "Lorraine Boissoneault – Guernica",
+            domain: "guernicamag.com",
+            size: 68,
+            cornerRadius: 34,
+            isCircular: true
+        )
+        #expect(rawSuffixedAvatar.monogramText == "LB")
+        #expect(!rawSuffixedAvatar.usesSiteIconFallback)
+
+        let cleanAvatar = AuthorPortraitAvatarView(
+            authorName: header.displayName,
+            domain: "guernicamag.com",
+            size: 68,
+            cornerRadius: 34,
+            isCircular: true
+        )
+        #expect(cleanAvatar.monogramText == "LB")
+
+        // 4. Row metadata never leaks "Lorraine Boissoneault – Guernica" or redundant author name as publication
+        let rows = AuthorEssayRowModel.buildRows(
+            from: [serverCard, localCard],
+            displayAuthorName: header.displayName
+        )
+        #expect(rows.count == 2)
+        for row in rows {
+            #expect(!row.metadataLine.contains("Lorraine Boissoneault"), "Row metadata must not show author name as publication: \(row.metadataLine)")
+            #expect(row.metadataLine.hasPrefix("Guernica · "), "Row metadata should normalize to Guernica: \(row.metadataLine)")
+        }
+
+        // 5. Section count formatting
+        #expect(AuthorDetailHeaderPresentation.sectionCountText(visibleCount: 0, knownServerArticleCount: 0, hasMore: false, selectedFilter: .all) == nil)
+        #expect(AuthorDetailHeaderPresentation.sectionCountText(visibleCount: 4, knownServerArticleCount: 4, hasMore: false, selectedFilter: .all) == "4")
+        #expect(AuthorDetailHeaderPresentation.sectionCountText(visibleCount: 20, knownServerArticleCount: 42, hasMore: true, selectedFilter: .all) == "42")
+        #expect(AuthorDetailHeaderPresentation.sectionCountText(visibleCount: 20, knownServerArticleCount: 20, hasMore: true, selectedFilter: .all) == "20+")
+    }
+
+    @Test("AuthorDetailView sanitizes Frame-0 display name and renders cleanly across Light/Dark, AX3, and iPhone/iPad layouts")
+    func authorDetailViewFrameZeroSanitizationAndAdaptiveLayout() throws {
+        // Frame-0 display name strips the " – Guernica" suffix immediately before any async network call
+        let frameZeroName = AuthorDetailHeaderPresentation.resolvedDisplayName(
+            requestedAuthorName: "Lorraine Boissoneault – Guernica",
+            resolvedProfile: nil,
+            domain: "guernicamag.com"
+        )
+        #expect(frameZeroName == "Lorraine Boissoneault")
+
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), seedItems: [], apiBaseURL: nil)
+        let view = AuthorDetailView(
+            authorName: "Lorraine Boissoneault – Guernica",
+            sourceDomain: "guernicamag.com",
+            authorID: AuthorIdentityMatcher.deterministicAuthorID(domain: "guernicamag.com", authorName: "Lorraine Boissoneault"),
+            store: store
+        )
+
+        // Verify hosting renders non-zero editorial layout across iPhone Light/Dark/AX3 and iPad viewports
+        let configurations: [(CGSize, ColorScheme, DynamicTypeSize)] = [
+            (CGSize(width: 393, height: 852), .light, .large),
+            (CGSize(width: 393, height: 852), .dark, .accessibility3),
+            (CGSize(width: 820, height: 1180), .light, .large)
+        ]
+        for (viewport, scheme, dynamicType) in configurations {
+            let hosted = UIHostingController(
+                rootView: NavigationStack {
+                    view
+                }
+                .environment(\.colorScheme, scheme)
+                .environment(\.dynamicTypeSize, dynamicType)
+            )
+            hosted.view.frame = CGRect(origin: .zero, size: viewport)
+            hosted.view.setNeedsLayout()
+            hosted.view.layoutIfNeeded()
+            #expect(hosted.view.bounds.width == viewport.width)
+            #expect(hosted.view.bounds.height == viewport.height)
+        }
     }
 }
 

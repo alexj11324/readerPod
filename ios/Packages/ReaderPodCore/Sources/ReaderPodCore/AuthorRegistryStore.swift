@@ -666,7 +666,13 @@ public final class AuthorRegistryCacheStore: Sendable {
         // 1. Primary lookup by canonical author_id
         if let rawID = authorID, let idKey = Self.authorIDCacheKey(rawID),
            let byID = entries[idKey]?.profile {
-            if Self.isNameCompatibleWithRequested(requestedRaw: trimmedAuthor, requestedNormalized: normAuthor, candidateDisplayName: byID.displayName) {
+            let domainForCompatibility = !cleanDomain.isEmpty ? cleanDomain : byID.domain
+            if Self.isNameCompatibleWithRequested(
+                requestedRaw: trimmedAuthor,
+                requestedNormalized: normAuthor,
+                candidateDisplayName: byID.displayName,
+                domain: domainForCompatibility
+            ) {
                 return byID
             }
         }
@@ -764,7 +770,8 @@ public final class AuthorRegistryCacheStore: Sendable {
             guard Self.isNameCompatibleWithRequested(
                 requestedRaw: trimmedAuthor,
                 requestedNormalized: normAuthor,
-                candidateDisplayName: personalProfile.displayName
+                candidateDisplayName: personalProfile.displayName,
+                domain: effectiveDomain
             ) else {
                 return nil
             }
@@ -1608,32 +1615,50 @@ public final class AuthorRegistryCacheStore: Sendable {
 
     /// Returns `true` when `candidate` is compatible with `requested` (empty/domain request, exact
     /// normalized match, or shared first-initial + surname like `"O. Bullough"` vs `"Oliver Bullough"`).
+    /// Sanitizes trailing editorial title suffixes (` – <Site>`, ` | Archives`) when comparing so
+    /// cached suffixed display names and clean canonical names remain mutually compatible.
     /// Fails closed (`false`) on distinct human names (e.g. `"Oliver Bullough"` vs `"Hannah Wohl"`).
-    public static func isAuthorNameCompatible(requested: String, candidate: String) -> Bool {
+    public static func isAuthorNameCompatible(
+        requested: String,
+        candidate: String,
+        domain: String? = nil
+    ) -> Bool {
         let trimmedRequested = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-        let requestedNormalized = AuthorIdentityMatcher.normalizedAuthorName(trimmedRequested)
+        let sanitizedRequested = AuthorIdentityMatcher.sanitizedDisplayName(trimmedRequested, domain: domain)
+        let effectiveRequested = sanitizedRequested.isEmpty ? trimmedRequested : sanitizedRequested
+        let requestedNormalized = AuthorIdentityMatcher.normalizedAuthorName(effectiveRequested)
         return isNameCompatibleWithRequested(
-            requestedRaw: trimmedRequested,
+            requestedRaw: effectiveRequested,
             requestedNormalized: requestedNormalized,
-            candidateDisplayName: candidate
+            candidateDisplayName: candidate,
+            domain: domain
         )
     }
 
     private static func isNameCompatibleWithRequested(
         requestedRaw: String,
         requestedNormalized: String,
-        candidateDisplayName: String
+        candidateDisplayName: String,
+        domain: String? = nil
     ) -> Bool {
-        guard !requestedNormalized.isEmpty else { return true }
-        if requestedRaw.contains(".") && !requestedRaw.contains(" ") {
+        let sanitizedReqRaw = AuthorIdentityMatcher.sanitizedDisplayName(requestedRaw, domain: domain)
+        let effectiveReqRaw = sanitizedReqRaw.isEmpty ? requestedRaw : sanitizedReqRaw
+        let effectiveReqNormalized = sanitizedReqRaw.isEmpty
+            ? requestedNormalized
+            : AuthorIdentityMatcher.normalizedAuthorName(sanitizedReqRaw)
+
+        guard !effectiveReqNormalized.isEmpty else { return true }
+        if effectiveReqRaw.contains(".") && !effectiveReqRaw.contains(" ") {
             return true
         }
-        let candidateNormalized = AuthorIdentityMatcher.normalizedAuthorName(candidateDisplayName)
+        let sanitizedCandidate = AuthorIdentityMatcher.sanitizedDisplayName(candidateDisplayName, domain: domain)
+        let effectiveCandidate = sanitizedCandidate.isEmpty ? candidateDisplayName : sanitizedCandidate
+        let candidateNormalized = AuthorIdentityMatcher.normalizedAuthorName(effectiveCandidate)
         guard !candidateNormalized.isEmpty else { return true }
-        if requestedNormalized == candidateNormalized {
+        if effectiveReqNormalized == candidateNormalized {
             return true
         }
-        let reqTokens = requestedNormalized.split(separator: " ").map(String.init)
+        let reqTokens = effectiveReqNormalized.split(separator: " ").map(String.init)
         let candTokens = candidateNormalized.split(separator: " ").map(String.init)
         if reqTokens.count >= 2, candTokens.count >= 2,
            let reqFirst = reqTokens.first?.first,
