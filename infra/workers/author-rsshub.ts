@@ -28,6 +28,11 @@ import { parseHTML } from "linkedom/worker";
 import { parseCompleteCanonicalFeed } from "./feed-parser";
 import { substackChannel } from "./rss-only";
 import { canonicalizeArticleUrlForDedup, MAX_PERSISTED_AUTHOR_ARTICLES } from "./author-registry";
+import {
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+} from "./author-hygiene";
 import { isCleanAuthorWorkItem } from "./author-firecrawl";
 import { validateSafePublicHttpUrl } from "./url-safety";
 import { isOriginThrottleOpen, noteOriginHttpResult, withOriginConcurrency } from "./origin-throttle";
@@ -903,12 +908,25 @@ export function parseFeedDocument(
       const mime = (enclosure.type || "").toLowerCase();
       return mime.startsWith("video/") || /\.(?:mp4|m4v|mov|webm)(?:[?#]|$)/i.test(enclosure.url);
     });
+    const feedHost = (() => {
+      try {
+        return new URL(feedUrl).hostname.toLowerCase().replace(/^www\./, "");
+      } catch {
+        return "";
+      }
+    })();
+    const rawEntrySourceName = entry.source_name || canonical.title;
+    const sourceAuthorHint = targetName || entry.primary_author || canonical.author_name || null;
+    const cleanedSourceName =
+      rawEntrySourceName && sourceAuthorHint
+        ? sanitizeAuthorFeedSourceName(rawEntrySourceName, sourceAuthorHint, feedHost)
+        : rawEntrySourceName;
     const candidate: Layer1Article = {
       title: entry.title,
       url: entry.url,
       published_at: entry.published_at,
       summary: cleanExcerpt(entry.summary_text || entry.content_text || entry.summary_html || entry.content_html),
-      source_name: entry.source_name || canonical.title,
+      source_name: cleanedSourceName || rawEntrySourceName,
       cover_image_url: filterAvatar(entry.cover_image_url),
       author_name: entry.primary_author || (entry.has_explicit_authorship ? null : canonical.author_name),
       content_kind: audioUrl ? "podcast" : hasVideoAttachment ? "video" : undefined,
@@ -923,13 +941,29 @@ export function parseFeedDocument(
     append(candidate);
   }
 
+  const feedDomain = (() => {
+    try {
+      return new URL(feedUrl).hostname.toLowerCase().replace(/^www\./, "");
+    } catch {
+      return "";
+    }
+  })();
+  const cleanChannelAuthorName = canonical.author_name
+    ? sanitizeAuthorDisplayName(canonical.author_name, feedDomain) || canonical.author_name
+    : null;
+  const rawChannelBio = cleanExcerpt(canonical.description, 450);
+  const verifiedChannelBio = sanitizeVerifiedAuthorBio(rawChannelBio, articles, {
+    authorName: targetName || cleanChannelAuthorName,
+    domain: feedDomain,
+  });
+
   return {
     format: canonical.format === "json" ? "json_feed" : canonical.format === "atom" ? "atom" : "rss",
     feedUrl,
     title: canonical.title,
-    bio: cleanExcerpt(canonical.description, 450),
+    bio: verifiedChannelBio,
     avatarUrl: filterAvatar(canonical.avatar_url),
-    authorName: canonical.author_name,
+    authorName: cleanChannelAuthorName,
     channelIdentityNames,
     articles,
     distinctAuthors: canonical.distinct_authors,

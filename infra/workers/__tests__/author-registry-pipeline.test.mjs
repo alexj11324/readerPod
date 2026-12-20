@@ -42,6 +42,9 @@ import {
   lookupAuthorRegistry,
   mirrorAuthorAvatarToR2,
   normalizeRegistryArticle,
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
   saveAuthorRegistryRecord,
 } from "../author-registry.ts";
 import { countEditorialBibliographyWorks, createArticleAppender, handleAuthorArticlesPage, handleAuthorById, handleAuthorEnrichQueue, handleAuthorResolve, shouldRevalidateIncompleteAuthorRecord } from "../authors.ts";
@@ -5687,4 +5690,248 @@ test("authoritative structured podcast beats generic shallow article in merge (n
     assert.equal(row.content_kind, "podcast");
     assert.equal(row.kind_authoritative, true);
   }
+});
+
+describe("Signal-Driven Author Display Name, Source Name & Bio Hygiene (Self-Healing Read + Write)", () => {
+  const LIVE_POLLUTED_QUOTE_BIO =
+    "\"The irony of it was almost too much: I’d spent a decade trying to convince doctors my healthy-looking body was suffering from a series of chronic conditions. Now people believed the worst at my first words.\"";
+
+  it("self-heals exact live R2 regression fixtures on read & write (both canonical and polluted duplicate keys)", async () => {
+    const bucket = createMemoryR2();
+    const env = { CONTENT_BUCKET: bucket };
+    const pollutedId = await computeCompositeAuthorId("guernicamag.com", "Lorraine Boissoneault – Guernica", false);
+    const canonicalId = await computeCompositeAuthorId("guernicamag.com", "Lorraine Boissoneault", false);
+    const nowIso = new Date().toISOString();
+
+    const pollutedRecord = {
+      schema_version: 2,
+      author_id: pollutedId,
+      domain: "guernicamag.com",
+      display_name: "Lorraine Boissoneault – Guernica",
+      normalized_name: "lorraine boissoneault guernica",
+      is_personal_site: false,
+      avatar_source_url: null,
+      avatar_r2_key: null,
+      avatar_source: "none",
+      avatar_license: null,
+      avatar_attribution: null,
+      feed_url: "https://www.guernicamag.com/author/lorraine-boissoneault/feed/",
+      profile_url: "https://www.guernicamag.com/author/lorraine-boissoneault/",
+      rsshub_route: null,
+      bio: LIVE_POLLUTED_QUOTE_BIO,
+      same_as: ["https://www.guernicamag.com/author/lorraine-boissoneault/"],
+      articles: [
+        {
+          title: "Waiting for a Diagnosis",
+          url: "https://www.guernicamag.com/waiting-for-a-diagnosis/",
+          published_at: "2024-05-01T12:00:00Z",
+          summary: LIVE_POLLUTED_QUOTE_BIO,
+          source_domain: "guernicamag.com",
+          source_name: "Lorraine Boissoneault – Guernica",
+          content_kind: "article",
+          audio_url: null,
+        },
+      ],
+      article_count: 1,
+      source: "native_rss_feed",
+      enrichment_layer: "native_rss",
+      enrichment_status: "partial",
+      identity_conflict: false,
+      cached_at: nowIso,
+      updated_at: nowIso,
+    };
+
+    // 1. Direct healAuthorRegistryRecord must self-heal and be strictly idempotent
+    const healed = healAuthorRegistryRecord(pollutedRecord);
+    assert.equal(healed.didHeal, true);
+    assert.equal(healed.record.display_name, "Lorraine Boissoneault");
+    assert.equal(healed.record.normalized_name, "lorraine boissoneault");
+    assert.equal(healed.record.bio, null);
+    assert.equal(healed.record.articles[0].source_name, "Guernica");
+    assert.equal(healAuthorRegistryRecord(healed.record).didHeal, false);
+    assert.deepEqual(healAuthorRegistryRecord(healed.record).record, healed.record);
+
+    // 2. Seed polluted legacy R2 objects directly (simulating pre-fix production R2)
+    const canonicalPollutedBioRecord = {
+      ...pollutedRecord,
+      author_id: canonicalId,
+      display_name: "Lorraine Boissoneault",
+      normalized_name: "lorraine boissoneault",
+    };
+    await bucket.put(authorRegistryByIdKey(canonicalId), JSON.stringify(canonicalPollutedBioRecord));
+    await bucket.put(
+      authorRegistryByCompositeKey("guernicamag.com", "Lorraine Boissoneault"),
+      JSON.stringify(canonicalPollutedBioRecord)
+    );
+    await bucket.put(authorRegistryByIdKey(pollutedId), JSON.stringify(pollutedRecord));
+    await bucket.put(
+      authorRegistryByCompositeKey("guernicamag.com", "Lorraine Boissoneault – Guernica"),
+      JSON.stringify(pollutedRecord)
+    );
+
+    // 3. First GET /v1/authors/resolve on canonical key immediately serves healed bio & source_name
+    const resolveCanonical = await handleAuthorResolve(
+      new Request("https://api.readerpod.app/v1/authors/resolve?domain=guernicamag.com&author=Lorraine+Boissoneault"),
+      undefined,
+      env
+    );
+    assert.equal(resolveCanonical.status, 200);
+    const canonicalPayload = await resolveCanonical.json();
+    assert.equal(canonicalPayload.display_name, "Lorraine Boissoneault");
+    assert.equal(canonicalPayload.bio, null);
+    assert.equal(canonicalPayload.articles[0].source_name, "Guernica");
+
+    // 4. First GET /v1/authors/:id on the polluted duplicate record immediately serves healed display_name & bio
+    const byIdResp = await handleAuthorById(
+      new Request(`https://api.readerpod.app/v1/authors/${pollutedId}`),
+      pollutedId,
+      undefined,
+      env
+    );
+    assert.equal(byIdResp.status, 200);
+    const byIdPayload = await byIdResp.json();
+    assert.equal(byIdPayload.display_name, "Lorraine Boissoneault");
+    assert.equal(byIdPayload.bio, null);
+    assert.equal(byIdPayload.articles[0].source_name, "Guernica");
+
+    // 5. Write path (`saveAuthorRegistryRecord`) cleans polluted inputs and never mints duplicate polluted composite keys
+    const freshBucket = createMemoryR2();
+    const saved = await saveAuthorRegistryRecord({ CONTENT_BUCKET: freshBucket }, pollutedRecord, {
+      extraCompositeKeys: [{ domain: "guernicamag.com", authorName: "Lorraine Boissoneault – Guernica" }],
+    });
+    assert.equal(saved.display_name, "Lorraine Boissoneault");
+    assert.equal(saved.normalized_name, "lorraine boissoneault");
+    assert.equal(saved.bio, null);
+    assert.equal(saved.articles[0].source_name, "Guernica");
+    assert.equal(
+      freshBucket.store.has(authorRegistryByCompositeKey("guernicamag.com", "Lorraine Boissoneault")),
+      true
+    );
+    assert.equal(
+      freshBucket.store.has(authorRegistryByCompositeKey("guernicamag.com", "Lorraine Boissoneault – Guernica")),
+      false
+    );
+  });
+
+  it("handles diverse generic CMS title patterns and author-feed source_name suffixes without hardcoded lists", () => {
+    assert.equal(sanitizeAuthorDisplayName("Jane Doe | Example Mag", "examplemag.com"), "Jane Doe");
+    assert.equal(sanitizeAuthorDisplayName("Jane Doe | Example Mag", "example.com"), "Jane Doe");
+    assert.equal(sanitizeAuthorDisplayName("John Smith — The Daily Example", "dailyexample.org"), "John Smith");
+    assert.equal(sanitizeAuthorDisplayName("John Smith — The Daily Example", "example.org"), "John Smith");
+    assert.equal(
+      sanitizeAuthorDisplayName("John Smith — The Daily Example", "unrelated.example", "The Daily Example"),
+      "John Smith"
+    );
+    assert.equal(sanitizeAuthorDisplayName("Author Name - Archives", "anydomain.example"), "Author Name");
+    assert.equal(sanitizeAuthorDisplayName("Author Name – Author Archive | Example Mag", "examplemag.com"), "Author Name");
+    assert.equal(sanitizeAuthorDisplayName("Author Name :: Contributors :: Example Daily", "example-daily.org"), "Author Name");
+    assert.equal(sanitizeAuthorDisplayName("Author Name • Posts", "anydomain.example"), "Author Name");
+    assert.equal(sanitizeAuthorDisplayName("Author Name · Writers", "anydomain.example"), "Author Name");
+    assert.equal(sanitizeAuthorDisplayName("Author Name, Author at Example Review", "examplereview.org"), "Author Name");
+
+    // Author-feed source_name cleaning preserves publication name cleanly
+    assert.equal(
+      sanitizeAuthorFeedSourceName("Lorraine Boissoneault – Guernica", "Lorraine Boissoneault", "guernicamag.com"),
+      "Guernica"
+    );
+    assert.equal(
+      sanitizeAuthorFeedSourceName("Jane Doe | Example Mag", "Jane Doe", "examplemag.com"),
+      "Example Mag"
+    );
+    assert.equal(
+      sanitizeAuthorFeedSourceName("Example Mag — Jane Doe", "Jane Doe", "examplemag.com"),
+      "Example Mag"
+    );
+    assert.equal(
+      sanitizeAuthorFeedSourceName("Jane Doe – Archives", "Jane Doe", "examplemag.com"),
+      null
+    );
+  });
+
+  it("preserves hyphenated surnames and genuine author bios with zero false positives", () => {
+    // Hyphenated personal names MUST NEVER be split
+    assert.equal(sanitizeAuthorDisplayName("Anne-Marie Slaughter", "theatlantic.com"), "Anne-Marie Slaughter");
+    assert.equal(sanitizeAuthorDisplayName("Anne-Marie Slaughter", "slaughter.com"), "Anne-Marie Slaughter");
+    assert.equal(sanitizeAuthorDisplayName("Jean-Luc Godard", "cahiers.example"), "Jean-Luc Godard");
+    assert.equal(sanitizeAuthorDisplayName("Ta-Nehisi Coates", "theatlantic.com"), "Ta-Nehisi Coates");
+    assert.equal(sanitizeAuthorDisplayName("Alexandria Ocasio-Cortez", "cortez.example"), "Alexandria Ocasio-Cortez");
+    // Suffixed hyphenated names peel ONLY the trailing publication/archive segment
+    assert.equal(
+      sanitizeAuthorDisplayName("Anne-Marie Slaughter – Example Mag", "examplemag.com"),
+      "Anne-Marie Slaughter"
+    );
+    assert.equal(
+      sanitizeAuthorDisplayName("Ta-Nehisi Coates | Archives", "example.org"),
+      "Ta-Nehisi Coates"
+    );
+
+    const sampleArticles = [
+      {
+        title: "History and Science",
+        summary: "An archaeological survey traces ancient river trade across the Great Lakes region.",
+      },
+      {
+        title: "The Long Road to Accurate Chronic Illness Diagnosis",
+        summary: LIVE_POLLUTED_QUOTE_BIO,
+      },
+    ];
+
+    // Genuine author bio mentioning article topic & publication-adjacent prose MUST survive
+    const genuineBio = "Lorraine Boissoneault is a contributing writer covering history and science.";
+    assert.equal(
+      sanitizeVerifiedAuthorBio(genuineBio, sampleArticles, {
+        authorName: "Lorraine Boissoneault",
+        domain: "guernicamag.com",
+      }),
+      genuineBio
+    );
+
+    // Bio containing quoted book title or quoted nickname (not full pulled quote) MUST survive
+    const bookBio = "Jane Doe is the author of \"The Great River\" and writes about freshwater ecology.";
+    assert.equal(sanitizeVerifiedAuthorBio(bookBio, sampleArticles, { authorName: "Jane Doe" }), bookBio);
+    const nicknameBio = "\"Bill\" Smith is a contributing editor covering economics and industrial policy.";
+    assert.equal(sanitizeVerifiedAuthorBio(nicknameBio, sampleArticles, { authorName: "Bill Smith" }), nicknameBio);
+
+    // Pulled quote, exact/prefix/substring/high-Jaccard article summary duplicates MUST be rejected
+    assert.equal(sanitizeVerifiedAuthorBio(LIVE_POLLUTED_QUOTE_BIO, sampleArticles), null);
+    assert.equal(sanitizeVerifiedAuthorBio(LIVE_POLLUTED_QUOTE_BIO, []), null);
+    assert.equal(
+      sanitizeVerifiedAuthorBio("“The irony of it was almost too much: I’d spent a decade trying...", []),
+      null
+    );
+    assert.equal(
+      sanitizeVerifiedAuthorBio(
+        "Read the excerpt: An archaeological survey traces ancient river trade across the Great Lakes region.",
+        sampleArticles
+      ),
+      null
+    );
+    assert.equal(
+      sanitizeVerifiedAuthorBio(
+        "Ancient river trade across the Great Lakes region traced by archaeological survey.",
+        sampleArticles
+      ),
+      null
+    );
+  });
+
+  it("D9 anti-hardcoding guard: author-hygiene.ts contains ZERO hardcoded publisher names or domains", () => {
+    const src = fs.readFileSync(path.join(WORKERS_DIR, "author-hygiene.ts"), "utf8").toLowerCase();
+    for (const forbidden of [
+      "guernica",
+      "theatlantic",
+      "newyorker",
+      "nytimes",
+      "theguardian",
+      "economist",
+      "quantamagazine",
+      "washingtonpost",
+    ]) {
+      assert.equal(
+        src.includes(forbidden),
+        false,
+        `author-hygiene.ts MUST NOT hardcode publisher or domain token: ${forbidden}`
+      );
+    }
+  });
 });

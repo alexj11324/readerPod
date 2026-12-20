@@ -16,6 +16,11 @@ import { parseHTML } from "linkedom/worker";
 import { parseCanonicalFeed, type CanonicalFeedEntry } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence } from "./author-url";
+import {
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+} from "./author-hygiene";
 import { lookupWikidataAuthorIdentity, type WikidataAuthorIdentity } from "./author-identity";
 import {
   buildAuthorSlug,
@@ -123,6 +128,9 @@ export {
   MAX_PERSISTED_AUTHOR_ARTICLES,
   fetchFreePodcastEpisodesForAuthor,
   handleAuthorAvatarServe,
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
   type AuthorContentKind,
   type AuthorContentKindFilter,
   type AuthorEnrichQueueMessage,
@@ -5595,11 +5603,17 @@ export async function discoverPersonalWebsiteForWriter(
     }
   }
 
+  const verifiedPersonalBio = sanitizeVerifiedAuthorBio(bio, articles, {
+    authorName,
+    domain: candidateDomain,
+    siteNameHint: signals.ogSiteName || signals.jsonLdPublisherName,
+  });
+
   return {
     domain: candidateDomain,
     avatarUrl,
     avatarSource,
-    bio,
+    bio: verifiedPersonalBio,
     feedUrl,
     sameAs,
     articles,
@@ -5661,19 +5675,19 @@ function formatRegistryRecordAsPayload(
     pageSize?: number;
   }
 ): AuthorResolvePayload {
-  const publicAvatarUrl = resolveVerifiedWriterAvatarUrl(record, options.requestUrl, options.env);
-  const effectiveSource = (record.source || "none") as AuthorAvatarSource;
-  const effectiveAvatarSource = (record.avatar_source || effectiveSource) as AuthorAvatarSource;
+  const { record: healedRecord } = healAuthorRegistryRecord(record);
+  const publicAvatarUrl = resolveVerifiedWriterAvatarUrl(healedRecord, options.requestUrl, options.env);
+  const effectiveSource = (healedRecord.source || "none") as AuthorAvatarSource;
+  const effectiveAvatarSource = (healedRecord.avatar_source || effectiveSource) as AuthorAvatarSource;
   const effectiveLayer: AuthorEnrichmentLayer = options.fromCache
     ? "registry_cache"
-    : record.enrichment_layer;
+    : healedRecord.enrichment_layer;
   const effectiveStatus: AuthorEnrichmentStatus = options.staleWhileRevalidate
     ? "stale_refreshing"
-    : record.enrichment_status === "stale_refreshing"
+    : healedRecord.enrichment_status === "stale_refreshing"
       ? "completed"
-      : record.enrichment_status;
+      : healedRecord.enrichment_status;
 
-  const { record: healedRecord } = healAuthorRegistryRecord(record);
   const allArticles = healedRecord.articles;
   const limit = Math.max(1, Math.min(MAX_AUTHOR_PAGE_SIZE, options.pageSize ?? DEFAULT_AUTHOR_PAGE_SIZE));
   const firstPageArticles = allArticles.slice(0, limit);
@@ -5685,10 +5699,10 @@ function formatRegistryRecordAsPayload(
   const exactCacheFrontier = allArticles.length === firstPageArticles.length && firstPageArticles.length > 0;
   const shouldProbePastExactCacheFrontier =
     exactCacheFrontier &&
-    registryContinuationChannelAvailable(record, options.env) &&
-    record.bibliography_exhausted !== true &&
+    registryContinuationChannelAvailable(healedRecord, options.env) &&
+    healedRecord.bibliography_exhausted !== true &&
     allArticles.length < MAX_PERSISTED_AUTHOR_ARTICLES &&
-    canRunRegistryContinuationDiscovery(record, allArticles.length);
+    canRunRegistryContinuationDiscovery(healedRecord, allArticles.length);
   const hasMore =
     allArticles.length > firstPageArticles.length ||
     nextArchiveUrls.length > 0 ||
@@ -5697,33 +5711,33 @@ function formatRegistryRecordAsPayload(
   const { contentKinds, sourceDomains } = computeAuthorArticleFacets(allArticles);
 
   return {
-    author_id: record.author_id,
-    domain: record.domain,
-    display_name: record.display_name,
-    is_personal_site: record.is_personal_site,
+    author_id: healedRecord.author_id,
+    domain: healedRecord.domain,
+    display_name: healedRecord.display_name,
+    is_personal_site: healedRecord.is_personal_site,
     avatar_url: publicAvatarUrl,
     avatar_source: effectiveAvatarSource,
-    avatar_license: (record.avatar_license as AvatarLicense | null) ?? null,
-    avatar_attribution: record.avatar_attribution ?? null,
-    feed_url: record.feed_url ?? null,
-    bio: record.bio ?? null,
-    same_as: Array.isArray(record.same_as) ? record.same_as : [],
+    avatar_license: (healedRecord.avatar_license as AvatarLicense | null) ?? null,
+    avatar_attribution: healedRecord.avatar_attribution ?? null,
+    feed_url: healedRecord.feed_url ?? null,
+    bio: healedRecord.bio ?? null,
+    same_as: Array.isArray(healedRecord.same_as) ? healedRecord.same_as : [],
     articles: firstPageArticles,
     article_count: totalCount,
     has_more: hasMore,
     next_cursor: nextCursor,
-    works_snapshot_hash: record.works_snapshot_hash ?? null,
-    works_reconcile_revision: record.works_reconcile_revision ?? 0,
+    works_snapshot_hash: healedRecord.works_snapshot_hash ?? null,
+    works_reconcile_revision: healedRecord.works_reconcile_revision ?? 0,
     content_kinds: contentKinds,
     source_domains: sourceDomains,
     source: effectiveSource,
     enrichment_layer: effectiveLayer,
     enrichment_status: effectiveStatus,
     stale_while_revalidate: options.staleWhileRevalidate,
-    cached_at: record.cached_at ?? null,
-    identity_conflict: Boolean(record.identity_conflict),
-    bibliography_exhausted: record.bibliography_exhausted === true,
-    unresolved_direct_article_url: record.unresolved_direct_article_url ?? null,
+    cached_at: healedRecord.cached_at ?? null,
+    identity_conflict: Boolean(healedRecord.identity_conflict),
+    bibliography_exhausted: healedRecord.bibliography_exhausted === true,
+    unresolved_direct_article_url: healedRecord.unresolved_direct_article_url ?? null,
   };
 }
 
@@ -7280,7 +7294,12 @@ async function finalizeAndPersistAuthorRecord(
   requestUrl?: string | null
 ): Promise<AuthorResolvePayload> {
   const nowIso = new Date().toISOString();
-  const normalizedName = normalizeAuthorKeyName(params.displayName || params.requestedAuthor);
+  const cleanDisplayName =
+    sanitizeAuthorDisplayName(params.displayName, params.domain) || params.displayName.trim();
+  const cleanRequestedAuthor =
+    sanitizeAuthorDisplayName(params.requestedAuthor, params.requestedDomain || params.domain) ||
+    params.requestedAuthor.trim();
+  const normalizedName = normalizeAuthorKeyName(cleanDisplayName || cleanRequestedAuthor);
 
   // Check whether an existing record matches via same_as. Even same-domain hits must pass
   // identity disambiguation because publisher profile links are weak evidence and can be shared
@@ -7288,14 +7307,14 @@ async function finalizeAndPersistAuthorRecord(
   let identityConflict = params.identityConflict;
   const requestedCompositeId = await computeCompositeAuthorId(
     params.requestedDomain || params.domain,
-    params.requestedAuthor || params.displayName,
+    cleanRequestedAuthor || cleanDisplayName,
     params.isPersonalSite,
     params.requestedHandle
   );
   const requestedPublisherCompositeId = params.isPersonalSite
     ? await computeCompositeAuthorId(
         params.requestedDomain || params.domain,
-        params.requestedAuthor || params.displayName,
+        cleanRequestedAuthor || cleanDisplayName,
         false,
         params.requestedHandle
       )
@@ -7457,7 +7476,7 @@ async function finalizeAndPersistAuthorRecord(
     .filter((entry) => !(consumedTokens && typeof entry === "string" && consumedTokens.has(entry)));
 
   const cleanOptions = {
-    authorName: params.displayName || params.requestedAuthor || null,
+    authorName: cleanDisplayName || cleanRequestedAuthor || null,
     isPersonalSite: params.isPersonalSite,
   };
   const verificationXHandle =
@@ -7469,13 +7488,13 @@ async function finalizeAndPersistAuthorRecord(
   const verifiedIncomingArticles = await verifyMixedXWorkItems(params.articles, verificationXHandle);
   const cleanIncomingArticles = verifiedIncomingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
-    .map(normalizeRegistryArticle);
+    .map((article) => normalizeRegistryArticle(article, { authorName: cleanOptions.authorName }));
   const verifiedExistingArticles = existingArticleInputs.length
     ? await verifyMixedXWorkItems(existingArticleInputs, verificationXHandle)
     : [];
   const genericallyCleanExistingArticles = verifiedExistingArticles
     .filter((article) => !isUnverifiedXWork(article) && isCleanAuthorWorkItem(article, cleanOptions))
-    .map(normalizeRegistryArticle);
+    .map((article) => normalizeRegistryArticle(article, { authorName: cleanOptions.authorName }));
   const existingNeedsPrecisionHeal = Boolean(
     !params.substackRssOnly && existingRecord &&
       (existingRecord.bibliography_precision_version ?? 0) < AUTHOR_BIBLIOGRAPHY_PRECISION_VERSION
@@ -7586,7 +7605,13 @@ async function finalizeAndPersistAuthorRecord(
     params.sourceFeeds || [],
     verifiedExistingSourceFeeds
   );
-  const resolvedBio = params.bio ?? existingRecord?.bio ?? null;
+  const bioCheckOptions = {
+    authorName: cleanDisplayName || cleanRequestedAuthor || null,
+    domain: params.domain,
+  };
+  const cleanParamBio = sanitizeVerifiedAuthorBio(params.bio, persistedArticles, bioCheckOptions);
+  const cleanExistingBio = sanitizeVerifiedAuthorBio(existingRecord?.bio, persistedArticles, bioCheckOptions);
+  const resolvedBio = cleanParamBio ?? cleanExistingBio ?? null;
 
   // Mirror portrait to R2 (`authors/avatars/<sha256>.<ext>`) with magic-byte, Content-Type & <=2MB validation
   let avatarR2Key: string | null =
@@ -7688,7 +7713,7 @@ async function finalizeAndPersistAuthorRecord(
     author_id: canonicalAuthorId,
     ...(params.substackRssOnly ? { substack_rss_only: true } : {}),
     domain: params.domain,
-    display_name: params.displayName,
+    display_name: cleanDisplayName,
     normalized_name: normalizedName,
     is_personal_site: params.isPersonalSite,
     avatar_source_url: resolvedAvatarSourceUrl,
@@ -7813,10 +7838,10 @@ async function finalizeAndPersistAuthorRecord(
 
   if (params.persistToRegistry && env?.CONTENT_BUCKET) {
     const extraCompositeKeys: Array<{ domain: string; authorName: string }> = [];
-    if (params.requestedDomain && params.requestedAuthor) {
+    if (params.requestedDomain && cleanRequestedAuthor) {
       extraCompositeKeys.push({
         domain: params.requestedDomain,
-        authorName: params.requestedAuthor,
+        authorName: cleanRequestedAuthor,
       });
     }
     if (params.requestedHandle) {
@@ -7830,7 +7855,7 @@ async function finalizeAndPersistAuthorRecord(
     // for each corroborated edge domain makes a later independent seed on any of those
     // surfaces resolve to THIS canonical record at lookup time instead of minting a
     // duplicate author_id for the same person.
-    const normalizedCanonicalName = (params.displayName || params.requestedAuthor || "").trim();
+    const normalizedCanonicalName = (cleanDisplayName || cleanRequestedAuthor || "").trim();
     if (normalizedCanonicalName && Array.isArray(params.crossPlatformEvidence)) {
       const seedDomainLower = (params.requestedDomain || params.domain || "").toLowerCase();
       for (const edge of params.crossPlatformEvidence) {
@@ -8580,7 +8605,12 @@ async function enrichXAuthor(
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
       }
-      if (!bio && fc.bio) bio = fc.bio;
+      if (!bio && fc.bio) {
+        bio = sanitizeVerifiedAuthorBio(fc.bio, [...articles, ...fc.articles], {
+          authorName: displayName,
+          domain: personalDomain || "x.com",
+        });
+      }
       if (!feedUrl && fc.feedUrl) feedUrl = fc.feedUrl;
       for (const u of fc.sameAs) sameAs.add(u);
       const firecrawlXCandidates: ResolvedAuthorArticle[] = [];
@@ -9153,6 +9183,8 @@ async function enrichMultiAuthorWriter(
   let avatarLicense: AvatarLicense | null = null;
   let avatarAttribution: string | null = null;
   let bio: string | null = null;
+  let profileSiteNameHint: string | null = null;
+  let fallbackProfileHtmlBio: string | null = null;
   let feedUrl: string | null = null;
   let rsshubRoute: string | null = null;
   let rsshubRouteSourceUrl: string | null = null;
@@ -9264,6 +9296,14 @@ async function enrichMultiAuthorWriter(
       source = "html_avatar_img";
     }
 
+    if (!profileSiteNameHint && (profSignals.ogSiteName || profSignals.jsonLdPublisherName)) {
+      profileSiteNameHint = profSignals.ogSiteName || profSignals.jsonLdPublisherName || null;
+    }
+    const profileHtmlBio = extractProfileBioFromHtml(page.html, rawAuthor);
+    if (!fallbackProfileHtmlBio && profileHtmlBio) {
+      fallbackProfileHtmlBio = profileHtmlBio;
+    }
+
     if (!bio) {
       const jsonLdBio =
         profSignals.jsonLdAuthorBio &&
@@ -9275,11 +9315,15 @@ async function enrichMultiAuthorWriter(
         !isBoilerplateAuthorMetaDescription(profSignals.metaDescription, rawAuthor)
           ? profSignals.metaDescription
           : null;
+      const bioOpts = {
+        authorName: rawAuthor,
+        domain,
+        siteNameHint: profileSiteNameHint,
+      };
       bio =
-        jsonLdBio ||
-        nonBoilerplateMeta ||
-        extractProfileBioFromHtml(page.html, rawAuthor) ||
-        profSignals.metaDescription ||
+        sanitizeVerifiedAuthorBio(jsonLdBio, articles, bioOpts) ||
+        sanitizeVerifiedAuthorBio(nonBoilerplateMeta, articles, bioOpts) ||
+        sanitizeVerifiedAuthorBio(profileHtmlBio, articles, bioOpts) ||
         null;
     }
 
@@ -9963,7 +10007,11 @@ async function enrichMultiAuthorWriter(
 
   // 7b. Feed channel description as bio fallback only if profile/personal/Wikipedia had no bio
   if (!bio && layer1.bio && !isBoilerplateAuthorMetaDescription(layer1.bio, rawAuthor)) {
-    bio = layer1.bio;
+    bio = sanitizeVerifiedAuthorBio(layer1.bio, articles, {
+      authorName: rawAuthor,
+      domain,
+      siteNameHint: profileSiteNameHint,
+    });
   }
 
   // 8. Layer 2: Firecrawl Cloud v2 fallback ONLY when missing avatar OR < 20 textual works
@@ -10098,7 +10146,11 @@ async function enrichMultiAuthorWriter(
             source = postLayer1.layer === "rsshub" ? "rsshub_feed" : "native_rss_feed";
           }
           if (!bio && postLayer1.bio && !isBoilerplateAuthorMetaDescription(postLayer1.bio, rawAuthor)) {
-            bio = postLayer1.bio;
+            bio = sanitizeVerifiedAuthorBio(postLayer1.bio, articles, {
+              authorName: rawAuthor,
+              domain,
+              siteNameHint: profileSiteNameHint,
+            });
           }
           // Append native RSS articles FIRST so dated, cover-illustrated entries take top priority
           for (const a of postLayer1.articles) {
@@ -10120,7 +10172,13 @@ async function enrichMultiAuthorWriter(
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
       }
-      if (!bio && fc.bio) bio = fc.bio;
+      if (!bio && fc.bio) {
+        bio = sanitizeVerifiedAuthorBio(fc.bio, [...articles, ...fc.articles], {
+          authorName: rawAuthor,
+          domain,
+          siteNameHint: profileSiteNameHint,
+        });
+      }
       if (!feedUrl && fc.feedUrl && isAuthorScopedFeedUrl(fc.feedUrl, rawAuthor)) {
         feedUrl = fc.feedUrl;
       }
@@ -10240,6 +10298,18 @@ async function enrichMultiAuthorWriter(
     usedFirecrawl,
     finalArticles.length > 0 || avatarUrl ? "native_signals" : "none"
   );
+
+  const multiAuthorBioOpts = {
+    authorName: rawAuthor,
+    domain,
+    siteNameHint: profileSiteNameHint,
+  };
+  bio =
+    sanitizeVerifiedAuthorBio(bio, finalArticles, multiAuthorBioOpts) ||
+    sanitizeVerifiedAuthorBio(fallbackProfileHtmlBio, finalArticles, multiAuthorBioOpts) ||
+    sanitizeVerifiedAuthorBio(personalSite?.bio, finalArticles, multiAuthorBioOpts) ||
+    sanitizeVerifiedAuthorBio(wikiLookup.result?.bio, finalArticles, multiAuthorBioOpts) ||
+    null;
 
   // Closed-loop cross-platform identity discovery (Issue #12 v1) — same mechanism as
   // the personal-site path: bio employer claims -> publisher corroboration -> deep-archive
@@ -10632,6 +10702,12 @@ async function enrichPersonalSiteAuthor(
     signals.htmlAvatarImgAlt ||
     signals.displayName ||
     domain;
+  displayName =
+    sanitizeAuthorDisplayName(
+      displayName,
+      domain,
+      signals.ogSiteName || signals.jsonLdPublisherName
+    ) || displayName;
 
   const sameAs = new Set<string>([
     ...(signals.jsonLdAuthorUrl ? [signals.jsonLdAuthorUrl] : []),
@@ -10892,9 +10968,22 @@ async function enrichPersonalSiteAuthor(
         avatarUrl = fc.avatarUrl;
         source = fc.avatarSource ?? "firecrawl_scrape";
       }
-      if (!bio && fc.bio) bio = fc.bio;
+      if (!bio && fc.bio) {
+        bio = sanitizeVerifiedAuthorBio(fc.bio, [...articles, ...fc.articles], {
+          authorName: displayName,
+          domain,
+          siteNameHint: signals.ogSiteName || signals.jsonLdPublisherName,
+        });
+      }
       if (!feedUrl && fc.feedUrl) feedUrl = fc.feedUrl;
-      if (displayName === domain && fc.displayName) displayName = fc.displayName;
+      if (displayName === domain && fc.displayName) {
+        displayName =
+          sanitizeAuthorDisplayName(
+            fc.displayName,
+            domain,
+            signals.ogSiteName || signals.jsonLdPublisherName
+          ) || fc.displayName;
+      }
       for (const u of fc.sameAs) sameAs.add(u);
       for (const a of fc.articles) appendArticle(a);
     }
@@ -10920,6 +11009,16 @@ async function enrichPersonalSiteAuthor(
     });
     for (const a of verifiedNews.accepted) appendArticle(a);
   }
+
+  const personalBioOpts = {
+    authorName: displayName,
+    domain,
+    siteNameHint: signals.ogSiteName || signals.jsonLdPublisherName,
+  };
+  bio =
+    sanitizeVerifiedAuthorBio(bio, articles, personalBioOpts) ||
+    sanitizeVerifiedAuthorBio(wikipediaBio, articles, personalBioOpts) ||
+    null;
 
   // Cross-platform identity discovery MUST run before finalArticles materialization:
   // appendArticle mutates `articles`, and works discovered after the array is snapshotted
@@ -10948,6 +11047,7 @@ async function enrichPersonalSiteAuthor(
     maxProbes: COVER_BACKFILL_MAX_PROBES,
     timeoutMs: COVER_BACKFILL_TIMEOUT_MS,
   });
+  bio = sanitizeVerifiedAuthorBio(bio, finalArticles, personalBioOpts);
 
   if (!avatarLicense) {
     avatarLicense = inferDefaultAvatarLicense(source);
@@ -11096,7 +11196,8 @@ export async function enrichAuthorAndPersist(
   if (!domain) {
     throw new Error("A valid public domain or url is required.");
   }
-  const rawAuthor = (params.authorName || "").trim();
+  const requestedAuthorParam = (params.authorName || "").trim();
+  const rawAuthor = sanitizeAuthorDisplayName(requestedAuthorParam, domain) || requestedAuthorParam;
   const rawHandle = params.handle ?? null;
   const rawArticleUrl = params.articleUrl ?? null;
 
@@ -11106,7 +11207,7 @@ export async function enrichAuthorAndPersist(
           strictRead: enrichmentDeadlineMs !== null,
           authorId: params.existingAuthorId,
           domain,
-          authorName: rawAuthor || null,
+          authorName: requestedAuthorParam || null,
           handle: rawHandle,
         })
       ).record
@@ -11800,8 +11901,8 @@ export async function handleAuthorArticlesPage(
   }
 
   const record = lookup.record;
-  const existingArticles = (Array.isArray(record.articles) ? record.articles : []).map(
-    normalizeRegistryArticle
+  const existingArticles = (Array.isArray(record.articles) ? record.articles : []).map((article) =>
+    normalizeRegistryArticle(article, { authorName: record.display_name || record.normalized_name || null })
   );
   const initialLedgers = mergePaginationLedgers({
     existingFetched: record.fetched_page_urls,
@@ -12599,9 +12700,9 @@ export async function handleAuthorEnrichRequest(
     );
   }
 
-  const authorName = (body.author_name || body.author || "").trim();
   const articleUrl = (body.article_url || body.url || "").trim() || null;
   const domain = normalizeDomain(body.domain, articleUrl);
+  const authorName = sanitizeAuthorDisplayName(body.author_name || body.author, domain);
   if (!domain) {
     return Response.json(
       { code: "INVALID_DOMAIN", message: "A valid public domain or url is required." },
@@ -12816,15 +12917,17 @@ export async function handleAuthorEnrichQueue(
         });
         if (!postLookup.hit) {
           const nowIso = new Date().toISOString();
-          const authorId = await computeCompositeAuthorId(msg.domain, msg.authorName, false, msg.handle ?? null);
+          const cleanFallbackName =
+            sanitizeAuthorDisplayName(msg.authorName, msg.domain) || msg.authorName;
+          const authorId = await computeCompositeAuthorId(msg.domain, cleanFallbackName, false, msg.handle ?? null);
           await saveAuthorRegistryRecord(
             resolveEnv,
             {
               schema_version: 2,
               author_id: authorId,
               domain: msg.domain,
-              display_name: msg.authorName,
-              normalized_name: normalizeAuthorKeyName(msg.authorName),
+              display_name: cleanFallbackName,
+              normalized_name: normalizeAuthorKeyName(cleanFallbackName),
               is_personal_site: false,
               avatar_source_url: null,
               avatar_r2_key: null,
@@ -13037,8 +13140,10 @@ export async function handleAuthorBatchLookup(
           : { hit: false, record: null, isFresh: false, isStale: false, matchedBy: "none" as const };
 
         const rec = lookup.hit ? lookup.record : null;
+        const cleanBatchAuthorName =
+          sanitizeAuthorDisplayName(item.authorName, item.domain) || item.authorName;
         const nameConflicts = Boolean(
-          rec && item.authorName && rec.display_name && namesConflict(item.authorName, rec.display_name)
+          rec && cleanBatchAuthorName && rec.display_name && namesConflict(cleanBatchAuthorName, rec.display_name)
         );
         const validRec = rec && !nameConflicts ? rec : null;
 
@@ -13064,8 +13169,8 @@ export async function handleAuthorBatchLookup(
 
         const deterministicId =
           item.authorId ||
-          (item.domain && (item.authorName || item.handle)
-            ? await computeCompositeAuthorId(item.domain, item.authorName || null, false, item.handle)
+          (item.domain && (cleanBatchAuthorName || item.handle)
+            ? await computeCompositeAuthorId(item.domain, cleanBatchAuthorName || null, false, item.handle)
             : null);
 
         const missResult: AuthorBatchLookupResultItem = {
@@ -13073,7 +13178,7 @@ export async function handleAuthorBatchLookup(
           author_id: deterministicId,
           found: false,
           domain: item.domain,
-          display_name: item.authorName || null,
+          display_name: cleanBatchAuthorName || null,
           is_personal_site: false,
           avatar_url: null,
           avatar_source: "none",
