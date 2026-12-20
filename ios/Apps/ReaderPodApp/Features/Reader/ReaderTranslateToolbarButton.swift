@@ -1,8 +1,8 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Single source of truth unifying Settings' global saved-translation display toggle, per-source-language
-/// cache-display overrides (including explicit opt-outs), and the user's preferred translation layout
+/// Single source of truth unifying Settings' global opt-in Auto-Translate toggle (`false` by default),
+/// per-source-language overrides (including explicit opt-outs), and the user's preferred translation layout
 /// (`"bilingual"` vs `"fullTranslation"`).
 @MainActor
 public enum ReaderTranslationPolicy {
@@ -102,8 +102,9 @@ public enum ReaderTranslationPolicy {
         }
     }
 
-    /// Network translation generation is valid only as the continuation of an explicit user
-    /// translation action. Cache-display mode alone must never be enough to start generation.
+    /// Network translation generation is valid only when authorized by an explicit user action
+    /// (tapping Translate/Retry/layout/target language) or an explicit opt-in Auto-Translate preference
+    /// on foreground article open. Unapproved display modes or background syncs must never start generation.
     public static func allowsTranslationGenerationRequest(
         translationGenerationApproved: Bool,
         languageMode: ReaderLanguageMode,
@@ -112,6 +113,58 @@ public enum ReaderTranslationPolicy {
         translationGenerationApproved
             && (languageMode == .bilingual || languageMode == .fullTranslation)
             && needsTranslation
+    }
+
+    /// Foreground open-article translation decision governed by explicit user opt-in preferences
+    /// (global `autoTranslateArticles` or per-language "Always Translate") and full-article prose gates.
+    public struct OpenArticleDecision: Equatable, Sendable {
+        public let displayMode: ReaderLanguageMode
+        public let authorizesTranslationGeneration: Bool
+
+        public init(displayMode: ReaderLanguageMode, authorizesTranslationGeneration: Bool) {
+            self.displayMode = displayMode
+            self.authorizesTranslationGeneration = authorizesTranslationGeneration
+        }
+    }
+
+    /// Resolves whether opening a foreground article should automatically enter the user's preferred
+    /// translation layout and authorize live translation generation (local cache -> R2 cache -> stream).
+    ///
+    /// Fail-closed invariants:
+    /// - Same-language articles always stay `.original` with `authorizesTranslationGeneration == false`.
+    /// - Respects manual opt-out (`hasUserDisabledTranslation == true`) on the current article.
+    /// - Never triggers on paywall handoff, non-prose articles, or placeholder-only blocks.
+    /// - Default OFF (`globalAutoTranslate == false` with no per-language opt-in) stays `.original`.
+    public static func resolveInitialOpenDecision(
+        articleLanguage: ArticleLanguageCode,
+        targetLanguage: SupportedLanguage,
+        globalAutoTranslate: Bool,
+        currentMode: ReaderLanguageMode,
+        hasUserDisabledTranslation: Bool,
+        canRunFullArticleFeatures: Bool,
+        hasPlaceholderOnlyBlocks: Bool
+    ) -> OpenArticleDecision {
+        guard LanguagePreferences.needsTranslation(from: articleLanguage, to: targetLanguage) else {
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
+        }
+        guard !hasUserDisabledTranslation else {
+            return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
+        }
+        guard currentMode == .original else {
+            return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
+        }
+        guard canRunFullArticleFeatures, !hasPlaceholderOnlyBlocks else {
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
+        }
+        let automaticMode = initialDisplayMode(
+            articleLanguage: articleLanguage,
+            targetLanguage: targetLanguage,
+            globalAutoTranslate: globalAutoTranslate
+        )
+        guard automaticMode != .original else {
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
+        }
+        return OpenArticleDecision(displayMode: automaticMode, authorizesTranslationGeneration: true)
     }
 
     /// Cache-only result of an external target-language change. Preference/sync changes are not
@@ -127,9 +180,8 @@ public enum ReaderTranslationPolicy {
         return currentMode
     }
 
-    /// Whether automatic translation mode can be shown entirely from finalized cached/offline
-    /// translations. Opening an article must never use this preference to trigger a network
-    /// generation request; cache misses remain in original mode until an explicit Translate action.
+    /// Whether a complete finalized local/offline translation exists for the article title and all
+    /// translatable body blocks (used to keep external target-language syncs cache-only fail-closed).
     public static func hasCompleteCachedTranslation(
         articleID: String,
         title: String,
@@ -171,7 +223,7 @@ public enum ReaderTranslationPolicy {
 }
 
 /// Native iOS 26 toolbar button for 1-tap translation (`Original <-> Preferred Layout`) with
-/// long-press menu for Display Mode, per-source-language saved-translation display, and Target Language.
+/// long-press menu for Display Mode, per-source-language Auto-Translate, and Target Language.
 ///
 /// Smart-hides (`EmptyView`) when the article is already in the user's preferred reading language.
 public struct ReaderTranslateToolbarButton: View {
@@ -232,11 +284,17 @@ public struct ReaderTranslateToolbarButton: View {
                 Button {
                     let nextEnabled = !isAutoTranslateActiveForArticle
                     ReaderTranslationPolicy.setAutoTranslate(nextEnabled, for: articleLanguage)
+                    if nextEnabled {
+                        let targetMode = displayMode == .original
+                            ? ReaderTranslationPolicy.preferredTranslationLayout
+                            : displayMode
+                        onSelectMode(targetMode)
+                    }
                 } label: {
                     if isAutoTranslateActiveForArticle {
-                        Label("Stop Auto-Showing \(langName) Translations", systemImage: "xmark.circle")
+                        Label("Stop Auto-Translating \(langName)", systemImage: "xmark.circle")
                     } else {
-                        Label("Always Show \(langName) Translations", systemImage: "translate")
+                        Label("Always Translate \(langName)", systemImage: "translate")
                     }
                 }
 

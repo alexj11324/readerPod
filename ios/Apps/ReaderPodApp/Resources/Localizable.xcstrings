@@ -8825,94 +8825,94 @@
         }
       }
     },
-    "Always Show %@ Translations": {
+    "Always Translate %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Always Show %@ Translations"
+            "value": "Always Translate %@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mostrar siempre traducciones de %@"
+            "value": "Traducir siempre %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Toujours afficher les traductions en %@"
+            "value": "Toujours traduire : %@"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ の翻訳を常に表示"
+            "value": "%@ を常に翻訳"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 번역 항상 표시"
+            "value": "%@ 항상 번역"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "始终显示 %@ 译文"
+            "value": "始终翻译 %@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "一律顯示%@譯文"
+            "value": "一律翻譯%@"
           }
         }
       }
     },
-    "Always showing saved translations for %@. Turn on Auto-Show Translations to use saved translations for all other languages.": {
+    "Always auto-translating %@ when you open articles. Turn on Auto-Translate to translate all other languages.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Always showing saved translations for %@. Turn on Auto-Show Translations to use saved translations for all other languages."
+            "value": "Always auto-translating %@ when you open articles. Turn on Auto-Translate to translate all other languages."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Se muestran siempre las traducciones guardadas de %@. Activa Mostrar traducciones automáticamente para usar las traducciones guardadas del resto de idiomas."
+            "value": "Se traduce automáticamente %@ al abrir artículos. Activa Traducción automática para traducir el resto de idiomas."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Affichage permanent des traductions enregistrées pour %@. Activez l’affichage automatique des traductions pour utiliser les traductions enregistrées dans toutes les autres langues."
+            "value": "Traduction automatique activée pour %@ à l’ouverture des articles. Activez Traduction automatique pour traduire toutes les autres langues."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ では保存済みの翻訳を常に表示します。その他の言語でも保存済みの翻訳を使うには、「翻訳を自動表示」をオンにしてください。"
+            "value": "記事を開いたときに %@ を常に自動翻訳します。ほかのすべての言語も翻訳するには、「自動翻訳」をオンにしてください。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@의 저장된 번역을 항상 표시합니다. 다른 모든 언어의 저장된 번역도 사용하려면 '번역 자동 표시'를 켜세요."
+            "value": "글을 열 때 %@를 항상 자동 번역합니다. 다른 모든 언어도 번역하려면 '자동 번역'을 켜세요."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "始终显示已保存的 %@ 译文。开启“自动显示译文”后，其他语言也将自动显示已保存的译文。"
+            "value": "打开文章时始终自动翻译 %@。开启“自动翻译”可自动翻译所有其他语言。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "目前一律顯示已儲存的%@譯文。開啟「自動顯示譯文」即可為所有其他語言套用已儲存的譯文。"
+            "value": "開啟文章時一律自動翻譯%@。開啟「自動翻譯」即可翻譯所有其他語言。"
           }
         }
       }
@@ -11737,48 +11737,48 @@
         }
       }
     },
-    "Auto-Show Translations": {
+    "Auto-Translate": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Auto-Show Translations"
+            "value": "Auto-Translate"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Mostrar traducciones automáticamente"
+            "value": "Traducción automática"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Afficher les traductions auto."
+            "value": "Traduction automatique"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "翻訳を自動表示"
+            "value": "自動翻訳"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "번역 자동 표시"
+            "value": "자동 번역"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "自动显示译文"
+            "value": "自动翻译"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "自動顯示譯文"
+            "value": "自動翻譯"
           }
         }
       }
@@ -11963,6 +11963,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "自動依每篇文章的語言配對朗讀語音，無法配對時預設使用 %@。"
+          }
+        }
+      }
+    },
+    "Automatically translates articles in other languages when you open them, except %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically translates articles in other languages when you open them, except %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traduce automáticamente los artículos en otros idiomas al abrirlos, excepto %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traduit automatiquement les articles dans d’autres langues à l’ouverture, sauf %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ 以外の言語の記事を開いたときに自動で翻訳します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@를 제외한 다른 언어의 글을 열면 자동으로 번역합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开除 %@ 以外其他语言的文章时自动翻译。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟除%@以外其他語言的文章時自動翻譯。"
+          }
+        }
+      }
+    },
+    "Automatically translates articles in other languages when you open them.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatically translates articles in other languages when you open them."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traduce automáticamente los artículos en otros idiomas al abrirlos."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traduit automatiquement les articles dans d’autres langues lorsque vous les ouvrez."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ほかの言語の記事を開いたときに自動で翻訳します。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "다른 언어의 글을 열면 자동으로 번역합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开其他语言的文章时自动翻译。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟其他語言的文章時自動翻譯。"
           }
         }
       }
@@ -15478,48 +15570,48 @@
         }
       }
     },
-    "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically.": {
+    "Choose your preferred layout for 1-tap translation, or turn on Auto-Translate to translate articles in other languages when you open them.": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose your preferred layout for 1-tap translation, or use Auto-Show Translations to reopen complete saved translations automatically."
+            "value": "Choose your preferred layout for 1-tap translation, or turn on Auto-Translate to translate articles in other languages when you open them."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Elige tu diseño preferido para traducir con un toque o activa Mostrar traducciones automáticamente para reabrir traducciones guardadas al instante."
+            "value": "Elige tu diseño preferido para traducir con un toque o activa Traducción automática para traducir artículos en otros idiomas al abrirlos."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choisissez votre mise en page préférée pour la traduction en un geste, ou activez l’affichage automatique pour rouvrir vos traductions enregistrées."
+            "value": "Choisissez votre mise en page préférée pour la traduction en un geste, ou activez Traduction automatique pour traduire les articles dans d’autres langues à l’ouverture."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "ワンタップ翻訳の標準レイアウトを選ぶか、「翻訳を自動表示」をオンにして保存済みの翻訳を自動で開くように設定できます。"
+            "value": "ワンタップ翻訳のレイアウトを選択するか、「自動翻訳」をオンにしてほかの言語の記事を開いたときに自動で翻訳します。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "원탭 번역에 사용할 레이아웃을 선택하거나, '번역 자동 표시'를 켜서 저장된 전체 번역을 자동으로 다시 여세요."
+            "value": "한 번의 탭으로 번역할 때 사용할 레이아웃을 선택하거나, '자동 번역'을 켜서 다른 언어의 글을 열 때 자동으로 번역하세요."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "选择一键翻译的偏好排版，或开启“自动显示译文”以在重新打开文章时自动载入已保存的完整译文。"
+            "value": "选择轻点翻译时的偏好版式，或开启“自动翻译”，在打开其他语言的文章时自动翻译。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "選擇單鍵翻譯的偏好版面，或開啟「自動顯示譯文」，以自動重新開啟已完整儲存的譯文。"
+            "value": "選擇單鍵翻譯的偏好版面，或開啟「自動翻譯」，在開啟其他語言的文章時自動翻譯。"
           }
         }
       }
@@ -70991,98 +71083,6 @@
         }
       }
     },
-    "Shows saved translations automatically in other languages except %@; new translations still require tapping Translate.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shows saved translations automatically in other languages except %@; new translations still require tapping Translate."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Muestra automáticamente las traducciones guardadas en otros idiomas excepto %@; las traducciones nuevas siguen requiriendo tocar Traducir."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Affiche automatiquement les traductions enregistrées dans les autres langues sauf %@ ; les nouvelles traductions nécessitent toujours de toucher Traduire."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@ 以外の言語では保存済みの翻訳を自動で表示します。新しい翻訳の作成には引き続き「翻訳」のタップが必要です。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "%@를 제외한 다른 언어의 저장된 번역을 자동으로 표시합니다. 새 번역은 여전히 '번역'을 탭해야 합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "除 %@ 外，其他语言均自动显示已保存的译文；翻译新文章仍需轻点“翻译”。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "除%@外，開啟其他語言文章時會自動顯示已儲存的譯文；新文章仍需點一下「翻譯」。"
-          }
-        }
-      }
-    },
-    "Shows saved translations automatically when you open articles; new translations still require tapping Translate.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Shows saved translations automatically when you open articles; new translations still require tapping Translate."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Muestra automáticamente las traducciones guardadas al abrir artículos; las traducciones nuevas siguen requiriendo tocar Traducir."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Affiche automatiquement les traductions enregistrées à l’ouverture des articles ; les nouvelles traductions nécessitent toujours de toucher Traduire."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "記事を開いたときに保存済みの翻訳を自動で表示します。新しい翻訳の作成には引き続き「翻訳」のタップが必要です。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "글을 열 때 저장된 번역을 자동으로 표시합니다. 새 번역은 여전히 '번역'을 탭해야 합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "打开文章时自动显示已保存的译文；翻译新文章仍需轻点“翻译”。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "開啟文章時自動顯示已儲存的譯文；新文章仍需點一下「翻譯」。"
-          }
-        }
-      }
-    },
     "Shuffle": {
       "localizations": {
         "en": {
@@ -75269,48 +75269,48 @@
         }
       }
     },
-    "Stop Auto-Showing %@ Translations": {
+    "Stop Auto-Translating %@": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Stop Auto-Showing %@ Translations"
+            "value": "Stop Auto-Translating %@"
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Dejar de mostrar automáticamente traducciones de %@"
+            "value": "Dejar de traducir automáticamente %@"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ne plus afficher auto. les traductions en %@"
+            "value": "Ne plus traduire auto. (%@)"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ の翻訳自動表示をオフにする"
+            "value": "%@ の自動翻訳をオフにする"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "%@ 번역 자동 표시 중지"
+            "value": "%@ 자동 번역 중지"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "停止自动显示 %@ 译文"
+            "value": "停止自动翻译 %@"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "停止自動顯示%@譯文"
+            "value": "停止自動翻譯%@"
           }
         }
       }
