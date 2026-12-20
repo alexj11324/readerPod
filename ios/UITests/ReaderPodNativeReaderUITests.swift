@@ -81,4 +81,78 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         }
 
     }
+
+    func testSharedUndoToastRestoresReaderNoteAtLarge() throws {
+        try verifySharedUndoToast(accessibilitySize: false)
+    }
+
+    func testSharedUndoToastRestoresReaderNoteAtAX5() throws {
+        try verifySharedUndoToast(accessibilitySize: true)
+    }
+
+    private func verifySharedUndoToast(accessibilitySize: Bool) throws {
+        // This existing acceptance route seeds one synthetic Reader note.
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "--acceptance-screen", "reader_native_highlights",
+            "-UIPreferredContentSizeCategoryName",
+            accessibilitySize ? "UICTContentSizeCategoryAccessibilityXXXL" : "UICTContentSizeCategoryL",
+        ]
+        app.launch()
+
+        let title = app.staticTexts["Treat Your Reading List Like a River"]
+        XCTAssertTrue(title.waitForExistence(timeout: 10), "Expected the seeded native Reader article")
+        XCTAssertTrue(app.textViews.firstMatch.waitForExistence(timeout: 8), "Expected the native Reader prose")
+        let notePin = app.buttons["reader_block_note_pin_blk_v1_0001_47000001"]
+        for _ in 0..<4 {
+            if notePin.exists && notePin.isHittable { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(notePin.exists && notePin.isHittable, "Expected the seeded Reader note")
+        notePin.tap()
+
+        let editor = app.navigationBars["Edit Note"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 6))
+        let remove = app.buttons["Remove Highlight & Note"]
+        for _ in 0..<4 {
+            if remove.exists && remove.isHittable { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(editor.exists && remove.exists && remove.isHittable)
+        remove.tap()
+
+        let message = app.staticTexts["Highlight removed"]
+        let undo = app.buttons["Undo"]
+        XCTAssertTrue(message.waitForExistence(timeout: 4))
+        XCTAssertTrue(undo.exists && undo.isHittable, "Undo must remain actionable")
+        let pixels = XCTAttachment(screenshot: app.screenshot())
+        pixels.name = accessibilitySize ? "AX5 visible shared confirmation and Undo" : "Large visible shared confirmation and Undo"
+        pixels.lifetime = .keepAlways
+        add(pixels)
+        let messageFrame = message.frame
+        let actionFrame = undo.frame
+        XCTAssertFalse(messageFrame.isEmpty || actionFrame.isEmpty)
+        if accessibilitySize {
+            XCTAssertGreaterThanOrEqual(actionFrame.minY, messageFrame.maxY,
+                                      "At AX5 the action must sit below the wrapped confirmation")
+        } else {
+            XCTAssertGreaterThanOrEqual(actionFrame.minX, messageFrame.maxX,
+                                      "At Large the action must remain on the same row")
+            XCTAssertTrue(messageFrame.minY < actionFrame.maxY && actionFrame.minY < messageFrame.maxY)
+        }
+        XCTAssertFalse(notePin.exists, "The exact fixture note must be absent before Undo")
+        undo.tap()
+        XCTAssertTrue(notePin.waitForExistence(timeout: 6), "Undo must restore that same note pin")
+        XCTAssertTrue(message.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(notePin.isHittable)
+        notePin.tap()
+        XCTAssertTrue(editor.waitForExistence(timeout: 6))
+        let restoredBody = app.textViews.matching(
+            NSPredicate(format: "value == %@", "Core metaphor worth revisiting")
+        )
+        XCTAssertTrue(restoredBody.firstMatch.waitForExistence(timeout: 6))
+        XCTAssertEqual(restoredBody.count, 1, "Undo must restore the exact synthetic note text")
+        app.buttons["Cancel"].tap()
+    }
+
 }
