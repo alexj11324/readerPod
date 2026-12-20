@@ -80,6 +80,14 @@ export function handleCachedAISummarySseReplay(params: {
   });
 }
 
+// A provider can return syntactically complete bullets even when it reports
+// truncation or ends the stream without a completion frame.
+function requireCompleteSummary(finishReason: string): void {
+  if (finishReason !== "stop") {
+    throw new Error("Summary generation ended before completion");
+  }
+}
+
 export async function generateArticleSummary(
   env: AISummaryEnv,
   params: {
@@ -105,6 +113,7 @@ export async function generateArticleSummary(
     }),
   });
 
+  requireCompleteSummary(result.finishReason);
   const answerMarkdown = summaryBulletsToMarkdown(result.output.bullets);
   if (!answerMarkdown) {
     throw new Error("AI SDK structured summary returned empty bullets");
@@ -203,7 +212,9 @@ export function handleAISummarySseStream(params: {
         }
 
         if (!closed) {
+          requireCompleteSummary(await result.finishReason);
           const output = await result.output;
+          if (closed) return;
           const answerMarkdown = summaryBulletsToMarkdown(output.bullets);
           if (!answerMarkdown) {
             throw new Error("AI SDK structured summary returned empty bullets");

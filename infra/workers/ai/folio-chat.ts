@@ -177,6 +177,9 @@ export async function generateFolioChatStructured(
       schema: FolioChatResponseSchema,
     }),
   });
+  if (result.finishReason !== "stop") {
+    throw new Error("Folio answer ended before completion");
+  }
   return normalizeFolioChatOutput(result.output, params.blockTextById, params.resolveBlockId);
 }
 
