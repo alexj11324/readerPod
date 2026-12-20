@@ -744,7 +744,8 @@ def test_reading_candidates_obey_feed_url_paywall_overlay_and_restore_active_onl
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == [101]
     paused_item.source.refresh_from_db()
     assert paused_item.source.is_active is False
-def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_plus_1(client):
+@pytest.mark.parametrize(("size", "noise"), [(1, 0), (3, 11), (20, 50), (40, 120), (40, 241)])
+def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_plus_1(client, size, noise):
     parent_author = AuthorProfile.objects.create(
         display_name="Parent Writer",
         normalized_name="parent writer",
@@ -770,18 +771,18 @@ def test_verify_bounds_substack_lookup_and_preserves_subdomain_vetoes_without_n_
             feed_url=f"https://noise-{i}.substack.com/feed",
             profile_url_hash="",
         )
-        for i in range(120)
+        for i in range(noise)
     ])
     make_articles(1, "blog.custom-parent.example", start=1)
     make_articles(1, "news.custom-feed.example", start=2)
-    make_articles(40, "open-journal.example", start=3)
-    requested = [str(UUID(int=i)) for i in range(1, 43)]
+    make_articles(size, "open-journal.example", start=3)
+    requested = [str(UUID(int=i)) for i in range(1, size + 3)]
 
     with CaptureQueriesContext(connection) as queries:
         result = page(client, "verify", ids=requested)
 
     assert len(queries) <= 4
-    assert ids(result) == list(range(3, 43))
+    assert ids(result) == list(range(3, size + 3))
     identity_sql = next(q["sql"] for q in queries if "discovery_author_identity" in q["sql"] and "substack" in q["sql"])
     assert ".substack.com/" in identity_sql
 
@@ -815,3 +816,30 @@ def test_public_host_and_publisher_domain_reject_unsafe_and_noncanonical_inputs(
         "https://127.0.0.1/essays/one",
     ):
         assert public_host(bad_url) == "", bad_url
+
+
+@pytest.mark.parametrize("count", [1, 4, 17])
+def test_article_and_source_withdrawal_change_only_the_affected_members(client, count):
+    """Metadata remains eligible independently of full-text availability and rank."""
+    articles = range(1, count + 1)
+    for i in articles:
+        make_articles(1, f"press{i}.example", start=i)
+    indexed = {row.id.int: row for row in CatalogItem.objects.select_related("source")}
+    for step in range(4):
+        eligible = []
+        for i in articles:
+            row = indexed[i]
+            state = (i + step) % 4
+            row.source.is_active = state != 1
+            row.source.is_withdrawn = state == 2
+            row.source.save(update_fields=["is_active", "is_withdrawn"])
+            row.rights_state = (
+                CatalogItem.RightsState.WITHDRAWN if state == 3
+                else CatalogItem.RightsState.METADATA_ONLY
+            )
+            row.save(update_fields=["rights_state"])
+            if state == 0:
+                eligible.append(i)
+        assert ids(page(client, "archive", purpose="metadata")) == eligible
+        reverse = [str(UUID(int=i)) for i in reversed(articles)]
+        assert ids(page(client, "verify", ids=reverse, purpose="metadata")) == eligible

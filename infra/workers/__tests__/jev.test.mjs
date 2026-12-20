@@ -720,3 +720,59 @@ it("offers 24 subjects and keeps the most probable two supported secondary topic
   assert.deepEqual(classify(.2).secondaryTopics, []);
   assert.equal(classify(.2).primaryTopic, undefined);
 });
+
+it("author and Discover classifications never inherit each other's attribution or article text", async () => {
+  const bucket = makeMemoryR2Bucket();
+  const observed = [];
+  const env = {
+    CONTENT_BUCKET: bucket,
+    AI: { async run(_model, input, options) {
+      observed.push([input.state.sequence, options.gateway.metadata]);
+      return { model: "jev-1.14.0", answers: {}, usage: { input_tokens: 51, output_tokens: 0 } };
+    } },
+  };
+  const expected = [];
+  for (const mode of [0, 1, 1, 2, 0, 2, 1]) {
+    const sequence = expected.length;
+    const scope = [
+      { action: "discover:jev_system_one", trigger: "system_discover_jev" },
+      { action: "authors:jev_identity", trigger: "system_author_enrichment" },
+      { action: "authors:jev_attribution", trigger: "system_author_enrichment" },
+    ][mode];
+    const outcome = await callJevSystemOne(env, { sequence, title: "Synthetic title " + sequence }, {
+      is_article: { type: "noul", instructions: "Is this an article?", criteria: { true: "yes", false: "no" } },
+    }, { maxRetries: 0, estimatedInputTokens: 51, ...(mode ? scope : {}) });
+    assert.equal(outcome.ok, true);
+    expected.push([sequence, { ...scope, surface: "edge_worker" }]);
+  }
+  assert.deepEqual(observed, expected);
+});
+
+it("monthly usage totals are independent of batch boundaries and lost acknowledgements", async () => {
+  const rows = Array.from({ length: 27 }, (_, i) => ({ input_tokens: 1000 * (i + 1), output_tokens: i % 3 }));
+  const day = new Date("2026-11-30T23:59:59Z");
+  for (const width of [1, 2, 9, 10, 27]) {
+    const bucket = makeMemoryR2Bucket();
+    const put = bucket.put.bind(bucket);
+    let loseNext = true;
+    bucket.put = async (...args) => {
+      const reply = await put(...args);
+      if (loseNext) { loseNext = false; throw new Error("lost usage acknowledgement"); }
+      return reply;
+    };
+    const env = { CONTENT_BUCKET: bucket };
+    for (let i = 0; i < rows.length; i += width) {
+      loseNext = true;
+      await recordJevUsageBatch(env, rows.slice(i, i + width), day);
+    }
+    const ledger = await readJevBudgetLedger(env, day);
+    assert.equal(ledger.input_tokens, rows.reduce((sum, row) => sum + row.input_tokens, 0));
+    assert.equal(ledger.output_tokens, rows.reduce((sum, row) => sum + row.output_tokens, 0));
+    assert.ok(ledger.estimated_cost_usd > 0);
+    const next = new Date(day.getTime() + 1000);
+    assert.equal((await readJevBudgetLedger(env, next)).input_tokens, 0);
+    await recordJevUsageBatch(env, [rows[0]], next);
+    assert.equal((await readJevBudgetLedger(env, day)).input_tokens, ledger.input_tokens);
+    assert.equal((await readJevBudgetLedger(env, next)).input_tokens, rows[0].input_tokens);
+  }
+});

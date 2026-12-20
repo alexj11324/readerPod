@@ -246,10 +246,10 @@ test("native proof distinguishes wire HTTP 503, local timeout, and transport err
     const { elapsed_ms, ...coarse } = event;
     return [result.status, coarse];
   };
-  assert.deepEqual(await probe(async () => new Response(null, { status: 200 })),
-    [200, { stage: "wire_response", status: 200, aborted: false }]);
-  assert.deepEqual(await probe(async () => new Response(null, { status: 503 })),
-    [503, { stage: "wire_response", status: 503, aborted: false }]);
+  for (const status of [200, 204, 302, 400, 404, 409, 429, 500, 502, 503, 504]) {
+    assert.deepEqual(await probe(async () => new Response(null, { status })),
+      [status, { stage: "wire_response", status, aborted: false }]);
+  }
   assert.deepEqual(await probe(async () => {
     controller.abort();
     throw new Error("fixture-private-marker");

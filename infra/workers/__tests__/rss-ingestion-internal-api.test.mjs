@@ -297,3 +297,54 @@ test("due-feed workflow chunks more than 100 import jobs across multiple queue b
     globalThis.fetch = originalFetch;
   }
 });
+
+test("polling preserves every import identity across container retries and queue boundaries", async t => {
+  const network = t.mock.method(globalThis, "fetch", () => assert.fail("unexpected public loopback"));
+  for (const count of [0, 1, 99, 100, 101, 199, 200, 201, 307]) {
+    const jobs = Array.from({ length: count }, (_, i) => ({
+      job_id: "job-" + i, user_id: "owner-" + (i % 3), url: "https://example.org/" + i, source_type: "web",
+    }));
+    const keys = [];
+    const batches = [];
+    const env = {
+      DJANGO_BACKEND: {
+        __fetch: async request => {
+          const url = new URL(request.url);
+          assert.equal(url.hostname, "django.readerpod.internal");
+          assert.equal(request.headers.get("X-Worker-Secret"), "internal-only");
+          keys.push(request.headers.get("Idempotency-Key"));
+          if (keys.length === 1) return jsonResponse({}, 503);
+          if (url.pathname === "/v1/internal/feeds/due") {
+            return jsonResponse({ feeds: [{ id: "f", canonical_feed_url: "https://example.org/feed" }] });
+          }
+          assert.equal(url.pathname, "/v1/internal/feeds/f/poll");
+          return jsonResponse({ feed_id: "f", status: "ok", entries_created: count,
+            entries_skipped: 0, new_import_jobs: jobs });
+        },
+      },
+      IMPORT_QUEUE: { sendBatch: async messages => batches.push(messages) },
+      WORKER_SHARED_SECRET: "internal-only",
+      INGESTION_DLQ: { send: async () => assert.fail("unexpected dead letter") },
+    };
+    const step = {
+      async do(name, options, perform) {
+        if (!name.startsWith("enqueue-")) assert.equal(options.timeout, "2 minutes");
+        if (name === "resolve-due-feeds") {
+          assert.ok(options.retries.limit > 0);
+          await assert.rejects(perform, /503/);
+        }
+        return perform();
+      },
+    };
+    const summary = await new RssIngestionWorkflow({}, env).run({
+      instanceId: "history", payload: { kind: "poll_due_feeds", idempotencyKey: "history" },
+    }, step);
+    assert.deepEqual(keys, ["history:due", "history:due", "history:feed:f"]);
+    assert.equal(summary.entriesEnqueued, count);
+    assert.equal(batches.length, Math.ceil(count / 100));
+    assert.ok(batches.every(batch => batch.length > 0 && batch.length <= 100));
+    assert.deepEqual(batches.flat().map(({ body }) => [body.jobId, body.userId, body.url, body.idempotencyKey]),
+      jobs.map(job => [job.job_id, job.user_id, job.url, "rss-import:f:" + job.job_id]));
+  }
+  assert.equal(network.mock.callCount(), 0);
+});

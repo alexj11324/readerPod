@@ -216,3 +216,136 @@ final class RemoteVoiceCatalogTests: XCTestCase {
         return try JSONSerialization.data(withJSONObject: body)
     }
 }
+
+extension RemoteVoiceCatalogTests {
+    func testVoiceChoiceUsesCurrentAccessAndOnlyTheListeningAccountsPreference() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for reversed in [false, true] {
+            let catalog = RemoteVoiceCatalog()
+            let first = reversed ? "voice-b" : "voice-a"
+            let second = reversed ? "voice-a" : "voice-b"
+            try catalog.acceptCatalog(
+                response(state: "complete", defaultID: "standard", voices: [
+                    (first, "fish_audio"), ("standard", "edge_tts"), (second, "fish_audio")
+                ]),
+                forLanguageCode: "en"
+            )
+            for allowed in [false, true] {
+                for preferred in [false, true] {
+                    for chosen in ["standard", second] {
+                        let preferences = try JSONEncoder().encode(["listener": ["en": chosen]])
+                        for account in ["listener", "peer"] {
+                            let result = TTSVoiceCatalog.playbackVoice(
+                                forLanguageCode: "en", accountID: account, frontierAllowed: allowed,
+                                prefersFrontierByDefault: preferred, explicitPreferences: preferences,
+                                defaults: defaults, catalog: catalog
+                            )
+                            let automatic = allowed && preferred ? first : "standard"
+                            let explicit = allowed ? chosen : "standard"
+                            XCTAssertEqual(try result.get().id, account == "listener" ? explicit : automatic)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testEverySequenceOfPartialCatalogsPreservesStandardChoicesUntilReplacement() async throws {
+        let suite = "voices.properties.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for mask in 0..<16 {
+            let catalog = RemoteVoiceCatalog()
+            let standard = "standard-\(mask)"
+            let chosen = "chosen-\(mask)"
+            let preferences = try JSONEncoder().encode(["listener": ["en": chosen]])
+            try catalog.acceptCatalog(
+                response(state: "complete", defaultID: standard, voices: [(chosen, "edge_tts"), (standard, "edge_tts")]),
+                forLanguageCode: "en"
+            )
+            for step in 0..<4 {
+                let status = mask & (1 << step) == 0 ? nil : "unavailable"
+                let partner = "partner-\(step)"
+                try catalog.acceptCatalog(
+                    response(state: status, defaultID: partner, voices: [(partner, "fish_audio")]),
+                    forLanguageCode: "en"
+                )
+                XCTAssertEqual(catalog.standardVoice(forLanguageCode: "en")?.id, standard)
+                for account in ["listener", "other"] {
+                    let voice = TTSVoiceCatalog.playbackVoice(
+                        forLanguageCode: "en", accountID: account, frontierAllowed: false,
+                        prefersFrontierByDefault: false, explicitPreferences: preferences, defaults: defaults, catalog: catalog
+                    )
+                    XCTAssertEqual(try voice.get().id, account == "listener" ? chosen : standard)
+                }
+            }
+            try catalog.acceptCatalog(response(state: "complete", voices: []), forLanguageCode: "en")
+            XCTAssertNil(catalog.standardVoice(forLanguageCode: "en"))
+            XCTAssertNotNil(catalog.standardVoice(forLanguageCode: "fr"))
+        }
+    }
+
+    func testSkippingNeverRewindsAtStreamingParagraphBoundaries() {
+        for count in 1...12 {
+            let durations = (0..<count).map { Double(3 + ($0 * 17 + count) % 35) }
+            let total = durations.reduce(0, +)
+            for index in durations.indices {
+                let start = durations.prefix(index).reduce(0, +)
+                for offset in [0.0, durations[index] / 2, durations[index] - 0.1] {
+                    for delta in [0.25, 10, 30, total * 2] {
+                        for buffered in [true, false] {
+                            let elapsed = start + offset
+                            let plan = AudioSeekPlanner.planSkip(
+                                delta: delta, currentElapsed: elapsed, totalSeconds: total,
+                                blockDurations: durations, currentBlockIndex: index,
+                                isCurrentBlockBufferedSeekable: buffered,
+                                currentBlockDecodedDuration: buffered ? durations[index] : 0,
+                                currentBlockPlaybackTime: offset
+                            )
+                            guard let plan else { return XCTFail("A finite, nonempty timeline should be seekable") }
+                            XCTAssertTrue((elapsed...total).contains(plan.targetElapsedSeconds))
+                            XCTAssertTrue((index..<count).contains(plan.targetBlockIndex))
+                            if plan.canSeekWithinCurrentBufferedBlock {
+                                XCTAssertTrue(buffered)
+                                XCTAssertEqual(plan.targetBlockIndex, index)
+                                XCTAssertGreaterThanOrEqual(plan.offsetWithinTargetBlock + 0.0001, offset)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension RemoteVoiceCatalogTests {
+    func testImmediateVoiceSwitchAndRepeatedDismissalLeaveNoPendingPreview() throws {
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        let available = TTSVoiceCatalog.voices(forLanguageCode: "en", provider: .edgeTTS)
+        let first = try XCTUnwrap(available.first)
+        let second = try XCTUnwrap(available.first { $0.id != first.id })
+
+        // Keep the main actor for the sequence. A pending preview is cancelled
+        // synchronously before any synthesizer task can start.
+        for steps in 1...8 {
+            for index in 0..<steps {
+                let voice = index.isMultiple(of: 2) ? first : second
+                controller.previewVoice(voice)
+                XCTAssertEqual(controller.previewState, .loading(voice.id))
+                XCTAssertEqual(controller.previewingVoiceID, voice.id)
+            }
+            if steps.isMultiple(of: 2) {
+                controller.previewVoice(second)
+                XCTAssertEqual(controller.previewState, .idle)
+            }
+            for _ in 0..<3 {
+                controller.stopVoicePreview()
+                XCTAssertNil(controller.previewingVoiceID)
+                XCTAssertEqual(controller.previewState, .idle)
+            }
+        }
+    }
+}
