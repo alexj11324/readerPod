@@ -131,10 +131,39 @@ export interface PlatformRouteBuilderDTO {
   languages: string[];
 }
 
+export const STARTER_PACK_ACCENT_TOKENS: readonly string[] = [
+  "indigo",
+  "blue",
+  "teal",
+  "orange",
+  "pink",
+  "purple",
+  "green",
+  "mint",
+];
+
+export type LocalizedTextMap = Record<string, string>;
+
+export interface FeedStarterPackDefinitionDTO {
+  id: string;
+  slug: string;
+  title: LocalizedTextMap;
+  subtitle: LocalizedTextMap;
+  icon: string;
+  accent_token: string;
+  languages: string[];
+  item_ids: string[];
+}
+
+export interface FeedStarterPackDTO extends FeedStarterPackDefinitionDTO {
+  items: FeedDirectoryItemDTO[];
+}
+
 export interface FeedDirectoryDocument {
   contract_version: typeof FEED_DIRECTORY_CONTRACT_VERSION;
   items: FeedDirectoryItemDTO[];
   route_builders: PlatformRouteBuilderDTO[];
+  starter_packs?: FeedStarterPackDefinitionDTO[];
 }
 
 export interface FeedDirectoryLanguageCountDTO {
@@ -151,6 +180,7 @@ export interface FeedDirectoryResponseDTO {
   available_categories: string[];
   items: FeedDirectoryItemDTO[];
   route_builders: PlatformRouteBuilderDTO[];
+  starter_packs: FeedStarterPackDTO[];
 }
 
 export interface FeedResolveCandidateDTO {
@@ -1063,6 +1093,129 @@ function mergeDirectoryItems(
   return merged;
 }
 
+export interface HydrateStarterPacksOptions {
+  langs?: string[] | null;
+  query?: string | null;
+}
+
+function starterPackMatchesQuery(
+  pack: FeedStarterPackDefinitionDTO,
+  hydratedItems: readonly FeedDirectoryItemDTO[],
+  queryLower: string
+): boolean {
+  if (!queryLower) return true;
+  if (pack.id.toLowerCase().includes(queryLower)) return true;
+  if (pack.slug.toLowerCase().includes(queryLower)) return true;
+  for (const val of Object.values(pack.title)) {
+    if (val.toLowerCase().includes(queryLower)) return true;
+  }
+  for (const val of Object.values(pack.subtitle)) {
+    if (val.toLowerCase().includes(queryLower)) return true;
+  }
+  return hydratedItems.some((item) => matchesSearchQuery(item, queryLower));
+}
+
+/**
+ * Hydrates curated Starter Packs against the canonical item map and orders matching-language
+ * packs first when `langs` is specified while preserving curated order within each tier.
+ */
+export function hydrateStarterPacks(
+  packs: readonly FeedStarterPackDefinitionDTO[],
+  items: readonly FeedDirectoryItemDTO[],
+  options: HydrateStarterPacksOptions = {}
+): FeedStarterPackDTO[] {
+  const itemsById = new Map<string, FeedDirectoryItemDTO>();
+  for (const item of items) {
+    if (!itemsById.has(item.id)) {
+      itemsById.set(item.id, item);
+    }
+  }
+
+  const normalizedLangs = options.langs ? parseLanguageFilter(options.langs) : null;
+  const langRank = new Map<string, number>();
+  if (normalizedLangs) {
+    normalizedLangs.forEach((code, idx) => {
+      langRank.set(code.toLowerCase(), idx);
+    });
+  }
+  const queryLower = (options.query || "").trim().toLowerCase();
+
+  interface ScoredPack {
+    pack: FeedStarterPackDTO;
+    originalIndex: number;
+    hasMatch: boolean;
+    bestPrefRank: number;
+    matchFraction: number;
+  }
+
+  const scored: ScoredPack[] = [];
+  packs.forEach((def, index) => {
+    const seenItemIds = new Set<string>();
+    const hydratedItems: FeedDirectoryItemDTO[] = [];
+    for (const itemId of def.item_ids) {
+      if (seenItemIds.has(itemId)) continue;
+      const found = itemsById.get(itemId);
+      if (!found) continue;
+      seenItemIds.add(itemId);
+      hydratedItems.push(found);
+    }
+    if (hydratedItems.length === 0) return;
+    if (queryLower && !starterPackMatchesQuery(def, hydratedItems, queryLower)) return;
+
+    let bestPrefRank = Number.POSITIVE_INFINITY;
+    let matchingItems = 0;
+    if (langRank.size > 0) {
+      for (const lang of def.languages) {
+        const rank = langRank.get(normalizeLanguageCode(lang).toLowerCase());
+        if (rank !== undefined && rank < bestPrefRank) {
+          bestPrefRank = rank;
+        }
+      }
+      for (const item of hydratedItems) {
+        const itemLangKey = normalizeLanguageCode(item.language).toLowerCase();
+        const rank = langRank.get(itemLangKey);
+        if (rank !== undefined) {
+          matchingItems += 1;
+          if (rank < bestPrefRank) {
+            bestPrefRank = rank;
+          }
+        }
+      }
+    }
+
+    const hydratedPack: FeedStarterPackDTO = {
+      id: def.id,
+      slug: def.slug,
+      title: def.title,
+      subtitle: def.subtitle,
+      icon: def.icon,
+      accent_token: def.accent_token,
+      languages: def.languages,
+      item_ids: def.item_ids,
+      items: hydratedItems,
+    };
+
+    scored.push({
+      pack: hydratedPack,
+      originalIndex: index,
+      hasMatch: bestPrefRank !== Number.POSITIVE_INFINITY,
+      bestPrefRank,
+      matchFraction: hydratedItems.length > 0 ? matchingItems / hydratedItems.length : 0,
+    });
+  });
+
+  if (langRank.size > 0) {
+    scored.sort((a, b) => {
+      if (a.hasMatch !== b.hasMatch) return a.hasMatch ? -1 : 1;
+      if (a.bestPrefRank !== b.bestPrefRank) return a.bestPrefRank - b.bestPrefRank;
+      if (a.matchFraction !== b.matchFraction) return b.matchFraction - a.matchFraction;
+      return a.originalIndex - b.originalIndex;
+    });
+  }
+
+  return scored.map((entry) => entry.pack);
+}
+
 /**
  * `GET /v1/feeds/directory?langs=...&category=...&q=...&limit=...`
  */
@@ -1123,6 +1276,10 @@ export async function handleFeedDirectoryGet(
     limit,
   });
   const builders = filterRouteBuilders(DIRECTORY_DATA.route_builders, langs, queryLower);
+  const starterPacks = hydrateStarterPacks(DIRECTORY_DATA.starter_packs ?? [], allItems, {
+    langs,
+    query: queryLower,
+  });
 
   const payload: FeedDirectoryResponseDTO = {
     contract_version: FEED_DIRECTORY_CONTRACT_VERSION,
@@ -1133,6 +1290,7 @@ export async function handleFeedDirectoryGet(
     available_categories: computeAvailableCategories(allItems),
     items: filtered,
     route_builders: builders,
+    starter_packs: starterPacks,
   };
 
   return Response.json(payload, {

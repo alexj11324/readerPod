@@ -709,26 +709,257 @@ public struct PlatformRouteBuilderDTO: Codable, Equatable, Hashable, Identifiabl
     }
 }
 
+/// Curated editorial Starter Pack for one-tap batch feed subscriptions.
+public struct FeedStarterPackDTO: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public let id: String
+    public let slug: String
+    public let title: [String: String]
+    public let subtitle: [String: String]
+    public let icon: String
+    public let accentToken: String
+    public let languages: [String]
+    public let itemIDs: [String]
+    public let items: [FeedDirectoryItemDTO]
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case slug
+        case title
+        case subtitle
+        case icon
+        case accentToken = "accent_token"
+        case languages
+        case itemIDs = "item_ids"
+        case items
+    }
+
+    public init(
+        id: String,
+        slug: String,
+        title: [String: String],
+        subtitle: [String: String],
+        icon: String,
+        accentToken: String,
+        languages: [String],
+        itemIDs: [String],
+        items: [FeedDirectoryItemDTO] = []
+    ) {
+        self.id = id
+        self.slug = slug
+        self.title = title
+        self.subtitle = subtitle
+        self.icon = icon
+        self.accentToken = accentToken
+        self.languages = languages
+        self.itemIDs = itemIDs
+        self.items = items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedID = try container.decode(String.self, forKey: .id)
+        self.id = decodedID
+        self.slug = try container.decodeIfPresent(String.self, forKey: .slug) ?? decodedID
+        self.title = try container.decode([String: String].self, forKey: .title)
+        self.subtitle = try container.decode([String: String].self, forKey: .subtitle)
+        self.icon = try container.decode(String.self, forKey: .icon)
+        self.accentToken = try container.decodeIfPresent(String.self, forKey: .accentToken) ?? "blue"
+        self.languages = try container.decodeIfPresent([String].self, forKey: .languages) ?? []
+        self.itemIDs = try container.decodeIfPresent([String].self, forKey: .itemIDs) ?? []
+        self.items = try container.decodeIfPresent([FeedDirectoryItemDTO].self, forKey: .items) ?? []
+    }
+
+    /// Hydrates `items` from `itemsByID` when decoded from bundled offline `feed-directory-v1.json`
+    /// (which stores canonical `item_ids` without duplicating full item payloads).
+    public func hydrated(using itemsByID: [String: FeedDirectoryItemDTO]) -> FeedStarterPackDTO {
+        if !items.isEmpty {
+            return self
+        }
+        var seen = Set<String>()
+        let resolved = itemIDs.compactMap { itemID -> FeedDirectoryItemDTO? in
+            guard seen.insert(itemID).inserted else { return nil }
+            return itemsByID[itemID]
+        }
+        return FeedStarterPackDTO(
+            id: id,
+            slug: slug,
+            title: title,
+            subtitle: subtitle,
+            icon: icon,
+            accentToken: accentToken,
+            languages: languages,
+            itemIDs: itemIDs,
+            items: resolved
+        )
+    }
+
+    /// Filters hydrated items to those currently subscribable given Edge's `rsshub_enabled` capability.
+    public func availableItems(rsshubEnabled: Bool) -> [FeedDirectoryItemDTO] {
+        items.filter { $0.isAvailable(rsshubEnabled: rsshubEnabled) }
+    }
+
+    /// Resolves the best localized title for a BCP-47 locale identifier (falls back cleanly to `"en"`).
+    public func localizedTitle(
+        for localeIdentifier: String = Locale.preferredLanguages.first ?? Locale.current.identifier
+    ) -> String {
+        Self.resolveLocalizedValue(from: title, localeIdentifier: localeIdentifier, fallback: slug)
+    }
+
+    /// Resolves the best localized subtitle for a BCP-47 locale identifier (falls back cleanly to `"en"`).
+    public func localizedSubtitle(
+        for localeIdentifier: String = Locale.preferredLanguages.first ?? Locale.current.identifier
+    ) -> String {
+        Self.resolveLocalizedValue(from: subtitle, localeIdentifier: localeIdentifier, fallback: "")
+    }
+
+    /// Orders starter packs so packs matching preferred languages appear first, mirroring Edge
+    /// `hydrateStarterPacks` tie-breaking deterministically.
+    public static func orderedForLanguages(
+        _ packs: [FeedStarterPackDTO],
+        preferredLanguages: [String]?,
+        normalizeLanguage: (String) -> String
+    ) -> [FeedStarterPackDTO] {
+        guard let preferredLanguages, !preferredLanguages.isEmpty else {
+            return packs
+        }
+        var langRank: [String: Int] = [:]
+        for (idx, raw) in preferredLanguages.enumerated() {
+            let key = normalizeLanguage(raw).lowercased()
+            if !key.isEmpty, langRank[key] == nil {
+                langRank[key] = idx
+            }
+        }
+        guard !langRank.isEmpty else { return packs }
+
+        struct Scored {
+            let pack: FeedStarterPackDTO
+            let originalIndex: Int
+            let hasMatch: Bool
+            let bestPrefRank: Int
+            let matchFraction: Double
+        }
+
+        let scored: [Scored] = packs.enumerated().map { idx, pack in
+            var bestRank = Int.max
+            var matchingItems = 0
+            for lang in pack.languages {
+                if let rank = langRank[normalizeLanguage(lang).lowercased()], rank < bestRank {
+                    bestRank = rank
+                }
+            }
+            for item in pack.items {
+                let key = normalizeLanguage(item.language).lowercased()
+                if let rank = langRank[key] {
+                    matchingItems += 1
+                    if rank < bestRank {
+                        bestRank = rank
+                    }
+                }
+            }
+            let fraction = pack.items.isEmpty ? 0.0 : Double(matchingItems) / Double(pack.items.count)
+            return Scored(
+                pack: pack,
+                originalIndex: idx,
+                hasMatch: bestRank != Int.max,
+                bestPrefRank: bestRank,
+                matchFraction: fraction
+            )
+        }
+
+        return scored.sorted { lhs, rhs in
+            if lhs.hasMatch != rhs.hasMatch { return lhs.hasMatch }
+            if lhs.bestPrefRank != rhs.bestPrefRank { return lhs.bestPrefRank < rhs.bestPrefRank }
+            if lhs.matchFraction != rhs.matchFraction { return lhs.matchFraction > rhs.matchFraction }
+            return lhs.originalIndex < rhs.originalIndex
+        }.map(\.pack)
+    }
+
+    private static func resolveLocalizedValue(
+        from map: [String: String],
+        localeIdentifier: String,
+        fallback: String
+    ) -> String {
+        let cleaned = localeIdentifier
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "_", with: "-")
+        if let exact = map[cleaned], !exact.isEmpty {
+            return exact
+        }
+        let lower = cleaned.lowercased()
+        let parts = lower.split(separator: "-").map(String.init)
+        if let primary = parts.first, !primary.isEmpty {
+            if primary == "zh" || primary == "cmn" {
+                let isTraditional = parts.contains("hant")
+                    || parts.contains("tw")
+                    || parts.contains("hk")
+                    || parts.contains("mo")
+                let primaryKey = isTraditional ? "zh-Hant" : "zh-Hans"
+                let secondaryKey = isTraditional ? "zh-Hans" : "zh-Hant"
+                if let matched = map[primaryKey], !matched.isEmpty {
+                    return matched
+                }
+                if let alt = map[secondaryKey], !alt.isEmpty {
+                    return alt
+                }
+            } else if let matched = map[primary], !matched.isEmpty {
+                return matched
+            }
+        }
+        if let english = map["en"], !english.isEmpty {
+            return english
+        }
+        if let anyNonEmpty = map.sorted(by: { $0.key < $1.key }).first(where: { !$0.value.isEmpty })?.value {
+            return anyNonEmpty
+        }
+        return fallback
+    }
+}
+
 /// Bundled SSOT JSON file payload (`shared/feed-directory-v1.json` / `feed-directory-v1.json`).
 public struct FeedDirectoryBundleDTO: Codable, Equatable, Sendable {
     public let contractVersion: Int
     public let items: [FeedDirectoryItemDTO]
     public let routeBuilders: [PlatformRouteBuilderDTO]
+    public let starterPacks: [FeedStarterPackDTO]
 
     enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
         case items
         case routeBuilders = "route_builders"
+        case starterPacks = "starter_packs"
     }
 
     public init(
         contractVersion: Int = 1,
         items: [FeedDirectoryItemDTO],
-        routeBuilders: [PlatformRouteBuilderDTO]
+        routeBuilders: [PlatformRouteBuilderDTO],
+        starterPacks: [FeedStarterPackDTO] = []
     ) {
         self.contractVersion = contractVersion
         self.items = items
         self.routeBuilders = routeBuilders
+        self.starterPacks = starterPacks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.contractVersion = try container.decode(Int.self, forKey: .contractVersion)
+        self.items = try container.decode([FeedDirectoryItemDTO].self, forKey: .items)
+        self.routeBuilders = try container.decode([PlatformRouteBuilderDTO].self, forKey: .routeBuilders)
+        self.starterPacks = try container.decodeIfPresent([FeedStarterPackDTO].self, forKey: .starterPacks) ?? []
+    }
+
+    /// Hydrates bundled `starter_packs` offline against `items` in canonical `item_ids` order.
+    public func hydratedStarterPacks() -> [FeedStarterPackDTO] {
+        var itemsByID: [String: FeedDirectoryItemDTO] = [:]
+        itemsByID.reserveCapacity(items.count)
+        for item in items where itemsByID[item.id] == nil {
+            itemsByID[item.id] = item
+        }
+        return starterPacks.compactMap { pack in
+            let hydrated = pack.hydrated(using: itemsByID)
+            return hydrated.items.isEmpty ? nil : hydrated
+        }
     }
 }
 
@@ -740,6 +971,7 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
     public let availableCategories: [String]
     public let items: [FeedDirectoryItemDTO]
     public let routeBuilders: [PlatformRouteBuilderDTO]
+    public let starterPacks: [FeedStarterPackDTO]
 
     enum CodingKeys: String, CodingKey {
         case contractVersion = "contract_version"
@@ -748,6 +980,7 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
         case availableCategories = "available_categories"
         case items
         case routeBuilders = "route_builders"
+        case starterPacks = "starter_packs"
     }
 
     public init(
@@ -756,7 +989,8 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
         availableLanguages: [FeedDirectoryLanguageCountDTO],
         availableCategories: [String],
         items: [FeedDirectoryItemDTO],
-        routeBuilders: [PlatformRouteBuilderDTO]
+        routeBuilders: [PlatformRouteBuilderDTO],
+        starterPacks: [FeedStarterPackDTO] = []
     ) {
         self.contractVersion = contractVersion
         self.capabilities = capabilities
@@ -764,6 +998,18 @@ public struct FeedDirectoryResponseDTO: Codable, Equatable, Sendable {
         self.availableCategories = availableCategories
         self.items = items
         self.routeBuilders = routeBuilders
+        self.starterPacks = starterPacks
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.contractVersion = try container.decode(Int.self, forKey: .contractVersion)
+        self.capabilities = try container.decode(FeedDirectoryCapabilitiesDTO.self, forKey: .capabilities)
+        self.availableLanguages = try container.decode([FeedDirectoryLanguageCountDTO].self, forKey: .availableLanguages)
+        self.availableCategories = try container.decode([String].self, forKey: .availableCategories)
+        self.items = try container.decode([FeedDirectoryItemDTO].self, forKey: .items)
+        self.routeBuilders = try container.decode([PlatformRouteBuilderDTO].self, forKey: .routeBuilders)
+        self.starterPacks = try container.decodeIfPresent([FeedStarterPackDTO].self, forKey: .starterPacks) ?? []
     }
 }
 

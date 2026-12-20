@@ -137,6 +137,21 @@ public enum DesignTokens {
         /// Positive / completed status tint.
         public static let success = Color.green
 
+        /// Semantic accent color mapped from SSOT Starter Pack `accent_token` (zero raw hex).
+        public static func starterPackAccent(for token: String) -> Color {
+            switch token.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "indigo": return .indigo
+            case "blue": return .blue
+            case "teal": return .teal
+            case "orange": return .orange
+            case "pink": return .pink
+            case "purple": return .purple
+            case "green": return .green
+            case "mint": return .mint
+            default: return accent
+            }
+        }
+
         /// Obsidian monochrome canvas for the Pro Paywall.
         public static let obsidianCanvas = Color(red: 0.035, green: 0.035, blue: 0.042)
         /// Obsidian elevated card surface for the Pro Paywall.

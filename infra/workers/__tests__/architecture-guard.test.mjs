@@ -343,6 +343,23 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       assert.ok(Array.isArray(builder.languages) && builder.languages.length > 0);
     }
 
+    assert.ok(Array.isArray(raw.starter_packs), "starter_packs must be an array");
+    assert.ok(
+      raw.starter_packs.length >= 6 && raw.starter_packs.length <= 8,
+      `Expected 6-8 starter_packs, got ${raw.starter_packs.length}`
+    );
+    const seenPackIds = new Set();
+    for (const pack of raw.starter_packs) {
+      assert.ok(pack.id && !seenPackIds.has(pack.id), `Duplicate starter pack id: ${pack.id}`);
+      seenPackIds.add(pack.id);
+      assert.equal(pack.icon.includes("sparkles"), false, `Starter pack ${pack.id} must not use sparkles icon`);
+      assert.equal(pack.accent_token.includes("#"), false, `Starter pack ${pack.id} must use semantic accent_token`);
+      assert.ok(Array.isArray(pack.item_ids) && pack.item_ids.length > 0);
+      for (const itemId of pack.item_ids) {
+        assert.ok(seenIds.has(itemId), `Starter pack ${pack.id} references unknown item_id: ${itemId}`);
+      }
+    }
+
     // If iOS bundled fallback exists in the tree, ensure exact JSON parity.
     const iosResourcePath = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json");
     if (fs.existsSync(iosResourcePath)) {

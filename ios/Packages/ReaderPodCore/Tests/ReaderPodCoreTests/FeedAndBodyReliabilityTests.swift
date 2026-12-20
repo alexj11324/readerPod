@@ -366,4 +366,134 @@ struct FeedAndBodyReliabilityTests {
         #expect(decoded.entries[0].bodyCompleteness == .summaryOnly)
         #expect(decoded.entries[0].hasFullContent == false)
     }
+
+    @Test("FeedStarterPackDTO decodes offline bundle + Edge hydrated payloads, resolves locales, and preserves backward compatibility")
+    func starterPackDecodingHydrationAndOrdering() throws {
+        // 1. Offline bundled JSON (item_ids only, no inline hydrated items)
+        let bundleJSON = """
+        {
+          "contract_version": 1,
+          "items": [
+            {
+              "id": "openai-news",
+              "title": "OpenAI News",
+              "subtitle": "Research releases",
+              "feed_url": "https://openai.com/news/rss.xml",
+              "fallback_feed_url": null,
+              "site_url": "https://openai.com/news",
+              "site_domain": "openai.com",
+              "language": "en",
+              "categories": ["popular", "ai-tech"],
+              "source_kind": "feed",
+              "transport": "direct_rss",
+              "featured_rank": 4,
+              "subscriber_count": null
+            },
+            {
+              "id": "sspai-index",
+              "title": "少数派",
+              "subtitle": "高效工作，品质生活",
+              "feed_url": "rsshub://sspai/index",
+              "fallback_feed_url": "https://sspai.com/feed",
+              "site_url": "https://sspai.com",
+              "site_domain": "sspai.com",
+              "language": "zh-Hans",
+              "categories": ["popular", "ai-tech"],
+              "source_kind": "feed",
+              "transport": "rsshub",
+              "featured_rank": 2,
+              "subscriber_count": null
+            }
+          ],
+          "route_builders": [],
+          "starter_packs": [
+            {
+              "id": "ai-frontier-tech",
+              "slug": "ai-frontier-tech",
+              "title": {
+                "en": "AI & Frontier Tech",
+                "zh-Hans": "AI 与前沿科技",
+                "zh-Hant": "AI 與前沿科技",
+                "fr": "IA et technologies de pointe",
+                "ja": "AI・先端テクノロジー",
+                "es": "IA y tecnología de frontera",
+                "ko": "AI와 프런티어 테크"
+              },
+              "subtitle": {
+                "en": "Frontier labs and practical LLM notes",
+                "zh-Hans": "前沿实验室与工程笔记"
+              },
+              "icon": "cpu",
+              "accent_token": "indigo",
+              "languages": ["en"],
+              "item_ids": ["openai-news"]
+            },
+            {
+              "id": "chinese-tech-indie",
+              "slug": "chinese-tech-indie",
+              "title": {
+                "en": "Chinese Tech & Indie Media",
+                "zh-Hans": "中文科技与深度独立媒体",
+                "zh-Hant": "中文科技與深度獨立媒體"
+              },
+              "subtitle": {
+                "en": "Chinese independent media",
+                "zh-Hans": "华语独立博客精选"
+              },
+              "icon": "globe.asia.australia",
+              "accent_token": "orange",
+              "languages": ["zh-Hans"],
+              "item_ids": ["sspai-index"]
+            }
+          ]
+        }
+        """
+
+        let bundle = try JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: Data(bundleJSON.utf8))
+        #expect(bundle.starterPacks.count == 2)
+        #expect(bundle.starterPacks[0].items.isEmpty)
+
+        let hydrated = bundle.hydratedStarterPacks()
+        #expect(hydrated.count == 2)
+        #expect(hydrated[0].items.map(\.id) == ["openai-news"])
+        #expect(hydrated[1].items.map(\.id) == ["sspai-index"])
+
+        // RSSHub item with direct fallback remains available offline (rsshubEnabled == false)
+        #expect(hydrated[1].availableItems(rsshubEnabled: false).map(\.id) == ["sspai-index"])
+
+        // Localized title & subtitle resolution across BCP-47 regional tags
+        #expect(hydrated[0].localizedTitle(for: "en-US") == "AI & Frontier Tech")
+        #expect(hydrated[0].localizedTitle(for: "zh-CN") == "AI 与前沿科技")
+        #expect(hydrated[0].localizedTitle(for: "zh-TW") == "AI 與前沿科技")
+        #expect(hydrated[0].localizedTitle(for: "fr-CA") == "IA et technologies de pointe")
+        #expect(hydrated[0].localizedTitle(for: "ja-JP") == "AI・先端テクノロジー")
+        #expect(hydrated[0].localizedTitle(for: "de-DE") == "AI & Frontier Tech")
+
+        // Language preference ordering places matching-language pack first
+        let zhFirst = FeedStarterPackDTO.orderedForLanguages(
+            hydrated,
+            preferredLanguages: ["zh-Hans"],
+            normalizeLanguage: { raw in
+                raw.lowercased().hasPrefix("zh") ? "zh-Hans" : raw.lowercased()
+            }
+        )
+        #expect(zhFirst.map(\.id) == ["chinese-tech-indie", "ai-frontier-tech"])
+
+        // 2. Legacy Edge FeedDirectoryResponseDTO JSON without `starter_packs` decodes cleanly to []
+        let legacyResponseJSON = """
+        {
+          "contract_version": 1,
+          "capabilities": { "rsshub_enabled": false },
+          "available_languages": [{ "code": "en", "count": 1 }],
+          "available_categories": ["popular"],
+          "items": [],
+          "route_builders": []
+        }
+        """
+        let legacyResponse = try JSONDecoder().decode(
+            FeedDirectoryResponseDTO.self,
+            from: Data(legacyResponseJSON.utf8)
+        )
+        #expect(legacyResponse.starterPacks.isEmpty)
+    }
 }
