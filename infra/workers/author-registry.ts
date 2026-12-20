@@ -885,8 +885,8 @@ export function healAuthorRegistryRecord(
     .find((handle): handle is string => Boolean(handle)) || null;
 
   const healedArticles: RegistryAuthorArticle[] = [];
-  const healedCanonicalKeys = new Set<string>();
-  const healedXArticleIds = new Set<string>();
+  const healedCanonicalKeys = new Map<string, number>();
+  const healedXArticleIds = new Map<string, number>();
   const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
@@ -919,24 +919,22 @@ export function healAuthorRegistryRecord(
       reclassifiedCount += 1;
     }
     const canonicalKey = canonicalizeArticleUrlForDedup(normalized.url);
-    if (canonicalKey && healedCanonicalKeys.has(canonicalKey)) {
-      droppedCount += 1;
-      continue;
-    }
-    if (normalized.x_article_id && healedXArticleIds.has(normalized.x_article_id)) {
-      droppedCount += 1;
-      continue;
-    }
     const xSourcePostId = registryArticleXSourcePostId(normalized);
-    const xDuplicateIdx = xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined;
-    if (xDuplicateIdx !== undefined) {
-      healedArticles[xDuplicateIdx] = mergeRegistryArticlePair(healedArticles[xDuplicateIdx], normalized);
+    const existingIdx =
+      (canonicalKey ? healedCanonicalKeys.get(canonicalKey) : undefined) ??
+      (normalized.x_article_id ? healedXArticleIds.get(normalized.x_article_id) : undefined) ??
+      (xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined);
+    // The first occurrence owns the position. Later copies can supply missing
+    // credits and evidence, and may be the first to carry an alternate ID.
+    const idx = existingIdx ?? healedArticles.length;
+    if (canonicalKey) healedCanonicalKeys.set(canonicalKey, idx);
+    if (normalized.x_article_id) healedXArticleIds.set(normalized.x_article_id, idx);
+    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, idx);
+    if (existingIdx !== undefined) {
+      healedArticles[idx] = mergeRegistryArticlePair(healedArticles[idx], normalized);
       droppedCount += 1;
       continue;
     }
-    if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
-    if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
-    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, healedArticles.length);
     healedArticles.push(normalized);
   }
 
