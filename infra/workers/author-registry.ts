@@ -17,7 +17,7 @@ import { authorFetch } from "./author-budget";
 
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
-import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
+import { isExcludedAuthorWork, isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import {  sha256Hex } from "./r2-cache";
 
@@ -439,13 +439,13 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     const path = canonicalHost === "x.com" ? rawPath.toLowerCase() : rawPath;
     const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
     const semanticParams = new URLSearchParams();
-    Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
+    parsed.searchParams.forEach((value, key) => {
       const lower = key.toLowerCase();
       if (lower.startsWith("utm_") || trackingParams.has(lower)) return;
-      for (const value of parsed.searchParams.getAll(key)) {
-        semanticParams.append(key, value);
-      }
+      semanticParams.append(key, value);
     });
+    // Stable sort orders fields while preserving the order and multiplicity of repeated values.
+    semanticParams.sort();
     const query = semanticParams.toString();
     return `https://${canonicalHost}${path}${query ? `?${query}` : ""}`;
   } catch {
@@ -515,12 +515,7 @@ export function normalizeAuthorContentKind(
   let cleaned = (raw || "").trim().toLowerCase();
   if (cleaned === "podcast_episode") cleaned = "podcast";
   if (cleaned === "x_post") cleaned = "x_article";
-  // Substack `/s/` section index/archive pages are never author works regardless of how
-  // an upstream classifier tagged them — they belong in the excluded ledger only.
-  const rawUrl = (options?.url || "").trim();
-  if (rawUrl && /\.substack\.com\/s\//i.test(rawUrl)) {
-    return "excluded_non_article";
-  }
+  if (isExcludedAuthorWork(cleaned, options?.url)) return "excluded_non_article";
   if (cleaned && cleaned !== "article" && VALID_CONTENT_KIND_SET.has(cleaned)) {
     return cleaned as AuthorContentKind;
   }
@@ -885,8 +880,8 @@ export function healAuthorRegistryRecord(
     .find((handle): handle is string => Boolean(handle)) || null;
 
   const healedArticles: RegistryAuthorArticle[] = [];
-  const healedCanonicalKeys = new Set<string>();
-  const healedXArticleIds = new Set<string>();
+  const healedCanonicalKeys = new Map<string, number>();
+  const healedXArticleIds = new Map<string, number>();
   const healedXSourcePostIds = new Map<string, number>();
   let droppedCount = 0;
   let reclassifiedCount = 0;
@@ -919,24 +914,22 @@ export function healAuthorRegistryRecord(
       reclassifiedCount += 1;
     }
     const canonicalKey = canonicalizeArticleUrlForDedup(normalized.url);
-    if (canonicalKey && healedCanonicalKeys.has(canonicalKey)) {
-      droppedCount += 1;
-      continue;
-    }
-    if (normalized.x_article_id && healedXArticleIds.has(normalized.x_article_id)) {
-      droppedCount += 1;
-      continue;
-    }
     const xSourcePostId = registryArticleXSourcePostId(normalized);
-    const xDuplicateIdx = xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined;
-    if (xDuplicateIdx !== undefined) {
-      healedArticles[xDuplicateIdx] = mergeRegistryArticlePair(healedArticles[xDuplicateIdx], normalized);
+    const existingIdx =
+      (canonicalKey ? healedCanonicalKeys.get(canonicalKey) : undefined) ??
+      (normalized.x_article_id ? healedXArticleIds.get(normalized.x_article_id) : undefined) ??
+      (xSourcePostId ? healedXSourcePostIds.get(xSourcePostId) : undefined);
+    // The first occurrence owns the position. Later copies can supply missing
+    // credits and evidence, and may be the first to carry an alternate ID.
+    const idx = existingIdx ?? healedArticles.length;
+    if (canonicalKey) healedCanonicalKeys.set(canonicalKey, idx);
+    if (normalized.x_article_id) healedXArticleIds.set(normalized.x_article_id, idx);
+    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, idx);
+    if (existingIdx !== undefined) {
+      healedArticles[idx] = mergeRegistryArticlePair(healedArticles[idx], normalized);
       droppedCount += 1;
       continue;
     }
-    if (canonicalKey) healedCanonicalKeys.add(canonicalKey);
-    if (normalized.x_article_id) healedXArticleIds.add(normalized.x_article_id);
-    if (xSourcePostId) healedXSourcePostIds.set(xSourcePostId, healedArticles.length);
     healedArticles.push(normalized);
   }
 
@@ -1001,6 +994,7 @@ export function computeAuthorArticleFacets(
       audioUrl: raw.audio_url,
       authoritative: raw.kind_authoritative === true,
     });
+    if (kind === "excluded_non_article") continue;
     kindSet.add(kind);
     const domain = extractArticleOwnDomain(raw.url, raw.source_domain);
     if (domain && !domainSet.has(domain)) {
@@ -1067,7 +1061,7 @@ export function mergePaginationLedgers(input: {
 /**
  * Deduplicates incoming articles against existing articles by canonical URL SHA-256 hash
  * (and normalized title), preserving existing item indices for cursor pagination stability
- * and appending genuinely new works up to `maxCount` (default 200).
+ * and appending genuinely new works up to `maxCount`. Later duplicates can still enrich those works.
  */
 function xSourcePostIdFromRegistryUrl(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -1295,6 +1289,9 @@ export async function deduplicateAndMergeArticles(
       merged[existingIdx] = mergeRegistryArticlePair(merged[existingIdx], norm);
       continue;
     }
+    // Cap new slots only. A later row can still carry a coauthor credit,
+    // publication date or other evidence for a work already in the list.
+    if (merged.length >= cap) continue;
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
     const titleDomain = normalizeRegistryDomain(norm.source_domain || (() => {
@@ -1309,7 +1306,6 @@ export async function deduplicateAndMergeArticles(
     // canonical URLs (for example a two-part essay published a month apart). Title-only fallback
     // is therefore exclusively a cross-platform dedupe heuristic, never a same-domain drop rule.
     if (norm.x_article_verified !== true && titleDomains && !titleDomains.has(titleDomain)) continue;
-    if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
     if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);

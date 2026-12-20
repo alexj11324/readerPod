@@ -225,12 +225,15 @@ export async function corroboratePublisherArchive(
   fetchImpl: typeof fetch = fetch,
   classification?: { failureStatus: number | null }
 ): Promise<string | null> {
-  const slug = authorName
-    .trim()
-    .toLowerCase()
+  const normalizedTarget = authorName.normalize("NFC").trim().toLowerCase().replace(/\s+/g, " ");
+  // A non-Latin name still has a usable archive path. Only the URL is
+  // transliterated where possible. Match the complete name on the page.
+  const slug = encodeURIComponent(normalizedTarget
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
     .replace(/[.’']/g, "")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, "-")
+    .replace(/^-+|-+$/g, ""));
   if (!slug) return null;
   // Candidate author-archive URL shapes by platform family. These are probe targets:
   // corroboration requires a 200 page that actually names the author as a writer there.
@@ -243,7 +246,12 @@ export async function corroboratePublisherArchive(
     `https://${candidate.domain}/by/${slug}`,
     `https://www.${candidate.domain}/contributors/${slug}`,
   ];
-  const normalizedTarget = authorName.trim().toLowerCase().replace(/\s+/g, " ");
+  const nameChar = "[\\p{L}\\p{M}\\p{N}]";
+  const exactName = `(?<!${nameChar})${normalizedTarget.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!${nameChar})`;
+  const roleEvidence = new RegExp(
+    `(?:${exactName}[^.]{0,120}(?:staff writer|columnist|correspondent|contributing writer|contributing editor|author|writer))|(?:(?:staff writer|columnist|correspondent|contributing writer|contributing editor|articles? by|more from|written by)[^.]{0,120}${exactName})`,
+    "iu"
+  );
   for (const url of probes) {
     try {
       const resp = await fetchImpl(url, {
@@ -262,7 +270,7 @@ export async function corroboratePublisherArchive(
       }
       const html = await resp.text();
       if (html.length > 2_000_000) continue;
-      const text = html
+      const text = html.normalize("NFC")
         .replace(/<script[\s\S]*?<\/script>/gi, " ")
         .replace(/<style[\s\S]*?<\/style>/gi, " ")
         .replace(/<[^>]+>/g, " ")
@@ -280,10 +288,6 @@ export async function corroboratePublisherArchive(
       // context (byline/archive listing), not merely share the slug. A namesake collision
       // page typically names the person only in non-role contexts or names someone else
       // in the role slot — fail closed in that case.
-      const roleEvidence = new RegExp(
-        `(?:${normalizedTarget.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^.]{0,120}(?:staff writer|columnist|correspondent|contributing writer|contributing editor|author|writer))|(?:(?:staff writer|columnist|correspondent|contributing writer|contributing editor|articles? by|more from|written by)[^.]{0,120}${normalizedTarget.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`,
-        "i"
-      );
       if (!roleEvidence.test(text)) continue;
       // Negative guard: "no results", error pages, or search pages are not corroboration.
       if (/no results|page not found|404|nothing found/.test(text.slice(0, 2000))) continue;
