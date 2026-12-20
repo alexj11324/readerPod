@@ -192,8 +192,11 @@ export const CleanSummaryBulletSchema = z
     message: "summary bullets must not contain inline citation or control markers",
   });
 
+const MIN_SUMMARY_BULLETS = 4;
+const MAX_SUMMARY_BULLETS = 5;
+
 export const ArticleSummarySchema = z.object({
-  bullets: z.array(CleanSummaryBulletSchema).min(4).max(5),
+  bullets: z.array(CleanSummaryBulletSchema).min(MIN_SUMMARY_BULLETS).max(MAX_SUMMARY_BULLETS),
 });
 
 export type ArticleSummaryOutput = z.infer<typeof ArticleSummarySchema>;
@@ -230,11 +233,27 @@ export function visibleChatAnswerFromPartial(partial: unknown): string {
 }
 
 function normalizeBulletText(text: string): string {
-  return text
+  const cleaned = text
     .replace(/^\s*(?:[-*•]\s+|\d{1,3}[.)]\s+|\d{1,3}、\s*)/, "")
     .replace(/\s+/g, " ")
     .replace(/\s+([，。！？；：、.,!?;:])/g, "$1")
     .trim();
+  // Formatting marks alone do not form a visible bullet. Keep them inside
+  // real text where they can affect direction or the shape of a character.
+  return /[^\s\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(cleaned) ? cleaned : "";
+}
+
+// Spec 005 counts what appears on the summary card after list formatting.
+// Check saved copies too, since previous versions could cache a short list.
+export function isCompleteSummaryMarkdown(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const lines = value.split(/\r?\n/, MAX_SUMMARY_BULLETS + 1);
+  if (lines.length < MIN_SUMMARY_BULLETS || lines.length > MAX_SUMMARY_BULLETS) return false;
+  return lines.every(line =>
+    line.startsWith("- ") &&
+    normalizeBulletText(line.slice(2)).length > 0 &&
+    !containsForbiddenInlineMarkers(line)
+  );
 }
 
 export function summaryBulletsToMarkdown(bullets: readonly string[]): string {

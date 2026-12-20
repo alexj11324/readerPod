@@ -7,6 +7,7 @@ import {
 } from "./provider";
 import {
   ArticleSummarySchema,
+  isCompleteSummaryMarkdown,
   summaryBulletsToMarkdown,
   visibleSummaryMarkdownFromPartial,
 } from "./schemas";
@@ -88,6 +89,14 @@ function requireCompleteSummary(finishReason: string): void {
   }
 }
 
+function completedSummaryText(bullets: readonly string[]): string {
+  const markdown = summaryBulletsToMarkdown(bullets);
+  if (!isCompleteSummaryMarkdown(markdown)) {
+    throw new Error("Summary did not contain four or five visible takeaways");
+  }
+  return markdown;
+}
+
 export async function generateArticleSummary(
   env: AISummaryEnv,
   params: {
@@ -114,12 +123,8 @@ export async function generateArticleSummary(
   });
 
   requireCompleteSummary(result.finishReason);
-  const answerMarkdown = summaryBulletsToMarkdown(result.output.bullets);
-  if (!answerMarkdown) {
-    throw new Error("AI SDK structured summary returned empty bullets");
-  }
   return {
-    answerMarkdown,
+    answerMarkdown: completedSummaryText(result.output.bullets),
     providerModel: summaryModelId(env),
   };
 }
@@ -215,10 +220,7 @@ export function handleAISummarySseStream(params: {
           requireCompleteSummary(await result.finishReason);
           const output = await result.output;
           if (closed) return;
-          const answerMarkdown = summaryBulletsToMarkdown(output.bullets);
-          if (!answerMarkdown) {
-            throw new Error("AI SDK structured summary returned empty bullets");
-          }
+          const answerMarkdown = completedSummaryText(output.bullets);
 
           emitMarkdown(answerMarkdown, true);
 

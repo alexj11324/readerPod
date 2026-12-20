@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   ArticleSummarySchema,
   CleanFolioAnswerMarkdownSchema,
+  isCompleteSummaryMarkdown,
   summaryBulletsToMarkdown,
   visibleChatAnswerFromPartial,
   visibleSummaryMarkdownFromPartial,
@@ -15,6 +16,23 @@ const claims = [
   "10,000 readers took part in the survey.",
   "1.2 万名读者参与了调研。",
 ];
+
+test("a stored summary needs four or five visible takeaways in any order", () => {
+  for (const newline of ["\n", "\r\n"]) {
+    for (let size = 0; size <= 7; size++) {
+      const lines = Array.from({ length: size }, (_, i) => "- " + claims[i % claims.length]);
+      assert.equal(isCompleteSummaryMarkdown(lines.join(newline)), size === 4 || size === 5);
+      for (let index = 0; index < size; index++) {
+        for (const blank of ["", " 1、  ", "\t", "\u200b", "\u0000", "\ufe0f", " [[p1]]"]) {
+          assert.equal(isCompleteSummaryMarkdown(lines.with(index, "- " + blank).join(newline)), false);
+        }
+      }
+    }
+  }
+  for (const value of [null, undefined, [], {}, "Unformatted conclusion"]) {
+    assert.equal(isCompleteSummaryMarkdown(value), false);
+  }
+});
 
 test("list markers disappear without stripping numeric claims or changing bullet order", () => {
   for (const marker of ["", "- ", "* ", "• ", "1. ", "12) ", "1、", "21、 "]) {

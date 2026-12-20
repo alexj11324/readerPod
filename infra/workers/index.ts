@@ -101,6 +101,7 @@ import {
   handleAISummarySseStream,
   handleCachedAISummarySseReplay,
 } from "./ai/summary";
+import { isCompleteSummaryMarkdown } from "./ai/schemas";
 import {
   folioChatModelId,
   generateFolioChatStructured,
@@ -2695,7 +2696,7 @@ export async function handleLiveCoReaderAsk(
                 answer_markdown?: string;
                 citations?: Array<{ locator_id: string; quoted_text?: string }>;
               };
-              if (cached.answer_markdown?.trim()) {
+              if (isCompleteSummaryMarkdown(cached.answer_markdown)) {
                 if (wantsSseStream) {
                   return handleCachedAISummarySseReplay({
                     providerModel: cached.provider_model || `google-vertex-ai/google/${VERTEX_MODEL}`,
