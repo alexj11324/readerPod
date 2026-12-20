@@ -105,3 +105,36 @@ describe("publisher archive corroboration", () => {
     assert.equal(url, null);
   });
 });
+
+describe("publisher archive identity boundaries", () => {
+  const candidate = { publication: "Journal", domain: "journal.example" };
+
+  for (const [name, slug] of [["Jane Smith", "jane-smith"], ["Anne Noël", "anne-noel"], ["Jo Reed", "jo-reed"], ["金明", encodeURIComponent("金明")]]) {
+    it("checks complete role names on all archive paths for " + name, async () => {
+      for (const route of ["authors", "author", "by", "contributors"]) {
+        const expected = "https://www.journal.example/" + route + "/" + slug;
+        for (const credit of [name, name.normalize("NFD"), name + "son", name + "é", name + "1", "X" + name]) {
+          const same = credit.normalize("NFC") === name;
+          for (const text of ["Articles by " + credit, credit + " is a staff writer here."]) {
+            const actual = await corroboratePublisherArchive(candidate, name, async url =>
+              url === expected ? htmlResponse("<h1>" + text + "</h1>") : htmlResponse("", 404));
+            assert.equal(actual, same ? expected : null, text + " at " + expected);
+          }
+        }
+      }
+    });
+  }
+
+  it("recognizes child feeds and feed extensions without borrowing a similar profile", async () => {
+    const { feedUrlMatchesProfilePrefix } = await import("../author-rsshub.ts");
+    for (const slug of ["jane-smith", "josé", "金明", "a.b"]) {
+      const base = "https://journal.example/author/" + slug;
+      for (const suffix of ["", "/", "/rss", "/feed/", ".rss", ".xml", ".atom", ".json", "/feed/atom.xml"]) {
+        assert.equal(feedUrlMatchesProfilePrefix(base + suffix + "?lang=en", base + "/"), true, suffix);
+      }
+      for (const extra of ["son", "2", "宇", "-other", ".writer", ".rss-other"]) {
+        assert.equal(feedUrlMatchesProfilePrefix(base + extra + "/rss", base), false, slug + extra);
+      }
+    }
+  });
+});
