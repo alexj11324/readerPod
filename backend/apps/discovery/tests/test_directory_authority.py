@@ -968,3 +968,128 @@ def test_directory_authority_uses_indexed_publisher_lookup_and_consolidated_cata
     )
     assert any(f"limit {SOURCE_TOPICS_SAMPLE_LIMIT}" in sql for sql in direct_catalog_queries)
 
+
+def test_directory_authority_emits_safe_https_icon_and_avatar_urls_and_rejects_unsafe_or_dirty_titles(
+    authority_client,
+):
+    now = timezone.now()
+    r2_asset_hex = "a" * 64
+
+    # 1. Source backed by PublisherProfile with R2 icon_r2_key -> emits immutable https://.../v1/publishers/asset/<key>
+    r2_source = DiscoverySource.objects.create(
+        name="Systems Gazette",
+        feed_url="https://sysgazette.example.org/feed.xml",
+        site_domain="sysgazette.example.org",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    PublisherProfile.objects.create(
+        domain="sysgazette.example.org",
+        display_name="Systems Gazette",
+        icon_r2_key=f"publishers/assets/{r2_asset_hex}.png",
+        logo_source_url="https://fallback.example.org/logo.png",
+    )
+
+    # 2. Source backed by PublisherProfile with https logo_source_url only
+    https_logo_source = DiscoverySource.objects.create(
+        name="Design Dispatch",
+        feed_url="https://designdispatch.example.org/rss.xml",
+        site_domain="designdispatch.example.org",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    PublisherProfile.objects.create(
+        domain="designdispatch.example.org",
+        display_name="Design Dispatch",
+        logo_source_url="https://cdn.designdispatch.example.org/mark.png",
+    )
+
+    # 3. Source backed by PublisherProfile with unsafe SSRF / non-HTTPS logo_source_url -> icon_url MUST be None
+    unsafe_logo_source = DiscoverySource.objects.create(
+        name="Unsafe Icon Blog",
+        feed_url="https://unsafeicon.example.org/rss.xml",
+        site_domain="unsafeicon.example.org",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    PublisherProfile.objects.create(
+        domain="unsafeicon.example.org",
+        display_name="Unsafe Icon Blog",
+        logo_source_url="http://127.0.0.1/internal-logo.png",
+    )
+
+    # 4. Source with raw URL as name -> falls back to clean site_domain (never raw feed_url!)
+    url_named_source = DiscoverySource.objects.create(
+        name="https://blog.fivest.one/feed",
+        feed_url="https://blog.fivest.one/feed",
+        site_domain="blog.fivest.one",
+        is_active=True,
+        is_withdrawn=False,
+    )
+
+    # 5. Writers: safe https avatar_source_url, relative avatar_r2_key, unsafe http://127.0.0.1 avatar, and dirty Unknown author name
+    writer_https = AuthorProfile.objects.create(
+        display_name="Clara Chen",
+        normalized_name="clara chen",
+        primary_domain="clarachen.example.org",
+        feed_url="https://clarachen.example.org/rss.xml",
+        avatar_source_url="https://cdn.clarachen.example.org/avatar.jpg",
+        identity_conflict=False,
+        article_count=10,
+        verified_at=now,
+    )
+    writer_r2 = AuthorProfile.objects.create(
+        display_name="Devon Park",
+        normalized_name="devon park",
+        primary_domain="devonpark.example.org",
+        feed_url="https://devonpark.example.org/atom.xml",
+        avatar_r2_key="authors/avatars/devon-park.webp",
+        identity_conflict=False,
+        article_count=8,
+        verified_at=now,
+    )
+    writer_unsafe = AuthorProfile.objects.create(
+        display_name="Unsafe Avatar Writer",
+        normalized_name="unsafe avatar writer",
+        primary_domain="unsafeavatar.example.org",
+        feed_url="https://unsafeavatar.example.org/rss.xml",
+        avatar_source_url="http://127.0.0.1:8080/avatar.png",
+        identity_conflict=False,
+        article_count=5,
+    )
+    AuthorProfile.objects.create(
+        display_name="Unknown author (dirty.example.org)",
+        normalized_name="unknown author",
+        primary_domain="dirty.example.org",
+        feed_url="https://dirty.example.org/rss.xml",
+        identity_conflict=False,
+        article_count=5,
+    )
+
+    resp = authority_client.get("/discover/catalog/directory-authority", headers=AUTH_HEADERS)
+    assert resp.status_code == 200, resp.content
+    body = resp.json()
+
+    sources_by_url = {s["feed_url"]: s for s in body["sources"]}
+    assert (
+        sources_by_url[r2_source.feed_url]["icon_url"]
+        == f"https://getreaderpod.app/v1/publishers/asset/{r2_asset_hex}.png"
+    )
+    assert (
+        sources_by_url[https_logo_source.feed_url]["icon_url"]
+        == "https://cdn.designdispatch.example.org/mark.png"
+    )
+    assert sources_by_url[unsafe_logo_source.feed_url]["icon_url"] is None
+    assert sources_by_url[url_named_source.feed_url]["title"] == "blog.fivest.one"
+    assert not sources_by_url[url_named_source.feed_url]["title"].startswith("http")
+
+    writers_by_id = {w["id"]: w for w in body["writers"]}
+    assert writers_by_id[str(writer_https.id)]["avatar_url"] == "https://cdn.clarachen.example.org/avatar.jpg"
+    assert (
+        writers_by_id[str(writer_r2.id)]["avatar_url"]
+        == "https://getreaderpod.app/v1/authors/avatar/devon-park.webp"
+    )
+    assert writers_by_id[str(writer_unsafe.id)]["avatar_url"] is None
+    assert not any(w["name"].lower().startswith("unknown author") for w in body["writers"])
+
+

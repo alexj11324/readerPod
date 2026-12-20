@@ -16,8 +16,12 @@ import {
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
   DISCOVER_AUTHORITY_TIMEOUT_MS,
+  EXCLUDED_DIRECTORY_PROVENANCES,
+  LIVE_AUTHORITY_POPULAR_PROVENANCES,
+  MIN_POPULAR_ITEMS_PER_LANGUAGE,
   RSSHUB_SYNC_TIMEOUT_MS,
   STARTER_PACK_ACCENT_TOKENS,
+  UNRANKED_REGISTRY_PROVENANCES,
   assembleDynamicStarterPacks,
   buildRankedDirectoryItems,
   computeDynamicAuthorityScore,
@@ -25,6 +29,9 @@ import {
   fetchDiscoverDirectoryAuthority,
   fetchRssHubContainerPopularRoutes,
   getFeedDirectoryConfig,
+  hasLivePopularAuthority,
+  isDirtyDirectoryTitle,
+  isNoisyRssHubRouteTitle,
   isThirdPartyFeedProxyUrl,
   lookupDomainInIndex,
   mapWithConcurrency,
@@ -35,12 +42,14 @@ import {
   parseKoreanTechBlogsMarkdown,
   parseLobstersStories,
   parseOpmlFeeds,
+  parseRssHubPopularRoutesPayload,
   parseSmallwebDomainIndex,
   parseTidingsFeedsJson,
   parseTimqianBlogsCsv,
   parseYamadashyFeedInfoList,
   runRollingLivenessProbe,
   sanitizeBareAmpersands,
+  sanitizeSafeHttpsIconUrl,
   syncLiveFeedDirectory,
 } from "../directory-sync.ts";
 import worker from "../index.ts";
@@ -74,7 +83,7 @@ function createMemoryR2(initial = {}) {
 }
 
 describe("Dynamic Authoritative Feed Directory Sync & Scoring Engine (PR 2/3)", () => {
-  it("shared/feed-directory-config.json is 100% pure-structural with zero hardcoded publications/item_ids, 8 generic route_builders, 6 language-agnostic topic recipes, and compliant licenses", () => {
+  it("shared/feed-directory-config.json is 100% pure-structural with zero hardcoded publications/item_ids, 8 generic route_builders, empty starter_pack_recipes [], and compliant manifest", () => {
     const rawText = fs.readFileSync(path.join(REPO_ROOT, "shared/feed-directory-config.json"), "utf8");
     assert.equal(rawText.includes("sparkles"), false, "Config must never contain sparkles icon");
     assert.equal(rawText.includes('"item_ids"'), false, "Config must contain ZERO hardcoded item_ids");
@@ -101,30 +110,16 @@ describe("Dynamic Authoritative Feed Directory Sync & Scoring Engine (PR 2/3)", 
       assert.equal(builder.icon.includes("sparkles"), false);
     }
 
-    // Exact 6 purely language-agnostic Topic Starter Pack recipes (#144)
-    assert.equal(cfg.starter_pack_recipes.length, 6);
-    assert.deepEqual(
-      cfg.starter_pack_recipes.map((r) => r.id),
-      ["ai-frontier", "engineering", "deep-essays", "podcasts", "news-business", "design-culture"]
-    );
-    const requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"];
-    const allowedTokens = new Set(STARTER_PACK_ACCENT_TOKENS);
-    for (const recipe of cfg.starter_pack_recipes) {
-      assert.equal(recipe.icon.includes("sparkles"), false);
-      assert.ok(allowedTokens.has(recipe.accent_token), `Invalid accent_token on ${recipe.id}`);
-      assert.equal(recipe.max_items, 8);
-      assert.equal(recipe.max_per_domain, 1);
-      assert.deepEqual(recipe.languages, [], `Recipe ${recipe.id} must be language-agnostic`);
-      for (const loc of requiredLocales) {
-        assert.ok(recipe.title[loc]?.trim(), `Missing title.${loc} on ${recipe.id}`);
-        assert.ok(recipe.subtitle[loc]?.trim(), `Missing subtitle.${loc} on ${recipe.id}`);
-      }
-      // Guard against region/language-branded starter pack titles
-      assert.doesNotMatch(recipe.id, /chinese|east-asian|japanese|korean|french|spanish|zh-hant/i);
-    }
+    // Starter Packs retired ("直接下掉 Starter Pack · 宁缺毋滥") — empty array kept for D6 schema compatibility
+    assert.ok(Array.isArray(cfg.starter_pack_recipes));
+    assert.equal(cfg.starter_pack_recipes.length, 0);
+    assert.ok(STARTER_PACK_ACCENT_TOKENS.length > 0);
 
-    // Strict license compliance: official_api | MIT | CC0-1.0 ONLY
-    assert.ok(cfg.authoritative_sources_manifest.length >= 18);
+    // Strict license compliance: official_api | MIT | CC0-1.0 ONLY; Kagi Small Web & RSSHub dumps excluded
+    assert.ok(cfg.authoritative_sources_manifest.length >= 16);
+    const manifestIds = new Set(cfg.authoritative_sources_manifest.map((s) => s.id));
+    assert.equal(manifestIds.has("kagi_smallweb_atom"), false);
+    assert.equal(manifestIds.has("rsshub_container_popular"), false);
     for (const src of cfg.authoritative_sources_manifest) {
       assert.ok(
         ALLOWED_MANIFEST_LICENSES.has(src.license),
@@ -139,6 +134,8 @@ describe("Dynamic Authoritative Feed Directory Sync & Scoring Engine (PR 2/3)", 
       "Introduction, Address, RSS feed, tags",
       '"Indie Tech, Notes", https://indie.example.cn/, https://indie.example.cn/feed.xml, 编程; 前端; 开源',
       "Taipei Essays, https://essays.example.tw/, https://essays.example.tw/atom.xml, 隨筆; 設計",
+      "https://blog.fivest.one/feed, https://blog.fivest.one/, https://blog.fivest.one/feed, 科技",
+      "Unknown author (dirty.example.cn), https://dirty.example.cn/, https://dirty.example.cn/rss.xml, 科技",
       "Proxy Feed, https://bad.example.cn/, https://rsshub.app/bad/feed, 科技",
       "Private SSRF, http://127.0.0.1/, http://127.0.0.1/feed.xml, 科技",
     ].join("\r\n");
@@ -383,6 +380,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
           site_domain: "science.example.org",
           title: "Science Longform",
           subtitle: "Deep science reporting",
+          icon_url: "https://cdn.science.example.org/icon.png",
           language: "en",
           categories: ["science"],
           source_kind: "feed",
@@ -400,10 +398,19 @@ export const FEED_INFO_LIST = createFeedInfoList([
           site_domain: "single-sub.example.org",
           title: "Single Sub Blog",
           subtitle: "",
+          icon_url: "http://127.0.0.1/ssrf-icon.png",
           language: "en",
           categories: ["engineering"],
           active_subscribers: 1,
           authority_score: 60,
+        },
+        {
+          feed_url: "https://blog.fivest.one/feed",
+          site_url: "https://blog.fivest.one",
+          site_domain: "blog.fivest.one",
+          title: "https://blog.fivest.one/feed",
+          language: "en",
+          authority_score: 50,
         },
       ],
       writers: [
@@ -413,6 +420,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
           domain: "elenavance.example.org",
           publication: "Vance Lab Notes",
           bio: "Computational biology essays",
+          avatar_url: "https://cdn.elenavance.example.org/portrait.webp",
           feed_url: "https://elenavance.example.org/rss.xml",
           site_url: "https://elenavance.example.org",
           language: "en",
@@ -422,13 +430,26 @@ export const FEED_INFO_LIST = createFeedInfoList([
           last_published_at: "2026-12-18T00:00:00Z",
           authority_score: 82,
         },
+        {
+          id: "22222222-2222-2222-2222-222222222222",
+          name: "Unknown author (bad.example.org)",
+          domain: "bad.example.org",
+          avatar_url: "javascript:alert(1)",
+          feed_url: "https://bad.example.org/rss.xml",
+          site_url: "https://bad.example.org",
+          language: "en",
+          authority_score: 70,
+        },
       ],
     });
     assert.equal(discoverParsed.sources.length, 2);
     assert.equal(discoverParsed.sources[0].subscriber_count, 18);
+    assert.equal(discoverParsed.sources[0].icon_url, "https://cdn.science.example.org/icon.png");
     assert.equal(discoverParsed.sources[1].subscriber_count, null, "subscriber_count < 2 must be null");
+    assert.equal(discoverParsed.sources[1].icon_url, null, "unsafe http://127.0.0.1 icon_url must be rejected");
     assert.equal(discoverParsed.writers.length, 1);
     assert.equal(discoverParsed.writers[0].author_id, "11111111-1111-1111-1111-111111111111");
+    assert.equal(discoverParsed.writers[0].icon_url, "https://cdn.elenavance.example.org/portrait.webp");
     assert.equal(discoverParsed.writers[0].source_kind, "writer");
 
     // Graceful no-op when Discover backend is unavailable or secret missing
@@ -473,9 +494,30 @@ export const FEED_INFO_LIST = createFeedInfoList([
       if (url.includes("itunes.apple.com/lookup")) {
         return Response.json({
           results: [
-            { collectionId: 1001, collectionName: "Show One", artistName: "Host A", feedUrl: "https://feeds.example.org/show-one.xml", primaryGenreName: "Technology" },
-            { collectionId: 1002, collectionName: "Unsafe SSRF", artistName: "Bad", feedUrl: "http://127.0.0.1:8080/internal.xml" },
-            { collectionId: 1003, collectionName: "Tech Genre #1", artistName: "Tech Network", feedUrl: "https://feeds.example.org/tech-genre.xml", primaryGenreName: "Technology" },
+            {
+              collectionId: 1001,
+              collectionName: "Show One",
+              artistName: "Host A",
+              feedUrl: "https://feeds.example.org/show-one.xml",
+              primaryGenreName: "Technology",
+              artworkUrl600: "https://is1-ssl.mzstatic.com/image/thumb/show-one/600x600bb.jpg",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/show-one/100x100bb.jpg",
+            },
+            {
+              collectionId: 1002,
+              collectionName: "Unsafe SSRF",
+              artistName: "Bad",
+              feedUrl: "http://127.0.0.1:8080/internal.xml",
+            },
+            {
+              collectionId: 1003,
+              collectionName: "Tech Genre #1",
+              artistName: "Tech Network",
+              feedUrl: "https://feeds.example.org/tech-genre.xml",
+              primaryGenreName: "Technology",
+              artworkUrl600: "http://127.0.0.1/unsafe.jpg",
+              artworkUrl100: "https://is1-ssl.mzstatic.com/image/thumb/tech-genre/100x100bb.jpg",
+            },
           ],
         });
       }
@@ -485,13 +527,20 @@ export const FEED_INFO_LIST = createFeedInfoList([
     const items = await fetchApplePodcastsChartsForStorefront("us", { fetchImpl: mockFetch, includeGenres: true });
     assert.equal(items.length, 2);
     assert.equal(items[0].source_badge, "Apple Podcasts #1");
+    assert.equal(items[0].icon_url, "https://is1-ssl.mzstatic.com/image/thumb/show-one/600x600bb.jpg");
     assert.equal(items[0].subscriber_count, null);
-    assert.ok(items.some((i) => i.feed_url === "https://feeds.example.org/tech-genre.xml" && i.categories.includes("ai-tech")));
+    const techGenre = items.find((i) => i.feed_url === "https://feeds.example.org/tech-genre.xml");
+    assert.ok(techGenre && techGenre.categories.includes("ai-tech"));
+    assert.equal(
+      techGenre.icon_url,
+      "https://is1-ssl.mzstatic.com/image/thumb/tech-genre/100x100bb.jpg",
+      "Unsafe artworkUrl600 must fall back safely to https artworkUrl100"
+    );
     assert.equal(items.some((i) => i.feed_url.includes("127.0.0.1")), false);
     assert.ok(requestedUrls.some((u) => u.includes("genre=1318")));
   });
 
-  it("fetchRssHubContainerPopularRoutes uses real /api/category/{popular,programming,new-media} + /api/namespace fallback (NEVER dead /api/routes!) and explicitly stops container", async () => {
+  it("fetchRssHubContainerPopularRoutes queries ONLY /api/category/popular (never /api/category/programming or /api/category/new-media or /api/routes), filters noisy routes & fixes course categories, never auto-tags /api/namespace fallback as popular, and stops container", async () => {
     const calledPaths = [];
     let stopCalled = false;
     const mockContainer = {
@@ -506,6 +555,27 @@ export const FEED_INFO_LIST = createFeedInfoList([
           }
           if (u.pathname === "/api/category/popular") {
             return Response.json({
+              dangdang: {
+                name: "当当开放平台",
+                url: "open.dangdang.com",
+                lang: "zh-CN",
+                categories: ["programming"],
+                routes: { "/notice": { name: "公告", example: "/dangdang/notice" } },
+              },
+              dbaplus: {
+                name: "dbaplus社群",
+                url: "dbaplus.cn",
+                lang: "zh-CN",
+                categories: ["programming"],
+                routes: { "/event": { name: "活动", example: "/dbaplus/event" } },
+              },
+              open163: {
+                name: "网易公开课",
+                url: "open.163.com",
+                lang: "zh-CN",
+                categories: ["new-media"],
+                routes: { "/latest": { name: "最新课程", example: "/open163/latest" } },
+              },
               github: {
                 name: "GitHub",
                 url: "github.com",
@@ -520,10 +590,6 @@ export const FEED_INFO_LIST = createFeedInfoList([
                   },
                 },
               },
-            });
-          }
-          if (u.pathname === "/api/category/programming") {
-            return Response.json({
               gated: {
                 name: "Gated",
                 url: "gated.example.com",
@@ -540,20 +606,22 @@ export const FEED_INFO_LIST = createFeedInfoList([
     };
 
     const routes = await fetchRssHubContainerPopularRoutes({ RSSHUB_CONTAINER: mockContainer });
-    assert.equal(routes.length, 1);
-    assert.equal(routes[0].feed_url, "rsshub://github/trending/daily/any");
-    assert.equal(routes[0].source_badge, "RSSHub Popular");
+    assert.equal(routes.length, 2);
+    assert.equal(routes.some((r) => /当当开放平台|dbaplus/.test(r.title)), false, "Noisy admin/event routes must be filtered");
+    const openCourse = routes.find((r) => r.feed_url === "rsshub://open163/latest");
+    assert.ok(openCourse);
+    assert.equal(openCourse.categories.includes("news"), false, "Educational/course routes must not be misclassified as news");
+    assert.ok(openCourse.categories.includes("science"));
+    const ghRoute = routes.find((r) => r.feed_url === "rsshub://github/trending/daily/any");
+    assert.ok(ghRoute);
+    assert.equal(ghRoute.source_badge, "RSSHub Popular");
     assert.equal(stopCalled, true, "RssHubContainer must be stopped after background sync");
-    assert.equal(
-      calledPaths.some((p) => p.includes("/api/routes")),
-      false,
-      "Must NEVER call dead /api/routes endpoint"
-    );
+    assert.equal(calledPaths.some((p) => p.includes("/api/routes")), false, "Must NEVER call dead /api/routes endpoint");
+    assert.equal(calledPaths.some((p) => p.includes("/api/category/programming")), false, "Must NOT query alphabetical /api/category/programming dump");
+    assert.equal(calledPaths.some((p) => p.includes("/api/category/new-media")), false, "Must NOT query alphabetical /api/category/new-media dump");
     assert.ok(calledPaths.includes("GET /api/category/popular"));
-    assert.ok(calledPaths.includes("GET /api/category/programming"));
-    assert.ok(calledPaths.includes("GET /api/category/new-media"));
 
-    // Verify fallback to /api/namespace when all 3 category endpoints 404
+    // Verify fallback to /api/namespace NEVER auto-tags arbitrary routes as "RSSHub Popular" or "popular"
     const fallbackPaths = [];
     let fallbackStopCalled = false;
     const fallbackContainer = {
@@ -572,7 +640,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
                 name: "arXiv",
                 url: "arxiv.org",
                 lang: "en",
-                categories: ["journal"],
+                categories: ["journal", "popular"],
                 routes: { "/cs": { name: "CS", example: "/arxiv/cs.AI" } },
               },
             });
@@ -584,11 +652,21 @@ export const FEED_INFO_LIST = createFeedInfoList([
     const fbRoutes = await fetchRssHubContainerPopularRoutes({ RSSHUB_CONTAINER: fallbackContainer });
     assert.equal(fbRoutes.length, 1);
     assert.equal(fbRoutes[0].feed_url, "rsshub://arxiv/cs.AI");
+    assert.equal(fbRoutes[0].provenance, "rsshub_catalog");
+    assert.equal(fbRoutes[0].source_badge, null);
+    assert.equal(fbRoutes[0].categories.includes("popular"), false);
     assert.ok(fallbackPaths.includes("/api/namespace"));
     assert.equal(fallbackStopCalled, true);
+
+    // Direct helper sanity check for noisy route titles
+    assert.equal(isNoisyRssHubRouteTitle("当当开放平台 · 公告"), true);
+    assert.equal(isNoisyRssHubRouteTitle("dbaplus社群 · 活动"), true);
+    assert.equal(isNoisyRssHubRouteTitle("App · 商店更新"), true);
+    assert.equal(isNoisyRssHubRouteTitle("GitHub · Trending"), false);
+    assert.equal(parseRssHubPopularRoutesPayload({ x: { name: "Store", routes: { "/u": { name: "商店更新", example: "/x/u" } } } }).length, 0);
   });
 
-  it("runRollingLivenessProbe uses If-None-Match / If-Modified-Since, counts 7d posts, ignores 429, and drops consecutive_failures >= 3", async () => {
+  it("runRollingLivenessProbe uses If-None-Match / If-Modified-Since, extracts safe https discovered_icon_url, ignores 429, and drops consecutive_failures >= 3", async () => {
     const now = new Date("2026-12-20T00:00:00Z");
     const sentHeaders = new Map();
     const candidates = [
@@ -602,7 +680,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
         categories: ["engineering"],
         source_kind: "feed",
         transport: "direct_rss",
-        provenance: "tuan3w_awesome_tech_rss",
+        provenance: "discover_authority",
       },
       {
         title: "Cached 304 Feed",
@@ -614,7 +692,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
         categories: ["engineering"],
         source_kind: "feed",
         transport: "direct_rss",
-        provenance: "tuan3w_awesome_tech_rss",
+        provenance: "discover_authority",
       },
       {
         title: "Dying Feed",
@@ -626,7 +704,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
         categories: ["engineering"],
         source_kind: "feed",
         transport: "direct_rss",
-        provenance: "tuan3w_awesome_tech_rss",
+        provenance: "discover_authority",
       },
       {
         title: "Rate Limited Feed",
@@ -638,7 +716,31 @@ export const FEED_INFO_LIST = createFeedInfoList([
         categories: ["engineering"],
         source_kind: "feed",
         transport: "direct_rss",
-        provenance: "tuan3w_awesome_tech_rss",
+        provenance: "discover_authority",
+      },
+      {
+        title: "Atom Icon Feed",
+        subtitle: "atom.example.org",
+        feed_url: "https://atom.example.org/atom.xml",
+        site_url: "https://atom.example.org",
+        site_domain: "atom.example.org",
+        language: "en",
+        categories: ["engineering"],
+        source_kind: "feed",
+        transport: "direct_rss",
+        provenance: "hn_algolia",
+      },
+      {
+        title: "Unsafe Icon Feed",
+        subtitle: "unsafe-icon.example.org",
+        feed_url: "https://unsafe-icon.example.org/rss.xml",
+        site_url: "https://unsafe-icon.example.org",
+        site_domain: "unsafe-icon.example.org",
+        language: "en",
+        categories: ["engineering"],
+        source_kind: "feed",
+        transport: "direct_rss",
+        provenance: "lobsters",
       },
     ];
 
@@ -666,8 +768,20 @@ export const FEED_INFO_LIST = createFeedInfoList([
       sentHeaders.set(url, init?.headers || {});
       if (url.includes("fresh.example.org")) {
         return new Response(
-          `<?xml version="1.0"?><rss version="2.0"><channel><title>Fresh Engineering</title><link>https://fresh.example.org</link><item><title>P1</title><link>https://fresh.example.org/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item><item><title>P2</title><link>https://fresh.example.org/2</link><pubDate>Fri, 18 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Fresh Engineering</title><link>https://fresh.example.org</link><image><url>https://fresh.example.org/logo.png</url><title>Fresh</title><link>https://fresh.example.org</link></image><item><title>P1</title><link>https://fresh.example.org/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item><item><title>P2</title><link>https://fresh.example.org/2</link><pubDate>Fri, 18 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
           { status: 200, headers: { "Content-Type": "application/rss+xml", ETag: '"fresh-1"' } }
+        );
+      }
+      if (url.includes("atom.example.org")) {
+        return new Response(
+          `<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Feed</title><icon>https://atom.example.org/icon.png</icon><entry><title>E1</title><link href="https://atom.example.org/1"/><updated>2026-12-19T10:00:00Z</updated></entry></feed>`,
+          { status: 200, headers: { "Content-Type": "application/atom+xml" } }
+        );
+      }
+      if (url.includes("unsafe-icon.example.org")) {
+        return new Response(
+          `<?xml version="1.0"?><rss version="2.0"><channel><title>Unsafe Icon</title><link>https://unsafe-icon.example.org</link><image><url>http://127.0.0.1/evil.png</url><title>Bad</title><link>https://unsafe-icon.example.org</link></image><item><title>P1</title><link>https://unsafe-icon.example.org/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
+          { status: 200, headers: { "Content-Type": "application/rss+xml" } }
         );
       }
       if (url.includes("cached.example.org")) {
@@ -687,7 +801,7 @@ export const FEED_INFO_LIST = createFeedInfoList([
       fetchImpl: mockFetch,
       now,
     });
-    assert.equal(probeResult.probedCount, 4);
+    assert.equal(probeResult.probedCount, 6);
     assert.equal(sentHeaders.get("https://cached.example.org/feed.xml")["If-None-Match"], '"v42"');
     assert.equal(
       sentHeaders.get("https://cached.example.org/feed.xml")["If-Modified-Since"],
@@ -695,17 +809,39 @@ export const FEED_INFO_LIST = createFeedInfoList([
     );
     assert.equal(probeResult.probeState.entries["https://cached.example.org/feed.xml"].consecutive_failures, 0);
     assert.equal(probeResult.probeState.entries["https://fresh.example.org/feed.xml"].recent_posts_7d, 2);
+    assert.equal(
+      probeResult.probeState.entries["https://fresh.example.org/feed.xml"].discovered_icon_url,
+      "https://fresh.example.org/logo.png"
+    );
+    assert.equal(
+      probeResult.probeState.entries["https://atom.example.org/atom.xml"].discovered_icon_url,
+      "https://atom.example.org/icon.png"
+    );
+    assert.equal(
+      probeResult.probeState.entries["https://unsafe-icon.example.org/rss.xml"].discovered_icon_url,
+      null
+    );
     assert.equal(probeResult.probeState.entries["https://dead.example.org/feed.xml"].consecutive_failures, 3);
     assert.equal(probeResult.probeState.entries["https://rl.example.org/feed.xml"].consecutive_failures, 0);
 
     const ranked = buildRankedDirectoryItems(candidates, probeResult.probeState, now);
     assert.equal(ranked.droppedDeadCount, 1);
     assert.equal(ranked.items.some((i) => i.site_domain === "dead.example.org"), false);
-    assert.equal(ranked.items.find((i) => i.site_domain === "fresh.example.org")?.recent_posts_7d, 2);
+    const freshItem = ranked.items.find((i) => i.site_domain === "fresh.example.org");
+    assert.equal(freshItem?.recent_posts_7d, 2);
+    assert.equal(freshItem?.icon_url, "https://fresh.example.org/logo.png");
+    assert.equal(
+      ranked.items.find((i) => i.site_domain === "atom.example.org")?.icon_url,
+      "https://atom.example.org/icon.png"
+    );
+    assert.equal(
+      ranked.items.find((i) => i.site_domain === "unsafe-icon.example.org")?.icon_url,
+      null
+    );
     assert.ok(ranked.items.some((i) => i.site_domain === "rl.example.org"));
   });
 
-  it("computeDynamicAuthorityScore & assembleDynamicStarterPacks enforce fair ranking, 1 per domain, strict language isolation, and omit packs with < 3 live items", () => {
+  it("enforces strict 宁缺毋滥 authority bar (excludes unranked lists, Kagi Small Web, RSSHub dumps; <3 threshold for popular; dirty title hygiene; starter_packs === [])", () => {
     const now = new Date("2026-12-20T00:00:00Z");
     const highScore = computeDynamicAuthorityScore(
       {
@@ -747,46 +883,89 @@ export const FEED_INFO_LIST = createFeedInfoList([
     );
     assert.ok(highScore > staleScore && highScore <= 100 && staleScore >= 0);
 
-    const cfg = getFeedDirectoryConfig();
-    const liveItems = [
-      // 4 EN ai-tech items, two on the SAME registrable domain (dup-pub.example) to verify max_per_domain=1
-      { id: "en-ai-1", title: "EN AI 1", subtitle: "s", feed_url: "https://dup-pub.example/ai-1.xml", fallback_feed_url: null, site_url: "https://dup-pub.example", site_domain: "dup-pub.example", language: "en", categories: ["ai-tech", "popular"], source_kind: "feed", transport: "direct_rss", featured_rank: 1, rank: 1, authority_score: 92, subscriber_count: null, provenance_sources: ["hn_algolia"] },
-      { id: "en-ai-2", title: "EN AI 2 Same Domain", subtitle: "s", feed_url: "https://blog.dup-pub.example/ai-2.xml", fallback_feed_url: null, site_url: "https://blog.dup-pub.example", site_domain: "blog.dup-pub.example", language: "en", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", featured_rank: 2, rank: 2, authority_score: 90, subscriber_count: null, provenance_sources: ["hn_algolia"] },
-      { id: "en-ai-3", title: "EN AI 3", subtitle: "s", feed_url: "https://two-pub.example/rss.xml", fallback_feed_url: null, site_url: "https://two-pub.example", site_domain: "two-pub.example", language: "en", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", featured_rank: 3, rank: 3, authority_score: 85, subscriber_count: null, provenance_sources: ["discover_authority"] },
-      { id: "en-ai-4", title: "EN AI 4", subtitle: "s", feed_url: "https://three-pub.example/rss.xml", fallback_feed_url: null, site_url: "https://three-pub.example", site_domain: "three-pub.example", language: "en", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", featured_rank: 4, rank: 4, authority_score: 80, subscriber_count: null, provenance_sources: ["lobsters"] },
-      // 3 EN Apple Podcasts all with site_domain=podcasts.apple.com (multi-tenant safe!)
-      { id: "en-pod-1", title: "Pod 1", subtitle: "s", feed_url: "https://feeds.simplecast.com/p1", fallback_feed_url: null, site_url: "https://podcasts.apple.com/us/podcast/p1/id1", site_domain: "podcasts.apple.com", language: "en", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", featured_rank: 1, rank: 1, authority_score: 88, subscriber_count: null, provenance_sources: ["apple_podcasts_top"] },
-      { id: "en-pod-2", title: "Pod 2", subtitle: "s", feed_url: "https://feeds.megaphone.fm/p2", fallback_feed_url: null, site_url: "https://podcasts.apple.com/us/podcast/p2/id2", site_domain: "podcasts.apple.com", language: "en", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", featured_rank: 2, rank: 2, authority_score: 84, subscriber_count: null, provenance_sources: ["apple_podcasts_top"] },
-      { id: "en-pod-3", title: "Pod 3", subtitle: "s", feed_url: "https://feeds.transistor.fm/p3", fallback_feed_url: null, site_url: "https://podcasts.apple.com/us/podcast/p3/id3", site_domain: "podcasts.apple.com", language: "en", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", featured_rank: 3, rank: 3, authority_score: 79, subscriber_count: null, provenance_sources: ["apple_podcasts_top"] },
-      // Only 2 zh-Hans ai-tech items (< 3 minimum!) -> must OMIT ai-frontier for zh-Hans, NEVER backfill EN!
-      { id: "zh-ai-1", title: "中文 AI 1", subtitle: "s", feed_url: "https://zh1-ai.example/rss.xml", fallback_feed_url: null, site_url: "https://zh1-ai.example", site_domain: "zh1-ai.example", language: "zh-Hans", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", featured_rank: 1, rank: 1, authority_score: 86, subscriber_count: null, provenance_sources: ["tidings_rss"] },
-      { id: "zh-ai-2", title: "中文 AI 2", subtitle: "s", feed_url: "https://zh2-ai.example/rss.xml", fallback_feed_url: null, site_url: "https://zh2-ai.example", site_domain: "zh2-ai.example", language: "zh-Hans", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", featured_rank: 2, rank: 2, authority_score: 82, subscriber_count: null, provenance_sources: ["tidings_rss"] },
-      // 3 zh-Hans deep-essays items -> MUST assemble deep-essays 100% in zh-Hans!
-      { id: "zh-w-1", title: "中文作者 1", subtitle: "s", feed_url: "https://zhw1-pub.example/rss.xml", fallback_feed_url: null, site_url: "https://zhw1-pub.example", site_domain: "zhw1-pub.example", language: "zh-Hans", categories: ["writers", "culture"], source_kind: "writer", transport: "direct_rss", featured_rank: 1, rank: 1, authority_score: 85, subscriber_count: null, provenance_sources: ["timqian_chinese_indie_blogs"] },
-      { id: "zh-w-2", title: "中文作者 2", subtitle: "s", feed_url: "https://zhw2-pub.example/rss.xml", fallback_feed_url: null, site_url: "https://zhw2-pub.example", site_domain: "zhw2-pub.example", language: "zh-Hans", categories: ["writers", "science"], source_kind: "writer", transport: "direct_rss", featured_rank: 2, rank: 2, authority_score: 81, subscriber_count: null, provenance_sources: ["timqian_chinese_indie_blogs"] },
-      { id: "zh-w-3", title: "中文作者 3", subtitle: "s", feed_url: "https://zhw3-pub.example/rss.xml", fallback_feed_url: null, site_url: "https://zhw3-pub.example", site_domain: "zhw3-pub.example", language: "zh-Hans", categories: ["writers", "culture"], source_kind: "writer", transport: "direct_rss", featured_rank: 3, rank: 3, authority_score: 77, subscriber_count: null, provenance_sources: ["timqian_chinese_indie_blogs"] },
+    // 1. Strict provenance allowlist + excluded provenances
+    assert.equal(MIN_POPULAR_ITEMS_PER_LANGUAGE, 3);
+    for (const allowed of [
+      "apple_podcasts_top",
+      "discover_authority",
+      "hn_algolia",
+      "lobsters",
+      "hatena_hotentry",
+      "qiita_popular",
+      "zenn_feed",
+      "geeknews_rss",
+      "journalduhacker",
+      "linuxfr_atom",
+    ]) {
+      assert.equal(LIVE_AUTHORITY_POPULAR_PROVENANCES.has(allowed), true);
+      assert.equal(hasLivePopularAuthority([allowed]), true);
+    }
+    for (const excluded of EXCLUDED_DIRECTORY_PROVENANCES) {
+      assert.equal(hasLivePopularAuthority([excluded]), false);
+    }
+    assert.equal(UNRANKED_REGISTRY_PROVENANCES.size, 6);
+
+    // 2. Title & icon hygiene predicates
+    assert.equal(isDirtyDirectoryTitle("https://blog.fivest.one/feed"), true);
+    assert.equal(isDirtyDirectoryTitle("http://example.org/rss.xml"), true);
+    assert.equal(isDirtyDirectoryTitle("Unknown author (smallweb.example.org)"), true);
+    assert.equal(isDirtyDirectoryTitle(""), true);
+    assert.equal(isDirtyDirectoryTitle("Systems Weekly"), false);
+    assert.equal(sanitizeSafeHttpsIconUrl("https://cdn.example.org/icon.png"), "https://cdn.example.org/icon.png");
+    assert.equal(sanitizeSafeHttpsIconUrl("http://cdn.example.org/icon.png"), null);
+    assert.equal(sanitizeSafeHttpsIconUrl("http://127.0.0.1/icon.png"), null);
+    assert.equal(sanitizeSafeHttpsIconUrl("javascript:alert(1)"), null);
+
+    // 3. buildRankedDirectoryItems defense-in-depth:
+    // - 3 EN authoritative items -> ALL 3 receive "popular"
+    // - 2 zh-Hans authoritative items (< 3!) -> emitted in podcasts/discover, ZERO receive "popular"!
+    // - Unranked registries, kagi_smallweb_atom, rsshub_popular, raw URL titles, and "Unknown author (" -> ZERO survive!
+    const mixedCandidates = [
+      // 3 valid EN authoritative items (>= 3 threshold)
+      { title: "EN Auth 1", subtitle: "s", feed_url: "https://en1.example.org/feed.xml", site_url: "https://en1.example.org", site_domain: "en1.example.org", language: "en", categories: ["ai-tech"], source_kind: "feed", transport: "direct_rss", provenance: "hn_algolia", trend_points: 300, icon_url: "https://en1.example.org/icon.png" },
+      { title: "EN Auth 2", subtitle: "s", feed_url: "https://en2.example.org/feed.xml", site_url: "https://en2.example.org", site_domain: "en2.example.org", language: "en", categories: ["engineering"], source_kind: "feed", transport: "direct_rss", provenance: "lobsters", trend_points: 180, icon_url: "http://127.0.0.1/bad.png" },
+      { title: "EN Auth 3", subtitle: "s", feed_url: "https://en3.example.org/feed.xml", site_url: "https://en3.example.org", site_domain: "en3.example.org", language: "en", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", provenance: "apple_podcasts_top", chart_rank: 1, icon_url: "https://is1-ssl.mzstatic.com/en3.jpg" },
+      // Only 2 zh-Hans authoritative items (< 3 threshold -> MUST NOT receive "popular"!)
+      { title: "中文权威播客 1", subtitle: "s", feed_url: "https://zhpod1.example.org/rss.xml", site_url: "https://podcasts.apple.com/cn/podcast/1", site_domain: "podcasts.apple.com", language: "zh-Hans", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", provenance: "apple_podcasts_top", chart_rank: 1 },
+      { title: "中文权威播客 2", subtitle: "s", feed_url: "https://zhpod2.example.org/rss.xml", site_url: "https://podcasts.apple.com/cn/podcast/2", site_domain: "podcasts.apple.com", language: "zh-Hans", categories: ["podcasts"], source_kind: "podcast", transport: "direct_rss", provenance: "apple_podcasts_top", chart_rank: 2 },
+      // Excluded non-authoritative sources (MUST NEVER appear in items or popular!)
+      ...[...EXCLUDED_DIRECTORY_PROVENANCES].map((prov, idx) => ({
+        title: `Excluded Source ${idx}`,
+        subtitle: "s",
+        feed_url: `https://excluded-${idx}.example.org/rss.xml`,
+        site_url: `https://excluded-${idx}.example.org`,
+        site_domain: `excluded-${idx}.example.org`,
+        language: "zh-Hans",
+        categories: ["popular", "engineering"],
+        source_kind: "writer",
+        transport: "direct_rss",
+        provenance: prov,
+      })),
+      // Dirty titles even with authoritative provenance (MUST be dropped!)
+      { title: "https://blog.fivest.one/feed", subtitle: "s", feed_url: "https://blog.fivest.one/feed", site_url: "https://blog.fivest.one", site_domain: "blog.fivest.one", language: "en", categories: ["engineering"], source_kind: "feed", transport: "direct_rss", provenance: "discover_authority" },
+      { title: "Unknown author (mystery.example.org)", subtitle: "s", feed_url: "https://mystery.example.org/rss.xml", site_url: "https://mystery.example.org", site_domain: "mystery.example.org", language: "en", categories: ["writers"], source_kind: "writer", transport: "direct_rss", provenance: "hn_algolia" },
     ];
 
-    // EN-only request: 100% EN items, max 1 per domain (en-ai-2 skipped!), podcasts has all 3 distinct Apple shows
-    const enPacks = assembleDynamicStarterPacks(cfg.starter_pack_recipes, liveItems, { langs: ["en"] });
-    const enAiPack = enPacks.find((p) => p.id === "ai-frontier");
-    assert.ok(enAiPack);
-    assert.deepEqual(enAiPack.item_ids, ["en-ai-1", "en-ai-3", "en-ai-4"]);
-    assert.deepEqual(enAiPack.languages, ["en"]);
-    assert.ok(enAiPack.items.every((i) => i.language === "en"));
+    const ranked = buildRankedDirectoryItems(
+      mixedCandidates,
+      { schema_version: 1, updated_at: now.toISOString(), entries: {} },
+      now
+    );
 
-    const enPodPack = enPacks.find((p) => p.id === "podcasts");
-    assert.ok(enPodPack);
-    assert.equal(enPodPack.items.length, 3);
+    assert.equal(ranked.items.length, 5, "Only the 5 clean authoritative candidates may survive");
+    const enItems = ranked.items.filter((i) => i.language === "en");
+    const zhItems = ranked.items.filter((i) => i.language === "zh-Hans");
+    assert.equal(enItems.length, 3);
+    assert.ok(enItems.every((i) => i.categories.includes("popular")), "EN has >= 3 authoritative items so all 3 enter popular");
+    assert.equal(zhItems.length, 2);
+    assert.ok(zhItems.every((i) => !i.categories.includes("popular")), "zh-Hans has < 3 authoritative items so popular MUST be empty");
+    assert.equal(ranked.items.find((i) => i.site_domain === "en1.example.org")?.icon_url, "https://en1.example.org/icon.png");
+    assert.equal(ranked.items.find((i) => i.site_domain === "en2.example.org")?.icon_url, null);
 
-    // zh-Hans-only request: deep-essays assembled 100% zh-Hans; ai-frontier OMITTED (< 3 items, zero EN backfill!)
-    const zhPacks = assembleDynamicStarterPacks(cfg.starter_pack_recipes, liveItems, { langs: ["zh-Hans"] });
-    assert.equal(zhPacks.some((p) => p.id === "ai-frontier"), false, "Must omit pack with < 3 live items instead of backfilling EN");
-    assert.equal(zhPacks.some((p) => p.id === "podcasts"), false);
-    const zhEssays = zhPacks.find((p) => p.id === "deep-essays");
-    assert.ok(zhEssays);
-    assert.deepEqual(zhEssays.languages, ["zh-Hans"]);
-    assert.ok(zhEssays.items.every((i) => i.language === "zh-Hans"));
+    // 4. assembleDynamicStarterPacks ALWAYS returns []
+    const cfg = getFeedDirectoryConfig();
+    assert.deepEqual(assembleDynamicStarterPacks(cfg.starter_pack_recipes, ranked.items, { langs: ["en"] }), []);
+    assert.deepEqual(assembleDynamicStarterPacks(cfg.starter_pack_recipes, ranked.items, { langs: ["zh-Hans"] }), []);
   });
 
   it("syncLiveFeedDirectory writes atomic R2 snapshots, maybeRunScheduledDirectorySync honors 6h/24h timestamps, and POST /v1/feeds/directory/refresh fails closed without X-Worker-Secret", async () => {
@@ -821,7 +1000,15 @@ export const FEED_INFO_LIST = createFeedInfoList([
       }
       if (url.includes("itunes.apple.com/lookup") && url.includes("country=us")) {
         return Response.json({
-          results: [{ collectionId: 501, collectionName: "Top US Pod", artistName: "Host US", feedUrl: "https://feeds.example.org/top-us.xml" }],
+          results: [
+            {
+              collectionId: 501,
+              collectionName: "Top US Pod",
+              artistName: "Host US",
+              feedUrl: "https://feeds.example.org/top-us.xml",
+              artworkUrl600: "https://is1-ssl.mzstatic.com/top-us-600.jpg",
+            },
+          ],
         });
       }
       return new Response("Not Found", { status: 404 });
@@ -833,7 +1020,11 @@ export const FEED_INFO_LIST = createFeedInfoList([
     );
 
     assert.equal(result.snapshot.schema_version, DIRECTORY_LIVE_SCHEMA_VERSION);
-    assert.ok(result.snapshot.items.length >= 5);
+    assert.deepEqual(result.snapshot.starter_packs, []);
+    // Only authoritative items (HN + Apple Podcasts) enter snapshot.items; unranked timqian blogs stay strictly in v2-domain-index.json!
+    assert.equal(result.snapshot.items.length, 2);
+    assert.equal(result.snapshot.items.some((i) => i.site_domain === "cn1.example.org"), false, "Unranked timqian blogs must NEVER enter user-visible snapshot.items");
+    assert.equal(result.domainIndex.domains["cn1.example.org"], "https://cn1.example.org/rss.xml", "Unranked registries still feed invisible v2-domain-index.json auto-discovery");
     assert.ok(bucket.store.has(DIRECTORY_LIVE_SNAPSHOT_R2_KEY));
     assert.ok(bucket.store.has(DIRECTORY_DOMAIN_INDEX_R2_KEY));
     assert.ok(bucket.store.has(DIRECTORY_PROBE_STATE_R2_KEY));
@@ -843,6 +1034,8 @@ export const FEED_INFO_LIST = createFeedInfoList([
     assert.ok(hnBoosted, "HN story domain must resolve via kagisearch/smallweb index");
     assert.equal(hnBoosted.source_badge, "HN Top");
     assert.ok(hnBoosted.provenance_sources?.includes("hn_algolia"));
+    const applePod = result.snapshot.items.find((i) => i.feed_url === "https://feeds.example.org/top-us.xml");
+    assert.equal(applePod?.icon_url, "https://is1-ssl.mzstatic.com/top-us-600.jpg");
 
     // Timestamp gating: 1h later -> fresh no-op
     const freshCheck = await maybeRunScheduledDirectorySync(
@@ -1139,11 +1332,10 @@ export const FEED_INFO_LIST = createFeedInfoList([
     );
   });
 
-  it("fetchRssHubContainerPopularRoutes fetches primary paths concurrently within a shared 12s budget", async () => {
+  it("fetchRssHubContainerPopularRoutes fetches /api/category/popular within a shared 12s budget and stops container cleanly", async () => {
     assert.ok(RSSHUB_SYNC_TIMEOUT_MS <= 12_000);
-    let concurrentCalls = 0;
-    let maxConcurrentCalls = 0;
     let stopCalled = false;
+    const requestedPaths = [];
     const mockContainer = {
       idFromName: () => ({}),
       get: () => ({
@@ -1153,10 +1345,8 @@ export const FEED_INFO_LIST = createFeedInfoList([
             stopCalled = true;
             return Response.json({ stopped: true });
           }
-          concurrentCalls += 1;
-          maxConcurrentCalls = Math.max(maxConcurrentCalls, concurrentCalls);
-          await new Promise((resolve) => setTimeout(resolve, 35));
-          concurrentCalls -= 1;
+          requestedPaths.push(u.pathname);
+          await new Promise((resolve) => setTimeout(resolve, 15));
           if (u.pathname === "/api/category/popular") {
             return Response.json({
               github: {
@@ -1173,13 +1363,10 @@ export const FEED_INFO_LIST = createFeedInfoList([
       }),
     };
 
-    const startMs = Date.now();
     const routes = await fetchRssHubContainerPopularRoutes({ RSSHUB_CONTAINER: mockContainer });
-    const elapsedMs = Date.now() - startMs;
     assert.equal(routes.length, 1);
     assert.equal(stopCalled, true);
-    assert.ok(maxConcurrentCalls >= 2, `Expected concurrent RSSHub category fetches, peaked at ${maxConcurrentCalls}`);
-    assert.ok(elapsedMs < 100, `Concurrent 35ms fetches should finish well under serial 105ms, took ${elapsedMs}ms`);
+    assert.deepEqual(requestedPaths, ["/api/category/popular"]);
   });
 
   it("fetchTextWithTimeout uses bounded streaming reads (cancels oversized feed stream at 1 MiB cap without OOM)", async () => {

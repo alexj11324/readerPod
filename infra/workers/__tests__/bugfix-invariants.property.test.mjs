@@ -23,11 +23,16 @@ import {
 import {
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
   DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+  EXCLUDED_DIRECTORY_PROVENANCES,
+  LIVE_AUTHORITY_POPULAR_PROVENANCES,
+  MIN_POPULAR_ITEMS_PER_LANGUAGE,
   assembleDynamicStarterPacks,
   buildRankedDirectoryItems,
   canonicalFeedKey,
   filterDirectoryItems,
   getFeedDirectoryConfig,
+  hasLivePopularAuthority,
+  isDirtyDirectoryTitle,
   isMultiTenantPlatformHost,
   isThirdPartyFeedProxyUrl,
   mapWithConcurrency,
@@ -38,6 +43,7 @@ import {
   parseTimqianBlogsCsv,
   registrableDomain,
   sanitizeBareAmpersands,
+  sanitizeSafeHttpsIconUrl,
 } from "../directory-sync.ts";
 import {
   clearFeedDirectoryMemoryCache,
@@ -1277,15 +1283,17 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
       transport: "direct_rss",
       rank: idx + 1,
       authority_score: rng.int(20, 99),
-      provenance_sources: [rng.pick(["hn_algolia", "discover_authority", "apple_podcasts", "timqian_cn_blogs"])],
+      provenance_sources: [
+        rng.pick(["hn_algolia", "discover_authority", "apple_podcasts_top", "lobsters", "hatena_hotentry", "geeknews_rss"]),
+      ],
     };
   }
 
-  it("Prop 3.1: strict content-language isolation & Starter Pack invariants hold across items, writers, and packs (150 trials)", async () => {
+  it("Prop 3.1: strict content-language isolation & retired starter_packs === [] invariants hold across items and writers (150 trials)", async () => {
     const config = getFeedDirectoryConfig();
 
     await runProperty({
-      name: "Directory language isolation & starter pack invariants",
+      name: "Directory language isolation & retired starter_packs invariants",
       seedOffset: 0x301,
       trials: 150,
       generate(rng) {
@@ -1325,12 +1333,13 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
           requestedRaw.map((l) => normalizeLanguageCode(l).toLowerCase()).filter(Boolean)
         );
 
-        // 1. Direct filterDirectoryItems + assembleDynamicStarterPacks
+        // 1. Direct filterDirectoryItems + retired assembleDynamicStarterPacks === []
         const filteredItems = filterDirectoryItems(items, { langs: requestedRaw });
         const filteredWriters = filterDirectoryItems(writers, { langs: requestedRaw });
         const directPacks = assembleDynamicStarterPacks(config.starter_pack_recipes, items, {
           langs: requestedRaw,
         });
+        assert.deepEqual(directPacks, [], "Starter packs must always return []");
 
         for (const item of filteredItems) {
           assert.ok(
@@ -1345,51 +1354,6 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
           );
         }
 
-        const verifyPacks = (packs, label) => {
-          for (const pack of packs) {
-            assert.ok(
-              pack.items.length >= 3,
-              `${label}: Starter Pack '${pack.id}' has < 3 items (${pack.items.length})`
-            );
-            assert.ok(
-              pack.items.length <= 8,
-              `${label}: Starter Pack '${pack.id}' exceeded max_items (${pack.items.length})`
-            );
-            assert.deepEqual(
-              pack.item_ids,
-              pack.items.map((i) => i.id)
-            );
-            for (const packLang of pack.languages) {
-              assert.ok(
-                expectedLangSet.has(normalizeLanguageCode(packLang).toLowerCase()),
-                `${label}: Pack '${pack.id}' advertised foreign language '${packLang}'`
-              );
-            }
-            const seenDomains = new Set();
-            const seenFeeds = new Set();
-            for (const item of pack.items) {
-              assert.ok(
-                expectedLangSet.has(normalizeLanguageCode(item.language).toLowerCase()),
-                `${label}: Pack '${pack.id}' item '${item.id}' leaked foreign language '${item.language}'`
-              );
-              const feedKey = canonicalFeedKey(item.feed_url);
-              assert.equal(seenFeeds.has(feedKey), false, `${label}: Duplicate feed in pack '${pack.id}'`);
-              seenFeeds.add(feedKey);
-              if (!isMultiTenantPlatformHost(item.site_domain)) {
-                const regDom = registrableDomain(item.site_domain);
-                assert.equal(
-                  seenDomains.has(regDom),
-                  false,
-                  `${label}: Pack '${pack.id}' has > 1 item from site_domain '${regDom}'`
-                );
-                seenDomains.add(regDom);
-              }
-            }
-          }
-        };
-
-        verifyPacks(directPacks, "assembleDynamicStarterPacks");
-
         // 2. End-to-end HTTP GET /v1/feeds/directory against live R2 snapshot
         const bucket = makeTrackedR2({
           [DIRECTORY_LIVE_SNAPSHOT_R2_KEY]: JSON.stringify({
@@ -1399,6 +1363,7 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
             registry_synced_at: "2026-12-19T12:00:00.000Z",
             items,
             writers,
+            starter_packs: [],
             route_builders: config.route_builders,
           }),
         });
@@ -1420,7 +1385,7 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
         for (const w of body.writers) {
           assert.ok(expectedLangSet.has(normalizeLanguageCode(w.language).toLowerCase()));
         }
-        verifyPacks(body.starter_packs, "GET /v1/feeds/directory");
+        assert.deepEqual(body.starter_packs, [], "GET /v1/feeds/directory must always return starter_packs: []");
       },
     });
   });
@@ -1500,7 +1465,7 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
           source_kind: "feed",
           transport: "direct_rss",
           subscriber_count: null,
-          provenance: "prop_test",
+          provenance: "discover_authority",
         }));
         const ranked = buildRankedDirectoryItems(candidates, { entries: {} }, new Date("2026-12-19T12:00:00Z"));
         assert.equal(ranked.items.length, cleans.length, "All proxy candidates must be stripped in normalization");
@@ -1694,6 +1659,132 @@ describe("Property Suite 3: Dynamic Directory, Language Isolation, Proxy Strippi
         assert.deepEqual(reparsed, parsed, "parseSafeRssHubUrl must be idempotent");
         assert.equal(parsed.canonicalUrl.startsWith("rsshub://"), true);
         assert.equal(parsed.routePath.startsWith(`/${parsed.namespace}/`), true);
+      },
+    });
+  });
+
+  it("Prop 3.6: directory quality authority bar enforces zero URL-as-title, zero 'Unknown author (', zero unranked/Kagi/RSSHub items, <3 popular threshold, https-only icon_url, and starter_packs === [] (150 trials)", async () => {
+    const allowedProvs = Array.from(LIVE_AUTHORITY_POPULAR_PROVENANCES);
+    const excludedProvs = Array.from(EXCLUDED_DIRECTORY_PROVENANCES);
+    const unsafeIcons = [
+      "http://127.0.0.1/icon.png",
+      "https://127.0.0.1/icon.png",
+      "http://169.254.169.254/latest",
+      "http://plain-http.example.org/icon.png",
+      "javascript:alert(1)",
+      "data:image/png;base64,AAAA",
+      "https://localhost/icon.png",
+      "https://[::1]/icon.png",
+    ];
+    const dirtyTitles = [
+      "https://blog.fivest.one/feed",
+      "http://dirty.example.org/rss.xml",
+      "Unknown author (indie.example.org)",
+      "Unknown author",
+      "   ",
+      "",
+      "rsshub://github/trending",
+    ];
+    const propLangs = ["en", "zh-Hans", "ja", "ko", "fr", "es"];
+
+    await runProperty({
+      name: "Strict directory quality, authority bar, title hygiene, https-only icon_url, and empty starter_packs",
+      seedOffset: 0x306,
+      trials: 150,
+      generate(rng) {
+        const count = rng.int(12, 48);
+        const candidates = [];
+        for (let i = 0; i < count; i += 1) {
+          const lang = rng.pick(propLangs);
+          const isAuth = rng.bool(0.5);
+          const provenance = isAuth ? rng.pick(allowedProvs) : rng.pick(excludedProvs);
+          const isDirty = rng.bool(0.25);
+          const slug = `item-${i}-${rng.alnum(4)}`;
+          const domain = `${slug}.example.org`;
+          const title = isDirty ? rng.pick(dirtyTitles) : `Clean Feed ${i} ${rng.alnum(3)}`;
+          const iconRoll = rng.int(0, 2);
+          const iconUrl =
+            iconRoll === 0
+              ? `https://cdn.${domain}/icon-${i}.png`
+              : iconRoll === 1
+                ? rng.pick(unsafeIcons)
+                : null;
+          candidates.push({
+            title,
+            subtitle: `Subtitle ${i}`,
+            feed_url: `https://${domain}/feed.xml`,
+            fallback_feed_url: null,
+            site_url: `https://${domain}`,
+            site_domain: domain,
+            language: lang,
+            categories: rng.bool(0.4) ? ["popular", rng.pick(CATEGORIES)] : [rng.pick(CATEGORIES)],
+            source_kind: rng.pick(["feed", "writer", "podcast"]),
+            transport: "direct_rss",
+            icon_url: iconUrl,
+            subscriber_count: null,
+            provenance,
+            chart_rank: provenance === "apple_podcasts_top" ? rng.int(1, 50) : null,
+            trend_points: provenance === "hn_algolia" ? rng.int(100, 600) : 0,
+            db_authority_score: provenance === "discover_authority" ? rng.int(20, 95) : null,
+          });
+        }
+        return { candidates };
+      },
+      async check({ candidates }) {
+        const now = new Date("2026-12-20T00:00:00Z");
+        const ranked = buildRankedDirectoryItems(
+          candidates,
+          { schema_version: 1, updated_at: now.toISOString(), entries: {} },
+          now
+        );
+
+        const countByLang = new Map();
+        const popularCountByLang = new Map();
+        for (const item of [...ranked.items, ...ranked.writers]) {
+          // 1. ZERO raw URL titles, ZERO "Unknown author (", ZERO empty titles
+          assert.equal(/^https?:\/\//i.test(item.title), false, `URL-as-title leaked: ${item.title}`);
+          assert.equal(/^unknown\s+author(?:\s*\(|$)/i.test(item.title), false, `Unknown author title leaked: ${item.title}`);
+          assert.equal(isDirtyDirectoryTitle(item.title), false, `Dirty title leaked: ${item.title}`);
+
+          // 2. ZERO unranked/Kagi/RSSHub-only items in items/writers/popular
+          assert.equal(
+            hasLivePopularAuthority(item.provenance_sources),
+            true,
+            `Non-authoritative item leaked into directory: ${JSON.stringify(item.provenance_sources)}`
+          );
+
+          // 3. Strictly safe https:// icon_url only
+          if (item.icon_url !== null && item.icon_url !== undefined) {
+            assert.equal(item.icon_url.startsWith("https://"), true, `Non-HTTPS icon_url leaked: ${item.icon_url}`);
+            assert.equal(sanitizeSafeHttpsIconUrl(item.icon_url), item.icon_url, `Unsafe icon_url leaked: ${item.icon_url}`);
+          }
+        }
+
+        for (const item of ranked.items) {
+          const lang = normalizeLanguageCode(item.language);
+          countByLang.set(lang, (countByLang.get(lang) ?? 0) + 1);
+          if (item.categories.includes("popular")) {
+            popularCountByLang.set(lang, (popularCountByLang.get(lang) ?? 0) + 1);
+          }
+        }
+
+        // 4. Minimum >= 3 authoritative items per language to expose "popular"
+        for (const [lang, total] of countByLang.entries()) {
+          const popCount = popularCountByLang.get(lang) ?? 0;
+          if (total < MIN_POPULAR_ITEMS_PER_LANGUAGE) {
+            assert.equal(
+              popCount,
+              0,
+              `Language '${lang}' has only ${total} (< ${MIN_POPULAR_ITEMS_PER_LANGUAGE}) items and must have 0 popular items`
+            );
+          } else {
+            assert.ok(popCount >= MIN_POPULAR_ITEMS_PER_LANGUAGE, `Language '${lang}' with ${total} auth items must tag popular`);
+          }
+        }
+
+        // 5. starter_packs is ALWAYS []
+        const config = getFeedDirectoryConfig();
+        assert.deepEqual(assembleDynamicStarterPacks(config.starter_pack_recipes, ranked.items), []);
       },
     });
   });

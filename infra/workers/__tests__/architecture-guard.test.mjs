@@ -271,42 +271,15 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       assert.ok(Array.isArray(builder.languages) && builder.languages.length > 0);
     }
 
-    // 3. Validate 6 language-agnostic topic starter_pack_recipes across all 7 UI locales
+    // 3. Starter Packs are retired ("直接下掉 Starter Pack · 宁缺毋滥"); starter_pack_recipes must stay [] for D6 wire compatibility
     assert.ok(Array.isArray(raw.starter_pack_recipes), "starter_pack_recipes must be an array");
-    assert.equal(raw.starter_pack_recipes.length, 6, "Expected exactly 6 language-agnostic starter_pack_recipes");
-    const requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"];
-    const regionBrandedIdRe = /(?:^|[-_])(china|cn|us|usa|uk|japan|jp|korea|kr|france|spain|english|chinese)(?:$|[-_])/i;
-    const seenRecipeIds = new Set();
-    for (const recipe of raw.starter_pack_recipes) {
-      assert.ok(recipe.id && !seenRecipeIds.has(recipe.id), `Duplicate recipe id: ${recipe.id}`);
-      seenRecipeIds.add(recipe.id);
-      assert.equal(
-        regionBrandedIdRe.test(recipe.id),
-        false,
-        `Starter pack recipe '${recipe.id}' must be language-agnostic, never region-branded`
-      );
-      assert.equal(recipe.icon.includes("sparkles"), false, `Recipe ${recipe.id} must not use sparkles icon`);
-      assert.equal(recipe.accent_token.includes("#"), false, `Recipe ${recipe.id} must use semantic accent_token`);
-      assert.equal("item_ids" in recipe, false, `Recipe ${recipe.id} must never hardcode item_ids`);
-      assert.ok(
-        Array.isArray(recipe.languages) && recipe.languages.length === 0,
-        `Recipe ${recipe.id} must have empty languages[] so it works dynamically for every user's active Content Languages`
-      );
-      assert.ok(recipe.min_items >= 3, `Recipe ${recipe.id} must require min_items >= 3`);
-      assert.equal(recipe.max_per_domain, 1, `Recipe ${recipe.id} must cap max_per_domain at 1`);
-      for (const locale of requiredLocales) {
-        assert.ok(
-          typeof recipe.title?.[locale] === "string" && recipe.title[locale].trim().length > 0,
-          `Recipe ${recipe.id} missing localized title for '${locale}'`
-        );
-        assert.ok(
-          typeof recipe.subtitle?.[locale] === "string" && recipe.subtitle[locale].trim().length > 0,
-          `Recipe ${recipe.id} missing localized subtitle for '${locale}'`
-        );
-      }
-    }
+    assert.equal(
+      raw.starter_pack_recipes.length,
+      0,
+      "starter_pack_recipes must be empty [] now that Starter Packs are retired"
+    );
 
-    // 4. Validate authoritative_sources_manifest uses only compliant licenses
+    // 4. Validate authoritative_sources_manifest uses only compliant licenses and excludes Kagi Small Web / RSSHub dumps
     assert.ok(
       Array.isArray(raw.authoritative_sources_manifest) && raw.authoritative_sources_manifest.length >= 10,
       "authoritative_sources_manifest must declare authoritative upstream sources"
@@ -314,6 +287,8 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     const allowedLicenses = new Set(["official_api", "MIT", "CC0-1.0"]);
     for (const source of raw.authoritative_sources_manifest) {
       assert.ok(allowedLicenses.has(source.license), `Non-compliant license '${source.license}' on ${source.id}`);
+      assert.notEqual(source.id, "kagi_smallweb_atom", "kagi_smallweb_atom firehose must stay excluded from manifest");
+      assert.notEqual(source.id, "rsshub_container_popular", "rsshub_container_popular dump must stay excluded from manifest");
     }
 
     // 5. Validate iOS bundled structural config exists, has ZERO hardcoded publications, and stays synced on route_builders
@@ -459,7 +434,7 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
     const dirConfig = JSON.parse(dirConfigRaw);
     assert.equal("items" in dirConfig, false, "shared/feed-directory-config.json must contain ZERO hardcoded publication items");
     assert.equal(dirConfig.route_builders.length, 8);
-    assert.equal(dirConfig.starter_pack_recipes.length, 6);
+    assert.equal(dirConfig.starter_pack_recipes.length, 0);
     const allowedLicenses = new Set(["official_api", "MIT", "CC0-1.0"]);
     for (const src of dirConfig.authoritative_sources_manifest) {
       assert.ok(allowedLicenses.has(src.license), `Non-compliant license '${src.license}' on ${src.id}`);
