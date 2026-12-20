@@ -114,7 +114,16 @@ test("wrangler.staging.jsonc enforces zero scraping crons, sandbox billing, and 
   assert.equal(cfg.queues, undefined, "Staging must never attach to production Cloudflare Queues");
   assert.equal(cfg.vars.READERPOD_ENVIRONMENT, "staging");
   assert.equal(cfg.vars.STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING, "11y9icfa49xj");
-  assert.equal(cfg.vars.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT, "sandbox");
+  assert.equal(
+    cfg.vars.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT,
+    "sandbox",
+    "Staging must stay pinned to RevenueCat sandbox purchases"
+  );
+  assert.equal(
+    cfg.vars.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED,
+    "true",
+    "Staging must persist RevenueCat V2 Django membership verification enabled"
+  );
   assert.equal(cfg.vars.DISCOVER_PUBLIC_READING, "true");
   assert.equal(cfg.vars.DISCOVER_AUTOMATIC_READING, "true");
   assert.equal(cfg.vars.DISCOVER_DAILY_AUTHOR_RSS, "false");
