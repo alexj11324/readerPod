@@ -112,6 +112,22 @@ extension ArticleReaderView {
         }
     }
 
+    var resolvedAuthorDisplayName: String {
+        let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: liveItem)
+        let publisher = mastheadTitle.isEmpty ? liveItem.effectivePublisherDisplayName : mastheadTitle
+        if case .author(let name) = ReaderHeaderBylinePolicy.decide(
+            rawAuthors: liveItem.authors,
+            resolvedProfileDisplayName: cachedAuthorProfile?.displayName,
+            isPersonalSiteProfile: cachedAuthorProfile?.isPersonalSite ?? false,
+            publisherDisplayName: publisher,
+            publisherDomain: liveItem.effectivePublisherDomain,
+            showsPublicationMasthead: false
+        ) {
+            return name
+        }
+        return publisher
+    }
+
     @ViewBuilder
     func readerAuthorDetailDestination() -> some View {
         AuthorDetailView(
