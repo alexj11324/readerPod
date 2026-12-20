@@ -741,68 +741,61 @@ def test_longform_markdown_links_tables_bounded_concurrency_and_r2_cache_roundtr
 
 
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_duplicate_translation_requests_coalesce_zero_extra_llm_calls(users):
-    import threading
-    import time
+@pytest.mark.parametrize("readers", [2, 3, 5])
+def test_concurrent_duplicate_translation_requests_coalesce_zero_extra_llm_calls(
+    users, readers, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
 
-    from django.db import close_old_connections
+    from django.db import connections
 
-    alice = users["alice"]
-    bob = users["bob"]
+    from apps.translation import service
+
+    accounts = [users["alice"], users["bob"]]
+    accounts.extend(
+        UserProfile.objects.create(clerk_user_id=f"reader-{i}", email=f"reader-{i}@example.org")
+        for i in range(2, readers)
+    )
     article, _ = _create_article_with_blocks(
         title="Single Flight Article",
         raw_blocks=[{"block_type": "paragraph", "plain_text": f"Paragraph {i} text."} for i in range(4)],
         url_suffix="single_flight_pub",
     )
 
-    entered = threading.Event()
+    # Let every reader observe the cache miss before acquiring the real lock.
+    # This also exercises the post-lock recheck without relying on wall time.
+    ready = Barrier(readers, timeout=15)
+    get_lock = service._get_article_translation_lock
 
-    class SlowStubClient(StubTranslationClient):
-        def translate_blocks(self, *, blocks, source_lang, target_lang, glossary, segment_index):
-            entered.set()
-            time.sleep(0.12)
-            return super().translate_blocks(
-                blocks=blocks,
-                source_lang=source_lang,
-                target_lang=target_lang,
-                glossary=glossary,
-                segment_index=segment_index,
-            )
+    def concurrent_miss(key):
+        lock = get_lock(key)
+        ready.wait()
+        return lock
 
-    stub = SlowStubClient()
-    results: list[tuple[dict, bool]] = []
-    errors: list[Exception] = []
+    monkeypatch.setattr(service, "_get_article_translation_lock", concurrent_miss)
+    stub = StubTranslationClient()
 
-    def run_req(u, idem):
-        close_old_connections()
+    def run_req(user):
         try:
-            res = request_article_translation(
-                user=u,
+            return request_article_translation(
+                user=user,
                 article_id=article.id,
                 target_lang="zh-Hans",
-                idempotency_key=idem,
+                idempotency_key=f"sf-idem-{user.pk}",
                 client=stub,
                 segment_size=6,
             )
-            results.append(res)
-        except Exception as exc:
-            errors.append(exc)
         finally:
-            close_old_connections()
+            connections.close_all()
 
-    t1 = threading.Thread(target=run_req, args=(alice, "sf-idem-alice"))
-    t2 = threading.Thread(target=run_req, args=(bob, "sf-idem-bob"))
-    t1.start()
-    assert entered.wait(timeout=3.0)
-    t2.start()
-    t1.join(timeout=5.0)
-    t2.join(timeout=5.0)
+    with ThreadPoolExecutor(max_workers=readers) as pool:
+        results = list(pool.map(run_req, accounts))
 
-    assert errors == []
-    assert len(results) == 2
     assert len(stub.segment_calls) == 1
-    cache_flags = sorted(hit for _, hit in results)
-    assert cache_flags == [False, True]
+    assert sorted(hit for _, hit in results) == [False] + [True] * (readers - 1)
+    assert len({response["translated_markdown"] for response, _ in results}) == 1
+    assert TranslationArtifact.objects.filter(article=article).count() == 1
 
 
 def test_translation_storage_and_cache_keys_isolate_every_private_version():
