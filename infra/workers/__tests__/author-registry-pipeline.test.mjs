@@ -4391,6 +4391,31 @@ describe("Author Registry V2 — Layer 3 (Isolation, R2 Avatar CDN, SWR, Jev, Ro
     assert.equal(result.method, "same_as_overlap");
   });
 
+  for (const topics of [["world", "music"], ["art", "art"], ["", "图书", "A&B"], ["B", "A", "B"]]) {
+    it("preserves repeated profile fields across identity lookups " + JSON.stringify(topics), async () => {
+      for (const [original, canonical] of [
+        ["http://www.profiles.example/Staff/Jane-Smith/", "https://profiles.example/Staff/Jane-Smith"],
+        ["https://mobile.twitter.com/Jane_Smith/", "https://x.com/jane_smith"],
+      ]) {
+        const fields = new URLSearchParams([["topic", topics[0]], ["utm_medium", "link"], ["id", "42"]]);
+        for (const topic of topics.slice(1)) fields.append("topic", topic);
+        const raw = original + "?" + fields + "&ref=share#bio";
+        const stored = canonicalizeIdentityUrl(raw);
+        const expected = new URLSearchParams([["id", "42"]]);
+        for (const topic of topics) expected.append("topic", topic);
+        assert.equal(stored, canonical + "?" + expected);
+        assert.equal(canonicalizeIdentityUrl(stored), stored);
+        const id = url => computeDeterministicAuthorId({
+          domain: "journal.example", authorName: "Jane Smith", isPersonalSite: false, sameAs: [url],
+        });
+        assert.equal(await id(raw), await id(stored));
+        if (canonical.includes("profiles.example")) {
+          assert.notEqual(await id(stored), await id(canonical + "?id=42"));
+        }
+      }
+    });
+  }
+
   it("strips locale query noise while preserving identity-bearing query parameters", async () => {
     assert.equal(canonicalizeIdentityUrl("https://x.com/Jane_Smith?lang=en"), "https://x.com/jane_smith");
     assert.equal(

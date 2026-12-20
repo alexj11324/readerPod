@@ -439,13 +439,13 @@ export function canonicalizeIdentityUrl(rawUrl: string | null | undefined): stri
     const path = canonicalHost === "x.com" ? rawPath.toLowerCase() : rawPath;
     const trackingParams = new Set(["fbclid", "gclid", "mc_cid", "mc_eid", "ref", "ref_src", "source", "spm", "lang", "locale", "hl"]);
     const semanticParams = new URLSearchParams();
-    Array.from(parsed.searchParams.keys()).sort().forEach((key) => {
+    parsed.searchParams.forEach((value, key) => {
       const lower = key.toLowerCase();
       if (lower.startsWith("utm_") || trackingParams.has(lower)) return;
-      for (const value of parsed.searchParams.getAll(key)) {
-        semanticParams.append(key, value);
-      }
+      semanticParams.append(key, value);
     });
+    // Stable sort orders fields while preserving the order and multiplicity of repeated values.
+    semanticParams.sort();
     const query = semanticParams.toString();
     return `https://${canonicalHost}${path}${query ? `?${query}` : ""}`;
   } catch {
