@@ -439,3 +439,29 @@ def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(dispo
     assert value["evidence_digest"] == _evidence()["digest"]
     assert value["outbox_fingerprint"] == "b" * 64
     assert value["settlement_digest"] == source["source_capture_digest"]
+
+
+@pytest.mark.parametrize("reason", ["withdrawn", "paused", "policy_hold", "unverified", "budget_deferred", "unknown"])
+def test_source_nonattempt_reason_round_trips_only_for_nonattempt(reason):
+    from pydantic import ValidationError
+
+    from apps.discovery.source_capture_review import (
+        SourceCaptureSettlement,
+        capture_settlement_digest,
+    )
+
+    fields = {
+        "feed_ref": "f" * 64, "disposition": "not_attempted", "raw_entries": None,
+        "observed_distinct": None, "durable_captured_distinct": 0,
+    }
+    old = SourceCaptureSettlement.model_validate(fields).model_dump(mode="json", exclude_unset=True)
+    tagged = SourceCaptureSettlement.model_validate({**fields, "not_attempted_reason": reason}).model_dump(
+        mode="json", exclude_unset=True,
+    )
+    assert old == fields
+    assert tagged == {**fields, "not_attempted_reason": reason}
+    assert capture_settlement_digest("2026-12-16", tagged) != capture_settlement_digest("2026-12-16", old)
+    with pytest.raises(ValidationError):
+        SourceCaptureSettlement.model_validate({**tagged, "disposition": "conditional_unchanged"})
+    with pytest.raises(ValidationError):
+        SourceCaptureSettlement.model_validate({**tagged, "not_attempted_reason": None})

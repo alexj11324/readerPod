@@ -81,4 +81,6 @@ class Command(BaseCommand):
                     ),
                     dispositions=evidence.get("dispositions", {}),
                 )
+                if "not_attempted_reasons" in evidence:
+                    result["not_attempted_reasons"] = evidence["not_attempted_reasons"]
         self.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")))

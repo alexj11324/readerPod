@@ -5440,6 +5440,8 @@ export async function refreshDiscoverCatalog(
                 feed_ref: source.feedRef, disposition: source.disposition, raw_entries: source.rawEntries ?? null,
                 observed_distinct: source.observedDistinct, durable_captured_distinct: source.durableCapturedDistinct,
                 ...(source.indexEvidence ? { index_evidence: source.indexEvidence } : {}),
+                ...(source.disposition === "not_attempted" && source.notAttempted
+                  ? { not_attempted_reason: source.notAttempted } : {}),
               })),
             })) },
           } : {}) },
