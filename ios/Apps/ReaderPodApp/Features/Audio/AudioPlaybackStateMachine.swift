@@ -141,12 +141,14 @@ extension AudioPlaybackFailure {
             return String(localized: "Audio Limit Reached")
         case .admission(.rateLimited):
             return String(localized: "Audio Temporarily Limited")
+        case .admission(.membershipUnavailable):
+            return String(localized: "Membership Verification Unavailable")
         }
     }
 
     public var showsChooseVoiceAction: Bool {
         switch self {
-        case .unavailable, .retryable, .admission(.tierRequired):
+        case .unavailable, .retryable, .admission(.tierRequired), .admission(.membershipUnavailable):
             return true
         case .admission(.quotaExceeded), .admission(.rateLimited):
             return false
@@ -157,7 +159,7 @@ extension AudioPlaybackFailure {
         switch self {
         case .admission(.tierRequired), .admission(.quotaExceeded):
             return true
-        case .unavailable, .retryable, .admission(.rateLimited):
+        case .unavailable, .retryable, .admission(.rateLimited), .admission(.membershipUnavailable):
             return false
         }
     }

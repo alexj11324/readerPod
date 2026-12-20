@@ -1,4 +1,5 @@
 import Network
+import os
 import ReaderPodCore
 import StoreKit
 import SwiftUI
@@ -940,10 +941,76 @@ struct ReaderPodApp: App {
         AsyncStream { continuation in
             let monitor = NWPathMonitor()
             let queue = DispatchQueue(label: "app.readerpod.network.monitor", qos: .utility)
+            struct DebounceState {
+                var generation: UInt64 = 0
+                var pendingOfflineTask: Task<Void, Never>?
+                var lastEmittedOffline: Bool?
+                var isTerminated: Bool = false
+            }
+            let state = OSAllocatedUnfairLock<DebounceState>(initialState: DebounceState())
+
             monitor.pathUpdateHandler = { path in
-                continuation.yield(path.status != .satisfied)
+                // Only `.unsatisfied` indicates true offline state; `.satisfied` and `.requiresConnection`
+                // (on-demand VPN / cellular handoff) must NOT trigger false offline banners.
+                let isUnsatisfied = (path.status == .unsatisfied)
+                if !isUnsatisfied {
+                    let (taskToCancel, shouldEmit) = state.withLock { current -> (Task<Void, Never>?, Bool) in
+                        guard !current.isTerminated else { return (nil, false) }
+                        current.generation &+= 1
+                        let task = current.pendingOfflineTask
+                        current.pendingOfflineTask = nil
+                        let emit = current.lastEmittedOffline != false
+                        current.lastEmittedOffline = false
+                        return (task, emit)
+                    }
+                    taskToCancel?.cancel()
+                    if shouldEmit {
+                        continuation.yield(false)
+                    }
+                } else {
+                    let scheduledGen: UInt64? = state.withLock { current in
+                        guard !current.isTerminated,
+                              current.lastEmittedOffline != true,
+                              current.pendingOfflineTask == nil else {
+                            return nil
+                        }
+                        current.generation &+= 1
+                        return current.generation
+                    }
+                    guard let myGen = scheduledGen else { return }
+                    let task = Task {
+                        try? await Task.sleep(for: .milliseconds(1500))
+                        guard !Task.isCancelled else { return }
+                        let shouldEmit = state.withLock { current -> Bool in
+                            guard !current.isTerminated, current.generation == myGen else { return false }
+                            current.pendingOfflineTask = nil
+                            guard current.lastEmittedOffline != true else { return false }
+                            current.lastEmittedOffline = true
+                            return true
+                        }
+                        if shouldEmit {
+                            continuation.yield(true)
+                        }
+                    }
+                    let cancelImmediately = state.withLock { current -> Bool in
+                        guard !current.isTerminated, current.generation == myGen else { return true }
+                        current.pendingOfflineTask = task
+                        return false
+                    }
+                    if cancelImmediately {
+                        task.cancel()
+                    }
+                }
             }
             continuation.onTermination = { _ in
+                let taskToCancel = state.withLock { current -> Task<Void, Never>? in
+                    current.isTerminated = true
+                    current.generation &+= 1
+                    let task = current.pendingOfflineTask
+                    current.pendingOfflineTask = nil
+                    return task
+                }
+                taskToCancel?.cancel()
                 monitor.cancel()
             }
             monitor.start(queue: queue)

@@ -274,7 +274,7 @@ struct GmailConnectionDetailView: View {
     @State private var isConnected: Bool = IntegrationsService.gmailConnectionHealth != .disconnected
     @State private var accountEmail: String? = IntegrationCredentialStore.load(.gmailAccountEmail)
     private enum GmailScanState: Equatable {
-        case idle, scanning, loaded, sessionExpired, failed(String)
+        case idle, scanning, loaded, sessionExpired, failed(AppNetworkErrorCategory, String)
     }
 
     private enum GmailAlertRecoveryAction {
@@ -632,9 +632,10 @@ struct GmailConnectionDetailView: View {
                     }
                 }
                 .padding(.horizontal, DesignTokens.Spacing.xl)
-            } else if case .failed(let errorDescription) = scanState, displayedSenders.isEmpty {
+            } else if case .failed(let errorCategory, let errorDescription) = scanState, displayedSenders.isEmpty {
+                let presentation = errorCategory.presentation(context: .gmail)
                 ContentUnavailableView {
-                    Label("Couldn't Reach Gmail", systemImage: "wifi.exclamationmark")
+                    Label(presentation.title, systemImage: presentation.systemImage)
                 } description: {
                     Text(errorDescription)
                 } actions: {
@@ -944,6 +945,7 @@ struct GmailConnectionDetailView: View {
         }
 
         isScanningSenders = true
+        let previousScanState = scanState
         if displayedSenders.isEmpty { scanState = .scanning }
         defer { isScanningSenders = false }
         do {
@@ -951,18 +953,26 @@ struct GmailConnectionDetailView: View {
                 accessToken: accessToken,
                 refreshToken: refreshToken
             )
+            guard !Task.isCancelled else {
+                if scanState == .scanning { scanState = previousScanState }
+                return
+            }
             discoveredSenders = scanned
             scanState = .loaded
             await hydrateConnectedAccountEmailIfNeeded()
-        } catch let error as IntegrationsError {
-            if case .serverError(let statusCode, _) = error, statusCode == 401 {
+        } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                if scanState == .scanning { scanState = previousScanState }
+                return
+            }
+            if let integrationsError = error as? IntegrationsError,
+               case .serverError(let statusCode, _) = integrationsError,
+               statusCode == 401 {
                 scanState = .sessionExpired
                 if !displayedSenders.isEmpty { presentReconnectAlert() }
             } else {
-                handleScanFailure()
+                handleScanFailure(error)
             }
-        } catch {
-            handleScanFailure()
         }
     }
 
@@ -972,11 +982,13 @@ struct GmailConnectionDetailView: View {
         alertMessage = message
     }
 
-    private func handleScanFailure() {
-        let message = String(localized: "We couldn't reach Gmail right now. Check your connection and try again.")
-        scanState = .failed(message)
+    private func handleScanFailure(_ error: Error) {
+        let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: store.isOfflineMode)
+        guard category.shouldPresentToUser else { return }
+        let presentation = category.presentation(context: .gmail)
+        scanState = .failed(category, presentation.message)
         if !displayedSenders.isEmpty {
-            presentAlert(String(localized: "Couldn't Scan Gmail Senders"), message, action: .retryScan)
+            presentAlert(String(localized: "Couldn't Scan Gmail Senders"), presentation.message, action: .retryScan)
         }
     }
 
@@ -1015,25 +1027,25 @@ struct GmailConnectionDetailView: View {
             let added = store.ingestGmailNewsletters(newsletters)
             lastSyncTimestamp = Date().timeIntervalSince1970
             lastSyncCount = max(lastSyncCount, added)
-        } catch let error as IntegrationsError {
+        } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                if rollbackOnFailure { rollbackFollow(for: senderKey) }
+                return
+            }
             if rollbackOnFailure { rollbackFollow(for: senderKey) }
-            if case .serverError(let statusCode, _) = error, statusCode == 401 {
+            if let integrationsError = error as? IntegrationsError,
+               case .serverError(let statusCode, _) = integrationsError,
+               statusCode == 401 {
                 scanState = .sessionExpired
                 presentReconnectAlert()
             } else {
+                let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: store.isOfflineMode)
                 presentAlert(
                     String(localized: "Couldn't Sync \(sender.senderName)"),
-                    String(localized: "We couldn't fetch recent issues right now. Try syncing again in a moment."),
+                    category.presentation(context: .gmail).message,
                     action: .retrySyncSender(sender)
                 )
             }
-        } catch {
-            if rollbackOnFailure { rollbackFollow(for: senderKey) }
-            presentAlert(
-                String(localized: "Couldn't Sync \(sender.senderName)"),
-                String(localized: "We couldn't fetch recent issues right now. Try syncing again in a moment."),
-                action: .retrySyncSender(sender)
-            )
         }
     }
 
@@ -1067,15 +1079,21 @@ struct GmailConnectionDetailView: View {
             let added = store.ingestGmailNewsletters(newsletters)
             lastSyncTimestamp = Date().timeIntervalSince1970
             lastSyncCount = added
-        } catch let error as IntegrationsError {
-            if case .serverError(let statusCode, _) = error, statusCode == 401 {
+        } catch {
+            guard !AppNetworkErrorCategory.isCancellation(error), !Task.isCancelled else { return }
+            if let integrationsError = error as? IntegrationsError,
+               case .serverError(let statusCode, _) = integrationsError,
+               statusCode == 401 {
                 scanState = .sessionExpired
                 presentReconnectAlert()
             } else {
-                presentAlert(String(localized: "Couldn't Sync Newsletters"), String(localized: "We couldn't reach Gmail right now. Please try again in a moment."), action: .retrySyncAll)
+                let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: store.isOfflineMode)
+                presentAlert(
+                    String(localized: "Couldn't Sync Newsletters"),
+                    category.presentation(context: .gmail).message,
+                    action: .retrySyncAll
+                )
             }
-        } catch {
-            presentAlert(String(localized: "Couldn't Sync Newsletters"), String(localized: "We couldn't reach Gmail right now. Please try again in a moment."), action: .retrySyncAll)
         }
     }
 
@@ -1134,7 +1152,13 @@ struct GmailConnectionDetailView: View {
                     presentAlert(String(localized: "Unable to Open Google Sign-In"), String(localized: "In-app sign-in couldn't start. You can continue in Safari instead."), action: .openSafari(connectURL))
                 }
             } catch {
-                presentAlert(String(localized: "Couldn't Connect Gmail"), String(localized: "Please check your internet connection and try again."), action: .reconnectGmail)
+                guard !AppNetworkErrorCategory.isCancellation(error), !Task.isCancelled else { return }
+                let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: store.isOfflineMode)
+                presentAlert(
+                    String(localized: "Couldn't Connect Gmail"),
+                    category.presentation(context: .gmail).message,
+                    action: .reconnectGmail
+                )
             }
         }
     }

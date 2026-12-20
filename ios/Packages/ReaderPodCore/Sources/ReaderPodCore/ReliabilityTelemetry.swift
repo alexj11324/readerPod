@@ -117,8 +117,10 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
             switch urlError.code {
             case .cancelled:
                 return .cancelled
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
                 return .offline
+            case .networkConnectionLost:
+                return .network
             case .timedOut:
                 return .timeout
             case .badURL, .unsupportedURL:
@@ -136,7 +138,9 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
         if nsError.domain == NSURLErrorDomain {
             if nsError.code == NSURLErrorCancelled { return .cancelled }
             if nsError.code == NSURLErrorTimedOut { return .timeout }
-            if nsError.code == NSURLErrorNotConnectedToInternet || nsError.code == NSURLErrorNetworkConnectionLost {
+            if nsError.code == NSURLErrorNotConnectedToInternet
+                || nsError.code == NSURLErrorDataNotAllowed
+                || nsError.code == NSURLErrorInternationalRoamingOff {
                 return .offline
             }
             return .network
@@ -153,6 +157,21 @@ public enum ReliabilityErrorCategory: String, CaseIterable, Sendable {
         case 400...499: return .http4xx
         case 500...599: return .http5xx
         default: return .unknown
+        }
+    }
+
+    public static func fromAppNetworkCategory(_ category: AppNetworkErrorCategory) -> ReliabilityErrorCategory {
+        switch category {
+        case .cancelled: return .cancelled
+        case .offline: return .offline
+        case .timedOut: return .timeout
+        case .unauthorized: return .http401
+        case .rateLimited: return .http429
+        case .membershipUnavailable: return .http5xx
+        case .serverUnavailable(let statusCode):
+            return statusCode.map(Self.fromHTTPStatus) ?? .http5xx
+        case .decodeFailed: return .decodeFailed
+        case .connectionInterrupted: return .network
         }
     }
 

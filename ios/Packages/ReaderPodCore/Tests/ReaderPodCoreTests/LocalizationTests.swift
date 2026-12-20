@@ -46,7 +46,13 @@ struct LocalizationTests {
             ("Image unavailable offline", "Image unavailable offline"),
             ("Transcribing audio…", "Transcribing audio…"),
             ("Feeds", "Feeds"),
-            ("This EPUB archive is empty.", "This EPUB archive is empty.")
+            ("This EPUB archive is empty.", "This EPUB archive is empty."),
+            ("You're Offline", "You're Offline"),
+            ("Request Timed Out", "Request Timed Out"),
+            ("Connection Interrupted", "Connection Interrupted"),
+            ("Membership Verification Unavailable", "Membership Verification Unavailable"),
+            ("Directory unavailable · Showing saved sources", "Directory unavailable · Showing saved sources"),
+            ("Discover unavailable — showing cached feed.", "Discover unavailable — showing cached feed.")
         ]
 
         for probe in probeKeys {

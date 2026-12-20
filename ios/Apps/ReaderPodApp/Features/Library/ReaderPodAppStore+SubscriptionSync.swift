@@ -26,11 +26,11 @@ private enum SubscriptionCloudSyncTransport {
         return base.appendingPathComponent("v1")
     }
 
-    static func makeAPIClient() -> ReaderPodAPIClient {
+    static func makeAPIClient(interactive: Bool = false) -> ReaderPodAPIClient {
         ReaderPodAPIClient(
             baseURL: versionedAPIBaseURL(),
             tokenProvider: ClerkAuthTokenProvider(),
-            transport: httpClient,
+            transport: interactive ? ResilientHTTPClient.interactive : httpClient,
             requireAuthToken: true
         )
     }
@@ -280,13 +280,14 @@ public extension ReaderPodAppStore {
         tracker.isHydrating = true
         defer { tracker.isHydrating = false }
 
-        let client = SubscriptionCloudSyncTransport.makeAPIClient()
+        let client = SubscriptionCloudSyncTransport.makeAPIClient(interactive: force)
         let remoteSubscriptions: [FeedSubscriptionDTO]
         do {
             remoteSubscriptions = try await client.listFeedSubscriptions()
-        } catch is CancellationError {
-            return
         } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return
+            }
             subscriptionSyncLogger.warning(
                 "Failed to hydrate cloud RSS subscriptions: \(error.localizedDescription, privacy: .public)"
             )

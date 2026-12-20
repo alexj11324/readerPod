@@ -153,7 +153,7 @@ final class StarterPackTests: XCTestCase {
 
         await onlineService.loadDirectoryIfNeeded(languages: ["en"])
         XCTAssertTrue(onlineService.isLoadedFromEdge)
-        XCTAssertFalse(onlineService.isShowingOfflineCache)
+        XCTAssertNil(onlineService.staleNoticeCategory)
         XCTAssertFalse(onlineService.isColdStartUnavailable)
         XCTAssertEqual(onlineService.items.first?.id, "live-hn-1")
         XCTAssertEqual(onlineService.items.first?.sourceBadge, "HN Top")
@@ -179,8 +179,9 @@ final class StarterPackTests: XCTestCase {
         )
         await offlineService.loadDirectoryIfNeeded(languages: ["en"])
         XCTAssertTrue(offlineService.hasLoadedDiskCache)
-        XCTAssertTrue(offlineService.isShowingOfflineCache)
+        XCTAssertEqual(offlineService.staleNoticeCategory, .offline)
         XCTAssertFalse(offlineService.isColdStartUnavailable)
+        XCTAssertEqual(offlineService.lastErrorCategory, .offline)
         XCTAssertEqual(offlineService.lastLoadError, .offline)
         XCTAssertEqual(offlineService.items.first?.id, "live-hn-1")
         XCTAssertEqual(offlineService.writers.map(\.id), ["live-writer-1"])
@@ -205,8 +206,9 @@ final class StarterPackTests: XCTestCase {
         XCTAssertTrue(offlineColdService.writers.isEmpty, "Cold-start offline must NEVER fabricate hardcoded static writers")
         XCTAssertTrue(offlineColdService.starterPacks.isEmpty, "Cold-start offline must NEVER fabricate hardcoded starter packs")
         XCTAssertFalse(offlineColdService.hasLoadedDiskCache)
-        XCTAssertFalse(offlineColdService.isShowingOfflineCache)
+        XCTAssertNil(offlineColdService.staleNoticeCategory)
         XCTAssertTrue(offlineColdService.isColdStartUnavailable)
+        XCTAssertEqual(offlineColdService.lastErrorCategory, .offline)
         XCTAssertEqual(offlineColdService.lastLoadError, .offline)
     }
 
@@ -409,7 +411,15 @@ final class StarterPackTests: XCTestCase {
             return .success(())
         }
 
-        XCTAssertEqual(firstRun, StarterPackBatchResult(attemptedCount: 3, succeededCount: 2, failedCount: 1))
+        XCTAssertEqual(
+            firstRun,
+            StarterPackBatchResult(
+                attemptedCount: 3,
+                succeededCount: 2,
+                failedCount: 1,
+                primaryFailureCategory: .serverUnavailable(statusCode: 503)
+            )
+        )
         XCTAssertTrue(firstRun.isPartialFailure)
         XCTAssertFalse(coordinator.allFollowed)
         XCTAssertEqual(coordinator.followedCount, 2)

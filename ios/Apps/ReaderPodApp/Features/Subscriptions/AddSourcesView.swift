@@ -477,26 +477,32 @@ public struct AddSourcesView: View {
                 // (nested same-axis LazyVStacks break iOS 26 Dynamic Type height recomputation and scroll layout).
                 VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     if trimmedQuery.isEmpty {
-                        if feedDirectory.isShowingOfflineCache && feedDirectory.hasAnyLoadedContent {
-                            FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "addSources") {
+                        if let staleCategory = feedDirectory.staleNoticeCategory,
+                           staleCategory.shouldPresentToUser,
+                           feedDirectory.hasAnyLoadedContent {
+                            FeedDirectoryOfflineCacheNotice(category: staleCategory, accessibilityPrefix: "addSources") {
                                 Task {
                                     await feedDirectory.loadDirectoryIfNeeded(
                                         languages: activeLanguageFilter,
-                                        forceRefresh: true
+                                        forceRefresh: true,
+                                        isDeviceOffline: store.isOfflineMode
                                     )
                                 }
                             }
                         }
 
-                        if feedDirectory.isColdStartUnavailable, let loadError = feedDirectory.lastLoadError {
+                        if feedDirectory.isColdStartUnavailable,
+                           let errorCategory = feedDirectory.lastErrorCategory,
+                           errorCategory.shouldPresentToUser {
                             FeedDirectoryColdStartUnavailableView(
-                                error: loadError,
+                                category: errorCategory,
                                 accessibilityPrefix: "addSources"
                             ) {
                                 Task {
                                     await feedDirectory.loadDirectoryIfNeeded(
                                         languages: activeLanguageFilter,
-                                        forceRefresh: true
+                                        forceRefresh: true,
+                                        isDeviceOffline: store.isOfflineMode
                                     )
                                 }
                             }
@@ -563,6 +569,17 @@ public struct AddSourcesView: View {
                 }
                 .padding(.top, DesignTokens.Spacing.xs)
                 .padding(.bottom, DesignTokens.Spacing.xxxl)
+            }
+            .refreshable {
+                await feedDirectory.loadDirectoryIfNeeded(
+                    languages: activeLanguageFilter,
+                    forceRefresh: true,
+                    isDeviceOffline: store.isOfflineMode
+                )
+                guard !Task.isCancelled else { return }
+                if selectedCategory == .podcasts {
+                    await feedDirectory.loadPodcastsIfNeeded(languages: activeLanguageFilter)
+                }
             }
             .background(DesignTokens.Colors.canvas(for: colorScheme))
             .accessibilityIdentifier("addSources.feedsAndWritersContent")

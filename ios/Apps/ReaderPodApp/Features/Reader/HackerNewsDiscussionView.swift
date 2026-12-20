@@ -260,9 +260,11 @@ private struct HackerNewsDigestSectionView: View {
     }
 
     private func errorCard(message: String) -> some View {
-        editorialCard {
+        let iconName = hnStore.digestErrorCategory?.systemImage
+        let resolvedIcon = (iconName?.isEmpty == false ? iconName! : "exclamationmark.icloud")
+        return editorialCard {
             HStack(spacing: DesignTokens.Spacing.md) {
-                Image(systemName: "exclamationmark.triangle.fill")
+                Image(systemName: resolvedIcon)
                     .font(.subheadline)
                     .foregroundStyle(DesignTokens.Colors.warning)
                     .accessibilityHidden(true)
@@ -531,8 +533,10 @@ private struct HackerNewsCommentsSectionView: View {
             commentsControlBar
 
             if let errorMessage = hnStore.translationErrorMessage, hnStore.commentLanguageMode == .bilingual {
+                let iconName = hnStore.translationErrorCategory?.systemImage
+                let resolvedIcon = (iconName?.isEmpty == false ? iconName! : "exclamationmark.icloud")
                 HStack(spacing: DesignTokens.Spacing.sm) {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Image(systemName: resolvedIcon)
                         .font(.footnote)
                         .foregroundStyle(DesignTokens.Colors.warning)
                         .accessibilityHidden(true)

@@ -207,11 +207,18 @@ public struct StarterPackBatchResult: Equatable, Sendable {
     public let attemptedCount: Int
     public let succeededCount: Int
     public let failedCount: Int
+    public let primaryFailureCategory: AppNetworkErrorCategory?
 
-    public init(attemptedCount: Int, succeededCount: Int, failedCount: Int) {
+    public init(
+        attemptedCount: Int,
+        succeededCount: Int,
+        failedCount: Int,
+        primaryFailureCategory: AppNetworkErrorCategory? = nil
+    ) {
         self.attemptedCount = attemptedCount
         self.succeededCount = succeededCount
         self.failedCount = failedCount
+        self.primaryFailureCategory = primaryFailureCategory
     }
 
     public var isCompleteSuccess: Bool {
@@ -380,6 +387,7 @@ public final class StarterPackBatchCoordinator {
         let concurrency = max(1, min(maxConcurrency, targets.count))
         var succeededCount = 0
         var failedCount = 0
+        var firstFailureCategory: AppNetworkErrorCategory? = nil
 
         await withTaskGroup(of: (String, Result<Void, Error>).self) { group in
             var nextIndex = 0
@@ -401,9 +409,15 @@ public final class StarterPackBatchCoordinator {
                     rowStates[itemID] = .followed
                     succeededCount += 1
                 case .failure(let error):
-                    if error is CancellationError {
+                    if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
                         rowStates[itemID] = .idle(selected: true)
                     } else {
+                        if firstFailureCategory == nil {
+                            firstFailureCategory = AppNetworkErrorCategory.classify(
+                                error,
+                                isDeviceOffline: ReaderPodAppStore.current?.isOfflineMode ?? false
+                            )
+                        }
                         rowStates[itemID] = .failed(
                             message: ReaderPodAppStore.friendlyFeedErrorMessage(for: error),
                             selected: true
@@ -431,7 +445,8 @@ public final class StarterPackBatchCoordinator {
         let outcome = StarterPackBatchResult(
             attemptedCount: succeededCount + failedCount,
             succeededCount: succeededCount,
-            failedCount: failedCount
+            failedCount: failedCount,
+            primaryFailureCategory: firstFailureCategory
         )
         if outcome.attemptedCount > 0 {
             lastBatchResult = outcome

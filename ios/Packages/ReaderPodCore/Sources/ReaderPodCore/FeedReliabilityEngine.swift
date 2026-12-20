@@ -57,14 +57,14 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
     }
 
     public static func classify(_ error: any Error, isDeviceOffline: Bool = false) -> FeedRefreshErrorCategory {
-        if error is CancellationError {
+        if Task.isCancelled || AppNetworkErrorCategory.isCancellation(error) {
             return .cancelled
         }
         if let urlError = error as? URLError {
             switch urlError.code {
             case .cancelled:
                 return .cancelled
-            case .notConnectedToInternet, .networkConnectionLost, .dataNotAllowed, .internationalRoamingOff:
+            case .notConnectedToInternet, .dataNotAllowed, .internationalRoamingOff:
                 return .offline
             case .timedOut:
                 return .timeout
@@ -72,6 +72,8 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
                 return .invalidURL
             case .cannotDecodeRawData, .cannotDecodeContentData, .cannotParseResponse:
                 return .decodeFailed
+            case .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .dnsLookupFailed, .resourceUnavailable:
+                return isDeviceOffline ? .offline : .unknown
             default:
                 return isDeviceOffline ? .offline : .unknown
             }
@@ -79,7 +81,10 @@ public enum FeedRefreshErrorCategory: String, Codable, CaseIterable, Equatable, 
         if error is DecodingError {
             return .decodeFailed
         }
-        return isDeviceOffline ? .offline : .unknown
+        if let categorizable = error as? any CoreErrorCategorizable {
+            return categorizable.toAppNetworkErrorCategory(isDeviceOffline: isDeviceOffline).feedRefreshCategory
+        }
+        return .unknown
     }
 
     /// Honest user-facing feed refresh message. Only mentions offline when `self == .offline`.

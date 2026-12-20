@@ -888,13 +888,26 @@ public struct InboxListView: View {
         let hasForwarding = !forwardingAddress.isEmpty
 
         guard hasRSS || hasGmail || hasForwarding else {
-            showStatusToast(String(localized: "Add a feed or connect newsletters to receive articles"))
+            await feedDirectory.loadDirectoryIfNeeded(
+                languages: languagePreferences.activeFeedDiscoveryFilterCodes,
+                forceRefresh: true,
+                isDeviceOffline: store.isOfflineMode
+            )
+            guard !Task.isCancelled else { return }
+            if let staleCategory = feedDirectory.staleNoticeCategory, staleCategory.shouldPresentToUser {
+                showStatusToast(staleCategory.presentation(context: .directory).cachedNotice)
+            } else if feedDirectory.isLoadedFromEdge {
+                showStatusToast(String(localized: "Popular sources updated"))
+            }
             return
         }
 
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
         let gmailAccessToken = hasGmail ? (IntegrationCredentialStore.load(.gmailAccessToken) ?? "") : ""
         let gmailRefreshToken = hasGmail ? IntegrationCredentialStore.load(.gmailRefreshToken) : nil
+        let shouldHydrateCloudSubs = store.isAuthenticated && LiveServicesManager.isSignedIn
+
+        async let hydrateTask: Void = hydrateCloudSubscriptionsIfAllowed(shouldHydrateCloudSubs)
 
         async let gmailResult: Result<[GmailNewsletterDTO], Error>? = {
             guard hasGmail, !followedSenders.isEmpty else { return nil }
@@ -924,6 +937,12 @@ public struct InboxListView: View {
         }()
 
         let rssAdded = hasRSS ? await store.refreshAllRSSFeeds() : 0
+        await hydrateTask
+        let gmailOutcome = await gmailResult
+        let forwardingOutcome = await forwardingResult
+
+        guard !Task.isCancelled else { return }
+
         let newlyFailedRSS = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
@@ -931,11 +950,14 @@ public struct InboxListView: View {
         var gmailAdded = 0
         var gmailFailed = false
         var gmailSessionExpired = false
-        if let outcome = await gmailResult {
+        if let outcome = gmailOutcome {
             switch outcome {
             case .success(let newsletters):
                 gmailAdded = store.ingestGmailNewsletters(newsletters)
             case .failure(let error):
+                if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                    break
+                }
                 if case IntegrationsError.serverError(let statusCode, _) = error, statusCode == 401 {
                     IntegrationsService.setGmailSessionExpired(true)
                     gmailSessionExpired = true
@@ -954,15 +976,20 @@ public struct InboxListView: View {
 
         var forwardingAdded = 0
         var forwardingFailed = false
-        if let outcome = await forwardingResult {
+        if let outcome = forwardingOutcome {
             switch outcome {
             case .success(let forwarded):
                 forwardingAdded = store.ingestGmailNewsletters(forwarded)
             case .failure(let error):
+                if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                    break
+                }
                 forwardingFailed = true
                 Self.logger.error("Inbox forwarding pull-to-refresh failed: \(error.localizedDescription, privacy: .public)")
             }
         }
+
+        guard !Task.isCancelled else { return }
 
         let totalAdded = rssAdded + gmailAdded + forwardingAdded
         var failureNotes: [String] = []
@@ -1005,6 +1032,12 @@ public struct InboxListView: View {
         }
     }
 
+    @MainActor
+    private func hydrateCloudSubscriptionsIfAllowed(_ shouldHydrate: Bool) async {
+        guard shouldHydrate else { return }
+        await store.hydrateCloudFeedSubscriptions(force: true)
+    }
+
     private func exitBulkSelect() {
         selectedIDs.removeAll()
         editMode = .inactive
@@ -1031,157 +1064,6 @@ public struct InboxListView: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Inbox Row View (with relative age e.g. "18h ago", "3d ago")
-
-private struct InboxArticleRowView: View {
-    let item: LibraryItemViewModel
-    let previewStyle: ListPreviewStyle
-
-    private var isInProgress: Bool {
-        item.progressRatio > 0.05 && item.progressRatio < 0.95
-    }
-
-    private var publisherDisplay: String {
-        item.effectiveBylineDisplay
-    }
-
-    private var readingTimeLabel: String {
-        let minutes = max(1, item.estimatedMinutes)
-        if isInProgress {
-            let remaining = max(1, Int(ceil(Double(minutes) * (1.0 - item.progressRatio))))
-            return String(localized: "\(remaining) min left")
-        }
-        return String(localized: "\(minutes) min")
-    }
-
-    var body: some View {
-        let imageDescriptor = ArticleEditorialMetadata.rowImageDescriptor(for: item)
-        let excerpt = ArticleEditorialMetadata.displayExcerpt(for: item)
-        HStack(alignment: .top, spacing: 12) {
-            EntityLeadingArtworkView(
-                descriptor: imageDescriptor,
-                artworkRefererURL: ImageRefererPolicy.originReferer(forArticleURLString: item.canonicalURL),
-                size: 40,
-                cornerRadius: 8
-            )
-            .padding(.top, 2)
-
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    Text(item.title)
-                        .font(.system(size: 16, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-
-                    if item.accessState == .paywallPreview {
-                        Spacer(minLength: 4)
-                        Image(systemName: "lock.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .accessibilityLabel("Subscription article")
-                    }
-                }
-
-                if previewStyle == .summary && !excerpt.isEmpty {
-                    Text(excerpt)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-
-                HStack(spacing: 5) {
-                    if item.progressRatio >= 0.95 {
-                        Image(systemName: "checkmark")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.green)
-                            .accessibilityLabel("Read")
-                        Text(verbatim: "·")
-                            .accessibilityHidden(true)
-                    } else if isInProgress {
-                        ZStack {
-                            Circle()
-                                .stroke(Color.secondary.opacity(0.28), lineWidth: 1.75)
-                            Circle()
-                                .trim(from: 0, to: item.progressRatio)
-                                .stroke(Color.primary, style: StrokeStyle(lineWidth: 1.75, lineCap: .round))
-                                .rotationEffect(.degrees(-90))
-                        }
-                        .frame(width: 12, height: 12)
-                        .accessibilityLabel("\(Int(item.progressRatio * 100))% read")
-                        Text(verbatim: "·")
-                            .accessibilityHidden(true)
-                    }
-
-                    if item.sourceType == .youtube {
-                        Image("BrandYouTube")
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 16, height: 16)
-                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-                    }
-
-                    if !publisherDisplay.isEmpty {
-                        Text(publisherDisplay)
-                            .lineLimit(1)
-                        Text(verbatim: "·")
-                            .accessibilityHidden(true)
-                    }
-                    Text(EditorialDateFormatter.inboxBucketLabel(for: item.publishedAt ?? item.savedAt))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                        .fixedSize()
-                    if item.shouldDisplayReadingTime {
-                        Text(verbatim: "·")
-                            .accessibilityHidden(true)
-                        Text(readingTimeLabel)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                            .fixedSize()
-                    }
-                }
-                .font(.system(size: 13))
-                .foregroundStyle(.secondary)
-                .padding(.top, 1)
-
-                if !item.tags.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(item.tags.prefix(3), id: \.self) { tag in
-                            ColoredTagPill(tag: tag)
-                        }
-
-                        if item.tags.count > 3 {
-                            TagOverflowBadge(count: item.tags.count - 3)
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(.vertical, 2)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .combine)
-    }
-}
-
-// MARK: - Tag Overflow Badge
-
-struct TagOverflowBadge: View {
-    let count: Int
-
-    var body: some View {
-        Text(verbatim: "+\(count)")
-            .font(.caption2.weight(.semibold).monospacedDigit())
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .accessibilityLabel("\(count) more tags")
     }
 }
 

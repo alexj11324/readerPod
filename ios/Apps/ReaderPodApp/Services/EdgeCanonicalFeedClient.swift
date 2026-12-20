@@ -166,7 +166,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         guard let edgeEndpoint = LiveServicesManager.v1Endpoint("feeds/fetch") else {
             throw RSSFeedFetcherError.invalidURL
         }
-        var request = URLRequest(url: edgeEndpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 16)
+        var request = URLRequest(url: edgeEndpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -318,7 +318,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         discover: Bool
     ) async throws -> CanonicalFeedResult {
         if discover {
-            let (feed, resolved) = try await RSSFeedFetcher.shared.fetchFeedDirectlyWithDiscovery(
+            let (feed, resolved) = try await RSSFeedFetcher.fastFallback.fetchFeedDirectlyWithDiscovery(
                 from: urlString,
                 maxEntries: maxEntries
             )
@@ -330,7 +330,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 requestID: nil
             )
         } else {
-            let feed = try await RSSFeedFetcher.shared.fetchFeedDirectly(
+            let feed = try await RSSFeedFetcher.fastFallback.fetchFeedDirectly(
                 from: urlString,
                 maxEntries: maxEntries
             )

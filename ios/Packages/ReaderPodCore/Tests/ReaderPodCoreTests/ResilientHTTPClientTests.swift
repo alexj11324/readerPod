@@ -136,7 +136,175 @@ struct ResilientHTTPClientTests {
             #expect(resetAt != nil)
         case .rateLimited:
             Issue.record("An exhausted allowance must not be classified as burst pacing")
+        case .membershipUnavailable:
+            Issue.record("Expected tier/quota refusal, not membership unavailable")
         }
+    }
+
+    @Test("ReaderPodURLSessions.api uses explicit bounded 15s request and 30s resource timeouts")
+    func apiSessionHasBoundedTimeouts() {
+        let config = ReaderPodURLSessions.api.configuration
+        #expect(config.timeoutIntervalForRequest == 15)
+        #expect(config.timeoutIntervalForResource == 30)
+        #expect(ResilientHTTPClient.interactive.configuration.defaultTimeout == 10)
+        #expect(ResilientHTTPClient.interactive.configuration.maxRetries == 0)
+    }
+
+    @Test("Overrides Foundation's 60s default timeoutInterval with configuration.defaultTimeout while preserving explicit custom timeouts")
+    func appliesDefaultTimeoutOverFoundationDefault() async throws {
+        let host = "timeout-override-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/discover/feed"))
+        let capturedTimeouts = OSAllocatedUnfairLock<[TimeInterval]>(initialState: [])
+
+        StubURLProtocol.register(host: host) { request in
+            capturedTimeouts.withLock { $0.append(request.timeoutInterval) }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200),
+                Data(#"{"ok":true,"message":"fast"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(defaultTimeout: 10, maxRetries: 0),
+            transport: makeStubSession(),
+            sleeper: { _ in }
+        )
+
+        // Default Foundation URLRequest has timeoutInterval == 60.0 -> must become 10.0.
+        let defaultReq = URLRequest(url: url)
+        #expect(defaultReq.timeoutInterval == 60.0)
+        _ = try await client.data(for: defaultReq)
+
+        // Explicit custom timeout (e.g. 12s) must be preserved.
+        var customReq = URLRequest(url: url)
+        customReq.timeoutInterval = 12
+        _ = try await client.data(for: customReq)
+
+        #expect(capturedTimeouts.withLock { $0 } == [10.0, 12.0])
+    }
+
+    @Test("Never retries true offline errors and never poisons the circuit breaker on reconnect",
+          arguments: [URLError.Code.notConnectedToInternet, URLError.Code.dataNotAllowed])
+    func offlineErrorsNeverRetryOrPoisonCircuitBreaker(code: URLError.Code) async throws {
+        let host = "offline-nopoison-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/library/items"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let isOffline = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        StubURLProtocol.register(host: host) { request in
+            attempts.withLock { $0 += 1 }
+            if isOffline.withLock({ $0 }) {
+                throw URLError(code)
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200),
+                Data(#"{"ok":true,"message":"reconnected"}"#.utf8)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 10,
+                maxRetries: 2,
+                baseBackoffSeconds: 0.1,
+                maxBackoffSeconds: 1.0,
+                jitterFactor: 0,
+                circuitBreakerFailureThreshold: 2,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: makeStubSession(),
+            sleeper: { _ in }
+        )
+
+        // 4 consecutive offline attempts must execute 1 attempt each (zero retries) and NEVER trip breaker.
+        for expectedAttempts in 1...4 {
+            do {
+                _ = try await client.data(for: URLRequest(url: url))
+                Issue.record("Expected offline URLError(\(code))")
+            } catch let error as URLError {
+                #expect(error.code == code)
+            }
+            #expect(attempts.withLock { $0 } == expectedAttempts)
+        }
+
+        // Immediate reconnect succeeds without 30s circuit breaker penalty!
+        isOffline.withLock { $0 = false }
+        let payload: SimplePayload = try await client.decodeJSON(SimplePayload.self, for: URLRequest(url: url))
+        #expect(payload == SimplePayload(ok: true, message: "reconnected"))
+        #expect(attempts.withLock { $0 } == 5)
+    }
+
+    @Test("HTTP 503 MEMBERSHIP_UNAVAILABLE parses cleanly in audio stream and never poisons TTS circuit breaker")
+    @MainActor
+    func membershipUnavailable503NeverPoisonsTTSCircuitBreaker() async throws {
+        let host = "tts-membership-\(UUID().uuidString.lowercased()).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/v1/reader-audio/audio/synthesize"))
+        let attempts = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let shouldReturnMembership503 = OSAllocatedUnfairLock<Bool>(initialState: true)
+
+        StubURLProtocol.register(host: host) { request in
+            attempts.withLock { $0 += 1 }
+            if shouldReturnMembership503.withLock({ $0 }) {
+                let body = #"{"code":"MEMBERSHIP_UNAVAILABLE","message":"Could not verify subscription tier right now."}"#
+                return (makeHTTPResponse(url: request.url ?? url, statusCode: 503), Data(body.utf8))
+            }
+            return (
+                makeHTTPResponse(url: request.url ?? url, statusCode: 200, headers: ["Content-Type": "audio/mpeg"]),
+                Data(repeating: 0xAA, count: 512)
+            )
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 10,
+                maxRetries: 2,
+                circuitBreakerFailureThreshold: 2,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: makeStubSession(),
+            streamingSession: makeStubSession(),
+            sleeper: { _ in }
+        )
+
+        // 1. Streaming path (bytes + StreamingMP3AudioPlayer): 3 consecutive 503 MEMBERSHIP_UNAVAILABLE
+        // responses must parse as EdgeQuotaError.membershipUnavailable and NEVER open the TTS breaker.
+        let player = StreamingMP3AudioPlayer()
+        for _ in 1...3 {
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            let error: EdgeQuotaError? = await withCheckedContinuation { continuation in
+                player.playStream(
+                    request: request,
+                    rate: 1,
+                    httpClient: client,
+                    onError: { continuation.resume(returning: $0 as? EdgeQuotaError) }
+                )
+            }
+            let quotaError = try #require(error)
+            #expect(quotaError.errorCode == "MEMBERSHIP_UNAVAILABLE")
+            let feedback = AudioPlaybackFailure.admission(quotaError)
+            #expect(feedback.canRetry)
+            #expect(!feedback.message.lowercased().contains("offline"))
+        }
+        #expect(attempts.withLock { $0 } == 3)
+
+        // 2. Data path: also must not retry or poison breaker on 503 MEMBERSHIP_UNAVAILABLE.
+        var dataReq = URLRequest(url: url)
+        dataReq.httpMethod = "POST"
+        let (data503, resp503) = try await client.data(for: dataReq)
+        #expect((resp503 as? HTTPURLResponse)?.statusCode == 503)
+        #expect(EdgeQuotaError.parse(statusCode: 503, data: data503)?.errorCode == "MEMBERSHIP_UNAVAILABLE")
+        #expect(attempts.withLock { $0 } == 4)
+
+        // 3. Immediately after membership verification recovers, TTS succeeds with zero breaker cooldown.
+        shouldReturnMembership503.withLock { $0 = false }
+        let (audioData, okResp) = try await client.data(for: dataReq)
+        #expect((okResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect(audioData.count == 512)
+        #expect(attempts.withLock { $0 } == 5)
     }
 
     @Test("An audio refusal from an invalidated account does not update playback")

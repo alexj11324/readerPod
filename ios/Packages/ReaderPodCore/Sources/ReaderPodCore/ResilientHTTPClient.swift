@@ -50,6 +50,25 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
 
     public static let shared = ResilientHTTPClient()
 
+    /// Interactive pull-to-refresh & user-initiated read client: fails fast (10s timeout, zero retries)
+    /// so user gestures never hang behind multi-attempt exponential backoff.
+    public static let interactive = ResilientHTTPClient(
+        configuration: ResilientHTTPClientConfiguration(
+            defaultTimeout: 10,
+            maxRetries: 0,
+            baseBackoffSeconds: 0.4,
+            maxBackoffSeconds: 2.0,
+            jitterFactor: 0.25,
+            circuitBreakerFailureThreshold: 5,
+            circuitBreakerCooldownSeconds: 30.0
+        ),
+        transport: ReaderPodURLSessions.api,
+        streamingSession: ReaderPodURLSessions.api
+    )
+
+    /// Foundation's `URLRequest(url:)` assigns a default `timeoutInterval` of `60.0` seconds.
+    private static let foundationDefaultTimeout: TimeInterval = 60.0
+
     public let configuration: ResilientHTTPClientConfiguration
     private let transport: any HTTPTransport
     private let streamingSession: URLSession
@@ -100,7 +119,7 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         try checkCircuitBreaker(scope: scope, host: host)
 
         var effectiveRequest = request
-        if effectiveRequest.timeoutInterval <= 0 {
+        if effectiveRequest.timeoutInterval <= 0 || effectiveRequest.timeoutInterval == Self.foundationDefaultTimeout {
             effectiveRequest.timeoutInterval = configuration.defaultTimeout
         }
 
@@ -113,6 +132,13 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                 let (data, response) = try await transport.data(for: effectiveRequest)
                 guard let http = response as? HTTPURLResponse else {
                     recordSuccess(scope: scope)
+                    return (data, response)
+                }
+
+                // HTTP 503 MEMBERSHIP_UNAVAILABLE is an entitlement-verification refusal, not a
+                // transport/provider outage: never retry blindly and never poison circuit breakers.
+                if http.statusCode == 503,
+                   case .membershipUnavailable = EdgeQuotaError.parse(response: http, data: data) {
                     return (data, response)
                 }
 
@@ -134,6 +160,10 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
             } catch is CancellationError {
                 throw CancellationError()
             } catch let urlError as URLError where urlError.code == .cancelled {
+                throw urlError
+            } catch let urlError as URLError where Self.isOfflineURLError(urlError) {
+                // Never retry when genuinely offline and never poison the host circuit breaker
+                // (prevents 30s artificial failures immediately after reconnecting).
                 throw urlError
             } catch let urlError as URLError where Self.isRetryableURLError(urlError) {
                 recordFailure(scope: scope)
@@ -161,13 +191,18 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         try Task.checkCancellation()
 
         var effectiveRequest = request
-        if effectiveRequest.timeoutInterval <= 0 {
+        if effectiveRequest.timeoutInterval <= 0 || effectiveRequest.timeoutInterval == Self.foundationDefaultTimeout {
             effectiveRequest.timeoutInterval = max(configuration.defaultTimeout, 30)
         }
         do {
             let (asyncBytes, response) = try await streamingSession.bytes(for: effectiveRequest)
             if let http = response as? HTTPURLResponse, http.statusCode >= 500 {
-                recordFailure(scope: scope)
+                let errorCodeHeader = http.value(forHTTPHeaderField: "X-ReaderPod-Error-Code")?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .uppercased()
+                if !(http.statusCode == 503 && errorCodeHeader == "MEMBERSHIP_UNAVAILABLE") {
+                    recordFailure(scope: scope)
+                }
             } else {
                 recordSuccess(scope: scope)
             }
@@ -175,6 +210,8 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         } catch is CancellationError {
             throw CancellationError()
         } catch let urlError as URLError where urlError.code == .cancelled {
+            throw urlError
+        } catch let urlError as URLError where Self.isOfflineURLError(urlError) {
             throw urlError
         } catch let urlError as URLError where Self.isRetryableURLError(urlError) {
             recordFailure(scope: scope)
@@ -235,6 +272,25 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
                 }
             } else {
                 state.removeAll()
+            }
+        }
+    }
+
+    /// Reverts a single circuit-breaker failure increment recorded by `bytes(for:)` once a
+    /// streaming consumer inspects the response body and confirms a non-poisoning domain error
+    /// (such as `503 MEMBERSHIP_UNAVAILABLE`).
+    public func revertCircuitBreakerFailure(for url: URL?) {
+        let scope = Self.circuitBreakerScope(for: url)
+        circuitState.withLock { state in
+            guard var hostState = state[scope] else { return }
+            hostState.consecutiveFailures = max(0, hostState.consecutiveFailures - 1)
+            if hostState.consecutiveFailures < configuration.circuitBreakerFailureThreshold {
+                hostState.openUntil = nil
+            }
+            if hostState.consecutiveFailures == 0 && hostState.openUntil == nil {
+                state.removeValue(forKey: scope)
+            } else {
+                state[scope] = hostState
             }
         }
     }
@@ -300,6 +356,17 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         }
     }
 
+    private static func isOfflineURLError(_ error: URLError) -> Bool {
+        switch error.code {
+        case .notConnectedToInternet,
+             .dataNotAllowed,
+             .internationalRoamingOff:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static func isRetryableURLError(_ error: URLError) -> Bool {
         switch error.code {
         case .timedOut,
@@ -307,7 +374,6 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
              .cannotConnectToHost,
              .networkConnectionLost,
              .dnsLookupFailed,
-             .notConnectedToInternet,
              .resourceUnavailable:
             return true
         default:

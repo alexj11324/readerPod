@@ -130,11 +130,13 @@ public final class HackerNewsDiscussionStore {
     public var digest: HNDiscussionDigestDTO? = nil
     public var isLoadingDigest: Bool = false
     public var digestErrorMessage: String? = nil
+    public var digestErrorCategory: AppNetworkErrorCategory? = nil
 
     public var translationsByCommentID: [Int: String] = [:]
     public var activeTranslationTargetLang: String? = nil
     public var isTranslatingComments: Bool = false
     public var translationErrorMessage: String? = nil
+    public var translationErrorCategory: AppNetworkErrorCategory? = nil
 
     public var collapsedCommentIDs: Set<Int> = []
     public var highlightedCommentID: Int? = nil
@@ -169,10 +171,12 @@ public final class HackerNewsDiscussionStore {
         digest = nil
         isLoadingDigest = false
         digestErrorMessage = nil
+        digestErrorCategory = nil
         translationsByCommentID = [:]
         activeTranslationTargetLang = nil
         isTranslatingComments = false
         translationErrorMessage = nil
+        translationErrorCategory = nil
         collapsedCommentIDs = []
         highlightedCommentID = nil
         pendingScrollCommentID = nil
@@ -211,9 +215,11 @@ public final class HackerNewsDiscussionStore {
             guard !Task.isCancelled else { return }
             HackerNewsMemoryCache.shared.storeLookup(response, for: cacheKey)
             applyLookupResponse(response)
-        } catch is CancellationError {
-            lastLookedUpURLKey = nil
         } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                lastLookedUpURLKey = nil
+                return
+            }
             // Silent no-op on lookup failure so non-HN articles never show noise.
             HackerNewsHTTP.logger.debug("HN lookup skipped/unavailable: \(String(describing: error), privacy: .public)")
         }
@@ -246,9 +252,11 @@ public final class HackerNewsDiscussionStore {
            let cached = HackerNewsMemoryCache.shared.cachedDigest(hnID: story.id, targetLang: targetLang) {
             digest = cached
             digestErrorMessage = nil
+            digestErrorCategory = nil
             return
         }
         guard !isOffline else {
+            digestErrorCategory = .offline
             digestErrorMessage = String(localized: "Connect to the internet to load the Hacker News digest.")
             return
         }
@@ -256,6 +264,7 @@ public final class HackerNewsDiscussionStore {
 
         isLoadingDigest = true
         digestErrorMessage = nil
+        digestErrorCategory = nil
         defer { isLoadingDigest = false }
 
         let client = apiClientFactory()
@@ -268,11 +277,19 @@ public final class HackerNewsDiscussionStore {
             guard !Task.isCancelled else { return }
             digest = fetched
             HackerNewsMemoryCache.shared.storeDigest(fetched)
-        } catch is CancellationError {
-            return
         } catch {
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return
+            }
+            let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
+            guard category.shouldPresentToUser else { return }
             HackerNewsHTTP.logger.warning("HN digest failed: \(String(describing: error), privacy: .public)")
-            digestErrorMessage = userFacingErrorMessage(for: error, fallback: String(localized: "Could not generate discussion digest right now."))
+            digestErrorCategory = category
+            digestErrorMessage = userFacingErrorMessage(
+                for: error,
+                category: category,
+                fallback: String(localized: "Could not generate discussion digest right now.")
+            )
         }
     }
 
@@ -308,9 +325,11 @@ public final class HackerNewsDiscussionStore {
 
         guard !missingIDs.isEmpty else {
             translationErrorMessage = nil
+            translationErrorCategory = nil
             return
         }
         guard !isOffline else {
+            translationErrorCategory = .offline
             translationErrorMessage = String(localized: "Connect to the internet to translate comments.")
             return
         }
@@ -318,6 +337,7 @@ public final class HackerNewsDiscussionStore {
 
         isTranslatingComments = true
         translationErrorMessage = nil
+        translationErrorCategory = nil
         defer { isTranslatingComments = false }
 
         let client = apiClientFactory()
@@ -349,12 +369,17 @@ public final class HackerNewsDiscussionStore {
                         targetLang: targetLang
                     )
                 }
-            } catch is CancellationError {
-                return
             } catch {
+                if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                    return
+                }
+                let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isOffline)
+                guard category.shouldPresentToUser else { return }
                 HackerNewsHTTP.logger.warning("HN comment translation failed: \(String(describing: error), privacy: .public)")
+                translationErrorCategory = category
                 translationErrorMessage = userFacingErrorMessage(
                     for: error,
+                    category: category,
                     fallback: String(localized: "Could not translate comments right now.")
                 )
                 return
@@ -391,7 +416,11 @@ public final class HackerNewsDiscussionStore {
         }
     }
 
-    private func userFacingErrorMessage(for error: Error, fallback: String) -> String {
+    private func userFacingErrorMessage(
+        for error: Error,
+        category: AppNetworkErrorCategory,
+        fallback: String
+    ) -> String {
         if let apiError = error as? ReaderPodAPIError {
             switch apiError {
             case .serverError(let statusCode, _) where statusCode == 429:
@@ -401,9 +430,14 @@ public final class HackerNewsDiscussionStore {
             case .missingAuthToken:
                 return String(localized: "Sign in to load AI discussion insights.")
             default:
-                return fallback
+                break
             }
         }
-        return fallback
+        switch category {
+        case .offline, .timedOut, .rateLimited, .unauthorized, .membershipUnavailable, .connectionInterrupted:
+            return category.presentation(context: .hackerNews).message
+        case .serverUnavailable, .decodeFailed, .cancelled:
+            return fallback
+        }
     }
 }

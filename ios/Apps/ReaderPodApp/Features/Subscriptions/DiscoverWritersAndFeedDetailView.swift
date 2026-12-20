@@ -100,15 +100,18 @@ struct DiscoverWritersView: View {
                                 .padding(.horizontal, 16)
                                 .padding(.top, 12)
                         }
-                    } else if feedDirectory.isColdStartUnavailable, let loadError = feedDirectory.lastLoadError {
+                    } else if feedDirectory.isColdStartUnavailable,
+                              let errorCategory = feedDirectory.lastErrorCategory,
+                              errorCategory.shouldPresentToUser {
                         FeedDirectoryColdStartUnavailableView(
-                            error: loadError,
+                            category: errorCategory,
                             accessibilityPrefix: "discover.writers"
                         ) {
                             Task {
                                 await feedDirectory.loadDirectoryIfNeeded(
                                     languages: activeLanguageFilter,
-                                    forceRefresh: true
+                                    forceRefresh: true,
+                                    isDeviceOffline: store.isOfflineMode
                                 )
                             }
                         }
@@ -123,12 +126,15 @@ struct DiscoverWritersView: View {
                         .padding(.horizontal, DesignTokens.Spacing.lg)
                         .padding(.top, DesignTokens.Spacing.md)
                     } else {
-                        if feedDirectory.isShowingOfflineCache && !dynamicWriterGroups.isEmpty {
-                            FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "discover.writers") {
+                        if let staleCategory = feedDirectory.staleNoticeCategory,
+                           staleCategory.shouldPresentToUser,
+                           !dynamicWriterGroups.isEmpty {
+                            FeedDirectoryOfflineCacheNotice(category: staleCategory, accessibilityPrefix: "discover.writers") {
                                 Task {
                                     await feedDirectory.loadDirectoryIfNeeded(
                                         languages: activeLanguageFilter,
-                                        forceRefresh: true
+                                        forceRefresh: true,
+                                        isDeviceOffline: store.isOfflineMode
                                     )
                                 }
                             }
@@ -148,6 +154,13 @@ struct DiscoverWritersView: View {
             .accessibilityIdentifier("discover.writers.scrollView")
             .readerPodSoftScrollEdges()
             .scrollDismissesKeyboard(.interactively)
+            .refreshable {
+                await feedDirectory.loadDirectoryIfNeeded(
+                    languages: activeLanguageFilter,
+                    forceRefresh: true,
+                    isDeviceOffline: store.isOfflineMode
+                )
+            }
             .background(surfaceBackground.ignoresSafeArea())
 
             if let localToastMessage {

@@ -55,6 +55,8 @@ public struct AuthorDetailView: View {
     @State private var filterNextCursor: [AuthorWorkFilter: String?] = [:]
     @State private var paginationTask: Task<Void, Never>? = nil
     @State private var paginationRetryTask: Task<Void, Never>? = nil
+    @State private var backgroundEnrichmentPollTask: Task<Void, Never>? = nil
+    @State private var feedErrorCategory: AppNetworkErrorCategory? = nil
     @State private var paginationRetryAt: Date? = nil
 
     // Precomputed display state — ZERO heavy scans, lock reads, or date formatting inside `body`/`ForEach`.
@@ -463,6 +465,8 @@ public struct AuthorDetailView: View {
             paginationTask = nil
             paginationRetryTask?.cancel()
             paginationRetryTask = nil
+            backgroundEnrichmentPollTask?.cancel()
+            backgroundEnrichmentPollTask = nil
         }
         .onChange(of: store.items.count) { _, _ in if hasPreparedInitialState { rebuildDerivedState() } }
         .onChange(of: pushedArticle == nil) { _, isDismissed in if isDismissed && hasPreparedInitialState { refreshSavedStates() } }
@@ -627,8 +631,12 @@ public struct AuthorDetailView: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 32)
         } else if let feedErrorMessage, displayEssays.isEmpty {
+            let presentation = feedErrorCategory?.presentation(context: .author)
             ContentUnavailableView {
-                Label("Couldn't Load Articles", systemImage: "wifi.exclamationmark")
+                Label(
+                    presentation?.title ?? String(localized: "Couldn't Load Articles"),
+                    systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
+                )
             } description: {
                 Text(feedErrorMessage)
             } actions: {
@@ -778,6 +786,9 @@ public struct AuthorDetailView: View {
     private func loadAuthorProfileAndFeed(forceRefresh: Bool = false) async {
         feedErrorMessage = nil
         paginationErrorMessage = nil
+        feedErrorCategory = nil
+        backgroundEnrichmentPollTask?.cancel()
+        backgroundEnrichmentPollTask = nil
         if forceRefresh { resetPaginationState() }
         defer { isLoadingFeed = false; isRefreshingInBackground = false }
 
@@ -837,8 +848,68 @@ public struct AuthorDetailView: View {
         }
 
         if (isStaleRefreshing || isPendingEnrichment || isIncompletePartial) && (!liveEssays.isEmpty || resolvedFeedURL == nil) {
-            isLoadingFeed = false; isRefreshingInBackground = true
+            isLoadingFeed = false
+            // Schedule enrichment polling outside `.refreshable` so pull-to-refresh returns immediately
+            // instead of blocking the spinner for up to 17.5s.
             let retryDelaysMs = isIncompletePartial && !isStaleRefreshing && !isPendingEnrichment ? [2500, 5000, 10000] : [2500]
+            scheduleBackgroundEnrichmentPoll(
+                retryDelaysMs: retryDelaysMs,
+                initialDomain: initialDomain,
+                fallbackDomain: fallbackDomain
+            )
+            return
+        }
+
+        // Cold fallback only when Registry had zero articles
+        let candidateFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? (liveEssays.isEmpty ? resolvedFeedURL : nil)
+        guard let rawFeed = candidateFeed, !rawFeed.isEmpty, let feedURL = URL(string: rawFeed) else {
+            feedErrorMessage = nil
+            feedErrorCategory = nil
+            return
+        }
+
+        let fallbackResult = await AuthorDirectory.fetchColdFallbackEssays(
+            feedURLs: [feedURL], fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain,
+            authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString
+        )
+        guard !Task.isCancelled else { return }
+        if let resolvedFeed = fallbackResult.discoveredFeedURL { discoveredFeedURL = resolvedFeed }
+        if !fallbackResult.cards.isEmpty {
+            liveEssays = fallbackResult.cards
+            feedErrorMessage = nil
+            feedErrorCategory = nil
+            rebuildDerivedState()
+            return
+        }
+
+        if liveEssays.isEmpty, let lastError = fallbackResult.lastError {
+            guard !AppNetworkErrorCategory.isCancellation(lastError) else { return }
+            let category = AppNetworkErrorCategory.classify(lastError, isDeviceOffline: store.isOfflineMode)
+            guard category.shouldPresentToUser else { return }
+            let httpStatus: Int? = if let rssErr = lastError as? RSSFeedFetcherError, case .httpError(let code) = rssErr { code } else { nil }
+            LiveServicesManager.trackAuthorFeedLoadFailed(
+                domain: fallbackDomain,
+                author: displayAuthorName,
+                reason: ReliabilityErrorCategory.fromAppNetworkCategory(category).rawValue,
+                httpStatus: httpStatus
+            )
+            feedErrorCategory = category
+            feedErrorMessage = displayEssays.isEmpty
+                ? category.presentation(context: .author).message
+                : nil
+        }
+    }
+
+    private func scheduleBackgroundEnrichmentPoll(
+        retryDelaysMs: [Int],
+        initialDomain: String,
+        fallbackDomain: String
+    ) {
+        backgroundEnrichmentPollTask?.cancel()
+        backgroundEnrichmentPollTask = Task { @MainActor in
+            isRefreshingInBackground = true
+            defer { isRefreshingInBackground = false }
             for delayMs in retryDelaysMs {
                 try? await Task.sleep(for: .milliseconds(delayMs))
                 guard !Task.isCancelled else { return }
@@ -853,39 +924,12 @@ public struct AuthorDetailView: View {
                     }
                     rebuildDerivedState()
                 }
-                let stillRevalidating = compatibleResolvedProfile?.staleWhileRevalidate == true || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing" || compatibleResolvedProfile?.enrichmentStatus == "pending" || isIncompletePartialProfile(compatibleResolvedProfile)
+                let stillRevalidating = compatibleResolvedProfile?.staleWhileRevalidate == true
+                    || compatibleResolvedProfile?.enrichmentStatus == "stale_refreshing"
+                    || compatibleResolvedProfile?.enrichmentStatus == "pending"
+                    || isIncompletePartialProfile(compatibleResolvedProfile)
                 if !stillRevalidating { break }
             }
-            return
-        }
-
-        // Cold fallback only when Registry had zero articles
-        let candidateFeed = compatibleResolvedProfile?.feedURL?.trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? (liveEssays.isEmpty ? resolvedFeedURL : nil)
-        guard let rawFeed = candidateFeed, !rawFeed.isEmpty, let feedURL = URL(string: rawFeed) else {
-            feedErrorMessage = nil; return
-        }
-
-        let fallbackResult = await AuthorDirectory.fetchColdFallbackEssays(
-            feedURLs: [feedURL], fallbackAuthor: targetAuthor, fallbackDomain: fallbackDomain,
-            authorID: effectiveAuthorID, avatarURL: cachedAvatarURL?.absoluteString
-        )
-        if let resolvedFeed = fallbackResult.discoveredFeedURL { discoveredFeedURL = resolvedFeed }
-        if !fallbackResult.cards.isEmpty {
-            liveEssays = fallbackResult.cards; feedErrorMessage = nil; rebuildDerivedState(); return
-        }
-
-        if liveEssays.isEmpty, let lastError = fallbackResult.lastError {
-            let httpStatus: Int? = if let rssErr = lastError as? RSSFeedFetcherError, case .httpError(let code) = rssErr { code } else { nil }
-            LiveServicesManager.trackAuthorFeedLoadFailed(
-                domain: fallbackDomain,
-                author: displayAuthorName,
-                reason: ReliabilityErrorCategory.classify(lastError).rawValue,
-                httpStatus: httpStatus
-            )
-            feedErrorMessage = displayEssays.isEmpty
-                ? String(localized: "Couldn't load articles for \(displayAuthorName). Pull down or tap Try Again.")
-                : nil
         }
     }
 

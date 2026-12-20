@@ -117,13 +117,17 @@ public struct DiscoverView: View {
                     if store.isLoadingDiscover && allVisibleCards.isEmpty {
                         discoverLoadingSkeleton
                     } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
+                        let presentation = store.discoverErrorCategory?.presentation(context: .discover)
                         ContentUnavailableView {
-                            Label("Unable to Load Discover", systemImage: "wifi.exclamationmark")
+                            Label(
+                                presentation?.title ?? String(localized: "Unable to Load Discover"),
+                                systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
+                            )
                         } description: {
                             Text(errorMessage)
                         } actions: {
                             primaryCapsuleButton("Try Again") {
-                                Task { await store.fetchDiscoverFromCloud() }
+                                Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
                             }
                         }
                         .padding(.top, 48)
@@ -144,7 +148,7 @@ public struct DiscoverView: View {
                         } actions: {
                             if store.discoverCatalog.isEmpty {
                                 primaryCapsuleButton("Try Again") {
-                                    Task { await store.fetchDiscoverFromCloud() }
+                                    Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
                                 }
                             } else {
                                 primaryCapsuleButton(isRestoringHiddenPicks ? "Restoring…" : "Restore Hidden Picks") {
@@ -194,11 +198,11 @@ public struct DiscoverView: View {
             }
             .refreshable {
                 failedCoverCardIDs.removeAll()
-                let refreshTask = Task {
-                    await store.fetchDiscoverFromCloud(forceRefresh: true)
-                }
-                await refreshTask.value
-                if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
+                await store.fetchDiscoverFromCloud(forceRefresh: true)
+                guard !Task.isCancelled else { return }
+                if let errorMessage = store.discoverErrorMessage,
+                   !errorMessage.isEmpty,
+                   store.discoverErrorCategory?.shouldPresentToUser != false {
                     showFeedbackToast(errorMessage, isError: true)
                 }
             }
@@ -206,8 +210,10 @@ public struct DiscoverView: View {
 
             let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
             if let message = feedbackToastMessage {
+                let errorSymbol = store.discoverErrorCategory?.systemImage
+                let resolvedErrorSymbol = (errorSymbol?.isEmpty == false ? errorSymbol! : "exclamationmark.triangle.fill")
                 DiscoverDarkToastBar(
-                    systemImage: feedbackToastIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                    systemImage: feedbackToastIsError ? resolvedErrorSymbol : "checkmark.circle.fill",
                     message: message
                 )
                 .padding(.horizontal, DesignTokens.Spacing.lg)

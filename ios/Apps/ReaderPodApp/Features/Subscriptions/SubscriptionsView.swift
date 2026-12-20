@@ -569,11 +569,13 @@ public struct SubscriptionsView: View {
             showToast(String(localized: "Already refreshing feeds…"))
             return
         }
-        if store.isAuthenticated && LiveServicesManager.isSignedIn {
-            await store.hydrateCloudFeedSubscriptions(force: true)
-        }
         let priorFailures = Dictionary(uniqueKeysWithValues: store.subscriptions.map { ($0.id, $0.consecutiveFailures) })
-        let added = await store.refreshAllRSSFeeds()
+        let shouldHydrate = store.isAuthenticated && LiveServicesManager.isSignedIn
+        async let hydrateTask: Void = hydrateCloudSubscriptionsIfAllowed(shouldHydrate)
+        async let rssAddedTask = store.refreshAllRSSFeeds()
+        let (_, added) = await (hydrateTask, rssAddedTask)
+        guard !Task.isCancelled else { return }
+
         let newlyFailed = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
         }
@@ -583,14 +585,30 @@ public struct SubscriptionsView: View {
         if let firstFailed = newlyFailed.first {
             canRetryFeedRefresh = true
             feedErrorAlertTitle = String(localized: "Couldn't Refresh Feed")
-            if newlyFailed.count == 1 {
-                feedErrorAlertMessage = String(localized: "We couldn't reach \(firstFailed.title) right now. Check your connection and try again.")
+            if store.isOfflineMode {
+                if newlyFailed.count == 1 {
+                    feedErrorAlertMessage = String(localized: "You're offline. Connect to the internet to refresh \(firstFailed.title).")
+                } else {
+                    feedErrorAlertMessage = String(localized: "You're offline. Connect to the internet to refresh \(newlyFailed.count) feeds.")
+                }
+            } else if newlyFailed.count == 1 {
+                if let detail = firstFailed.lastErrorCode?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                    feedErrorAlertMessage = detail
+                } else {
+                    feedErrorAlertMessage = String(localized: "We couldn't refresh \(firstFailed.title) right now. Please try again shortly.")
+                }
             } else {
-                feedErrorAlertMessage = String(localized: "We couldn't reach \(newlyFailed.count) feeds right now. Check your connection and try again.")
+                feedErrorAlertMessage = String(localized: "We couldn't refresh \(newlyFailed.count) feeds right now. Please try again shortly.")
             }
         } else if added == 0 {
             showToast(String(localized: "Up to date"))
         }
+    }
+
+    @MainActor
+    private func hydrateCloudSubscriptionsIfAllowed(_ shouldHydrate: Bool) async {
+        guard shouldHydrate else { return }
+        await store.hydrateCloudFeedSubscriptions(force: true)
     }
 
     // MARK: - Helpers
