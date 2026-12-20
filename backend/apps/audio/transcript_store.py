@@ -191,13 +191,26 @@ def persist_completed_transcript(
         "text": full_text,
         "segments": normalized_segments,
     }
-    content_store.put_json(r2_key, stored_payload)
 
     with transaction.atomic():
-        # Double-check inside transaction so concurrent first-time writes remain write-once.
-        existing_after = load_completed_transcript(article, requesting_user_id=requesting_user_id)
+        # There is no transcript row to lock on first completion. Serialize on the
+        # episode before touching its shared object key, then reuse the winner.
+        episode = (
+            CanonicalArticle.objects.select_for_update(no_key=True)
+            .only("visibility_zone", "owner_user", "content_version")
+            .get(pk=article.pk)
+        )
+        existing_after = load_completed_transcript(episode, requesting_user_id=requesting_user_id)
         if existing_after is not None:
             return existing_after
+        if (
+            episode.content_version != article.content_version
+            or episode.visibility_zone != article.visibility_zone
+            or episode.owner_user_id != article.owner_user_id
+        ):
+            # The result belongs to an earlier version or storage scope.
+            return None
+        content_store.put_json(r2_key, stored_payload)
         TranscriptDocument.objects.create(
             article=article,
             audio_language=audio_lang[:16],
