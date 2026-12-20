@@ -144,6 +144,170 @@ def test_subscribe_list_and_unsubscribe_preserves_queue_and_archive(auth_client,
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("first,second", [("alice", "bob"), ("bob", "alice")])
+@pytest.mark.parametrize(
+    "etag,modified",
+    [('"v1"', ""), ("", "Mon, 07 Dec 2026 10:00:00 GMT"), ('"v1"', "Mon, 07 Dec 2026 10:00:00 GMT")],
+)
+def test_later_subscribers_receive_unchanged_feeds_once(auth_client, monkeypatch, users, first, second, etag, modified):
+    from apps.extraction.models import ImportJob
+
+    resource = "/v1/feeds/subscriptions"
+    url = "https://paulgraham.com/rss.xml"
+    calls = []
+
+    def unchanged(url, tag, date):
+        calls.append((tag, date))
+        if tag or date:
+            return FetchedFeedResponse(status_code=304)
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag=etag, last_modified=modified)
+
+    def subscribe(owner):
+        reply = auth_client.post(
+            resource, data=json.dumps({"feed_url": url}), content_type="application/json", **_headers(f"tok-{owner}")
+        )
+        assert reply.status_code == 201
+        return reply.json()["id"]
+
+    def subscriptions(owner):
+        reply = auth_client.get(resource, **_headers(f"tok-{owner}"))
+        assert reply.status_code == 200
+        return [row["id"] for row in reply.json()["subscriptions"]]
+
+    monkeypatch.setattr(ingestion_service, "default_feed_fetcher", unchanged)
+    original = subscribe(first)
+    feed = FeedSource.objects.get()
+    assert poll_feed_source(feed).status == "not_modified"
+    retained = LibraryItem.objects.filter(user=users[first]).order_by("pk").first()
+    retained.state = LibraryItem.State.ARCHIVE
+    retained.tags = ["personal"]
+    retained.save()
+
+    following = subscribe(second)
+    assert following != original
+    assert subscribe(second) == following
+    assert subscriptions(first) == [original]
+    assert subscriptions(second) == [following]
+    assert calls == [("", ""), (etag, modified)]  # Known sources join the next shared refresh.
+    feed.refresh_from_db()
+    result = poll_feed_source(feed, create_import_jobs=True)
+    assert result.entries_created == 2
+    assert {job["user_id"] for job in result.new_import_jobs} == {str(u.pk) for u in users.values()}
+    assert calls[-1] == ("", "")
+    saved = LibraryItem.objects.filter(user=users[second])
+    assert saved.count() == 2
+    assert all(item.state == LibraryItem.State.INBOX and not item.tags for item in saved)
+    assert set(saved.values_list("article_id", flat=True)) == set(
+        LibraryItem.objects.filter(user=users[first]).values_list("article_id", flat=True)
+    )
+
+    # Replaying an existing subscription keeps conditional fetching and cannot duplicate items or import jobs.
+    assert subscribe(second) == following
+    feed.refresh_from_db()
+    assert poll_feed_source(feed).status == "not_modified"
+    assert calls[-1] == (etag, modified)
+    assert LibraryItem.objects.count() == ImportJob.objects.count() == 4
+
+    for owner, expected in [(second, 404), (first, 204), (first, 404)]:
+        deleted = auth_client.delete(f"{resource}/{original}", **_headers(f"tok-{owner}"))
+        assert deleted.status_code == expected
+    assert subscriptions(first) == []
+    assert subscriptions(second) == [following]
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML_WITH_NEW_ENTRY))
+    assert set(saved.values_list("article__canonical_url", flat=True)) == {
+        "https://paulgraham.com/greatwork.html",
+        "https://paulgraham.com/read.html",
+        "https://paulgraham.com/brandnew.html",
+    }
+    assert LibraryItem.objects.filter(user=users[first]).count() == 2
+    retained.refresh_from_db()
+    assert retained.state == LibraryItem.State.ARCHIVE and retained.tags == ["personal"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("owners", [("alice", "bob"), ("alice", "alice")])
+def test_simultaneous_first_subscriptions_share_one_source(users, owners):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    from apps.extraction.models import ImportJob
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent feed inserts require PostgreSQL transactions.")
+    gate = Barrier(2, timeout=15)
+
+    def first_fetch(*_):
+        gate.wait()
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"v1"')
+
+    def follow(owner):
+        try:
+            return ingestion_service.subscribe_user_to_feed(
+                users[owner], "https://paulgraham.com/rss.xml", fetcher=first_fetch
+            ).pk
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        ids = list(pool.map(follow, owners))
+    source = FeedSource.objects.get()
+    assert source.etag == ("" if len(set(owners)) > 1 else '"v1"')
+    assert len(set(ids)) == FeedSubscription.objects.count() == len(set(owners))
+    for name in set(owners):
+        assert LibraryItem.objects.filter(user=users[name]).count() == 2
+        assert ImportJob.objects.filter(user=users[name]).count() == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("failures", [0, 1, 3])
+def test_feed_join_requests_one_full_poll_without_shortening_backoff(users, failures):
+    now = timezone.now()
+    later = now + timedelta(hours=2)
+    url = "https://example.org/writer/feed.xml"
+    feed = FeedSource.objects.create(
+        canonical_feed_url=url, etag='"v2"', last_modified="Mon, 07 Dec 2026 10:00:00 GMT",
+        consecutive_failures=failures, next_poll_at=later,
+    )
+    first = ingestion_service.subscribe_user_to_feed(users["alice"], url, now=now)
+    feed.refresh_from_db()
+    assert feed.next_poll_at == (later if failures else now)
+    assert (feed.etag, feed.last_modified) == ("", "")
+    assert feed.consecutive_failures == failures
+
+    replay = ingestion_service.subscribe_user_to_feed(users["alice"], url, now=now + timedelta(seconds=10))
+    assert replay.pk == first.pk
+    ingestion_service.subscribe_user_to_feed(users["bob"], url, now=now + timedelta(seconds=20))
+    feed.refresh_from_db()
+    assert feed.next_poll_at == (later if failures else now)
+    result = poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    assert result.entries_created == 4
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("tag,date", [('"old"', ""), ("", "Mon, 07 Dec 2026 10:00:00 GMT")])
+def test_join_mid_poll_keeps_the_full_refresh_due(users, tag, date):
+    now = timezone.now()
+    url = "https://example.org/author/feed.xml"
+    feed = FeedSource.objects.create(canonical_feed_url=url, etag=tag, last_modified=date, next_poll_at=now)
+    FeedSubscription.objects.create(user=users["alice"], feed=feed)
+
+    def old_poll(_, etag, modified):
+        assert (etag, modified) == (tag, date)
+        ingestion_service.subscribe_user_to_feed(users["bob"], url, now=now)
+        return FetchedFeedResponse(status_code=304)
+
+    result = poll_feed_source(feed, fetcher=old_poll, now=now)
+    feed.refresh_from_db()
+    assert feed.next_poll_at == result.next_poll_at == now
+    assert (feed.etag, feed.last_modified) == ("", "")
+    assert poll_feed_source(
+        feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML)
+    ).entries_created == 4
+
+
+@pytest.mark.django_db
 def test_subscribe_rejects_ssrf_and_invalid_feed(auth_client, monkeypatch):
     # SSRF private URL -> 422
     r_ssrf = auth_client.post(
