@@ -1578,3 +1578,125 @@ struct BugfixInvariantsPropertyTests {
         #expect((recovered as? HTTPURLResponse)?.statusCode == 200, "503 MEMBERSHIP_UNAVAILABLE must never trip circuit breaker")
     }
 }
+
+extension BugfixInvariantsPropertyTests {
+    @Test("Directory icons and safe titles survive wire round trips (#709)")
+    func directoryDisplayProperties() throws {
+        var rng = SeededGenerator(seed: Self.baseSeed ^ 709)
+        for trial in 0..<160 {
+            let host = "writer\(rng.nextInt(in: 1...999999)).example"
+            let scheme = rng.pick(from: ["https", "http", "ftp", "file"])
+            let icon = "\(scheme)://\(host)/image-\(trial).png"
+            let human = "作者 \(trial)"
+            let title = rng.pick(from: [human, "  HTTPS://\(host)", "Unknown author (\(host))"])
+            var payload = [
+                "id": "feed-\(trial)", "title": title, "site_domain": host,
+                "feed_url": "https://\(host)/feed.xml"
+            ]
+            if trial % 5 != 0 { payload["icon_url"] = "  \(icon)  " }
+            let data = try JSONEncoder().encode(payload)
+            let item = try JSONDecoder().decode(FeedDirectoryItemDTO.self, from: data)
+            let encoded = try JSONEncoder().encode(item)
+            let restored = try JSONDecoder().decode(FeedDirectoryItemDTO.self, from: encoded)
+            for value in [item, restored] {
+                #expect(value.iconURL == payload["icon_url"])
+                let expected = scheme == "https" && payload["icon_url"] != nil ? icon : nil
+                #expect(value.resolvedIconURL?.absoluteString == expected)
+                for enabled in [true, false] {
+                    #expect(value.safeDisplayTitle(rsshubEnabled: enabled) == (title == human ? human : host))
+                }
+            }
+        }
+    }
+
+    @Test("Shared platforms and X authors respect host boundaries (#709, #420)")
+    func authorHostProperties() {
+        var rng = SeededGenerator(seed: Self.baseSeed ^ 420)
+        for _ in 0..<128 {
+            let handle = "Writer_\(rng.nextInt(in: 1...999999))"
+            let platform = rng.pick(from: ["medium.com", "substack.com", "wordpress.com", "x.com"])
+            #expect(AuthorIdentityMatcher.isMultiTenantPlatformHost("\(handle).\(platform)"))
+            #expect(!AuthorIdentityMatcher.isMultiTenantPlatformHost("\(platform).\(handle).example"))
+            let host = rng.pick(from: ["x.com", "twitter.com", "mobile.twitter.com"])
+            let path = "/\(handle)/status/\(rng.next())"
+            #expect(AuthorIdentityMatcher.extractXHandle(from: "https://\(host)\(path)") == handle.lowercased())
+            #expect(AuthorIdentityMatcher.extractXHandle(from: "https://\(host).example\(path)") == nil)
+        }
+    }
+
+    @Test("Completed transcripts remain read-only across all reader actions (#87, #423, #465)")
+    func transcriptReuseProperties() {
+        var rng = SeededGenerator(seed: Self.baseSeed ^ 465)
+        let actions: [ReaderOpenAction] = [
+            .renderCachedFull, .renderVerifiedFullFeed, .showSkeletonAndFetchFull,
+            .showPaywallHandoff, .showHonestError
+        ]
+        for count in [0, 1, Int.max] + (0..<64).map({ _ in rng.nextInt(in: 2...100000) }) {
+            #expect(TranscriptReusePolicy.shouldPreserveExistingTranscript(existingSegmentCount: count) == (count > 0))
+            #expect(TranscriptReusePolicy.shouldShowRetranscribeControl(existingSegmentCount: count) == (count == 0))
+            for busy in [false, true] {
+                let allowed = TranscriptReusePolicy.canStartTranscription(
+                    existingSegmentCount: count, isTranscribing: busy
+                )
+                #expect(allowed == (count == 0 && !busy))
+            }
+            for action in actions {
+                for substantial in [false, true] {
+                    let fetch = TranscriptReusePolicy.shouldRefetchOriginOnOpen(
+                        isMediaOrTranscript: true, existingSegmentCount: count,
+                        openAction: action, hasSubstantialContent: substantial
+                    )
+                    #expect(fetch == (count == 0 && (!substantial || action == .showSkeletonAndFetchFull)))
+                }
+            }
+        }
+    }
+}
+
+extension BugfixInvariantsPropertyTests {
+    @Test("A partial refresh cannot replace a complete local article or mark a preview read")
+    func readerRefreshProperties() {
+        var rng = SeededGenerator(seed: Self.baseSeed ^ 141)
+        for _ in 0..<100 {
+            let length = rng.nextInt(in: 200...100000)
+            let version = rng.nextInt(in: 1...1000)
+            for kind in BodyCompleteness.allCases {
+                let update = BodyCompletenessPolicy.evaluateUpdate(
+                    currentCompleteness: .full, currentBlockCount: 10,
+                    currentCharCount: length, currentContentVersion: version,
+                    hasRenderedNonPlaceholderBody: true, incomingCompleteness: kind,
+                    incomingBlockCount: 4, incomingCharCount: kind == .full ? length / 2 : length * 2,
+                    incomingIsPaywall: false
+                )
+                #expect(!update.shouldPublish)
+                #expect(update.nextContentVersion == version)
+                #expect(update.nextCompleteness == .full)
+                for access in AccessState.allCases {
+                    let eligible = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
+                        bodyCompleteness: kind, accessState: access, isTranscriptItem: false
+                    )
+                    let fullAccess = access == .publicFull || access == .authorizedFull
+                    #expect(eligible == (fullAccess && kind == .full))
+                }
+            }
+        }
+    }
+
+    @Test("Spotlight identifiers and deep links round trip without crossing account domains (#141)")
+    func spotlightIdentityProperties() throws {
+        typealias Policy = CoreSpotlightIndexingPolicy
+        var rng = SeededGenerator(seed: Self.baseSeed ^ 51)
+        for _ in 0..<128 {
+            let id = "article-\(rng.next())"
+            let identifier = try #require(Policy.itemIdentifier(for: id))
+            let url = try #require(Policy.deepLinkURL(forArticleID: id))
+            #expect(Policy.canonicalArticleID(fromSpotlightIdentifier: identifier) == id)
+            #expect(Policy.articleID(fromDeepLinkURL: url) == id)
+            #expect(Policy.articleID(fromDeepLinkURL: url.appendingPathComponent("nested")) == nil)
+            let account = "reader-\(rng.next())@example.com"
+            let domain = try #require(Policy.domainIdentifier(forAccountID: account))
+            #expect(!domain.contains(account))
+            #expect(domain != Policy.domainIdentifier(forAccountID: "other-\(account)"))
+        }
+    }
+}

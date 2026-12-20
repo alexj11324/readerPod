@@ -1082,16 +1082,21 @@ def _build_synthetic_epub(chapter_text: str = "Synthetic EPUB chapter") -> bytes
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("seed", range(6))
 def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isolation(
-    auth_client, users, monkeypatch
+    auth_client, users, monkeypatch, seed
 ):
     import hashlib
+    from random import Random
 
     from apps.extended import service
     from apps.extended.models import ExtendedDocument
 
-    pdf_bytes = _build_synthetic_pdf("Synthetic PDF chapter")
-    epub_bytes = _build_synthetic_epub("Synthetic EPUB chapter")
+    # #344. Vary both the imported bytes and the interleaving of the two formats.
+    rng = Random(seed)
+    suffix = "" if seed == 0 else " " + rng.randbytes(rng.randint(1, 128)).hex()
+    pdf_bytes = _build_synthetic_pdf("Synthetic PDF chapter" + suffix)
+    epub_bytes = _build_synthetic_epub("Synthetic EPUB chapter" + suffix)
 
     monkeypatch.setattr(content_store, "_r2_enabled", lambda: False)
     monkeypatch.setattr(content_store, "_local_dir", lambda: None)
@@ -1142,10 +1147,13 @@ def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isol
     )
 
     documents: dict[str, dict[str, object]] = {}
-    for kind, payload, expected_mime in (
+    imports = [
         ("pdf", pdf_bytes, "application/pdf"),
         ("epub", epub_bytes, "application/epub+zip"),
-    ):
+    ]
+    if seed % 2:
+        imports.reverse()
+    for kind, payload, expected_mime in imports:
         upload = auth_client.post(
             "/v1/extended/documents/uploads",
             data=json.dumps(
@@ -1260,7 +1268,7 @@ def test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isol
         content_resp = auth_client.get(content_url, **_headers("tok-alice"))
         assert content_resp.status_code == 200
         blocks = content_resp.json()["blocks"]
-        assert any(block["plain_text"] == f"Synthetic {kind.upper()} chapter" for block in blocks)
+        assert any(block["plain_text"] == f"Synthetic {kind.upper()} chapter{suffix}" for block in blocks)
         first_locator = blocks[0]["locator_id"]
         assert first_locator.startswith(f"{kind}_v1_")
 

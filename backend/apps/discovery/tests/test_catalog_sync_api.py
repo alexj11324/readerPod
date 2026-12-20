@@ -2545,3 +2545,44 @@ def test_signed_in_recent_signals_uses_correlated_exists_not_full_catalog_in_sub
     assert [s.catalog_item_id for s in signals] == [active_item.id]
     assert "EXISTS(" in queries[0]["sql"]
     assert '"catalog_item_id" IN (SELECT' not in queries[0]["sql"]
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit(catalog_sync_client, seed):
+    """#208–219. A retry can carry older metadata but a more recent run, or vice versa."""
+    from random import Random
+
+    rng = Random(seed)
+    url = f"https://www.bbc.com/news/articles/replay-{seed}"
+    revisions = rng.sample(range(10, 59), 5)
+    deliveries = list(zip(revisions, reversed(revisions), strict=True))
+    deliveries.extend(rng.choices(deliveries, k=3))
+    rng.shuffle(deliveries)
+    latest_item = latest_run = 0
+    for projection, run in deliveries:
+        payload = _payload(url)
+        payload["projection_version"] = f"2026-12-10T05:{projection}:00Z"
+        payload["items"][0].update(
+            title=f"Article revision {projection}", external_bookmarks=projection * 11,
+            quality_weight=projection / 100,
+        )
+        payload["run"] = _edge_run_payload(
+            f"2026-12-10T06:{run}:00Z", item_count=run, jev_input_tokens=run * 101,
+        )
+        response = catalog_sync_client.post(
+            "/discover/catalog/upsert-batch",
+            headers={"X-Worker-Secret": "test-catalog-worker-secret"},
+            json=payload,
+        )
+        assert response.status_code == 200, response.content
+        latest_item = max(latest_item, projection)
+        latest_run = max(latest_run, run)
+        item = CatalogItem.objects.get(canonical_url=url)
+        assert item.title == f"Article revision {latest_item}"
+        assert item.ranking_features["external_bookmarks"] == latest_item * 11
+        assert item.ranking_features["source_prior"] == pytest.approx(latest_item / 100)
+        ledger = DiscoverDailyRunLedger.objects.get(run_date=payload["run_date"])
+        assert ledger.completed_at == datetime(2026, 12, 10, 6, latest_run, tzinfo=UTC)
+        assert ledger.items_created == latest_run
+        assert ledger.jev_input_tokens == latest_run * 101
+        assert ledger.per_source_metrics["edge_snapshot"]["failed_source_slugs"] == ["failed-source"]
