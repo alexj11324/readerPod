@@ -95,6 +95,12 @@ import {
   recordServedImpressionsToProfile,
   resetDiscoverCacheForTests,
 } from "../discover.ts";
+import {
+  healAuthorRegistryRecord,
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+} from "../author-registry.ts";
 import { parseHTML } from "linkedom/worker";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
@@ -3451,5 +3457,260 @@ describe("Property Suite 8: Edge Translation Truncation & Delimiter-Integrity Gu
       globalThis.fetch = originalFetch;
       resetInFlightTranslationsForTests();
     }
+  });
+});
+
+// ============================================================================
+// Suite 9: Signal-Driven Author Display Name & Bio Hygiene Invariants
+// ============================================================================
+
+describe("Property Suite 9: Signal-Driven Author Bio & Display Name Hygiene Invariants", () => {
+  const HYPHENATED_GIVEN_NAMES = [
+    "Anne-Marie",
+    "Jean-Luc",
+    "Ta-Nehisi",
+    "Mary-Kate",
+    "Jean-Paul",
+    "Hans-Georg",
+    "Mei-Ling",
+    "Pierre-Antoine",
+  ];
+  const HYPHENATED_SURNAMES = [
+    "Slaughter",
+    "Godard",
+    "Coates",
+    "Ocasio-Cortez",
+    "Bonham-Carter",
+    "Day-Lewis",
+    "Levi-Strauss",
+    "Saint-Exupéry",
+  ];
+  const CMS_SEPARATORS = [" – ", " — ", " | ", " - ", " :: ", " • ", " · "];
+  const CMS_ARCHIVE_SUFFIXES = [
+    "Archives",
+    "Author",
+    "Author Archive",
+    "Posts",
+    "Articles",
+    "Essays",
+    "Contributors",
+    "Staff",
+    "Writers",
+  ];
+  const SUMMARY_VOCAB = [
+    "municipal",
+    "watershed",
+    "chronicle",
+    "diagnostic",
+    "physician",
+    "mountain",
+    "glacier",
+    "reservoir",
+    "telescope",
+    "archival",
+    "centuries",
+    "maritime",
+    "shipping",
+    "parliament",
+    "harbor",
+    "cathedral",
+    "expedition",
+    "botanical",
+    "observatory",
+    "geology",
+    "subterranean",
+    "canyon",
+    "meadow",
+    "frontier",
+  ];
+  const GENUINE_BIO_ROLES = [
+    "contributing writer covering history and science.",
+    "staff essayist reporting on urban transit and housing.",
+    "historian and biographer researching Mediterranean trade.",
+    "investigative journalist focused on public finance.",
+  ];
+
+  it("Prop 9.1: no article summary duplicate, >=36-char overlap, high-Jaccard paraphrase, or pulled quote ever survives as bio; genuine bios always survive (200 trials)", async () => {
+    await runProperty({
+      name: "sanitizeVerifiedAuthorBio and healAuthorRegistryRecord bio invariants",
+      seedOffset: 0x901,
+      trials: 200,
+      generate(rng, trial) {
+        const words = rng.subset(SUMMARY_VOCAB, 10, 16);
+        const rawSummary = `${words[0][0].toUpperCase()}${words[0].slice(1)} ${words.slice(1).join(" ")} across the northern valley.`;
+        const mode = trial % 6;
+        let pollutedBio = rawSummary;
+        if (mode === 0) {
+          // Exact duplicate with curly quotes and mixed whitespace/case
+          pollutedBio = `  ${rawSummary.replace(/ /g, rng.bool(0.3) ? "  " : " ")} `;
+        } else if (mode === 1) {
+          // Prefix truncation with ellipsis
+          pollutedBio = `${rawSummary.slice(0, rng.int(24, Math.max(25, Math.floor(rawSummary.length * 0.7))))}...`;
+        } else if (mode === 2) {
+          // >= 36-char shared substring embedded inside extra editorial wrapper
+          const start = rng.int(0, Math.max(0, rawSummary.length - 42));
+          const sharedSlice = rawSummary.slice(start, start + rng.int(36, Math.min(rawSummary.length - start, 56)));
+          pollutedBio = `Featured excerpt: ${sharedSlice} — read full report online.`;
+        } else if (mode === 3) {
+          // High-Jaccard (>= 0.65, >= 5 shared >=3-char tokens) reordered paraphrase
+          const reordered = rng.shuffle(words).slice(0, Math.max(8, words.length - 1));
+          pollutedBio = `${reordered.join(" ")} northern valley.`;
+        } else if (mode === 4) {
+          // Pulled story/dialogue quote (even with zero matching article)
+          const [openQ, closeQ] = rng.pick([
+            ['"', '"'],
+            ["“", "”"],
+            ["‘", "’"],
+            ["'", "'"],
+            ["“", "..."],
+            ['"', "…"],
+          ]);
+          pollutedBio = `${openQ}The irony of ${words.slice(0, 6).join(" ")} was unmistakable${closeQ}`;
+        } else {
+          // Exact article title duplicate
+          pollutedBio = `Tracing ${words.slice(0, 5).join(" ")}`;
+        }
+        const authorName = `${rng.pick(HYPHENATED_GIVEN_NAMES)} ${rng.pick(HYPHENATED_SURNAMES)}`;
+        const genuineBio = `${authorName} is a ${rng.pick(GENUINE_BIO_ROLES)}`;
+        const articleTitle = `Tracing ${words.slice(0, 5).join(" ")}`;
+        return { mode, rawSummary, pollutedBio, genuineBio, authorName, articleTitle, trial };
+      },
+      shrink(sample) {
+        if (sample.rawSummary.length <= 48) return [];
+        return [{ ...sample, rawSummary: sample.rawSummary.slice(0, Math.max(48, sample.rawSummary.length - 12)) }];
+      },
+      check({ mode, rawSummary, pollutedBio, genuineBio, authorName, articleTitle, trial }) {
+        const articles = [
+          {
+            title: articleTitle,
+            url: `https://journal-${trial}.example/story-${trial}`,
+            published_at: "2026-05-01T00:00:00Z",
+            summary: mode === 4 ? null : rawSummary,
+            source_domain: `journal-${trial}.example`,
+            source_name: `Journal ${trial}`,
+            content_kind: "article",
+            audio_url: null,
+          },
+        ];
+
+        assert.equal(
+          sanitizeVerifiedAuthorBio(pollutedBio, articles, {
+            authorName,
+            domain: `journal-${trial}.example`,
+          }),
+          null,
+          `Polluted bio (mode=${mode}) MUST be rejected`
+        );
+
+        assert.equal(
+          sanitizeVerifiedAuthorBio(genuineBio, articles, {
+            authorName,
+            domain: `journal-${trial}.example`,
+          }),
+          genuineBio,
+          "Genuine distinct author bio MUST survive untouched"
+        );
+
+        const nowIso = "2026-12-20T00:00:00Z";
+        const healed = healAuthorRegistryRecord({
+          schema_version: 2,
+          author_id: `00000000-0000-5000-8000-${String(trial).padStart(12, "0")}`,
+          domain: `journal-${trial}.example`,
+          display_name: authorName,
+          normalized_name: authorName.toLowerCase(),
+          is_personal_site: false,
+          avatar_source_url: null,
+          avatar_r2_key: null,
+          avatar_source: "none",
+          avatar_license: null,
+          avatar_attribution: null,
+          feed_url: null,
+          profile_url: null,
+          rsshub_route: null,
+          bio: pollutedBio,
+          same_as: [],
+          articles,
+          article_count: 1,
+          source: "native_rss_feed",
+          enrichment_layer: "native_rss",
+          enrichment_status: "partial",
+          identity_conflict: false,
+          cached_at: nowIso,
+          updated_at: nowIso,
+        });
+        assert.equal(healed.didHeal, true);
+        assert.equal(healed.record.bio, null);
+        assert.equal(healAuthorRegistryRecord(healed.record).didHeal, false, "healAuthorRegistryRecord MUST be idempotent");
+      },
+    });
+  });
+
+  it("Prop 9.2: hyphenated personal names are NEVER mutilated, and CMS site/archive suffixes ALWAYS peel cleanly (200 trials)", async () => {
+    await runProperty({
+      name: "sanitizeAuthorDisplayName and sanitizeAuthorFeedSourceName invariants",
+      seedOffset: 0x902,
+      trials: 200,
+      generate(rng, trial) {
+        const useHyphenFirst = rng.bool(0.6);
+        const useHyphenLast = !useHyphenFirst || rng.bool(0.5);
+        const first = useHyphenFirst
+          ? rng.pick(HYPHENATED_GIVEN_NAMES)
+          : `${rng.alnum(1).toUpperCase()}${rng.alnum(rng.int(3, 6))}`;
+        const last = useHyphenLast
+          ? rng.pick(HYPHENATED_SURNAMES)
+          : `${rng.alnum(1).toUpperCase()}${rng.alnum(rng.int(3, 6))}-${rng.alnum(1).toUpperCase()}${rng.alnum(rng.int(3, 6))}`;
+        const fullName = `${first} ${last}`;
+        const stemCore = `pub${rng.alnum(rng.int(4, 7))}`;
+        const domainVariant = trial % 4;
+        const domain =
+          domainVariant === 0
+            ? `${stemCore}mag.com`
+            : domainVariant === 1
+              ? `the${stemCore}.org`
+              : domainVariant === 2
+                ? `${stemCore}-daily.net`
+                : `${stemCore}.com`;
+        const siteLabel =
+          domainVariant === 0
+            ? `${stemCore[0].toUpperCase()}${stemCore.slice(1)}`
+            : domainVariant === 1
+              ? `The ${stemCore[0].toUpperCase()}${stemCore.slice(1)}`
+              : domainVariant === 2
+                ? `${stemCore[0].toUpperCase()}${stemCore.slice(1)} Daily`
+                : `${stemCore[0].toUpperCase()}${stemCore.slice(1)} Mag`;
+        const sep = rng.pick(CMS_SEPARATORS);
+        const archiveSuffix = rng.pick(CMS_ARCHIVE_SUFFIXES);
+        const addArchiveLayer = rng.bool(0.4);
+        const pollutedDisplay = addArchiveLayer
+          ? `${fullName}${sep}${archiveSuffix}${sep}${siteLabel}`
+          : `${fullName}${sep}${siteLabel}`;
+        const archiveOnlyDisplay = `${fullName}${sep}${archiveSuffix}`;
+        const pollutedFeedSource = `${fullName}${sep}${siteLabel}`;
+        return {
+          fullName,
+          domain,
+          siteLabel,
+          pollutedDisplay,
+          archiveOnlyDisplay,
+          pollutedFeedSource,
+        };
+      },
+      check({ fullName, domain, siteLabel, pollutedDisplay, archiveOnlyDisplay, pollutedFeedSource }) {
+        // 1. Clean hyphenated personal name MUST NEVER be split or mutilated
+        assert.equal(sanitizeAuthorDisplayName(fullName, domain), fullName);
+        assert.equal(sanitizeAuthorDisplayName(fullName, domain, siteLabel), fullName);
+        assert.equal(sanitizeAuthorDisplayName(fullName, `${fullName.toLowerCase().replace(/[^a-z0-9]/g, "")}.com`), fullName);
+
+        // 2. Suffixed display names MUST peel back to the EXACT original hyphenated name
+        assert.equal(sanitizeAuthorDisplayName(pollutedDisplay, domain), fullName);
+        assert.equal(sanitizeAuthorDisplayName(pollutedDisplay, "other.example", siteLabel), fullName);
+        assert.equal(sanitizeAuthorDisplayName(archiveOnlyDisplay, "any.example"), fullName);
+
+        // 3. Author-feed source_name `<Author> <sep> <Site>` MUST recover `<Site>` cleanly
+        assert.equal(sanitizeAuthorFeedSourceName(pollutedFeedSource, fullName, domain), siteLabel);
+        assert.equal(sanitizeAuthorFeedSourceName(pollutedFeedSource, pollutedDisplay, domain), siteLabel);
+        assert.equal(sanitizeAuthorFeedSourceName(fullName, fullName, domain), fullName);
+      },
+    });
   });
 });

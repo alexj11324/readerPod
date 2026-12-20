@@ -5219,3 +5219,84 @@ test("kind_authoritative text article titled 'episode 15 recap' survives facet a
   const editorial = countEditorialBibliographyWorks([textRow, realPodcast, realAudio]);
   assert.equal(editorial, 1, "exactly the authoritative text row counts editorially");
 });
+
+describe("Author archive extraction hygiene (RSS + Firecrawl + multi-author HTML)", () => {
+  const QUOTED_ARTICLE_EXCERPT =
+    "\"The irony of it was almost too much: I’d spent a decade trying to convince doctors my healthy-looking body was suffering from a series of chronic conditions. Now people believed the worst at my first words.\"";
+
+  it("cleans WordPress author RSS <channel><title> into clean publication source_name and rejects excerpt-as-bio", () => {
+    const wpAuthorFeedXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        <channel>
+          <title>Lorraine Boissoneault – Guernica</title>
+          <link>https://www.guernicamag.com/author/lorraine-boissoneault/</link>
+          <description>${QUOTED_ARTICLE_EXCERPT}</description>
+          <item>
+            <title>Waiting for a Diagnosis</title>
+            <link>https://www.guernicamag.com/waiting-for-a-diagnosis/</link>
+            <dc:creator>Lorraine Boissoneault</dc:creator>
+            <description>${QUOTED_ARTICLE_EXCERPT}</description>
+            <pubDate>Wed, 01 May 2024 12:00:00 GMT</pubDate>
+          </item>
+        </channel>
+      </rss>`;
+
+    const parsed = parseFeedDocument(
+      wpAuthorFeedXml,
+      "https://www.guernicamag.com/author/lorraine-boissoneault/feed/",
+      "application/rss+xml",
+      30,
+      { authorName: "Lorraine Boissoneault", isPersonalSite: false }
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.bio, null, "pulled article excerpt in RSS channel description must not become author bio");
+    assert.equal(parsed.articles.length, 1);
+    assert.equal(parsed.articles[0].source_name, "Guernica");
+  });
+
+  it("validates Firecrawl archive metadata.description against extracted articles and sanitizes polluted page title", async () => {
+    const { parseArchivePageMarkdownAndLinks } = await import("../author-firecrawl.ts");
+    const markdown = [
+      "# Lorraine Boissoneault – Guernica",
+      "",
+      "## [Waiting for a Diagnosis](https://www.guernicamag.com/waiting-for-a-diagnosis/)",
+      `May 1, 2024 — By Lorraine Boissoneault. ${QUOTED_ARTICLE_EXCERPT}`,
+    ].join("\n");
+
+    const parsed = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://www.guernicamag.com/author/lorraine-boissoneault/",
+      markdown,
+      metadata: {
+        title: "Lorraine Boissoneault – Guernica",
+        ogSiteName: "Guernica",
+        description: QUOTED_ARTICLE_EXCERPT,
+      },
+      authorName: "Lorraine Boissoneault",
+      isPersonalSite: false,
+    });
+    assert.equal(parsed.display_name, "Lorraine Boissoneault");
+    assert.equal(parsed.bio, null);
+
+    // Non-quoted plain-prose article summary leaked into metadata.description MUST also be rejected
+    const plainExcerpt =
+      "When municipal aquifers dropped to record lows across the plains, town engineers mapped every forgotten nineteenth-century cistern.";
+    const parsedPlain = parseArchivePageMarkdownAndLinks({
+      pageUrl: "https://examplemag.org/author/anne-marie-slaughter/",
+      markdown: [
+        "# Anne-Marie Slaughter | Example Mag",
+        "",
+        "## [Mapping Forgotten Cisterns](https://examplemag.org/mapping-forgotten-cisterns/)",
+        `May 2, 2024 — By Anne-Marie Slaughter. ${plainExcerpt}`,
+      ].join("\n"),
+      metadata: {
+        title: "Anne-Marie Slaughter | Example Mag",
+        ogSiteName: "Example Mag",
+        description: plainExcerpt,
+      },
+      authorName: "Anne-Marie Slaughter",
+      isPersonalSite: false,
+    });
+    assert.equal(parsedPlain.display_name, "Anne-Marie Slaughter");
+    assert.equal(parsedPlain.bio, null);
+  });
+});
