@@ -1210,13 +1210,9 @@ public struct ReaderAnnotation: Identifiable, Equatable, Hashable, Sendable {
         self.articleTitle = articleTitle
         self.sourceDomain = sourceDomain
         self.locatorID = locatorID
-        if let start = utf16Start, let length = utf16Length, start >= 0, length > 0 {
-            self.utf16Start = start
-            self.utf16Length = length
-        } else {
-            self.utf16Start = nil
-            self.utf16Length = nil
-        }
+        let selection = UTF16TextRange.selection(start: utf16Start, length: utf16Length)
+        self.utf16Start = selection?.location
+        self.utf16Length = selection?.length
         self.quotedText = quotedText
         self.prefixContext = prefixContext?.isEmpty == true ? nil : prefixContext
         self.suffixContext = suffixContext?.isEmpty == true ? nil : suffixContext
