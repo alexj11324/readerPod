@@ -106,6 +106,10 @@ extension ArticleReaderView {
         if store.audioPlayer.isExpandedPlayerPresented {
             store.audioPlayer.isExpandedPlayerPresented = false
         }
+        if let nextSheet = pendingSheetAfterDismiss {
+            pendingSheetAfterDismiss = nil
+            activeSheet = nextSheet
+        }
     }
 
     @ViewBuilder
@@ -168,6 +172,8 @@ extension ArticleReaderView {
                     Task { @MainActor in await Task.yield(); refreshFindSnapshot(); findController.requestPresentFindNavigator() }
                 }
             )
+        case .relatedNotes:
+            relatedNotesSheetContent()
         case .annotationEditor(let block, let anchor, let selectedQuote):
             let existingAnnotation = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: liveItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: selectedQuote)
             let activeText = selectedQuote.flatMap { $0.isEmpty ? nil : $0 }

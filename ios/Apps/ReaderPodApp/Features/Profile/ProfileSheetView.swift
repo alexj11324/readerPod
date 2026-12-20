@@ -149,6 +149,11 @@ public struct ProfileSheetView: View {
                     } label: {
                         ProfileSettingsRow(icon: "globe", title: "Language & Audio")
                     }
+                    NavigationLink {
+                        FolioMemorySettingsView(store: store)
+                    } label: {
+                        ProfileSettingsRow(icon: "brain.head.profile", title: "Folio Memory")
+                    }
                     NavigationLink { NotificationsOverviewView(store: store) } label: {
                         ProfileSettingsRow(icon: "bell", title: "Notifications")
                     }

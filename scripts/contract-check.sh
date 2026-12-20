@@ -102,6 +102,11 @@ import {
   handleListDynamicVoices,
   handleVoicePreview,
 } from "./workers/voices.ts";
+import {
+  handleHNDigest,
+  handleHNLookup,
+  handleHNTranslateComments,
+} from "./workers/hacker-news.ts";
 
 function assertKeys(obj, keys, label) {
   for (const k of keys) {
@@ -780,6 +785,133 @@ function assertKeys(obj, keys, label) {
     assert.equal(prev2.headers.get("X-ReaderPod-Cache"), "HIT");
     assert.equal(synthCalls, 1);
     console.log("  ✔ GET /v1/reader-audio/audio/voices & /preview contracts verified");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+// 8. GET /v1/hn/lookup, POST /v1/hn/digest & POST /v1/hn/translate-comments contracts
+{
+  const originalFetch = globalThis.fetch;
+  const hnStore = new Map();
+  const hnBucket = {
+    async get(key) {
+      const val = hnStore.get(key);
+      if (!val) return null;
+      return { key, async json() { return JSON.parse(val); }, async text() { return val; } };
+    },
+    async put(key, val) {
+      hnStore.set(key, typeof val === "string" ? val : new TextDecoder().decode(val));
+    },
+  };
+  globalThis.fetch = async (input, init) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr === "https://hn.algolia.com/api/v1/items/42001234") {
+      return Response.json({
+        id: 42001234,
+        title: "Contract HN Story",
+        url: "https://example.com/hn-contract",
+        author: "op",
+        points: 120,
+        created_at: "2026-12-18T12:00:00.000Z",
+        children: [
+          {
+            id: 42001240,
+            author: "eng1",
+            text: "<p>Firsthand systems note.</p>",
+            created_at: "2026-12-18T12:10:00.000Z",
+            children: [],
+          },
+        ],
+      });
+    }
+    if (urlStr.includes("gateway.ai.cloudflare.com")) {
+      const body = JSON.parse(String(init?.body || "{}"));
+      const schemaName = body.response_format?.json_schema?.name;
+      const content =
+        schemaName === "hn_discussion_digest"
+          ? {
+              overview: "Strong consensus on keeping systems simple.",
+              consensus: ["Simple single-node systems scale surprisingly far."],
+              debates: [
+                {
+                  topic: "Complexity vs scale",
+                  pro: "Simple setups reduce ops overhead.",
+                  con: "Multi-region writes still need distributed systems.",
+                  cited_comment_ids: [42001240],
+                },
+              ],
+              notable_insights: [
+                { text: "Firsthand systems note.", author: "eng1", comment_id: 42001240 },
+              ],
+            }
+          : {
+              elements: [{ comment_id: 42001240, translated_text: "一线系统经验。" }],
+            };
+      return Response.json({
+        id: "chatcmpl-hn-contract",
+        object: "chat.completion",
+        created: 0,
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(content) }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+      });
+    }
+    return new Response("Not Found", { status: 404 });
+  };
+  try {
+    const hnEnv = { CONTENT_BUCKET: hnBucket, CF_AIG_TOKEN: "contract-test-token" };
+    const lookupResp = await handleHNLookup(
+      new Request("https://api.readerpod.app/v1/hn/lookup?hn_id=42001234"),
+      hnEnv
+    );
+    assert.equal(lookupResp.status, 200);
+    const lookupData = await lookupResp.json();
+    assertKeys(lookupData, ["found", "story", "comments"], "GET /v1/hn/lookup");
+    assert.equal(lookupData.found, true);
+    assertKeys(
+      lookupData.story,
+      ["id", "title", "url", "hn_url", "author", "points", "num_comments", "created_at"],
+      "GET /v1/hn/lookup story"
+    );
+    assertKeys(
+      lookupData.comments[0],
+      ["id", "parent_id", "author", "text", "created_at", "depth", "children_count"],
+      "GET /v1/hn/lookup comments[0]"
+    );
+
+    const digestResp = await handleHNDigest(
+      new Request("https://api.readerpod.app/v1/hn/digest", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hn_id: 42001234, target_lang: "zh-Hans" }),
+      }),
+      hnEnv
+    );
+    assert.equal(digestResp.status, 200);
+    const digestData = await digestResp.json();
+    assertKeys(
+      digestData,
+      ["hn_id", "target_lang", "overview", "consensus", "debates", "notable_insights", "provider_model", "prompt_version", "cached", "generated_at"],
+      "POST /v1/hn/digest"
+    );
+
+    const trResp = await handleHNTranslateComments(
+      new Request("https://api.readerpod.app/v1/hn/translate-comments", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hn_id: 42001234, comment_ids: [42001240], target_lang: "zh-Hans" }),
+      }),
+      hnEnv
+    );
+    assert.equal(trResp.status, 200);
+    const trData = await trResp.json();
+    assertKeys(
+      trData,
+      ["hn_id", "target_lang", "translations", "cached_count", "translated_count"],
+      "POST /v1/hn/translate-comments"
+    );
+    console.log("  ✔ GET /v1/hn/lookup, POST /v1/hn/digest & /translate-comments contracts verified");
   } finally {
     globalThis.fetch = originalFetch;
   }
