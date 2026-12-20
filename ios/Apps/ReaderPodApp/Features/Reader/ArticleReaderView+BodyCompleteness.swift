@@ -12,6 +12,36 @@ extension ArticleReaderView {
         )
     }
 
+    func isCJKDominantArticle(blocks: [ContentBlock]) -> Bool {
+        if languageMode != .original && ReaderTypographyMetrics.isCJKLanguageCode(targetLanguage.rawValue) {
+            return true
+        }
+        if ReaderTypographyMetrics.isCJKLanguageCode(detectedArticleLanguage) {
+            return true
+        }
+        let sampleProse = blocks.lazy
+            .filter { $0.blockType == "paragraph" || $0.blockType == "blockquote" || $0.blockType == "list_item" }
+            .prefix(4)
+            .map(\.plainText)
+            .joined(separator: " ")
+        return ReaderTypographyMetrics.isCJKDominant(sampleProse)
+    }
+
+    func readerStackBaseSpacing() -> CGFloat {
+        CGFloat(ReaderTypographyMetrics.listItemSpacing(fontSize: store.appearance.fontSize))
+    }
+
+    func readerBlockSpacingMap(for blocks: [ContentBlock], stackBaseSpacing: CGFloat) -> [String: ReaderBlockSpacing] {
+        ReaderTypographyMetrics.blockSpacingMap(
+            blocks: blocks.map { ($0.locatorID, $0.blockType) },
+            fontSize: store.appearance.fontSize,
+            userLineSpacing: store.appearance.lineSpacing,
+            isCJKDominant: isCJKDominantArticle(blocks: blocks),
+            isBilingual: languageMode == .bilingual,
+            stackBaseSpacing: Double(stackBaseSpacing)
+        )
+    }
+
     var isAudioActiveOnThisArticle: Bool {
         store.audioPlayer.hasActiveSession && matchesAudioArticle(store.audioPlayer.activeItem)
     }

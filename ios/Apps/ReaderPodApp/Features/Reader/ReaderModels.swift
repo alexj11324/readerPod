@@ -884,9 +884,43 @@ public struct ReaderAppearanceSettings: Equatable, Sendable {
         max(13.5, (CGFloat(fontSize) * 0.90 * 2).rounded() / 2)
     }
 
-    /// Slightly airier line spacing for dense CJK paragraphs.
+    /// Calibrated inter-line spacing for CJK SwiftUI fallback views via `ReaderTypographyMetrics`
+    /// (TextKit 2 prose applies full `minimumLineHeight` / `maximumLineHeight` / `effectiveLineSpacing`).
     public var opticalChineseLineSpacing: CGFloat {
-        CGFloat(lineSpacing) + 2
+        CGFloat(
+            ReaderTypographyMetrics.lineMetrics(
+                fontSize: fontSize,
+                userLineSpacing: lineSpacing,
+                isCJKDominant: true,
+                intrinsicLineHeight: Double(opticalChineseBodySize) * 1.44
+            ).effectiveLineSpacing
+        )
+    }
+
+    /// Calibrated inter-paragraph spacing from `ReaderTypographyMetrics` (always >= 24pt and >= 1.85x inter-line gap).
+    public func paragraphSpacing(isCJKDominant: Bool) -> CGFloat {
+        CGFloat(
+            ReaderTypographyMetrics.paragraphSpacing(
+                fontSize: fontSize,
+                userLineSpacing: lineSpacing,
+                isCJKDominant: isCJKDominant
+            )
+        )
+    }
+
+    /// Calibrated SwiftUI `.lineSpacing(...)` for secondary/fallback prose views (e.g., paywall previews).
+    public func effectiveSwiftUILineSpacing(for text: String, size: CGFloat? = nil) -> CGFloat {
+        let effectiveSize = Double(size ?? CGFloat(fontSize))
+        let isCJK = ReaderTypographyMetrics.isCJKDominant(text)
+        let estimatedIntrinsic = isCJK ? (ReaderTypographyMetrics.opticalCJKBodySize(fontSize: effectiveSize) * 1.44) : (effectiveSize * 1.25)
+        return CGFloat(
+            ReaderTypographyMetrics.lineMetrics(
+                fontSize: effectiveSize,
+                userLineSpacing: lineSpacing,
+                isCJKDominant: isCJK,
+                intrinsicLineHeight: estimatedIntrinsic
+            ).effectiveLineSpacing
+        )
     }
 
     public func fontPairingSummary(includeChinese: Bool = true) -> String {

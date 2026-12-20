@@ -305,9 +305,10 @@ public struct ArticleReaderView: View {
                             onSiteNameResolved: { if resolvedMastheadSiteName != $0 { resolvedMastheadSiteName = $0 } }
                         )
                     }
-                    LazyVStack(alignment: .leading, spacing: 18) {
+                    let stackBaseSpacing = readerStackBaseSpacing()
+                    LazyVStack(alignment: .leading, spacing: stackBaseSpacing) {
                         if isAwaitingExtraction {
-                            VStack(alignment: .leading, spacing: 18) {
+                            VStack(alignment: .leading, spacing: store.appearance.paragraphSpacing(isCJKDominant: false)) {
                                     articleHeader(isPaywallHandoff: false, showsPublicationMasthead: showBrandMasthead, mastheadTitle: mastheadTitle, isLoading: true)
                                     ArticleLoadingSkeletonView(appearance: store.appearance)
                                 }
@@ -391,11 +392,13 @@ public struct ArticleReaderView: View {
                                     )
                                 } else if !blocks.isEmpty {
                             let paragraphStyleContext = ReaderParagraphStyleContext(appearance: store.appearance, systemColorScheme: systemColorScheme)
+                            let blockSpacingByID = readerBlockSpacingMap(for: blocks, stackBaseSpacing: stackBaseSpacing)
                             let resolvedAudioLocator = resolvedAudioLocatorID(in: blocks, aliases: locatorAliases)
                             let scrolledAwayFromAudio = isAudioActiveOnThisArticle && audioFollowOverlayState.isScrolledAway
                             ForEach(blocks) { block in
                                 let blockAnnotations = annotationsByLocator[block.locatorID] ?? []
                                 let annotation = blockAnnotations.first
+                                let blockSpacing = blockSpacingByID[block.locatorID] ?? .zero
                                 let isAudioActive = resolvedAudioLocator == block.locatorID
                                 let isCenteredAudioPreview = scrolledAwayFromAudio && (centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID) == block.locatorID && !isAudioActive
                                 ReaderContentBlockView(
@@ -435,7 +438,8 @@ public struct ArticleReaderView: View {
                                     onOpenFullScreen: { activeFullScreenMedia = .image($0, referer: articleRefererURL) },
                                     tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
                                     codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID),
-                                    articleRefererURL: articleRefererURL, isDeviceOffline: store.isOfflineMode, paragraphStyleContext: paragraphStyleContext
+                                    articleRefererURL: articleRefererURL, isDeviceOffline: store.isOfflineMode, paragraphStyleContext: paragraphStyleContext,
+                                    extraTopSpacing: CGFloat(blockSpacing.top), extraBottomSpacing: CGFloat(blockSpacing.bottom)
                                 )
                                 .id(block.locatorID)
                             }

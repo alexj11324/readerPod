@@ -1,3 +1,4 @@
+import CoreText
 import ReaderPodCore
 @testable import ReaderPod
 import SwiftUI
@@ -675,6 +676,264 @@ final class TextKit2NativeReaderTests: XCTestCase {
             let fitted = host.sizeThatFits(in: CGSize(width: 353, height: UIView.layoutFittingExpandedSize.height))
             XCTAssertGreaterThan(fitted.height, 44, "Rendered block must never collapse under \(theme.rawValue)/\(dynamicType)")
         }
+    }
+
+    // MARK: - 7. TextKit 2 Last-Line Clipping & Editorial CJK Typography Regression Suite
+
+    func testNewRepublicMixedCJKParagraphNeverClipsLastLineAndUsesEditorialParagraphStyle() throws {
+        let newRepublicParagraph = """
+        在民主党全国委员会（DNC）敲定新的2028年初选规则之后，党内关于透明度和初选公平性的争议迅速升温。The New Republic指出，委员会试图通过更严格的辩论资格和行程备案机制来维持所谓“团结”，但多位基层组织者和前竞选幕僚批评这种集中管控削弱了草根候选人的突围空间。更有批评人士在公开声明中直言，这些新规定显然对像他这样的参选人有失公允。《政客》声称，新规实际上把民主党全国委员会变成了“走廊管理员”。
+        """
+        let targetWidth: CGFloat = 353
+
+        for spacing in [8.0, 16.0] {
+            var appearance = ReaderAppearanceSettings()
+            appearance.fontFamily = .newsreader
+            appearance.chineseFontFamily = .notoSerifSC
+            appearance.fontSize = 19
+            appearance.lineSpacing = spacing
+
+            let latinFont = appearance.pairedBodyUIFont(size: 19)
+            let cjkFont = appearance.chineseBodyUIFont(size: 19, opticalScale: 0.90)
+
+            let paragraphView = TextKit2ParagraphView(
+                text: newRepublicParagraph,
+                font: latinFont,
+                cjkFont: cjkFont,
+                lineSpacing: CGFloat(spacing),
+                primaryColor: .label,
+                dimmedColor: .secondaryLabel,
+                isNarrationTrack: false
+            )
+
+            let host = UIHostingController(rootView: paragraphView)
+            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: targetWidth, height: 1_400))
+            window.rootViewController = host
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+            }
+
+            host.view.frame = CGRect(x: 0, y: 0, width: targetWidth, height: 1_400)
+            let fitted = host.sizeThatFits(in: CGSize(width: targetWidth, height: UIView.layoutFittingExpandedSize.height))
+            host.view.frame = CGRect(x: 0, y: 0, width: targetWidth, height: fitted.height)
+            host.view.setNeedsLayout()
+            host.view.layoutIfNeeded()
+            _ = UIGraphicsImageRenderer(size: CGSize(width: targetWidth, height: fitted.height)).image { _ in
+                host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+            }
+
+            let textView = try XCTUnwrap(findFirstTextView(in: host.view), "Expected hosted TextKit 2 UITextView")
+            let layoutManager = try XCTUnwrap(textView.textLayoutManager, "UITextView must remain pure TextKit 2")
+            let attributed = try XCTUnwrap(textView.attributedText)
+            XCTAssertEqual(attributed.string, newRepublicParagraph)
+
+            // 1. Verify NSParagraphStyle editorial CJK typography attributes.
+            let style = try XCTUnwrap(attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle)
+            XCTAssertTrue(style.lineBreakStrategy.contains(.standard), "Must enable .standard kinsoku lineBreakStrategy")
+            XCTAssertTrue(style.lineBreakStrategy.contains(.pushOut), "Must enable .pushOut orphan prevention")
+            XCTAssertEqual(style.alignment, .justified, "Multi-sentence CJK prose must use .justified alignment")
+            XCTAssertEqual(style.hyphenationFactor, 0.0, accuracy: 0.001, "CJK prose must disable Latin hyphenation")
+            XCTAssertGreaterThan(style.minimumLineHeight, 20.0, "Must lock uniform minimumLineHeight across mixed Latin+CJK lines")
+            XCTAssertGreaterThanOrEqual(style.maximumLineHeight, style.minimumLineHeight)
+
+            // 2. Verify zero vertical last-line clipping against ALL three authoritative signals.
+            layoutManager.ensureLayout(for: layoutManager.documentRange)
+            var lastFragmentMaxY: CGFloat = 0
+            var totalLineCount = 0
+            layoutManager.enumerateTextLayoutFragments(
+                from: layoutManager.documentRange.location,
+                options: [.ensuresLayout]
+            ) { fragment in
+                lastFragmentMaxY = max(lastFragmentMaxY, fragment.layoutFragmentFrame.maxY)
+                totalLineCount += fragment.textLineFragments.count
+                if let lastLine = fragment.textLineFragments.last {
+                    lastFragmentMaxY = max(lastFragmentMaxY, fragment.layoutFragmentFrame.minY + lastLine.typographicBounds.maxY)
+                }
+                return true
+            }
+            XCTAssertGreaterThanOrEqual(totalLineCount, 9, "Paragraph should wrap across ~10-12 lines at 353pt width")
+
+            let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
+            let coreTextSize = CTFramesetterSuggestFrameSizeWithConstraints(
+                framesetter,
+                CFRange(location: 0, length: 0),
+                nil,
+                CGSize(width: targetWidth, height: .greatestFiniteMagnitude),
+                nil
+            )
+
+            XCTAssertGreaterThanOrEqual(
+                fitted.height,
+                lastFragmentMaxY,
+                "Measured height (\(fitted.height)) must be >= last TextKit 2 fragment maxY (\(lastFragmentMaxY)) at lineSpacing=\(spacing)"
+            )
+            XCTAssertGreaterThanOrEqual(
+                fitted.height,
+                coreTextSize.height,
+                "Measured height (\(fitted.height)) must be >= CoreText height (\(coreTextSize.height)) at lineSpacing=\(spacing)"
+            )
+            XCTAssertGreaterThanOrEqual(
+                textView.bounds.height,
+                lastFragmentMaxY,
+                "Laid-out UITextView bounds (\(textView.bounds.height)) must fully contain the final line at lineSpacing=\(spacing)"
+            )
+
+            // 3. Verify the exact reported trailing phrase ("管理员”。") sits strictly inside bounds.
+            let tailRange = (newRepublicParagraph as NSString).range(of: "管理员”。")
+            XCTAssertNotEqual(tailRange.location, NSNotFound)
+            if let contentManager = layoutManager.textContentManager,
+               let startLoc = contentManager.location(contentManager.documentRange.location, offsetBy: tailRange.location),
+               let endLoc = contentManager.location(startLoc, offsetBy: tailRange.length),
+               let tailTextRange = NSTextRange(location: startLoc, end: endLoc) {
+                var tailSegmentMaxY: CGFloat = 0
+                var tailSegmentCount = 0
+                layoutManager.enumerateTextSegments(in: tailTextRange, type: .standard, options: []) { _, segmentFrame, _, _ in
+                    tailSegmentMaxY = max(tailSegmentMaxY, segmentFrame.maxY)
+                    tailSegmentCount += 1
+                    return true
+                }
+                XCTAssertGreaterThan(tailSegmentCount, 0, "Final phrase '管理员”。' must lay out into a visible TextKit 2 segment")
+                XCTAssertLessThanOrEqual(
+                    tailSegmentMaxY,
+                    textView.bounds.height,
+                    "Final phrase '管理员”。' bottom (\(tailSegmentMaxY)) must stay strictly inside UITextView bounds (\(textView.bounds.height))"
+                )
+            } else {
+                XCTFail("Failed to resolve NSTextRange for trailing phrase '管理员”。'")
+            }
+
+            // 4. Verify container width narrowing invalidates TextKit 2 layout cleanly without clipping.
+            let narrowWidth: CGFloat = 280
+            let narrowFitted = host.sizeThatFits(in: CGSize(width: narrowWidth, height: UIView.layoutFittingExpandedSize.height))
+            XCTAssertGreaterThan(narrowFitted.height, fitted.height, "Narrowing width must invalidate layout and increase measured height")
+        }
+    }
+
+    func testCJKOpticalPunctuationCompressionWorksSafelyAcrossAllBundledChineseFonts() throws {
+        var appearance = ReaderAppearanceSettings()
+        appearance.fontSize = 19
+
+        // All 4 Chinese fonts must resolve cleanly with positive finite line heights and zero crashes.
+        for family in ReaderChineseFontFamily.allCases {
+            appearance.chineseFontFamily = family
+            let font = appearance.chineseBodyUIFont(size: 19, opticalScale: 0.90)
+            XCTAssertTrue(font.lineHeight.isFinite && font.lineHeight > 12.0, "Font \(family.rawValue) must produce valid lineHeight")
+        }
+
+        // NotoSerifSC natively supports OpenType `chws` contextual punctuation squeezing:
+        // adjacent CJK punctuation pairs (`”。《`) must compress compared to plain un-featured NotoSerifSC.
+        appearance.chineseFontFamily = .notoSerifSC
+        let featuredFont = appearance.chineseBodyUIFont(size: 19, opticalScale: 0.90)
+        if let rawPlain = UIFont(name: "NotoSerifSC-Regular", size: featuredFont.pointSize) {
+            let sample = "”。《政客》变成了“走廊管理员”。"
+            let plainLine = CTLineCreateWithAttributedString(NSAttributedString(string: sample, attributes: [.font: rawPlain]))
+            let featuredLine = CTLineCreateWithAttributedString(NSAttributedString(string: sample, attributes: [.font: featuredFont]))
+            let plainWidth = CTLineGetTypographicBounds(plainLine, nil, nil, nil)
+            let featuredWidth = CTLineGetTypographicBounds(featuredLine, nil, nil, nil)
+            XCTAssertLessThan(
+                featuredWidth,
+                plainWidth - 1.0,
+                "CJK optical punctuation compression must tighten adjacent fullwidth quotes/brackets (plain=\(plainWidth), featured=\(featuredWidth))"
+            )
+        }
+    }
+
+    func testYellowHighlightAndSpokenBackdropStayTightUnderUniformLineHeightAndHighLineSpacing() throws {
+        let passage = "新规实际上把民主党全国委员会变成了“走廊管理员”，并引发了党内进步派与温和派关于初选规则的广泛争论。"
+        var appearance = ReaderAppearanceSettings()
+        appearance.fontSize = 19
+        appearance.lineSpacing = 16 // Maximum user lineSpacing — backdrops must NOT bloat vertically.
+
+        let block = ContentBlock(locatorID: "blk_tight_backdrop", position: 0, blockType: "paragraph", plainText: passage)
+        // Pick a phrase contained cleanly on line 1 so path.boundingBox measures single-line backdrop height.
+        let quote = "民主党全国"
+        let quoteRange = (passage as NSString).range(of: quote)
+        let yellowAnnotation = ReaderAnnotation(
+            itemID: "item-tight",
+            articleID: "art-tight",
+            articleTitle: "Test",
+            sourceDomain: "newrepublic.com",
+            locatorID: block.locatorID,
+            utf16Start: quoteRange.location,
+            utf16Length: quoteRange.length,
+            quotedText: quote,
+            track: .original,
+            presentationStyle: .highlight,
+            color: .yellow,
+            viewLanguage: "zh-Hans"
+        )
+
+        let tick = AudioPlaybackTickState()
+        tick.spokenTrack = .original
+        tick.spokenText = passage
+        tick.activeSpokenRange = NSRange(location: 0, length: NSMaxRange(quoteRange))
+        tick.activeWordRange = quoteRange
+
+        let view = ReaderContentBlockView(
+            block: block,
+            languageMode: .original,
+            targetLanguage: .zhHans,
+            articleDetectedLanguage: "zh-Hans",
+            appearance: appearance,
+            annotation: yellowAnnotation,
+            paragraphAnnotations: [yellowAnnotation],
+            isAudioPlayingBlock: true,
+            isPlayingAudio: true,
+            audioTickState: tick,
+            isCenteredAudioPreview: false,
+            isCitationFlash: false,
+            onQuickHighlight: { _, _, _ in },
+            onEditNote: { _, _ in },
+            onCopyText: {},
+            onAskFolio: { _ in },
+            onRemoveHighlight: {},
+            onListenFromHere: {}
+        )
+        .frame(width: 353, alignment: .leading)
+
+        let host = UIHostingController(rootView: view)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 353, height: 600))
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.isHidden = true
+            window.rootViewController = nil
+        }
+
+        host.view.frame = CGRect(x: 0, y: 0, width: 353, height: 600)
+        _ = host.sizeThatFits(in: CGSize(width: 353, height: UIView.layoutFittingExpandedSize.height))
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        _ = UIGraphicsImageRenderer(size: CGSize(width: 353, height: 600)).image { _ in
+            host.view.drawHierarchy(in: host.view.bounds, afterScreenUpdates: true)
+        }
+
+        let textView = try XCTUnwrap(findFirstTextView(in: host.view))
+        let yellowLayer = try XCTUnwrap(
+            textView.layer.sublayers?.first { $0.name == "readerpod.yellowHighlightBackdrop" } as? CAShapeLayer
+        )
+        let spokenLayer = try XCTUnwrap(
+            textView.layer.sublayers?.first { $0.name == "readerpod.spokenWordBackdrop" } as? CAShapeLayer
+        )
+
+        let cjkLineHeight = appearance.chineseBodyUIFont(size: 19, opticalScale: 0.90).lineHeight
+        let yellowHeight = yellowLayer.path?.boundingBox.height ?? 0
+        let spokenHeight = spokenLayer.path?.boundingBox.height ?? 0
+        XCTAssertGreaterThan(yellowHeight, 10)
+        XCTAssertGreaterThan(spokenHeight, 10)
+        // Tight glyph backdrops stay within glyph box + small fixed padding (must NOT absorb the 16pt lineSpacing).
+        XCTAssertLessThan(yellowHeight, cjkLineHeight + 6.0, "Yellow backdrop must stay tight around glyph metrics")
+        XCTAssertLessThan(spokenHeight, cjkLineHeight + 6.0, "Spoken-word backdrop must stay tight around glyph metrics")
+    }
+
+    private func findFirstTextView(in view: UIView) -> UITextView? {
+        if let tv = view as? UITextView { return tv }
+        for sub in view.subviews {
+            if let found = findFirstTextView(in: sub) { return found }
+        }
+        return nil
     }
 
     private func collectActionTitles(in menu: UIMenu) -> [String] {
