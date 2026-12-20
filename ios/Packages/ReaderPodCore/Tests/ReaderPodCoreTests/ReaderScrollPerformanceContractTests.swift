@@ -163,7 +163,7 @@ struct ReaderScrollPerformanceContractTests {
         let titleUIFontBody = try extractBlock(containing: "public func titleUIFont(", in: source)
         let chineseBodyUIFontBody = try extractBlock(containing: "public func chineseBodyUIFont(", in: source)
         let updateUIViewBody = try extractBlock(containing: "func updateUIView(", in: source)
-        let sizeThatFitsBody = try extractBlock(containing: "func sizeThatFits(", in: source)
+        let measurement = try extractBlock(containing: "func measuredSize(", in: source)
 
         // Font cache keyed by Dynamic Type category
         #expect(source.contains("final class ReaderFontCache"))
@@ -183,19 +183,16 @@ struct ReaderScrollPerformanceContractTests {
         #expect(source.contains("var lastMeasuredBaseKey: TextKit2BaseKey?"))
         #expect(source.contains("var lastMeasuredWidth: CGFloat?"))
         #expect(source.contains("var lastMeasuredSize: CGSize?"))
-        #expect(sizeThatFitsBody.contains("currentKey == coordinator.lastMeasuredBaseKey"))
-        #expect(sizeThatFitsBody.contains("TextKit2LayoutCache.shared.cachedHeight("))
-        #expect(sizeThatFitsBody.contains("TextKit2LayoutCache.shared.storeHeight("))
-        #expect(sizeThatFitsBody.contains("abs(textView.textContainer.size.width - targetWidth) > 0.5"))
-        #expect(sizeThatFitsBody.contains("!coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil"))
+        #expect(measurement.contains("currentKey == coordinator.lastMeasuredBaseKey"))
+        #expect(measurement.contains("TextKit2LayoutCache.shared.cachedHeight("))
+        #expect(measurement.contains("TextKit2LayoutCache.shared.storeHeight("))
+        #expect(measurement.contains("!coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil"))
         #expect(updateUIViewBody.contains("!resolvedHighlights.isEmpty || context.coordinator.yellowBackdropLayer != nil"))
 
-        // Pure TextKit 2, non-finite proposal safety & file-size hygiene
+        // ReaderParagraphSizingTests exercises actual width changes, invalid
+        // proposals and height reuse on the device. Keep the API boundaries here.
         #expect(source.contains("UITextView(usingTextLayoutManager: true)"))
         #expect(!source.contains("textView.layoutManager"), "Must never fall back to TextKit 1 layoutManager")
-        #expect(sizeThatFitsBody.contains("guard rawWidth.isFinite else"), "sizeThatFits must guard against .infinity/.nan proposals from SwiftUI HStack probes")
-        let cacheBody = try extractBlock(containing: "final class TextKit2LayoutCache", in: source)
-        #expect(cacheBody.contains("guard width.isFinite"), "TextKit2LayoutCache must never convert non-finite CGFloat widths to Int")
         #expect(source.components(separatedBy: .newlines).count <= 1200, "TextKit2ParagraphView.swift must remain <= 1200 lines")
     }
 

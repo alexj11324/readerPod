@@ -347,7 +347,9 @@ final class TextKit2LayoutCache {
     }
 
     private final class HeightBox: NSObject { let height: CGFloat; init(_ height: CGFloat) { self.height = height } }
-    private struct SizedLayoutKey: Hashable { let metrics: TextKit2LayoutMetricsKey; let widthHalfPoints: Int }
+    // Even a single display pixel can move a word onto another line. Look up
+    // the height for the same container width that TextKit actually measured.
+    private struct SizedLayoutKey: Hashable { let metrics: TextKit2LayoutMetricsKey; let width: CGFloat }
 
     private let heightCache = NSCache<KeyBox<SizedLayoutKey>, HeightBox>()
     private let attributedCache = NSCache<KeyBox<TextKit2AttributedKey>, NSAttributedString>()
@@ -356,11 +358,11 @@ final class TextKit2LayoutCache {
 
     func cachedHeight(for metrics: TextKit2LayoutMetricsKey, width: CGFloat) -> CGFloat? {
         guard width.isFinite, width > 0, width <= 16_384 else { return nil }
-        return heightCache.object(forKey: KeyBox(SizedLayoutKey(metrics: metrics, widthHalfPoints: Int((width * 2).rounded()))))?.height
+        return heightCache.object(forKey: KeyBox(SizedLayoutKey(metrics: metrics, width: width)))?.height
     }
     func storeHeight(_ height: CGFloat, for metrics: TextKit2LayoutMetricsKey, width: CGFloat) {
         guard width.isFinite, width > 0, width <= 16_384, height.isFinite, height > 0 else { return }
-        heightCache.setObject(HeightBox(height), forKey: KeyBox(SizedLayoutKey(metrics: metrics, widthHalfPoints: Int((width * 2).rounded()))))
+        heightCache.setObject(HeightBox(height), forKey: KeyBox(SizedLayoutKey(metrics: metrics, width: width)))
     }
     func cachedAttributedString(for key: TextKit2AttributedKey) -> NSAttributedString? { attributedCache.object(forKey: KeyBox(key)) }
     func storeAttributedString(_ attributed: NSAttributedString, for key: TextKit2AttributedKey) { attributedCache.setObject(attributed, forKey: KeyBox(key)) }
@@ -933,6 +935,14 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         uiView textView: UITextView,
         context: Context
     ) -> CGSize? {
+        measuredSize(proposal, textView: textView, coordinator: context.coordinator)
+    }
+
+    func measuredSize(
+        _ proposal: ProposedViewSize,
+        textView: UITextView,
+        coordinator: Coordinator
+    ) -> CGSize? {
         let rawWidth = proposal.width ?? 350
         guard rawWidth > 0, !rawWidth.isNaN else { return nil }
 
@@ -962,18 +972,16 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         }
         let targetWidth = rawWidth
 
-        let coordinator = context.coordinator
-        if let currentKey = coordinator.lastBaseKey,
+        let widthChanged = textView.textContainer.size.width != targetWidth
+        let heightConstrained = textView.textContainer.size.height < 10_000_000
+        if !widthChanged, !heightConstrained,
+           let currentKey = coordinator.lastBaseKey,
            currentKey == coordinator.lastMeasuredBaseKey,
-           let lastWidth = coordinator.lastMeasuredWidth,
-           abs(lastWidth - targetWidth) < 0.5,
-           abs(textView.textContainer.size.width - targetWidth) < 0.5,
+           coordinator.lastMeasuredWidth == targetWidth,
            let cachedSize = coordinator.lastMeasuredSize {
             return cachedSize
         }
 
-        let widthChanged = abs(textView.textContainer.size.width - targetWidth) > 0.5
-        let heightConstrained = textView.textContainer.size.height < 10_000_000
         if widthChanged || heightConstrained {
             textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
             if let textLayoutManager = textView.textLayoutManager {
