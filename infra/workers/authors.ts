@@ -71,6 +71,7 @@ import {
   computeCompositeAuthorId,
   computeDeterministicAuthorId,
   deduplicateAndMergeArticles,
+  mergeRegistryArticlePair,
   disambiguateAuthorIdentityWithJev,
   enqueueAuthorEnrichJob,
   extractArticleOwnDomain,
@@ -2403,63 +2404,62 @@ function attachArchiveCardAuthorEvidence(
   if (!targetName || articles.length === 0) return;
 
   const { document } = parseHTML(html);
-  const anchors = Array.from(document.querySelectorAll("a[href]"));
-  if (anchors.length === 0) return;
-
-  // Bounded-ancestor card resolution: modern publishers use hashed utility classes
-  // (Vox `_110vy5ii`) that no keyword matcher can know. The card is the nearest ancestor
-  // that contains the anchor plus meaningful sibling text but is not the whole document —
-  // walk at most 6 levels and prefer semantic containers when present.
-  const nearestCard = (anchor: Element): Element | null => {
-    const semantic = anchor.closest("article,li,[class*=post],[class*=entry],[class*=card],[class*=story],[class*=article]");
-    if (semantic) return semantic;
-    // Walk bounded ancestors and return the nearest container that actually CONTAINS the
-    // normalized target name — the byline sits in a sibling subtree of the title link, so
-    // stopping at the first substance container (title alone satisfies length) misses it.
-    // A bare-substance fallback is useless for exact evidence because it cannot contain
-    // the target by construction.
-    const target = normalizedExactPersonName(authorName);
+  const byUrl = new Map(articles.map(article => [canonicalArticleMatchKey(article.url), article]));
+  // Stop before the first container holding two different works. Layout
+  // classes vary, and a single work can have separate image and title links.
+  const owners = new Map<Element, ResolvedAuthorArticle | null>();
+  const links: Array<{ article: ResolvedAuthorArticle; parents: Element[] }> = [];
+  for (const anchor of Array.from(document.querySelectorAll("a[href]"))) {
+    const url = resolveAbsoluteHttpUrl(anchor.getAttribute("href") || "", pageUrl);
+    const article = url && byUrl.get(canonicalArticleMatchKey(url));
+    if (!article) continue;
+    const parents: Element[] = [];
     let node: Element | null = anchor.parentElement;
     for (let depth = 0; node && depth < 6; depth += 1) {
-      const text = (node.textContent || "").trim();
-      if (text.length > 4000) return null; // walked past the card into page-level containers
-      if (target && normalizedExactPersonName(text).includes(target) && text.length >= 40) return node;
+      if (node.matches("main,body,html")) break;
+      parents.push(node);
+      owners.set(node, !owners.has(node) || owners.get(node) === article ? article : null);
+      if (node.matches("article,li")) break;
       node = node.parentElement;
     }
-    return null;
-  };
-  const bylineEvidenceFor = (anchor: Element): boolean => {
-    const card = nearestCard(anchor);
-    if (!card) return false;
-    const cardAnchors = Array.from(card.querySelectorAll("a[href]"));
-    const hasAuthorLink = cardAnchors.some((candidate) => {
-      if (normalizedExactPersonName(candidate.textContent || "") !== targetName) return false;
-      const attrs = [
-        candidate.getAttribute("rel") || "",
-        candidate.getAttribute("class") || "",
-        candidate.getAttribute("data-event-element") || "",
-        candidate.getAttribute("href") || "",
-      ].join(" ").toLowerCase();
-      return /(?:^|\b)author(?:\b|$)|byline|writer/.test(attrs);
-    });
-    if (hasAuthorLink) return true;
-    const normalizedCardText = normalizedExactPersonName((card.innerHTML || "").replace(/<[^>]+>/g, " "));
-    const paddedCardText = ` ${normalizedCardText} `;
-    return paddedCardText.includes(` ${targetName} `);
-  };
+    links.push({ article, parents });
+  }
 
-  for (const article of articles) {
-    if (article.author_name) continue;
-    const articleKey = canonicalArticleMatchKey(article.url);
-    for (const anchor of anchors) {
-      const href = anchor.getAttribute("href") || "";
-      const resolved = resolveAbsoluteHttpUrl(href, pageUrl);
-      if (!resolved || canonicalArticleMatchKey(resolved) !== articleKey) continue;
-      if (bylineEvidenceFor(anchor)) {
-        article.author_name = authorName || null;
-        break;
+  const checked = new Set<Element>();
+  for (const { article, parents } of links) {
+    let card: Element | undefined;
+    for (const parent of parents) {
+      if (owners.get(parent) !== article || (parent.textContent || "").length > 4000) break;
+      card = parent;
+    }
+    if (!card || checked.has(card)) continue;
+    checked.add(card);
+    const authorLinks = Array.from(card.querySelectorAll(
+      'a[rel~="author"], [itemprop="author"], [data-event-element="author"], a[href*="/author/"], a[href*="/authors/"], a[href*="/by/"]'
+    )).filter(label => {
+      const url = resolveAbsoluteHttpUrl(label.getAttribute("href") || "", pageUrl);
+      return !url || !byUrl.has(canonicalArticleMatchKey(url));
+    });
+    const labels = authorLinks.length ? authorLinks : Array.from(card.querySelectorAll('[class~="byline"]'));
+    const names = new Map((article.byline_authors || []).map(name => [normalizedExactPersonName(name), name]));
+    for (const label of labels) {
+      const text = (label.textContent || "").trim().replace(/^(?:written\s+)?by\s+/i, "");
+      for (const name of text.split(/\s*(?:[|;,&]|\s+and\s+)\s*/i)) {
+        const key = normalizedExactPersonName(name);
+        if (key && !names.has(key)) names.set(key, name.trim());
       }
     }
+    if (names.size) {
+      article.byline_authors = [...names.values()];
+      if (names.has(targetName)) article.author_name = authorName;
+      continue;
+    }
+    // A plain sibling span can be a byline. The headline itself is never
+    // proof of authorship, even when it mentions the writer by name.
+    const copy = card.cloneNode(true) as Element;
+    for (const link of Array.from(copy.querySelectorAll("a[href]"))) link.remove();
+    const otherText = normalizedExactPersonName((copy.innerHTML || "").replace(/<[^>]+>/g, " "));
+    if ((` ${otherText} `).includes(` ${targetName} `)) article.author_name = authorName;
   }
 }
 
@@ -2472,7 +2472,6 @@ function extractArticlesFromHtmlChunk(
 ): ResolvedAuthorArticle[] {
   const results: ResolvedAuthorArticle[] = [];
   const seenUrls = new Set<string>();
-  const seenTitles = new Set<string>();
 
   const normalizedPagePath = (() => {
     try {
@@ -2487,6 +2486,7 @@ function extractArticlesFromHtmlChunk(
   while ((match = anchorBlockRegex.exec(html)) !== null) {
     if (results.length >= MAX_RESOLVED_ARTICLES) break;
     const attrs = parseHtmlAttributes(`<a ${match[1]}>`);
+    if (/(?:^|\s)author(?:\s|$)/i.test(attrs.rel || "")) continue;
     const rawHref = attrs.href;
     if (
       !rawHref ||
@@ -2560,10 +2560,9 @@ function extractArticlesFromHtmlChunk(
     parsed.hash = "";
     const canonicalArticleUrl = parsed.toString();
     const urlKey = canonicalArticleUrl.toLowerCase().replace(/\/+$/, "");
-    if (seenUrls.has(urlKey) || seenTitles.has(lowerTitle)) continue;
+    if (seenUrls.has(urlKey)) continue;
 
     seenUrls.add(urlKey);
-    seenTitles.add(lowerTitle);
 
     const contextStart = Math.max(0, match.index - 200);
     const contextEnd = Math.min(html.length, match.index + match[0].length + 420);
@@ -5971,106 +5970,6 @@ export function createArticleAppender(
   const titleDomainsByKey = new Map<string, Set<string>>();
   const indexByXArticleId = new Map<string, number>();
 
-  const mergeInto = (existing: ResolvedAuthorArticle, incoming: ResolvedAuthorArticle) => {
-    // First-party byline provenance unions at the appender layer too: a shallow feed row
-    // already inside the appender must never suppress the archive adapter's exact
-    // publishedBylines for the same work — same union semantics as the registry merge,
-    // which stays as the second line of defense.
-    const existingBylines = Array.isArray((existing as { byline_authors?: string[] }).byline_authors)
-      ? ((existing as { byline_authors?: string[] }).byline_authors as string[])
-      : [];
-    const incomingBylines = Array.isArray((incoming as { byline_authors?: string[] }).byline_authors)
-      ? ((incoming as { byline_authors?: string[] }).byline_authors as string[])
-      : [];
-    if (incomingBylines.length > 0) {
-      const seen = new Set(existingBylines.map((n) => n.trim().toLowerCase().replace(/\s+/g, " ")));
-      const union = [...existingBylines];
-      for (const name of incomingBylines) {
-        const key = name.trim().toLowerCase().replace(/\s+/g, " ");
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        union.push(name.trim());
-      }
-      (existing as { byline_authors?: string[] }).byline_authors = union;
-    }
-    if (!(existing as { author_name?: string | null }).author_name && (incoming as { author_name?: string | null }).author_name) {
-      (existing as { author_name?: string | null }).author_name = (incoming as { author_name?: string | null }).author_name;
-    }
-    if (!existing.cover_image_url && incoming.cover_image_url) {
-      existing.cover_image_url = incoming.cover_image_url;
-    }
-    if (!existing.published_at && incoming.published_at) {
-      existing.published_at = incoming.published_at;
-    }
-    if (!existing.summary && incoming.summary) {
-      existing.summary = incoming.summary;
-    }
-    if (!existing.source_name && incoming.source_name) {
-      existing.source_name = incoming.source_name;
-    }
-    if (!existing.source_domain && incoming.source_domain) {
-      existing.source_domain = incoming.source_domain;
-    }
-    if (!existing.audio_url && incoming.audio_url) {
-      existing.audio_url = incoming.audio_url;
-    }
-    if (!existing.evidence_url && incoming.evidence_url) {
-      existing.evidence_url = incoming.evidence_url;
-    }
-    if (!existing.evidence_source_url && incoming.evidence_source_url) {
-      existing.evidence_source_url = incoming.evidence_source_url;
-    }
-    if (!existing.x_article_id && incoming.x_article_id) {
-      existing.x_article_id = incoming.x_article_id;
-    }
-    if (!existing.x_source_post_id && incoming.x_source_post_id) {
-      existing.x_source_post_id = incoming.x_source_post_id;
-    }
-    if (!existing.x_discovery_endpoint && incoming.x_discovery_endpoint) {
-      existing.x_discovery_endpoint = incoming.x_discovery_endpoint;
-    }
-    if (!existing.x_discovery_cursor && incoming.x_discovery_cursor) {
-      existing.x_discovery_cursor = incoming.x_discovery_cursor;
-    }
-    if (incoming.x_article_verified === true) {
-      existing.x_article_verified = true;
-    }
-    if (existing.content_kind !== "podcast" && incoming.content_kind === "podcast") {
-      existing.content_kind = "podcast";
-    }
-    // Kind/evidence precedence: a row re-verified by a deep archive/adapter carries a
-    // more specific kind and authoritative provenance than a first-screen sliding-feed
-    // row. Non-generic kinds outrank generic "article", and when the kind upgrades the
-    // archive evidence replaces the weaker feed provenance instead of first-write-wins.
-    const kindRank = (kind: string | undefined): number => {
-      switch (kind) {
-        case "newsletter": return 5;
-        case "x_article": return 5;
-        case "podcast": return 4;
-        case "video": return 4;
-        case "discussion": return 3;
-        case "qanda": return 3;
-        case "book": return 2;
-        case "excluded_non_article": return 1;
-        case "article": return 1;
-        default: return 0;
-      }
-    };
-    if (kindRank(incoming.content_kind) > kindRank(existing.content_kind)) {
-      existing.content_kind = incoming.content_kind;
-      if (incoming.evidence_source_url) existing.evidence_source_url = incoming.evidence_source_url;
-      if (incoming.evidence_url) existing.evidence_url = incoming.evidence_url;
-    }
-    const incomingAttributionVersion = incoming.author_attribution_precision_version ?? 0;
-    if (incomingAttributionVersion > (existing.author_attribution_precision_version ?? 0)) {
-      existing.author_attribution_precision_version = incomingAttributionVersion;
-    }
-    const incomingEvidenceAttemptVersion = incoming.author_attribution_evidence_attempted_version ?? 0;
-    if (incomingEvidenceAttemptVersion > (existing.author_attribution_evidence_attempted_version ?? 0)) {
-      existing.author_attribution_evidence_attempted_version = incomingEvidenceAttemptVersion;
-    }
-  };
-
   const append = (article: ResolvedAuthorArticle) => {
     if (!isCleanAuthorWorkItem(article, cleanOptions)) return;
     const normalized = normalizeRegistryArticle(article);
@@ -6114,7 +6013,11 @@ export function createArticleAppender(
       }
     }
     if (existingIdx !== undefined) {
-      mergeInto(articles[existingIdx], normalized);
+      // Retain the same object for callers holding the current work. The
+      // initial assembly and subsequent registry refresh must agree on which
+      // evidence wins, even when the first source was an inferred preview.
+      const existing = articles[existingIdx];
+      Object.assign(existing, mergeRegistryArticlePair(existing, normalized));
       if (xArticleIdKey && !indexByXArticleId.has(xArticleIdKey)) {
         indexByXArticleId.set(xArticleIdKey, existingIdx);
       }
@@ -6245,6 +6148,7 @@ export async function discoverOfficialArchiveFeedArticles(
                 summary: article.summary ?? null,
                 source_name: article.source_name ?? host,
                 cover_image_url: article.cover_image_url ?? null,
+                byline_authors: article.byline_authors,
                 author_name: input.authorName,
                 evidence_url: archiveFinalUrl,
                 evidence_source_url: archiveFinalUrl,
@@ -11770,26 +11674,17 @@ export async function fetchIncrementalArchivePage(
       context.isPersonalSite ? context.authorName : pageDomain,
       { isPersonalSite: context.isPersonalSite, authorName: context.authorName }
     );
-    // Attribution invariant (multi-author publisher surfaces): isCleanAuthorWorkItem is
-    // hygiene only — it validates work shape but NEVER proves authorship. On non-personal
-    // sites a shallow HTML row is admissible only when the card itself carries exact author
-    // evidence (author_name / byline_authors exact match); sitewide/recommendation links on
-    // author archive pages otherwise enter as wrong-author works (real Vox regression).
-    const exactTarget = context.isPersonalSite ? null : normalizedExactPersonName(context.authorName);
-    // Structure-aware attribution (author-archive main column): when the page URL itself is
-    // the author's archive (/authors/<slug>, /profile/<slug>, … matching their name), the
-    // main content stream is their bibliography by construction — per-card bylines are
-    // legitimately omitted there. Rail/recommendation surface is excluded upstream by card
-    // hygiene; what remains is authored-by-construction. Off-archive surfaces still require
-    // exact card evidence.
-    const pageIsOwnAuthorArchive = Boolean(exactTarget && isNamedAuthorColumn(finalUrl, exactTarget));
+    // A personal site or a named archive can supply missing attribution.
+    // Explicit credits on the work take precedence on both kinds of page.
+    const exactTarget = normalizedExactPersonName(context.authorName);
+    const allowUnsigned = context.isPersonalSite || Boolean(exactTarget && isNamedAuthorColumn(finalUrl, exactTarget));
     const cleanHtmlArticles = rawHtmlArticles
       .filter((art) => isCleanAuthorWorkItem(art, cleanOptions))
       .filter((art) => {
         if (!exactTarget) return true;
         const bylines = art.byline_authors || [];
         if (bylines.length) return bylines.some(name => normalizedExactPersonName(name) === exactTarget);
-        return pageIsOwnAuthorArchive || normalizedExactPersonName(art.author_name) === exactTarget;
+        return allowUnsigned || normalizedExactPersonName(art.author_name) === exactTarget;
       })
       .map(art => normalizeRegistryArticle({ ...art, evidence_url: art.evidence_url || finalUrl }));
     const discoveredNextUrls = extractPaginationLinksFromHtml(rawText, finalUrl, pageDomain);
