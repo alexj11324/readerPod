@@ -78,3 +78,21 @@ test("SVG fragments selecting distinct views are not figure aliases", () => {
     ["https://journal.example/plate.svg#view-a", "View A alternative", "View A caption"],
   ]);
 });
+
+test("reordered optimizer renditions cannot swap two editorial images or their captions", () => {
+  for (const size of [1, 2, 5, 13]) {
+    const ids = Array.from({length: size}, (_, index) => index);
+    const rendition = (id, width) => "/_next/image?url=" + encodeURIComponent("/chart/" + id + ".jpg") +
+      "&w=" + width + "&q=70";
+    const original = ids.map(id => figure(rendition(id, 320), "Alt " + id, "Note " + id)).join("");
+    for (const width of [640, 960, 1280]) {
+      const order = [...ids.slice(1), ids[0]].reverse();
+      const urls = order.map(id => rendition(id, width));
+      const results = images(original, urls);
+      assert.equal(results.length, size);
+      for (const [index, id] of order.entries()) {
+        assert.deepEqual(results[index], [new URL(urls[index], base).href, "Alt " + id, "Note " + id]);
+      }
+    }
+  }
+});

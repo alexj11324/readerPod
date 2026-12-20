@@ -3519,3 +3519,27 @@ it("does not spend Firecrawl credits on Substack author backfills", async t => {
   await firecrawlBatchScrape(env, ["https://custom.example/api/v1/archive?cursor=a"]);
   assert.equal(transport.mock.callCount(), 0);
 });
+
+it("parallel discovery calls attribute only their own action and leave shared transport headers untouched", async () => {
+  for (const direct of [true, false]) {
+    const transport = resolveFirecrawlTransport(direct ? { FIRECRAWL_API_KEY: "synthetic" } : {
+      CF_AIG_TOKEN: "synthetic", CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl", CF_ACCOUNT_ID: "test",
+    });
+    const initial = { ...transport.headers };
+    const actions = ["search", "map", "scrape", "batch_scrape", "crawl"];
+    const recorded = [];
+    await Promise.all(actions.map((name, i) => firecrawlFetchJson(transport, "/" + name, {
+      action: "authors:firecrawl_" + name, body: { query: "synthetic article " + i },
+      fetchFn: async (_url, init) => {
+        await Promise.resolve();
+        const value = new Headers(init.headers).get("cf-aig-metadata");
+        recorded[i] = value && JSON.parse(value);
+        return Response.json({ success: true, data: [] });
+      },
+    })));
+    assert.deepEqual(recorded, actions.map(name => direct ? null : {
+      action: "authors:firecrawl_" + name, surface: "edge_worker", trigger: "system_author_enrichment",
+    }));
+    assert.deepEqual(transport.headers, initial);
+  }
+});
