@@ -463,15 +463,17 @@ struct FontPickerListView: View {
                     .foregroundStyle(.tertiary)
             }
 
-            Text(settings.pairedBodyAttributed("Good typography makes complex ideas feel effortless to read.", size: 17))
+            let latinSample = "Good typography makes complex ideas feel effortless to read."
+            Text(settings.pairedBodyAttributed(latinSample, size: 17))
                 .foregroundStyle(.primary)
-                .lineSpacing(5)
+                .lineSpacing(settings.effectiveSwiftUILineSpacing(for: latinSample, size: 17))
                 .fixedSize(horizontal: false, vertical: true)
 
             if showChineseScript {
-                Text(settings.pairedTranslationAttributed("好的排版让思想自然流淌（Typography），中英混排如翻阅精装书。", size: 17))
+                let cjkSample = "好的排版让思想自然流淌（Typography），中英混排如翻阅精装书。"
+                Text(settings.pairedTranslationAttributed(cjkSample, size: 17))
                     .foregroundStyle(.secondary)
-                    .lineSpacing(7)
+                    .lineSpacing(settings.effectiveSwiftUILineSpacing(for: cjkSample, size: 17))
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.leading, 10)
                     .overlay(alignment: .leading) {
