@@ -1,0 +1,131 @@
+"""Exercise the same Git comparisons that run before the macOS jobs."""
+
+import os
+import runpy
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+policy = runpy.run_path(str(Path(__file__).resolve().parents[1] / "reader-test-impact.py"))
+inspect = policy["inspect_changes"]
+evidence = policy["review_evidence"]
+
+VIEW = "ios/Apps/ReaderPodApp/ReaderModels.swift"
+TESTS = "ios/Tests/AppearanceTests.swift"
+CORE = "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/TypesettingTests.swift"
+TARGET = "AppearanceTests/testMixedScript"
+SLIDER = "XCTAssertGreaterThan(settings.opticalChineseLineSpacing, CGFloat(settings.lineSpacing))"
+BEHAVIOR = "XCTAssertGreaterThanOrEqual(metrics.targetLineHeight, intrinsic)"
+VIEW_SOURCE = """struct ReaderAppearanceSettings {
+    var opticalChineseLineSpacing: Double {
+        lineSpacing + 2
+    }
+    static let zero = 0
+}
+"""
+APP_TESTS = """final class AppearanceTests: XCTestCase {
+    func testOtherFeature() {
+        XCTAssertEqual(value, .zero)
+    }
+}
+extension AppearanceTests {
+    func testMixedScript() {
+        %s
+    }
+}
+"""
+
+
+class ReaderImpactTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "--quiet")
+        self.write(VIEW, VIEW_SOURCE)
+        self.write(TESTS, APP_TESTS % SLIDER)
+        self.write(
+            CORE,
+            """struct TypesettingTests {
+    @Test("Scroll to playing text")
+    func sliderChange() {
+        #expect(settings.opticalChineseLineSpacing > 0)
+    }
+}
+""",
+        )
+        self.commit()
+
+    def git(self, *args):
+        # Run in a disposable repository even if called from a local pre-commit hook.
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        subprocess.run(["git", *args], cwd=self.root, check=True, env=env, capture_output=True)
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("-c", "user.name=Test", "-c", "user.email=fixture@example.org", "commit", "-m", "fixture")
+
+    def write(self, path, data):
+        target = self.root / path
+        target.parent.mkdir(exist_ok=True, parents=True)
+        target.write_text(data)
+
+    def test_old_check_is_found_even_when_only_the_computed_body_changed(self):
+        for amount in [0, 1, 4]:
+            self.write(VIEW, VIEW_SOURCE.replace("+ 2", f"+ {amount}").replace("zero = 0", "zero = 1"))
+            app, core, *_, errors = inspect("HEAD", root=self.root)
+            self.assertEqual(app, [TARGET])
+            self.assertEqual(core, ["TypesettingTests/sliderChange"])
+            self.assertIn(TARGET, errors[0])
+
+    def test_verified_replacement_and_changed_limits_need_a_reader_outcome(self):
+        self.write(VIEW, VIEW_SOURCE.replace("+ 2", "+ 1"))
+        self.write(
+            TESTS,
+            APP_TESTS % (BEHAVIOR + "\n        XCTAssertGreaterThan(settings.opticalChineseLineSpacing, 0)"),
+        )
+        self.commit()
+        app, _, removed, added, images, errors = inspect("HEAD^", "HEAD", self.root)
+        self.assertFalse(errors)
+        self.assertEqual(app, [TARGET])
+        self.assertEqual(removed, {TARGET})
+        self.assertIn(TARGET, added)
+        self.assertTrue(evidence("<!-- Reader impact — placeholder -->", removed, added, images))
+        self.assertFalse(
+            evidence(
+                "Reader impact — Tall fonts keep the final line visible.\n" + TARGET, removed, added, images
+            )
+        )
+
+    def test_bare_deletion_skipping_and_empty_checks_do_not_count_as_replacements(self):
+        for change in ["", "// " + BEHAVIOR, "XCTAssertTrue(true)", "throw XCTSkip()", "XCTAssert(true)"]:
+            self.write(TESTS, APP_TESTS % change)
+            self.assertTrue(inspect("HEAD", root=self.root)[-1], change)
+        (self.root / TESTS).unlink()
+        self.assertTrue(inspect("HEAD", root=self.root)[-1])
+
+    def test_whitespace_casts_and_swift_testing(self):
+        for expr in [
+            "XCTAssertLessThan(\n    settings.lineSpacing,\n    Double(settings.opticalChineseLineSpacing))",
+            "#expect(settings.opticalChineseLineSpacing > CGFloat(settings.lineSpacing))",
+            "XCTAssertTrue(settings.lineSpacing < settings.opticalChineseLineSpacing)",
+        ]:
+            self.write(TESTS, APP_TESTS % expr)
+            self.assertTrue(any("slider" in message for message in inspect("HEAD", root=self.root)[-1]))
+        self.write(CORE, (self.root / CORE).read_text().replace("@Test(", "@Test(.disabled(), "))
+        self.assertTrue(any("skipped" in message for message in inspect("HEAD", root=self.root)[-1]))
+
+    def test_screenshots_require_distinct_before_and_after_evidence(self):
+        self.write("ios/Tests/__Snapshots__/Reader.png", "fixture")
+        *_, images, errors = inspect("HEAD", root=self.root)
+        self.assertFalse(errors)
+        self.assertEqual(len(images), 1)
+        note = "Reader impact — More room for the final line.\nBefore — old.png\n"
+        self.assertTrue(evidence(note, set(), set(), images))
+        self.assertTrue(evidence(note + "After — old.png", set(), set(), images))
+        self.assertFalse(evidence(note + "After — updated.png", set(), set(), images))
+
+
+if __name__ == "__main__":
+    unittest.main()

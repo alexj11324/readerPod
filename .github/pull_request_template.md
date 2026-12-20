@@ -43,6 +43,17 @@ Related Issue: `#`
 
 <!-- Mandatory for bugfix, incident, or reliability PRs. Every production incident must permanently eliminate its bug class. -->
 
+<!--
+If you replace Swift expectations, explain the old and new outcomes and name
+the active replacement test from scripts/reader-test-impact.py. Copy the relevant
+lines below outside this comment and replace the examples.
+Reader impact — Describe the previous and proposed experience.
+Regression check — ExampleTests/testReaderOutcome
+For changes to tracked reference PNGs include two separate links.
+Before — link to previous appearance
+After — link to proposed appearance
+-->
+
 - [ ] **Unit / Contract / TSan Test**: `...` (link test file & test name)
 - [ ] **Golden Extraction / AI Eval Fixture**: `...` (link fixture or eval item, if applicable)
 - [ ] **Static Architecture / CI Guard Rule**: `...` (e.g., `scripts/ios-architecture-guard.sh` rule or workflow check)

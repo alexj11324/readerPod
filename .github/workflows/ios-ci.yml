@@ -7,6 +7,8 @@ on:
     paths:
       - "ios/**"
       - "scripts/ios-architecture-guard.sh"
+      - "scripts/reader-test-impact.py"
+      - "scripts/__tests__/test_reader_test_impact.py"
       - "scripts/test-gate-c-guards.mjs"
       - "scripts/verify-apple-gates.sh"
       - "docs/governance/apple-diagnostics-gate-registry.json"
@@ -29,6 +31,7 @@ jobs:
     outputs:
       should_run: ${{ steps.filter.outputs.should_run }}
       benchmark: ${{ steps.filter.outputs.benchmark }}
+      focused: ${{ steps.impact.outputs.focused }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -45,11 +48,22 @@ jobs:
           if grep -qE '^(ios/Packages/ReaderPodCore/|\.github/workflows/ios-ci\.yml$)' <<< "$CHANGED"; then
             echo "benchmark=true" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(ios/|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/reader-test-impact\.py|scripts/__tests__/test_reader_test_impact\.py|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Check changed expectations and find directly affected tests before building
+        id: impact
+        if: github.event_name == 'pull_request' && steps.filter.outputs.should_run == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          python3 scripts/__tests__/test_reader_test_impact.py
+          python3 scripts/reader-test-impact.py --base "$BASE_SHA" --pr --github-output "$GITHUB_OUTPUT"
 
   architecture-guard:
     name: SwiftUI Layout-Stability & Architecture Guard
@@ -319,6 +333,7 @@ jobs:
         if: matrix.run_app_tests == true
         env:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
+          FOCUSED: ${{ needs.changes.outputs.focused }}
         run: |
           set -euo pipefail
           rm -rf build/ReaderPodAppTests-RuntimeAPI.xcresult build/ReaderPodAppTests-RuntimeAPI.log
@@ -329,6 +344,29 @@ jobs:
           TPC_ARGS=()
           if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
+          if [[ -n "$FOCUSED" ]]; then
+            read -r -a tests <<< "$FOCUSED"
+            selectors=()
+            for test_id in "${tests[@]}"; do
+              selectors+=("-only-testing:ReaderPodAppTests/$test_id")
+            done
+            focus_result=build/ReaderPodFocused.xcresult
+            focus_log=build/ReaderPodFocused.log
+            xcodebuild test-without-building \
+              -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
+              -testPlan RuntimeAPI "${selectors[@]}" \
+              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+              ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
+              -resultBundlePath "$focus_result" 2>&1 | tee "$focus_log"
+            for test_id in "${tests[@]}"; do
+              if ! awk -v method="${test_id#*/}" 'index($0, method) && /passed/ { ok=1 } END { exit !ok }' "$focus_log"; then
+                echo "::error::Expected a passing result for $test_id in the early test run."
+                exit 1
+              fi
+            done
+            bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild \
+              --require-xcresult "$focus_result" --require-clean-runtime-log "$focus_log"
           fi
           xcodebuild test-without-building \
             -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
@@ -434,6 +472,8 @@ jobs:
         with:
           name: ReaderPod-RuntimeAPI-xcresult-${{ matrix.shard }}
           path: |
+            build/ReaderPodFocused.xcresult
+            build/ReaderPodFocused.log
             build/ReaderPodAppTests-RuntimeAPI.xcresult
             build/ReaderPodAppTests-RuntimeAPI.log
             build/ReaderPodUITests-RuntimeAPI-${{ matrix.shard }}.xcresult

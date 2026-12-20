@@ -1,0 +1,36 @@
+# Checking reader changes before review
+
+A reader should see the last line of each paragraph, keep every character when changing fonts, and get more room when moving the spacing control up. The control value and an optical adjustment have different meanings. Comparing them to one another broke the older mixed-script test when [#759](https://github.com/alexj11324/readerPod/pull/759) changed how the app accounts for font height.
+
+For layout changes, vary one control at a time and include large text, narrow widths, Latin and CJK fonts, mixed text and a short last line. Check visible bounds with the actual text layout. When a spacing range is specified, include its endpoints and allow the supported maximum to plateau. Keep the reasoning for numerical limits next to the test or in the specification.
+
+## Before opening a PR
+
+Fetch the current base, then run the same comparison as the iOS change-detection job.
+
+```sh
+git fetch origin main
+python3 scripts/reader-test-impact.py --base origin/main
+python3 scripts/__tests__/test_reader_test_impact.py
+```
+
+For local execution, use an installed iPhone or iPad simulator with the ReaderPod project configured according to the [worktree guide](../architecture/xcode-worktree-cache.md).
+
+```sh
+python3 scripts/reader-test-impact.py --base origin/main \
+  --destination 'platform=iOS Simulator,name=iPhone 17'
+```
+
+The comparison includes uncommitted Swift files by default. Use `--head <revision>` to review committed history. A destination runs the selected package tests with Thread Sanitizer and app tests through the repository Xcode wrapper. Without a destination this command only reports affected tests and checks the edits. Report actual platform results separately.
+
+The selector compares changed Swift declarations against direct references in test methods. It also considers older unchanged tests. Common single-word names need a type reference to reduce false matches. A source scan can miss indirect calls, generated cases, unusual declarations or wrappers. Check those separately and keep the complete suite. For example, a change to a typography helper used through an appearance setting can affect views that never name the helper.
+
+## At review
+
+- A direct comparison of optical Chinese spacing with the raw control, an introduced skip, or removing an expectation without adding any replacement check fails preflight.
+- When changing an existing Swift expectation, describe what a reader would have noticed before and after. Include a line beginning with **Reader impact —** and the name of an active replacement in the form `Suite/testMethod`. Use the name printed under new expectations. Explain why it protects the previous behavior or the deliberately revised requirement.
+- A reviewer must verify that the new assertion covers the same risk. A script can check that a named assertion exists and changed. It cannot prove that it is sufficient.
+- For a deliberate image update, reproduce the old and new states on the same simulator, OS, font settings and locale. Use `RECORD_SNAPSHOTS=1` only for the intentional recording run, inspect the diff, then check again with recording off. For tracked PNGs in `ios/Tests/__Snapshots__/` include distinct **Before —** and **After —** image links in the PR. A missing reference permits only the existing render checks. It gives no pixel comparison.
+- Before the complete app test suite, the simulator runs up to eight direct XCTest matches against the shared compiled products. No retry is allowed. A missing result or a runtime diagnostic fails this step. The regular package and simulator checks remain authoritative, including cases outside the early selection.
+
+The PR description is checked on the original PR. Merge-queue builds repeat the code checks using the combined tree. The queue generates its own description.
