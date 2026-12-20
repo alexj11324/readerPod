@@ -511,3 +511,66 @@ def test_only_latest_production_pro_event_can_change_access_across_replays(sync_
         assert user.pro_entitlement_active == (events[newest] in {"INITIAL_PURCHASE", "RENEWAL"})
         assert UserEntitlement.objects.get(user=user).last_event_timestamp_ms == baseline + newest
         assert EntitlementEvent.objects.filter(user=user).count() == len(seen)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("paid_days", [-1, 2])
+@pytest.mark.parametrize("grace_days", [None, -1, 1, 7])
+def test_grace_and_paid_periods_survive_delayed_delivery_without_affecting_saved_work(
+    sync_client, sync_users, paid_days, grace_days
+):
+    reader = sync_users["alice"]
+    peer = sync_users["bob"]
+    item, highlight, note = _seed_user_data(reader)
+    initial_peer_state = peer.pro_entitlement_active
+    now = timezone.now()
+
+    def deadline(days):
+        return None if days is None else int((now + timedelta(days=days)).timestamp() * 1000)
+
+    def submit(kind, number, paid, grace=None, environment="PRODUCTION"):
+        payload = _webhook_body(
+            event_id=f"period-{number}", event_type=kind, app_user_id=reader.clerk_user_id,
+            ts_ms=1_800_000_000_000 + number, expiration_at_ms=deadline(paid),
+            grace_period_expiration_at_ms=deadline(grace),
+        )
+        payload["event"]["environment"] = environment
+        response = sync_client.post("/billing/webhooks/revenuecat", json=payload, headers=WEBHOOK_AUTH)
+        assert response.status_code == 200
+        return response.json()["status"]
+
+    def check_access(enabled, status):
+        reader.refresh_from_db()
+        peer.refresh_from_db()
+        subscription = UserEntitlement.objects.get(user=reader)
+        assert reader.pro_entitlement_active is enabled
+        assert subscription.status == status
+        assert subscription.tier == (UserEntitlement.Tier.PRO if enabled else UserEntitlement.Tier.FREE)
+        assert peer.pro_entitlement_active is initial_peer_state
+        assert LibraryItem.objects.filter(pk=item.pk, user=reader).exists()
+        assert Highlight.objects.get(pk=highlight.pk).quoted_text == highlight.quoted_text
+        assert Note.objects.get(pk=note.pk).body == note.body
+
+    assert submit("INITIAL_PURCHASE", 1, 1) == "applied"
+    assert submit("BILLING_ISSUE", 3, paid_days, grace_days) == "applied"
+    in_grace = grace_days is not None and grace_days > 0
+    status = UserEntitlement.Status
+    if in_grace:
+        expected = status.GRACE_PERIOD
+    else:
+        expected = status.ACTIVE if paid_days > 0 else status.BILLING_RETRY
+    check_access(in_grace or paid_days > 0, expected)
+
+    assert submit("EXPIRATION", 2, -1) == "ignored_stale"
+    assert submit("BILLING_ISSUE", 3, paid_days, grace_days) == "ignored_duplicate"
+    assert submit("REFUND", 4, -1, environment="SANDBOX") == "ignored_environment"
+    check_access(in_grace or paid_days > 0, expected)
+    assert submit("RENEWAL", 4, 30) == "applied"
+    check_access(True, status.ACTIVE)
+    assert UserEntitlement.objects.get(user=reader).grace_period_expires_at is None
+    assert submit("SUBSCRIPTION_EXTENDED", 5, 45) == "applied"
+    check_access(True, status.ACTIVE)
+    assert submit("CANCELLATION", 6, 45) == "applied"
+    check_access(True, status.ACTIVE)
+    assert submit("EXPIRATION", 7, -1) == "applied"
+    check_access(False, status.EXPIRED)
