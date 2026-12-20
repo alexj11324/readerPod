@@ -17,7 +17,7 @@ import { authorFetch } from "./author-budget";
 
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
-import { isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
+import { isExcludedAuthorWork, isRetiredSubstackArchive, sanitizeArticleUrlForPersistence, shouldStripArticleQueryParam } from "./author-url";
 import { callJevSystemOne, isJevConfigured, type JevEnv } from "./jev";
 import {  sha256Hex } from "./r2-cache";
 
@@ -515,12 +515,7 @@ export function normalizeAuthorContentKind(
   let cleaned = (raw || "").trim().toLowerCase();
   if (cleaned === "podcast_episode") cleaned = "podcast";
   if (cleaned === "x_post") cleaned = "x_article";
-  // Substack `/s/` section index/archive pages are never author works regardless of how
-  // an upstream classifier tagged them — they belong in the excluded ledger only.
-  const rawUrl = (options?.url || "").trim();
-  if (rawUrl && /\.substack\.com\/s\//i.test(rawUrl)) {
-    return "excluded_non_article";
-  }
+  if (isExcludedAuthorWork(cleaned, options?.url)) return "excluded_non_article";
   if (cleaned && cleaned !== "article" && VALID_CONTENT_KIND_SET.has(cleaned)) {
     return cleaned as AuthorContentKind;
   }
@@ -999,6 +994,7 @@ export function computeAuthorArticleFacets(
       audioUrl: raw.audio_url,
       authoritative: raw.kind_authoritative === true,
     });
+    if (kind === "excluded_non_article") continue;
     kindSet.add(kind);
     const domain = extractArticleOwnDomain(raw.url, raw.source_domain);
     if (domain && !domainSet.has(domain)) {
