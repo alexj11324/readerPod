@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -964,6 +965,79 @@ runCase("gate-c:historical-control-properties", "Button size, gesture, glass and
       else assert.deepEqual(actual, [], file);
     }
   });
+});
+
+runCase("gate-c:share-metadata", "Safari exports one link and title without inspecting the page body", () => {
+  const source = fs.readFileSync(path.join(REPO_ROOT, "ios/Apps/ShareExtension/SafariPagePreprocessor.js"), "utf8");
+  const preprocessor = new Script(source);
+  for (const title of ["", "World news", "标题 🌎", undefined]) {
+    for (const url of ["https://news.example/story?a=1#section", "", undefined]) {
+      for (const fallback of ["", "https://news.example/current"]) {
+        const accesses = [];
+        const page = new Proxy({ title, URL: url }, {
+          get(target, key) {
+            accesses.push(key);
+            return target[key];
+          },
+        });
+        const context = { document: page, window: { location: { href: fallback } } };
+        preprocessor.runInNewContext(context);
+        const results = [];
+        context.ExtensionPreprocessingJS.run({ completionFunction: value => results.push({ ...value }) });
+        assert.deepEqual(results, [{ url: url || fallback, title: title || "" }]);
+        assert.ok(accesses.every(key => key === "title" || key === "URL"), "Only metadata may be read");
+      }
+    }
+  }
+});
+
+runCase("gate-c:ordered-dithering", "Bayer tiles have one threshold per cell and preserve premultiplied color", () => {
+  const metal = fs.readFileSync(path.join(REPO_ROOT,
+    "ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/Dithering.metal"), "utf8");
+  // Reconstruct the recursive Bayer ordering independently of the checked-in constants.
+  let previous = [0];
+  for (const size of [2, 4, 8]) {
+    const name = "BAYER_" + size + "X" + size;
+    const area = size * size;
+    const definition = metal.match(new RegExp(name + "\\[" + area + "\\]\\s*=\\s*\\{([^}]+)\\}"));
+    assert.ok(definition, name);
+    const cells = definition[1].split(",").map(s => s.trim()).filter(Boolean).map(Number);
+    assert.equal(cells.length, area);
+    const half = size / 2;
+    for (let index = 0; index < area; index++) {
+      const x = index % size;
+      const y = Math.floor(index / size);
+      const parent = previous[(y % half) * half + (x % half)];
+      const phase = [[0, 2], [3, 1]][Number(y >= half)][Number(x >= half)];
+      assert.equal(cells[index], 4 * parent + phase, name + " cell " + index);
+    }
+    for (let level = 0; level <= area; level++) {
+      assert.equal(cells.filter(cell => cell < level).length, level);
+    }
+    previous = cells;
+  }
+  const compact = metal.replace(/\/\/[^\n]*/g, "").replace(/\s+/g, "");
+  assert.ok(compact.includes("fgOverBg=colorFront.rgb+colorBack.rgb*(half(1.0)-colorFront.a);"));
+  assert.ok(compact.includes("outRgb=mix(colorBack.rgb,fgOverBg,half(resMask));"));
+});
+
+runCase("gate-c:native-tab-destinations", "Each primary destination has one matching native tab", () => {
+  const app = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp");
+  const models = fs.readFileSync(path.join(app, "Features/Library/LibraryModels.swift"), "utf8");
+  const shell = fs.readFileSync(path.join(app, "iPhone/MainTabView.swift"), "utf8");
+  const declaration = models.match(/enum PrimaryDestination[^{]*\{([^}]+)/);
+  assert.ok(declaration);
+  const destinations = Array.from(declaration[1].matchAll(/^\s*case (\w+)/gm), m => m[1]);
+  const tabs = Array.from(shell.matchAll(/\bTab\(\s*PrimaryDestination\.(\w+)\.title,\s*systemImage:\s*PrimaryDestination\.(\w+)\.systemImage,\s*value:\s*PrimaryDestination\.(\w+)(,\s*role:\s*\.search)?\s*\)/g));
+  assert.ok(destinations.includes("search"));
+  assert.deepEqual(tabs.map(tab => tab[3]).sort(), destinations.sort());
+  for (const [, title, icon, value, role] of tabs) {
+    assert.equal(title, value);
+    assert.equal(icon, value);
+    assert.equal(Boolean(role), value === "search");
+  }
+  assert.match(shell, /\.tabBarMinimizeBehavior\(\.onScrollDown\)/);
+  assert.doesNotMatch(shell, /\.sensoryFeedback\([^)]*selectedPrimaryTab/);
 });
 
 runCase("gate-c:release-settings-properties", "Large multi-target build settings retain symbol validation without early pipe exits", () => {
