@@ -758,7 +758,8 @@ if ci_mode:
     record_check("ci_clean_runtime_logs", runtime_log_ok, f"Audited {len(required_runtime_logs)} runtime diagnostic log(s)")
 
 # Optional JSON report
-git_sha = "unknown"
+# Simulator jobs verify the build's archive revision without a .git directory.
+git_sha = os.environ.get("GITHUB_SHA", "unknown")
 try:
     sha_proc = subprocess.run(["git", "-C", repo_root, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
     if sha_proc.returncode == 0:
