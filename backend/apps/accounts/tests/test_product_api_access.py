@@ -126,3 +126,27 @@ def test_existing_owner_can_access_the_new_voice_preview(signed_product, monkeyp
     assert response.content == b"ID3synthetic-preview"
     assert response["Cache-Control"] == "private, no-store"
     assert len(seen) == 1
+
+
+@pytest.mark.django_db
+def test_voice_routes_are_registered_and_filtered_by_the_selected_language(signed_product):
+    account = UserProfile.objects.create(clerk_user_id="fixture-catalog-owner")
+    headers = {"HTTP_AUTHORIZATION": f"Bearer {signed_product(account.clerk_user_id)}"}
+    client = Client()
+    root = "/v1/reader-audio/audio"
+    for language in ["en", "fr", "es", "ko", "ja", "zh-Hans", "zh-TW", "yue", "zh-yue-HK"]:
+        path = f"{root}/voices?lang={language}"
+        assert client.get(path).status_code == 401
+        response = client.get(path, **headers)
+        assert response.status_code == 200
+        payload = response.json()
+        ids = [voice["id"] for voice in payload["voices"]]
+        assert payload["total"] == len(set(ids)) == len(ids)
+        if "yue" in language:
+            assert ids == [] and payload["default_voice_id"] is None
+        else:
+            assert payload["default_voice_id"] in ids
+            assert all(voice["preview_url"] == f"{root}/voices/{voice['id']}/preview" for voice in payload["voices"])
+    for invalid in [{}, {"text": ""}, {"voice_id": "unavailable"}]:
+        response = client.post(f"{root}/synthesize", invalid, content_type="application/json", **headers)
+        assert response.status_code in {400, 422}

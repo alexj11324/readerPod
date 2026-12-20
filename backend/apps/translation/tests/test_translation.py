@@ -803,3 +803,42 @@ def test_concurrent_duplicate_translation_requests_coalesce_zero_extra_llm_calls
     assert len(stub.segment_calls) == 1
     cache_flags = sorted(hit for _, hit in results)
     assert cache_flags == [False, True]
+
+
+def test_translation_storage_and_cache_keys_isolate_every_private_version():
+    from itertools import product
+
+    from apps.translation.service import (
+        TenantIsolationError,
+        build_r2_translation_key,
+        build_translation_cache_key,
+    )
+
+    zones = CanonicalArticle.VisibilityZone
+    for build, missing_owner in [(build_r2_translation_key, TenantIsolationError), (build_translation_cache_key, ValueError)]:
+        unique = set()
+        for article, version, language in product(["article-a", "article-b"], range(1, 12), ["en", "zh-Hans", "fr"]):
+            common = {"article_id": article, "content_version": version, "target_lang": language}
+            public = build(**common, visibility_zone=zones.PUBLIC)
+            assert public not in unique
+            unique.add(public)
+            with pytest.raises(missing_owner, match="owner_user_id"):
+                build(**common, visibility_zone=zones.PRIVATE)
+            for owner in ["alice", "bob", "alice-2"]:
+                assert build(**common, visibility_zone=zones.PUBLIC, owner_user_id=owner) == public
+                private = build(**common, visibility_zone=zones.PRIVATE, owner_user_id=owner)
+                assert private not in unique
+                unique.add(private)
+                assert private == build(**common, visibility_zone=zones.PRIVATE, owner_user_id=owner)
+
+
+@pytest.mark.parametrize("size", [1, 2, 5, 6, 7, 19])
+def test_translation_segments_partition_long_documents_without_losing_locators(size):
+    from apps.translation.service import _partition_blocks
+
+    for length in [0, 1, size - 1, size, size + 1, 99, 512]:
+        blocks = [{"locator_id": f"p-{i}", "plain_text": f"第{i}段 📖", "position": i} for i in range(length)]
+        chunks = _partition_blocks(blocks, segment_size=size)
+        assert len(chunks) == (length + size - 1) // size
+        assert all(0 < len(chunk) <= size for chunk in chunks)
+        assert [block["locator_id"] for chunk in chunks for block in chunk] == [f"p-{i}" for i in range(length)]
