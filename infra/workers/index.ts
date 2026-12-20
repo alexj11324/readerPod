@@ -180,6 +180,7 @@ import {
 import {
   enforceEdgeUserQuota,
   EXISTING_TRIAL_STATUS_PATH,
+  invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
   quotaMembershipUnavailable,
@@ -432,12 +433,39 @@ function getConfiguredWorkerSecret(
   return (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
 }
 
+const DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS = 12_000;
+
+function withInteractiveContainerTimeout(request: Request): Request {
+  const method = request.method.toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    return request;
+  }
+  const pathname = new URL(request.url).pathname;
+  // Preserve explicit long-running operator/release-readiness deadlines (e.g. 31s/43s).
+  if (pathname === "/v1/internal/release-ready" || pathname === "/v1/health/deep") {
+    return request;
+  }
+  const timeoutSignal = AbortSignal.timeout(DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS);
+  const signal = request.signal
+    ? AbortSignal.any([request.signal, timeoutSignal])
+    : timeoutSignal;
+  return new Request(request, { signal });
+}
+
+function isUpstreamTimeoutError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "TimeoutError" || error.name === "AbortError")
+  );
+}
+
 function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+  const boundedRequest = withInteractiveContainerTimeout(request);
   if (containerFetchOverride) {
-    return containerFetchOverride(request, env);
+    return containerFetchOverride(boundedRequest, env);
   }
   const container = getContainer(env.DJANGO_BACKEND, "primary");
-  return container.fetch(request);
+  return container.fetch(boundedRequest);
 }
 
 async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<Response | null> {
@@ -4878,10 +4906,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const stub = resolveQuotaStub(env, ledgerKey);
       // A missing ledger is not evidence of a trial, a free account, or paid access.
       if (!stub) return quotaMembershipUnavailable(env);
+      const forceQuotaRefresh =
+        url.searchParams.get("refresh") === "1" ||
+        url.searchParams.get("refresh") === "true";
       const paidTier = await resolveAuthoritativePaidTier({
         env,
         stub,
         userId: productSubject,
+        allowShortNonProCache: !forceQuotaRefresh,
       });
       const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
       const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
@@ -5332,7 +5364,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       if (limited) return limited;
       return handleFeedDirectoryGet(request, env, { ctx });
     }
-    if (request.method === "POST" && url.pathname === "/v1/feeds/directory/refresh") {
+    if (request.method === "POST" && endpointPath === "/v1/feeds/directory/refresh") {
       if (!hasValidWorkerSecret(request, env)) {
         return Response.json(
           {
@@ -5718,7 +5750,29 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         )
       );
     }
+    if (request.method === "POST" && endpointPath === "/v1/sync/billing/webhooks/revenuecat") {
+      invalidateShortPaidTierCache();
+    }
+    const forwardWithTimeoutResponse = async (forwarded: Request): Promise<Response> => {
+      try {
+        return await fetchDjangoContainer(env, forwarded);
+      } catch (error) {
+        if (isUpstreamTimeoutError(error)) {
+          return Response.json(
+            {
+              error_code: "upstream_timeout",
+              message: "Backend request timed out. Please try again.",
+            },
+            { status: 504, headers: { "Cache-Control": "private, no-store" } }
+          );
+        }
+        throw error;
+      }
+    };
     // Only billing-sensitive Django routes need a fresh membership verdict.
+    if (productSubject && needsDjangoMembership(request.method, endpointPath)) {
+      invalidateShortPaidTierCache(productSubject, revenueCatPurchaseEnvironment(env));
+    }
     const revenueCatReadKey = env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
     if (revenueCatV2Enabled(env) &&
         productSubject && needsDjangoMembership(request.method, endpointPath)) {
@@ -5734,7 +5788,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           message: "Membership could not be verified. Try again shortly.",
         }, { status: 503 });
       }
-      return fetchDjangoContainer(env, buildContainerForwardRequest(request, {
+      return forwardWithTimeoutResponse(buildContainerForwardRequest(request, {
         verifiedApiUserId: productSubject,
         workerSecret,
         membership,
@@ -5742,8 +5796,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     // Route /v1/* and all backend paths to the Django Cloudflare Container
-    return fetchDjangoContainer(
-      env,
+    return forwardWithTimeoutResponse(
       buildContainerForwardRequest(request, {
         verifiedApiUserId,
         workerSecret: getConfiguredWorkerSecret(env),

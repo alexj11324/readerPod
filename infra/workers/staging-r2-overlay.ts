@@ -34,6 +34,12 @@ const PUBLIC_ZONE_A_PREFIXES: readonly string[] = [
   "publishers/assets/",
 ];
 
+const PROD_AUTHORITATIVE_ZONE_A_PREFIXES: readonly string[] = [
+  "discover/publication/v1/",
+  "cache/discover-public/v1/",
+  "feeds/directory-live/",
+];
+
 /**
  * Strict fail-closed allowlist of Zone A public R2 keys that staging may read
  * from `PROD_PUBLIC_CONTENT_BUCKET` as a read-only fallback.
@@ -56,13 +62,32 @@ export function isPublicZoneAReadThroughKey(rawKey: string): boolean {
 }
 
 /**
+ * Strict subset of Zone A public keys where Production R2 (`PROD_PUBLIC_CONTENT_BUCKET`)
+ * is authoritative in staging and MUST be checked BEFORE `stagingBucket`.
+ *
+ * Avoids 2x R2 round-trips on high-fanout Discover proof `head()` checks against an empty
+ * staging bucket and prevents a cold staging bootstrap from shadowing Prod's snapshot.
+ */
+export function isProdAuthoritativeZoneAKey(rawKey: string): boolean {
+  if (!isPublicZoneAReadThroughKey(rawKey)) {
+    return false;
+  }
+  return PROD_AUTHORITATIVE_ZONE_A_PREFIXES.some((prefix) => rawKey.startsWith(prefix));
+}
+
+/**
  * Wraps Staging's writable `stagingBucket` with a strict read-only Zone A
- * fallback to `prodReadOnlyBucket`.
+ * overlay to `prodReadOnlyBucket`.
  *
  * Guarantees:
  * - `put` / `delete` / `list` NEVER touch `prodReadOnlyBucket`.
- * - `get` / `head` read `stagingBucket` first; only allowlisted Zone A public keys
- *   fall back to `prodReadOnlyBucket`.
+ * - For Prod-authoritative Zone A prefixes (`discover/publication/v1/`,
+ *   `cache/discover-public/v1/`, `feeds/directory-live/`), `get` / `head` read
+ *   `prodReadOnlyBucket` FIRST and fall back to `stagingBucket` only if absent in Prod.
+ * - Other allowlisted Zone A public keys read `stagingBucket` first and fall back to
+ *   `prodReadOnlyBucket`.
+ * - Private/writable staging prefixes (`users/`, `cache/tts/`, `discover/signals/`, etc.)
+ *   remain strictly isolated to `stagingBucket` only.
  */
 export function createStagingReadOnlyOverlayBucket(
   stagingBucket: R2Bucket,
@@ -77,6 +102,17 @@ export function createStagingReadOnlyOverlayBucket(
     key: string,
     options?: { onlyIf: R2Conditional | Headers }
   ): Promise<R2ObjectBody | R2Object | null> {
+    if (isProdAuthoritativeZoneAKey(key)) {
+      const prodObj = options
+        ? await prodReadOnlyBucket.get(key, options)
+        : await prodReadOnlyBucket.get(key);
+      if (prodObj !== null) {
+        return prodObj;
+      }
+      return options
+        ? stagingBucket.get(key, options)
+        : stagingBucket.get(key);
+    }
     const local = options
       ? await stagingBucket.get(key, options)
       : await stagingBucket.get(key);
@@ -94,6 +130,13 @@ export function createStagingReadOnlyOverlayBucket(
   return {
     get: getOverlay,
     async head(key: string): Promise<R2Object | null> {
+      if (isProdAuthoritativeZoneAKey(key)) {
+        const prodObj = await prodReadOnlyBucket.head(key);
+        if (prodObj !== null) {
+          return prodObj;
+        }
+        return stagingBucket.head(key);
+      }
       const local = await stagingBucket.head(key);
       if (local !== null) {
         return local;

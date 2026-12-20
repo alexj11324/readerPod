@@ -4431,4 +4431,106 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
       resetDiscoverCacheForTests();
     }
   });
+
+  it("defers non-critical author & publisher-brand enqueueMissing work to ctx.waitUntil AFTER returning hydrated Discover cards", async () => {
+    resetDiscoverCacheForTests();
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildSyntheticSnapshot();
+    snapshot.items = snapshot.items.map((item, idx) => ({
+      ...item,
+      author_name: `Clara Henderson ${idx + 1}`,
+      author_slug: `clara-henderson-${idx + 1}`,
+    }));
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    let dedupReadsBeforeResponse = 0;
+    let dedupWritesBeforeResponse = 0;
+    let responseReturned = false;
+    const origGet = bucket.get.bind(bucket);
+    const origPut = bucket.put.bind(bucket);
+    bucket.get = async (key) => {
+      if (!responseReturned && String(key).startsWith("authors/enqueue-dedup/")) {
+        dedupReadsBeforeResponse += 1;
+      }
+      return origGet(key);
+    };
+    bucket.put = async (key, value, opts) => {
+      if (!responseReturned && String(key).startsWith("authors/enqueue-dedup/")) {
+        dedupWritesBeforeResponse += 1;
+      }
+      return origPut(key, value, opts);
+    };
+
+    let releaseQueueGate;
+    const queueGate = new Promise((resolve) => {
+      releaseQueueGate = resolve;
+    });
+    const sentMessages = [];
+    let queueSendStartedBeforeResponse = 0;
+    const env = {
+      CONTENT_BUCKET: bucket,
+      IMPORT_QUEUE: {
+        async send(message) {
+          if (!responseReturned) queueSendStartedBeforeResponse += 1;
+          await queueGate;
+          sentMessages.push(message);
+        },
+      },
+    };
+    const waitUntilTasks = [];
+    const ctx = {
+      waitUntil(promise) {
+        waitUntilTasks.push(promise);
+      },
+    };
+
+    try {
+      const resp = await handleDiscoverFeed(
+        new Request("https://api.readerpod.app/v1/discover/feed"),
+        env,
+        ctx
+      );
+      responseReturned = true;
+
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      const cards = body.sections.flatMap((s) => s.cards);
+      assert.ok(cards.length > 0, "Expected hydrated Discover cards in response");
+      assert.ok(cards[0].primary_author_id, "Expected author registry IDs hydrated before returning response");
+
+      // Critical latency guarantee: ZERO enqueueMissing queue sends or dedup R2 I/O before HTTP response returns!
+      assert.equal(queueSendStartedBeforeResponse, 0, "enqueueMissing must not start queue.send before HTTP response returns");
+      assert.equal(dedupReadsBeforeResponse, 0, "enqueueMissing must not read authors/enqueue-dedup/* before HTTP response returns");
+      assert.equal(dedupWritesBeforeResponse, 0, "enqueueMissing must not write authors/enqueue-dedup/* before HTTP response returns");
+      assert.ok(waitUntilTasks.length >= 1, "Expected deferred enqueueMissing work scheduled on ctx.waitUntil");
+
+      // Unblock background queue and verify background enqueue completes cleanly inside waitUntil
+      releaseQueueGate();
+      await Promise.all(waitUntilTasks);
+      assert.ok(
+        sentMessages.some((m) => m.kind === "author_enrich"),
+        "Expected deferred author_enrich jobs to enqueue cleanly in ctx.waitUntil"
+      );
+      assert.ok(
+        [...bucket.store.keys()].some((k) => k.startsWith("authors/enqueue-dedup/")),
+        "Expected authors/enqueue-dedup/* R2 markers written cleanly in ctx.waitUntil"
+      );
+
+      // Without ctx, handleDiscoverFeed still returns immediately without blocking on IMPORT_QUEUE.send
+      const noCtxResp = await handleDiscoverFeed(
+        new Request("https://api.readerpod.app/v1/discover/feed"),
+        {
+          CONTENT_BUCKET: bucket,
+          IMPORT_QUEUE: {
+            async send() {
+              assert.fail("handleDiscoverFeed without ExecutionContext must not synchronously block on enqueueMissing");
+            },
+          },
+        }
+      );
+      assert.equal(noCtxResp.status, 200);
+    } finally {
+      resetDiscoverCacheForTests();
+    }
+  });
 });

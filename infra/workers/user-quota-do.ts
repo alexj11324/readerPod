@@ -166,6 +166,84 @@ export const CONSERVATIVE_FRONTIER_TTS_SHADOW_RATE_MICROUSD_PER_1M = 15_000_000 
 export const DEFAULT_TRIAL_DAYS = 7 as const;
 export const STALE_RESERVATION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const TIER_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+export const SHORT_NON_PRO_TIER_CACHE_TTL_MS = 15_000; // 15 seconds for repeated /v1/quota/me polls
+const SHORT_NON_PRO_TIER_CACHE_MAX_ENTRIES = 2_048;
+
+interface ShortNonProCacheEntry {
+  readonly tier: "free" | "plus";
+  readonly expiresAtMs: number;
+}
+
+const shortNonProTierCache = new Map<string, ShortNonProCacheEntry>();
+
+function shortNonProCacheKey(
+  mode: "v2" | "v1",
+  environment: PurchaseEnvironment,
+  userId: string
+): string {
+  return `${mode}:${environment}:${userId}`;
+}
+
+/**
+ * Immediately busts the short 15s isolate cache for `free`/`plus` tier polls.
+ * Called on purchase/entitlement verification, webhook receipt, and capability enforcement
+ * so newly upgraded accounts are recognized on the very next request.
+ */
+export function invalidateShortPaidTierCache(
+  userId?: string,
+  environment?: PurchaseEnvironment
+): void {
+  if (!userId) {
+    shortNonProTierCache.clear();
+    return;
+  }
+  const envs: readonly PurchaseEnvironment[] = environment
+    ? [environment]
+    : ["production", "sandbox"];
+  for (const envName of envs) {
+    shortNonProTierCache.delete(shortNonProCacheKey("v2", envName, userId));
+    shortNonProTierCache.delete(shortNonProCacheKey("v1", envName, userId));
+  }
+}
+
+function readShortNonProTierCache(
+  mode: "v2" | "v1",
+  environment: PurchaseEnvironment,
+  userId: string,
+  nowMs: number
+): "free" | "plus" | null {
+  const key = shortNonProCacheKey(mode, environment, userId);
+  const entry = shortNonProTierCache.get(key);
+  if (!entry) return null;
+  if (entry.expiresAtMs <= nowMs || entry.expiresAtMs - nowMs > SHORT_NON_PRO_TIER_CACHE_TTL_MS) {
+    shortNonProTierCache.delete(key);
+    return null;
+  }
+  return entry.tier;
+}
+
+function writeShortNonProTierCache(
+  mode: "v2" | "v1",
+  environment: PurchaseEnvironment,
+  userId: string,
+  tier: "free" | "plus",
+  nowMs: number
+): void {
+  const key = shortNonProCacheKey(mode, environment, userId);
+  if (
+    shortNonProTierCache.size >= SHORT_NON_PRO_TIER_CACHE_MAX_ENTRIES &&
+    !shortNonProTierCache.has(key)
+  ) {
+    const oldestKey = shortNonProTierCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      shortNonProTierCache.delete(oldestKey);
+    }
+  }
+  shortNonProTierCache.set(key, {
+    tier,
+    expiresAtMs: nowMs + SHORT_NON_PRO_TIER_CACHE_TTL_MS,
+  });
+}
 
 // A current Worker can call an older Durable Object during rollout. Only send an
 // unverified membership to paths that an older ledger rejects without acting on it.
@@ -982,6 +1060,7 @@ export async function resolveAuthoritativePaidTier(params: {
   trustedWorkerTierHeader?: string | null;
   revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
   nowMs?: number;
+  allowShortNonProCache?: boolean;
 }): Promise<PaidSubscriptionTier | null> {
   const trusted = (params.trustedWorkerTierHeader || "").trim().toLowerCase();
   if (trusted === "pro" || trusted === "plus" || trusted === "free") {
@@ -994,42 +1073,77 @@ export async function resolveAuthoritativePaidTier(params: {
 
   const nowMs = params.nowMs ?? Date.now();
   const environment = revenueCatPurchaseEnvironment(params.env);
+  const allowShortCache = params.allowShortNonProCache === true;
   if (revenueCatV2Enabled(params.env)) {
     const readKey = params.env.REVENUECAT_DJANGO_READ_ONLY_API_KEY?.trim();
-    if (!readKey) return null;
+    if (!readKey) {
+      shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+      return null;
+    }
     try {
       const cached = await params.stub.fetch("https://quota-do.internal/tier-cache-v2/get", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ nowMs, environment }),
       });
-      if (cached.ok && ((await cached.json()) as { paidTier?: string }).paidTier === "pro") return "pro";
+      if (cached.ok && ((await cached.json()) as { paidTier?: string }).paidTier === "pro") {
+        shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+        return "pro";
+      }
     } catch { /* A cache miss does not change authority. */ }
+    if (allowShortCache) {
+      const shortHit = readShortNonProTierCache("v2", environment, params.userId, nowMs);
+      if (shortHit !== null) return shortHit;
+    } else {
+      shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+    }
     const membership = await verifiedRevenueCatMembership(
       params.userId, readKey, environment, params.revenueCatFetcher,
     );
-    if (!membership) return null;
-    // Never cache negative or Plus results: a trial-to-Pro or Plus-to-Pro upgrade can
-    // be seen by the very next request. Do not use an expired or grace-only receipt.
+    if (!membership) {
+      shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+      return null;
+    }
+    // Never persist negative or Plus results into the 5-minute DO cache; only cache
+    // non-Pro verdicts in the short 15s poll cache when explicitly opted in (busted on
+    // purchase/entitlement/capability verification calls).
     const expiresAt = membership.expires_at ? Date.parse(membership.expires_at) : 0;
     const cacheForMs = Math.min(TIER_CACHE_TTL_MS, expiresAt - nowMs);
-    if (membership.tier === "pro" && membership.status === "active" && cacheForMs > 0) {
-      await params.stub.fetch("https://quota-do.internal/tier-cache-v2/set", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier: membership.tier, ttlMs: cacheForMs, nowMs, environment }),
-      }).catch(() => undefined);
+    if (membership.tier === "pro") {
+      shortNonProTierCache.delete(shortNonProCacheKey("v2", environment, params.userId));
+      if (membership.status === "active" && cacheForMs > 0) {
+        await params.stub.fetch("https://quota-do.internal/tier-cache-v2/set", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paidTier: membership.tier, ttlMs: cacheForMs, nowMs, environment }),
+        }).catch(() => undefined);
+      }
+    } else if (allowShortCache) {
+      writeShortNonProTierCache("v2", environment, params.userId, membership.tier, nowMs);
     }
     return membership.tier;
   }
 
   const rcSecret = (params.env.REVENUECAT_SECRET_API_KEY || "").trim();
   // Old V1 cache rows have no environment. Never consume or repopulate them on rollback.
-  if (!rcSecret) return null;
+  if (!rcSecret) {
+    shortNonProTierCache.delete(shortNonProCacheKey("v1", environment, params.userId));
+    return null;
+  }
+  if (allowShortCache) {
+    const shortHit = readShortNonProTierCache("v1", environment, params.userId, nowMs);
+    if (shortHit !== null) return shortHit;
+  } else {
+    shortNonProTierCache.delete(shortNonProCacheKey("v1", environment, params.userId));
+  }
   try {
     const fetcher = params.revenueCatFetcher ?? fetch;
     const response = await fetcher(
       `https://api.revenuecat.com/v1/subscribers/${encodeURIComponent(params.userId)}`,
-      { method: "GET", headers: { Authorization: `Bearer ${rcSecret}`, Accept: "application/json" } },
+      {
+        method: "GET",
+        headers: { Authorization: `Bearer ${rcSecret}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(3500),
+      },
     );
     if (!response.ok) return null;
     const { subscriber } = await response.json() as { subscriber?: {
@@ -1044,19 +1158,38 @@ export async function resolveAuthoritativePaidTier(params: {
       const receipt = item.product_identifier ? subscriber?.subscriptions?.[item.product_identifier] : undefined;
       if (!receipt || typeof receipt.is_sandbox !== "boolean") return null;
       if (receipt.is_sandbox !== (environment === "sandbox") || receipt.refunded_at) continue;
-      if (item.expires_date === null) return tier;
-      const expiry = Date.parse(item.expires_date ?? "");
-      if (!Number.isFinite(expiry)) return null;
-      if (expiry > nowMs) return tier;
-      const graceEnd = item.grace_period_expires_date ?? receipt.grace_period_expires_date;
-      if (graceEnd != null) {
-        const grace = Date.parse(graceEnd);
-        if (!Number.isFinite(grace)) return null;
-        if (grace > nowMs) return tier;
+      let activeTier: "pro" | "plus" | null = null;
+      if (item.expires_date === null) {
+        activeTier = tier;
+      } else {
+        const expiry = Date.parse(item.expires_date ?? "");
+        if (!Number.isFinite(expiry)) return null;
+        if (expiry > nowMs) {
+          activeTier = tier;
+        } else {
+          const graceEnd = item.grace_period_expires_date ?? receipt.grace_period_expires_date;
+          if (graceEnd != null) {
+            const grace = Date.parse(graceEnd);
+            if (!Number.isFinite(grace)) return null;
+            if (grace > nowMs) activeTier = tier;
+          }
+        }
       }
+      if (activeTier) {
+        if (activeTier === "pro") {
+          shortNonProTierCache.delete(shortNonProCacheKey("v1", environment, params.userId));
+        } else if (allowShortCache) {
+          writeShortNonProTierCache("v1", environment, params.userId, activeTier, nowMs);
+        }
+        return activeTier;
+      }
+    }
+    if (allowShortCache) {
+      writeShortNonProTierCache("v1", environment, params.userId, "free", nowMs);
     }
     return "free";
   } catch {
+    shortNonProTierCache.delete(shortNonProCacheKey("v1", environment, params.userId));
     return null;
   }
 }
@@ -1169,6 +1302,7 @@ export async function enforceEdgeUserQuota(params: {
     trustedWorkerTierHeader: params.trustedWorkerTierHeader,
     revenueCatFetcher: params.revenueCatFetcher,
     nowMs: params.nowMs,
+    allowShortNonProCache: false,
   });
 
   const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";

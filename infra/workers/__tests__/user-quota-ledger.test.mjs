@@ -9,12 +9,14 @@ import {
   QUOTA_DEGRADED_HEADER,
   QUOTA_DEGRADED_MISSING_RC_SECRET,
   REQUIRED_QUOTA_CLOUDFLARE_SECRETS,
+  SHORT_NON_PRO_TIER_CACHE_TTL_MS,
   STALE_RESERVATION_TTL_MS,
   UserQuotaLedgerCore,
   UserQuotaLedgerDO,
   buildQuotaErrorResponse,
   enforceEdgeUserQuota,
   estimateQuotaCostMicroUsd,
+  invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
   utf8ByteLength,
@@ -1389,4 +1391,160 @@ it("rollback membership cannot trust old unscoped cache, opposite-store or unver
   assert.equal(await read({}, 404), null);
   assert.equal(await read({}, 503), null);
   assert.equal(await read({ subscriber: { entitlements: mixed.subscriber.entitlements } }), null);
+});
+
+it("applies AbortSignal.timeout(3500) to V1 RevenueCat fallback and caches free/plus polls for 15s with immediate purchase bust", async (t) => {
+  invalidateShortPaidTierCache();
+  t.after(() => {
+    invalidateShortPaidTierCache();
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  });
+
+  // 1. V1 RevenueCat fallback always passes a timeout AbortSignal and fails closed on TimeoutError
+  const v1Ledger = makeMockQuotaNamespace(new Map());
+  const v1Stub = v1Ledger.get(v1Ledger.idFromName("user:fixture.v1-timeout"));
+  let observedV1Signal = null;
+  const timedOutV1 = await resolveAuthoritativePaidTier({
+    env: { REVENUECAT_SECRET_API_KEY: "v1_fixture" },
+    stub: v1Stub,
+    userId: "fixture.v1-timeout",
+    revenueCatFetcher: async (_url, init) => {
+      observedV1Signal = init?.signal ?? null;
+      throw new DOMException("The operation timed out.", "TimeoutError");
+    },
+  });
+  assert.ok(observedV1Signal instanceof AbortSignal, "V1 RevenueCat fallback must pass an AbortSignal.timeout");
+  assert.equal(timedOutV1, null, "Timed-out V1 RevenueCat lookup must fail closed to null");
+
+  // 2. Short 15s TTL cache deduplicates repeated free/plus lookups, expires at 15_000ms, and isolates environments
+  assert.equal(SHORT_NON_PRO_TIER_CACHE_TTL_MS, 15_000);
+  const pollLedger = makeMockQuotaNamespace(new Map());
+  const pollStub = pollLedger.get(pollLedger.idFromName("user:fixture.short-cache"));
+  const v2Env = {
+    USER_QUOTA_LEDGER: pollLedger,
+    REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: "true",
+    REVENUECAT_DJANGO_READ_ONLY_API_KEY: "v2_short_cache_key",
+    INTERNAL_WORKER_SECRET: "short-cache-worker-secret",
+  };
+  let directRcCalls = 0;
+  let directTier = "plus";
+  const directFetcher = async () => {
+    directRcCalls += 1;
+    if (directTier === "free") {
+      return Response.json({ object: "list", next_page: null, items: [] });
+    }
+    return Response.json({
+      object: "list",
+      next_page: null,
+      items: [{
+        environment: "production",
+        gives_access: true,
+        status: "active",
+        ends_at: Date.UTC(2027, 6, 1),
+        entitlements: { items: [{ lookup_key: directTier }] },
+      }],
+    });
+  };
+
+  const T0 = Date.UTC(2026, 11, 20, 4, 0, 0);
+  assert.equal(
+    await resolveAuthoritativePaidTier({
+      env: v2Env, stub: pollStub, userId: "fixture.short-cache",
+      revenueCatFetcher: directFetcher, nowMs: T0, allowShortNonProCache: true,
+    }),
+    "plus"
+  );
+  assert.equal(directRcCalls, 1);
+
+  // Within 15s -> cache hit (0 extra RevenueCat calls)
+  assert.equal(
+    await resolveAuthoritativePaidTier({
+      env: v2Env, stub: pollStub, userId: "fixture.short-cache",
+      revenueCatFetcher: directFetcher, nowMs: T0 + 14_999, allowShortNonProCache: true,
+    }),
+    "plus"
+  );
+  assert.equal(directRcCalls, 1);
+
+  // At 15s expiry -> cache miss -> refreshes live
+  directTier = "free";
+  assert.equal(
+    await resolveAuthoritativePaidTier({
+      env: v2Env, stub: pollStub, userId: "fixture.short-cache",
+      revenueCatFetcher: directFetcher, nowMs: T0 + 15_000, allowShortNonProCache: true,
+    }),
+    "free"
+  );
+  assert.equal(directRcCalls, 2);
+
+  // End-to-end GET /v1/quota/me polls deduplicate within 15s and bust immediately on purchase/verification calls
+  const subject = "fixture.quota-poll-owner";
+  let liveTier = "free";
+  let rcFetchCount = 0;
+  t.mock.method(globalThis, "fetch", async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    assert.equal(url.origin, "https://api.revenuecat.com");
+    rcFetchCount += 1;
+    if (liveTier === "unavailable") return new Response(null, { status: 503 });
+    if (liveTier === "free") return Response.json({ object: "list", next_page: null, items: [] });
+    return Response.json({
+      object: "list",
+      next_page: null,
+      items: [{
+        environment: "production",
+        gives_access: true,
+        status: "active",
+        ends_at: Date.now() + 60_000,
+        entitlements: { items: [{ lookup_key: liveTier }] },
+      }],
+    });
+  });
+  setClerkJwtVerifierForTests(async token => token === subject ? { ok: true, sub: subject } : { ok: false });
+  setContainerFetchForTests(async request => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/v1/internal/accounts/product-session") {
+      return existingOwnerReceipt(request, "Bearer " + subject);
+    }
+    return Response.json({ ok: true });
+  });
+
+  const callWorker = (method, pathname, body) => worker.fetch(
+    new Request("https://readerpod.invalid" + pathname, {
+      method,
+      headers: {
+        Authorization: "Bearer " + subject,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }),
+    v2Env,
+    { waitUntil() {} }
+  );
+
+  // Two rapid GET /v1/quota/me polls -> only 1 RevenueCat HTTP call
+  assert.equal((await callWorker("GET", "/v1/quota/me")).status, 200);
+  assert.equal((await callWorker("GET", "/v1/quota/me")).status, 200);
+  assert.equal(rcFetchCount, 1, "Repeated /v1/quota/me polls within 15s must reuse short free/plus cache");
+
+  // Explicit refresh=1 bypasses and busts the short cache immediately
+  liveTier = "plus";
+  const refreshed = await callWorker("GET", "/v1/quota/me?refresh=1");
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json()).paid_tier, "plus");
+  assert.equal(rcFetchCount, 2);
+
+  // Next ordinary poll caches "plus" for 15s -> 1 miss (since refresh=1 bypassed), then hit
+  assert.equal((await (await callWorker("GET", "/v1/quota/me")).json()).paid_tier, "plus");
+  assert.equal((await (await callWorker("GET", "/v1/quota/me")).json()).paid_tier, "plus");
+  assert.equal(rcFetchCount, 3);
+
+  // Purchase sync (POST /v1/sync/entitlements/sync) busts short cache immediately -> upgraded Pro visible on very next /v1/quota/me
+  liveTier = "pro";
+  assert.equal((await callWorker("POST", "/v1/sync/entitlements/sync", {})).status, 200);
+  const rcAfterSync = rcFetchCount;
+  const afterUpgrade = await callWorker("GET", "/v1/quota/me");
+  assert.equal(afterUpgrade.status, 200);
+  assert.equal((await afterUpgrade.json()).effective_tier, "pro");
+  assert.equal(rcFetchCount, rcAfterSync + 1, "POST /v1/sync/entitlements/sync must bust short poll cache immediately");
 });

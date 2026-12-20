@@ -5805,7 +5805,11 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
   env: DiscoverEnv,
   requestUrl: string,
   ctx?: ExecutionContext,
-  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+  options: {
+    enqueueMissing?: boolean;
+    maxEnqueue?: number;
+    deferredTasks?: Array<() => Promise<unknown>>;
+  } = {}
 ): Promise<void> {
   if (cards.length === 0) return;
 
@@ -5872,25 +5876,26 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
   }
 
   if (pendingEnrichJobs.length > 0 && env.IMPORT_QUEUE) {
-    const enqueueTask = Promise.all(
-      pendingEnrichJobs.map((job) =>
-        enqueueAuthorEnrichJob(
-          env,
-          {
-            authorId: job.authorId || undefined,
-            domain: job.domain,
-            authorName: job.authorName,
-            articleUrl: job.articleUrl,
-            trigger: "discover_feed",
-          },
-          ctx
-        ).catch(() => {})
-      )
-    );
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(enqueueTask);
-    } else {
-      await enqueueTask;
+    const runEnqueue = () =>
+      Promise.all(
+        pendingEnrichJobs.map((job) =>
+          enqueueAuthorEnrichJob(
+            env,
+            {
+              authorId: job.authorId || undefined,
+              domain: job.domain,
+              authorName: job.authorName,
+              articleUrl: job.articleUrl,
+              trigger: "discover_feed",
+            },
+            ctx
+          ).catch(() => {})
+        )
+      );
+    if (options.deferredTasks) {
+      options.deferredTasks.push(runEnqueue);
+    } else if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(Promise.resolve().then(runEnqueue));
     }
   }
 }
@@ -5900,7 +5905,11 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
   env: DiscoverEnv,
   requestUrl: string,
   ctx?: ExecutionContext,
-  options: { enqueueMissing?: boolean; maxEnqueue?: number } = {}
+  options: {
+    enqueueMissing?: boolean;
+    maxEnqueue?: number;
+    deferredTasks?: Array<() => Promise<unknown>>;
+  } = {}
 ): Promise<void> {
   if (cards.length === 0) return;
 
@@ -5955,23 +5964,24 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
   }
 
   if (pendingBrandDomains.length > 0 && env.IMPORT_QUEUE) {
-    const enqueueTask = Promise.all(
-      pendingBrandDomains.map((entry) =>
-        enqueuePublisherBrandEnrichJob(
-          env,
-          {
-            domain: entry.domain,
-            siteName: entry.siteName,
-            trigger: "discover_feed",
-          },
-          ctx
-        ).catch(() => {})
-      )
-    );
-    if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(enqueueTask);
-    } else {
-      await enqueueTask;
+    const runEnqueue = () =>
+      Promise.all(
+        pendingBrandDomains.map((entry) =>
+          enqueuePublisherBrandEnrichJob(
+            env,
+            {
+              domain: entry.domain,
+              siteName: entry.siteName,
+              trigger: "discover_feed",
+            },
+            ctx
+          ).catch(() => {})
+        )
+      );
+    if (options.deferredTasks) {
+      options.deferredTasks.push(runEnqueue);
+    } else if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(Promise.resolve().then(runEnqueue));
     }
   }
 }
@@ -7193,14 +7203,18 @@ export async function handleDiscoverFeed(
 
   observation?.authorized(readableItems.length);
   const allVisibleCards = sections.flatMap((sec) => sec.cards);
+  const deferredEnrichTasks: Array<() => Promise<unknown>> = [];
+  const canDeferEnrich = Boolean(ctx && typeof ctx.waitUntil === "function");
   await timeFeedIO(observation, "registry", () => Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(allVisibleCards, env, request.url, ctx, {
-      enqueueMissing: true,
+      enqueueMissing: canDeferEnrich,
       maxEnqueue: 8,
+      deferredTasks: deferredEnrichTasks,
     }),
     hydrateDiscoverCardsWithPublisherBrandRegistry(allVisibleCards, env, request.url, ctx, {
-      enqueueMissing: true,
+      enqueueMissing: canDeferEnrich,
       maxEnqueue: 12,
+      deferredTasks: deferredEnrichTasks,
     }),
   ]));
 
@@ -7379,6 +7393,13 @@ export async function handleDiscoverFeed(
       payload.sections.reduce((n, section) => n + section.cards.length, 0),
       refill.top_pick_refill?.cards.length ?? 0,
       !!receipt && finalMore,
+    );
+  }
+  if (deferredEnrichTasks.length > 0 && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(
+      Promise.resolve().then(() =>
+        Promise.allSettled(deferredEnrichTasks.map((run) => run()))
+      )
     );
   }
   return response;
@@ -7623,14 +7644,18 @@ export async function handleDiscoverSectionPage(
     .map((entry) => toDiscoverCard(entry.item, entry.score, entry.reasonType, entry.reasonLabel, savedSet));
   const cards = recommendationKeys
     ? finalDiscoverRecommendations(authorized, liveRecommendationKeys(recommendationGate), operatingPolicy) : authorized;
+  const deferredSectionEnrichTasks: Array<() => Promise<unknown>> = [];
+  const canDeferSectionEnrich = Boolean(ctx && typeof ctx.waitUntil === "function");
   await Promise.all([
     hydrateDiscoverCardsWithAuthorRegistry(cards, env, request.url, ctx, {
-      enqueueMissing: true,
+      enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 6,
+      deferredTasks: deferredSectionEnrichTasks,
     }),
     hydrateDiscoverCardsWithPublisherBrandRegistry(cards, env, request.url, ctx, {
-      enqueueMissing: true,
+      enqueueMissing: canDeferSectionEnrich,
       maxEnqueue: 8,
+      deferredTasks: deferredSectionEnrichTasks,
     }),
   ]);
 
@@ -7638,7 +7663,7 @@ export async function handleDiscoverSectionPage(
     ? (pageItems.length === cards.length ? (checked ? checked.count : scored.length) : undefined)
     : (!cursorValue && !checked?.start && !continuation ? cards.length : undefined);
 
-  return Response.json(
+  const sectionResponse = Response.json(
     {
       section_key: slug,
       slug,
@@ -7664,6 +7689,14 @@ export async function handleDiscoverSectionPage(
       },
     }
   );
+  if (deferredSectionEnrichTasks.length > 0 && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(
+      Promise.resolve().then(() =>
+        Promise.allSettled(deferredSectionEnrichTasks.map((run) => run()))
+      )
+    );
+  }
+  return sectionResponse;
 }
 
 export async function handleDiscoverSignals(

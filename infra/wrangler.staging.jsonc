@@ -25,7 +25,7 @@
     "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
     "DISCOVER_PUBLIC_READING": "true",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "false",
-    "DISCOVER_AUTOMATIC_READING": "true",
+    "DISCOVER_AUTOMATIC_READING": "false",
     "DISCOVER_DAILY_AUTHOR_RSS": "false",
     "DISCOVER_MANUAL_COLLECTION_ENABLED": "false",
     "FIRECRAWL_DAILY_ENABLED": "false",
@@ -40,7 +40,7 @@
     {
       "class_name": "DjangoBackendContainer",
       "instance_type": "basic",
-      "image": "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-djangobackendcontainer@sha256:244067687e2ecdb18a8c4f27e72463e6287a111cfa00c91b46557ab3e549c235",
+      "image": "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-djangobackendcontainer@sha256:7eed919284ff6a8a845f7da4f47b1cfadf86db57d10d87345e46fe9ad0bd7593",
       "max_instances": 1,
       "rollout_step_percentage": 100,
       "rollout_active_grace_period": 0

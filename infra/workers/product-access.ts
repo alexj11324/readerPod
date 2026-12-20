@@ -29,8 +29,8 @@ export function isRetiredCatalogRefresh(path: string, url: URL): boolean {
 
 export function isProductOperatorRequest(method: string, path: string, url: URL): boolean {
   if (method === "GET" && (path === "/v1/email/preview" || isRetiredCatalogRefresh(path, url))) return true;
-  // The existing author service still independently checks the Worker secret.
-  if (method === "POST" && path === "/v1/authors/enrich") return true;
+  // The existing author & live feed-directory refresh services still independently check the Worker secret.
+  if (method === "POST" && (path === "/v1/authors/enrich" || path === "/v1/feeds/directory/refresh")) return true;
   // Internal token administration retains its own existing per-owner service contract.
   if ((method === "GET" || method === "POST") && path === "/v1/integrations/tokens") return true;
   return method === "DELETE" && /^\/v1\/integrations\/tokens\/[^/]+$/.test(path);
@@ -42,8 +42,17 @@ export function hideSignedProductFromSharedCaches(response: Response, path: stri
   const directives = (headers.get("Cache-Control") || "").split(",").map(part => part.trim());
   const assetAge = artwork && response.ok
     ? directives.filter(part => /^(?:max-age=[0-9]+|immutable|no-store)$/i.test(part)) : [];
+  const directoryCacheable = path === "/v1/feeds/directory" && response.ok &&
+    !directives.some(part => /^no-store$/i.test(part));
+  const directoryDirectives = directoryCacheable
+    ? [
+        directives.find(part => /^max-age=[0-9]+$/i.test(part)) ?? "max-age=300",
+        directives.find(part => /^stale-while-revalidate=[0-9]+$/i.test(part)) ?? "stale-while-revalidate=3600",
+      ]
+    : [];
+  const retainedCache = assetAge.length ? assetAge : directoryDirectives;
   const streamDirectives = directives.filter(part => /^(?:no-cache|no-transform)$/i.test(part));
-  headers.set("Cache-Control", ["private", ...(assetAge.length ? assetAge : ["no-store"]), ...streamDirectives].join(", "));
+  headers.set("Cache-Control", ["private", ...(retainedCache.length ? retainedCache : ["no-store"]), ...streamDirectives].join(", "));
   const vary = headers.get("Vary");
   if (!vary?.split(",").some(value => /^(?:authorization|\*)$/i.test(value.trim()))) {
     headers.set("Vary", vary ? vary + ", Authorization" : "Authorization");

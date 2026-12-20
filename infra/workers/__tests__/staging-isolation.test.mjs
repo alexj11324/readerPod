@@ -7,6 +7,7 @@ import {
   applyStagingEnvironmentIsolation,
   assertStagingDatabaseIsolation,
   createStagingReadOnlyOverlayBucket,
+  isProdAuthoritativeZoneAKey,
   isPublicZoneAReadThroughKey,
 } from "../staging-r2-overlay.ts";
 import { verifiedRevenueCatMembership } from "../revenuecat-membership.ts";
@@ -53,15 +54,20 @@ function stripJsoncComments(raw) {
 
 function makeMemoryR2(initial = {}) {
   const store = new Map(Object.entries(initial));
+  const gets = [];
+  const heads = [];
   const writes = [];
   const deletes = [];
   const lists = [];
   return {
     store,
+    gets,
+    heads,
     writes,
     deletes,
     lists,
     async get(key) {
+      gets.push(key);
       if (!store.has(key)) return null;
       const val = store.get(key);
       return {
@@ -75,6 +81,7 @@ function makeMemoryR2(initial = {}) {
       };
     },
     async head(key) {
+      heads.push(key);
       if (!store.has(key)) return null;
       const val = store.get(key);
       return { key, size: val.length, uploaded: new Date("2026-12-19T00:00:00Z") };
@@ -125,11 +132,27 @@ test("wrangler.staging.jsonc enforces zero scraping crons, sandbox billing, and 
     "Staging must persist RevenueCat V2 Django membership verification enabled"
   );
   assert.equal(cfg.vars.DISCOVER_PUBLIC_READING, "true");
-  assert.equal(cfg.vars.DISCOVER_AUTOMATIC_READING, "true");
+  assert.equal(
+    cfg.vars.DISCOVER_AUTOMATIC_READING,
+    "false",
+    "Staging must keep DISCOVER_AUTOMATIC_READING=false so it reads Prod's audited Zone A R2 read-only instead of 503ing against empty staging Postgres"
+  );
   assert.equal(cfg.vars.DISCOVER_DAILY_AUTHOR_RSS, "false");
   assert.equal(cfg.vars.DISCOVER_MANUAL_COLLECTION_ENABLED, "false");
   assert.equal(cfg.vars.FIRECRAWL_DAILY_ENABLED, "false");
   assert.equal(cfg.vars.CLOUDFLARE_R2_BUCKET, "readerpod-staging-content");
+
+  const djangoContainer = cfg.containers.find((c) => c.class_name === "DjangoBackendContainer");
+  assert.equal(
+    djangoContainer?.image,
+    "registry.cloudflare.com/d8f6630c7869111a5139bc5ed4d24ace/readerpod-edge-gateway-djangobackendcontainer@sha256:7eed919284ff6a8a845f7da4f47b1cfadf86db57d10d87345e46fe9ad0bd7593",
+    "Staging DjangoBackendContainer must be pinned to the latest verified main Prod digest"
+  );
+
+  // Prod wrangler.jsonc MUST stay DISCOVER_AUTOMATIC_READING="true"
+  const prodConfigPath = path.resolve(import.meta.dirname, "../../wrangler.jsonc");
+  const prodCfg = JSON.parse(stripJsoncComments(fs.readFileSync(prodConfigPath, "utf8")));
+  assert.equal(prodCfg.vars.DISCOVER_AUTOMATIC_READING, "true");
 
   const contentBucket = cfg.r2_buckets.find((b) => b.binding === "CONTENT_BUCKET");
   const prodOverlay = cfg.r2_buckets.find((b) => b.binding === "PROD_PUBLIC_CONTENT_BUCKET");
@@ -201,6 +224,73 @@ test("createStagingReadOnlyOverlayBucket never writes/deletes/lists prod and iso
   // After deleting staging override, falls back cleanly to untouched prod catalog
   const restoredCatalog = await overlay.get("discover/catalog_v1.json");
   assert.deepEqual(await restoredCatalog.json(), { items: [{ title: "Prod Live Essay" }] });
+});
+
+test("Prod-authoritative Zone A prefixes read/head Prod R2 first without redundant staging round-trips or shadow pollution", async () => {
+  // Verify predicate boundaries + fail-closed traversal handling
+  assert.equal(isProdAuthoritativeZoneAKey("discover/publication/v1/current.json"), true);
+  assert.equal(isProdAuthoritativeZoneAKey("cache/discover-public/v1/deadbeef"), true);
+  assert.equal(isProdAuthoritativeZoneAKey("feeds/directory-live/v2.json"), true);
+  assert.equal(isProdAuthoritativeZoneAKey("feeds/directory-live/v2-domain-index.json"), true);
+
+  assert.equal(isProdAuthoritativeZoneAKey("users/user_1/article.md"), false);
+  assert.equal(isProdAuthoritativeZoneAKey("cache/tts/fish/voice.mp3"), false);
+  assert.equal(isProdAuthoritativeZoneAKey("discover/signals/user_1.json"), false);
+  assert.equal(isProdAuthoritativeZoneAKey("discover/publication/v1/../../users/user_1.json"), false);
+  assert.equal(isProdAuthoritativeZoneAKey("feeds/directory-live/../../users/user_1.json"), false);
+  assert.equal(isProdAuthoritativeZoneAKey("authors/by-id/auth_1.json"), false);
+
+  const staging = makeMemoryR2({
+    "feeds/directory-live/v2.json": JSON.stringify({ source: "partial_staging_cold_bootstrap" }),
+    "discover/publication/v1/current.json": JSON.stringify({ source: "stale_staging_shadow" }),
+    "cache/discover-public/v1/staging-only-proof": JSON.stringify({ ok: true }),
+    "users/stage_user/private.md": "STAGE PRIVATE",
+    "cache/tts/stage_voice.mp3": "STAGE TTS",
+  });
+  const prod = makeMemoryR2({
+    "feeds/directory-live/v2.json": JSON.stringify({ source: "authoritative_prod_directory" }),
+    "discover/publication/v1/current.json": JSON.stringify({ source: "authoritative_prod_publication" }),
+    "cache/discover-public/v1/prod-proof-1": JSON.stringify({ ok: true }),
+    "users/prod_user/private.md": "PROD PRIVATE MUST NEVER LEAK",
+    "cache/tts/prod_voice.mp3": "PROD TTS MUST NEVER LEAK",
+  });
+
+  const overlay = createStagingReadOnlyOverlayBucket(staging, prod);
+
+  // 1. Prod-authoritative GET reads Prod FIRST -> 0 staging GETs, Prod wins over staging shadow
+  const dirObj = await overlay.get("feeds/directory-live/v2.json");
+  assert.deepEqual(await dirObj.json(), { source: "authoritative_prod_directory" });
+  const pubObj = await overlay.get("discover/publication/v1/current.json");
+  assert.deepEqual(await pubObj.json(), { source: "authoritative_prod_publication" });
+  assert.equal(staging.gets.length, 0, "Prod-authoritative GET hits must not incur a staging R2 round-trip");
+  assert.deepEqual(prod.gets, ["feeds/directory-live/v2.json", "discover/publication/v1/current.json"]);
+
+  // 2. Prod-authoritative HEAD (Discover proofs) reads Prod FIRST -> 0 staging HEADs when present in Prod
+  const prodProofHead = await overlay.head("cache/discover-public/v1/prod-proof-1");
+  assert.ok(prodProofHead);
+  assert.equal(staging.heads.length, 0, "Prod-authoritative HEAD hits must not double-trip staging R2");
+  assert.deepEqual(prod.heads, ["cache/discover-public/v1/prod-proof-1"]);
+
+  // 3. Falls back to staging ONLY when absent in Prod
+  const stageOnlyHead = await overlay.head("cache/discover-public/v1/staging-only-proof");
+  assert.ok(stageOnlyHead);
+  assert.deepEqual(prod.heads, [
+    "cache/discover-public/v1/prod-proof-1",
+    "cache/discover-public/v1/staging-only-proof",
+  ]);
+  assert.deepEqual(staging.heads, ["cache/discover-public/v1/staging-only-proof"]);
+
+  // 4. Private/writable staging prefixes remain strictly isolated to stagingBucket only
+  const prodGetsBeforePrivate = prod.gets.length;
+  const prodHeadsBeforePrivate = prod.heads.length;
+  assert.equal(await (await overlay.get("users/stage_user/private.md")).text(), "STAGE PRIVATE");
+  assert.equal(await (await overlay.get("cache/tts/stage_voice.mp3")).text(), "STAGE TTS");
+  assert.equal(await overlay.get("users/prod_user/private.md"), null);
+  assert.equal(await overlay.head("users/prod_user/private.md"), null);
+  assert.equal(await overlay.get("cache/tts/prod_voice.mp3"), null);
+  assert.equal(await overlay.head("cache/tts/prod_voice.mp3"), null);
+  assert.equal(prod.gets.length, prodGetsBeforePrivate, "Private staging prefixes must never GET Prod R2");
+  assert.equal(prod.heads.length, prodHeadsBeforePrivate, "Private staging prefixes must never HEAD Prod R2");
 });
 
 test("assertStagingDatabaseIsolation fails closed if staging points at non-staging PlanetScale branch", () => {
