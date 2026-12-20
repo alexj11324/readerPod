@@ -13,7 +13,9 @@ import {
   allocateDiscoverSourceCandidateBudgets,
   applyPublisherDiversityCap,
   applySignalToProfile,
+  buildExposureFatigueLookup,
   buildSectionItems,
+  computeExposureFatiguePenalty,
   handleDiscoverFeed,
   handleDiscoverRelated,
   handleDiscoverSectionPage,
@@ -34,6 +36,7 @@ import {
   mergeBackendPersonalizedDiscoverFeed,
   mergeDiscoverSourceDirectories,
   rankRelatedArticles,
+  recordServedImpressionsToProfile,
   refreshDiscoverCatalog,
   resetDiscoverCacheForTests,
   stableArticleId,
@@ -2314,8 +2317,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
 
     assert.equal(ranked[0].item.id, "evergreen-old");
     assert.ok(
-      ranked[0].score - ranked[1].score > 0.2,
-      `evergreen score should not collapse with age: ${ranked[0].score} vs ${ranked[1].score}`
+      ranked[0].score - ranked[1].score > 0.1 && ranked[0].score - ranked[1].score < 0.2,
+      `evergreen score should retain a balanced advantage without permanently pinning Top Picks: ${ranked[0].score} vs ${ranked[1].score}`
     );
   });
 
@@ -4532,5 +4535,694 @@ describe("D-A20 • unsaved reading reaches the right work, never via display UU
     } finally {
       resetDiscoverCacheForTests();
     }
+  });
+});
+
+describe("Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance", () => {
+  function buildRotationCatalog(count, nowMs, options = {}) {
+    const nowIso = new Date(nowMs).toISOString();
+    const items = [];
+    for (let i = 0; i < count; i += 1) {
+      const isDominant = options.dominantFirst !== false && i === 0;
+      const domain = isDominant ? "themarginalian.org" : `essay-site-${i}.example.org`;
+      const ageHours = isDominant ? 96 : 6 + (i % 72);
+      const publishedAt = new Date(nowMs - ageHours * 3_600_000).toISOString();
+      const quality = isDominant
+        ? 0.96
+        : Number((0.89 - (i / Math.max(1, count)) * 0.14).toFixed(4));
+      items.push({
+        id: `rot-story-${i}`,
+        canonical_url: isDominant
+          ? "https://themarginalian.org/2026/12/16/the-madman-who-saved-mothers"
+          : `https://${domain}/essays/article-${i}`,
+        title: isDominant
+          ? "The Madman Who Saved Mothers"
+          : `Deep Analytical Essay Number ${i}`,
+        summary: `Substantive long-form reporting and analysis covering essay ${i}.`,
+        author_name: isDominant ? "Maria Popova" : `Author ${i}`,
+        author_slug: isDominant ? "maria-popova" : `author-${i}`,
+        source_slug: isDominant ? "the-marginalian" : `site-${i}`,
+        source_name: isDominant ? "The Marginalian" : `Journal ${i}`,
+        source_domain: domain,
+        cover_image_url: `https://cdn.example.org/covers/story-${i}.jpg`,
+        detected_language: "en",
+        topics: i % 4 === 0 ? ["science", "history"] : i % 4 === 1 ? ["ai", "tech"] : i % 4 === 2 ? ["culture", "philosophy"] : ["economics", "policy"],
+        reading_time_minutes: i % 3 === 0 ? 15 : i % 3 === 1 ? 5 : 9,
+        word_count: i % 3 === 0 ? 3400 : i % 3 === 1 ? 1100 : 2100,
+        published_at: publishedAt,
+        discovered_at: nowIso,
+        quality_weight: quality,
+        jev_assessed: true,
+        jev_assessed_at: nowIso,
+        jev_intel_version: "article_intel_v3",
+        jev_content_format: "standalone_essay_or_report",
+        jev_standalone_prob: 0.95,
+        jev_composite_score: quality,
+        jev_triage_action: "pass",
+        jev_timeliness_type: isDominant ? "evergreen_deep" : i % 2 === 0 ? "timely_discussion" : "evergreen_deep",
+      });
+    }
+    return {
+      version: 1,
+      generated_at: nowIso,
+      run_completed_at: nowIso,
+      daily_run_date: nowIso.slice(0, 10),
+      synced_sources: count,
+      item_count: items.length,
+      items,
+    };
+  }
+
+  it("rotates dominant evergreen #1 out across 5 consecutive authenticated Home loads over a 200-item catalog and surfaces unseen items past index 96", async () => {
+    resetDiscoverCacheForTests();
+    const baseNow = Date.parse("2026-12-20T12:00:00.000Z");
+    const realNow = Date.now;
+    let clockMs = baseNow;
+    Date.now = () => clockMs;
+
+    const snapshot = buildRotationCatalog(200, baseNow);
+    const dominantUrl = snapshot.items[0].canonical_url;
+    const baselineOrder = buildSectionItems("top_picks", snapshot.items, {
+      nowMs: baseNow,
+      preferredTopics: new Set(),
+      profile: null,
+      preFiltered: true,
+    });
+    const baselineRankByUrl = new Map(
+      baselineOrder.map((row, idx) => [canonicalizeUrl(row.item.canonical_url), idx])
+    );
+    assert.equal(baselineRankByUrl.get(dominantUrl), 0, "Dominant evergreen_deep item must start at #1 before fatigue");
+
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    let releasePutGate = () => {};
+    let putGate = Promise.resolve();
+    let putCompletedCount = 0;
+    const origPut = bucket.put.bind(bucket);
+    bucket.put = async (key, value, opts) => {
+      if (String(key).startsWith("discover/signals/")) {
+        await putGate;
+        putCompletedCount += 1;
+      }
+      return origPut(key, value, opts);
+    };
+
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-rotation-user" ? { ok: true, sub: "reader_rot_200" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async () =>
+        Response.json(
+          { sections: [], personalization_state: "personalized" },
+          {
+            headers: {
+              "X-ReaderPod-Discover-Policy": "completed-v3",
+              "X-ReaderPod-Discover-Completed-V3": "-",
+            },
+          }
+        )
+      );
+
+      const topPickFirstUrls = [];
+      const allSurfacedUrls = new Set();
+      let surfacedBeyondIndex96 = 0;
+
+      for (let visit = 1; visit <= 5; visit += 1) {
+        const waitTasks = [];
+        putGate = new Promise((resolve) => {
+          releasePutGate = resolve;
+        });
+        const putsBeforeVisit = putCompletedCount;
+        const resp = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+            headers: { Authorization: "Bearer clerk-rotation-user" },
+          }),
+          { CONTENT_BUCKET: bucket },
+          {
+            waitUntil(p) {
+              waitTasks.push(p);
+            },
+          }
+        );
+        assert.equal(resp.status, 200, `Visit ${visit} must succeed`);
+        assert.equal(
+          putCompletedCount,
+          putsBeforeVisit,
+          `Visit ${visit} must return HTTP 200 without waiting for R2 impression put`
+        );
+        const body = await resp.json();
+        const topPicks = body.sections.find((s) => s.slug === "top_picks");
+        assert.ok(topPicks && topPicks.cards.length > 0, `Visit ${visit} must return Top Picks`);
+        topPickFirstUrls.push(topPicks.cards[0].canonical_url);
+        for (const section of body.sections) {
+          for (const card of section.cards) {
+            const canon = canonicalizeUrl(card.canonical_url);
+            allSurfacedUrls.add(canon);
+            if ((baselineRankByUrl.get(canon) ?? -1) >= 96) {
+              surfacedBeyondIndex96 += 1;
+            }
+          }
+        }
+        assert.ok(waitTasks.length > 0, `Visit ${visit} must schedule impression persistence via ctx.waitUntil`);
+        releasePutGate();
+        await Promise.all(waitTasks);
+        assert.equal(
+          putCompletedCount,
+          putsBeforeVisit + 1,
+          `Visit ${visit} deferred waitUntil must persist seen_impressions once released`
+        );
+        clockMs += 15 * 60_000;
+      }
+
+      assert.equal(topPickFirstUrls[0], dominantUrl, "Visit 1 must surface dominant #1");
+      for (let i = 1; i < topPickFirstUrls.length; i += 1) {
+        assert.notEqual(
+          topPickFirstUrls[i],
+          dominantUrl,
+          `Visit ${i + 1} must rotate dominant #1 out of Top Picks position 0`
+        );
+      }
+      assert.ok(
+        surfacedBeyondIndex96 > 0,
+        `Expected unseen items from beyond index 96 to surface across 5 visits (saw ${surfacedBeyondIndex96})`
+      );
+      assert.ok(
+        allSurfacedUrls.size >= 120,
+        `Expected broad catalog exploration across 5 visits, got ${allSurfacedUrls.size} distinct items`
+      );
+      const savedProfile = JSON.parse(bucket.store.get("discover/signals/reader_rot_200.json"));
+      assert.ok(savedProfile.seen_impressions && savedProfile.seen_impressions[dominantUrl]?.count >= 1);
+      assert.ok(Object.keys(savedProfile.seen_impressions).length <= 400);
+    } finally {
+      Date.now = realNow;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("immediately demotes an article behind fresh unread items after signal: open or signal: save", async () => {
+    resetDiscoverCacheForTests();
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const realNow = Date.now;
+    Date.now = () => nowMs;
+
+    const snapshot = buildRotationCatalog(40, nowMs);
+    const dominant = snapshot.items[0];
+
+    try {
+      for (const signalType of ["open", "save"]) {
+        const bucket = makeMemoryR2Bucket();
+        await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+        const userSub = `reader_sig_${signalType}`;
+
+        setClerkJwtVerifierForTests(async (token) =>
+          token === `token-${signalType}` ? { ok: true, sub: userSub } : { ok: false, reason: "invalid" }
+        );
+        setContainerFetchForTests(async () =>
+          Response.json(
+            { sections: [], personalization_state: "personalized" },
+            {
+              headers: {
+                "X-ReaderPod-Discover-Policy": "completed-v3",
+                "X-ReaderPod-Discover-Completed-V3": "-",
+              },
+            }
+          )
+        );
+
+        const sigResp = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/signals", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer token-${signalType}`,
+            },
+            body: JSON.stringify({
+              item_url: dominant.canonical_url,
+              signal: signalType,
+              topics: dominant.topics,
+              source_domain: dominant.source_domain,
+              timestamp: new Date(nowMs).toISOString(),
+            }),
+          }),
+          { CONTENT_BUCKET: bucket },
+          { waitUntil() {} }
+        );
+        assert.equal(sigResp.status, 202);
+
+        const storedProfile = JSON.parse(bucket.store.get(`discover/signals/${userSub}.json`));
+        if (signalType === "open") {
+          assert.ok(storedProfile.opened_urls?.[dominant.canonical_url], "open signal must record opened_urls");
+        } else {
+          assert.ok(storedProfile.saved_urls.includes(dominant.canonical_url), "save signal must record saved_urls");
+        }
+
+        const feedResp = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+            headers: { Authorization: `Bearer token-${signalType}` },
+          }),
+          { CONTENT_BUCKET: bucket },
+          { waitUntil() {} }
+        );
+        assert.equal(feedResp.status, 200);
+        const body = await feedResp.json();
+        const topPicks = body.sections.find((s) => s.slug === "top_picks").cards;
+        const forYou = body.sections.find((s) => s.slug === "for_you").cards;
+        assert.notEqual(
+          topPicks[0].canonical_url,
+          dominant.canonical_url,
+          `signal=${signalType} must immediately demote dominant article out of Top Picks #1`
+        );
+        assert.equal(
+          topPicks.some((c) => c.canonical_url === dominant.canonical_url),
+          false,
+          `signal=${signalType} must sink dominant article behind fresh unread Top Picks`
+        );
+        assert.notEqual(
+          forYou[0].canonical_url,
+          dominant.canonical_url,
+          `signal=${signalType} must demote dominant article behind unread items in For You`
+        );
+      }
+    } finally {
+      Date.now = realNow;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("never produces an empty feed on a tiny 6-article catalog across 10 consecutive visits", async () => {
+    resetDiscoverCacheForTests();
+    const baseNow = Date.parse("2026-12-20T12:00:00.000Z");
+    const realNow = Date.now;
+    let clockMs = baseNow;
+    Date.now = () => clockMs;
+
+    const snapshot = buildRotationCatalog(6, baseNow);
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    try {
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-tiny-pool" ? { ok: true, sub: "reader_tiny_6" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async () =>
+        Response.json(
+          { sections: [], personalization_state: "personalized" },
+          {
+            headers: {
+              "X-ReaderPod-Discover-Policy": "completed-v3",
+              "X-ReaderPod-Discover-Completed-V3": "-",
+            },
+          }
+        )
+      );
+
+      for (let visit = 1; visit <= 10; visit += 1) {
+        const waitTasks = [];
+        const resp = await worker.fetch(
+          new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+            headers: { Authorization: "Bearer clerk-tiny-pool" },
+          }),
+          { CONTENT_BUCKET: bucket },
+          {
+            waitUntil(p) {
+              waitTasks.push(p);
+            },
+          }
+        );
+        assert.equal(resp.status, 200);
+        const body = await resp.json();
+        const visibleCards = body.sections.flatMap((s) => s.cards);
+        assert.equal(
+          visibleCards.length,
+          6,
+          `Visit ${visit} on 6-article catalog must stay non-empty and retain all 6 cards`
+        );
+        await Promise.all(waitTasks);
+        clockMs += 10 * 60_000;
+      }
+
+      const profile = JSON.parse(bucket.store.get("discover/signals/reader_tiny_6.json"));
+      assert.equal(profile.seen_impressions[snapshot.items[0].canonical_url].count, 10);
+    } finally {
+      Date.now = realNow;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("strictly isolates guest, personalization_disabled (including pre-existing R2 fatigue), Home Scan, and imp5 viewport from applying or writing impression fatigue", async () => {
+    resetDiscoverCacheForTests();
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const realNow = Date.now;
+    Date.now = () => nowMs;
+
+    const snapshot = buildRotationCatalog(140, nowMs);
+    const dominantUrl = snapshot.items[0].canonical_url;
+
+    try {
+      // 1. Guest (!userId): zero writes to discover/signals/* and identical #1 across repeated calls.
+      const guestBucket = makeMemoryR2Bucket();
+      await guestBucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+      for (let i = 0; i < 3; i += 1) {
+        const tasks = [];
+        const resp = await handleDiscoverFeed(
+          new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8"),
+          { CONTENT_BUCKET: guestBucket },
+          { waitUntil(p) { tasks.push(p); } }
+        );
+        assert.equal(resp.status, 200);
+        const body = await resp.json();
+        assert.equal(body.sections.find((s) => s.slug === "top_picks").cards[0].canonical_url, dominantUrl);
+        await Promise.all(tasks);
+      }
+      assert.equal(
+        [...guestBucket.store.keys()].some((k) => k.startsWith("discover/signals/")),
+        false,
+        "Guest requests must never write discover/signals/*"
+      );
+
+      // 2. personalization_disabled: never writes when empty AND ignores legacy R2 fatigue even on >96-item catalog.
+      const optOutBucket = makeMemoryR2Bucket();
+      await optOutBucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+      setClerkJwtVerifierForTests(async (token) =>
+        token === "clerk-iso-user" ? { ok: true, sub: "reader_iso" } : { ok: false, reason: "invalid" }
+      );
+      setContainerFetchForTests(async () =>
+        Response.json(
+          { sections: [], personalization_state: "personalization_disabled" },
+          {
+            headers: {
+              "X-ReaderPod-Discover-Policy": "completed-v3",
+              "X-ReaderPod-Discover-Completed-V3": "-",
+            },
+          }
+        )
+      );
+      const optOutTasks1 = [];
+      const optOutResp1 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+          headers: { Authorization: "Bearer clerk-iso-user" },
+        }),
+        { CONTENT_BUCKET: optOutBucket },
+        { waitUntil(p) { optOutTasks1.push(p); } }
+      );
+      assert.equal(optOutResp1.status, 200);
+      await Promise.all(optOutTasks1);
+      assert.equal(
+        optOutBucket.store.has("discover/signals/reader_iso.json"),
+        false,
+        "personalization_disabled must never create/write seen_impressions"
+      );
+
+      // Pre-populate heavy legacy R2 fatigue for reader_iso — personalization_disabled must STILL serve dominant #1 unmodified.
+      const preExistingFatigue = {
+        user_id: "reader_iso",
+        updated_at: nowIso,
+        saved_urls: [dominantUrl],
+        dismissed_urls: [],
+        topic_weights: {},
+        source_weights: {},
+        recent_signals: [],
+        opened_urls: { [dominantUrl]: nowIso },
+        seen_impressions: { [dominantUrl]: { count: 5, last_seen_at: nowIso } },
+      };
+      const preExistingRaw = JSON.stringify(preExistingFatigue);
+      await optOutBucket.put("discover/signals/reader_iso.json", preExistingRaw);
+      const optOutTasks2 = [];
+      const optOutResp2 = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+          headers: { Authorization: "Bearer clerk-iso-user" },
+        }),
+        { CONTENT_BUCKET: optOutBucket },
+        { waitUntil(p) { optOutTasks2.push(p); } }
+      );
+      assert.equal(optOutResp2.status, 200);
+      const optOutBody2 = await optOutResp2.json();
+      assert.equal(optOutBody2.personalization_state, "personalization_disabled");
+      assert.equal(
+        optOutBody2.sections.find((s) => s.slug === "top_picks").cards[0].canonical_url,
+        dominantUrl,
+        "personalization_disabled must ignore pre-existing seen/opened/saved fatigue even on >96-item catalog"
+      );
+      await Promise.all(optOutTasks2);
+      assert.equal(
+        optOutBucket.store.get("discover/signals/reader_iso.json"),
+        preExistingRaw,
+        "personalization_disabled must not mutate R2 signal profile"
+      );
+
+      // 3. Home Scan (X-ReaderPod-Discover-Scan) must never apply or write seen_impressions.
+      setContainerFetchForTests(async () =>
+        Response.json(
+          { sections: [], personalization_state: "personalized" },
+          {
+            headers: {
+              "X-ReaderPod-Discover-Policy": "completed-v3",
+              "X-ReaderPod-Discover-Completed-V3": "-",
+            },
+          }
+        )
+      );
+      const scanTasks = [];
+      const scanResp = await worker.fetch(
+        new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8", {
+          headers: {
+            Authorization: "Bearer clerk-iso-user",
+            "X-ReaderPod-Discover-Scan": "start",
+          },
+        }),
+        { CONTENT_BUCKET: optOutBucket },
+        { waitUntil(p) { scanTasks.push(p); } }
+      );
+      assert.equal(scanResp.status, 200);
+      const scanBody = await scanResp.json();
+      assert.equal(
+        scanBody.sections.find((s) => s.slug === "top_picks").cards[0].canonical_url,
+        dominantUrl,
+        "X-ReaderPod-Discover-Scan must not apply impression fatigue"
+      );
+      await Promise.all(scanTasks);
+      assert.equal(
+        optOutBucket.store.get("discover/signals/reader_iso.json"),
+        preExistingRaw,
+        "X-ReaderPod-Discover-Scan must not write seen_impressions"
+      );
+
+      // 4. Explicit imp5 viewport mode (X-ReaderPod-Discover-Viewport) must never apply or write seen_impressions.
+      const impTasks = [];
+      const impResp = await handleDiscoverFeed(
+        new Request("https://api.readerpod.app/v1/discover/feed?user_id=reader_iso&limit_per_section=8", {
+          headers: {
+            Authorization: "Bearer clerk-iso-user",
+            "X-ReaderPod-Discover-Scan": "start",
+            "X-ReaderPod-Discover-Viewport": "start",
+          },
+        }),
+        { CONTENT_BUCKET: optOutBucket, WORKER_SHARED_SECRET: "synthetic-imp5-secret" },
+        { waitUntil(p) { impTasks.push(p); } },
+        async () =>
+          Response.json(
+            { sections: [], personalization_state: "personalized" },
+            {
+              headers: {
+                "X-ReaderPod-Discover-Policy": "completed-v3",
+                "X-ReaderPod-Discover-Completed-V3": "-",
+              },
+            }
+          ),
+        undefined,
+        true,
+        {
+          async acknowledgeAndIntersect() {
+            return { state: "current", seen: [] };
+          },
+        }
+      );
+      assert.equal(impResp.status, 200);
+      const impBody = await impResp.json();
+      assert.ok(impBody.home_viewport?.ticket?.startsWith("imp5."));
+      assert.equal(
+        impBody.sections.find((s) => s.slug === "top_picks").cards[0].canonical_url,
+        dominantUrl,
+        "imp5 viewport mode must not apply seen_impressions fatigue"
+      );
+      await Promise.all(impTasks);
+      assert.equal(
+        optOutBucket.store.get("discover/signals/reader_iso.json"),
+        preExistingRaw,
+        "imp5 viewport mode must not write seen_impressions"
+      );
+    } finally {
+      Date.now = realNow;
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetDiscoverCacheForTests();
+    }
+  });
+
+  it("lets fresh today timely_discussion essays compete with 4-day-old evergreen_deep essays in Top 25 and expands pull-to-refresh exploration to idx < 96", async () => {
+    resetDiscoverCacheForTests();
+    const nowMs = Date.parse("2026-12-20T12:00:00.000Z");
+    const nowIso = new Date(nowMs).toISOString();
+    const mixed = [];
+    for (let i = 0; i < 25; i += 1) {
+      const evergreenPub = new Date(nowMs - (4 + (i % 10)) * 24 * 3_600_000).toISOString();
+      const freshPub = new Date(nowMs - (i % 12) * 3_600_000).toISOString();
+      mixed.push({
+        id: `evergreen-${i}`,
+        canonical_url: `https://evergreen-${i}.example.org/essay`,
+        title: `Timeless Reflection ${i}`,
+        summary: "Enduring philosophical analysis.",
+        author_name: `Classic Writer ${i}`,
+        author_slug: `classic-${i}`,
+        source_slug: `evergreen-${i}`,
+        source_name: `Evergreen ${i}`,
+        source_domain: `evergreen-${i}.example.org`,
+        cover_image_url: `https://cdn.example.org/ev-${i}.jpg`,
+        detected_language: "en",
+        topics: ["philosophy"],
+        reading_time_minutes: 16,
+        word_count: 3600,
+        published_at: evergreenPub,
+        discovered_at: nowIso,
+        quality_weight: 0.87,
+        jev_assessed: true,
+        jev_assessed_at: nowIso,
+        jev_intel_version: "article_intel_v3",
+        jev_content_format: "standalone_essay_or_report",
+        jev_standalone_prob: 0.94,
+        jev_composite_score: 0.86,
+        jev_triage_action: "pass",
+        jev_timeliness_type: "evergreen_deep",
+      });
+      mixed.push({
+        id: `fresh-today-${i}`,
+        canonical_url: `https://today-${i}.example.org/report`,
+        title: `Fresh Today Investigation ${i}`,
+        summary: "Deep reporting published today.",
+        author_name: `Reporter ${i}`,
+        author_slug: `reporter-${i}`,
+        source_slug: `today-${i}`,
+        source_name: `Today ${i}`,
+        source_domain: `today-${i}.example.org`,
+        cover_image_url: `https://cdn.example.org/td-${i}.jpg`,
+        detected_language: "en",
+        topics: ["science"],
+        reading_time_minutes: 9,
+        word_count: 2000,
+        published_at: freshPub,
+        discovered_at: nowIso,
+        quality_weight: 0.86,
+        jev_assessed: true,
+        jev_assessed_at: nowIso,
+        jev_intel_version: "article_intel_v3",
+        jev_content_format: "standalone_essay_or_report",
+        jev_standalone_prob: 0.94,
+        jev_composite_score: 0.85,
+        jev_triage_action: "pass",
+        jev_timeliness_type: "timely_discussion",
+      });
+    }
+
+    const topPicks = buildSectionItems("top_picks", mixed, {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    const top25 = topPicks.slice(0, 25);
+    const freshInTop25 = top25.filter((row) => row.item.jev_timeliness_type === "timely_discussion").length;
+    assert.ok(
+      freshInTop25 >= 15,
+      `Fresh today timely_discussion essays must compete in Top 25 (got ${freshInTop25}/25, not 0/25)`
+    );
+
+    // Timeless classics (>= 10 min) continue to thrive in deep_reads.
+    const deepReads = buildSectionItems("deep_reads", mixed, {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+    });
+    assert.equal(deepReads.length, 25);
+    assert.ok(deepReads.every((row) => row.item.jev_timeliness_type === "evergreen_deep"));
+
+    // Pull-to-refresh exploration reaches items ranked in indices 32..95 (beyond the old 32-article bubble).
+    const snapshot = buildRotationCatalog(120, nowMs, { dominantFirst: false });
+    const baseRanked = buildSectionItems("top_picks", snapshot.items, {
+      nowMs,
+      preferredTopics: new Set(),
+      profile: null,
+      preFiltered: true,
+    });
+    const rankIndex = new Map(baseRanked.map((row, idx) => [row.item.canonical_url, idx]));
+    const bucket = makeMemoryR2Bucket();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    let surfacedFrom32To95 = 0;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const resp = await handleDiscoverFeed(
+        new Request("https://api.readerpod.app/v1/discover/feed?refresh=1&limit_per_section=8"),
+        { CONTENT_BUCKET: bucket }
+      );
+      assert.equal(resp.status, 200);
+      const body = await resp.json();
+      const topCards = body.sections.find((s) => s.slug === "top_picks").cards;
+      for (const card of topCards) {
+        const idx = rankIndex.get(card.canonical_url) ?? -1;
+        if (idx >= 32 && idx < 96) surfacedFrom32To95 += 1;
+      }
+    }
+    assert.ok(
+      surfacedFrom32To95 > 0,
+      `Pull-to-refresh exploration must surface items from indices 32..95 (got ${surfacedFrom32To95})`
+    );
+
+    // Exact penalty bounds & TTL pruning on recordServedImpressionsToProfile and computeExposureFatiguePenalty.
+    const staleIso = new Date(nowMs - 15 * 24 * 3_600_000).toISOString();
+    const seedProfile = {
+      user_id: "u-bound",
+      updated_at: staleIso,
+      saved_urls: ["https://example.org/saved"],
+      dismissed_urls: [],
+      topic_weights: {},
+      source_weights: {},
+      recent_signals: [],
+      opened_urls: {
+        "https://example.org/opened-now": nowIso,
+        "https://example.org/opened-half": new Date(nowMs - 7 * 24 * 3_600_000).toISOString(),
+        "https://example.org/opened-expired": new Date(nowMs - 15 * 24 * 3_600_000).toISOString(),
+      },
+      seen_impressions: {
+        "https://example.org/stale-seen": { count: 4, last_seen_at: staleIso },
+        "https://example.org/seen-1": { count: 1, last_seen_at: nowIso },
+        "https://example.org/seen-2": { count: 2, last_seen_at: nowIso },
+        "https://example.org/seen-3": { count: 3, last_seen_at: nowIso },
+      },
+    };
+    const lookup = buildExposureFatigueLookup(seedProfile, nowMs);
+    assert.ok(lookup);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/saved", nowMs, lookup), 0.55);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/opened-now", nowMs, lookup), 0.45);
+    assert.ok(Math.abs(computeExposureFatiguePenalty("https://example.org/opened-half", nowMs, lookup) - 0.225) < 1e-6);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/opened-expired", nowMs, lookup), 0);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-1", nowMs, lookup), 0.26);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-2", nowMs, lookup), 0.44);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-3", nowMs, lookup), 0.58);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/stale-seen", nowMs, lookup), 0);
+
+    const pruned = recordServedImpressionsToProfile(
+      seedProfile,
+      "u-bound",
+      ["https://example.org/seen-1?utm_source=test", "https://example.org/seen-1/"],
+      nowIso
+    );
+    assert.equal(pruned.seen_impressions["https://example.org/stale-seen"], undefined, "Entries >14d must be pruned");
+    assert.equal(pruned.seen_impressions["https://example.org/seen-1"].count, 2, "Aliases in one serve must increment once");
   });
 });
