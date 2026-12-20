@@ -1151,7 +1151,7 @@ extension ArticleReaderView {
         if let nextItem = nextQueueArticle {
             if store.selectedArticleID == liveItem.id { store.selectedArticleID = nextItem.id } else { pushedReaderArticle = nextItem }
         } else if let firstSimilar = similarCandidates.first {
-            pushedReaderArticle = store.makePreviewItem(from: firstSimilar)
+            pushedReaderArticle = store.openDiscoverCardPreview(firstSimilar, section: "related")
         } else {
             activeSheet = .similar
         }
