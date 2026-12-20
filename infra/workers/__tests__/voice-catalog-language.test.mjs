@@ -486,3 +486,31 @@ test("Worker and Django official partner voice catalogs, Cantonese exclusions, a
     assert(pySrc.includes(`"${retiredId}"`), `Django missing retired voice guard ${retiredId}`);
   }
 });
+
+test("reordering or damaging neighboring voice entries cannot change the available Mandarin voices", async t => {
+  let input;
+  t.mock.method(globalThis, "fetch", async () => Response.json(input));
+  const read = async rows => {
+    input = rows;
+    const response = await handleListDynamicVoices(new Request("https://fixture.example/catalog?lang=zh-Hans"));
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    const voices = body.voices.filter(v => v.provider === "edge_tts");
+    assert.equal(body.edge_catalog, "complete");
+    assert.equal(body.voices.filter(v => v.is_default).length, 1);
+    assert.equal(body.default_voice_id, "edge_zh_cn_xiaoxiaoneural");
+    return voices.map(v => v.provider_voice_id).sort();
+  };
+  const expected = await read(records);
+  assert.ok(expected.includes("zh-CN-XiaoxiaoNeural"));
+  assert.ok(expected.includes("zh-TW-HsiaoChenNeural"));
+  assert.ok(expectedCantoneseIDs.every(id => !expected.includes(id)));
+  for (let start = 0; start < records.length; start++) {
+    const rotated = [...records.slice(start), ...records.slice(0, start)];
+    for (const bad of [null, { Locale: "en-US" }, { Locale: "zh-CN", ShortName: " " },
+      { Locale: "zh-CN", ShortName: 7 }]) {
+      rotated.splice(start, 0, bad);
+      assert.deepEqual(await read(rotated), expected);
+    }
+  }
+});
