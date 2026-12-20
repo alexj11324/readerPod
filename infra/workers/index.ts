@@ -1282,10 +1282,90 @@ function canUseLegacyTranslationV1Cache(env: Pick<Env, "AI_GATEWAY_MODEL">): boo
   return translationModelId(env) === normalizeAIGatewayModelId();
 }
 
+function stripFencedCodeBlocksForQualityCheck(text: string): string {
+  if (!text.includes("```") && !text.includes("~~~")) return text;
+  const lines = text.split("\n");
+  const out: string[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const openMatch = lines[i].match(/^[ \t]*(`{3,}|~{3,})/);
+    if (openMatch) {
+      const fenceChar = openMatch[1][0];
+      const fenceLen = openMatch[1].length;
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const trimmed = lines[j].trim();
+        if (trimmed.length >= fenceLen && [...trimmed].every((ch) => ch === fenceChar)) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx !== -1) {
+        out.push(" ");
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+    out.push(lines[i]);
+    i += 1;
+  }
+  return out.join("\n");
+}
+
+function stripInlineCodeSpansForQualityCheck(text: string): string {
+  if (!text.includes("`")) return text;
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "\\" && text[i + 1] === "`") {
+      out += text.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    if (text[i] === "`") {
+      let openEnd = i;
+      while (openEnd < text.length && text[openEnd] === "`") {
+        openEnd += 1;
+      }
+      const openLen = openEnd - i;
+      let j = openEnd;
+      let closeEnd = -1;
+      while (j < text.length && text[j] !== "\n") {
+        if (text[j] === "`") {
+          let runEnd = j;
+          while (runEnd < text.length && text[runEnd] === "`") {
+            runEnd += 1;
+          }
+          if (runEnd - j === openLen && j > openEnd) {
+            closeEnd = runEnd;
+            break;
+          }
+          j = runEnd;
+          continue;
+        }
+        j += 1;
+      }
+      if (closeEnd !== -1) {
+        out += " ";
+        i = closeEnd;
+        continue;
+      }
+      out += text.slice(i, openEnd);
+      i = openEnd;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
 function stripNonProseForQualityCheck(text: string): string {
-  // Remove inline code spans so code identifiers do not distort target-script checks.
-  const withoutCode = text.replace(/`+[^`\n]+`+/g, " ");
-  // Unwrap Markdown links `[label](url)` -> `label` (handling balanced parentheses in URLs).
+  // Remove fenced code blocks and inline code spans so code delimiters/identifiers do not distort checks.
+  const withoutCode = stripInlineCodeSpansForQualityCheck(
+    stripFencedCodeBlocksForQualityCheck(text)
+  );
+  // Unwrap Markdown links `[label](url)` -> `[label]` (handling balanced parentheses in URLs).
   let unwrapped = "";
   let i = 0;
   while (i < withoutCode.length) {
@@ -1302,6 +1382,7 @@ function stripNonProseForQualityCheck(text: string): string {
         j += 1;
       }
       if (depth === 0) {
+        unwrapped += "]";
         i = j;
         continue;
       }
@@ -1309,13 +1390,122 @@ function stripNonProseForQualityCheck(text: string): string {
     unwrapped += withoutCode[i];
     i += 1;
   }
-  return unwrapped
-    .replace(/\[([^\]]+)\]/g, "$1")
-    .replace(/(?:https?:\/\/|mailto:)[^\s)>\]]+/gi, " ")
+  // Iteratively unwrap innermost balanced `[...]` spans (including nested brackets in link labels)
+  // while leaving genuinely dangling `[` intact for truncation detection.
+  let withoutBracketWrappers = unwrapped;
+  for (let pass = 0; pass < 4; pass += 1) {
+    const next = withoutBracketWrappers.replace(/\[([^\[\]\n]*)\]/g, "$1");
+    if (next === withoutBracketWrappers) break;
+    withoutBracketWrappers = next;
+  }
+  return withoutBracketWrappers
+    // Stop bare-URL matching before CJK/fullwidth punctuation & closing quotes so `（https://...）` keeps `）`.
+    .replace(/(?:https?:\/\/|mailto:)[^\s)>\]\u3000-\u303f\uff00-\uffef“”‘’]+/gi, " ")
     .replace(/^\s*\|[\s:|-]+\|\s*$/gm, " ")
     .replace(/\|/g, " ")
     .replace(/\s+/g, " ")
     .trim();
+}
+
+const TRAILING_DANGLING_OPENERS = new Set(["《", "【", "「", "『", "（", "“", "["]);
+
+const STRICT_CJK_BRACKET_PAIRS: ReadonlyArray<readonly [string, string]> = [
+  ["《", "》"],
+  ["【", "】"],
+  ["「", "」"],
+  ["『", "』"],
+];
+
+function countSingleChar(text: string, target: string): number {
+  let count = 0;
+  for (const ch of text) {
+    if (ch === target) count += 1;
+  }
+  return count;
+}
+
+function isBracketPairBalanced(text: string, open: string, close: string): boolean {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      depth -= 1;
+      if (depth < 0) return false;
+    }
+  }
+  return depth === 0;
+}
+
+function hasUnclosedOpenDelimiter(text: string, open: string, close: string): boolean {
+  let depth = 0;
+  for (const ch of text) {
+    if (ch === open) {
+      depth += 1;
+    } else if (ch === close) {
+      if (depth > 0) depth -= 1;
+    }
+  }
+  return depth > 0;
+}
+
+function hasUnclosedLeadingQuote(text: string): boolean {
+  if (!text) return false;
+  if (text.startsWith("“")) {
+    return countSingleChar(text, "“") > countSingleChar(text, "”");
+  }
+  if (text.startsWith('"')) {
+    return countSingleChar(text, '"') % 2 === 1;
+  }
+  if (text.startsWith("‘")) {
+    const withoutContractions = text.replace(/[A-Za-z]’[A-Za-z]/g, "");
+    return countSingleChar(withoutContractions, "‘") > countSingleChar(withoutContractions, "’");
+  }
+  return false;
+}
+
+function hasValidTranslationDelimiters(srcProse: string, dstProse: string): boolean {
+  if (!dstProse) return true;
+
+  // 1. Reject dangling opening delimiters at the end of translated prose unless source ends the same way
+  const dstLast = dstProse[dstProse.length - 1];
+  const srcLast = srcProse.length > 0 ? srcProse[srcProse.length - 1] : "";
+  if (TRAILING_DANGLING_OPENERS.has(dstLast) && srcLast !== dstLast) {
+    // In German/Czech/Slovak typography `„...“`, U+201C (`“`) is the closing quote paired with `„`.
+    if (!(dstLast === "“" && dstProse.includes("„"))) {
+      return false;
+    }
+  }
+
+  // 2. Reject unbalanced strict CJK bracket pairs (`《》`, `【】`, `「」`, `『』`) when source is balanced
+  const srcHasMultiParaQuote = hasUnclosedLeadingQuote(srcProse);
+  for (const [open, close] of STRICT_CJK_BRACKET_PAIRS) {
+    if (!isBracketPairBalanced(srcProse, open, close)) continue;
+    if (!isBracketPairBalanced(dstProse, open, close)) {
+      // Allow legitimate multi-paragraph quoted speech translated into a single leading `「` (ja / zh-Hant)
+      if (
+        open === "「" &&
+        srcHasMultiParaQuote &&
+        dstProse.startsWith("「") &&
+        countSingleChar(dstProse, "「") === 1 &&
+        countSingleChar(dstProse, "」") === 0
+      ) {
+        continue;
+      }
+      return false;
+    }
+  }
+
+  // 3. Reject unclosed full-width parenthesis `（` without matching `）` when source parens are not unclosed
+  //    (ignores extra `）` from numbered list markers like `1）` / `一）`)
+  const srcHasUnclosedParen =
+    hasUnclosedOpenDelimiter(srcProse, "（", "）") ||
+    hasUnclosedOpenDelimiter(srcProse, "(", ")");
+  if (!srcHasUnclosedParen && hasUnclosedOpenDelimiter(dstProse, "（", "）")) {
+    return false;
+  }
+
+  return true;
 }
 
 export function isTranslationQualityValid(
@@ -1353,6 +1543,11 @@ export function isTranslationQualityValid(
     } else {
       if (ratio < 0.25 || ratio > 2.5) return false;
     }
+  }
+
+  // 3. Truncation & CJK bracket-integrity check (reject mid-word/unclosed delimiter truncation)
+  if (!hasValidTranslationDelimiters(srcProse, dstProse)) {
+    return false;
   }
 
   return true;

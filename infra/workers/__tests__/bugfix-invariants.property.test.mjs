@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import worker, {
+  computeTranslationCacheKeys,
   handleCachedTtsSynthesize,
+  handleLiveBlockTranslation,
+  isTranslationQualityValid,
   isValidAudioBytes,
   resetFishNativeConcurrencyForTests,
+  resetInFlightTranslationsForTests,
   setClerkJwtVerifierForTests,
   setContainerFetchForTests,
 } from "../index.ts";
@@ -3164,5 +3168,288 @@ describe("Property Suite 7: Discover Impression Fatigue, Full-Pool Rotation & Fr
         }
       },
     });
+  });
+});
+
+// ============================================================================
+// Suite 8: Edge Translation Truncation & Delimiter-Integrity Guard
+// ============================================================================
+
+describe("Property Suite 8: Edge Translation Truncation & Delimiter-Integrity Guard", () => {
+  const EN_CLAUSES = [
+    "Throughout the campaign, policy analysts debated whether regional turnout models could capture independent voters.",
+    "Independent reviewers examined the primary schedule and noted structural disadvantages for smaller teams.",
+    "Economists compared long-run productivity trends across maritime trade routes and coastal ports.",
+    "Systems engineers audited cache eviction latency under bursty concurrent reader workloads.",
+    "Editors emphasized clear typography, faithful citation links, and zero silent truncation.",
+  ];
+  const ZH_CLAUSES = [
+    "在整个竞选过程中，政策分析人士持续讨论地区投票率模型能否准确反映独立选民的动向。",
+    "独立评审人员研究了初选日程安排，并指出该规则对小型团队存在明显的结构性劣势。",
+    "经济学家对比了远洋贸易航线与沿海港口在长期维度上的生产率演进趋势。",
+    "系统工程师在突发并发阅读负载下全面审计了缓存驱逐延迟与重试边界。",
+    "编辑团队始终强调清晰的排版层次、可靠的引用链接以及绝不静默截断。",
+  ];
+  const STRICT_PAIRS = [
+    ["《", "》"],
+    ["【", "】"],
+    ["「", "」"],
+    ["『", "』"],
+  ];
+  const DANGLING_OPENERS = ["《", "【", "「", "『", "（", "“", "["];
+  const CJK_TITLES = ["政客", "经济学人", "大西洋月刊", "红楼梦", "系统设计指南", "现代编译原理"];
+  const CODE_SNIPPETS = ["`arr[0]`", "`arr[`", "`《raw`", "`（open`", "``a ` [ b``", "`fn(x`"];
+  const MATH_INTERVALS = ["[0, 1)", "(0, 1]", "[-1, 1)", "(0, +∞)"];
+
+  it("Prop 8.1: valid balanced CJK translations with code/URLs/intervals/numbered lists/multi-paragraph quotes NEVER false-positive (200 trials)", async () => {
+    await runProperty({
+      name: "isTranslationQualityValid zero-false-positive valid translations",
+      seedOffset: 0x801,
+      trials: 200,
+      generate(rng) {
+        const clauseCount = rng.int(1, 3);
+        const isMultiParaQuote = rng.bool(0.25);
+        const includeStrictPair = rng.bool(0.75);
+        const includeParen = rng.bool(0.6);
+        const includeCode = rng.bool(0.55);
+        const includeInterval = rng.bool(0.4);
+        const includeNumbered = rng.bool(0.45);
+        const includeBareUrlInParen = rng.bool(0.45);
+        const includeMarkdownLink = rng.bool(0.45);
+
+        const enParts = [];
+        const zhParts = [];
+        if (includeNumbered) {
+          const idx = rng.int(1, 9);
+          const zhMarker = rng.bool(0.5) ? `${idx}）` : `${idx}) `;
+          enParts.push(`${idx})`);
+          zhParts.push(zhMarker);
+        }
+        for (let i = 0; i < clauseCount; i += 1) {
+          const pickIdx = rng.int(0, EN_CLAUSES.length - 1);
+          enParts.push(EN_CLAUSES[pickIdx]);
+          zhParts.push(ZH_CLAUSES[pickIdx]);
+        }
+        if (includeStrictPair) {
+          const [open, close] = rng.pick(STRICT_PAIRS);
+          const title = rng.pick(CJK_TITLES);
+          enParts.push("Politico highlighted this finding in its report.");
+          zhParts.push(`参考${open}${title}${close}的相关报道。`);
+        }
+        if (includeParen) {
+          enParts.push("See the full methodology (appendix B) for details.");
+          zhParts.push("详见完整方法说明（附录 B）。");
+        }
+        if (includeCode) {
+          const code = rng.pick(CODE_SNIPPETS);
+          enParts.push(`Inspect ${code} before merging.`);
+          zhParts.push(`合入前请检查 ${code} 表达式。`);
+        }
+        if (includeInterval) {
+          const interval = rng.pick(MATH_INTERVALS);
+          enParts.push(`Values fall in ${interval}.`);
+          zhParts.push(`数值落在区间 ${interval} 内。`);
+        }
+        if (includeBareUrlInParen) {
+          const slug = rng.alnum(8);
+          enParts.push(`Reference (https://example.org/docs/${slug}).`);
+          zhParts.push(`参考文档（https://example.org/docs/${slug}）。`);
+        }
+        if (includeMarkdownLink) {
+          const slug = rng.alnum(6);
+          const title = rng.pick(CJK_TITLES);
+          enParts.push(`Read [report](https://example.org/${slug}_(v1)) now.`);
+          zhParts.push(`阅读 [《${title}》](https://example.org/${slug}_(v1)) 原文。`);
+        }
+
+        const src = `${isMultiParaQuote ? "“" : ""}${enParts.join(" ")}`;
+        const dst = `${isMultiParaQuote ? "“" : ""}${zhParts.join("")}`;
+        return { src, dst, isMultiParaQuote };
+      },
+      check({ src, dst }) {
+        assert.equal(
+          isTranslationQualityValid(src, dst, "zh-Hans"),
+          true,
+          `Valid translation was falsely rejected: dst=${dst}`
+        );
+      },
+    });
+  });
+
+  it("Prop 8.2: mid-word CJK truncation, dangling openers, unbalanced strict CJK brackets, and unclosed `（` are ALWAYS rejected (250 trials)", async () => {
+    const corruptionModes = [
+      "mid_bracket_truncation",
+      "dangling_opener",
+      "unclosed_fullwidth_paren",
+      "unclosed_paren_after_list_marker",
+      "stray_closing_cjk_bracket",
+      "reversed_cjk_bracket",
+    ];
+
+    await runProperty({
+      name: "isTranslationQualityValid catches all truncation and delimiter corruptions",
+      seedOffset: 0x802,
+      trials: 250,
+      generate(rng, trial) {
+        const mode = corruptionModes[trial % corruptionModes.length];
+        const idxA = rng.int(0, EN_CLAUSES.length - 1);
+        const idxB = (idxA + 1) % EN_CLAUSES.length;
+        const src = `${EN_CLAUSES[idxA]} ${EN_CLAUSES[idxB]}`;
+        const baseZh = `${ZH_CLAUSES[idxA]}${ZH_CLAUSES[idxB]}`;
+        const [open, close] = rng.pick(STRICT_PAIRS);
+        const title = rng.pick(CJK_TITLES);
+        const cutLen = rng.int(1, Math.max(1, title.length - 1));
+        const trailingWs = rng.pick(["", " ", "  \n"]);
+
+        let corruptedDst = baseZh;
+        if (mode === "mid_bracket_truncation") {
+          corruptedDst = `${baseZh}${open}${title.slice(0, cutLen)}${trailingWs}`;
+        } else if (mode === "dangling_opener") {
+          const opener = rng.pick(DANGLING_OPENERS);
+          corruptedDst = `${baseZh}${opener}${trailingWs}`;
+        } else if (mode === "unclosed_fullwidth_paren") {
+          corruptedDst = `${baseZh}（补充说明：${title.slice(0, cutLen)}${trailingWs}`;
+        } else if (mode === "unclosed_paren_after_list_marker") {
+          corruptedDst = `${rng.int(1, 9)}）${baseZh}（补充说明：${title}${trailingWs}`;
+        } else if (mode === "stray_closing_cjk_bracket") {
+          corruptedDst = `${baseZh}${title}${close}报道称。`;
+        } else {
+          // reversed_cjk_bracket: equal open & close counts, but closer appears before opener
+          corruptedDst = `${baseZh}${close}${title}${open}报道称。`;
+        }
+
+        return { mode, src, corruptedDst };
+      },
+      check({ mode, src, corruptedDst }) {
+        assert.equal(
+          isTranslationQualityValid(src, corruptedDst, "zh-Hans"),
+          false,
+          `Corrupted translation (${mode}) must be rejected: dst=${corruptedDst}`
+        );
+      },
+    });
+  });
+
+  it("Prop 8.3: reflexivity holds on quirky Chinese source and poisoned R2 translations ALWAYS evict, retry, and heal (120 trials)", async () => {
+    const originalFetch = globalThis.fetch;
+    try {
+      await runProperty({
+        name: "translation delimiter reflexivity and R2 poisoned cache self-healing",
+        seedOffset: 0x803,
+        trials: 120,
+        generate(rng, trial) {
+          const [open, close] = rng.pick(STRICT_PAIRS);
+          const title = rng.pick(CJK_TITLES);
+          const opener = rng.pick(DANGLING_OPENERS);
+          const quirkKind = trial % 3;
+          const baseZh = `${ZH_CLAUSES[trial % ZH_CLAUSES.length]}编号${trial}。`;
+          const quirkyZhSource =
+            quirkKind === 0
+              ? `${baseZh}${open}${title.slice(0, 1)}`
+              : quirkKind === 1
+                ? `${baseZh}${opener}`
+                : `${baseZh}（未闭合注释`;
+
+          const src = `${EN_CLAUSES[trial % EN_CLAUSES.length]} Trial reference ${trial}-${rng.alnum(6)}.`;
+          const poisoned =
+            quirkKind === 0
+              ? `${baseZh}${open}${title.slice(0, 1)}`
+              : quirkKind === 1
+                ? `${baseZh}${opener}`
+                : `${baseZh}（详见${title}`;
+          const healed = `${baseZh}${open}${title}${close}完整报道（编号${trial}）。`;
+          return { quirkyZhSource, src, poisoned, healed, trial };
+        },
+        async check({ quirkyZhSource, src, poisoned, healed, trial }) {
+          // 1. Reflexivity invariant for NO_TRANSLATION_NEEDED on quirky Chinese source
+          assert.equal(
+            isTranslationQualityValid(quirkyZhSource, quirkyZhSource, "zh-Hans"),
+            true,
+            `Reflexivity failed for source=${quirkyZhSource}`
+          );
+          assert.equal(isTranslationQualityValid(src, poisoned, "zh-Hans"), false);
+          assert.equal(isTranslationQualityValid(src, healed, "zh-Hans"), true);
+
+          // Exercise full R2 eviction + strict retry healing on every 4th trial (30 full round-trips)
+          if (trial % 4 !== 0) return;
+
+          resetInFlightTranslationsForTests();
+          const bucket = makeTrackedR2();
+          const targetLang = "zh-Hans";
+          const articleTitle = `Property Guard ${trial}`;
+          const keys = await computeTranslationCacheKeys({
+            targetLang,
+            text: src,
+            contentFormat: "plain",
+            articleTitle,
+          });
+          await bucket.put(
+            keys.v2Key,
+            JSON.stringify({ translated_text: poisoned, target_lang: targetLang })
+          );
+
+          let fetchCalls = 0;
+          globalThis.fetch = async () => {
+            fetchCalls += 1;
+            const outText = fetchCalls === 1 ? poisoned : healed;
+            return Response.json({
+              id: `chatcmpl-prop-${trial}-${fetchCalls}`,
+              object: "chat.completion",
+              created: 1766160000,
+              model: "google-vertex-ai/google/gemini-3.8-flash",
+              choices: [
+                {
+                  index: 0,
+                  message: {
+                    role: "assistant",
+                    content: JSON.stringify({
+                      elements: [{ locator_id: `p_${trial}`, translated_text: outText }],
+                    }),
+                  },
+                  finish_reason: "stop",
+                },
+              ],
+              usage: { prompt_tokens: 64, completion_tokens: 48, total_tokens: 112 },
+            });
+          };
+
+          const makeReq = () =>
+            new Request("https://api.readerpod.app/v1/translations/blocks", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                target_lang: targetLang,
+                article_title: articleTitle,
+                blocks: [{ locator_id: `p_${trial}`, text: src }],
+              }),
+            });
+
+          const resp = await handleLiveBlockTranslation(makeReq(), {
+            CF_AIG_TOKEN: "prop-test-token",
+            CONTENT_BUCKET: bucket,
+          });
+          assert.equal(resp.status, 200);
+          assert.equal(resp.headers.get("X-ReaderPod-Cache"), "MISS");
+          const data = await resp.json();
+          assert.ok(bucket.deletes.includes(keys.v2Key), "Poisoned R2 v2Key must be evicted");
+          assert.equal(data.cache_hits, 0);
+          assert.equal(data.retried_count, 1);
+          assert.equal(fetchCalls, 2);
+          assert.equal(data.blocks[0].translated_text, healed);
+
+          // Subsequent read MUST hit the healed R2 cache with 0 LLM calls
+          const hitResp = await handleLiveBlockTranslation(makeReq(), {
+            CF_AIG_TOKEN: "prop-test-token",
+            CONTENT_BUCKET: bucket,
+          });
+          assert.equal(hitResp.status, 200);
+          assert.equal(hitResp.headers.get("X-ReaderPod-Cache"), "HIT");
+          assert.equal(fetchCalls, 2);
+        },
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+      resetInFlightTranslationsForTests();
+    }
   });
 });
