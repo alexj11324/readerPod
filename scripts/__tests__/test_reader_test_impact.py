@@ -112,6 +112,40 @@ class ReaderImpactTests(unittest.TestCase):
             self.assertEqual(core, ["TypesettingTests/sliderChange"])
             self.assertIn(TARGET, errors[0])
 
+    def test_initializer_edits_select_the_constructed_type_instead_of_the_preceding_field(self):
+        source = """struct SavedNote {
+    let updatedAt: Int
+    public init(day: Int) { updatedAt = day }
+}
+
+extension MarkedText {
+    var isEmpty: Bool { count == 0 }
+    init?(from value: String) { self.init(value) }
+}
+"""
+        self.write(VIEW, source)
+        self.write(
+            TESTS,
+            """final class RestoreTests: XCTestCase {
+    func testArticle() {
+        XCTAssertEqual(article.updatedAt, 1)
+        XCTAssertFalse(items.isEmpty)
+    }
+    func testNote() {
+        XCTAssertNotNil(SavedNote(day: 3))
+    }
+    func testMarkedText() {
+        XCTAssertNotNil(MarkedText(from: "河"))
+    }
+}
+""",
+        )
+        self.commit()
+        self.write(VIEW, source.replace("= day }", "= max(0, day) }"))
+        self.assertEqual(inspect("HEAD", root=self.root)[0], ["RestoreTests/testNote"])
+        self.write(VIEW, source.replace("self.init(value)", "self.init(value.lowercased())"))
+        self.assertEqual(inspect("HEAD", root=self.root)[0], ["RestoreTests/testMarkedText"])
+
     def test_verified_replacement_and_changed_limits_need_a_reader_outcome(self):
         self.write(VIEW, VIEW_SOURCE.replace("+ 2", "+ 1"))
         self.write(

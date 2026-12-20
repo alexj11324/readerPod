@@ -19,7 +19,9 @@ BASELINES = APP + "__Snapshots__/"
 SUITE = re.compile(r"^(?:[\w@()]+[ \t]+)*(?:class|struct|extension)\s+(\w+Tests)\b", re.MULTILINE | re.ASCII)
 METHOD = re.compile(r"^(    |)(?:@\w+[^\n]*?\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.ASCII)
 DECL = re.compile(
-    r"^ {0,4}(?:[\w@()]+[ \t]+)*(?:func|let|var|struct|class|enum|protocol|typealias)\s+([A-Za-z_]\w*)\b",
+    r"^(?P<indent> {0,4})(?:[\w@()]+[ \t]+)*"
+    r"(?:(?P<kind>func|let|var|struct|class|enum|actor|protocol|extension|typealias)\s+(?P<name>[A-Za-z_]\w*)\b"
+    r"|init[?!]?(?=\s*[<(]))",
     re.MULTILINE | re.ASCII,
 )
 CHECK = re.compile(r"(?:\bXCT(?:Assert\w*|Unwrap)|#(?:expect|require))\s*\(")
@@ -64,9 +66,16 @@ def declarations(source):
     """Compare complete member regions, including edits inside a computed property."""
     members = collections.defaultdict(list)
     matches = list(DECL.finditer(source))
+    owner = None
     for index, match in enumerate(matches):
-        stop = matches[index + 1].start() if index + 1 < len(matches) else len(source)
-        members[match[1]].append(source[match.start() : stop].strip())
+        if not match["indent"] and match["kind"] in {"struct", "class", "enum", "actor", "extension"}:
+            owner = match["name"]
+        # A call to SavedNote(...) does not spell "init". Attribute changes in
+        # initializers to the type, never to the last field declared above it.
+        symbol = match["name"] or owner
+        if symbol:
+            stop = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+            members[symbol].append(source[match.start() : stop].strip())
     return members
 
 
