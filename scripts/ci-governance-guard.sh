@@ -344,7 +344,39 @@ ruby -ryaml -rjson -e '
       end
     end
 
-    # 12b & 13. Downstream test job must consume shared .xctestproducts via test-without-building and remain sharded
+    # 12b. Dedicated fast-fail App Unit Tests job must consume shared .xctestproducts via test-without-building
+    unit_job = ios_jobs["ios-app-unit-tests"]
+    if unit_job.is_a?(Hash)
+      unit_run = job_run_text.call(unit_job)
+      unit_uses = Array(unit_job["steps"]).map { |s| s.is_a?(Hash) ? s["uses"].to_s : "" }
+      unit_needs = Array(unit_job["needs"]).map(&:to_s)
+
+      if has_full_sim_compile.call(unit_job)
+        errors << "#{ios_ci_path}: job `ios-app-unit-tests` must NOT recompile the app/SPM graph (must reuse shared `.xctestproducts` via `test-without-building`)"
+      end
+      unless unit_run.include?("test-without-building") && unit_run.include?("-testProductsPath")
+        errors << "#{ios_ci_path}: job `ios-app-unit-tests` must execute `xcodebuild test-without-building -testProductsPath ...` against the shared build artifact"
+      end
+      unless unit_uses.any? { |u| u.start_with?("actions/download-artifact@") }
+        errors << "#{ios_ci_path}: job `ios-app-unit-tests` must download the shared `.xctestproducts` artifact via `actions/download-artifact`"
+      end
+      if build_job_id && !unit_needs.include?(build_job_id)
+        errors << "#{ios_ci_path}: job `ios-app-unit-tests` must depend on `#{build_job_id}` to consume its shared build product"
+      end
+      unless unit_run.include?("-only-testing:ReaderPodAppTests")
+        errors << "#{ios_ci_path}: job `ios-app-unit-tests` must run `-only-testing:ReaderPodAppTests`"
+      end
+      if unit_run.include?("ReaderPodUITests")
+        errors << "#{ios_ci_path}: fast-fail job `ios-app-unit-tests` must NOT bundle slow `ReaderPodUITests`"
+      end
+      if unit_run.include?("-retry-tests-on-failure")
+        errors << "#{ios_ci_path}: fast-fail job `ios-app-unit-tests` must NEVER enable `-retry-tests-on-failure`"
+      end
+    else
+      errors << "#{ios_ci_path}: missing required fast-fail `ios-app-unit-tests` job"
+    end
+
+    # 12c & 13. Downstream UI test job must consume shared .xctestproducts via test-without-building and remain sharded
     ui_job = ios_jobs["ios-ui-tests"]
     if ui_job.is_a?(Hash)
       ui_run = job_run_text.call(ui_job)
@@ -362,6 +394,9 @@ ruby -ryaml -rjson -e '
       end
       if build_job_id && !ui_needs.include?(build_job_id)
         errors << "#{ios_ci_path}: job `ios-ui-tests` must depend on `#{build_job_id}` to consume its shared build product"
+      end
+      if ui_run.include?("-only-testing:ReaderPodAppTests")
+        errors << "#{ios_ci_path}: job `ios-ui-tests` must NOT duplicate `-only-testing:ReaderPodAppTests` (owned exclusively by fast-fail `ios-app-unit-tests`)"
       end
 
       # 13. No Monolithic Unsharded UITest Job Rule
@@ -394,6 +429,7 @@ ruby -ryaml -rjson -e '
       "architecture-guard" => 10,
       "swift-package-tests" => 15,
       "ios-app-build" => 25,
+      "ios-app-unit-tests" => 10,
       "ios-ui-tests" => 25,
       "ios-ci-gate" => 5
     }
@@ -429,7 +465,7 @@ ruby -ryaml -rjson -e '
   end
 
   if errors.empty?
-    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, single PR iOS Simulator build + LLVM CAS + #{ios_shards_verified}-shard RuntimeAPI UITests + timeout ceilings + zero PR perf benchmarks, #{scanned_ci_scripts.length} CI/script files scanned for PlanetScale branch-leak guard, 0 violations)."
+    puts "PASS: Enterprise CI & Ruleset Governance Guard verified (#{workflow_files.length} workflows, #{required_contexts.length} required gates, single PR iOS Simulator build + LLVM CAS + fast-fail App Unit Tests + #{ios_shards_verified}-shard RuntimeAPI UITests + timeout ceilings + zero PR perf benchmarks, #{scanned_ci_scripts.length} CI/script files scanned for PlanetScale branch-leak guard, 0 violations)."
   else
     warn "FAIL: Enterprise CI & Ruleset Governance Guard found #{errors.length} violation(s):"
     errors.each { |e| warn "  - #{e}" }
