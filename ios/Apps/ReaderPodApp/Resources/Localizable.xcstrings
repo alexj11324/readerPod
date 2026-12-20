@@ -17042,6 +17042,52 @@
         }
       }
     },
+    "Compare this current article with a highlight I saved earlier from \"%@\":\n\"%@\"\n%@\nWhere do the two ideas agree, contrast, or build on each other?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare this current article with a highlight I saved earlier from \"%@\":\n\"%@\"\n%@\nWhere do the two ideas agree, contrast, or build on each other?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compara este artículo actual con un subrayado que guardé antes de «%@»:\n«%@»\n%@\n¿En qué coinciden, contrastan o se complementan ambas ideas?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare cet article avec un passage que j’ai enregistré plus tôt dans « %@ » :\n« %@ »\n%@\nEn quoi ces deux idées se rejoignent-elles, s’opposent-elles ou se complètent-elles ?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記事を、以前「%@」から保存した次のハイライトと比較してください：\n「%@」\n%@\n2つの考えはどの点で一致し、対立し、または発展していますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 읽고 있는 글과 이전에 \"%@\"에서 저장한 다음 하이라이트를 비교해 주세요:\n\"%@\"\n%@\n두 아이디어가 어디에서 일치하고, 대조되며, 서로 확장되는지 알려주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把当前这篇文章与我之前在《%@》中保存的这条摘录进行对照：\n“%@”\n%@\n这两种观点在哪些地方相互印证、存在分歧或彼此延伸？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請把目前這篇文章與我先前在〈%@〉中保存的這則摘錄進行對照：\n「%@」\n%@\n這兩種觀點在哪些地方相互印證、存在分歧或彼此延伸？"
+          }
+        }
+      }
+    },
     "Compare this current article with a highlight I saved earlier from \"%@\":\n\"%@\"\nWhere do the two ideas agree, contrast, or build on each other?": {
       "localizations": {
         "en": {
@@ -17084,6 +17130,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "請把目前這篇文章與我先前在〈%@〉中保存的這則摘錄進行對照：\n「%@」\n這兩種觀點在哪些地方相互印證、存在分歧或彼此延伸？"
+          }
+        }
+      }
+    },
+    "Compare this current article with a highlight and note I saved earlier from \"%@\":\n\"%@\"\nMy note: %@\n%@\nWhere do the two ideas agree, contrast, or build on each other?": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare this current article with a highlight and note I saved earlier from \"%@\":\n\"%@\"\nMy note: %@\n%@\nWhere do the two ideas agree, contrast, or build on each other?"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compara este artículo actual con un subrayado y una nota que guardé antes de «%@»:\n«%@»\nMi nota: %@\n%@\n¿En qué coinciden, contrastan o se complementan ambas ideas?"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compare cet article avec un passage et une note enregistrés plus tôt dans « %@ » :\n« %@ »\nMa note : %@\n%@\nEn quoi ces deux idées se rejoignent-elles, s’opposent-elles ou se complètent-elles ?"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この記事を、以前「%@」から保存した次のハイライトとメモと比較してください：\n「%@」\n私のメモ：%@\n%@\n2つの考えはどの点で一致し、対立し、または発展していますか？"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 읽고 있는 글과 이전에 \"%@\"에서 저장한 다음 하이라이트 및 메모를 비교해 주세요:\n\"%@\"\n내 메모: %@\n%@\n두 아이디어가 어디에서 일치하고, 대조되며, 서로 확장되는지 알려주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请把当前这篇文章与我之前在《%@》中保存的摘录和笔记进行对照：\n“%@”\n我的笔记：%@\n%@\n这两种观点在哪些地方相互印证、存在分歧或彼此延伸？"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請把目前這篇文章與我先前在〈%@〉中保存的摘錄和筆記進行對照：\n「%@」\n我的筆記：%@\n%@\n這兩種觀點在哪些地方相互印證、存在分歧或彼此延伸？"
           }
         }
       }
@@ -18768,6 +18860,190 @@
           "stringUnit": {
             "state": "translated",
             "value": "連線設定"
+          }
+        }
+      }
+    },
+    "Connection: both are tagged %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection: both are tagged %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexión: ambos comparten el tema %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lien : les deux portent le thème %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連性：どちらにも「%@」のトピックが付いています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 근거: 두 글 모두 %@ 주제로 분류되어 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联依据：两者均带有“%@”主题标签。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯依據：兩者均帶有「%@」主題標籤。"
+          }
+        }
+      }
+    },
+    "Connection: both articles are by %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection: both articles are by %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexión: ambos artículos son de %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lien : les deux articles sont de %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連性：どちらの記事も %@ によるものです。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 근거: 두 글 모두 %@의 글입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联依据：两篇文章均出自 %@。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯依據：兩篇文章均出自 %@。"
+          }
+        }
+      }
+    },
+    "Connection: both discuss %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection: both discuss %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexión: ambos tratan sobre %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lien : les deux abordent %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連性：どちらも「%@」について論じています。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 근거: 두 글 모두 %@에 대해 다루고 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联依据：两者都讨论了“%@”。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯依據：兩者都討論了「%@」。"
+          }
+        }
+      }
+    },
+    "Connection: related ideas around %@.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection: related ideas around %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexión: ideas relacionadas en torno a %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Lien : idées proches autour de %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連性：「%@」をめぐる関連した視点。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 근거: %@와(과) 관련된 생각입니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "关联依据：围绕“%@”的相关观点。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "關聯依據：圍繞「%@」的相關觀點。"
           }
         }
       }
@@ -62913,6 +63189,98 @@
         }
       }
     },
+    "Related passage": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Related passage"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasaje relacionado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passage associé"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連する一節"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "관련 구절"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相关段落"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相關段落"
+          }
+        }
+      }
+    },
+    "Related passage · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Related passage · %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pasaje relacionado · %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Passage associé · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "関連する一節 · %@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "관련 구절 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相关段落 · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "相關段落 · %@"
+          }
+        }
+      }
+    },
     "Release for next": {
       "localizations": {
         "en": {
@@ -65421,6 +65789,52 @@
           "stringUnit": {
             "state": "translated",
             "value": "SSO"
+          }
+        }
+      }
+    },
+    "Same author · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Same author · %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mismo autor · %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Même auteur · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同じ著者 · %@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "같은 저자 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一作者 · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "同一作者 · %@"
           }
         }
       }
@@ -69837,6 +70251,98 @@
           "stringUnit": {
             "state": "translated",
             "value": "分享產品使用分析與當機診斷資料，協助我們改善 ReaderPod。絕不會包含你儲存的文章、重點標記與筆記。"
+          }
+        }
+      }
+    },
+    "Shared concept · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared concept · %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Concepto compartido · %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Concept partagé · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共通の概念 · %@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "공통 개념 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共同概念 · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共同概念 · %@"
+          }
+        }
+      }
+    },
+    "Shared topic · %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shared topic · %@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tema compartido · %@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Thème partagé · %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共通のトピック · %@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "공통 주제 · %@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共同主题 · %@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "共同主題 · %@"
           }
         }
       }
