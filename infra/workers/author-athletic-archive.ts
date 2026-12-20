@@ -117,12 +117,12 @@ export async function walkAthleticAuthorArchive(options: {
     clearTimeout(timer);
 
     const fm = (data?.data as Record<string, unknown> | undefined)?.feedMulligan as Record<string, unknown> | undefined;
-    if (!fm) {
+    if (!fm || !Array.isArray(fm.layouts)) {
       return { works, exhausted: false, lastPage, failure: "malformed_response", totalCount };
     }
     const pageInfo = fm.pageInfo as Record<string, unknown> | undefined;
     if (totalCount === null && typeof pageInfo?.totalCount === "number") totalCount = pageInfo.totalCount as number;
-    const layouts = Array.isArray(fm.layouts) ? (fm.layouts as Array<Record<string, unknown>>) : [];
+    const layouts = fm.layouts as Array<Record<string, unknown>>;
     let rowsThisPage = 0;
     for (const layout of layouts) {
       const contents = Array.isArray(layout.contents) ? (layout.contents as Array<Record<string, unknown>>) : [];
@@ -205,10 +205,12 @@ export async function walkAthleticAuthorArchive(options: {
         });
       }
     }
+    if (typeof pageInfo?.hasNextPage !== "boolean" || (pageInfo.hasNextPage && rowsThisPage === 0)) {
+      return { works, exhausted: false, lastPage, failure: "malformed_response", totalCount };
+    }
     lastPage = page;
-    const hasNext = pageInfo?.hasNextPage === true;
-    if (!hasNext || rowsThisPage === 0) {
-      return { works, exhausted: !hasNext, lastPage, failure: null, totalCount };
+    if (!pageInfo.hasNextPage) {
+      return { works, exhausted: true, lastPage, failure: null, totalCount };
     }
     page += 1;
   }

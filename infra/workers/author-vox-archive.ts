@@ -56,10 +56,10 @@ async function voxFetch(
 
 function extractPostsConnection(html: string): {
   nodes: Array<Record<string, unknown>>;
-  hasNextPage: boolean;
+  hasNextPage: boolean | null;
   totalPages: number | null;
 } {
-  const empty = { nodes: [], hasNextPage: false, totalPages: null };
+  const empty = { nodes: [], hasNextPage: null, totalPages: null };
   const match = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
   if (!match) return empty;
   try {
@@ -72,7 +72,7 @@ function extractPostsConnection(html: string): {
         const pageInfo = posts.pageInfo ?? {};
         return {
           nodes: posts.nodes as Array<Record<string, unknown>>,
-          hasNextPage: pageInfo.hasNextPage === true,
+          hasNextPage: typeof pageInfo.hasNextPage === "boolean" ? pageInfo.hasNextPage : null,
           totalPages: typeof pageInfo.totalPages === "number" ? pageInfo.totalPages : null,
         };
       }
@@ -143,37 +143,34 @@ export async function walkVoxAuthorArchive(options: {
       return result;
     }
     if (resp.status === 404 || resp.status === 410) {
-      if (result.pagesWalked === 0) {
+      if (page === 1) {
         // A first-page 404/410 means the author archive is absent or the slug is wrong —
         // an adapter-candidate failure, never positive proof of an empty archive.
         result.failure = "archive_absent";
         return result;
       }
-      // Walking past the final page after at least one valid page is positive
-      // exhaustion evidence.
-      result.exhausted = true;
+      // A missing page contradicts the preceding page's explicit continuation.
+      // Keep the last valid position so a later pass can retry this page.
+      result.failure = "transient";
       return result;
     }
     if (!resp.ok) {
       result.failure = resp.status === 403 || resp.status === 401 ? "bot_blocked" : "transient";
       return result;
     }
-    const conn = extractPostsConnection(await resp.text());
-    if (conn.nodes.length === 0 && result.pagesWalked === 0) {
+    const conn = extractPostsConnection(await resp.text().catch(() => ""));
+    if (conn.nodes.length === 0) {
       // Zero rows on page one with no positive pageInfo proof of an empty archive is
       // markup drift / anti-bot / parse failure — retryable incomplete, never definitive.
-      if (conn.totalPages === 0) {
+      if (page === 1 && conn.totalPages === 0 && conn.hasNextPage !== true) {
         result.exhausted = true;
         return result;
       }
-      result.failure = "first_page_empty_unproven";
+      result.failure = page === 1 ? "first_page_empty_unproven" : "transient";
       return result;
     }
     if (conn.totalPages !== null) result.totalPages = conn.totalPages;
 
-    result.pagesWalked += 1;
-    result.fetchedPageUrls.push(url);
-    result.lastPage = page;
     options.perPageCounts?.push(conn.nodes.length);
     for (const node of conn.nodes) {
       const title = typeof node.title === "string" ? node.title.trim() : "";
@@ -214,13 +211,18 @@ export async function walkVoxAuthorArchive(options: {
       });
     }
 
-    hasNextPage = conn.hasNextPage && conn.nodes.length > 0;
-    if (!hasNextPage) {
-      result.exhausted = true;
+    // Keep verified rows from an incomplete response, but only checkpoint a
+    // page whose continuation agrees with the publisher's page count.
+    if (conn.hasNextPage === null ||
+        (result.totalPages !== null && (page > result.totalPages || conn.hasNextPage !== (page < result.totalPages)))) {
+      result.failure = "transient";
       return result;
     }
-    // Official-total short-circuit: reaching totalPages is positive exhaustion.
-    if (result.totalPages !== null && page >= result.totalPages) {
+    result.pagesWalked += 1;
+    result.fetchedPageUrls.push(url);
+    result.lastPage = page;
+    hasNextPage = conn.hasNextPage;
+    if (!hasNextPage) {
       result.exhausted = true;
       return result;
     }
