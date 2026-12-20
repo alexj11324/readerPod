@@ -4662,7 +4662,8 @@ for (const mode of ["offline", "shutdown"]) {
 }
 
 
-test("#298 committed pending RSS survives a real pause without reviving withdrawn or reassigned identities", async t => {
+for (const pauseDays of [1, 2, 5])
+test("#298 committed pending RSS survives a real pause without reviving withdrawn or reassigned identities, days=" + pauseDays, async t => {
   const f = await setup(t, []);
   f.env.JEV_MONTHLY_BUDGET_USD = "0";
   const row = slug => ({
@@ -4701,17 +4702,19 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   assert.equal(Object.keys(old).length, 5);
 
   step = 1;
-  requests.clear();
   for (const r of [resume, withdrawn, replaced, gone]) r.is_active = false;
-  const paused = await collect(1);
-  assert.deepEqual([...requests], [steady.feed_url]);
-  assert.ok(paused.items.every(x => x.source_domain === steady.domain));
-  assert.equal(f.assessments.length, 0);
+  for (let dayNumber = 1; dayNumber <= pauseDays; dayNumber++) {
+    requests.clear();
+    const paused = await collect(dayNumber);
+    assert.deepEqual([...requests], [steady.feed_url]);
+    assert.ok(paused.items.every(x => x.source_domain === steady.domain));
+    assert.equal(f.assessments.length, 0);
+  }
 
   step = 2;
   requests.clear();
   gone.is_active = true;
-  const missing = await collect(2);
+  const missing = await collect(pauseDays + 1);
   assert.deepEqual(new Set(requests), new Set([gone.feed_url, steady.feed_url]));
   assert.equal(missing.items.some(x => x.canonical_url === old[gone.domain]), false);
 
@@ -4721,7 +4724,7 @@ test("#298 committed pending RSS survives a real pause without reviving withdraw
   withdrawn.is_withdrawn = true;
   replaced.is_active = true;
   replaced.feed_url += "/different-publication";
-  const latest = await collect(3);
+  const latest = await collect(pauseDays + 2);
   assert.ok(requests.has(resume.feed_url) && requests.has(replaced.feed_url));
   assert.equal(requests.has(withdrawn.feed_url), false);
   const offered = latest.items.map(x => x.canonical_url);
