@@ -2,9 +2,15 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
 import {
+  APPLE_LOOKUP_BATCH_SIZE,
   DIRECTORY_DOMAIN_INDEX_R2_KEY,
+  DIRECTORY_ISOLATE_CACHE_TTL_MS,
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
+  DIRECTORY_REALTIME_REFRESH_MS,
+  DIRECTORY_SYNC_LOCK_R2_KEY,
+  DIRECTORY_SYNC_LOCK_TTL_MS,
+  FAST_BOOTSTRAP_BUDGET_MS,
   FEED_DIRECTORY_CONTRACT_VERSION,
   LANGUAGE_TO_APPLE_STOREFRONT,
   PREFERRED_DIRECTORY_CATEGORIES,
@@ -680,5 +686,455 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     const onlyJa = filterDirectoryItems(snapshot.items, { langs: ["ja"] });
     assert.equal(onlyJa.length, 1);
     assert.equal(onlyJa[0].language, "ja");
+  });
+
+  it("L1 isolate memory cache (90s TTL) eliminates repeat R2 reads for v2.json & v2-domain-index.json while staying isolated per bucket/env", async () => {
+    assert.equal(DIRECTORY_ISOLATE_CACHE_TTL_MS, 90_000);
+    const snapshot = makeLiveSnapshotFixture();
+    const domainIndexFixture = {
+      schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+      generated_at: "2026-12-20T00:00:00.000Z",
+      domains: {
+        "cached-site.example.org": "https://cached-site.example.org/feed.xml",
+      },
+    };
+
+    const getCounts = new Map();
+    const baseBucket = createMemoryR2([
+      [DIRECTORY_LIVE_SNAPSHOT_R2_KEY, snapshot],
+      [DIRECTORY_DOMAIN_INDEX_R2_KEY, domainIndexFixture],
+    ]);
+    const trackedBucket = {
+      store: baseBucket.store,
+      async get(key) {
+        getCounts.set(key, (getCounts.get(key) || 0) + 1);
+        return baseBucket.get(key);
+      },
+      async put(key, value, opts) {
+        return baseBucket.put(key, value, opts);
+      },
+    };
+
+    const t0 = new Date("2026-12-20T01:00:00.000Z");
+    const t30s = new Date("2026-12-20T01:00:30.000Z");
+    const t120s = new Date("2026-12-20T01:02:00.000Z");
+
+    // 1st GET reads R2 once
+    const r1 = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: trackedBucket },
+      { now: t0 }
+    );
+    assert.equal(r1.status, 200);
+    assert.equal(getCounts.get(DIRECTORY_LIVE_SNAPSHOT_R2_KEY), 1);
+
+    // 2nd & 3rd GET within 90s hit L1 isolate cache (ZERO additional R2 gets!)
+    const r2 = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=zh-Hans"),
+      { CONTENT_BUCKET: trackedBucket },
+      { now: t30s }
+    );
+    assert.equal(r2.status, 200);
+    assert.equal(getCounts.get(DIRECTORY_LIVE_SNAPSHOT_R2_KEY), 1);
+
+    // POST /v1/feeds/resolve reuses cached snapshot and caches v2-domain-index.json on first read
+    const res1 = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "cached-site.example.org" }),
+      }),
+      { CONTENT_BUCKET: trackedBucket },
+      { fetchImpl: async () => new Response("Not Found", { status: 404 }), now: t30s }
+    );
+    assert.equal(res1.status, 200);
+    assert.equal(getCounts.get(DIRECTORY_LIVE_SNAPSHOT_R2_KEY), 1, "resolve must reuse L1 cached v2.json");
+    assert.equal(getCounts.get(DIRECTORY_DOMAIN_INDEX_R2_KEY), 1);
+
+    const res2 = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "cached-site.example.org" }),
+      }),
+      { CONTENT_BUCKET: trackedBucket },
+      { fetchImpl: async () => new Response("Not Found", { status: 404 }), now: t30s }
+    );
+    assert.equal(res2.status, 200);
+    assert.equal(getCounts.get(DIRECTORY_DOMAIN_INDEX_R2_KEY), 1, "2nd resolve within 90s must hit L1 domain index cache");
+
+    // After 90s TTL expiry, next request re-reads R2 cleanly
+    const r3 = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: trackedBucket },
+      { now: t120s }
+    );
+    assert.equal(r3.status, 200);
+    assert.equal(getCounts.get(DIRECTORY_LIVE_SNAPSHOT_R2_KEY), 2);
+
+    // Staging overlay uses PROD_PUBLIC_CONTENT_BUCKET identity so per-request wrapped CONTENT_BUCKET still hits L1
+    let prodOverlayGets = 0;
+    const prodReadOnlyBucket = {
+      async get(key) {
+        prodOverlayGets += 1;
+        return baseBucket.get(key);
+      },
+      async put() {},
+    };
+    const wrapPerRequestStagingEnv = () => ({
+      READERPOD_ENVIRONMENT: "staging",
+      CONTENT_BUCKET: {
+        async get(key) {
+          return prodReadOnlyBucket.get(key);
+        },
+        async put() {},
+      },
+      PROD_PUBLIC_CONTENT_BUCKET: prodReadOnlyBucket,
+    });
+    await handleFeedDirectoryGet(
+      new Request("https://staging-api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      wrapPerRequestStagingEnv(),
+      { now: t0 }
+    );
+    await handleFeedDirectoryGet(
+      new Request("https://staging-api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      wrapPerRequestStagingEnv(),
+      { now: t30s }
+    );
+    assert.equal(prodOverlayGets, 1, "Staging per-request overlay wrapper must still hit L1 cache via PROD_PUBLIC_CONTENT_BUCKET identity");
+  });
+
+  it("stale snapshot (age >= 6h) returns immediately (< 50ms) and triggers single-flight SWR via ctx.waitUntil guarded by sync-lock.json (5m TTL)", async () => {
+    assert.equal(DIRECTORY_SYNC_LOCK_R2_KEY, "feeds/directory-live/sync-lock.json");
+    assert.equal(DIRECTORY_SYNC_LOCK_TTL_MS, 5 * 60 * 1000);
+
+    const staleSnapshot = makeLiveSnapshotFixture();
+    // Snapshot is 7 hours old (>= 6h threshold)
+    const nowStale = new Date(
+      Date.parse(staleSnapshot.realtime_synced_at) + DIRECTORY_REALTIME_REFRESH_MS + 60 * 60 * 1000
+    );
+    const bucket = createMemoryR2([[DIRECTORY_LIVE_SNAPSHOT_R2_KEY, staleSnapshot]]);
+
+    const waitUntilPromises = [];
+    const mockCtx = {
+      waitUntil(promise) {
+        waitUntilPromises.push(promise);
+      },
+    };
+
+    let slowFetchStarted = false;
+    let releaseSlowFetch;
+    const slowFetchGate = new Promise((resolve) => {
+      releaseSlowFetch = resolve;
+    });
+    let appleCalls = 0;
+
+    const slowFetch = async (input) => {
+      const url = String(input);
+      if (url.includes("rss.applemarketingtools.com/api/v2/us/podcasts/top/50/podcasts.json")) {
+        slowFetchStarted = true;
+        appleCalls += 1;
+        await slowFetchGate;
+        return Response.json({
+          feed: { results: [{ id: "909", name: "SWR Refreshed Show", artistName: "Host", url: "https://podcasts.apple.com/us/podcast/swr/id909" }] },
+        });
+      }
+      if (url.includes("itunes.apple.com/lookup") && url.includes("country=us")) {
+        return Response.json({
+          results: [{ collectionId: 909, collectionName: "SWR Refreshed Show", artistName: "Host", feedUrl: "https://feeds.example.org/swr-refreshed.xml" }],
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const startMs = Date.now();
+    const resp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: bucket },
+      { fetchImpl: slowFetch, ctx: mockCtx, now: nowStale }
+    );
+    const elapsedMs = Date.now() - startMs;
+
+    assert.equal(resp.status, 200);
+    assert.ok(elapsedMs < 50, `Stale snapshot must return immediately (< 50ms), took ${elapsedMs}ms`);
+    const body = await resp.json();
+    assert.equal(body.items[0].id, "en-hn-1", "Must immediately serve stale snapshot items");
+    assert.equal(waitUntilPromises.length, 1, "Must schedule background SWR via ctx.waitUntil");
+
+    // Second concurrent stale request in the same isolate must NOT start a duplicate SWR
+    await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: bucket },
+      { fetchImpl: slowFetch, ctx: mockCtx, now: nowStale }
+    );
+    assert.equal(waitUntilPromises.length, 1, "Single-flight must deduplicate concurrent SWR refreshes");
+
+    // Let background SWR complete and verify lock + snapshot update
+    releaseSlowFetch();
+    await Promise.all(waitUntilPromises);
+    assert.equal(slowFetchStarted, true);
+    assert.equal(appleCalls, 1);
+
+    // When another isolate holds an active 5m sync-lock.json lease, SWR must skip fetching
+    const lockedBucket = createMemoryR2([
+      [DIRECTORY_LIVE_SNAPSHOT_R2_KEY, staleSnapshot],
+      [
+        DIRECTORY_SYNC_LOCK_R2_KEY,
+        {
+          holder_id: "other-isolate-1",
+          acquired_at: new Date(nowStale.getTime() - 60_000).toISOString(),
+          expires_at: new Date(nowStale.getTime() + 4 * 60_000).toISOString(),
+          mode: "realtime",
+        },
+      ],
+    ]);
+    let lockedFetchCount = 0;
+    const lockedWaitUntil = [];
+    const lockedResp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: lockedBucket },
+      {
+        fetchImpl: async () => {
+          lockedFetchCount += 1;
+          return new Response("Not Found", { status: 404 });
+        },
+        ctx: { waitUntil(p) { lockedWaitUntil.push(p); } },
+        now: nowStale,
+      }
+    );
+    assert.equal(lockedResp.status, 200);
+    await Promise.all(lockedWaitUntil);
+    assert.equal(lockedFetchCount, 0, "Active R2 sync-lock.json lease must prevent duplicate SWR sync");
+
+    // In Staging, stale snapshot must NEVER trigger SWR writes over staging R2
+    const stagingBucket = createMemoryR2([[DIRECTORY_LIVE_SNAPSHOT_R2_KEY, staleSnapshot]]);
+    const stagingWaitUntil = [];
+    const stagingResp = await handleFeedDirectoryGet(
+      new Request("https://staging-api.getreaderpod.app/v1/feeds/directory?langs=en"),
+      { CONTENT_BUCKET: stagingBucket, READERPOD_ENVIRONMENT: "staging" },
+      {
+        fetchImpl: async () => {
+          throw new Error("Staging must not run SWR background fetches");
+        },
+        ctx: { waitUntil(p) { stagingWaitUntil.push(p); } },
+        now: nowStale,
+      }
+    );
+    assert.equal(stagingResp.status, 200);
+    assert.equal(stagingWaitUntil.length, 0, "Staging must never trigger background SWR shadow writes");
+  });
+
+  it("cold fast_bootstrap skips GitHub registries & Django, enforces single-flight & 2.2s hard budget, defers R2 writes into ctx.waitUntil, and NEVER writes shadow snapshots in staging", async () => {
+    assert.equal(FAST_BOOTSTRAP_BUDGET_MS, 2_200);
+    assert.ok(APPLE_LOOKUP_BATCH_SIZE <= 15);
+
+    const requestedUrls = [];
+    let djangoContainerCalled = false;
+    let putCallsBeforeReturn = 0;
+    const baseBucket = createMemoryR2();
+    const trackedBucket = {
+      store: baseBucket.store,
+      async get(key) {
+        return baseBucket.get(key);
+      },
+      async put(key, value, opts) {
+        putCallsBeforeReturn += 1;
+        return baseBucket.put(key, value, opts);
+      },
+    };
+    const fakeDjango = {
+      idFromName: () => ({}),
+      get: () => ({
+        fetch: async () => {
+          djangoContainerCalled = true;
+          return Response.json({ sources: [], writers: [] });
+        },
+      }),
+    };
+
+    const waitUntilPromises = [];
+    const mockCtx = {
+      waitUntil(promise) {
+        waitUntilPromises.push(promise);
+      },
+    };
+
+    let releaseApple;
+    const appleGate = new Promise((resolve) => {
+      releaseApple = resolve;
+    });
+
+    const mockFetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      if (url.includes("rss.applemarketingtools.com/api/v2/us/podcasts/top/50/podcasts.json")) {
+        await appleGate;
+        return Response.json({
+          feed: { results: [{ id: "601", name: "SingleFlight Pod", artistName: "Host", url: "https://podcasts.apple.com/us/podcast/sf/id601" }] },
+        });
+      }
+      if (url.includes("itunes.apple.com/lookup") && url.includes("country=us")) {
+        return Response.json({
+          results: [{ collectionId: 601, collectionName: "SingleFlight Pod", artistName: "Host", feedUrl: "https://feeds.example.org/sf-pod.xml" }],
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const env = {
+      CONTENT_BUCKET: trackedBucket,
+      DJANGO_BACKEND: fakeDjango,
+      BACKEND_ORIGIN: "https://django-internal.example",
+      WORKER_SHARED_SECRET: "sec",
+    };
+
+    // Launch two concurrent cold-start requests for the same langs -> single-flight deduplicated!
+    const p1 = handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en&category=podcasts"),
+      env,
+      { fetchImpl: mockFetch, ctx: mockCtx }
+    );
+    const p2 = handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en&category=popular"),
+      env,
+      { fetchImpl: mockFetch, ctx: mockCtx }
+    );
+    // Let requests enter single-flight, then release upstream
+    setTimeout(() => releaseApple(), 10);
+    const [resp1, resp2] = await Promise.all([p1, p2]);
+
+    assert.equal(resp1.status, 200);
+    assert.equal(resp2.status, 200);
+    assert.equal(putCallsBeforeReturn, 0, "JSON.stringify + R2 put must be deferred into ctx.waitUntil, never blocking response");
+    assert.equal(djangoContainerCalled, false, "fast_bootstrap must NEVER wake DjangoBackendContainer");
+    assert.equal(
+      requestedUrls.some((u) => u.includes("raw.githubusercontent.com")),
+      false,
+      "fast_bootstrap must NEVER fetch the 12 GitHub registries"
+    );
+    assert.equal(
+      requestedUrls.some((u) => u.includes("directory-authority")),
+      false,
+      "fast_bootstrap must NEVER call Django directory-authority inline"
+    );
+    assert.equal(
+      requestedUrls.filter((u) => u.includes("rss.applemarketingtools.com")).length,
+      1,
+      "Concurrent cold requests must deduplicate via single-flight inFlightBootstrapPromise"
+    );
+
+    await Promise.all(waitUntilPromises);
+    assert.ok(trackedBucket.store.has(DIRECTORY_LIVE_SNAPSHOT_R2_KEY));
+
+    // Hard overall budget proof: hanging upstream does NOT block past bootstrapBudgetMs, fast source still returned!
+    const budgetBucket = createMemoryR2();
+    const budgetStart = Date.now();
+    const budgetResp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=ja"),
+      { CONTENT_BUCKET: budgetBucket },
+      {
+        bootstrapBudgetMs: 120,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes("zenn.dev/feed")) {
+            return new Response(
+              `<?xml version="1.0"?><rss version="2.0"><channel><title>Zenn Fast</title><link>https://zenn.dev</link><item><title>Fast Post</title><link>https://zenn.dev/a/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
+              { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+            );
+          }
+          // Simulate hanging upstream that never resolves
+          return new Promise(() => {});
+        },
+      }
+    );
+    const budgetElapsed = Date.now() - budgetStart;
+    assert.equal(budgetResp.status, 200);
+    assert.ok(budgetElapsed < 500, `Hard bootstrap budget must bound hanging upstreams, took ${budgetElapsed}ms`);
+    const budgetBody = await budgetResp.json();
+    assert.ok(
+      budgetBody.items.some((i) => i.feed_url === "https://zenn.dev/feed"),
+      "Partial results from fast sources must still be returned when slower sources hit the hard deadline"
+    );
+
+    // Staging protection: fast_bootstrap in staging MUST NEVER write feeds/directory-live/v2.json!
+    const stagingBucket = createMemoryR2();
+    const stagingWaitUntil = [];
+    const stagingResp = await handleFeedDirectoryGet(
+      new Request("https://staging-api.getreaderpod.app/v1/feeds/directory?langs=ja"),
+      { CONTENT_BUCKET: stagingBucket, READERPOD_ENVIRONMENT: "staging" },
+      {
+        ctx: { waitUntil(p) { stagingWaitUntil.push(p); } },
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.includes("zenn.dev/feed")) {
+            return new Response(
+              `<?xml version="1.0"?><rss version="2.0"><channel><title>Zenn Staging</title><link>https://zenn.dev</link><item><title>Post</title><link>https://zenn.dev/a/1</link><pubDate>Sat, 19 Dec 2026 10:00:00 GMT</pubDate></item></channel></rss>`,
+              { status: 200, headers: { "Content-Type": "application/rss+xml" } }
+            );
+          }
+          return new Response("Not Found", { status: 404 });
+        },
+      }
+    );
+    assert.equal(stagingResp.status, 200);
+    const stagingBody = await stagingResp.json();
+    assert.equal(stagingBody.items.length, 1);
+    await Promise.all(stagingWaitUntil);
+    assert.equal(
+      stagingBucket.store.has(DIRECTORY_LIVE_SNAPSHOT_R2_KEY),
+      false,
+      "Staging must NEVER write a partial fast_bootstrap snapshot over feeds/directory-live/v2.json"
+    );
+  });
+
+  it("POST /v1/feeds/resolve uses bounded streaming reads (<= 1 MiB) and cancels oversized upstream response streams", async () => {
+    const bucket = createMemoryR2();
+    let chunksPulled = 0;
+    let streamCancelled = false;
+    const htmlHead = new TextEncoder().encode(
+      `<!doctype html><html><head><title>Stream Bounded</title><link rel="alternate" type="application/rss+xml" href="/rss.xml" /></head><body>`
+    );
+    const filler = new Uint8Array(128 * 1024).fill(97); // 128 KiB chunks
+    const hugeStream = new ReadableStream({
+      pull(controller) {
+        if (chunksPulled === 0) {
+          chunksPulled += 1;
+          controller.enqueue(htmlHead);
+          return;
+        }
+        chunksPulled += 1;
+        // Would emit 32 MiB if unbounded
+        if (chunksPulled > 256) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(filler);
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+
+    const resp = await handleFeedResolvePost(
+      new Request("https://api.getreaderpod.app/v1/feeds/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ input: "https://huge.example.org/" }),
+      }),
+      { CONTENT_BUCKET: bucket },
+      {
+        fetchImpl: async () =>
+          new Response(hugeStream, { status: 200, headers: { "Content-Type": "text/html" } }),
+      }
+    );
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.ok(
+      data.candidates.some(
+        (c) => c.feed_url === "https://huge.example.org/rss.xml" && c.discovered_via === "html_alternate"
+      )
+    );
+    assert.equal(streamCancelled, true, "Oversized upstream stream must be cancelled at 1 MiB cap");
+    assert.ok(chunksPulled <= 12, `Must stop reading near 1 MiB cap, pulled ${chunksPulled} chunks`);
   });
 });

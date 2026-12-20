@@ -24,7 +24,6 @@ import {
   stripHtmlToPlainText,
   stripUnsafeXmlDeclarations,
 } from "./feed-parser";
-import { scheduleR2Write } from "./r2-cache";
 import { fetchFromRssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
   READERPOD_FEED_UA,
@@ -40,10 +39,18 @@ export const DIRECTORY_LIVE_SNAPSHOT_R2_KEY = "feeds/directory-live/v2.json";
 export const DIRECTORY_DOMAIN_INDEX_R2_KEY = "feeds/directory-live/v2-domain-index.json";
 export const DIRECTORY_PROBE_STATE_R2_KEY = "feeds/directory-live/probe-state.json";
 export const DIRECTORY_REGISTRY_CACHE_R2_KEY = "feeds/directory-live/registry-cache.json";
+export const DIRECTORY_SYNC_LOCK_R2_KEY = "feeds/directory-live/sync-lock.json";
 
 export const DIRECTORY_REALTIME_REFRESH_MS = 6 * 60 * 60 * 1000;
 export const DIRECTORY_REGISTRY_REFRESH_MS = 24 * 60 * 60 * 1000;
-export const RSSHUB_SYNC_TIMEOUT_MS = 15_000;
+export const DIRECTORY_SYNC_LOCK_TTL_MS = 5 * 60 * 1000;
+export const DIRECTORY_MAX_OUTBOUND_CONCURRENCY = 5;
+export const FAST_BOOTSTRAP_BUDGET_MS = 2_200;
+export const RSSHUB_SYNC_TIMEOUT_MS = 12_000;
+export const DISCOVER_AUTHORITY_TIMEOUT_MS = 15_000;
+export const APPLE_LOOKUP_BATCH_SIZE = 15;
+export const FETCH_REGISTRY_MAX_BODY_BYTES = 4 * 1024 * 1024;
+export const FETCH_FEED_MAX_BODY_BYTES = 1 * 1024 * 1024;
 export const PROBE_DROP_FAILURE_THRESHOLD = 3;
 export const PROBE_RECHECK_DEAD_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -221,10 +228,24 @@ const THIRD_PARTY_PROXY_HOST_PATTERNS: readonly RegExp[] = [
 ];
 
 const FETCH_DEFAULT_TIMEOUT_MS = 6_000;
-const FETCH_BOOTSTRAP_TIMEOUT_MS = 3_500;
+const FETCH_BOOTSTRAP_TIMEOUT_MS = 2_000;
 const PROBE_FETCH_TIMEOUT_MS = 4_500;
 const PROBE_MAX_BODY_BYTES = 256 * 1024;
-const DISCOVER_AUTHORITY_TIMEOUT_MS = 5_000;
+const APPLE_ITUNES_UA =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15";
+const APPLE_STOREFRONT_ACCEPT_LANGUAGE: Readonly<Record<string, string>> = {
+  us: "en-US,en;q=0.9",
+  cn: "zh-CN,zh;q=0.9,en;q=0.5",
+  tw: "zh-TW,zh;q=0.9,en;q=0.5",
+  jp: "ja-JP,ja;q=0.9,en;q=0.5",
+  kr: "ko-KR,ko;q=0.9,en;q=0.5",
+  fr: "fr-FR,fr;q=0.9,en;q=0.5",
+  de: "de-DE,de;q=0.9,en;q=0.5",
+  es: "es-ES,es;q=0.9,en;q=0.5",
+  br: "pt-BR,pt;q=0.9,en;q=0.5",
+  ru: "ru-RU,ru;q=0.9,en;q=0.5",
+  sa: "ar-SA,ar;q=0.9,en;q=0.5",
+};
 const MAX_SNAPSHOT_ITEMS_PER_LANGUAGE = 200;
 const MAX_SNAPSHOT_TOTAL_ITEMS = 1_200;
 const MAX_SNAPSHOT_WRITERS = 300;
@@ -416,6 +437,198 @@ export interface DirectorySyncEnv extends RssHubEnv {
   BACKEND_ORIGIN?: string;
   WORKER_SHARED_SECRET?: string;
   INTERNAL_WORKER_SECRET?: string;
+  READERPOD_ENVIRONMENT?: string;
+  PROD_PUBLIC_CONTENT_BUCKET?: R2Bucket;
+}
+
+export function isStagingDirectoryEnv(env: DirectorySyncEnv | undefined): boolean {
+  return (env?.READERPOD_ENVIRONMENT || "").trim().toLowerCase() === "staging";
+}
+
+type OutboundSlotRunner = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/**
+ * Bounded concurrency pool: runs at most `concurrency` tasks at once while preserving
+ * input order. Callers should create per-request `AbortController` timers inside `fn`
+ * so timeout clocks start ONLY after acquiring a slot.
+ */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(Math.floor(concurrency), items.length));
+  const results = new Array<PromiseSettledResult<R>>(items.length);
+  let nextIndex = 0;
+
+  const worker = async (): Promise<void> => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      try {
+        const value = await fn(items[currentIndex], currentIndex);
+        results[currentIndex] = { status: "fulfilled", value };
+      } catch (reason) {
+        results[currentIndex] = { status: "rejected", reason };
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
+
+function createOutboundSlotRunner(concurrency: number): OutboundSlotRunner {
+  const limit = Math.max(1, Math.floor(concurrency));
+  let active = 0;
+  const waiters: Array<() => void> = [];
+
+  const acquire = async (): Promise<void> => {
+    if (active < limit) {
+      active += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => {
+      waiters.push(resolve);
+    });
+    active += 1;
+  };
+
+  const release = (): void => {
+    active -= 1;
+    const next = waiters.shift();
+    if (next) next();
+  };
+
+  return async <T>(fn: () => Promise<T>): Promise<T> => {
+    await acquire();
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+}
+
+function createScopedAbortController(
+  timeoutMs: number,
+  outerSignal?: AbortSignal
+): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  const onOuterAbort = (): void => {
+    controller.abort();
+  };
+  if (outerSignal) {
+    if (outerSignal.aborted) {
+      controller.abort();
+    } else {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+  const cleanup = (): void => {
+    clearTimeout(timer);
+    if (outerSignal) {
+      outerSignal.removeEventListener("abort", onOuterAbort);
+    }
+  };
+  return { controller, cleanup };
+}
+
+interface DirectorySyncLockRecord {
+  holder_id: string;
+  acquired_at: string;
+  expires_at: string;
+  mode: string;
+  released?: boolean;
+}
+
+/**
+ * Acquires a best-effort R2 lease (`feeds/directory-live/sync-lock.json`, 5m TTL) using
+ * conditional R2 `onlyIf` writes when available so concurrent isolates do not stampede
+ * background stale-while-revalidate directory refreshes.
+ */
+export async function acquireDirectorySyncLock(
+  bucket: R2Bucket | undefined,
+  nowMs: number,
+  mode: string
+): Promise<{ acquired: boolean; holderId: string | null }> {
+  if (!bucket) return { acquired: false, holderId: null };
+  try {
+    const existing = await bucket.get(DIRECTORY_SYNC_LOCK_R2_KEY);
+    if (existing) {
+      const existingData = (await existing.json().catch(() => null)) as DirectorySyncLockRecord | null;
+      if (existingData && !existingData.released) {
+        const expiresAtMs =
+          Date.parse(existingData.expires_at) ||
+          (Date.parse(existingData.acquired_at) || 0) + DIRECTORY_SYNC_LOCK_TTL_MS;
+        if (Number.isFinite(expiresAtMs) && expiresAtMs > nowMs) {
+          return { acquired: false, holderId: null };
+        }
+      }
+    }
+
+    const holderId = crypto.randomUUID();
+    const lockRecord: DirectorySyncLockRecord = {
+      holder_id: holderId,
+      acquired_at: new Date(nowMs).toISOString(),
+      expires_at: new Date(nowMs + DIRECTORY_SYNC_LOCK_TTL_MS).toISOString(),
+      mode,
+    };
+
+    const putOpts: R2PutOptions = {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+      ...(existing
+        ? existing.etag
+          ? { onlyIf: { etagMatches: existing.etag } }
+          : {}
+        : { onlyIf: { etagDoesNotMatch: "*" } }),
+    };
+
+    const putResult = await bucket.put(
+      DIRECTORY_SYNC_LOCK_R2_KEY,
+      JSON.stringify(lockRecord),
+      putOpts
+    );
+    if (putResult === null) {
+      return { acquired: false, holderId: null };
+    }
+    return { acquired: true, holderId };
+  } catch (err) {
+    console.warn(
+      JSON.stringify({
+        event: "directory_sync_lock_acquire_error",
+        error: err instanceof Error ? err.message : String(err),
+      })
+    );
+    return { acquired: false, holderId: null };
+  }
+}
+
+export async function releaseDirectorySyncLock(
+  bucket: R2Bucket | undefined,
+  holderId: string | null
+): Promise<void> {
+  if (!bucket || !holderId) return;
+  try {
+    if (typeof bucket.delete === "function") {
+      await bucket.delete(DIRECTORY_SYNC_LOCK_R2_KEY);
+    } else {
+      const released: DirectorySyncLockRecord = {
+        holder_id: holderId,
+        acquired_at: "1970-01-01T00:00:00.000Z",
+        expires_at: "1970-01-01T00:00:00.000Z",
+        mode: "released",
+        released: true,
+      };
+      await bucket.put(DIRECTORY_SYNC_LOCK_R2_KEY, JSON.stringify(released), {
+        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      });
+    }
+  } catch {
+    // Non-fatal: 5m TTL is the safety backstop.
+  }
 }
 
 export interface DirectoryCandidate {
@@ -590,6 +803,8 @@ interface DiscoverAuthorityResponse {
 
 export interface SyncLiveDirectoryOptions {
   mode?: "full" | "realtime" | "fast_bootstrap";
+  langs?: string[] | null;
+  bootstrapBudgetMs?: number;
   fetchImpl?: FetchLike;
   ctx?: Pick<ExecutionContext, "waitUntil">;
   now?: Date;
@@ -2146,13 +2361,15 @@ export function parseRssHubPopularRoutesPayload(
 /**
  * Fetches live popular routes from ReaderPod's own `RssHubContainer` (or configured `RSSHUB_BASE_URL`)
  * using real paths `/api/category/popular`, `/api/category/programming`, `/api/category/new-media`
- * (fallback `/api/namespace` — NEVER dead `/api/routes`!), with 15s background timeout, and
- * explicitly stops `RssHubContainer` in `finally` so zero idle container compute is billed.
+ * (fallback `/api/namespace` — NEVER dead `/api/routes`!) concurrently via `Promise.allSettled`
+ * within a shared 12s budget, and explicitly stops `RssHubContainer` in `finally` so zero idle
+ * container compute is billed.
  */
 export async function fetchRssHubContainerPopularRoutes(
   env: DirectorySyncEnv | undefined,
   fetchImpl: FetchLike = fetch,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { budgetMs?: number; runInSlot?: OutboundSlotRunner } = {}
 ): Promise<DirectoryCandidate[]> {
   const transport = resolveRssHubTransport(env);
   if (transport.kind === "none") return [];
@@ -2167,35 +2384,49 @@ export async function fetchRssHubContainerPopularRoutes(
   ];
   const fallbackPath = manifestEntry?.fallback_path ?? "/api/namespace";
 
+  const budgetMs = Math.max(250, options.budgetMs ?? RSSHUB_SYNC_TIMEOUT_MS);
+  const deadlineMs = Date.now() + budgetMs;
+  const remainingMs = (): number => Math.max(0, deadlineMs - Date.now());
+
   const combinedPayload: Record<string, RssHubApiNamespaceEntry> = {};
   let anySucceeded = false;
 
-  const fetchPath = async (apiPath: string): Promise<Record<string, RssHubApiNamespaceEntry> | null> => {
+  const fetchPath = async (
+    apiPath: string
+  ): Promise<Record<string, RssHubApiNamespaceEntry> | null> => {
+    const rem = remainingMs();
+    if (rem < 100) return null;
     try {
       let resp: Response | null = null;
       if (transport.kind === "container") {
         resp = await fetchFromRssHubContainer(env, apiPath, {
           keepWarm: true,
-          timeoutMs: RSSHUB_SYNC_TIMEOUT_MS,
+          timeoutMs: rem,
           accept: "application/json",
           userAgent: READERPOD_FEED_UA,
         });
       } else {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), RSSHUB_SYNC_TIMEOUT_MS);
-        try {
-          resp = await fetchImpl(`${transport.baseUrl}${apiPath}`, {
-            method: "GET",
-            redirect: "follow",
-            signal: controller.signal,
-            headers: {
-              "User-Agent": READERPOD_FEED_UA,
-              Accept: "application/json",
-            },
-          });
-        } finally {
-          clearTimeout(timer);
-        }
+        const fetchHttp = async (): Promise<Response> => {
+          const httpRem = remainingMs();
+          if (httpRem < 100) {
+            throw new Error("rsshub_budget_exhausted");
+          }
+          const { controller, cleanup } = createScopedAbortController(httpRem);
+          try {
+            return await fetchImpl(`${transport.baseUrl}${apiPath}`, {
+              method: "GET",
+              redirect: "follow",
+              signal: controller.signal,
+              headers: {
+                "User-Agent": READERPOD_FEED_UA,
+                Accept: "application/json",
+              },
+            });
+          } finally {
+            cleanup();
+          }
+        };
+        resp = options.runInSlot ? await options.runInSlot(fetchHttp) : await fetchHttp();
       }
 
       if (!resp) return null;
@@ -2203,20 +2434,34 @@ export async function fetchRssHubContainerPopularRoutes(
         await resp.body?.cancel().catch(() => {});
         return null;
       }
-      const decoded = (await resp.json()) as Record<string, RssHubApiNamespaceEntry>;
+      const bodyTimeoutMs = Math.max(100, remainingMs());
+      const bytes = await readBoundedBytes(resp, FETCH_REGISTRY_MAX_BODY_BYTES, bodyTimeoutMs);
+      const decodedText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      const decoded = JSON.parse(decodedText) as Record<string, RssHubApiNamespaceEntry>;
       if (decoded && typeof decoded === "object" && !Array.isArray(decoded)) {
         return decoded;
       }
       return null;
-    } catch {
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "directory_rsshub_fetch_error",
+          path: apiPath,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
       return null;
     }
   };
 
   try {
-    for (const apiPath of primaryPaths) {
-      const chunk = await fetchPath(apiPath);
-      if (chunk && Object.keys(chunk).length > 0) {
+    const primarySettled = await Promise.allSettled(
+      primaryPaths.map((apiPath) => fetchPath(apiPath))
+    );
+    for (const res of primarySettled) {
+      if (res.status !== "fulfilled" || !res.value) continue;
+      const chunk = res.value;
+      if (Object.keys(chunk).length > 0) {
         anySucceeded = true;
         for (const [nsKey, nsVal] of Object.entries(chunk)) {
           if (!combinedPayload[nsKey]) {
@@ -2226,7 +2471,7 @@ export async function fetchRssHubContainerPopularRoutes(
       }
     }
 
-    if (!anySucceeded && fallbackPath) {
+    if (!anySucceeded && fallbackPath && remainingMs() >= 250) {
       const fallbackChunk = await fetchPath(fallbackPath);
       if (fallbackChunk && Object.keys(fallbackChunk).length > 0) {
         for (const [nsKey, nsVal] of Object.entries(fallbackChunk)) {
@@ -2243,80 +2488,139 @@ export async function fetchRssHubContainerPopularRoutes(
   return parseRssHubPopularRoutesPayload(combinedPayload, now);
 }
 
+interface OutboundFetchOptions {
+  headers?: Record<string, string>;
+  maxBytes?: number;
+  signal?: AbortSignal;
+  runInSlot?: OutboundSlotRunner;
+}
+
+async function fetchJsonWithStatus<T>(
+  url: string,
+  timeoutMs: number,
+  fetchImpl: FetchLike,
+  options: OutboundFetchOptions = {}
+): Promise<{ status: number; data: T | null }> {
+  const execute = async (): Promise<{ status: number; data: T | null }> => {
+    if (options.signal?.aborted) {
+      return { status: 0, data: null };
+    }
+    const maxBytes = options.maxBytes ?? FETCH_FEED_MAX_BODY_BYTES;
+    const startedAtMs = Date.now();
+    const { controller, cleanup } = createScopedAbortController(timeoutMs, options.signal);
+    try {
+      const resp = await fetchImpl(url, {
+        method: "GET",
+        redirect: "follow",
+        signal: controller.signal,
+        headers: options.headers ?? {
+          "User-Agent": READERPOD_FEED_UA,
+          Accept: "application/json",
+        },
+      });
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return { status: resp.status, data: null };
+      }
+      const remainingBodyMs = Math.max(100, timeoutMs - (Date.now() - startedAtMs));
+      const bytes = await readBoundedBytes(resp, maxBytes, remainingBodyMs);
+      const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      return { status: resp.status, data: JSON.parse(rawText) as T };
+    } catch {
+      return { status: 0, data: null };
+    } finally {
+      cleanup();
+    }
+  };
+  return options.runInSlot ? options.runInSlot(execute) : execute();
+}
+
 async function fetchJsonWithTimeout<T>(
   url: string,
   timeoutMs: number,
-  fetchImpl: FetchLike
+  fetchImpl: FetchLike,
+  options: OutboundFetchOptions = {}
 ): Promise<T | null> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const resp = await fetchImpl(url, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers: {
-        "User-Agent": READERPOD_FEED_UA,
-        Accept: "application/json",
-      },
-    });
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return null;
-    }
-    return (await resp.json()) as T;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
+  const res = await fetchJsonWithStatus<T>(url, timeoutMs, fetchImpl, options);
+  return res.data;
 }
 
 async function fetchTextWithTimeout(
   url: string,
   timeoutMs: number,
   fetchImpl: FetchLike,
-  conditionalHeaders?: { etag?: string | null; lastModified?: string | null }
-): Promise<{ status: number; text: string | null; etag: string | null; lastModified: string | null }> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const headers: Record<string, string> = {
-      "User-Agent": READERPOD_FEED_UA,
-      Accept: "application/atom+xml, application/rss+xml, application/xml, text/xml, text/plain, application/json;q=0.9, */*;q=0.5",
-    };
-    if (conditionalHeaders?.etag) headers["If-None-Match"] = conditionalHeaders.etag;
-    if (conditionalHeaders?.lastModified) headers["If-Modified-Since"] = conditionalHeaders.lastModified;
-
-    const resp = await fetchImpl(url, {
-      method: "GET",
-      redirect: "follow",
-      signal: controller.signal,
-      headers,
-    });
-    const etag = resp.headers.get("ETag");
-    const lastModified = resp.headers.get("Last-Modified");
-    if (resp.status === 304) {
-      await resp.body?.cancel().catch(() => {});
-      return { status: 304, text: null, etag, lastModified };
-    }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
-      return { status: resp.status, text: null, etag, lastModified };
-    }
-    const text = await resp.text();
-    return { status: resp.status, text, etag, lastModified };
-  } catch {
-    return { status: 0, text: null, etag: null, lastModified: null };
-  } finally {
-    clearTimeout(timer);
+  options?: {
+    etag?: string | null;
+    lastModified?: string | null;
+    maxBytes?: number;
+    signal?: AbortSignal;
+    runInSlot?: OutboundSlotRunner;
   }
+): Promise<{ status: number; text: string | null; etag: string | null; lastModified: string | null }> {
+  const execute = async (): Promise<{
+    status: number;
+    text: string | null;
+    etag: string | null;
+    lastModified: string | null;
+  }> => {
+    if (options?.signal?.aborted) {
+      return { status: 0, text: null, etag: null, lastModified: null };
+    }
+    const maxBytes = options?.maxBytes ?? FETCH_FEED_MAX_BODY_BYTES;
+    const startedAtMs = Date.now();
+    const { controller, cleanup } = createScopedAbortController(timeoutMs, options?.signal);
+    try {
+      const headers: Record<string, string> = {
+        "User-Agent": READERPOD_FEED_UA,
+        Accept:
+          "application/atom+xml, application/rss+xml, application/xml, text/xml, text/plain, application/json;q=0.9, */*;q=0.5",
+      };
+      if (options?.etag) headers["If-None-Match"] = options.etag;
+      if (options?.lastModified) headers["If-Modified-Since"] = options.lastModified;
+
+      const resp = await fetchImpl(url, {
+        method: "GET",
+        redirect: "follow",
+        signal: controller.signal,
+        headers,
+      });
+      const etag = resp.headers.get("ETag");
+      const lastModified = resp.headers.get("Last-Modified");
+      if (resp.status === 304) {
+        await resp.body?.cancel().catch(() => {});
+        return { status: 304, text: null, etag, lastModified };
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        return { status: resp.status, text: null, etag, lastModified };
+      }
+      const remainingBodyMs = Math.max(100, timeoutMs - (Date.now() - startedAtMs));
+      const bytes = await readBoundedBytes(resp, maxBytes, remainingBodyMs);
+      const text = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      return { status: resp.status, text, etag, lastModified };
+    } catch {
+      return { status: 0, text: null, etag: null, lastModified: null };
+    } finally {
+      cleanup();
+    }
+  };
+  return options?.runInSlot ? options.runInSlot(execute) : execute();
+}
+
+function buildAppleHeaders(storefront: string): Record<string, string> {
+  return {
+    Accept: "application/json",
+    "Accept-Language": APPLE_STOREFRONT_ACCEPT_LANGUAGE[storefront] ?? "en-US,en;q=0.9",
+    "User-Agent": APPLE_ITUNES_UA,
+  };
 }
 
 /**
  * Fetches Apple Podcasts Top 50 + optional category charts (`1318, 1321, 1489, 1533, 1324`)
- * for a single storefront, resolves real RSS `feedUrl`s via batched iTunes Lookup, and enforces
- * `isSafePublicHttpUrl`. Fair scoring across all storefronts with zero rank penalties.
+ * for a single storefront, resolves real RSS `feedUrl`s via small batched iTunes Lookup
+ * (<= 15 IDs per batch with clean standard headers + automatic `itunes.apple.com/search`
+ * exact-ID fallback if `lookup` returns 403), and enforces `isSafePublicHttpUrl`.
+ * Fair scoring across all storefronts with zero rank penalties.
  */
 export async function fetchApplePodcastsChartsForStorefront(
   storefront: string,
@@ -2324,6 +2628,10 @@ export async function fetchApplePodcastsChartsForStorefront(
     fetchImpl?: FetchLike;
     timeoutMs?: number;
     includeGenres?: boolean;
+    maxLookupEntries?: number;
+    maxSearchFallback?: number;
+    signal?: AbortSignal;
+    runInSlot?: OutboundSlotRunner;
     now?: Date;
   } = {}
 ): Promise<DirectoryCandidate[]> {
@@ -2334,6 +2642,7 @@ export async function fetchApplePodcastsChartsForStorefront(
   const timeoutMs = options.timeoutMs ?? FETCH_DEFAULT_TIMEOUT_MS;
   const includeGenres = options.includeGenres ?? true;
   const nowIso = (options.now ?? new Date()).toISOString();
+  const appleHeaders = buildAppleHeaders(cleanStorefront);
 
   interface ChartEntryMeta {
     id: string;
@@ -2351,19 +2660,51 @@ export async function fetchApplePodcastsChartsForStorefront(
   const topUrl = `https://rss.applemarketingtools.com/api/v2/${cleanStorefront}/podcasts/top/50/podcasts.json`;
   const genres = includeGenres ? Object.keys(APPLE_GENRE_TO_CATEGORY) : [];
 
-  const [topPayload, ...genrePayloads] = await Promise.all([
-    fetchJsonWithTimeout<AppleMarketingChartResponse>(topUrl, timeoutMs, fetchImpl),
-    ...genres.map((genre) =>
-      fetchJsonWithTimeout<AppleItunesRssGenreResponse>(
-        `https://itunes.apple.com/${cleanStorefront}/rss/toppodcasts/limit=25/genre=${genre}/json`,
-        timeoutMs,
-        fetchImpl
-      )
-    ),
-  ]);
+  type ChartTask =
+    | { kind: "top"; url: string }
+    | { kind: "genre"; genreCode: string; url: string };
+  const chartTasks: ChartTask[] = [
+    { kind: "top", url: topUrl },
+    ...genres.map((genreCode) => ({
+      kind: "genre" as const,
+      genreCode,
+      url: `https://itunes.apple.com/${cleanStorefront}/rss/toppodcasts/limit=25/genre=${genreCode}/json`,
+    })),
+  ];
 
+  const chartSettled = await mapWithConcurrency(
+    chartTasks,
+    DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+    async (task) => {
+      if (task.kind === "top") {
+        const res = await fetchJsonWithStatus<AppleMarketingChartResponse>(
+          task.url,
+          timeoutMs,
+          fetchImpl,
+          { headers: appleHeaders, signal: options.signal, runInSlot: options.runInSlot }
+        );
+        return { kind: "top" as const, status: res.status, data: res.data };
+      }
+      const res = await fetchJsonWithStatus<AppleItunesRssGenreResponse>(
+        task.url,
+        timeoutMs,
+        fetchImpl,
+        { headers: appleHeaders, signal: options.signal, runInSlot: options.runInSlot }
+      );
+      return {
+        kind: "genre" as const,
+        genreCode: task.genreCode,
+        status: res.status,
+        data: res.data,
+      };
+    }
+  );
+
+  const topRes = chartSettled[0]?.status === "fulfilled" ? chartSettled[0].value : null;
+  const topPayload = topRes && topRes.kind === "top" ? topRes.data : null;
   const topResults = topPayload?.feed?.results;
-  if (Array.isArray(topResults)) {
+
+  if (Array.isArray(topResults) && topResults.length > 0) {
     let rank = 0;
     for (const item of topResults) {
       const id = typeof item?.id === "string" ? item.id.trim() : "";
@@ -2385,12 +2726,58 @@ export async function fetchApplePodcastsChartsForStorefront(
         categories: cats,
       });
     }
+  } else if (!options.signal?.aborted) {
+    if (topRes && topRes.status !== 200 && topRes.status !== 0 && topRes.status !== 404) {
+      console.warn(
+        JSON.stringify({
+          event: "directory_apple_top_chart_http_error",
+          storefront: cleanStorefront,
+          status: topRes.status,
+          fallback: "itunes_rss_toppodcasts",
+        })
+      );
+    }
+    // Fallback to iTunes RSS Top Podcasts JSON if Apple Marketing Tools API fails
+    const rssTopFallback = await fetchJsonWithStatus<AppleItunesRssGenreResponse>(
+      `https://itunes.apple.com/${cleanStorefront}/rss/toppodcasts/limit=25/json`,
+      timeoutMs,
+      fetchImpl,
+      { headers: appleHeaders, signal: options.signal, runInSlot: options.runInSlot }
+    );
+    const rawFallbackEntries = rssTopFallback.data?.feed?.entry;
+    const fallbackList = Array.isArray(rawFallbackEntries)
+      ? rawFallbackEntries
+      : rawFallbackEntries
+        ? [rawFallbackEntries]
+        : [];
+    let rank = 0;
+    for (const entry of fallbackList) {
+      const id = String(entry?.id?.attributes?.["im:id"] || "").trim();
+      if (!/^\d+$/.test(id)) continue;
+      rank += 1;
+      const genreName = cleanText(entry?.category?.attributes?.label || "", 60);
+      const cats = new Set<string>(["podcasts"]);
+      const mapped = mapKeywordToCanonicalCategory(genreName);
+      if (mapped && mapped !== "popular") cats.add(mapped);
+      entryById.set(id, {
+        id,
+        name: cleanText(entry?.["im:name"]?.label || "", 120),
+        artistName: cleanText(entry?.["im:artist"]?.label || "", 100),
+        url: typeof entry?.id?.label === "string" ? entry.id.label.trim() : "",
+        primaryGenre: genreName,
+        overallRank: rank,
+        genreRank: null,
+        categories: cats,
+      });
+    }
   }
 
-  for (let gIdx = 0; gIdx < genres.length; gIdx += 1) {
-    const genreCode = genres[gIdx];
+  for (let i = 1; i < chartSettled.length; i += 1) {
+    const settled = chartSettled[i];
+    if (settled?.status !== "fulfilled" || settled.value.kind !== "genre") continue;
+    const genreCode = settled.value.genreCode;
     const mappedCat = APPLE_GENRE_TO_CATEGORY[genreCode];
-    const rawEntries = genrePayloads[gIdx]?.feed?.entry;
+    const rawEntries = settled.value.data?.feed?.entry;
     const list = Array.isArray(rawEntries) ? rawEntries : rawEntries ? [rawEntries] : [];
     let gRank = 0;
     for (const entry of list) {
@@ -2420,33 +2807,108 @@ export async function fetchApplePodcastsChartsForStorefront(
     }
   }
 
-  const allEntries = Array.from(entryById.values());
+  let allEntries = Array.from(entryById.values());
   if (allEntries.length === 0) return [];
-
-  // Batch iTunes Lookup in chunks of 50 IDs (official API limit-safe batch)
-  const lookupById = new Map<string, ItunesLookupPodcast>();
-  const chunks: ChartEntryMeta[][] = [];
-  for (let i = 0; i < allEntries.length; i += 50) {
-    chunks.push(allEntries.slice(i, i + 50));
+  if (typeof options.maxLookupEntries === "number" && options.maxLookupEntries > 0) {
+    allEntries = allEntries.slice(0, options.maxLookupEntries);
   }
 
-  const lookupPayloads = await Promise.all(
-    chunks.map((chunk) =>
-      fetchJsonWithTimeout<ItunesLookupResponse>(
-        `https://itunes.apple.com/lookup?id=${encodeURIComponent(
-          chunk.map((e) => e.id).join(",")
-        )}&country=${cleanStorefront}`,
+  // Batch iTunes Lookup in small chunks (<= 15 IDs) with literal commas & clean standard headers
+  const lookupById = new Map<string, ItunesLookupPodcast>();
+  const chunks: ChartEntryMeta[][] = [];
+  for (let i = 0; i < allEntries.length; i += APPLE_LOOKUP_BATCH_SIZE) {
+    chunks.push(allEntries.slice(i, i + APPLE_LOOKUP_BATCH_SIZE));
+  }
+
+  let lookupBlockedBy403 = false;
+  const lookupSettled = await mapWithConcurrency(
+    chunks,
+    Math.min(3, DIRECTORY_MAX_OUTBOUND_CONCURRENCY),
+    async (chunk) => {
+      if (lookupBlockedBy403 || options.signal?.aborted) {
+        return { status: 0, data: null as ItunesLookupResponse | null };
+      }
+      const lookupUrl = `https://itunes.apple.com/lookup?id=${chunk.map((e) => e.id).join(",")}&entity=podcast&country=${cleanStorefront}`;
+      const res = await fetchJsonWithStatus<ItunesLookupResponse>(
+        lookupUrl,
         timeoutMs,
-        fetchImpl
-      )
-    )
+        fetchImpl,
+        { headers: appleHeaders, signal: options.signal, runInSlot: options.runInSlot }
+      );
+      if (res.status === 403 || res.status === 429) {
+        lookupBlockedBy403 = true;
+        console.warn(
+          JSON.stringify({
+            event: "directory_apple_lookup_http_error",
+            storefront: cleanStorefront,
+            status: res.status,
+            batch_size: chunk.length,
+            fallback: "itunes_search",
+          })
+        );
+      } else if (res.status !== 200 && res.status !== 0) {
+        console.warn(
+          JSON.stringify({
+            event: "directory_apple_lookup_http_error",
+            storefront: cleanStorefront,
+            status: res.status,
+            batch_size: chunk.length,
+            fallback: "none",
+          })
+        );
+      }
+      return res;
+    }
   );
 
-  for (const payload of lookupPayloads) {
-    if (!Array.isArray(payload?.results)) continue;
-    for (const item of payload.results) {
+  for (const res of lookupSettled) {
+    if (res.status !== "fulfilled" || !Array.isArray(res.value.data?.results)) continue;
+    for (const item of res.value.data.results) {
       const key = String(item?.collectionId ?? item?.trackId ?? "").trim();
       if (key) lookupById.set(key, item);
+    }
+  }
+
+  // Automatic exact-ID fallback via `itunes.apple.com/search` when `lookup` returns 403
+  if (lookupBlockedBy403 && lookupById.size === 0 && !options.signal?.aborted) {
+    const maxSearchFallback = Math.max(0, options.maxSearchFallback ?? 12);
+    const searchCandidates = allEntries.filter((e) => e.name.length > 0).slice(0, maxSearchFallback);
+    let searchBlocked = false;
+    const searchSettled = await mapWithConcurrency(
+      searchCandidates,
+      Math.min(3, DIRECTORY_MAX_OUTBOUND_CONCURRENCY),
+      async (entry) => {
+        if (searchBlocked || options.signal?.aborted) return null;
+        const searchUrl = `https://itunes.apple.com/search?term=${encodeURIComponent(entry.name)}&media=podcast&entity=podcast&limit=3&country=${cleanStorefront}`;
+        const res = await fetchJsonWithStatus<ItunesLookupResponse>(
+          searchUrl,
+          timeoutMs,
+          fetchImpl,
+          { headers: appleHeaders, signal: options.signal, runInSlot: options.runInSlot }
+        );
+        if (res.status === 403 || res.status === 429) {
+          searchBlocked = true;
+          console.warn(
+            JSON.stringify({
+              event: "directory_apple_search_http_error",
+              storefront: cleanStorefront,
+              status: res.status,
+            })
+          );
+          return null;
+        }
+        const results = res.data?.results;
+        if (!Array.isArray(results)) return null;
+        const exact = results.find(
+          (item) => String(item?.collectionId ?? item?.trackId ?? "").trim() === entry.id
+        );
+        return exact ? { id: entry.id, item: exact } : null;
+      }
+    );
+    for (const sr of searchSettled) {
+      if (sr.status === "fulfilled" && sr.value) {
+        lookupById.set(sr.value.id, sr.value.item);
+      }
     }
   }
 
@@ -2509,11 +2971,13 @@ export async function fetchApplePodcastsChartsForStorefront(
 /**
  * Fetches internal ReaderPod Django authority endpoint (`GET /v1/discover/catalog/directory-authority`).
  * Graceful no-op returning `{ sources: [], writers: [] }` if backend or worker secret is unavailable.
+ * Logs structured `console.warn` on timeout, non-200 HTTP response, or malformed JSON (zero silent drops).
  */
 export async function fetchDiscoverDirectoryAuthority(
   env: DirectorySyncEnv | undefined,
   fetchImpl: FetchLike = fetch,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { timeoutMs?: number; runInSlot?: OutboundSlotRunner } = {}
 ): Promise<{ sources: DirectoryCandidate[]; writers: DirectoryCandidate[] }> {
   if (!env) return { sources: [], writers: [] };
   const workerSecret = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
@@ -2524,42 +2988,89 @@ export async function fetchDiscoverDirectoryAuthority(
     return { sources: [], writers: [] };
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), DISCOVER_AUTHORITY_TIMEOUT_MS);
-  try {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-      "X-Worker-Secret": workerSecret,
-      "Cache-Control": "no-store, no-cache",
-    };
-    const init: RequestInit = {
-      method: "GET",
-      redirect: "manual",
-      signal: controller.signal,
-      headers,
-    };
+  const timeoutMs = options.timeoutMs ?? DISCOVER_AUTHORITY_TIMEOUT_MS;
+  const via = backendOrigin ? "backend_origin" : "django_container";
 
-    let resp: Response;
-    const authorityPath = "/v1/discover/catalog/directory-authority?limit=300&writers_limit=120";
-    if (backendOrigin) {
-      resp = await fetchImpl(`${backendOrigin}${authorityPath}`, init);
-    } else {
-      const container = getContainer(env.DJANGO_BACKEND as never, "primary");
-      resp = await container.fetch(
-        new Request(`https://django.readerpod.internal${authorityPath}`, init)
+  const execute = async (): Promise<{
+    sources: DirectoryCandidate[];
+    writers: DirectoryCandidate[];
+  }> => {
+    const startedAtMs = Date.now();
+    const { controller, cleanup } = createScopedAbortController(timeoutMs);
+    try {
+      const headers: Record<string, string> = {
+        Accept: "application/json",
+        "X-Worker-Secret": workerSecret,
+        "Cache-Control": "no-store, no-cache",
+      };
+      const init: RequestInit = {
+        method: "GET",
+        redirect: "manual",
+        signal: controller.signal,
+        headers,
+      };
+
+      let resp: Response;
+      const authorityPath = "/v1/discover/catalog/directory-authority?limit=300&writers_limit=120";
+      if (backendOrigin) {
+        resp = await fetchImpl(`${backendOrigin}${authorityPath}`, init);
+      } else {
+        const container = getContainer(env.DJANGO_BACKEND as never, "primary");
+        resp = await container.fetch(
+          new Request(`https://django.readerpod.internal${authorityPath}`, init)
+        );
+      }
+      if (!resp.ok) {
+        await resp.body?.cancel().catch(() => {});
+        console.warn(
+          JSON.stringify({
+            event: "directory_discover_authority_http_error",
+            status: resp.status,
+            via,
+            elapsed_ms: Date.now() - startedAtMs,
+          })
+        );
+        return { sources: [], writers: [] };
+      }
+      const remainingBodyMs = Math.max(100, timeoutMs - (Date.now() - startedAtMs));
+      const bytes = await readBoundedBytes(resp, FETCH_REGISTRY_MAX_BODY_BYTES, remainingBodyMs);
+      const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      let payload: unknown = null;
+      try {
+        payload = JSON.parse(rawText);
+      } catch (parseErr) {
+        console.warn(
+          JSON.stringify({
+            event: "directory_discover_authority_invalid_json",
+            via,
+            elapsed_ms: Date.now() - startedAtMs,
+            error: parseErr instanceof Error ? parseErr.message : String(parseErr),
+          })
+        );
+        return { sources: [], writers: [] };
+      }
+      return parseDiscoverAuthorityPayload(payload, now);
+    } catch (err) {
+      const isAbort =
+        controller.signal.aborted || (err instanceof Error && err.name === "AbortError");
+      console.warn(
+        JSON.stringify({
+          event: isAbort
+            ? "directory_discover_authority_timeout"
+            : "directory_discover_authority_error",
+          timeout_ms: timeoutMs,
+          elapsed_ms: Date.now() - startedAtMs,
+          via,
+          error: err instanceof Error ? err.message : String(err),
+        })
       );
-    }
-    if (!resp.ok) {
-      await resp.body?.cancel().catch(() => {});
       return { sources: [], writers: [] };
+    } finally {
+      cleanup();
     }
-    const payload = await resp.json().catch(() => null);
-    return parseDiscoverAuthorityPayload(payload, now);
-  } catch {
-    return { sources: [], writers: [] };
-  } finally {
-    clearTimeout(timer);
-  }
+  };
+
+  return options.runInSlot ? options.runInSlot(execute) : execute();
 }
 
 interface MergedFeedAccumulator {
@@ -3285,6 +3796,8 @@ export function assembleDynamicStarterPacks(
  * Runs a bounded conditional-GET (`If-None-Match` / `If-Modified-Since`) rolling liveness
  * probe against the oldest-probed feeds in `candidates`, updating `recent_posts_7d`,
  * `last_published_at`, `verified_at`, and `consecutive_failures` in `probeState`.
+ * Concurrency is strictly bounded (`<= 5`), and each `AbortController` timer starts only
+ * after acquiring an outbound slot.
  */
 export async function runRollingLivenessProbe(
   candidates: readonly DirectoryCandidate[],
@@ -3292,6 +3805,7 @@ export async function runRollingLivenessProbe(
   options: {
     batchSize?: number;
     fetchImpl?: FetchLike;
+    runInSlot?: OutboundSlotRunner;
     now?: Date;
   } = {}
 ): Promise<{ probedCount: number; probeState: DirectoryProbeState }> {
@@ -3333,117 +3847,129 @@ export async function runRollingLivenessProbe(
 
   const sevenDaysAgoMs = nowMs - 7 * 24 * 60 * 60 * 1000;
 
-  await Promise.allSettled(
-    selected.map(async ({ key, url }) => {
-      const prev = nextEntries[key];
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), PROBE_FETCH_TIMEOUT_MS);
-      try {
-        const headers: Record<string, string> = {
-          "User-Agent": READERPOD_FEED_UA,
-          Accept: "application/atom+xml, application/rss+xml, application/feed+json, application/xml, text/xml;q=0.9",
-        };
-        if (prev?.etag) headers["If-None-Match"] = prev.etag;
-        if (prev?.last_modified) headers["If-Modified-Since"] = prev.last_modified;
+  await mapWithConcurrency(
+    selected,
+    DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+    async ({ key, url }) => {
+      const execute = async (): Promise<void> => {
+        const prev = nextEntries[key];
+        const startedAtMs = Date.now();
+        const { controller, cleanup } = createScopedAbortController(PROBE_FETCH_TIMEOUT_MS);
+        try {
+          const headers: Record<string, string> = {
+            "User-Agent": READERPOD_FEED_UA,
+            Accept:
+              "application/atom+xml, application/rss+xml, application/feed+json, application/xml, text/xml;q=0.9",
+          };
+          if (prev?.etag) headers["If-None-Match"] = prev.etag;
+          if (prev?.last_modified) headers["If-Modified-Since"] = prev.last_modified;
 
-        const resp = await fetchImpl(url, {
-          method: "GET",
-          redirect: "follow",
-          signal: controller.signal,
-          headers,
-        });
+          const resp = await fetchImpl(url, {
+            method: "GET",
+            redirect: "follow",
+            signal: controller.signal,
+            headers,
+          });
 
-        const etag = resp.headers.get("ETag") || prev?.etag || null;
-        const lastModified = resp.headers.get("Last-Modified") || prev?.last_modified || null;
+          const etag = resp.headers.get("ETag") || prev?.etag || null;
+          const lastModified = resp.headers.get("Last-Modified") || prev?.last_modified || null;
 
-        if (resp.status === 304) {
-          await resp.body?.cancel().catch(() => {});
+          if (resp.status === 304) {
+            await resp.body?.cancel().catch(() => {});
+            nextEntries[key] = {
+              ...prev,
+              etag,
+              last_modified: lastModified,
+              last_probed_at: nowIso,
+              verified_at: nowIso,
+              consecutive_failures: 0,
+              last_status: 304,
+            };
+            return;
+          }
+
+          if (resp.status === 429) {
+            await resp.body?.cancel().catch(() => {});
+            nextEntries[key] = {
+              ...prev,
+              last_probed_at: nowIso,
+              consecutive_failures: prev?.consecutive_failures ?? 0,
+              last_status: 429,
+            };
+            return;
+          }
+
+          if (!resp.ok) {
+            await resp.body?.cancel().catch(() => {});
+            nextEntries[key] = {
+              ...prev,
+              last_probed_at: nowIso,
+              consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
+              last_status: resp.status,
+            };
+            return;
+          }
+
+          const remainingBodyMs = Math.max(100, PROBE_FETCH_TIMEOUT_MS - (Date.now() - startedAtMs));
+          const bytes = await readBoundedBytes(resp, PROBE_MAX_BODY_BYTES, remainingBodyMs);
+          const bodyText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+          const contentType = resp.headers.get("Content-Type") || "";
+          const doc = parseCanonicalFeed(bodyText, resp.url || url, { contentType, maxEntries: 30 });
+
+          if (!doc) {
+            nextEntries[key] = {
+              ...prev,
+              last_probed_at: nowIso,
+              consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
+              last_status: resp.status,
+            };
+            return;
+          }
+
+          let recentPosts7d = 0;
+          let lastPublishedAt: string | null = prev?.last_published_at ?? null;
+          for (const entry of doc.entries) {
+            const pubIso = normalizeIsoTimestamp(entry.published_at || entry.updated_at);
+            if (!pubIso) continue;
+            const pubMs = Date.parse(pubIso);
+            if (pubMs >= sevenDaysAgoMs && pubMs <= nowMs + 24 * 60 * 60 * 1000) {
+              recentPosts7d += 1;
+            }
+            if (!lastPublishedAt || pubIso > lastPublishedAt) {
+              lastPublishedAt = pubIso;
+            }
+          }
+
           nextEntries[key] = {
-            ...prev,
             etag,
             last_modified: lastModified,
             last_probed_at: nowIso,
             verified_at: nowIso,
+            recent_posts_7d: recentPosts7d,
+            last_published_at: lastPublishedAt,
             consecutive_failures: 0,
-            last_status: 304,
+            last_status: resp.status,
+            discovered_title: doc.title ? cleanText(doc.title, 120) : prev?.discovered_title ?? null,
+            discovered_subtitle: doc.description ? cleanText(doc.description, 160) : prev?.discovered_subtitle ?? null,
           };
-          return;
-        }
-
-        if (resp.status === 429) {
-          await resp.body?.cancel().catch(() => {});
-          nextEntries[key] = {
-            ...prev,
-            last_probed_at: nowIso,
-            consecutive_failures: prev?.consecutive_failures ?? 0,
-            last_status: 429,
-          };
-          return;
-        }
-
-        if (!resp.ok) {
-          await resp.body?.cancel().catch(() => {});
+        } catch {
           nextEntries[key] = {
             ...prev,
             last_probed_at: nowIso,
             consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
-            last_status: resp.status,
+            last_status: 0,
           };
-          return;
+        } finally {
+          cleanup();
         }
+      };
 
-        const bytes = await readBoundedBytes(resp, PROBE_MAX_BODY_BYTES, PROBE_FETCH_TIMEOUT_MS);
-        const bodyText = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
-        const contentType = resp.headers.get("Content-Type") || "";
-        const doc = parseCanonicalFeed(bodyText, resp.url || url, { contentType, maxEntries: 30 });
-
-        if (!doc) {
-          nextEntries[key] = {
-            ...prev,
-            last_probed_at: nowIso,
-            consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
-            last_status: resp.status,
-          };
-          return;
-        }
-
-        let recentPosts7d = 0;
-        let lastPublishedAt: string | null = prev?.last_published_at ?? null;
-        for (const entry of doc.entries) {
-          const pubIso = normalizeIsoTimestamp(entry.published_at || entry.updated_at);
-          if (!pubIso) continue;
-          const pubMs = Date.parse(pubIso);
-          if (pubMs >= sevenDaysAgoMs && pubMs <= nowMs + 24 * 60 * 60 * 1000) {
-            recentPosts7d += 1;
-          }
-          if (!lastPublishedAt || pubIso > lastPublishedAt) {
-            lastPublishedAt = pubIso;
-          }
-        }
-
-        nextEntries[key] = {
-          etag,
-          last_modified: lastModified,
-          last_probed_at: nowIso,
-          verified_at: nowIso,
-          recent_posts_7d: recentPosts7d,
-          last_published_at: lastPublishedAt,
-          consecutive_failures: 0,
-          last_status: resp.status,
-          discovered_title: doc.title ? cleanText(doc.title, 120) : prev?.discovered_title ?? null,
-          discovered_subtitle: doc.description ? cleanText(doc.description, 160) : prev?.discovered_subtitle ?? null,
-        };
-      } catch {
-        nextEntries[key] = {
-          ...prev,
-          last_probed_at: nowIso,
-          consecutive_failures: (prev?.consecutive_failures ?? 0) + 1,
-          last_status: 0,
-        };
-      } finally {
-        clearTimeout(timer);
+      if (options.runInSlot) {
+        await options.runInSlot(execute);
+      } else {
+        await execute();
       }
-    })
+    }
   );
 
   // Prune probe state to bounded size (keep most recently probed)
@@ -3479,6 +4005,8 @@ async function resolveTrendSignalsToCandidates(
     maxDiscoveryProbes: number;
     fetchImpl: FetchLike;
     timeoutMs: number;
+    runInSlot?: OutboundSlotRunner;
+    signal?: AbortSignal;
     now: Date;
   }
 ): Promise<DirectoryCandidate[]> {
@@ -3497,7 +4025,8 @@ async function resolveTrendSignalsToCandidates(
       exactExisting?.feed_url ??
       exactIndexed ??
       apexExisting?.feed_url ??
-      lookupDomainInIndex(domainIndex, sig.domain);
+      lookupDomainInIndex(domainIndex, sig.domain) ??
+      resolveProtocolNativeFeedUrl(sig.siteUrl);
     if (resolvedFeedUrl && isSafePublicHttpUrl(resolvedFeedUrl) && !isThirdPartyFeedProxyUrl(resolvedFeedUrl)) {
       const { siteUrl, siteDomain } = extractDomainAndSite(existing?.site_url || sig.siteUrl, resolvedFeedUrl);
       const title =
@@ -3539,11 +4068,17 @@ async function resolveTrendSignalsToCandidates(
     .slice(0, Math.max(0, options.maxDiscoveryProbes));
 
   if (toProbe.length > 0) {
-    const discovered = await Promise.allSettled(
-      toProbe.map(async (sig): Promise<DirectoryCandidate | null> => {
+    const discovered = await mapWithConcurrency(
+      toProbe,
+      DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+      async (sig): Promise<DirectoryCandidate | null> => {
         const homeUrl = sig.siteUrl;
         if (!isSafePublicHttpUrl(homeUrl)) return null;
-        const resp = await fetchTextWithTimeout(homeUrl, Math.min(options.timeoutMs, 3_500), options.fetchImpl);
+        const resp = await fetchTextWithTimeout(homeUrl, Math.min(options.timeoutMs, 3_500), options.fetchImpl, {
+          maxBytes: FETCH_FEED_MAX_BODY_BYTES,
+          signal: options.signal,
+          runInSlot: options.runInSlot,
+        });
         if (resp.status !== 200 || !resp.text) return null;
         const alternates = discoverAlternateFeedUrlsFromHtml(resp.text.slice(0, 131_072), homeUrl);
         const safeAlt = alternates.find((u) => isSafePublicHttpUrl(u) && !isThirdPartyFeedProxyUrl(u));
@@ -3573,7 +4108,7 @@ async function resolveTrendSignalsToCandidates(
           verified_at: options.now.toISOString(),
           is_writer_entry: sig.treatAsWriter,
         };
-      })
+      }
     );
 
     for (const res of discovered) {
@@ -3633,6 +4168,7 @@ async function refreshOpenRegistries(
     forceRefresh: boolean;
     fetchImpl: FetchLike;
     timeoutMs: number;
+    runInSlot?: OutboundSlotRunner;
     now: Date;
   }
 ): Promise<{
@@ -3660,6 +4196,8 @@ async function refreshOpenRegistries(
     const res = await fetchTextWithTimeout(smallwebEntry.url, options.timeoutMs, options.fetchImpl, {
       etag: prev?.etag,
       lastModified: prev?.last_modified,
+      maxBytes: FETCH_REGISTRY_MAX_BODY_BYTES,
+      runInSlot: options.runInSlot,
     });
     if (res.status === 200 && res.text) {
       const parsedMap = parseSmallwebDomainIndex(res.text);
@@ -3687,7 +4225,7 @@ async function refreshOpenRegistries(
   );
   sourceStats.kagisearch_smallweb_index = domainIndex.size;
 
-  // 2. Fetch remaining open-licensed MIT/CC0 registries in parallel (with ETag reuse!)
+  // 2. Flatten remaining open-licensed MIT/CC0 registries and fetch with bounded concurrency (<= 5)
   const registryIds = [
     "timqian_chinese_indie_blogs",
     "tidings_rss",
@@ -3698,83 +4236,106 @@ async function refreshOpenRegistries(
   ] as const;
 
   if (shouldFetchRegistries) {
-    await Promise.allSettled(
-      registryIds.map(async (id) => {
-        const entry = manifestById.get(id);
-        if (!entry) return;
-        const prev = nextSources[id];
+    type RegistryFetchTask =
+      | { kind: "plenary_country"; url: string; language: string }
+      | {
+          kind: "single";
+          id:
+            | "timqian_chinese_indie_blogs"
+            | "tidings_rss"
+            | "yamadashy_tech_blogs"
+            | "tuan3w_awesome_tech_rss"
+            | "maczniak_korean_techblog";
+          url: string;
+        };
 
-        if (id === "plenaryapp_awesome_rss" && Array.isArray(entry.country_feeds)) {
-          const countryResults = await Promise.allSettled(
-            entry.country_feeds.map(async (cf) => {
-              const res = await fetchTextWithTimeout(cf.url, options.timeoutMs, options.fetchImpl);
-              if (res.status === 200 && res.text) {
-                return parseOpmlFeeds(res.text, {
-                  defaultLanguage: cf.language,
-                  sourceId: "plenaryapp_awesome_rss",
-                  defaultCategories: ["news"],
-                });
-              }
-              return [] as DirectoryCandidate[];
-            })
-          );
-          const mergedPlenary: DirectoryCandidate[] = [];
-          for (const cr of countryResults) {
-            if (cr.status === "fulfilled") mergedPlenary.push(...cr.value);
-          }
-          if (mergedPlenary.length > 0) {
-            nextSources[id] = {
-              etag: null,
-              last_modified: null,
-              fetched_at: nowIso,
-              candidates: mergedPlenary,
-            };
+    const tasks: RegistryFetchTask[] = [];
+    for (const id of registryIds) {
+      const entry = manifestById.get(id);
+      if (!entry) continue;
+      if (id === "plenaryapp_awesome_rss" && Array.isArray(entry.country_feeds)) {
+        for (const cf of entry.country_feeds) {
+          tasks.push({ kind: "plenary_country", url: cf.url, language: cf.language });
+        }
+      } else if (id !== "plenaryapp_awesome_rss" && entry.url) {
+        tasks.push({ kind: "single", id, url: entry.url });
+      }
+    }
+
+    const mergedPlenary: DirectoryCandidate[] = [];
+    await mapWithConcurrency(
+      tasks,
+      DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+      async (task) => {
+        if (task.kind === "plenary_country") {
+          const res = await fetchTextWithTimeout(task.url, options.timeoutMs, options.fetchImpl, {
+            maxBytes: FETCH_REGISTRY_MAX_BODY_BYTES,
+            runInSlot: options.runInSlot,
+          });
+          if (res.status === 200 && res.text) {
+            const parsed = parseOpmlFeeds(res.text, {
+              defaultLanguage: task.language,
+              sourceId: "plenaryapp_awesome_rss",
+              defaultCategories: ["news"],
+            });
+            mergedPlenary.push(...parsed);
           }
           return;
         }
 
-        if (!entry.url) return;
-        const res = await fetchTextWithTimeout(entry.url, options.timeoutMs, options.fetchImpl, {
+        const prev = nextSources[task.id];
+        const res = await fetchTextWithTimeout(task.url, options.timeoutMs, options.fetchImpl, {
           etag: prev?.etag,
           lastModified: prev?.last_modified,
+          maxBytes: FETCH_REGISTRY_MAX_BODY_BYTES,
+          runInSlot: options.runInSlot,
         });
         if (res.status === 304 && prev) {
-          nextSources[id] = { ...prev, fetched_at: nowIso };
+          nextSources[task.id] = { ...prev, fetched_at: nowIso };
           return;
         }
         if (res.status !== 200 || !res.text) return;
 
         let parsed: DirectoryCandidate[] = [];
-        if (id === "timqian_chinese_indie_blogs") {
+        if (task.id === "timqian_chinese_indie_blogs") {
           parsed = parseTimqianBlogsCsv(res.text);
-        } else if (id === "tidings_rss") {
+        } else if (task.id === "tidings_rss") {
           try {
             parsed = parseTidingsFeedsJson(JSON.parse(res.text));
           } catch {
             parsed = [];
           }
-        } else if (id === "yamadashy_tech_blogs") {
+        } else if (task.id === "yamadashy_tech_blogs") {
           parsed = parseYamadashyFeedInfoList(res.text);
-        } else if (id === "tuan3w_awesome_tech_rss") {
+        } else if (task.id === "tuan3w_awesome_tech_rss") {
           parsed = parseOpmlFeeds(res.text, {
             defaultLanguage: "en",
             sourceId: "tuan3w_awesome_tech_rss",
             defaultCategories: ["engineering", "ai-tech"],
           });
-        } else if (id === "maczniak_korean_techblog") {
+        } else if (task.id === "maczniak_korean_techblog") {
           parsed = parseKoreanTechBlogsMarkdown(res.text, domainIndex);
         }
 
         if (parsed.length > 0) {
-          nextSources[id] = {
+          nextSources[task.id] = {
             etag: res.etag,
             last_modified: res.lastModified,
             fetched_at: nowIso,
             candidates: parsed,
           };
         }
-      })
+      }
     );
+
+    if (mergedPlenary.length > 0) {
+      nextSources.plenaryapp_awesome_rss = {
+        etag: null,
+        last_modified: null,
+        fetched_at: nowIso,
+        candidates: mergedPlenary,
+      };
+    }
   }
 
   const allCandidates: DirectoryCandidate[] = [];
@@ -3803,18 +4364,432 @@ async function refreshOpenRegistries(
 }
 
 /**
+ * Ultra-fast cold bootstrap path (`mode === "fast_bootstrap"`):
+ * - NEVER fetches the 12 GitHub registries or wakes `DjangoBackendContainer` / `RssHubContainer`.
+ * - Fetches ONLY the fastest lightweight live sources for the requested `langs` under a hard
+ *   `2,200ms` overall deadline, preserving all partial results that finish before the deadline.
+ * - Defers `JSON.stringify` + R2 persistence inside `ctx.waitUntil` so writes NEVER block HTTP.
+ * - In Staging (`READERPOD_ENVIRONMENT === "staging"`), NEVER writes a partial snapshot over
+ *   `feeds/directory-live/v2.json` so Staging cannot shadow Production's full R2 snapshot.
+ */
+async function runFastBootstrapSync(
+  env: DirectorySyncEnv | undefined,
+  options: SyncLiveDirectoryOptions,
+  now: Date,
+  runInSlot: OutboundSlotRunner
+): Promise<SyncLiveDirectoryResult> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const nowIso = now.toISOString();
+  const bucket = env?.CONTENT_BUCKET;
+  const isStaging = isStagingDirectoryEnv(env);
+  const budgetMs = Math.max(50, options.bootstrapBudgetMs ?? FAST_BOOTSTRAP_BUDGET_MS);
+  const deadlineMs = Date.now() + budgetMs;
+  const remainingMs = (): number => Math.max(50, deadlineMs - Date.now());
+
+  const manifestById = new Map(
+    DIRECTORY_CONFIG.authoritative_sources_manifest.map((entry) => [entry.id, entry])
+  );
+
+  const normalizedLangs = options.langs ? parseLanguageFilter(options.langs) : null;
+  const langSet =
+    normalizedLangs && normalizedLangs.length > 0
+      ? new Set(normalizedLangs.map((l) => l.toLowerCase()))
+      : null;
+  const wantsLang = (code: string): boolean => !langSet || langSet.has(code.toLowerCase());
+
+  const storefronts: string[] = [];
+  if (options.storefronts && options.storefronts.length > 0) {
+    storefronts.push(...options.storefronts);
+  } else if (langSet) {
+    const seenSf = new Set<string>();
+    for (const rawLang of normalizedLangs ?? []) {
+      const sf = LANGUAGE_TO_APPLE_STOREFRONT[rawLang];
+      if (sf && !seenSf.has(sf)) {
+        seenSf.add(sf);
+        storefronts.push(sf);
+      }
+    }
+  } else {
+    storefronts.push("us", "cn", "jp");
+  }
+
+  const bootstrapAbort = new AbortController();
+  const allCandidates: DirectoryCandidate[] = [];
+  const allTrendSignals: DomainTrendSignal[] = [];
+  const sourceStats: Record<string, number> = {
+    apple_podcasts_top: 0,
+    discover_authority: 0,
+    rsshub_container_popular: 0,
+  };
+  let domainIndex = new Map<string, string>();
+
+  const fastTasks: Array<() => Promise<void>> = [];
+
+  if (bucket) {
+    fastTasks.push(async () => {
+      const existingIndex = await readLiveDomainIndex(env);
+      if (existingIndex.size > 0) {
+        domainIndex = existingIndex;
+      }
+    });
+  }
+
+  for (const sf of storefronts) {
+    fastTasks.push(async () => {
+      const pods = await fetchApplePodcastsChartsForStorefront(sf, {
+        fetchImpl,
+        timeoutMs: Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        includeGenres: false,
+        maxLookupEntries: APPLE_LOOKUP_BATCH_SIZE,
+        maxSearchFallback: 4,
+        signal: bootstrapAbort.signal,
+        runInSlot,
+        now,
+      });
+      if (pods.length > 0) {
+        allCandidates.push(...pods);
+        sourceStats.apple_podcasts_top = (sourceStats.apple_podcasts_top ?? 0) + pods.length;
+      }
+    });
+  }
+
+  if (wantsLang("en")) {
+    fastTasks.push(async () => {
+      const hnPayload = await fetchJsonWithTimeout<unknown>(
+        manifestById.get("hn_algolia")?.url ||
+          "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>100&hitsPerPage=100",
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { signal: bootstrapAbort.signal, runInSlot }
+      );
+      const signals = parseHnAlgoliaStories(hnPayload);
+      sourceStats.hn_algolia = signals.length;
+      allTrendSignals.push(...signals);
+    });
+    fastTasks.push(async () => {
+      const lobstersHottest = await fetchJsonWithTimeout<unknown>(
+        "https://lobste.rs/hottest.json",
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { signal: bootstrapAbort.signal, runInSlot }
+      );
+      const signals = parseLobstersStories(lobstersHottest, {
+        sourceId: "lobsters",
+        badge: "Lobsters",
+        defaultLanguage: "en",
+      });
+      sourceStats.lobsters = signals.length;
+      allTrendSignals.push(...signals);
+    });
+    if (langSet) {
+      fastTasks.push(async () => {
+        const kagiRes = await fetchTextWithTimeout(
+          manifestById.get("kagi_smallweb_atom")?.url || "https://kagi.com/api/v1/smallweb/feed/",
+          Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+          fetchImpl,
+          { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
+        );
+        if (kagiRes.status === 200 && kagiRes.text) {
+          const parsedKagi = parseAuthorityFeedSource(
+            kagiRes.text,
+            "https://kagi.com/api/v1/smallweb/feed/",
+            {
+              sourceId: "kagi_smallweb_atom",
+              badge: "Kagi Small Web",
+              language: "en",
+              defaultCategories: ["writers", "culture"],
+              registerSelfAsFeed: false,
+              treatLinkedAsWriters: true,
+              now,
+            }
+          );
+          sourceStats.kagi_smallweb_atom = parsedKagi.domainSignals.length;
+          allTrendSignals.push(...parsedKagi.domainSignals);
+        }
+      });
+    }
+  }
+
+  if (wantsLang("ja")) {
+    const hatenaItUrl =
+      manifestById.get("hatena_hotentry")?.urls?.[0] || "https://b.hatena.ne.jp/hotentry/it.rss";
+    fastTasks.push(async () => {
+      const res = await fetchTextWithTimeout(
+        hatenaItUrl,
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
+      );
+      if (res.status === 200 && res.text) {
+        const parsed = parseAuthorityFeedSource(res.text, hatenaItUrl, {
+          sourceId: "hatena_hotentry",
+          badge: "Hatena IT",
+          language: "ja",
+          defaultCategories: ["ai-tech", "engineering"],
+          registerSelfAsFeed: true,
+          now,
+        });
+        if (parsed.selfCandidate) allCandidates.push(parsed.selfCandidate);
+        sourceStats.hatena_hotentry = parsed.domainSignals.length;
+        allTrendSignals.push(...parsed.domainSignals);
+      }
+    });
+    fastTasks.push(async () => {
+      const zennUrl = manifestById.get("zenn_feed")?.url || "https://zenn.dev/feed";
+      const res = await fetchTextWithTimeout(
+        zennUrl,
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
+      );
+      if (res.status === 200 && res.text) {
+        const parsed = parseAuthorityFeedSource(res.text, zennUrl, {
+          sourceId: "zenn_feed",
+          badge: "Zenn",
+          language: "ja",
+          defaultCategories: ["engineering", "ai-tech"],
+          registerSelfAsFeed: true,
+          now,
+        });
+        if (parsed.selfCandidate) allCandidates.push(parsed.selfCandidate);
+        sourceStats.zenn_feed = parsed.selfCandidate ? 1 : 0;
+      }
+    });
+  }
+
+  if (wantsLang("ko")) {
+    const geekUrl = manifestById.get("geeknews_rss")?.url || "https://news.hada.io/rss/news";
+    fastTasks.push(async () => {
+      const res = await fetchTextWithTimeout(
+        geekUrl,
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
+      );
+      if (res.status === 200 && res.text) {
+        const parsed = parseAuthorityFeedSource(res.text, geekUrl, {
+          sourceId: "geeknews_rss",
+          badge: "GeekNews",
+          language: "ko",
+          defaultCategories: ["ai-tech", "engineering"],
+          registerSelfAsFeed: true,
+          now,
+        });
+        if (parsed.selfCandidate) allCandidates.push(parsed.selfCandidate);
+        allTrendSignals.push(...parsed.domainSignals);
+        sourceStats.geeknews_rss = (parsed.selfCandidate ? 1 : 0) + parsed.domainSignals.length;
+      }
+    });
+  }
+
+  if (wantsLang("fr")) {
+    const jdhUrl =
+      manifestById.get("journalduhacker")?.url || "https://www.journalduhacker.net/hottest.json";
+    fastTasks.push(async () => {
+      const jdhPayload = await fetchJsonWithTimeout<unknown>(
+        jdhUrl,
+        Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+        fetchImpl,
+        { signal: bootstrapAbort.signal, runInSlot }
+      );
+      const signals = parseLobstersStories(jdhPayload, {
+        sourceId: "journalduhacker",
+        badge: "Journal du Hacker",
+        defaultLanguage: "fr",
+      });
+      sourceStats.journalduhacker = signals.length;
+      allTrendSignals.push(...signals);
+    });
+    if (langSet) {
+      const linuxfrUrl = manifestById.get("linuxfr_atom")?.url || "https://linuxfr.org/news.atom";
+      fastTasks.push(async () => {
+        const res = await fetchTextWithTimeout(
+          linuxfrUrl,
+          Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
+          fetchImpl,
+          { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
+        );
+        if (res.status === 200 && res.text) {
+          const parsed = parseAuthorityFeedSource(res.text, linuxfrUrl, {
+            sourceId: "linuxfr_atom",
+            badge: "LinuxFr",
+            language: "fr",
+            defaultCategories: ["engineering", "news"],
+            registerSelfAsFeed: true,
+            now,
+          });
+          if (parsed.selfCandidate) allCandidates.push(parsed.selfCandidate);
+          allTrendSignals.push(...parsed.domainSignals);
+          sourceStats.linuxfr_atom = (parsed.selfCandidate ? 1 : 0) + parsed.domainSignals.length;
+        }
+      });
+    }
+  }
+
+  let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+  const deadlinePromise = new Promise<void>((resolve) => {
+    deadlineTimer = setTimeout(() => {
+      bootstrapAbort.abort();
+      resolve();
+    }, budgetMs);
+  });
+
+  const workPromise = mapWithConcurrency(
+    fastTasks,
+    DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
+    async (task) => {
+      if (bootstrapAbort.signal.aborted) return;
+      await task();
+    }
+  ).then(() => undefined);
+
+  try {
+    await Promise.race([workPromise, deadlinePromise]);
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+  }
+
+  const existingByDomain = new Map<string, DirectoryCandidate>();
+  for (const cand of allCandidates) {
+    if (cand.transport !== "direct_rss") continue;
+    const host = normalizeDomain(cand.site_domain);
+    if (host && !existingByDomain.has(host)) existingByDomain.set(host, cand);
+    if (host && !isMultiTenantPlatformHost(host)) {
+      const apex = registrableDomain(host);
+      if (
+        apex &&
+        (host === apex || host === `blog.${apex}` || host === `feeds.${apex}`) &&
+        !existingByDomain.has(apex)
+      ) {
+        existingByDomain.set(apex, cand);
+      }
+    }
+  }
+
+  const resolvedTrendCandidates = await resolveTrendSignalsToCandidates(
+    allTrendSignals,
+    domainIndex,
+    existingByDomain,
+    {
+      maxDiscoveryProbes: 0,
+      fetchImpl,
+      timeoutMs: FETCH_BOOTSTRAP_TIMEOUT_MS,
+      now,
+    }
+  );
+  allCandidates.push(...resolvedTrendCandidates);
+
+  const emptyProbeState: DirectoryProbeState = {
+    schema_version: 1,
+    updated_at: nowIso,
+    entries: {},
+  };
+  const { items, writers, droppedDeadCount } = buildRankedDirectoryItems(
+    allCandidates,
+    emptyProbeState,
+    now
+  );
+
+  const defaultStarterPacks = assembleDynamicStarterPacks(
+    DIRECTORY_CONFIG.starter_pack_recipes,
+    items,
+    {
+      langs: null,
+      rsshubEnabled: resolveRssHubTransport(env).kind !== "none",
+    }
+  );
+
+  const snapshot: LiveDirectorySnapshot = {
+    schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+    generated_at: nowIso,
+    realtime_synced_at: nowIso,
+    // Mark registries epoch so the very next scheduled Cron tick upgrades this fast bootstrap to a full sync.
+    registry_synced_at: "1970-01-01T00:00:00.000Z",
+    items,
+    writers,
+    starter_packs: defaultStarterPacks,
+    route_builders: DIRECTORY_CONFIG.route_builders,
+  };
+
+  const domainsObj: Record<string, string> = {};
+  let domCount = 0;
+  for (const [host, feedUrl] of domainIndex.entries()) {
+    if (domCount >= MAX_DOMAIN_INDEX_ENTRIES) break;
+    domainsObj[host] = feedUrl;
+    domCount += 1;
+  }
+  const domainIndexSnapshot: LiveDomainIndexSnapshot = {
+    schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
+    generated_at: nowIso,
+    domains: domainsObj,
+  };
+
+  // In Staging, NEVER write a partial fast_bootstrap snapshot over `feeds/directory-live/v2.json`
+  // so Staging cannot shadow Production's full Zone A read-through snapshot.
+  if (bucket && items.length > 0 && !isStaging) {
+    const putOpts: R2PutOptions = {
+      httpMetadata: { contentType: "application/json; charset=utf-8" },
+    };
+    const persistAsync = async (): Promise<void> => {
+      try {
+        const writes: Promise<unknown>[] = [
+          bucket.put(DIRECTORY_LIVE_SNAPSHOT_R2_KEY, JSON.stringify(snapshot), putOpts),
+        ];
+        if (domCount > 0) {
+          writes.push(
+            bucket.put(DIRECTORY_DOMAIN_INDEX_R2_KEY, JSON.stringify(domainIndexSnapshot), putOpts)
+          );
+        }
+        await Promise.allSettled(writes);
+      } catch (err) {
+        console.warn(
+          JSON.stringify({
+            event: "directory_bootstrap_r2_write_failed",
+            error: err instanceof Error ? err.message : String(err),
+          })
+        );
+      }
+    };
+
+    if (options.ctx && typeof options.ctx.waitUntil === "function") {
+      options.ctx.waitUntil(
+        new Promise<void>((resolve) => setTimeout(resolve, 0)).then(persistAsync)
+      );
+    } else {
+      await persistAsync();
+    }
+  }
+
+  return {
+    snapshot,
+    domainIndex: domainIndexSnapshot,
+    sourceStats,
+    probedCount: 0,
+    droppedDeadCount,
+  };
+}
+
+/**
  * Runs a full, realtime, or fast-bootstrap live authoritative directory sync, materializing
  * atomic R2 snapshots (`v2.json`, `v2-domain-index.json`, `probe-state.json`, `registry-cache.json`).
+ * All outbound HTTP fetches share a 5-slot concurrency pool so Cloudflare Workers' 6-connection
+ * cap is never saturated and per-request timers only start after acquiring a slot.
  */
 export async function syncLiveFeedDirectory(
   env: DirectorySyncEnv | undefined,
   options: SyncLiveDirectoryOptions = {}
 ): Promise<SyncLiveDirectoryResult> {
   const mode = options.mode ?? "full";
-  const fetchImpl = options.fetchImpl ?? fetch;
   const now = options.now ?? new Date();
+  const runInSlot = createOutboundSlotRunner(DIRECTORY_MAX_OUTBOUND_CONCURRENCY);
+
+  if (mode === "fast_bootstrap") {
+    return runFastBootstrapSync(env, options, now, runInSlot);
+  }
+
+  const fetchImpl = options.fetchImpl ?? fetch;
   const nowIso = now.toISOString();
-  const timeoutMs = mode === "fast_bootstrap" ? FETCH_BOOTSTRAP_TIMEOUT_MS : FETCH_DEFAULT_TIMEOUT_MS;
+  const timeoutMs = FETCH_DEFAULT_TIMEOUT_MS;
   const bucket = env?.CONTENT_BUCKET;
 
   const [existingRegistryCache, existingProbeState, existingSnapshot] = await Promise.all([
@@ -3837,89 +4812,143 @@ export async function syncLiveFeedDirectory(
       ? options.storefronts
       : appleConfig?.storefronts ?? ["us", "cn", "tw", "jp", "kr", "fr", "es"];
 
-  const includeAppleGenres = mode !== "fast_bootstrap";
   const shouldRefreshRegistries = mode === "full" || !existingRegistryCache;
   const shouldFetchRssHub = mode === "full" && resolveRssHubTransport(env).kind !== "none";
 
-  // Execute registries + all realtime APIs + Discover DB authority + RSSHub Container in parallel
-  const [
-    registryRes,
-    appleResults,
-    hnPayload,
-    lobstersHottest,
-    lobstersActive,
-    kagiAtomRes,
-    hatenaResults,
-    zennRes,
-    qiitaRes,
-    jdhPayload,
-    linuxfrRes,
-    geeknewsRes,
-    discoverAuthority,
-    rsshubCandidates,
-  ] = await Promise.all([
+  // Execute registries, Apple storefronts, live sources, Discover DB authority, and RSSHub
+  // concurrently while sharing the 5-slot outbound HTTP limiter.
+  let hnPayload: unknown = null;
+  let lobstersHottest: unknown = null;
+  let lobstersActive: unknown = null;
+  let kagiAtomRes: { status: number; text: string | null; etag: string | null; lastModified: string | null } = {
+    status: 0,
+    text: null,
+    etag: null,
+    lastModified: null,
+  };
+  const hatenaResults: Array<{
+    url: string;
+    res: { status: number; text: string | null; etag: string | null; lastModified: string | null };
+  }> = [];
+  let zennRes = { status: 0, text: null as string | null, etag: null as string | null, lastModified: null as string | null };
+  let qiitaRes = { status: 0, text: null as string | null, etag: null as string | null, lastModified: null as string | null };
+  let jdhPayload: unknown = null;
+  let linuxfrRes = { status: 0, text: null as string | null, etag: null as string | null, lastModified: null as string | null };
+  let geeknewsRes = { status: 0, text: null as string | null, etag: null as string | null, lastModified: null as string | null };
+
+  const hatenaUrls = manifestById.get("hatena_hotentry")?.urls ?? [
+    "https://b.hatena.ne.jp/hotentry/it.rss",
+    "https://b.hatena.ne.jp/hotentry/economics.rss",
+    "https://b.hatena.ne.jp/hotentry/knowledge.rss",
+  ];
+
+  const liveSourceTasks: Array<() => Promise<void>> = [
+    async () => {
+      hnPayload = await fetchJsonWithTimeout<unknown>(
+        manifestById.get("hn_algolia")?.url ||
+          "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>100&hitsPerPage=100",
+        timeoutMs,
+        fetchImpl,
+        { runInSlot }
+      );
+    },
+    async () => {
+      lobstersHottest = await fetchJsonWithTimeout<unknown>(
+        "https://lobste.rs/hottest.json",
+        timeoutMs,
+        fetchImpl,
+        { runInSlot }
+      );
+    },
+    async () => {
+      lobstersActive = await fetchJsonWithTimeout<unknown>(
+        "https://lobste.rs/active.json",
+        timeoutMs,
+        fetchImpl,
+        { runInSlot }
+      );
+    },
+    async () => {
+      kagiAtomRes = await fetchTextWithTimeout(
+        manifestById.get("kagi_smallweb_atom")?.url || "https://kagi.com/api/v1/smallweb/feed/",
+        timeoutMs,
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
+      );
+    },
+    ...hatenaUrls.map((u) => async () => {
+      const res = await fetchTextWithTimeout(u, timeoutMs, fetchImpl, {
+        maxBytes: FETCH_FEED_MAX_BODY_BYTES,
+        runInSlot,
+      });
+      hatenaResults.push({ url: u, res });
+    }),
+    async () => {
+      zennRes = await fetchTextWithTimeout(
+        manifestById.get("zenn_feed")?.url || "https://zenn.dev/feed",
+        timeoutMs,
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
+      );
+    },
+    async () => {
+      qiitaRes = await fetchTextWithTimeout(
+        manifestById.get("qiita_popular")?.url || "https://qiita.com/popular-items/feed",
+        timeoutMs,
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
+      );
+    },
+    async () => {
+      jdhPayload = await fetchJsonWithTimeout<unknown>(
+        manifestById.get("journalduhacker")?.url || "https://www.journalduhacker.net/hottest.json",
+        timeoutMs,
+        fetchImpl,
+        { runInSlot }
+      );
+    },
+    async () => {
+      linuxfrRes = await fetchTextWithTimeout(
+        manifestById.get("linuxfr_atom")?.url || "https://linuxfr.org/news.atom",
+        timeoutMs,
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
+      );
+    },
+    async () => {
+      geeknewsRes = await fetchTextWithTimeout(
+        manifestById.get("geeknews_rss")?.url || "https://news.hada.io/rss/news",
+        timeoutMs,
+        fetchImpl,
+        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
+      );
+    },
+  ];
+
+  const [registryRes, appleResults, , discoverAuthority, rsshubCandidates] = await Promise.all([
     refreshOpenRegistries(existingRegistryCache, {
       forceRefresh: shouldRefreshRegistries,
       fetchImpl,
       timeoutMs,
+      runInSlot,
       now,
     }),
-    Promise.allSettled(
-      storefronts.map((sf) =>
-        fetchApplePodcastsChartsForStorefront(sf, {
-          fetchImpl,
-          timeoutMs,
-          includeGenres: includeAppleGenres,
-          now,
-        })
-      )
+    mapWithConcurrency(storefronts, 2, (sf) =>
+      fetchApplePodcastsChartsForStorefront(sf, {
+        fetchImpl,
+        timeoutMs,
+        includeGenres: true,
+        runInSlot,
+        now,
+      })
     ),
-    fetchJsonWithTimeout<unknown>(
-      manifestById.get("hn_algolia")?.url ||
-        "https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>100&hitsPerPage=100",
-      timeoutMs,
-      fetchImpl
-    ),
-    fetchJsonWithTimeout<unknown>("https://lobste.rs/hottest.json", timeoutMs, fetchImpl),
-    fetchJsonWithTimeout<unknown>("https://lobste.rs/active.json", timeoutMs, fetchImpl),
-    fetchTextWithTimeout(
-      manifestById.get("kagi_smallweb_atom")?.url || "https://kagi.com/api/v1/smallweb/feed/",
-      timeoutMs,
-      fetchImpl
-    ),
-    Promise.allSettled(
-      (
-        manifestById.get("hatena_hotentry")?.urls ?? [
-          "https://b.hatena.ne.jp/hotentry/it.rss",
-          "https://b.hatena.ne.jp/hotentry/economics.rss",
-          "https://b.hatena.ne.jp/hotentry/knowledge.rss",
-        ]
-      ).map(async (u) => ({ url: u, res: await fetchTextWithTimeout(u, timeoutMs, fetchImpl) }))
-    ),
-    fetchTextWithTimeout(manifestById.get("zenn_feed")?.url || "https://zenn.dev/feed", timeoutMs, fetchImpl),
-    fetchTextWithTimeout(
-      manifestById.get("qiita_popular")?.url || "https://qiita.com/popular-items/feed",
-      timeoutMs,
-      fetchImpl
-    ),
-    fetchJsonWithTimeout<unknown>(
-      manifestById.get("journalduhacker")?.url || "https://www.journalduhacker.net/hottest.json",
-      timeoutMs,
-      fetchImpl
-    ),
-    fetchTextWithTimeout(
-      manifestById.get("linuxfr_atom")?.url || "https://linuxfr.org/news.atom",
-      timeoutMs,
-      fetchImpl
-    ),
-    fetchTextWithTimeout(
-      manifestById.get("geeknews_rss")?.url || "https://news.hada.io/rss/news",
-      timeoutMs,
-      fetchImpl
-    ),
-    fetchDiscoverDirectoryAuthority(env, fetchImpl, now),
+    mapWithConcurrency(liveSourceTasks, DIRECTORY_MAX_OUTBOUND_CONCURRENCY, (task) => task()),
+    fetchDiscoverDirectoryAuthority(env, fetchImpl, now, {
+      timeoutMs: DISCOVER_AUTHORITY_TIMEOUT_MS,
+      runInSlot,
+    }),
     shouldFetchRssHub
-      ? fetchRssHubContainerPopularRoutes(env, fetchImpl, now)
+      ? fetchRssHubContainerPopularRoutes(env, fetchImpl, now, { runInSlot })
       : Promise.resolve<DirectoryCandidate[]>([]),
   ]);
 
@@ -4038,13 +5067,13 @@ export async function syncLiveFeedDirectory(
   // Hatena Bookmark Hotentry
   let hatenaSignalCount = 0;
   for (const hr of hatenaResults) {
-    if (hr.status !== "fulfilled" || hr.value.res.status !== 200 || !hr.value.res.text) continue;
-    const feedUrl = hr.value.url;
+    if (hr.res.status !== 200 || !hr.res.text) continue;
+    const feedUrl = hr.url;
     const isIt = feedUrl.includes("/it.rss");
     const isEcon = feedUrl.includes("/economics.rss");
     const badge = isIt ? "Hatena IT" : isEcon ? "Hatena Economics" : "Hatena Knowledge";
     const cats = isIt ? ["ai-tech", "engineering"] : isEcon ? ["finance", "news"] : ["science", "culture"];
-    const parsedHatena = parseAuthorityFeedSource(hr.value.res.text, feedUrl, {
+    const parsedHatena = parseAuthorityFeedSource(hr.res.text, feedUrl, {
       sourceId: "hatena_hotentry",
       badge,
       language: "ja",
@@ -4130,19 +5159,20 @@ export async function syncLiveFeedDirectory(
     domainIndex,
     existingByDomain,
     {
-      maxDiscoveryProbes: options.maxDomainDiscoveryProbes ?? (mode === "fast_bootstrap" ? 0 : 8),
+      maxDiscoveryProbes: options.maxDomainDiscoveryProbes ?? 8,
       fetchImpl,
       timeoutMs,
+      runInSlot,
       now,
     }
   );
   allCandidates.push(...resolvedTrendCandidates);
 
   // Rolling conditional-GET liveness probe
-  const defaultProbeBatch = mode === "fast_bootstrap" ? 0 : 20;
   const probeOutcome = await runRollingLivenessProbe(allCandidates, probeState, {
-    batchSize: options.probeBatchSize ?? defaultProbeBatch,
+    batchSize: options.probeBatchSize ?? 20,
     fetchImpl,
+    runInSlot,
     now,
   });
 
@@ -4204,12 +5234,7 @@ export async function syncLiveFeedDirectory(
         bucket.put(DIRECTORY_REGISTRY_CACHE_R2_KEY, JSON.stringify(registryRes.cache), putOpts)
       );
     }
-    const persistPromise = Promise.allSettled(writes);
-    if (mode === "fast_bootstrap" && options.ctx) {
-      await scheduleR2Write(options.ctx, persistPromise);
-    } else {
-      await persistPromise;
-    }
+    await Promise.allSettled(writes);
   }
 
   return {
