@@ -164,7 +164,7 @@ async function baselineX(seed) {
   } catch (e) {
     return {
       crawl_cutoff: new Date().toISOString(),
-    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null, collected_count: 0,
       walk_telemetry: {
         pages_requested: 0,
         pages_succeeded: 0,
@@ -181,7 +181,7 @@ async function baselineX(seed) {
   if (!uid) {
     return {
       crawl_cutoff: new Date().toISOString(),
-    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null,
+    source: "x_direct_independent", exhaustive: false, error: "ssr_resolution_failed", expected_urls: [], expected_count: null, collected_count: 0,
       walk_telemetry: {
         pages_requested: 0,
         pages_succeeded: 0,
@@ -198,6 +198,7 @@ async function baselineX(seed) {
   // Direct enumeration of the numeric articles endpoint — independent reimplementation.
   const urls = [];
   const seenEntities = new Set();
+  const visited = new Set();
   let cursor = null;
   let pages = 0;
   let failure = null;
@@ -235,15 +236,9 @@ async function baselineX(seed) {
     }
     if (!data && !failure) failure = "fetch_error";
     if (failure) break;
+    const rows = Array.isArray(data?.articles) ? data.articles : Array.isArray(data?.results) ? data.results : null;
+    if (!rows) { failure = "missing_articles"; break; }
     pages += 1;
-    const rows = Array.isArray(data?.articles) ? data.articles : Array.isArray(data?.results) ? data.results : [];
-    if (rows.length === 0) {
-      if (officialTotal !== null && seenEntities.size >= officialTotal) break;
-      const nc = typeof data?.cursor?.bottom === "string" && data.cursor.bottom ? data.cursor.bottom : null;
-      if (!nc) break;
-      cursor = nc;
-      continue;
-    }
     for (const item of rows) {
       const authorId = item?.author?.id !== undefined ? String(item.author.id) : "";
       if (authorId !== uid) continue;
@@ -251,7 +246,6 @@ async function baselineX(seed) {
       const entityId = article?.id !== undefined && article?.id !== null ? String(article.id) : "";
       if (!article || !entityId) continue;
       if (seenEntities.has(entityId)) continue;
-      seenEntities.add(entityId);
       const rawUrl = typeof item.url === "string" ? item.url : "";
       const postId = typeof item.id === "string" ? item.id : "";
       const screenName = typeof item?.author?.screen_name === "string" ? item.author.screen_name : handle;
@@ -260,22 +254,28 @@ async function baselineX(seed) {
         : postId
           ? `https://x.com/${screenName}/article/${postId}`
           : "";
-      if (articleUrl) urls.push(articleUrl);
+      if (!articleUrl) continue;
+      seenEntities.add(entityId);
+      urls.push(articleUrl);
     }
     if (officialTotal !== null && seenEntities.size >= officialTotal) break;
     const nc = typeof data?.cursor?.bottom === "string" && data.cursor.bottom ? data.cursor.bottom : null;
     if (!nc) break;
+    if (visited.has(nc)) { failure = "cursor_not_advancing"; break; }
+    visited.add(nc);
     cursor = nc;
   }
+  const exhaustive = !failure && officialTotal !== null && seenEntities.size === officialTotal;
   return {
     crawl_cutoff: new Date().toISOString(),
     source: "x_direct_independent",
     baseline_query: `direct fxtwitter /2/profile/id:${uid}/articles + x.com SSR user_seed_tweet_count (no pipeline imports)`,
     // Missing SSR official total can NEVER prove exhaustion: rotating cursors make
     // cursor-end alone worthless as count-correctness evidence.
-    exhaustive: failure === null && officialTotal !== null && seenEntities.size >= officialTotal,
+    exhaustive,
     official_total: officialTotal,
-    expected_count: seenEntities.size,
+    expected_count: exhaustive ? seenEntities.size : null,
+    collected_count: seenEntities.size,
     expected_urls: urls,
     expected_entity_ids: [...seenEntities],
     pages_walked: pages,
@@ -284,7 +284,7 @@ async function baselineX(seed) {
       pages_requested: xPagesRequested,
       pages_succeeded: pages,
       terminal_page: pages,
-      stop_reason: failure || (officialTotal !== null && urls.length >= officialTotal ? "official_total_reached" : cursor === null && pages > 0 ? "cursor_exhausted_total_unproven" : (pages >= 60 ? "page_cap_reached" : "unknown")),
+      stop_reason: failure || (exhaustive ? "official_total_reached" : cursor === null && pages > 0 ? "cursor_exhausted_total_unproven" : (pages >= 60 ? "page_cap_reached" : "unknown")),
       last_cursor: cursor,
       page_size: 20,
       elapsed_ms: Date.now() - xWalkStarted,
@@ -307,6 +307,8 @@ async function baselineSubstack(seed) {
   let pages = 0;
   let failure = null;
   let chainComplete = false;
+  const visited = new Set();
+  const seenUrls = new Set();
   const PAGE_CAP = Number(process.env.BASELINE_SUBSTACK_PAGE_CAP || 200);
   while (pages < PAGE_CAP) {
     if (pages > 0) await new Promise((r) => setTimeout(r, 800));
@@ -345,9 +347,9 @@ async function baselineSubstack(seed) {
       }
     }
     if (failure) break;
+    const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : null;
+    if (!rows) { failure = "missing_posts"; break; }
     pages += 1;
-    const rows = Array.isArray(data) ? data : Array.isArray(data?.posts) ? data.posts : [];
-    if (rows.length === 0) { chainComplete = true; break; }
     for (const row of rows) {
       const bylines = Array.isArray(row.publishedBylines) ? row.publishedBylines : [];
       const exact = bylines.some((b) => String(b?.name || "").trim().toLowerCase() === seed.name.trim().toLowerCase());
@@ -358,14 +360,21 @@ async function baselineSubstack(seed) {
       if (exact) substackTypeCounts[type] = (substackTypeCounts[type] || 0) + 1;
       const isTextWork = type !== "podcast" && type !== "thread" && type !== "restack" && type !== "video";
       if (exact && !isTextWork) excludedNonText += 1;
-      if (exact && isTextWork && row.canonical_url) urls.push(row.canonical_url);
+      if (!exact || !isTextWork || !row.canonical_url) continue;
+      const key = normUrl(row.canonical_url);
+      if (seenUrls.has(key)) continue;
+      seenUrls.add(key);
+      urls.push(row.canonical_url);
     }
     // The API contract: pass the returned nextCursor verbatim. Falling back to post_date
     // mis-walks or terminates early.
     const nextCursor = typeof data?.nextCursor === "string" && data.nextCursor ? data.nextCursor
       : typeof data?.next_cursor === "string" && data.next_cursor ? data.next_cursor
         : null;
-    if (!nextCursor || rows.length < 20) { chainComplete = true; break; }
+    // A short or empty page with a next cursor is still open.
+    if (!nextCursor) { chainComplete = true; break; }
+    if (visited.has(nextCursor)) { failure = "cursor_not_advancing"; break; }
+    visited.add(nextCursor);
     cursor = nextCursor;
   }
   // Positive-exhaustion invariant: hitting the page cap with a live cursor is NEVER
@@ -409,15 +418,20 @@ async function baselineGeneric(seed) {
   const query = `"${seed.name}" site:${seed.domain}`;
   const urls = [];
   const seen = new Set();
+  const started = Date.now();
+  let requested = 0;
+  let succeeded = 0;
   let failure = null;
   try {
     for (const first of [1, 11, 21, 31]) {
       if (first > 1) await new Promise((r) => setTimeout(r, 700));
+      requested += 1;
       const resp = await fetch(`https://www.bing.com/search?q=${encodeURIComponent(query)}&count=10&first=${first}`, {
         headers: { "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36", accept: "text/html" },
       });
       if (!resp.ok) { failure = `http_${resp.status}`; break; }
       const html = await resp.text();
+      succeeded += 1;
       let found = 0;
       for (const m of html.matchAll(/<a[^>]+href="(https?:\/\/[^"]+)"[^>]*>/g)) {
         const u = m[1];
@@ -437,6 +451,7 @@ async function baselineGeneric(seed) {
   } catch { failure = failure || "fetch_error"; }
   return {
     source: "independent_web_search_bing",
+    crawl_cutoff: new Date().toISOString(),
     baseline_query: query,
     exhaustive: false,
     baseline_partial_reason: "search-engine recall ceiling — overlap comparison only, never total recall",
@@ -444,16 +459,16 @@ async function baselineGeneric(seed) {
     collected_count: urls.length,
     expected_urls: urls,
     walk_failure: failure,
-      walk_telemetry: {
-      pages_requested: 1,
-      pages_succeeded: 1,
-      terminal_page: 1,
-      stop_reason: "recall_ceiling",
+    walk_telemetry: {
+      pages_requested: requested,
+      pages_succeeded: succeeded,
+      terminal_page: succeeded,
+      stop_reason: failure || "recall_ceiling",
       last_cursor: null,
-      page_size: 0,
-      elapsed_ms: 0,
-      max_pages_constant: 1,
-      request_url_pattern: "bing search single-shot — not a paginated walk",
+      page_size: 10,
+      elapsed_ms: Date.now() - started,
+      max_pages_constant: 4,
+      request_url_pattern: "bing search count=10&first=<offset>",
     },
   };
 }
@@ -567,7 +582,7 @@ async function baselineVox(seed) {
       const node = r?.data?.node;
       if (node?.posts?.nodes) { posts = node.posts; break; }
     }
-    if (!posts) { failure = "posts_missing"; break; }
+    if (!Array.isArray(posts?.nodes)) { failure = "posts_missing"; break; }
     if (totalPages === null) totalPages = posts.pageInfo?.totalPages ?? null;
     pagesWalked += 1;
     for (const node of posts.nodes) {
@@ -588,13 +603,18 @@ async function baselineVox(seed) {
       urls.push(permalink);
     }
     if (page % 25 === 0) console.error(`vox walk ${slug}: page ${page}/${totalPages ?? "?"}, urls ${urls.length}`);
-    if (posts.pageInfo?.hasNextPage !== true) break;
-    if (totalPages !== null && page >= totalPages) break;
+    const info = posts.pageInfo;
+    if (!Number.isInteger(totalPages) || totalPages < 1 || info?.totalPages !== totalPages ||
+        typeof info.hasNextPage !== "boolean" || info.hasNextPage !== (page < totalPages)) {
+      failure = "inconsistent_page_info";
+      break;
+    }
+    if (!info.hasNextPage) break;
   }
   const exhaustive = failure === null && totalPages !== null && pagesWalked >= totalPages && urls.length > 0;
   return {
     source: "independent_vox_ssr_author_archive",
-    baseline_query: `https://www.vox.com/authors/${slug}[?page=N]`,
+    baseline_query: `https://www.vox.com/authors/${slug}[/archives/N]`,
     crawl_cutoff: new Date().toISOString(),
     exhaustive,
     baseline_partial_reason: exhaustive ? null : (failure ? `walk incomplete: ${failure}` : "totalPages not fully walked"),
@@ -633,12 +653,15 @@ async function baselineNewYorker(seed) {
   let failure = null;
   let total = null;
   let pageCount = 0;
+  const visited = new Set();
   const MAX_PAGES = 120;
   // First page is the contributor SSR; subsequent pages use the nextPage URL pattern
   // exposed in window.__PRELOADED_STATE__.transformed.recentWork.
   let nextUrl = `https://www.newyorker.com/contributors/${slug}`;
   while (nextUrl && pageCount < MAX_PAGES) {
     if (pageCount > 0) await new Promise((r) => setTimeout(r, 400));
+    if (visited.has(nextUrl)) { failure = "cursor_not_advancing"; break; }
+    visited.add(nextUrl);
     pageCount += 1;
     let html;
     try {
@@ -650,9 +673,11 @@ async function baselineNewYorker(seed) {
     if (!m) { failure = "preloaded_state_missing"; break; }
     let data;
     try { data = JSON.parse(m[1]); } catch { failure = "preloaded_state_malformed"; break; }
+    const rw = data?.transformed?.recentWork;
+    if (!Array.isArray(rw?.items)) { failure = "missing_items"; break; }
     nyPagesWalked += 1;
-    const rw = data?.transformed?.recentWork || {};
-    if (total === null && typeof rw.total === "number") total = rw.total;
+    if (total === null && Number.isInteger(rw.total)) total = rw.total;
+    if (rw.total != null && rw.total !== total) failure = "inconsistent_total";
     for (const item of rw.items || []) {
       nyScanned += 1;
       const ctype = String(item?.contentType ?? "unknown").toLowerCase();
@@ -669,15 +694,19 @@ async function baselineNewYorker(seed) {
     const np = rw.nextPage;
     const npRaw = typeof np === "string" && np ? np : (np && typeof np.url === "string" ? np.url : null);
     const npResolved = npRaw ? (npRaw.startsWith("http") ? npRaw : `https://www.newyorker.com${npRaw}`) : null;
-    if (!npResolved) { chainEnded = true; break; } // pagination chain positively ended
+    if (failure) break;
+    if (!npResolved) {
+      if (np != null && np !== "") failure = "malformed_next_page";
+      else chainEnded = true;
+      break;
+    }
     if (npResolved === nextUrl) { failure = "cursor_not_advancing"; break; } // loop guard — never positive closure
     nextUrl = npResolved;
   }
-  // Exhaustion semantics: the pagination CHAIN must positively end or the scan must cover
-  // the archive's declared ALL-content total. expected_count is the filtered TEXT subset —
-  // total is all-content, so text-count >= total is the wrong invariant whenever any
-  // non-text row exists. Reconciliation: scanned ≈ text + excluded_non_text.
-  const exhaustive = failure === null && total !== null && (chainEnded || nyScanned >= total);
+  // A missing page cannot prove completion. Compare the all-content
+  // inventory before reporting the smaller text-only count.
+  if (chainEnded && total !== nyScanned) failure ||= "total_mismatch";
+  const exhaustive = !failure && chainEnded && total === nyScanned;
   return {
     source: "independent_newyorker_preloaded_state",
     baseline_query: `https://www.newyorker.com/contributors/${slug}[+nextPage chain]`,
@@ -692,7 +721,7 @@ async function baselineNewYorker(seed) {
     type_counts: nyTypeCounts,
     excluded_non_text_count: nyExcluded,
     walk_telemetry: {
-      pages_requested: nyPagesWalked,
+      pages_requested: pageCount,
       pages_succeeded: nyPagesWalked,
       terminal_page: nyPagesWalked,
       scanned_rows: nyScanned,
@@ -700,7 +729,7 @@ async function baselineNewYorker(seed) {
       last_cursor: nextUrl ?? null,
       page_size: 20,
       elapsed_ms: Date.now() - nyWalkStarted,
-      max_pages_constant: null, // NY walk is total-count bounded, not page-cap bounded
+      max_pages_constant: MAX_PAGES,
       request_url_pattern: `https://www.newyorker.com/contributors/${slug}?page=<N>`,
     },
   };
@@ -717,6 +746,8 @@ async function baselineAeon(seed) {
   let failure = null;
   let afterCursor = null;
   let pages = 0;
+  let succeeded = 0;
+  const visited = new Set();
   const MAX_PAGES = 100;
   let chainComplete = false;
   const QUERY = `query getAeonUserAuthoredArticles($slug: String!, $afterCursor: String) {
@@ -744,6 +775,7 @@ async function baselineAeon(seed) {
     if (author === null) { failure = "author_not_found"; break; }
     const authored = author?.authoredArticles;
     if (!authored || !Array.isArray(authored.nodes)) { failure = "malformed_graphql_response"; break; }
+    succeeded += 1;
     for (const node of authored.nodes) {
       const type = String(node?.type ?? "");
       if (type !== "essay" && type !== "idea") continue;
@@ -753,9 +785,11 @@ async function baselineAeon(seed) {
       urls.push(`https://aeon.co/${type === "idea" ? "ideas" : "essays"}/${nslug}`);
     }
     const pi = authored.pageInfo || {};
-    if (pi.hasNextPage !== true) { chainComplete = true; break; }
+    if (typeof pi.hasNextPage !== "boolean") { failure = "missing_page_info"; break; }
+    if (!pi.hasNextPage) { chainComplete = true; break; }
     const end = typeof pi.endCursor === "string" && pi.endCursor ? pi.endCursor : null;
-    if (!end || end === afterCursor) { failure = "cursor_not_advancing"; break; }
+    if (!end || visited.has(end)) { failure = "cursor_not_advancing"; break; }
+    visited.add(end);
     afterCursor = end;
   }
   const exhaustive = failure === null && chainComplete;
@@ -769,9 +803,9 @@ async function baselineAeon(seed) {
     collected_count: urls.length,
     walk_telemetry: {
       pages_requested: pages,
-      pages_succeeded: pages,
-      terminal_page: pages,
-      stop_reason: exhaustive ? "exhausted" : "bounded_walk",
+      pages_succeeded: succeeded,
+      terminal_page: succeeded,
+      stop_reason: failure || (exhaustive ? "exhausted" : "bounded_walk"),
       last_cursor: afterCursor ?? null,
       page_size: 12,
       elapsed_ms: Date.now() - aeonWalkStarted,
@@ -813,13 +847,13 @@ async function baselineAtlantic(seed) {
     const resp = await fetch(`https://www.theatlantic.com/author/${slug}/`, {
       headers: { "user-agent": "Frontend/1.0 (The Atlantic)", accept: "text/html" },
     });
-    if (!resp.ok) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: `ssr http_${resp.status}`, expected_count: null, expected_urls: [], walk_failure: `http_${resp.status}`, walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") };
+    if (!resp.ok) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: `ssr http_${resp.status}`, expected_count: null, collected_count: 0, expected_urls: [], walk_failure: `http_${resp.status}`, walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") };
     html = await resp.text();
-  } catch { return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "ssr fetch_error", expected_count: null, expected_urls: [], walk_failure: "fetch_error", walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") }; }
+  } catch { return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "ssr fetch_error", expected_count: null, collected_count: 0, expected_urls: [], walk_failure: "fetch_error", walk_telemetry: atlFailTelemetry(1, 0, "transport_failure") }; }
   const keyMatch = /GRAPHQL_API_KEY\\?":\\?"([^"\\]+)"/.exec(html) || /GRAPHQL_API_KEY[^a-zA-Z0-9]+([A-Za-z0-9_-]{8,})/.exec(html);
   const apiKey = keyMatch ? keyMatch[1] : null;
   if (!apiKey) {
-    return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "graphql api key not found in SSR", expected_count: null, expected_urls: [], walk_failure: "api_key_missing", walk_telemetry: atlFailTelemetry(1, 1, "parse") };
+    return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "graphql api key not found in SSR", expected_count: null, collected_count: 0, expected_urls: [], walk_failure: "api_key_missing", walk_telemetry: atlFailTelemetry(1, 0, "parse") };
   }
   const collectEdges = (edges) => {
     for (const edge of edges || []) {
@@ -842,27 +876,34 @@ async function baselineAtlantic(seed) {
   // Step 2: first-page river from dehydrated urqlState.
   let endCursor = null;
   let hasNext = false;
+  let succeeded = 0;
+  const visited = new Set();
   const nm = /<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/.exec(html);
-  if (!nm) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "next_data missing", expected_count: null, expected_urls: [], walk_failure: "next_data_missing", walk_telemetry: atlFailTelemetry(1, 1, "parse") };
+  if (!nm) return { source: "independent_atlantic_graphql", baseline_query: slug, crawl_cutoff: new Date().toISOString(), exhaustive: false, baseline_partial_reason: "next_data missing", expected_count: null, collected_count: 0, expected_urls: [], walk_failure: "next_data_missing", walk_telemetry: atlFailTelemetry(1, 0, "parse") };
   try {
     const nd = JSON.parse(nm[1]);
     const urqlState = nd?.props?.pageProps?.urqlState || {};
     for (const entry of Object.values(urqlState)) {
       const d = typeof entry?.data === "string" ? JSON.parse(entry.data) : entry?.data;
       const river = d?.author?.river;
-      if (river?.edges) {
+      if (Array.isArray(river?.edges)) {
+        succeeded += 1;
         collectEdges(river.edges);
+        if (typeof river.pageInfo?.hasNextPage !== "boolean") failure = "missing_page_info";
         endCursor = river.pageInfo?.endCursor || null;
         hasNext = river.pageInfo?.hasNextPage === true;
         break;
       }
     }
+    if (!succeeded) failure = "missing_river";
   } catch { failure = "ssr_parse_error"; }
   // Step 3: cursor chain via GraphQL.
   const QUERY = "query AuthorLatestPage($slug: String!, $after: String) { author(slug: $slug) { river(first: 40, after: $after) { edges { cursor node { __typename id title dek url authors { id displayName url } datePublished } } pageInfo { hasNextPage endCursor } } } }";
   let pages = 0;
   const MAX_PAGES = 150;
-  while (hasNext && endCursor && pages < MAX_PAGES && !failure) {
+  while (hasNext && pages < MAX_PAGES && !failure) {
+    if (typeof endCursor !== "string" || !endCursor || visited.has(endCursor)) { failure = "cursor_not_advancing"; break; }
+    visited.add(endCursor);
     pages += 1;
     if (pages > 1) await new Promise((r) => setTimeout(r, 350));
     try {
@@ -879,9 +920,11 @@ async function baselineAtlantic(seed) {
       if (!resp.ok) { failure = `http_${resp.status}`; break; }
       const payload = JSON.parse(await resp.text());
       const river = payload?.data?.author?.river;
-      if (!river) { failure = payload?.errors ? "graphql_errors" : "malformed_response"; break; }
+      if (!Array.isArray(river?.edges)) { failure = payload?.errors ? "graphql_errors" : "malformed_response"; break; }
+      succeeded += 1;
       collectEdges(river.edges);
       const pi = river.pageInfo || {};
+      if (typeof pi.hasNextPage !== "boolean") { failure = "missing_page_info"; break; }
       const newCursor = typeof pi.endCursor === "string" && pi.endCursor ? pi.endCursor : null;
       hasNext = pi.hasNextPage === true;
       if (hasNext && (!newCursor || newCursor === endCursor)) { failure = "cursor_not_advancing"; break; }
@@ -900,9 +943,9 @@ async function baselineAtlantic(seed) {
     walk_telemetry: {
       // Logical archive pages = initial SSR archive page + GraphQL cursor pages.
       pages_requested: pages + 1,
-      pages_succeeded: pages + 1,
-      terminal_page: pages + 1,
-      stop_reason: exhausted ? "exhausted" : "bounded_walk",
+      pages_succeeded: succeeded,
+      terminal_page: succeeded,
+      stop_reason: failure || (exhausted ? "exhausted" : "bounded_walk"),
       last_cursor: endCursor ?? null,
       page_size: 40,
       elapsed_ms: Date.now() - atlWalkStarted,
