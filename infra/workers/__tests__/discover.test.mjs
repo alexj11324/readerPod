@@ -2832,6 +2832,48 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     assert.notEqual(longreadItems[0].author_name, "Peter Rubin", "Curator byline must not be misrepresented as original author");
   });
 
+  it("curation handles, dates and popularity never turn into a publisher byline or publication date", async t => {
+    const stories = ["Alice Lee", "editor", "李明", "reporter-17"].map((by, i) => ({
+      id: 600 + i, by, title: "A detailed history of science volume " + i,
+      url: "https://journal.example.org/reports/" + i, time: 1_700_000_000 + i, score: 100 + i,
+    }));
+    const api = "https://hacker-news.firebaseio.com/v0/topstories.json";
+    const search = "https://hn.algolia.com/api/v1/search?tags=story";
+    const requested = [];
+    t.mock.method(globalThis, "fetch", async input => {
+      const url = String(input);
+      requested.push(url);
+      if (url === api) return Response.json(stories.map(s => s.id));
+      if (url === search) return Response.json({ hits: [...stories].reverse().map(s => ({
+        objectID: String(s.id), title: s.title, author: s.by, points: s.score, url: s.url, created_at_i: s.time,
+      })) });
+      const entry = stories.find(s => url === "https://hacker-news.firebaseio.com/v0/item/" + s.id + ".json");
+      return entry ? Response.json(entry) : new Response(null, { status: 404 });
+    });
+    for (const [adapter, feedUrl] of [["hn_api", api], ["hn_algolia", search]]) {
+      resetDiscoverCacheForTests();
+      const source = {
+        slug: "hn-" + adapter, name: "HN", domain: "news.ycombinator.com", feedUrl, adapter,
+        topics: ["tech"], kind: "curator", qualityWeight: 0.9, typicalReadMinutes: 7,
+        sourceCategory: "tech_community", isActive: true, isLinkAggregator: true, dailyCandidateBudget: 4,
+      };
+      const snapshot = await refreshDiscoverCatalog({ CONTENT_BUCKET: makeMemoryR2Bucket() },
+        undefined, [source], { enrichCovers: false });
+      assert.equal(snapshot.item_count, stories.length);
+      for (const story of stories) {
+        const item = snapshot.items.find(i => i.canonical_url === story.url);
+        assert.ok(item);
+        assert.equal(item.author_name, "");
+        assert.equal(item.author_slug, "");
+        assert.equal(item.published_at, null);
+        assert.equal(item.curation_at, new Date(story.time * 1000).toISOString());
+        assert.equal(item.external_guid, "hn:" + story.id);
+        assert.equal(item.external_bookmarks, story.score);
+      }
+    }
+    assert.equal(requested.length, stories.length + 2);
+  });
+
   it("hydrates HN Algolia historical best articles as free evergreen supply", async () => {
     const bucket = makeMemoryR2Bucket();
     const hnSource = {

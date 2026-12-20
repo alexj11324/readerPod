@@ -1008,7 +1008,10 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert lookup("tok-bob").status_code == 404
     assert lookup(purpose="").status_code == 404
     assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
-    assert lookup(payload={**base, "url": "https://readable.example.org/other"}).status_code == 404
+    for replacement in ("other", "Essay", "essay/next", "essay?edition=2", "essay?edition=中文"):
+        other_url = "https://readable.example.org/" + replacement
+        assert lookup(payload={**base, "url": other_url}).status_code == 404
+        assert lookup().json()["library_item"] == seed.json()["library_item"]
     assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == content_before
     # A hit must not survive a version change or leak across readers. Alternate
     # misses and hits to catch both sticky positive and sticky negative caches.
