@@ -94,9 +94,52 @@ class ReaderImpactTests(unittest.TestCase):
         self.assertTrue(evidence("<!-- Reader impact — placeholder -->", removed, added, images))
         self.assertFalse(
             evidence(
-                "Reader impact — Tall fonts keep the final line visible.\n" + TARGET, removed, added, images
+                "Reader impact — Tall fonts keep the final line visible.\nRegression check — " + TARGET,
+                removed,
+                added,
+                images,
             )
         )
+
+    def test_each_lost_check_needs_its_own_replacement_or_explicit_move(self):
+        other = "AppearanceTests/testOtherFeature"
+        renamed = "NewTests/testBaselines"
+        removed, added = {TARGET, other}, {TARGET, renamed}
+        note = f"Reader impact — Tall fonts keep the final line visible.\nRegression check — {TARGET}\n"
+        for extra in ["", renamed, f"Regression check — {renamed}", f"Regression check — {other} -> Missing"]:
+            self.assertTrue(evidence(note + extra, removed, added, []), extra)
+        for move in [f"{other} -> {renamed}", f"`{other}` → `{renamed}`"]:
+            self.assertFalse(evidence(note + "Regression check — " + move + "\r\n", removed, added, []))
+
+    def test_global_multiline_and_main_actor_tests_are_found_and_cannot_disappear(self):
+        self.write(
+            CORE,
+            """struct TypesettingTests {
+    @Test(
+        "Layout with } and @Test in its title",
+        arguments: [1, 4]
+    )
+    @MainActor
+    func layout(_ factor: Int) {
+        let example = #"{"line":"unfinished"#
+        if factor > 0 { #expect(settings.opticalChineseLineSpacing > 0) }
+    }
+}
+@Test func legibility() { #expect(settings.opticalChineseLineSpacing > 0) }
+@Test("standalone")
+func paragraph() {
+    // } is not the end of the test
+    #expect(settings.opticalChineseLineSpacing > 0)
+}
+// @Test func comment() {}
+""",
+        )
+        self.commit()
+        self.write(VIEW, VIEW_SOURCE.replace("+ 2", "+ 3"))
+        _, core, *_ = inspect("HEAD", root=self.root)
+        self.assertEqual(core, ["TypesettingTests/layout", "legibility", "paragraph"])
+        (self.root / CORE).unlink()
+        self.assertEqual(inspect("HEAD", root=self.root)[2], set(core))
 
     def test_bare_deletion_skipping_and_empty_checks_do_not_count_as_replacements(self):
         for change in ["", "// " + BEHAVIOR, "XCTAssertTrue(true)", "throw XCTSkip()", "XCTAssert(true)"]:
@@ -125,6 +168,10 @@ class ReaderImpactTests(unittest.TestCase):
         self.assertTrue(evidence(note, set(), set(), images))
         self.assertTrue(evidence(note + "After — old.png", set(), set(), images))
         self.assertFalse(evidence(note + "After — updated.png", set(), set(), images))
+        for path in ["old.png", "https://example.test/files/example"]:
+            note = f"Reader impact — More room.\nBefore — ![previous]({path})\r\n"
+            self.assertTrue(evidence(note + f"After — ![new]({path})", set(), set(), images))
+            self.assertFalse(evidence(note + "After — ![new](replacement.png)", set(), set(), images))
 
 
 if __name__ == "__main__":

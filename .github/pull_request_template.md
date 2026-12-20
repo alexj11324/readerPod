@@ -49,6 +49,8 @@ the active replacement test from scripts/reader-test-impact.py. Copy the relevan
 lines below outside this comment and replace the examples.
 Reader impact — Describe the previous and proposed experience.
 Regression check — ExampleTests/testReaderOutcome
+Repeat for each affected test. For a rename or move, use the following form.
+Regression check — OldTests/testPrevious -> NewTests/testReplacement
 For changes to tracked reference PNGs include two separate links.
 Before — link to previous appearance
 After — link to proposed appearance

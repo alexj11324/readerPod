@@ -28,6 +28,9 @@ jobs:
     name: Detect iOS Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       should_run: ${{ steps.filter.outputs.should_run }}
       benchmark: ${{ steps.filter.outputs.benchmark }}
@@ -60,8 +63,16 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # A rerun reuses the original event even if the author has now
+          # supplied missing review notes. Read the updated description once.
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            PR_BODY="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""')"
+          fi
+          unset GH_TOKEN
           python3 scripts/__tests__/test_reader_test_impact.py
           python3 scripts/reader-test-impact.py --base "$BASE_SHA" --pr --github-output "$GITHUB_OUTPUT"
 

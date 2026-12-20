@@ -17,13 +17,17 @@ BASELINES = APP + "__Snapshots__/"
 # Swift package suites use @Test and app tests use XCTest. Keep selector syntax
 # deliberately narrow. Unrecognized declarations still run in the full suite.
 SUITE = re.compile(r"^(?:[\w@()]+[ \t]+)*(?:class|struct|extension)\s+(\w+Tests)\b", re.MULTILINE | re.ASCII)
-METHOD = re.compile(r"^    (?:@Test\b[^\n]*?\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.MULTILINE | re.ASCII)
+METHOD = re.compile(r"^(    |)(?:@\w+[^\n]*?\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.ASCII)
 DECL = re.compile(
     r"^ {0,4}(?:[\w@()]+[ \t]+)*(?:func|let|var|struct|class|enum|protocol|typealias)\s+([A-Za-z_]\w*)\b",
     re.MULTILINE | re.ASCII,
 )
 CHECK = re.compile(r"(?:\bXCT(?:Assert\w*|Unwrap)|#(?:expect|require))\s*\(")
-IGNORED = re.compile(r'//[^\n]*|/\*.*?\*/|""".*?"""|"(?:\\.|[^"\\])*"', re.DOTALL)
+IGNORED = re.compile(
+    r'//[^\n]*|/\*.*?\*/|(?P<raw>#+)(?:""".*?"""|"[^\n]*?")(?P=raw)|""".*?"""|"(?:\\.|[^"\\\n])*"',
+    re.DOTALL,
+)
+BRACES = re.compile(r"[{}]")
 
 
 def git(*args, root=ROOT):
@@ -79,28 +83,32 @@ def checks(method):
 
 
 def test_bodies(source):
-    # App suites often put follow-up tests in one or more extensions.
+    # Swift Testing also accepts free functions and attributes spanning multiple
+    # lines. Ignore fake scopes in titles and comments while preserving offsets.
+    masked = IGNORED.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
     current = None
     offset = 0
-    previous = ""
-    for line in source.splitlines(keepends=True):
+    marked = False
+    for line in masked.splitlines(keepends=True):
         if match := SUITE.match(line):
             current = match[1]
-        if current and (method := METHOD.match(line)):
-            selector = current + "/" + method[1]
-            start = offset
-            if method[1].startswith("test") or "@Test" in line or "@Test" in previous:
-                end = (
-                    start + len(line)
-                    if "{" in line and line.rstrip().endswith("}")
-                    else source.find("\n    }", start)
-                )
-                if end >= 0:
-                    snippet = source[start:end]
-                    yield selector, snippet
+        elif line.startswith("}"):
+            current = None
+        if re.match(r"^ {0,4}(?:@\w+\s+)*@Test\b", line):
+            marked = True
+        if method := METHOD.match(line):
+            indent, name = method.groups()
+            suite = current if indent else None
+            if marked or (suite and name.startswith("test")):
+                selector = f"{suite}/{name}" if suite else name
+                level = 0
+                for brace in BRACES.finditer(masked, offset + method.end()):
+                    level += 1 if brace[0] == "{" else -1
+                    if level == 0:
+                        yield selector, source[offset : brace.end()]
+                        break
+            marked = False
         offset += len(line)
-        if line.strip():
-            previous = line
 
 
 def changed_symbols(before, after):
@@ -217,18 +225,34 @@ def review_evidence(body, removed, added, images):
     body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
     if (removed or images) and not re.search(r"(?mi)^[-* ]*Reader impact[ \t]*[-—:][ \t]*\S.+$", body):
         errors.append("Describe the before and after behavior on a 'Reader impact — …' line in the PR.")
-    if removed and not any(case in body for case in added):
+    # A new assertion elsewhere in a large PR must not silently excuse the
+    # deletion of a different regression. Make moves explicit for reviewers.
+    selector = r"(\w+(?:/\w+)?)"
+    replacements = re.findall(
+        rf"(?mi)^[-* ]*Regression check[ \t]*[-—:][ \t]*`?{selector}`?"
+        rf"(?:[ \t]*(?:->|→)[ \t]*`?{selector}`?)?[ \t]*\r?$",
+        body,
+    )
+    missing = removed - {old for old, new in replacements if (new or old) in added}
+    if missing:
         errors.append(
-            "Name the replacement test in the PR. New assertions occur in " + ", ".join(sorted(added))
+            "Add 'Regression check — Suite/test' for each changed test or "
+            "'Regression check — old -> new' for a move. Missing: "
+            + ", ".join(sorted(missing))
+            + ". New assertions occur in "
+            + ", ".join(sorted(added))
         )
     if images:
         pictures = []
         for field in ("Before", "After"):
             match = re.search(rf"(?mi)^[-* ]*{field}[ \t]*[-—:][ \t]*(.+)$", body)
-            if not match or not re.search(r"https://|\.png\b", match[1], re.IGNORECASE):
+            reference = match and re.search(
+                r"https://[^\s<>()[\]]+|[^\s<>()[\]]+\.png\b", match[1], re.IGNORECASE
+            )
+            if not reference:
                 errors.append(f"Include the {field.lower()} screenshot on a '{field} — …' line in the PR.")
             else:
-                pictures.append(match[1].strip())
+                pictures.append(reference[0].split("#", 1)[0].removeprefix("./"))
         if len(pictures) == 2 and pictures[0] == pictures[1]:
             errors.append("Use distinct screenshots for the previous and proposed appearance.")
     return errors
