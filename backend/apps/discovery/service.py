@@ -5,7 +5,9 @@ import json
 import logging
 import math
 import re
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -519,6 +521,15 @@ def _recompute_platform_engagement(
 def _invalidate_user_snapshots(user: UserProfile | None) -> None:
     if user is None:
         return
+    user_id_str = str(user.id)
+    with _recent_snapshots_lock:
+        stale_keys = [
+            key
+            for key, entry in _recent_snapshots.items()
+            if entry[2] == user_id_str
+        ]
+        for key in stale_keys:
+            _recent_snapshots.pop(key, None)
     DiscoverRecommendationSnapshot.objects.filter(user=user, is_invalidated=False).update(
         is_invalidated=True,
         updated_at=timezone.now(),
@@ -772,17 +783,24 @@ def get_or_create_preferences(user: UserProfile) -> UserPreference:
     return pref
 
 
-def get_dismissed_article_urls(user: UserProfile | None) -> list[str]:
+def get_dismissed_article_urls(
+    user: UserProfile | None,
+    *,
+    dismissed_article_ids: Collection[str] | None = None,
+) -> list[str]:
     """Resolve canonical URLs for article-level Discover dismissals stored as catalog/article UUIDs."""
     if user is None:
         return []
-    raw_values = list(
-        UserDiscoveryFeedback.objects.filter(
-            user=user,
-            target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
-            feedback_kind="not_interested",
-        ).values_list("target_value", flat=True)
-    )
+    if dismissed_article_ids is None:
+        raw_values = list(
+            UserDiscoveryFeedback.objects.filter(
+                user=user,
+                target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+                feedback_kind="not_interested",
+            ).values_list("target_value", flat=True)
+        )
+    else:
+        raw_values = list(dismissed_article_ids)
     uuid_values: list[UUID] = []
     for raw in raw_values:
         try:
@@ -942,15 +960,17 @@ def _load_suppression_filter(user: UserProfile | None) -> _SuppressionFilter:
     authors: set[str] = set()
     sources: set[str] = set()
     topics: set[str] = set()
-    for fb in UserDiscoveryFeedback.objects.filter(user=user, feedback_kind="not_interested"):
-        if fb.target_type == UserDiscoveryFeedback.TargetType.ARTICLE:
-            articles.add(fb.target_value)
-        elif fb.target_type == UserDiscoveryFeedback.TargetType.AUTHOR:
-            authors.add(fb.target_value)
-        elif fb.target_type == UserDiscoveryFeedback.TargetType.SOURCE:
-            sources.add(fb.target_value)
-        elif fb.target_type == UserDiscoveryFeedback.TargetType.TOPIC:
-            topics.add(fb.target_value)
+    for target_type, target_value in UserDiscoveryFeedback.objects.filter(
+        user=user, feedback_kind="not_interested"
+    ).values_list("target_type", "target_value"):
+        if target_type == UserDiscoveryFeedback.TargetType.ARTICLE:
+            articles.add(target_value)
+        elif target_type == UserDiscoveryFeedback.TargetType.AUTHOR:
+            authors.add(target_value)
+        elif target_type == UserDiscoveryFeedback.TargetType.SOURCE:
+            sources.add(target_value)
+        elif target_type == UserDiscoveryFeedback.TargetType.TOPIC:
+            topics.add(target_value)
     return _SuppressionFilter(articles, authors, sources, topics)
 
 
@@ -1254,9 +1274,34 @@ def _tin_index_rows_ready(rows: list[tuple[str, bool, bool]]) -> bool:
     )
 
 
+_TIN_INDEXES_CACHE_TTL_SECONDS = 300.0
+_tin_indexes_cache_lock = threading.Lock()
+_tin_indexes_cache: dict[tuple[str, str], tuple[float, bool]] = {}
+
+_SNAPSHOT_FRESH_TTL_SECONDS = 300.0
+_SNAPSHOT_CACHE_MAX_ENTRIES = 2048
+_recent_snapshots_lock = threading.Lock()
+_recent_snapshots: dict[tuple[str, str], tuple[float, datetime, str | None, tuple[Any, ...]]] = {}
+
+
+def _clear_discover_perf_caches() -> None:
+    """Clear process-local Discover query caches (used by tests and explicit resets)."""
+    with _tin_indexes_cache_lock:
+        _tin_indexes_cache.clear()
+    with _recent_snapshots_lock:
+        _recent_snapshots.clear()
+
+
 def _tin_indexes_available() -> bool:
-    if connection.vendor != "postgresql":
+    vendor = connection.vendor
+    if vendor != "postgresql":
         return False
+    cache_key = (connection.alias, vendor)
+    now_mono = time.monotonic()
+    with _tin_indexes_cache_lock:
+        cached = _tin_indexes_cache.get(cache_key)
+        if cached is not None and now_mono < cached[0]:
+            return cached[1]
     try:
         with connection.cursor() as cursor:
             cursor.execute(
@@ -1270,7 +1315,13 @@ def _tin_indexes_available() -> bool:
             rows = cursor.fetchall()
     except DatabaseError:
         return False
-    return _tin_index_rows_ready(rows)
+    available = _tin_index_rows_ready(rows)
+    with _tin_indexes_cache_lock:
+        _tin_indexes_cache[cache_key] = (
+            time.monotonic() + _TIN_INDEXES_CACHE_TTL_SECONDS,
+            available,
+        )
+    return available
 
 
 def _bm25_candidate_recall(
@@ -1584,7 +1635,7 @@ def _assemble_section_candidates(
             .filter(reader_count__gte=MIN_TRENDING_UNIQUE_USERS)
         )
         platform_rows = (
-            PlatformEngagementSignal.objects.select_related("catalog_item", "catalog_item__article")
+            PlatformEngagementSignal.objects.select_related("catalog_item")
             .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(
                 Exists(current_quorum),
@@ -1613,7 +1664,7 @@ def _assemble_section_candidates(
                 )
 
         ext_rows = (
-            ExternalTrendSignal.objects.select_related("catalog_item", "catalog_item__article")
+            ExternalTrendSignal.objects.select_related("catalog_item")
             .filter(Exists(base_qs.filter(pk=OuterRef("catalog_item_id"))))
             .filter(captured_at__gt=since, captured_at__lte=now)
             .order_by("external_rank", "-external_score", "-captured_at", "catalog_item_id")[:50]
@@ -2048,35 +2099,83 @@ def build_discover_feed(
         "personalization_state": personalization_state,
         "generated_at": ts,
         "sections": sections_payload,
-        "dismissed_article_urls": get_dismissed_article_urls(user),
+        "dismissed_article_urls": get_dismissed_article_urls(
+            user,
+            dismissed_article_ids=suppression.articles,
+        ),
     }
 
-    # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset)
+    # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset).
+    # Skip redundant synchronous upserts on GET when an identical fresh snapshot was already persisted in-process.
     scope_key = f"user:{user.id}:limit:{limit_per_section}" if user is not None else f"anon:limit:{limit_per_section}"
     if personalized_only:
         scope_key += ":personalized"
-    # Atomic upsert: no read/lock round trip or partial overwrite of the full feed.
-    snapshot_values = {
-        "user": user,
-        "interest_version": pref.updated_at.isoformat() if pref else "anon",
-        "policy_version": "discover_v2",
-        "catalog_version": ts.strftime("%Y-%m-%d"),
-        "ranking_engine": "jev_system_one" if (jev_client and jev_client.is_configured) else "sql_rules_hybrid",
-        "payload_json": {
-            "personalization_state": personalization_state,
-            "section_keys": [s["section_key"] for s in sections_payload],
-            "card_count": sum(len(s["cards"]) for s in sections_payload),
-        },
-        "is_invalidated": False,
-        "generated_at": ts,
-        "expires_at": ts + timedelta(hours=24),
+    interest_version = pref.updated_at.isoformat() if pref else "anon"
+    catalog_version = ts.strftime("%Y-%m-%d")
+    ranking_engine = "jev_system_one" if (jev_client and jev_client.is_configured) else "sql_rules_hybrid"
+    payload_summary = {
+        "personalization_state": personalization_state,
+        "section_keys": [s["section_key"] for s in sections_payload],
+        "card_count": sum(len(s["cards"]) for s in sections_payload),
     }
-    DiscoverRecommendationSnapshot.objects.bulk_create(
-        [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
-        update_conflicts=True,
-        unique_fields=["snapshot_scope_key"],
-        update_fields=[*snapshot_values, "updated_at"],
+    snapshot_fingerprint = (
+        interest_version,
+        "discover_v2",
+        catalog_version,
+        ranking_engine,
+        personalization_state,
+        tuple(payload_summary["section_keys"]),
+        payload_summary["card_count"],
+        frozenset(suppression.articles),
+        frozenset(suppression.authors),
+        frozenset(suppression.sources),
+        frozenset(suppression.topics),
     )
+    snapshot_cache_key = (connection.alias, scope_key)
+    now_mono = time.monotonic()
+    should_persist_snapshot = True
+    with _recent_snapshots_lock:
+        cached_snap = _recent_snapshots.get(snapshot_cache_key)
+        if (
+            cached_snap is not None
+            and now_mono < cached_snap[0]
+            and ts < cached_snap[1]
+            and cached_snap[3] == snapshot_fingerprint
+        ):
+            should_persist_snapshot = False
+
+    if should_persist_snapshot:
+        # Atomic upsert: no read/lock round trip or partial overwrite of the full feed.
+        expires_at = ts + timedelta(hours=24)
+        snapshot_values = {
+            "user": user,
+            "interest_version": interest_version,
+            "policy_version": "discover_v2",
+            "catalog_version": catalog_version,
+            "ranking_engine": ranking_engine,
+            "payload_json": payload_summary,
+            "is_invalidated": False,
+            "generated_at": ts,
+            "expires_at": expires_at,
+        }
+        DiscoverRecommendationSnapshot.objects.bulk_create(
+            [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
+            update_conflicts=True,
+            unique_fields=["snapshot_scope_key"],
+            update_fields=[*snapshot_values, "updated_at"],
+        )
+        with _recent_snapshots_lock:
+            if (
+                snapshot_cache_key not in _recent_snapshots
+                and len(_recent_snapshots) >= _SNAPSHOT_CACHE_MAX_ENTRIES
+            ):
+                _recent_snapshots.pop(next(iter(_recent_snapshots)), None)
+            _recent_snapshots[snapshot_cache_key] = (
+                time.monotonic() + _SNAPSHOT_FRESH_TTL_SECONDS,
+                expires_at,
+                str(user.id) if user is not None else None,
+                snapshot_fingerprint,
+            )
 
     return result
 
@@ -2305,15 +2404,16 @@ def get_related_catalog_items(
         )
     }
 
+    recall_base_qs = base_qs.select_related(None)
     bounded_pool = _sql_bounded_candidate_recall(
-        base_qs=base_qs,
+        base_qs=recall_base_qs,
         exclude_ids=exclude_ids,
         suppression=suppression,
         limit=SQL_BOUNDED_RECALL_LIMIT,
         now=ts,
     )
     bm25_hits = _bm25_candidate_recall(
-        base_qs=base_qs,
+        base_qs=recall_base_qs,
         query_texts=[anchor.title, anchor.summary],
         reader=user,
         exclude_ids=exclude_ids,

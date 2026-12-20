@@ -12,6 +12,7 @@ from uuid import UUID
 import httpx
 from django.conf import settings
 from django.db import transaction
+from django.db.models import BooleanField, Case, Q, Value, When
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -376,26 +377,101 @@ def count_visible_prose_words(text: str) -> int:
     return latin_words + (cjk_count + 1) // 2
 
 
-def _stored_article_import_status(article: CanonicalArticle) -> str | None:
-    """Map already-extracted canonical content to the equivalent terminal per-user import state."""
-    if not article_has_stored_content(article):
+def _stored_import_status_from_fields(
+    *,
+    has_stored_content: bool,
+    access_state: str,
+) -> str | None:
+    if not has_stored_content:
         return None
-    if article.access_state in {
+    if access_state in {
         CanonicalArticle.AccessState.PUBLIC_FULL,
         CanonicalArticle.AccessState.AUTHORIZED_FULL,
     }:
         return LibraryItem.ImportStatus.READY
-    if article.access_state in {
+    if access_state in {
         CanonicalArticle.AccessState.PAYWALL_PREVIEW,
         CanonicalArticle.AccessState.PARTIAL_EXTRACTION,
     }:
         return LibraryItem.ImportStatus.FALLBACK
-    if article.access_state in {
+    if access_state in {
         CanonicalArticle.AccessState.FETCH_FAILED,
         CanonicalArticle.AccessState.UNSUPPORTED_FORMAT,
     }:
         return LibraryItem.ImportStatus.FAILED
     return None
+
+
+def _stored_article_import_status(article: CanonicalArticle) -> str | None:
+    """Map already-extracted canonical content to the equivalent terminal per-user import state."""
+    return _stored_import_status_from_fields(
+        has_stored_content=article_has_stored_content(article),
+        access_state=article.access_state,
+    )
+
+
+@dataclass(frozen=True)
+class _PreparedFeedEntry:
+    canonical_url: str
+    url_hash: str
+    source_domain: str
+    title: str
+    authors: list[dict[str, str]]
+    published_at: datetime | None
+    source_type: str
+    word_count: int
+
+
+@dataclass(frozen=True)
+class _PublicArticleRef:
+    id: UUID
+    stored_import_status: str | None
+
+
+_INGEST_BULK_BATCH_SIZE = 200
+
+
+def _fetch_public_article_refs(url_hashes: list[str]) -> dict[str, _PublicArticleRef]:
+    """Fetch public CanonicalArticle IDs and stored-content status without transferring content_json."""
+    if not url_hashes:
+        return {}
+    has_json_expr = Case(
+        When(
+            Q(content_json__isnull=False)
+            & ~Q(content_json={})
+            & ~Q(content_json=[])
+            & ~Q(content_json=""),
+            then=Value(True),
+        ),
+        default=Value(False),
+        output_field=BooleanField(),
+    )
+    refs: dict[str, _PublicArticleRef] = {}
+    rows = (
+        CanonicalArticle.objects.filter(
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            url_hash__in=url_hashes,
+        )
+        .annotate(_has_content_json=has_json_expr)
+        .values_list(
+            "id",
+            "url_hash",
+            "access_state",
+            "r2_markdown_key",
+            "r2_content_key",
+            "_has_content_json",
+        )
+    )
+    for article_id, url_hash, access_state, r2_md_key, r2_content_key, has_json in rows:
+        has_stored = bool(r2_md_key or r2_content_key or has_json)
+        refs[url_hash] = _PublicArticleRef(
+            id=article_id,
+            stored_import_status=_stored_import_status_from_fields(
+                has_stored_content=has_stored,
+                access_state=access_state,
+            ),
+        )
+    return refs
 
 
 def _ingest_parsed_entries(
@@ -412,10 +488,15 @@ def _ingest_parsed_entries(
     feed_base = (
         feed_meta.get("link")
         or feed.site_url
-        or (resolve_rsshub_site_url(feed.canonical_feed_url) if is_rsshub_url(feed.canonical_feed_url) else feed.canonical_feed_url)
+        or (
+            resolve_rsshub_site_url(feed.canonical_feed_url)
+            if is_rsshub_url(feed.canonical_feed_url)
+            else feed.canonical_feed_url
+        )
         or ""
     ).strip()
 
+    prepared_entries: list[_PreparedFeedEntry] = []
     for entry in getattr(parsed, "entries", []):
         raw_link = (entry.get("link") or "").strip()
         if not raw_link:
@@ -440,67 +521,187 @@ def _ingest_parsed_entries(
         authors = _extract_entry_authors(entry)
         source_type = detect_source_type(canonical_url)
 
-        article, _ = CanonicalArticle.objects.get_or_create(
-            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-            url_hash=url_hash,
-            defaults={
-                "source_type": source_type,
-                "canonical_url": canonical_url,
-                "owner_user": None,
-                "source_domain": urlsplit(canonical_url).hostname or "",
-                "title": title,
-                "authors": authors,
-                "published_at": published_at,
-                "detected_language": "en",
-                "access_state": CanonicalArticle.AccessState.METADATA_ONLY,
-                "word_count": word_count,
-            },
+        prepared_entries.append(
+            _PreparedFeedEntry(
+                canonical_url=canonical_url,
+                url_hash=url_hash,
+                source_domain=urlsplit(canonical_url).hostname or "",
+                title=title,
+                authors=authors,
+                published_at=published_at,
+                source_type=source_type,
+                word_count=word_count,
+            )
         )
 
-        stored_import_status = _stored_article_import_status(article)
-        for sub in subscriptions:
-            item, created = LibraryItem.objects.get_or_create(
-                user=sub.user,
-                article=article,
-                defaults={
-                    "state": LibraryItem.State.INBOX,
-                    "saved_via": LibraryItem.SavedVia.RSS,
-                    "import_status": stored_import_status or LibraryItem.ImportStatus.QUEUED,
-                },
+    if not prepared_entries:
+        return 0, 0
+
+    # 1. Bulk pre-fetch & bulk-create public CanonicalArticles by url_hash.
+    unique_entries_by_hash: dict[str, _PreparedFeedEntry] = {}
+    for entry in prepared_entries:
+        unique_entries_by_hash.setdefault(entry.url_hash, entry)
+
+    all_hashes = list(unique_entries_by_hash.keys())
+    articles_by_hash = _fetch_public_article_refs(all_hashes)
+
+    missing_hashes = [h for h in all_hashes if h not in articles_by_hash]
+    if missing_hashes:
+        new_articles = [
+            CanonicalArticle(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                url_hash=entry.url_hash,
+                source_type=entry.source_type,
+                canonical_url=entry.canonical_url,
+                owner_user=None,
+                source_domain=entry.source_domain,
+                title=entry.title,
+                authors=entry.authors,
+                published_at=entry.published_at,
+                detected_language="en",
+                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+                word_count=entry.word_count,
             )
-            if created:
+            for h in missing_hashes
+            for entry in (unique_entries_by_hash[h],)
+        ]
+        CanonicalArticle.objects.bulk_create(
+            new_articles,
+            ignore_conflicts=True,
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+        articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
+
+    if not subscriptions:
+        return 0, 0
+
+    # 2. Bulk pre-fetch, create, and status-sync LibraryItems across all subscribers.
+    sub_user_ids = list(dict.fromkeys(sub.user_id for sub in subscriptions))
+    article_ids = list({ref.id for ref in articles_by_hash.values()})
+
+    existing_items: dict[tuple[UUID, UUID], LibraryItem] = {
+        (item.user_id, item.article_id): item
+        for item in LibraryItem.objects.filter(
+            user_id__in=sub_user_ids,
+            article_id__in=article_ids,
+        ).only("id", "user_id", "article_id", "import_status")
+    }
+
+    seen_item_keys: set[tuple[UUID, UUID]] = set(existing_items.keys())
+    items_to_create: list[LibraryItem] = []
+    items_to_update_by_id: dict[UUID, LibraryItem] = {}
+
+    for entry in prepared_entries:
+        article_ref = articles_by_hash.get(entry.url_hash)
+        if article_ref is None:
+            continue
+        stored_import_status = article_ref.stored_import_status
+        for sub in subscriptions:
+            pair_key = (sub.user_id, article_ref.id)
+            if pair_key not in seen_item_keys:
+                seen_item_keys.add(pair_key)
+                items_to_create.append(
+                    LibraryItem(
+                        user_id=sub.user_id,
+                        article_id=article_ref.id,
+                        state=LibraryItem.State.INBOX,
+                        saved_via=LibraryItem.SavedVia.RSS,
+                        import_status=stored_import_status or LibraryItem.ImportStatus.QUEUED,
+                    )
+                )
                 entries_created += 1
             else:
                 entries_skipped += 1
-                if stored_import_status is not None and item.import_status != stored_import_status:
-                    item.import_status = stored_import_status
-                    item.save(update_fields=["import_status"])
+                existing_item = existing_items.get(pair_key)
+                if (
+                    existing_item is not None
+                    and stored_import_status is not None
+                    and existing_item.import_status != stored_import_status
+                ):
+                    existing_item.import_status = stored_import_status
+                    items_to_update_by_id[existing_item.id] = existing_item
 
-            if import_jobs_out is not None and stored_import_status is None:
-                idempotency_key = f"rss:{feed.id}:{url_hash}"[:128]
-                job, job_created = ImportJob.objects.get_or_create(
-                    user=sub.user,
-                    idempotency_key=idempotency_key,
-                    defaults={
-                        "submitted_url": canonical_url,
-                        "source_type": source_type,
-                        "status": ImportJob.Status.QUEUED,
-                    },
+    if items_to_create:
+        LibraryItem.objects.bulk_create(
+            items_to_create,
+            ignore_conflicts=True,
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+    if items_to_update_by_id:
+        LibraryItem.objects.bulk_update(
+            list(items_to_update_by_id.values()),
+            ["import_status"],
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+
+    # 3. Bulk pre-fetch & bulk-create ImportJobs when requested for unextracted entries.
+    if import_jobs_out is not None:
+        active_statuses = {
+            ImportJob.Status.QUEUED,
+            ImportJob.Status.FETCHING,
+            ImportJob.Status.PARSING,
+        }
+        job_specs: dict[tuple[UUID, str], tuple[str, str]] = {}
+        needed_idem_keys: set[str] = set()
+        for entry in prepared_entries:
+            article_ref = articles_by_hash.get(entry.url_hash)
+            if article_ref is None or article_ref.stored_import_status is not None:
+                continue
+            idempotency_key = f"rss:{feed.id}:{entry.url_hash}"[:128]
+            needed_idem_keys.add(idempotency_key)
+            for sub in subscriptions:
+                job_specs.setdefault(
+                    (sub.user_id, idempotency_key),
+                    (entry.canonical_url, entry.source_type),
                 )
-                active_statuses = {
-                    ImportJob.Status.QUEUED,
-                    ImportJob.Status.FETCHING,
-                    ImportJob.Status.PARSING,
-                }
-                already_listed = any(
-                    existing["job_id"] == str(job.id) for existing in import_jobs_out
+
+        if job_specs:
+            existing_jobs: dict[tuple[UUID, str], tuple[UUID, str]] = {
+                (user_id, idem_key): (job_id, status)
+                for job_id, user_id, idem_key, status in ImportJob.objects.filter(
+                    user_id__in=sub_user_ids,
+                    idempotency_key__in=list(needed_idem_keys),
+                ).values_list("id", "user_id", "idempotency_key", "status")
+            }
+
+            missing_job_pairs = [pair for pair in job_specs if pair not in existing_jobs]
+            if missing_job_pairs:
+                new_jobs = [
+                    ImportJob(
+                        user_id=user_id,
+                        idempotency_key=idem_key,
+                        submitted_url=job_specs[(user_id, idem_key)][0],
+                        source_type=job_specs[(user_id, idem_key)][1],
+                        status=ImportJob.Status.QUEUED,
+                    )
+                    for user_id, idem_key in missing_job_pairs
+                ]
+                ImportJob.objects.bulk_create(
+                    new_jobs,
+                    ignore_conflicts=True,
+                    batch_size=_INGEST_BULK_BATCH_SIZE,
                 )
-                if (job_created or job.status in active_statuses) and not already_listed:
+                missing_idem_keys = list({idem_key for _, idem_key in missing_job_pairs})
+                for job_id, user_id, idem_key, status in ImportJob.objects.filter(
+                    user_id__in=sub_user_ids,
+                    idempotency_key__in=missing_idem_keys,
+                ).values_list("id", "user_id", "idempotency_key", "status"):
+                    existing_jobs[(user_id, idem_key)] = (job_id, status)
+
+            listed_job_ids = {existing["job_id"] for existing in import_jobs_out}
+            for (user_id, idem_key), (canonical_url, source_type) in job_specs.items():
+                job_info = existing_jobs.get((user_id, idem_key))
+                if job_info is None:
+                    continue
+                job_id, status = job_info
+                job_id_str = str(job_id)
+                if status in active_statuses and job_id_str not in listed_job_ids:
+                    listed_job_ids.add(job_id_str)
                     import_jobs_out.append(
                         {
-                            "job_id": str(job.id),
+                            "job_id": job_id_str,
                             "url": canonical_url,
-                            "user_id": str(sub.user.id),
+                            "user_id": str(user_id),
                             "source_type": source_type,
                         }
                     )

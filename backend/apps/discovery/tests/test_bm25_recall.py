@@ -751,3 +751,142 @@ def test_discover_detail_pages_defer_same_source_and_reject_a_changed_selection(
     articles[0].save(update_fields=["is_suppressed"])
     with pytest.raises(ValueError, match="cursor"):
         page(first["next_cursor"])
+
+
+def test_tin_indexes_available_caches_catalog_lookup_within_ttl(monkeypatch) -> None:
+    from django.db import DatabaseError
+
+    service_module._clear_discover_perf_caches()
+    clock = [1000.0]
+    monkeypatch.setattr(service_module.time, "monotonic", lambda: clock[0])
+
+    calls = [0]
+    should_fail = [False]
+
+    class _FakeCursor:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def execute(self, sql):
+            calls[0] += 1
+            if should_fail[0]:
+                raise DatabaseError("transient catalog error")
+
+        def fetchall(self):
+            return [
+                ("discovery_catalog_title_tin", True, True),
+                ("discovery_catalog_summary_tin", True, True),
+            ]
+
+    class _FakeConnection:
+        vendor = "postgresql"
+        alias = "tin_cache_test"
+
+        def cursor(self):
+            return _FakeCursor()
+
+    monkeypatch.setattr(service_module, "connection", _FakeConnection())
+
+    # Transient DB error returns False and does not poison the cache.
+    should_fail[0] = True
+    assert service_module._tin_indexes_available() is False
+    assert calls[0] == 1
+
+    # Successful check is cached for 5 minutes (300s).
+    should_fail[0] = False
+    assert service_module._tin_indexes_available() is True
+    assert calls[0] == 2
+
+    clock[0] = 1250.0
+    assert service_module._tin_indexes_available() is True
+    assert calls[0] == 2
+
+    # Expired cache refreshes against pg_class/pg_index.
+    clock[0] = 1301.0
+    assert service_module._tin_indexes_available() is True
+    assert calls[0] == 3
+
+
+@pytest.mark.django_db
+def test_build_discover_feed_reuses_suppression_feedback_and_skips_redundant_snapshot_writes() -> None:
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.discovery.models import DiscoverRecommendationSnapshot, ExternalTrendSignal
+
+    service_module._clear_discover_perf_caches()
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="perf_discover_user", email="perf@example.org")
+    UserPreference.objects.create(user=user, personalization_enabled=True, preferred_topics=["ai"])
+
+    items = [
+        _make_item(
+            slug=f"perf-story-{idx}",
+            title=f"Systems Performance Deep Dive {idx}",
+            domain=f"perf{idx}.example.org",
+            topics=["ai"],
+            published_at=now - timedelta(hours=idx + 1),
+            quality_score=0.9,
+        )
+        for idx in range(4)
+    ]
+    ExternalTrendSignal.objects.create(
+        catalog_item=items[0],
+        provider="hacker_news",
+        external_item_id="hn-perf-1",
+        external_rank=1,
+        external_score=420,
+        captured_at=now - timedelta(minutes=30),
+    )
+    service_module.submit_feedback(
+        user=user,
+        action="not_interested",
+        target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+        target_value=str(items[3].id),
+    )
+
+    # First call: single UserDiscoveryFeedback lookup, single snapshot write, zero content_json fetches.
+    with CaptureQueriesContext(connection) as first_ctx:
+        first_feed = build_discover_feed(user=user, limit_per_section=5, now=now)
+
+    first_sql = [q["sql"].lower() for q in first_ctx.captured_queries]
+    assert first_feed["dismissed_article_urls"] == [items[3].canonical_url]
+    assert sum(1 for sql in first_sql if "discovery_user_feedback" in sql) == 1
+    assert sum(1 for sql in first_sql if "discovery_recommendation_snapshot" in sql) == 1
+    assert not any("content_json" in sql for sql in first_sql)
+    snap = DiscoverRecommendationSnapshot.objects.get(user=user)
+    assert snap.is_invalidated is False
+
+    # Second identical call within TTL: zero redundant snapshot writes, still single feedback lookup.
+    with CaptureQueriesContext(connection) as second_ctx:
+        second_feed = build_discover_feed(user=user, limit_per_section=5, now=now)
+
+    second_sql = [q["sql"].lower() for q in second_ctx.captured_queries]
+    assert second_feed["dismissed_article_urls"] == [items[3].canonical_url]
+    assert sum(1 for sql in second_sql if "discovery_user_feedback" in sql) == 1
+    assert sum(1 for sql in second_sql if "discovery_recommendation_snapshot" in sql) == 0
+
+    # Feedback invalidation clears the in-process cache so the next GET persists a fresh snapshot.
+    service_module.submit_feedback(
+        user=user,
+        action="not_interested",
+        target_type=UserDiscoveryFeedback.TargetType.ARTICLE,
+        target_value=str(items[2].id),
+    )
+    snap.refresh_from_db()
+    assert snap.is_invalidated is True
+
+    with CaptureQueriesContext(connection) as third_ctx:
+        third_feed = build_discover_feed(user=user, limit_per_section=5, now=now)
+
+    third_sql = [q["sql"].lower() for q in third_ctx.captured_queries]
+    assert set(third_feed["dismissed_article_urls"]) == {
+        items[2].canonical_url,
+        items[3].canonical_url,
+    }
+    assert sum(1 for sql in third_sql if "discovery_recommendation_snapshot" in sql) == 1
+    snap.refresh_from_db()
+    assert snap.is_invalidated is False

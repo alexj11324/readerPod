@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Max, Q
+from django.db.models import Case, F, FloatField, Max, Q, Value, When
+from django.db.models.functions import Cast
 from django.utils import timezone
 from ninja import Header, Query, Router, Schema, Status
 from pydantic import Field
@@ -980,10 +981,14 @@ def list_library_items(
     except ValueError as exc:
         return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
 
-    qs = LibraryItem.objects.select_related("article").filter(
-        Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
-        | Q(article__owner_user=user),
-        user=user,
+    qs = (
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(
+            Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+            | Q(article__owner_user=user),
+            user=user,
+        )
     )
     if state is not None:
         qs = qs.filter(state=state)
@@ -998,43 +1003,80 @@ def list_library_items(
     elif read_status == "read":
         qs = qs.filter(completed_items())
 
-    items = list(qs)
+    has_tag_filter = tag is not None and bool(tag.strip())
+    has_query_filter = q is not None and bool(q.strip())
+    has_python_filter = max_minutes is not None or has_tag_filter or has_query_filter
 
-    if max_minutes is not None:
-        items = [item for item in items if _estimated_minutes(item.article) <= float(max_minutes)]
-
-    if tag is not None and tag.strip():
-        target_tag = tag.strip().lower()
-        items = [item for item in items if target_tag in [t.lower() for t in (item.tags or [])]]
-
-    if q is not None and q.strip():
-        query_lower = q.strip().lower()
-        items = [item for item in items if _matches_query(item, query_lower)]
-
-    if sort == "manual":
-        items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp()))
-    elif sort == "date_added":
-        items.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp()))
-    elif sort == "length":
-        items.sort(
-            key=lambda i: (
-                not i.is_pinned,
-                _estimated_minutes(i.article),
-                -i.saved_at.timestamp(),
+    if not has_python_filter:
+        if sort == "manual":
+            ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
+        elif sort == "date_added":
+            ordered_qs = qs.order_by("-is_pinned", "-saved_at", "id")
+        elif sort == "length":
+            estimated_minutes_expr = Case(
+                When(
+                    article__duration_seconds__isnull=False,
+                    then=Cast(F("article__duration_seconds"), FloatField()) / Value(60.0),
+                ),
+                default=Cast(F("article__word_count"), FloatField()) / Value(float(READING_WPM)),
+                output_field=FloatField(),
             )
-        )
-    elif sort == "publish_date":
-        items.sort(
-            key=lambda i: (
-                not i.is_pinned,
-                i.article.published_at is None,
-                -(i.article.published_at.timestamp()) if i.article.published_at else 0.0,
-                -i.saved_at.timestamp(),
+            ordered_qs = qs.annotate(_estimated_minutes=estimated_minutes_expr).order_by(
+                "-is_pinned", "_estimated_minutes", "-saved_at", "id"
             )
-        )
+        elif sort == "publish_date":
+            ordered_qs = qs.order_by(
+                "-is_pinned",
+                F("article__published_at").desc(nulls_last=True),
+                "-saved_at",
+                "id",
+            )
+        else:
+            ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
 
-    page = items[offset : offset + limit]
-    next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
+        rows = list(ordered_qs[offset : offset + limit + 1])
+        page = rows[:limit]
+        next_cursor = _encode_cursor(offset + limit) if len(rows) > limit else None
+    else:
+        items = list(qs)
+
+        if max_minutes is not None:
+            items = [item for item in items if _estimated_minutes(item.article) <= float(max_minutes)]
+
+        if has_tag_filter:
+            assert tag is not None
+            target_tag = tag.strip().lower()
+            items = [item for item in items if target_tag in [t.lower() for t in (item.tags or [])]]
+
+        if has_query_filter:
+            assert q is not None
+            query_lower = q.strip().lower()
+            items = [item for item in items if _matches_query(item, query_lower)]
+
+        if sort == "manual":
+            items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp()))
+        elif sort == "date_added":
+            items.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp()))
+        elif sort == "length":
+            items.sort(
+                key=lambda i: (
+                    not i.is_pinned,
+                    _estimated_minutes(i.article),
+                    -i.saved_at.timestamp(),
+                )
+            )
+        elif sort == "publish_date":
+            items.sort(
+                key=lambda i: (
+                    not i.is_pinned,
+                    i.article.published_at is None,
+                    -(i.article.published_at.timestamp()) if i.article.published_at else 0.0,
+                    -i.saved_at.timestamp(),
+                )
+            )
+
+        page = items[offset : offset + limit]
+        next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
 
     return Status(
         200,
@@ -1097,7 +1139,12 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
 )
 def get_library_item(request: Any, item_id: UUID):
     user = _get_current_user(request)
-    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    item = (
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(id=item_id, user=user)
+        .first()
+    )
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
     try:
