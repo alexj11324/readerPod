@@ -166,3 +166,50 @@ struct AccountAndPresentationPropertyTests {
         }
     }
 }
+
+extension AccountAndPresentationPropertyTests {
+    @Test("Share Sheet edits survive retries and delete only the selected pending import")
+    func shareQueueReplays() throws {
+        for count in [1, 2, 5, 12] {
+            let db = try ReaderPodDatabase.inMemory()
+            let records = (0..<count).map { index in
+                PendingImportRecord(
+                    idempotencyKey: "share-\(index)",
+                    submittedURL: "https://journal.example/post/\(index)",
+                    createdAt: Date(timeIntervalSince1970: 1_800_000_000 + Double(index))
+                )
+            }
+            for record in records.reversed() {
+                try db.enqueuePendingImport(record)
+                try db.enqueuePendingImport(record)
+            }
+            let initial = try db.fetchPendingImports()
+            #expect(initial == records)
+            for (index, record) in records.enumerated() {
+                var edited = record
+                edited.note = "Saved for later \(index)"
+                edited.isFavorite = index.isMultiple(of: 2)
+                edited.isArchived = index.isMultiple(of: 3)
+                try db.enqueuePendingImport(edited)
+                for failure in 0...index {
+                    try db.recordPendingImportFailure(idempotencyKey: edited.id, error: "retry-\(failure)")
+                }
+                let queue = try db.fetchPendingImports()
+                #expect(queue.count == count - index)
+                let next = try #require(queue.first)
+                #expect(next.savedVia == SavedVia.shareExtension.rawValue)
+                #expect(next.submittedURL == edited.submittedURL)
+                #expect(next.note == edited.note)
+                #expect(next.isFavorite == edited.isFavorite)
+                #expect(next.isArchived == edited.isArchived)
+                #expect(next.retryCount == index + 1)
+                #expect(next.lastError == "retry-\(index)")
+                #expect(Array(queue.dropFirst()) == Array(records.dropFirst(index + 1)))
+                try db.deletePendingImport(idempotencyKey: edited.id)
+                try db.deletePendingImport(idempotencyKey: edited.id)
+            }
+            let empty = try db.fetchPendingImports()
+            #expect(empty.isEmpty)
+        }
+    }
+}

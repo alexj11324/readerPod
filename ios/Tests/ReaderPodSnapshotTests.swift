@@ -1853,3 +1853,154 @@ extension AccountErasureAcknowledgementTests {
         }
     }
 }
+
+extension DiscoverPublicationTimeTests {
+    func testAdaptiveLayoutsRetainEveryItemAndUseStableRowIdentities() throws {
+        let ratios = [0.5, 0.91, 1.0, 1.4, 1.74, 1.75, 2.5, 4.0]
+        let cards = try (0..<32).map { index -> DiscoverCardItem in
+            let record: [String: Any] = [
+                "id": "story-\(index)", "url": "https://journal.example/story-\(index)",
+                "title": "Editorial story \(index)", "cover_image_aspect_ratio": ratios[index % ratios.count]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: record)
+            return try JSONDecoder().decode(LiveDiscoverCard.self, from: data).toDiscoverCardItem(index: index)
+        }
+        for width in [true, false] {
+            for section in ["top_picks", "latest"] {
+                for count in 0...cards.count {
+                    let input = Array(cards.suffix(count))
+                    let rows = DiscoverAdaptiveLayoutPlanner.planRows(cards: input, sectionSlug: section, isRegularWidth: width)
+                    let repeated = DiscoverAdaptiveLayoutPlanner.planRows(cards: input, sectionSlug: section, isRegularWidth: width)
+                    XCTAssertEqual(rows.map(\.id), repeated.map(\.id))
+                    XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+                    var ids: [String] = []
+                    var heroes = 0
+                    for row in rows {
+                        switch row {
+                        case .wideFeature(let card, let aspect, let isLead):
+                            ids.append(card.id)
+                            XCTAssertTrue((1.45...2.5).contains(aspect))
+                            if isLead {
+                                heroes += 1
+                                XCTAssertEqual(ids.count, 1)
+                                XCTAssertTrue(input.prefix(3).contains { $0.id == card.id })
+                            }
+                        case .editorialPair(let left, let right, let aspect):
+                            ids += [left.id, right.id]
+                            XCTAssertFalse(left.isWideBannerArtwork || right.isWideBannerArtwork)
+                            XCTAssertTrue((0.85...1.28).contains(aspect))
+                        case .editorialTrio(let first, let second, let third, let aspect):
+                            XCTAssertTrue(width)
+                            let group = [first, second, third]
+                            ids += group.map(\.id)
+                            XCTAssertFalse(group.contains(where: \.isWideBannerArtwork))
+                            XCTAssertTrue((0.85...1.28).contains(aspect))
+                        }
+                    }
+                    XCTAssertEqual(heroes, section == "top_picks" && count > 0 ? 1 : 0)
+                    XCTAssertEqual(ids.sorted(), input.map(\.id).sorted())
+                }
+            }
+        }
+    }
+
+    func testDatesAndReadingLengthsStayUnknownUntilThePublisherProvidesThem() throws {
+        for year in stride(from: 1990, through: 2026, by: 3) {
+            for minutes in [-1, 0, 1, 4, 5, 6, 60] {
+                let published = "\(year)-06-01T12:00:00Z"
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "id": "story-\(year)", "url": "https://journal.example/\(year)",
+                    "title": "Story", "published_at": published, "reading_time_minutes": minutes
+                ] as [String: Any])
+                let card = try JSONDecoder().decode(LiveDiscoverCard.self, from: data)
+                let restored = try JSONDecoder().decode(LiveDiscoverCard.self, from: JSONEncoder().encode(card))
+                let item = restored.toDiscoverCardItem(index: 0)
+                XCTAssertEqual(item.readingTimeMinutes, max(0, minutes))
+                XCTAssertEqual(item.qualifiesForFiveMinuteReads, (1...5).contains(minutes))
+                XCTAssertEqual(item.publishedAt, ISO8601DateFormatter().date(from: published))
+            }
+            let missing = try decodeCard(publication: "not-a-date-\(year)").toDiscoverCardItem(index: 0)
+            XCTAssertEqual(missing.readingTimeMinutes, 0)
+            XCTAssertFalse(missing.qualifiesForFiveMinuteReads)
+            XCTAssertEqual(missing.publishedAt, .distantPast)
+        }
+    }
+}
+
+extension ReaderPodSnapshotTests {
+    func testQueueAndSearchRenderColdAndReadyRowsAtEverySupportedTrait() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let item = historyItem(1)
+        for trait in multiTraitMatrix {
+            func render<V: View>(_ view: V, name: String) throws {
+                let image = try renderSwiftUIView(view, minHeight: 320, trait: trait)
+                let pixels = try XCTUnwrap(image.cgImage)
+                XCTAssertEqual(image.size.width, trait.size.width, accuracy: 1)
+                XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 1, "\(name) \(trait.suffix)")
+            }
+            try render(LibraryLoadingRows(label: "Loading Queue") {
+                LibraryRowView(item: $0, previewStyle: store.previewStyle)
+            }, name: "Queue loading")
+            try render(LibraryRowView(item: item, previewStyle: store.previewStyle), name: "Queue")
+            try render(LibrarySearchLoadingResults {
+                SearchResultRowView(item: $0, query: "")
+            }.frame(height: 320), name: "Search loading")
+            try render(SearchResultRowView(item: item, query: "Library"), name: "Search results")
+        }
+    }
+}
+
+extension ReaderPodSnapshotTests {
+    func testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes() {
+        let passages = ["History 历史", "Café\u{301} 你好 👩🏽‍💻", "https://journal.example/日本語", "0123 简体 繁體"]
+        for size in stride(from: 12.0, through: 36.0, by: 1.5) {
+            var settings = ReaderAppearanceSettings()
+            settings.fontSize = size
+            settings.lineSpacing = size / 3
+            XCTAssertGreaterThanOrEqual(settings.opticalChineseBodySize, 13.5)
+            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, CGFloat(settings.lineSpacing))
+            for passage in passages {
+                var text = AttributedString(passage)
+                settings.applyPairedBodyFonts(to: &text, sourceText: passage)
+                XCTAssertEqual(String(text.characters), passage)
+                settings.applyPairedTranslationFonts(to: &text, sourceText: passage)
+                XCTAssertEqual(String(text.characters), passage)
+                for run in text.runs {
+                    let font: Font? = run.font
+                    XCTAssertNotNil(font)
+                }
+            }
+        }
+    }
+
+    func testVisibleImportAndAppearanceSheetsAndPaywallTilesAcrossTraits() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        for trait in multiTraitMatrix {
+            func check<V: View>(_ view: V, _ name: String) throws {
+                let image = try renderSwiftUIView(view, minHeight: 280, trait: trait)
+                let pixels = try XCTUnwrap(image.cgImage)
+                XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 1, "\(name) \(trait.suffix)")
+            }
+            var settings = ReaderAppearanceSettings()
+            settings.theme = trait.readerTheme
+            try check(AppearanceSheetView(
+                settings: .constant(settings), includesChineseScript: trait.dynamicTypeSize.isAccessibilitySize
+            ).frame(height: 600), "Appearance")
+            try check(ImportLibrarySheet(store: store).frame(height: 600), "Import")
+            let animated = !trait.dynamicTypeSize.isAccessibilitySize
+            let pricing = VStack {
+                ContinuousPressMarquee(wordmarks: [("WordmarkWSJ", 17), ("WordmarkNYT", 21)], isAnimated: animated)
+                ForEach([false, true], id: \.self) { selected in
+                    PaywallPlanTileContentView(
+                        title: selected ? "Monthly" : "Yearly", headlinePrice: selected ? "€4,99" : "¥328",
+                        periodSuffix: selected ? "/mo" : "/yr", subCaption: "Store price",
+                        savingsBadge: selected ? nil : "Save 15%", isSelected: selected
+                    )
+                    .padding()
+                    .background(selected ? Color.black : Color.white)
+                }
+            }
+            try check(pricing, "Subscription prices")
+        }
+    }
+}
