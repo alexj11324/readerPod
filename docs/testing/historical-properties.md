@@ -1,191 +1,230 @@
 # Historical regression inventory
 
-This review uses commit subjects through `d274071`. It includes fix-prefixed commits and subjects mentioning fixes, bugs or regressions. One commit can contain several defects. Unlabelled changes and reports outside Git are outside this inventory.
+The snapshot covers the 406 commits reachable from `56aad3d` on `main`, including the mixed-author, readiness and transcript fixes. Each short commit ID occurs in one row. Use the ID to find its current behavior, then follow the test link and search for the linked text. Several fixes can share one property, and a single commit can change several behaviors.
 
-Each mapped row names a related property, which can cover only part of the commit. An open row means no corresponding property was confirmed in this review. It may already have example tests, a static check or a device test. No row implies a simulator run or a production check.
+## Scope and evidence
 
-## Running the properties
+The first review selected 166 commit subjects through `d274071`. Of the 109 entries that had no test link, 91 now point to checks of current behavior, 15 to checks of the replacement for a retired implementation and 3 to the original property suites. Across all 166, the same counts are 148, 15 and 3.
 
-Run these from the repository root with the project's test dependencies installed. Use a local PostgreSQL test database with pgvector for concurrency tests.
+The table classifies the primary purpose of each change. A test link documents the behavior named in its row. It provides no blanket guarantee for every line of a large release. In particular, 83 commits also contain 686 fix-prefixed notes in their bodies, with 614 different titles. These notes overlap the table and each other. They do not count as additional commits or independent defects.
+
+| Key | Commits | Meaning |
+| --- | ---: | --- |
+| P | 257 | An executable property, input matrix or replay checks a current invariant. Some rows also link specific example tests. |
+| G | 28 | An example, source check or workflow covers the named result. This is separate from the property count. |
+| R | 27 | The original implementation was retired. The checks cover the current replacement or absence of the old route. |
+| T | 6 | Test suite, acceptance case or test maintenance. |
+| F | 51 | Feature or initial implementation, including release bundles with subsequent adjustments. |
+| C | 28 | Configuration, build tooling or release selection. |
+| D | 9 | Documentation, governance or editor tooling. |
+
+The input checks include seeded histories, exhaustive finite choices, boundary sizes and deliberately interrupted operations. Generated cases run through the same entry points as the ordinary regression examples. Simulator render checks cover layout and legibility signals. Physical scrolling, detailed visual comparison, actual sound and App Store transactions still require the appropriate device or service. The tests use synthetic records and do not verify the completeness of any live publisher's archive.
+
+## Reproduce
+
+Use the repository's pinned dependencies. Set `DATABASE_URL` to a local PostgreSQL instance with pgvector and test database creation privileges. Use the backend Python environment. The paired harness allows its Node transport to connect only to the local Django fixture supplied by the test runner. Without that option the three paired checks are skipped.
 
 ```sh
-(cd backend && python -m pytest apps/*/tests/*properties*.py tests/test_history_properties.py apps/discovery/tests/test_{author_provenance,catalog_sync_api}.py apps/library/tests/test_library_api.py)
-(cd infra && node --import ./workers/__tests__/ts-loader.mjs --test workers/__tests__/{*property*,entity-resolver,author-replay}.test.mjs)
-swift test --package-path ios/Packages/ReaderPodCore --filter BugfixInvariantsPropertyTests
+export READERPOD_MANUAL_LOOPBACK_GUARD="$PWD/infra/workers/__tests__/paired-loopback.mjs"
+(cd backend && python -m pytest -o addopts='' -q -rs)
+(cd infra && npm run typecheck && npm test)
+node scripts/test-gate-c-guards.mjs
+for suite in current-capability manual-discover-producer prelaunch-direct release-custody resume-worker
+do
+  python -B "scripts/readerpod-$suite-smoke.py"
+done
 ```
 
-The Worker suite reports the seed and trial. Python parametrized IDs identify the failing sequence. Swift uses the existing seeded generator. The author tests mix guest posts, missing bylines, coauthors, repeated pages, namesakes and later corrections.
+Run the Apple suite on the macOS toolchain used by [iOS CI](../../.github/workflows/ios-ci.yml). The app tests use the simulator. The core package can also run separately.
 
-## Review by commit
+```sh
+swift test --package-path ios/Packages/ReaderPodCore
+```
 
-### Related properties (57)
+Worker properties report the failing seed or named input. Reuse the failing pytest parameter ID or Swift test name to narrow a run. All checks here are test-only. Correcting historical stored data, repairing old audio, and auditing live accounts are outside these fixtures.
 
-- `d274071` fix(edge): add signal-driven near-h1 author profile link fallback (#713) — Existing Worker properties · near-heading bylines, directory, audio, billing or refresh
-- `b577957` fix(ios): remove Starter Packs, enforce authoritative Popular/categories & first-paint directory icons (#709) — directoryDisplayProperties · authorHostProperties
-- `39f7e10` fix(directory): enforce strict authoritative charts, drop starter packs, sanitize titles, and emit https icon_url (#707) — Existing Worker properties · near-heading bylines, directory, audio, billing or refresh
-- `e22cab5` fix(ios): bounded HTTP timeouts, honest error SSOT, fast refresh & 503 membership audio handling (#701) — Existing Core network and account properties
-- `c90f668` fix(edge): resolve staging Discover 503, R2 overlay 2x trips, Discover enqueue TTFB, directory refresh 401, and quota/container timeouts (#698) — Existing Worker properties · near-heading bylines, directory, audio, billing or refresh
-- `f4568c1` fix(tts): prevent cancelled stream R2 zero-byte cache poisoning and auto-heal corrupt audio entries (#683) — Existing Worker properties · near-heading bylines, directory, audio, billing or refresh
-- `cc02505` fix(billing): enforce explicit RevenueCat verification and V2 SKU mapping (#681) — Existing Worker properties · near-heading bylines, directory, audio, billing or refresh
-- `347336c` fix(billing): prevent sandbox receipts from changing production access (#602) (#609) — test_wrong_store_is_ignored_before_any_database_access
-- `80da49e` fix(reader): turn Datawrapper article embeds into safe links (#567) (#568) — Datawrapper embeds
-- `c43354c` fix(ios): don’t present unverified subscriptions as Free (#552) — Existing Core network and account properties
-- `c964ee3` fix(transcripts): enforce read-only reuse and write-once immutability via TranscriptReusePolicy SSOT (#7) (#465) — transcriptReuseProperties · Tracking variations
-- `72d9955` Fix caption and alt attribution for public Markdown figures (#460) — Image alt text
-- `4175ecc` fix(privacy): verify isolated per-owner translation erasure, separate private cache bypass, and document processor unknowns (#336) (#377) — Private translations separate owners
-- `90a99da` fix(newsletters): enforce owner-scoped forwarded inbox via authoritative NewsletterAlias (#421) (#450) — test_only_current_owner_can_read_after_arbitrary_alias_changes
-- `2d76c21` fix(stt): enforce transcript-first reuse, long-podcast chunking, and read-only persistence (#7) (#423) — transcriptReuseProperties · Tracking variations
-- `5884e7d` fix(metering): harden backend/edge cost admission, concurrency, retries, and SSOT parity (#32) (#443) — Repeated settlements
-- `d3f1884` fix(discover): close Worker/Django paywall overlay parity gaps and verify automatic source recovery (#341) (#440) — Public policy uses host boundaries · test_paywall_applies_only_at_domain_boundaries
-- `a90b200` fix(library): preserve pdf/epub source types, file_import provenance, and owner-scoped reopen/download (#337) (#344) — test_parsed_pdf_epub_keep_exact_library_types_reopen_download_and_owner_isolation
-- `9bcd729` fix(tts): harden streaming TTS cancellation, concurrency, 429 retry, long-doc chunking, and fail-closed billing (#5) (#432) — Existing Worker streaming and cancellation properties
-- `096f838` fix(translation): optimize long-form chunking, caching, single-flight, and Markdown link/table preservation (#8, #297) (#429) — Markdown preserves UTF-16 link locations
-- `4346bf9` fix(extraction): preserve links, Markdown tables, and publisher images with 403/plaintext classification (#297) (#275) — Markdown preserves UTF-16 link locations
-- `14a0572` fix(voices): simplify Edge catalog resilience, exclude Cantonese, align server catalog, and add cached previews (#6) (#362) — AI admission and voice exclusion
-- `88cb093` fix(authors): harden cross-site identity reconciliation and fail-closed namesake disambiguation (#12) (#420) — Shared publication replay, column membership and X attribution
-- `7aa8c7e` fix(django-cold-start): correlate Worker/Django X-Request-Id, defer heavy cold imports, and remove dead staging script (#351) (#422) — test_request_correlation_round_trip_at_every_length
-- `9bafc7b` fix: verify Worker arrival before issuing paired release proof (#360) — Release arrival reports only the current version
-- `e7bd5cf` fix: accept omitted suffix in native R2 catalog reads (#262) — R2 accepts exactly complete UTF-8 catalog ranges
-- `c940742` Fix Discover resume on full-range R2 catalog reads (#261) — R2 accepts exactly complete UTF-8 catalog ranges
-- `469360f` fix(authors): harden attribution evidence and continuation cost guards (#181) — Shared publication replay, column membership and X attribution
-- `13f4a5c` fix(discover): preserve field-level sync ordering (#11) (#219) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `584a4b9` fix(discover): order catalog projection replays (#218) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `8afe0bf` fix(discover): preserve complete Jev audit records (#11) (#216) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `b817b88` fix(discover): track audit run checkpoint revisions (#11) (#214) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `7ee95cd` fix(discover): trust durable audit completion times (#11) (#211) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `b7573a5` fix(discover): preserve daily audit revisions (#11) (#209) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `976ea10` fix(discover): replicate daily run audit ledger (#11) (#208) — Catalog retries · test_catalog_replay_prefix_keeps_latest_projection_and_independent_audit
-- `52bceea` fix(extraction): classify bot shells truthfully (#9) (#207) — Challenge pages and Apple News redirects
-- `1b98a16` fix(discovery): reconcile author catalog provenance (#11) (#200) — Shared publication replay, column membership and X attribution
-- `e72f00e` fix(reader): require explicit translation generation (#14) (#173) — AI admission and voice exclusion
-- `be07f25` fix(discover): harden author catalog attribution (#11) (#190) — Shared publication replay, column membership and X attribution
-- `a9a609d` fix(entities): parse feed XML prologs precisely (#185) — Feed verification depends on the XML root
-- `924c9eb` fix(authors): heal wrong-author rows and bound continuation cost (#178) — Books and podcasts cannot exhaust editorial discovery limits
-- `f03a217` fix(entities): harden verified feed and avatar URLs (#175) — Feed verification depends on the XML root
-- `3fc1084` fix(entities): verify model-supplied URLs before caching (#174) — Feed verification depends on the XML root
-- `2ce6620` fix(ios): restore runtime reader and Spotlight regressions (#141) — spotlightIdentityProperties · readerRefreshProperties
-- `2b89549` fix(discover): harden Jev budget ledger accounting (#11) (#149) — Repeated settlements
-- `8f051c8` fix(authors): separate books from editorial bibliography counts (#140) — Books and podcasts cannot exhaust editorial discovery limits
-- `a7d8f3b` fix(authors): fail closed on incomplete attribution verification (#135) — Shared publication replay, column membership and X attribution
-- `da1ea13` fix(ai): allow explicit entity resolution trigger (#14) (#137) — AI admission and voice exclusion
-- `d1749eb` fix(authors): verify attribution and heal poisoned bibliographies (#129) — Shared publication replay, column membership and X attribution
-- `30f92f8` fix(authors): heal canonical duplicate and utility works (#117) — Tracking variations
-- `9585bb2` fix(ios,edge): resolve Apple News publisher branding, preserve paywall hero/preview, and align paywall UI with Apple iOS 26 HIG (#83) — Challenge pages and Apple News redirects
-- `cf5b35d` fix(discover): remove implicit cloud stt self-healing (#87) — transcriptReuseProperties · Tracking variations
-- `358d933` fix(infra,backend,ci): eliminate Django container cold-start timeout & preserve PlanetScale PG SSL params (#73) — test_postgres_options_survive_query_order
-- `ff93960` fix(brand,edge,ios): map WeChat mp.weixin.qq.com to wechat.com (never qq.com Tencent QQ) & guard Brandfetch parent-domain rollups (#46) — Public policy uses host boundaries
-- `9795638` fix(brand,ios,edge): Apple News 1:1 signal-driven masthead & WCAG color policy + Brandfetch domain-color precedence (#39) — Publisher swatches
-- `144e6d3` fix(ios): prevent cloud Firecrawl scrape from overwriting clean local X/Podcast extractions — readerRefreshProperties
-- `e3bbf18` fix(ios): display per-author circular avatar for X and shared-hosting articles — authorHostProperties
+## Authors and publication identity
 
-### Open for property coverage (109)
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `74de757`, `a7d8f3b`, `be07f25`, `d1749eb` | Vary byline order, guests, coauthors and missing names. Keep matching works, allow unsigned author columns and preserve previous pages on incomplete refreshes. This supersedes whole-batch refusal for mixed bylines. | [`Column membership admits unsigned`](../../infra/workers/__tests__/author-coverage.property.test.mjs) · [`test_column_without_repeated_byline`](../../backend/apps/discovery/tests/test_author_provenance.py) · [`test_partial_bibliography_extends`](../../backend/apps/discovery/tests/test_author_provenance.py) |
+| P | `88cb093`, `214d460`, `1b98a16` | Different people can have the same name or host. Do not transfer a profile or unrelated articles when changing the evidence or replay order. | [`test_shared_publication_only_credits`](../../backend/apps/discovery/tests/test_author_provenance.py) · [`test_namesake_on_same_publication`](../../backend/apps/discovery/tests/test_author_provenance.py) · [`never false-merges`](../../infra/workers/__tests__/author-cross-site-disambiguation.test.mjs) |
+| P | `30f92f8`, `4cccd7c`, `924c9eb` | Healing legacy collections twice preserves distinct attributed works, removes utility copies and produces stable filter counts. | [`healing a legacy index`](../../infra/workers/__tests__/author-coverage.property.test.mjs) · [`Tracking variations cannot duplicate`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `469360f`, `60c68f2`, `e156ad8` | Vary outstanding page counts and attribution state. Keep unfinished pages resumable and stop refreshing a complete bibliography. | [`a complete author stops`](../../infra/workers/__tests__/author-coverage.property.test.mjs) · [`replayed archive checkpoints`](../../infra/workers/__tests__/author-coverage.property.test.mjs) |
+| P | `8f051c8`, `66f629d` | Vary book, podcast and article mixtures. Editorial counts and facets exclude non-articles and retain real essays. | [`Books and podcasts cannot exhaust`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`healing a legacy index`](../../infra/workers/__tests__/author-coverage.property.test.mjs) |
+| P | `01cde5d`, `de51007`, `81b2921`, `af7f15c` | Interrupt backfill at different batches and insert work between runs. Resume without duplicating a row or skipping later arrivals. | [`test_author_backfill_converges`](../../backend/apps/discovery/tests/test_author_registry_v2.py) · [`test_author_catalog_backfill_migration`](../../backend/apps/library/tests/test_migration_safety_and_readiness.py) |
+| P | `863a64f`, `cfe37ea` | Vary partial page states during replay, keep the latest full snapshot available and retain previously credited works. | [`Replays mark every unfinished`](../../infra/workers/__tests__/author-replay.test.mjs) · [`sync failures queue only`](../../infra/workers/__tests__/author-replay.test.mjs) · [`test_partial_bibliography_extends`](../../backend/apps/discovery/tests/test_author_provenance.py) |
+| P | `63b7ecf`, `fc0cca6`, `9e7a85d` | Overlap author, classification and directory activity. Requests retain the correct action, trigger and attribution. | [`parallel discovery calls`](../../infra/workers/__tests__/author-firecrawl-v2.test.mjs) · [`author and Discover classifications`](../../infra/workers/__tests__/jev.test.mjs) |
+| P | `a4dd640` | Control publisher lookup availability and retry paths. Each attempt names the publisher and disabled lookups make no calls. | [`brand lookup attributes attempts`](../../infra/workers/__tests__/publisher-brand.test.mjs) |
+| P | `d274071` | Vary heading neighbours, links and distracting text. Bylines must use local author evidence. | [`Prop 6.1`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) |
+| P | `a9a609d`, `f03a217`, `3fc1084` | Change XML declarations, prologs and roots. A model-suggested URL must lead to a verified feed before being accepted. | [`Feed verification depends on the XML root`](../../infra/workers/__tests__/entity-resolver.test.mjs) |
+| P | `e3bbf18` | Separate same-host author links from publisher identity and require the correct handle when accepting X work. Avatar appearance still needs visual review. | [`authorHostProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`X attribution requires both`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
 
-- `ef0b4c9` test(ios): add seeded property-based regression suite for iOS & ReaderPodCore bugfix invariants (#705)
-- `8996eb4` test(edge): add deterministic seeded property-based regression guards and fix live sanitizer/proxy edge cases (#703)
-- `d59b379` test(backend): add seeded property-based regression guards for #685, #693, #697 and fix IPv6 SSRF & tie-breaker bugs (#702)
-- `38bd369` fix(edge): add L1 isolate cache, SWR, fast cold bootstrap, bounded concurrency, and Apple/Discover sync fixes (#699)
-- `b4c0b2f` fix(ios): preserve Standard voices on partial catalog responses (#634) (#651)
-- `4388ed9` fix(ios): let RevenueCat handle offer-code transactions without restoring receipts (#671) (#672)
-- `3598b35` Integrate ReaderPod 1.0.1 release fixes (#669)
-- `e777819` fix(iOS): render cold loads using each current layout (#664) (#665)
-- `367996c` fix(ios): match Search home to the approved Figma frame (#624) (#628)
-- `1779db0` Release ReaderPod 1.0.1 (6): account onboarding, entitlements and interface fixes (#625)
-- `6c2a8c1` fix(iOS): retain shipped paywall formats and server-owned account deletion (#611)
-- `bc4470f` test(discover): require the conditional validator in retention regression (#273)
-- `1582ba8` fix(site): align the fallback homepage and Feeds labels with ReaderPod (#544)
-- `112a86a` fix(edge): serve versioned /terms and /support legal pages directly from Worker (#539)
-- `f649197` feat: Plus/Pro tiers, 7d silent trial, Offer Codes, verified account deletion & 20-domain production audit fixes (#517)
-- `bb9cd26` fix(newsletters): bind mail.getreaderpod.app domain and fail-closed internal inbound auth (#421) (#461)
-- `279ee0c` fix(discover): eliminate catalog verify/source-directory warm-path bottlenecks (#292) (#454)
-- `5a00c74` fix(discover): harden resumable intake backlog with chunked review checkpoints and bounded recovery (#291) (#278)
-- `821126d` fix(discover): bound refresh proofs with per-request dedup and complete skip-free pagination (#294) (#449)
-- `f32c52a` fix(discover): remove dead prewarm stubs, harden Edge R2 cache auth/privacy, and add runtime spy proofs (#14) (#436)
-- `31dc25a` qa(sandbox): simplify isolated Linux smoke receipts, fix Cubic bugs, and add tests (#346) (#348)
-- `9d175aa` fix(discover): scope Related membership and recheck chart expiry (#385)
-- `32977e8` fix(release): verify Django HTTP readiness before cutover (#364)
-- `ec166f5` fix: reverify one signed read after release edge skew (#363)
-- `3e823b7` fix: share capture source identity with source review (#355)
-- `eb338cc` Log fixed rejection reasons for protected release proofs (#334)
-- `3d569f3` fix(discover): admit approved articles incrementally without replacing prior inventory (#268)
-- `0927eec` fix(discover): retain the full eligible acquisition catalog (#267)
-- `d5c333a` fix(deploy): stage Django secret without ungated rollout (#224)
-- `48b68bc` fix(security): fail closed on Django production debug (#223)
-- `a4dd640` fix(observability): attribute publisher brand Firecrawl calls (#14) (#222)
-- `92d8039` fix(discover): complete catalog replication recovery (#11) (#221)
-- `c471fee` fix(discover): single-flight catalog sync leases (#220)
-- `9fb440e` fix(discover): survive catalog sync cold starts (#11) (#217)
-- `441dfa8` fix(discover): replicate complete Jev decisions (#11) (#215)
-- `b35e888` fix(discover): checkpoint catalog sync chunks (#11) (#213)
-- `17549f2` fix(discover): scope audit correction by projection (#11) (#212)
-- `4bee542` fix(discover): restore legacy audit timestamps (#11) (#210)
-- `51bbe39` fix(ingestion): tolerate Django container cold starts (#14) (#206)
-- `de51007` fix(discovery): backfill concurrent author catalog rows (#11) (#199)
-- `81b2921` fix(discovery): make author catalog backfill deployable (#11) (#194)
-- `af7f15c` fix(deploy): make author catalog backfill resumable (#193)
-- `01cde5d` fix(discover): index author bibliographies in long-term catalog (#11) (#177)
-- `86fd09a` fix(ingestion): use backend container binding in workflows (#14) (#182)
-- `22ea04b` fix(ingestion): restore internal RSS workflow API (#14) (#166)
-- `66f629d` fix(authors): recall sparse bibliographies with editorial facets (#152)
-- `36a0c9d` fix(discover): replicate Jev intelligence into PostgreSQL (#11) (#162)
-- `e210cbd` fix(discover): stabilize adaptive card scrolling (#11) (#147)
-- `63b7ecf` fix(authors): attribute Firecrawl gateway calls (#11) (#142)
-- `fc0cca6` fix(ai): distinguish author Jev attribution (#14) (#138)
-- `9e7a85d` fix(ai): attribute gateway calls by trigger (#14) (#136)
-- `901bee7` fix(discover): complete catalog sync response safety (#11) (#130)
-- `71d727e` fix(discover): harden catalog PostgreSQL sync deploys (#11) (#128)
-- `4cccd7c` fix(authors): verify bibliography indexes and preserve legacy discovery state (#127)
-- `9a796c9` fix(ci): avoid release settings pipefail false negative (#126)
-- `60c68f2` fix(authors): deepen sparse bibliography discovery (#125)
-- `9db090a` fix(discover): reconcile catalog PostgreSQL sync (#11) (#119)
-- `b18e123` fix(ios): skip table blocks in TTS/translation/language detection and optimize Queue/Archive/Discover list rendering (#77)
-- `0dce386` fix(discover): implement free-first persistent supply pipeline (#11) (#94)
-- `08ba537` fix(extraction): unify origin metadata extraction (#9) (#82)
-- `b3081b9` fix(discovery): remove license gates and legacy ranking (#11) (#79)
-- `313ab14` perf(ios): Gate B performance budgets, Feed/Following/Image hot-path fixes & privacy-safe reliability telemetry (#30) (#55)
-- `5fb68c4` fix(infra,backend,ci): wire Django R2 S3 credentials, deep schema readiness gate & Expand-and-Contract migration guard (#63)
-- `ed83f5c` feat(brand,edge,ios): Publisher Brand Registry V2 (Edge SVG→PNG via resvg-wasm, zero Brandfetch Client ID), Author RSS/Portrait Fixes & SwiftUI O(1) Perf Governance (#22)
-- `84b3f41` fix(ios): remove ghost TabView platter shell and add ChatGPT-style soft bottom fade
-- `1e0180f` fix(ios): converge 4-round Nielsen H1-H10 audit, TextKit 2 word selection, and landing copy
-- `7695040` feat(voices,reader): dynamic 75-language cloud /voices API, half-sheet Appearance with haptics, and fix NYT mid-article/picture extraction
-- `d567229` fix(audio): instant voice switch, stop preview on sheet dismiss, continuous paragraph advance, and 44 real official voices
-- `3c95cb7` feat(audio): port official ElevenLabs UI Orb shader, filter voices by active language, and fix Voices sheet surface
-- `c8337b5` fix(extractor): extract inline images, strip chrome/related footer, and clear stale paywall banner
-- `22af84f` fix(share): strip heavy DOM noise in Safari preprocessor and refresh existing articles
-- `2c4ab7e` fix(ios): restore auto-scrolling press marquee, refine Liquid Metal chrome-ring PRO badge, and apply frosted glass to paywall cards
-- `1026a0f` fix(ios): remove artificial rim outline stroke from horizontalGlassLens shader
-- `360a703` fix(ios): composite full tab bar bounds for horizontalGlassLens and refine Light Mode frosted capsule anti-aliasing
-- `96ff542` fix(ios): apply iOS 26 soft scrollEdgeEffectStyle and feathered bottom tab bar gradient fade
-- `313fa98` fix(ios): redesign matte AppearanceSheet & editorial typography per iOS 26 HIG, remove glass from modal sheets, and fix tab bar seam
-- `0d82025` fix(ios): show clean 4-digit publish year in Queue rows and add muted auto-play with mute toggle for inline videos
-- `3896941` fix(ios): default Queue sort to newest-saved-first and preserve local queueOrder on cloud sync
-- `96e0792` fix(ios): open ReaderPod via UIWindowScene in ShareExtension, add first-class X Article & inline video extractor, and deduplicate hero image
-- `9232205` fix(ios): deduplicate after refreshFromCloud and delete duplicate cloud records
-- `bca3730` fix(ios): eliminate white dark-mode list highlight, auto-dedupe queue, render real podcast artwork, and self-heal legacy items
-- `d78d5fd` fix(ios): use solid adaptive primary pill for prominent CTAs so App Switcher never dims glass to dark-on-dark
-- `b88a281` fix(ios,edge): resolve all 8-subagent P0/P1 audit findings, enable PostHog crash tracking & Rule 34 contract guard
-- `b03ef1a` fix(ios): Metal horizontal prism tab lens, root dark-ink prominent glass fix, and Apple Podcasts iTunes Lookup
-- `ec4cb8a` fix(ios): render active tab icon above Liquid Glass lens to eliminate top/bottom refraction
-- `d68f917` fix(ios): size dragging Liquid Glass lens to 90x58pt to eliminate top/bottom icon bevel refraction
-- `262cdbe` fix(ios): smooth 120fps persistent Liquid Glass pill glide and defer TabView swap to drag end
-- `b7c2f8f` fix(ios): hide native UITabBar shell, tap-glide Liquid Glass lens, Mobbin Share sheets & Queue restore
-- `b4723b7` fix(share): resolve all P0-2..P0-7 and H1..H10 issues from independent subagent audit
-- `3a4d577` fix(ios): use correct toggleFavorite and bulkArchive signatures in onOpenURL
-- `8c5bc0b` fix(share): resolve all Nielsen 10 usability issues + foreground App Group ingestion
-- `3e4b7a3` fix(ios): remove tab switch haptic feedback to match native TabView
-- `eabb56f` fix(share,ui): instant-save Share Extension with Read Now handoff & zero-grey-track ChatGPT tab bar height
-- `ffe61f9` fix(ui,reader): native UISegmentedControl glass tab bar, native swipe-back (Rule 33), real author avatar/byline & stub auto-extract
-- `72d285d` fix(ui): restore 100% native iOS 26/27 Liquid Glass icon-only TabView with list.bullet
-- `9051c2c` fix(ui): add interactive drag-scrubbing tab bar, fix Paywall paging/marquee & ban low-contrast text on prominent white glass (Rule 32)
-- `4d19239` feat(ui): adopt ChatGPT-style borderless icon-only tab bar with list.bullet & fix Dark Mode prominent buttons (Rule 31)
-- `2c29822` fix(ui): fix SwiftUI Button outer-frame hit-target bug across all sheets & add CI guard Rule 13
-- `85ea63e` fix(reader): auto re-extract queued placeholder articles on open
-- `c107ce2` feat(ai,billing): wire Vertex gemini-3.8-flash batched translation, Folio edge API & RevenueCat reinstall/trial fixes
-- `2d9c88e` feat(ios): wire live LLM translation, Folio path fix, on-device HTML/RSS extractor & podcast AVPlayer/STT
-- `047d545` fix(ios): tighten Import a library sheet layout & add iOS design/layout/simulator skills
-- `a4d7adf` fix(ios): remove double glass circle on Profile close button & add bilingual blocks for default article
-- `a2cd221` fix(onboarding): wire real fileImporter for Import Library & honest Gmail notice
-- `24722e5` fix(ios): real brand assets, dynamic StoreKit pricing, iOS 26 Liquid Glass & 12-rule CI guard
-- `f2583c5` feat(ios): fix Apple/Google OAuth, adopt NavigationStack + iOS 26 Liquid Glass + HIG alerts + full-screen simplex Dithering + Emil skills
-- `0d99a88` fix(shaders): remove double-premultiplied alpha in Metal Dithering so #00b2ff Bayer 4x4 dots render crisply
-- `b85bfed` fix(api): register /v1/reader-audio/audio/voices and /synthesize directly on NinjaAPI with auth=None so public cloud TTS synthesis works cleanly
-- `c8b2d85` fix(audio): block Apple novelty singing voices (Cellos/Good News/Organ/Eloquence) in AVSpeechSynthesizer and add /v1/reader-audio/audio/synthesize endpoint for Fish/MiMo/Edge TTS
+## Discover replication, selection and recovery
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `13f4a5c`, `584a4b9`, `9db090a` | Replay revisions in different orders. The newest field values and the independent audit record survive every prefix. | [`test_catalog_replay_prefix`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) · [`Catalog retries distinguish`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `8afe0bf`, `441dfa8`, `36a0c9d` | Drop different decision fields and replay complete decisions. Only a complete decision produces a durable audit record. | [`test_decision_requires_all_answers`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) |
+| P | `b817b88` | Audit revisions advance independently of unchanged catalog items. | [`Catalog retries distinguish`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `7ee95cd`, `b7573a5`, `976ea10`, `17549f2`, `4bee542` | Vary legacy timestamps and projection identity. Apply corrections only to the matching run and preserve unrelated history. | [`test_durable_run_times_correct`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) · [`test_catalog_replay_prefix`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) |
+| P | `92d8039`, `b35e888`, `901bee7` | Fail a chunk at successive positions. Resume with the first unconfirmed item and withhold the final receipt on partial success. | [`any rejected chunk`](../../infra/workers/__tests__/discover-catalog-sync.test.mjs) · [`partial Django batches`](../../infra/workers/__tests__/discover-catalog-sync.test.mjs) |
+| P | `c471fee` | Only one worker advances a live delivery. Vary competing deliveries and lease expiry to verify eventual recovery. | [`live leases absorb`](../../infra/workers/__tests__/discover-catalog-sync.test.mjs) |
+| P | `9fb440e`, `71d727e` | Vary cold-start attempts and retry intervals. Keep the undispatched replica available and maintain a deployable catalog. | [`a cold backend backs off`](../../infra/workers/__tests__/discover-catalog-sync.test.mjs) · [`test_author_catalog_backfill_migration`](../../backend/apps/library/tests/test_migration_safety_and_readiness.py) |
+| P | `2b89549` | Split one month into different batches, replay lost responses and settle repeated reservations once. | [`monthly usage totals`](../../infra/workers/__tests__/jev.test.mjs) · [`Repeated settlements never charge twice`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `c940742`, `e7bd5cf` | Generate UTF-8 object sizes with full, omitted-suffix and partial storage ranges. Only full bodies may advance catalog work. | [`R2 accepts exactly complete`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `3d569f3`, `5a4931c` | Change counts of old and newly approved work. Keep every still-eligible old article, remove revoked, expired and missing work, and add each new article exactly once. | [`previous bodies +`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`priorPool`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `0927eec`, `bc4470f` | Check inventories around the former 2,500 limit with conditional refresh. Retention must preserve the full eligible set. | [`lawful works during a validated`](../../infra/workers/__tests__/discover.test.mjs) |
+| P | `5a00c74`, `b900af4`, `d133550`, `5cdd13b` | Interrupt publisher ingestion at shard boundaries, preserve settled work and advance validators only for full receipts. | [`a publisher validator can advance`](../../infra/workers/__tests__/publisher-observations.test.mjs) · [`complete intake across POST`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `279ee0c`, `821126d`, `d31cf60`, `165b051` | Vary overlapping windows, source ordering and failures. Reuse checks only inside one request and retain bounded directory and database work. | [`arbitrary window overlap`](../../infra/workers/__tests__/discover-pagination-issue294.test.mjs) · [`test_verify_bounds_substack`](../../backend/apps/discovery/tests/test_reading_candidates.py) · [`directory jobs preserve`](../../infra/workers/__tests__/directory-sync.test.mjs) |
+| P | `9d175aa`, `a936c43` | Vary the related reading window and expiration time. Verify only published members and drop expired charts before delivery. | [`every offered window`](../../infra/workers/__tests__/related-reading-window.test.mjs) |
+| P | `3e823b7`, `10c26fa` | Vary host, path, aliases and labels. Reviews follow the exact observed feed identity and settled receipts. | [`test_source_review_uses_the_observed`](../../backend/apps/discovery/tests/test_source_capture_review.py) · [`test_read_source_capture_evidence_uses`](../../backend/apps/discovery/tests/test_source_capture_review.py) |
+| P | `f32c52a`, `cf5b35d` | Send repeated retired work in different batch sizes. Acknowledge each delivery once without fetching or starting paid transcription. | [`retired prewarm bursts`](../../infra/workers/__tests__/discover-prewarm.test.mjs) · [`zero implicit Cloud STT`](../../infra/workers/__tests__/discover-prewarm.test.mjs) |
+| P | `d3f1884`, `e515831`, `04768ea` | Vary host boundaries, look-alike suffixes and subdomains. Both implementations respect the approved domain scope. | [`test_paywall_applies_only`](../../backend/tests/test_history_properties.py) · [`Public policy uses host boundaries`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `b1de9c8` | Vary viewing history and catalog size. Exposure penalties stay bounded and repeated visits rotate the full eligible catalog. | [`Prop 7.2`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`Prop 7.3`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) |
+| P | `0dce386`, `35d6693` | Change free and pending counts with either or both spending switches off. Publish all free successes, keep pending work and avoid paid calls. | [`the paid switch and the global kill switch`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`no stale, revoked`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `b3081b9`, `5e6e300`, `6ce92bf`, `8b2d0bf` | Cycle source activity, withdrawal and article rights independently. Only affected items leave or rejoin metadata results. Legacy ranking remains retired. | [`test_article_and_source_withdrawal`](../../backend/apps/discovery/tests/test_reading_candidates.py) · [`test_legacy_embedding_and_google_ranking`](../../backend/apps/discovery/tests/test_discover_v2_jev_and_supply.py) |
+| P | `6e73e12` | Repeated passive reads up to ten minutes cannot extend the cache lifetime. Preserve the offline copy after expiry and invalidate online state after user actions. | [`passiveCacheTTLIs600Seconds`](../../ios/Tests/DiscoverFreshnessAndSignalHygieneTests.swift) · [`recordingSignalMarksCacheStale`](../../ios/Tests/DiscoverFreshnessAndSignalHygieneTests.swift) |
+| P | `38bd369`, `39f7e10` | Vary snapshot age, rollback, language and rankings. Serve only authoritative directory entries and expire cached data correctly. | [`directory entries expire at the cache boundary`](../../infra/workers/__tests__/feed-directory.test.mjs) · [`Prop 3.6`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`test_directory_authority_invariants`](../../backend/apps/discovery/tests/test_directory_authority_properties.py) |
+| P | `b577957` | Directory rows use the right language and icons without any retired starter packs. | [`directoryDisplayProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`feedDirectoryStrictLanguageIsolation`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `e634c16`, `afe0ba2`, `6d021c0` | Unknown dates, lengths and reading times remain unknown. Publisher facts stay associated with the correct work across permutations. | [`testDatesAndReadingLengths`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`Publisher evidence survives`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`metadata retries wait`](../../infra/workers/__tests__/discover-metadata.test.mjs) |
+
+## Imports, reading, extraction and sharing
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `a90b200`, `4a836dc` | Change PDF and EPUB bytes and their import order. Reopening and downloading retain the format and owner. | [`test_parsed_pdf_epub_keep_exact`](../../backend/apps/library/tests/test_library_api.py) |
+| P | `23af23a`, `438c8a3` | Alternate versions and requesting readers. Only a readable current edition can be reused without another fetch or duplicate import. | [`test_existing_readable_import`](../../backend/apps/library/tests/test_library_api.py) · [`test_web_import_requires_readable`](../../backend/apps/library/tests/test_import_processing.py) |
+| P | `0a038a1`, `d00613d` | Move a retained paragraph across new versions and interrupt writes. Keep annotations and reading positions and replace only the intended edition. | [`test_correction_publishes`](../../backend/apps/library/tests/test_publish_article_correction.py) · [`testWebBodyVersionAndPreview`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `4346bf9`, `72d9955`, `c8337b5`, `622c687`, `74f7afd` | Vary image order, rendition sizes, captions, alt text, Unicode and links. Keep metadata with its own figure and preserve link offsets. | [`reordered optimizer renditions`](../../infra/workers/__tests__/markdown-figure-attribution.test.mjs) · [`Image alt text belongs`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`Markdown preserves UTF-16`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `80da49e` | Only supported Datawrapper embeds become ordered links. Keep unrelated hosts out of that conversion. | [`Datawrapper embeds become ordered`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `472c0fb`, `08ba537` | Vary HTML metadata order, drop caps and surrounding navigation. Preserve article facts and keep each opening word intact. | [`Publisher evidence survives`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`Decorative initials stay attached`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `52bceea`, `9585bb2` | Vary redirect and challenge markup. Exclude intermediary text and use the actual publisher in the reader. | [`Challenge pages and Apple News`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`testAppleNewsWSJResolvesRealPublisher`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `9795638`, `ed83f5c`, `ff93960` | Check contrast, publisher identity, WeChat host mapping and shorthand color expansion over generated palettes and host variants. | [`mastheadContrastAndDomains`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`Publisher swatches retain`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`Public policy uses host`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `cfdf48f` | Vary bylines, raw domains and mastheads. Hide repeated publication labels while preserving human authors. | [`propertyRawDomainsNeverRender`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ReaderHeaderBylinePolicyTests.swift) · [`mixedAuthorsFiltersNoise`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ReaderHeaderBylinePolicyTests.swift) |
+| P | `7e14528` | Remove cosmetic RSS tracking only from the exact BBC story link and retain source identity. | [`RSS tracking is cosmetic`](../../infra/workers/__tests__/article-identity-bbc.test.mjs) |
+| P | `144e6d3`, `85ea63e` | Vary refresh states and source quality. Retry placeholders and protect cleaner local content against lower quality updates. | [`readerRefreshProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`testWebBodyVersionAndPreview`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `2ce6620` | Vary saved and indexed identifiers. Stable Spotlight identity and body selection survive reader refresh. | [`spotlightIdentityProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`readerRefreshProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `22af84f` | Exercise the Safari preprocessor with missing, Unicode and fallback metadata. Return a single link and title without reading the DOM body. | [`gate-c:share-metadata`](../../scripts/test-gate-c-guards.mjs) |
+| P | `a2cd221`, `047d545` | Vary file path validity and import sheet traits. Keep supported archives readable and expose the active import sheet. | [`epubValidPathsIdempotent`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`testVisibleImportAndAppearance`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+
+## Audio, translation and account data
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `56aad3d`, `c964ee3` | Race first transcript completions for public and private episodes. Write one coherent transcript. Retry after failed writes without replacing a successful one. | [`test_simultaneous_first_transcripts`](../../backend/apps/audio/tests/test_transcript_races.py) · [`test_interrupted_first_write`](../../backend/apps/audio/tests/test_transcript_races.py) · [`transcriptReuseProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `2d76c21` | Vary audio frame counts, chunk widths and upstream error sequences. Preserve every frame and timestamp and stop on permanent errors. | [`test_mp3_chunks_preserve`](../../backend/apps/audio/tests/test_podcast_transcript_pipeline.py) · [`test_transcription_stops_at`](../../backend/apps/audio/tests/test_tts_stt_gateway.py) |
+| P | `f4568c1`, `9bcd729` | Interrupt playback before and after the first bytes. Release slots before retry, never replay audible bytes and never cache partial output. | [`test_stream_retries_before_audio`](../../backend/apps/audio/tests/test_tts_stt_gateway.py) · [`Prop 1.2`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`Prop 1.3`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) |
+| P | `14a0572`, `b4c0b2f`, `7695040`, `b85bfed` | Vary language and complete, partial, unavailable and empty catalog responses. Preserve Standard choices pending a complete replacement and expose the correct routes. | [`testEverySequenceOfPartialCatalogs`](../../ios/Tests/RemoteVoiceCatalogTests.swift) · [`test_voice_routes_are_registered`](../../backend/apps/accounts/tests/test_product_api_access.py) · [`AI admission requires explicit`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `19d8230`, `0d887ca` | Vary access, playback preferences, catalog order and active account. Respect the listener's selection before the first eligible premium voice. | [`testVoiceChoiceUsesCurrentAccess`](../../ios/Tests/RemoteVoiceCatalogTests.swift) |
+| P | `d567229`, `3c95cb7`, `7f4dcfe` | Vary explicit selections, unavailable voices and playback positions. Honor refusals and never rewind during a forward skip. Audible transitions need device review. | [`testSkippingNeverRewinds`](../../ios/Tests/RemoteVoiceCatalogTests.swift) · [`testVoiceChoiceUsesCurrentAccess`](../../ios/Tests/RemoteVoiceCatalogTests.swift) · [`testAudioControlsRejectRepeat`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`testImmediateVoiceSwitch`](../../ios/Tests/RemoteVoiceCatalogTests.swift) · [`gate-c:handoff-and-playback`](../../scripts/test-gate-c-guards.mjs) |
+| R | `c8b2d85` | Device novelty voice selection was removed. Exercise the supported cloud catalogs and explicit refusal path. | [`testVoiceChoiceUsesCurrentAccess`](../../ios/Tests/RemoteVoiceCatalogTests.swift) · [`testExplicitlySelectedUnavailableVoice`](../../ios/Tests/RemoteVoiceCatalogTests.swift) |
+| P | `b18e123` | Vary table positions and counts among different scripts. Narration, translation and language detection use only eligible prose. | [`testTableCountAndPosition`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `096f838`, `2d9c88e`, `c107ce2` | Vary document size, segment boundaries, languages and storage keys. Preserve locators and isolate versions while identical translations coalesce. | [`test_translation_segments_partition`](../../backend/apps/translation/tests/test_translation.py) · [`test_translation_storage_and_cache`](../../backend/apps/translation/tests/test_translation.py) · [`test_concurrent_duplicate_translation`](../../backend/apps/translation/tests/test_translation.py) |
+| P | `e72f00e`, `766af7e`, `da1ea13` | Vary opt-in, language, completeness and explicit user actions. Opening alone does not authorize paid generation. Eligible opted-in readers can translate. | [`testOpenRequiresOptInDifferent`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`AI admission requires explicit`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `4175ecc` | Vary owner and translation count for one shared work. Removing a reader's private versions preserves the other reader's and public copies byte for byte. | [`test_erasing_either_reader`](../../backend/apps/sync/tests/test_sync_and_portability.py) · [`Private translations separate`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `bb9cd26`, `90a99da` | Rotate and disable aliases, vary configured domains, address spelling, delivery decisions and message encodings. Only the current owner sees accepted private mail. | [`test_only_current_owner`](../../backend/apps/extended/tests/test_alias_properties.py) · [`forwarding preserves the assigned`](../../infra/workers/__tests__/newsletter-parser.test.mjs) · [`Gmail and forwarded MIME`](../../infra/workers/__tests__/newsletter-parser.test.mjs) |
+| P | `5884e7d` | Reorder reservations, duplicate settlements and cache hits. Charge once and release only the completed operation. | [`test_reservation_histories`](../../backend/apps/core/tests/test_cost_governance_gate_d.py) · [`Repeated settlements never charge`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| P | `347336c`, `cc02505`, `f50b5fe`, `af9cdc2`, `dffd8dc`, `0a753e6` | Replay store events out of order and vary entitlement activity. Only verified current-store purchases change membership. | [`test_wrong_store_is_ignored`](../../backend/tests/test_history_properties.py) · [`test_only_latest_production`](../../backend/apps/sync/tests/test_revenuecat_entitlements_gate_d.py) · [`testTierAndRenewalDate`](../../ios/Tests/SubscriptionEnvironmentTests.swift) · [`Prop 2.3`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) |
+| P | `c43354c`, `4388ed9`, `6c2a8c1`, `f649197` | Vary trial dates, verified status, prices and active tiers. Unknown membership stays distinct from Free and redemption never triggers an automatic restore. | [`trialBoundaries`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`accountSubscriptionStatusInvariants`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`offerCodeRedemptionIsCompliant`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/StoreKitPricingContractTests.swift) |
+| P | `1779db0`, `3598b35`, `f2583c5`, `970b50a`, `f1a9db2` | Switch users, sessions and onboarding state. Keep account setup with the correct owner and require a completed sign-in. | [`onboardingAcrossOwnerChanges`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`installResetMatrix`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`completionHelpersEnforceCompleteStatus`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AuthSignInCompletionContractTests.swift) |
+| P | `197c02e` | Vary account confirmation and deletion outcomes. Local cleanup requires both acknowledgements and product reads need an existing owner. | [`testOnlyBothCompletedAndDeleted`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`test_existing_owner_can_access`](../../backend/apps/accounts/tests/test_product_api_access.py) |
+
+## iPhone, iPad and native controls
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `e22cab5` | Vary network timeouts, offline transitions and membership errors. Keep retries bounded and present an actionable failure. | [`resilientHTTPClientTimeout`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`edgeQuotaError503`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`appNetworkErrorCategory`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `e777819`, `367996c` | Render loading and loaded states at different widths, colors and text sizes. Queue and Search must both have nonempty content at the requested width. Exact design comparison remains visual. | [`testQueueAndSearchRenderCold`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `21f1352`, `896cb2d` | Vary add, cancel and dismissal sequences. Present one source sheet and avoid requesting mail access during passive presentation. | [`sourceSheetTransitions`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) |
+| P | `e210cbd`, `313ab14` | Vary card counts, widths and appearance. Preserve stable layout identity and prevent private payloads in reliability reporting. Frame pacing is device-specific. | [`testAdaptiveLayoutsRetainEvery`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`telemetryPrivacy`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) |
+| P | `3896941`, `3a4d577` | Change item selection and ordering. Favorite and archive affect only the selection and manual queue order survives the update. | [`testQueueActionsApplyToExactly`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `9232205`, `bca3730` | Permute duplicate saves and refreshes. Keep one item and merge the reader's flags, notes and progress. | [`testTrackingVariantsMerge`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `0d82025` | Vary publication years and relative dates. Distinguish old years in the reader's locale. Check that new and reused inline players apply mute before playback. | [`testEditorialLabelsDistinguish`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`gate-c:handoff-and-playback`](../../scripts/test-gate-c-guards.mjs) |
+| P | `96e0792`, `b4723b7`, `8c5bc0b`, `eabb56f` | Vary pending imports, updates, retries and cancellation. Preserve the correct draft and wait for pending writes before opening the app. Actual scene transitions need a device. | [`shareQueueReplays`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`gate-c:handoff-and-playback`](../../scripts/test-gate-c-guards.mjs) |
+| P | `2c4ab7e`, `24722e5` | Render the price tiles and moving or static wordmarks across traits. Vary local pricing and savings, and retain the actual store amounts. | [`testVisibleImportAndAppearance`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`localizedSavings`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) |
+| P | `1e0180f`, `313fa98` | Vary text sizes, word boundaries, accents, emoji and CJK. Preserve the underlying characters and keep optical sizes legible. | [`testMixedScriptAppearance`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`spokenTextProgressInvariants`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `2c29822`, `d78d5fd`, `a4d7adf` | Vary gesture, button size and glass misuse in temporary fixtures. Check the actual platform guard rejects the invalid controls and allows valid ones. | [`gate-c:historical-control-properties`](../../scripts/test-gate-c-guards.mjs) |
+| P | `0d99a88` | Reconstruct all three Bayer matrices independently. Every level covers the expected number of cells. Check the shader has a single premultiplied foreground contribution. | [`gate-c:ordered-dithering`](../../scripts/test-gate-c-guards.mjs) |
+| P | `935ad0a`, `2ee7311` | Vary progress, playback position and links. Keep the active article and audible passage consistent with the reader and avoid rewinding on forward skip. | [`audioFollowAndHackerNews`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`articleIdentityMatches`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ReaderAudioSyncAndFollowTests.swift) · [`testSkippingNeverRewinds`](../../ios/Tests/RemoteVoiceCatalogTests.swift) |
+| P | `b88a281` | Exercise trigger admission, request failure handling, control rules and telemetry redaction without sending production events. | [`telemetryPrivacy`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`gate-c:historical-control-properties`](../../scripts/test-gate-c-guards.mjs) · [`AI admission requires explicit`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| R | `84b3f41`, `1026a0f`, `360a703`, `b03ef1a`, `ec4cb8a`, `d68f917`, `262cdbe`, `b7c2f8f` | Custom lens, clipping, rim and platter fixes were superseded by native tabs. Enforce one tab per destination and reject a second custom implementation. Historical lens pixels and frame rates are outside this test. | [`gate-c:native-tab-destinations`](../../scripts/test-gate-c-guards.mjs) · [`gate-c:no-dead-custom-tabbar-reintroduction`](../../scripts/test-gate-c-guards.mjs) |
+| R | `ffe61f9`, `72d285d`, `9051c2c`, `4d19239`, `3e4b7a3`, `96ff542` | The system now owns tab dragging and scrolling. Check the search role and title, icon and destination pairing, native minimize behavior and absence of tab selection feedback. | [`gate-c:native-tab-destinations`](../../scripts/test-gate-c-guards.mjs) · [`testVisibleImportAndAppearance`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+
+## Operations, runtime and delivery
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `f70eda5` | Vary migration check failures and pending plan sizes. Readiness needs a completed check and zero pending migrations. | [`test_deep_health_never_reports_ready`](../../backend/apps/library/tests/test_migration_safety_and_readiness.py) · [`test_deep_health_only_accepts`](../../backend/apps/library/tests/test_migration_safety_and_readiness.py) |
+| P | `c90f668`, `9437b19` | Vary key visibility, storage availability and environment. Preserve staging isolation and bound overlay reads. | [`Prop 2.1`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`Prop 2.2`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) |
+| P | `5fb68c4`, `358d933`, `7aa8c7e`, `fd29c2e` | Vary storage and database settings, request IDs and startup outcomes. Preserve connection options and request identity and wait for a real response. | [`optional storage, database`](../../infra/workers/__tests__/django-container-env.test.mjs) · [`test_postgres_options`](../../backend/tests/test_history_properties.py) · [`test_request_correlation`](../../backend/tests/test_history_properties.py) · [`release-only native startup`](../../infra/workers/__tests__/release-readiness.test.mjs) |
+| P | `d5c333a`, `48b68bc` | Vary optional container settings. Unset debugging stays off. Check the current release path relies on preconfigured values and performs no secret writes. | [`optional storage, database`](../../infra/workers/__tests__/django-container-env.test.mjs) · [`publishes with existing`](../../infra/workers/__tests__/django-container-env.test.mjs) |
+| P | `51bbe39`, `86fd09a`, `22ea04b` | Vary container failures, import counts and queue boundaries. Preserve each import identity and use the intended internal endpoint. | [`polling preserves every import`](../../infra/workers/__tests__/rss-ingestion-internal-api.test.mjs) · [`uses the Django container binding`](../../infra/workers/__tests__/rss-ingestion-internal-api.test.mjs) |
+| P | `1582ba8`, `112a86a`, `22c9ecf`, `c8090c5`, `a8323d8`, `7c8fd7b`, `b4088de` | Vary page paths, protocols and methods with a failing origin. Serve the correct fallback or canonical redirect and consistent metadata. | [`public page variants resolve`](../../infra/workers/__tests__/ploy-proxy.test.mjs) |
+| P | `31dc25a` | Vary instance failures. Sandbox cleanup remains bounded without rerunning the original command. | [`cleanup always terminates`](../../infra/workers/__tests__/cloudflare-sandbox-smoke.test.mjs) |
+| P | `32977e8`, `9bafc7b`, `71709f1`, `9b3a0e7`, `ae8a132`, `ab47b64` | Vary observed versions and container responses. Distinguish service availability, HTTP errors, transport failure and propagation delay. | [`Release arrival reports only`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`release-only native startup`](../../infra/workers/__tests__/release-readiness.test.mjs) · [`native proof distinguishes`](../../infra/workers/__tests__/release-readiness.test.mjs) |
+| P | `ec166f5`, `eb338cc`, `5780f6e` | Vary transient failure counts and terminal rejection reasons in the offline release fixture. Recheck on retry and stop at the attempt limit. | [`verify_bounded_rechecks`](../../scripts/readerpod-prelaunch-direct-smoke.py) · [`observed_edge_race`](../../scripts/readerpod-prelaunch-direct-smoke.py) |
+| P | `9a796c9`, `82b7d53`, `7877086` | Vary the number of targets and position of release settings. Require symbols, accept standard layouts and reject duplicate packaged symbols. | [`gate-c:release-settings-properties`](../../scripts/test-gate-c-guards.mjs) · [`gate-c:release-symbol-layout`](../../scripts/test-gate-c-guards.mjs) |
+
+## Changes recorded outside fix-prefixed subjects
+
+| Key | Commits | What to verify | Executable checks |
+| --- | --- | --- | --- |
+| P | `84a4823` | Vary query ties, feed revisions and page boundaries. Keep query counts bounded and avoid loading every body during refresh. | [`test_library_cursor_pagination`](../../backend/apps/library/tests/test_library_refresh_properties.py) · [`test_discover_feed_snapshot`](../../backend/apps/discovery/tests/test_discover_refresh_properties.py) |
+| P | `71fac51` | Vary live cache ages, source display and access modes. Preserve current directory data and avoid nested scroll layouts. | [`directoryDisplayProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`directory entries expire`](../../infra/workers/__tests__/feed-directory.test.mjs) · [`sourceSheetTransitions`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) |
+| P | `a8b513f`, `7374445` | Keep development and production settings apart at build and account boundaries, including app-group configuration. | [`testDebugEndpointRequiresExplicit`](../../ios/Tests/SubscriptionEnvironmentTests.swift) · [`gate-c:pk-test-in-release-xcconfig`](../../scripts/test-gate-c-guards.mjs) · [`gate-c:entitlements-app-group-mismatch`](../../scripts/test-gate-c-guards.mjs) |
+| P | `b6926e4` | Check modal and control behavior across sheet transitions and invalid gesture combinations. Verify tier state separately. | [`sourceSheetTransitions`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/AccountAndPresentationPropertyTests.swift) · [`gate-c:historical-control-properties`](../../scripts/test-gate-c-guards.mjs) · [`testTierAndRenewalDate`](../../ios/Tests/SubscriptionEnvironmentTests.swift) |
+| P | `2eb0f59` | Vary the number of days a source is paused. Retain pending review for the same feed only and keep permanently withdrawn identities out. | [`committed pending RSS survives`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `eec6ff9` | Interrupt the same section continuation repeatedly with timeouts and service outages. Resume at the same position and return each eligible card once. | [`Section continuation honors`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `4427e33` | Change permalink spelling and trailing slash across article paths. Preserve the first-party request URL while keeping a stable identity. | [`metadata uses the feed permalink`](../../infra/workers/__tests__/discover-metadata.test.mjs) |
+| P | `51d2ba7`, `2578797` | Cut a multilingual feed at byte offsets around tags and characters. Publish only complete entries and keep each pending source resumable. | [`byte cuts through multilingual`](../../infra/workers/__tests__/feed-parser.test.mjs) · [`scheduled author reader commits`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`committed pending RSS survives`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `dd38504` | Mix subscription prompts and genuine titles starting with similar words. Drop only the prompts. | [`keeps Subscriber Writing`](../../infra/workers/__tests__/author-shared-substack.test.mjs) |
+| P | `33a810d` | Vary failed provider subsets with repeated and unrelated entries. Retry only registered failures and retain the proper settlement for each. | [`retry uses only previously failed`](../../infra/workers/__tests__/free-refresh.test.mjs) |
+| P | `5930297`, `5f10edb` | Vary eligibility, host identity and feed state. Separate metadata review from extraction decisions and match source identity at review time. | [`test_article_and_source_withdrawal`](../../backend/apps/discovery/tests/test_reading_candidates.py) · [`real sweep and verify`](../../infra/workers/__tests__/discover-metadata-paywall-separation.test.mjs) · [`test_source_review_uses`](../../backend/apps/discovery/tests/test_source_capture_review.py) |
+| P | `e65edb6` | Vary publisher concentration and catalog size. Display limits apply after eligibility and cannot shrink the stored catalog. | [`strict 5%/10% integer ceilings`](../../infra/workers/__tests__/discover-publisher-ceilings-acceptance.test.mjs) · [`lawful works during a validated`](../../infra/workers/__tests__/discover.test.mjs) |
+| P | `54711e4`, `62bf743`, `627be01`, `5eebc7e` | Run interrupted and complete manual jobs on both sides of midnight against isolated local storage. Keep expired runs out and retain exact article sets. | [`test_manual_index_expired`](../../backend/apps/discovery/tests/test_manual_queue_midnight_pair.py) · [`test_manual_owner_midnight`](../../backend/apps/discovery/tests/test_manual_queue_midnight_pair.py) · [`an admitted run past`](../../infra/workers/__tests__/manual-discover-collection.test.mjs) |
+| P | `b9d0d00`, `1371259`, `d1cf54b` | Vary prior approvals and stored bodies. Reuse only valid evidence, keep approved items across classifier interruptions and require readable free content before serving. | [`previous bodies +`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`no false completion`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`only fresh R2 proofs`](../../infra/workers/__tests__/discover-reading.test.mjs) |
+| P | `dae8d10`, `eeb5c41` | Reorder metadata, renewed checks and review replies. Preserve the assessed work and keep the full decision on replay. | [`test_scored_feed_owns_its_evidence`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) · [`test_decision_requires_all_answers`](../../backend/apps/discovery/tests/test_catalog_sync_api.py) |
+| P | `c95606e` | Rotate the daily author review cursor, with and without publication dates. Recent sections need real dates and stable deduplication. | [`recent review starts at the head`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`Rising needs a recent`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`testDatesAndReadingLengths`](../../ios/Tests/ReaderPodSnapshotTests.swift) |
+| P | `f96aee0`, `757a5ca`, `9c5c4f3` | Vary RSS overlap and personal evidence across multiple domains. Preserve earlier coverage and do not merge same-name authors on shared sites. | [`merges overlapping RSS`](../../infra/workers/__tests__/author-shared-substack.test.mjs) · [`test_shared_publication_only_credits`](../../backend/apps/discovery/tests/test_author_provenance.py) · [`replayed archive checkpoints`](../../infra/workers/__tests__/author-coverage.property.test.mjs) |
+| P | `f98862b` | Exercise partial intake, independently approved additions and storage failures across archive and recent work. | [`a publisher validator can advance`](../../infra/workers/__tests__/publisher-observations.test.mjs) · [`previous bodies +`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`daily receipts survive replay`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `eedd5fc` | Vary feed aliases, domains and directory timeouts. Preserve source identity and limit background lookup work. | [`test_verify_bounds_substack`](../../backend/apps/discovery/tests/test_reading_candidates.py) · [`a cold backend backs off`](../../infra/workers/__tests__/discover-catalog-sync.test.mjs) |
+| P | `09f82ad` | Vary available credit, team failure and budget state. Avoid recovery spending without adequate admission. | [`missing or rate-limited team data`](../../infra/workers/__tests__/firecrawl-recovery.test.mjs) · [`skip empty teams`](../../infra/workers/__tests__/firecrawl-recovery.test.mjs) · [`the paid switch and the global kill switch`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `ef1ebae` | Vary scheduled catalog failures while the inbox and publication work share one clock. Emit a bounded stage and reason for each interruption. | [`watchdog failure log`](../../infra/workers/__tests__/reading-catalog-full-object.test.mjs) · [`overlapping scheduled deliveries`](../../infra/workers/__tests__/daily-reading.test.mjs) |
+| P | `6b39ac6`, `2e8eee1` | Change author evidence and type mixtures. Keep author identity distinct from publication identity and retain editorial facets through rebuilds. | [`healing a legacy index`](../../infra/workers/__tests__/author-coverage.property.test.mjs) · [`X attribution requires both`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`authorHostProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| P | `4e4e343`, `6c0bd53` | Vary local identifiers and imported formats. Preserve search identity and isolate owner-specific imported files. | [`spotlightIdentityProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`test_parsed_pdf_epub_keep_exact`](../../backend/apps/library/tests/test_library_api.py) |
+| P | `b3c70e6`, `f99d27f`, `08c1fca`, `70da884` | Change Markdown marker locations, link boundaries and segment counts. Preserve exact translation targets and UTF-16 offsets. | [`Markdown preserves UTF-16`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) · [`test_translation_segments_partition`](../../backend/apps/translation/tests/test_translation.py) |
+| P | `f42a525`, `9e55159` | Vary feed chunking and newsletter encodings. Keep completed entries and obtain matching private documents across transports. | [`byte cuts through multilingual`](../../infra/workers/__tests__/feed-parser.test.mjs) · [`Gmail and forwarded MIME`](../../infra/workers/__tests__/newsletter-parser.test.mjs) |
+| P | `eb46c19`, `6ee149a` | Vary stream interruptions and usage reservations. Keep incomplete audio out of cache and avoid duplicate charges. | [`Prop 1.2`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`test_reservation_histories`](../../backend/apps/core/tests/test_cost_governance_gate_d.py) |
+| R | `4039a44` | Starter pack cards were removed. Directory results exclude the retired group in every language. | [`Prop 3.1`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`feedDirectoryStrictLanguageIsolation`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) |
+| R | `596f137` | The duplicate sync prefix no longer resolves. Keep only the currently supported route family. | [`test_unpublished_double_prefixed`](../../backend/apps/sync/tests/test_sync_and_portability.py) |
+| R | `41325b2`, `e9f6ba1`, `35ee670` | Obsolete editorial reads, writes and bootstrap routes were retired. Current reads require an authorized edition and cannot bootstrap a replacement. | [`scheduled collection cannot bootstrap`](../../infra/workers/__tests__/daily-reading.test.mjs) · [`production-bound cold and ordinary`](../../infra/workers/__tests__/discover.test.mjs) |
+| R | `7664843`, `9aa9ffe` | Direct integrations were retired. Historical rows cannot make a removed export available. | [`test_retired_export_not_discoverable`](../../backend/apps/extended/tests/test_extended.py) |
+| R | `b5d1b84` | The older Substack deep walk was replaced with rolling RSS. Retire queued tokens without fetching and keep previous posts on feed failure. | [`retires legacy Substack`](../../infra/workers/__tests__/author-archive-checkpoints.test.mjs) · [`keeps prior RSS works`](../../infra/workers/__tests__/author-shared-substack.test.mjs) |
+| R | `568cf73` | Automatic cloud transcription was removed. Current entry points require explicit intent. | [`zero implicit Cloud STT`](../../infra/workers/__tests__/discover-prewarm.test.mjs) · [`AI admission requires explicit`](../../infra/workers/__tests__/historical-regressions.property.test.mjs) |
+| R | `873fa49`, `de820e8`, `4de755a` | Tab appearance and selection implementations changed over time. Check today's native destinations and reject duplicate chrome. | [`gate-c:native-tab-destinations`](../../scripts/test-gate-c-guards.mjs) · [`gate-c:no-dead-custom-tabbar`](../../scripts/test-gate-c-guards.mjs) |
+| T | `ef0b4c9`, `8996eb4`, `d59b379` | These are the prior Swift, Worker and Django property suites. Their cases are included in the full runs. | [`feedSWRStateMachineInvariants`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`Prop 1.1`](../../infra/workers/__tests__/bugfix-invariants.property.test.mjs) · [`test_library_cursor_pagination`](../../backend/apps/library/tests/test_library_refresh_properties.py) |
+| T | `d684c1f`, `0e00f46`, `5798e57` | Prior test, performance and acceptance work for search, notebook recall and publisher ceilings. | [`spotlightIdentityProperties`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`notebookRecallStrictSelfExclusion`](../../ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/BugfixInvariantsPropertyTests.swift) · [`strict 5%/10%`](../../infra/workers/__tests__/discover-publisher-ceilings-acceptance.test.mjs) |
+| G | `994c243`, `9cd721b` | Folio replies and summaries require complete structured results with valid citations. Check interrupted and invalid output separately. | [`Folio Q&A schema rejects`](../../infra/workers/__tests__/ai-handlers.test.mjs) · [`summary SSE) rejects`](../../infra/workers/__tests__/ai-handlers.test.mjs) |
+| G | `ba0ef17` | Selection and lookup use the current native text menu. Inspect gestures and responder focus on a device. | [`testSelectionMenuPreservesNativeLookup`](../../ios/Tests/TextKit2NativeReaderTests.swift) |
+| G | `c539ae7`, `0088f92` | Keep real action targets in paywall flows. The existing UI and architecture checks exercise the available controls. | [`testVisibleImportAndAppearance`](../../ios/Tests/ReaderPodSnapshotTests.swift) · [`gate-c:historical-control-properties`](../../scripts/test-gate-c-guards.mjs) |
+| G | `73e0a6e`, `51f6bcf` | Enforce the current shared architecture and native parser boundaries with positive and negative fixtures. | [`gate-c:native-first-no-duplicate-parser`](../../scripts/test-gate-c-guards.mjs) · [`gate-c:registry-schema-and-parity`](../../scripts/test-gate-c-guards.mjs) |
+| G | `eab04f4`, `9856290`, `6487f5d`, `16d9e92`, `9adb922` | Use the tested revision for the protected backend release. Offline fixtures check exact CI results and the real workflow enforces publication. | [`exact_ci_receipt_trial`](../../scripts/readerpod-prelaunch-direct-smoke.py) · [`verify_main_backend_guard`](../../scripts/readerpod-manual-discover-producer-smoke.py) |
+| G | `e4cc6e1`, `682a985`, `1bd1859`, `6fa411f`, `d1448d5`, `794675b` | Use the existing offline receipt and resumption fixtures for revision matching and current runtime selection. Historical release identities do not become permanent requirements. | [`def scenario`](../../scripts/readerpod-release-custody-smoke.py) · [`gate_with`](../../scripts/readerpod-resume-worker-smoke.py) · [`signed_race`](../../scripts/readerpod-prelaunch-direct-smoke.py) |
+| G | `1bfb8e5`, `0154cec`, `c81c962` | Exercise bounded publication checks and the ordinary service health path. Historical release telemetry is outside the offline proof. | [`deadline_trial`](../../scripts/readerpod-prelaunch-direct-smoke.py) · [`real_arrival_wall_alarm`](../../scripts/readerpod-prelaunch-direct-smoke.py) · [`test_request_correlation`](../../backend/tests/test_history_properties.py) |
+| G | `d7d7ecd`, `d6e257e`, `b2e0232`, `38338d5`, `97dd863`, `7b145ab` | Use the actual Apple builds, destination selection, runtime checks and validated release settings. Runner provisioning and latency remain environment dependent. | [`gate-c:release-settings-properties`](../../scripts/test-gate-c-guards.mjs) |
+| G | `7c3c188` | Existing manual collection fixtures check that approved runs resume in their original scope. | [`a sealed operator run retains only`](../../infra/workers/__tests__/manual-discover-collection.test.mjs) |
+
+## Scope ledger
+
+These commits primarily introduced features, supporting tools or documentation. The groups keep their IDs visible without counting all changes in project history as bug fixes.
+
+| Key | Commits | Main change |
+| --- | --- | --- |
+| D | `9e6a152`, `43ce538`, `8c9763a`, `7ffca53`, `1688ee0`, `0f4b0a6`, `88a0722`, `045a4ec`, `44f54df` | Documentation, process, research or editor tooling. |
+| C | `1176e0d`, `fa12778`, `69ae14a`, `67f42f4`, `0952398`, `c6a6e45`, `28d91e7`, `2297ca0`, `5c27204`, `2f2681b`, `86a438c`, `8a8f1b0` | Configuration, deployment capacity, migration receipt or release revision selection. |
+| C | `cecda35`, `2af2a71`, `c9328bf`, `1c153a4`, `c04cfe1`, `1da2b52`, `ebcfec4`, `315b74a`, `2f3d404`, `7798b83`, `3713858`, `09307c9`, `5384d6c`, `bc7720f`, `7e103b7`, `8e6f6bb` | Build tooling, release automation, queue configuration, packaging or governance changes. |
+| F | `11123cc`, `e15e0cd`, `62ca8cf`, `f560f9e`, `188a499`, `7a25ade`, `c0e293e`, `c10e357` | Feature additions for notes, memory, directory data, library migration, comments and onboarding. |
+| F | `ccfd58a`, `5f7fc92`, `51d9c5b`, `e29894b`, `a2830bf`, `b4dfd7f`, `7ed08a7`, `6409b2a`, `7705fee`, `b3c0fd6` | Policy, feed enrollment, daily collection and catalog feature introductions. |
+| F | `8929dd2`, `734054e`, `441f542`, `ec1c533`, `9fcb96e`, `06f8a46`, `f01c3a6`, `542316b`, `cce3e7d`, `fdddea5`, `9613a4a`, `8650c1e`, `65acc7b`, `1c30ab4` | Original platform features, content formats, audio, sharing, visual assets, typography and performance changes. |
+| F | `b559851`, `4b76b4e`, `7855f46`, `6d17ac7`, `d494d1d`, `b71a5f6`, `511baa8`, `5edd058`, `45239e6`, `8075783`, `af77a4e`, `c1e8672`, `36794a9`, `258e5b5`, `b589e4b`, `ccc7094`, `41d3d8b`, `4829856`, `b990692` | Initial implementations, branding, onboarding, shader tuning, provider integrations and repository creation. |
