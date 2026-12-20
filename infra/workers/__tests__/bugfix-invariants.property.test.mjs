@@ -76,6 +76,12 @@ import {
   parseSafeRssHubUrl,
 } from "../rsshub-route.ts";
 import { isProductOperatorRequest } from "../product-access.ts";
+import {
+  extractArticleFromHtml,
+  extractNearH1AuthorLinks,
+  extractOriginMetadataFromHtml,
+} from "../extract.ts";
+import { parseHTML } from "linkedom/worker";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 // ============================================================================
@@ -2464,6 +2470,286 @@ describe("Property Suite 5: Folio Memory Size/Isolation & Cloud MCP / Refresh Au
           );
           assert.equal(resp.status, 401);
           assert.match(resp.headers.get("Cache-Control") || "", /no-store/);
+        }
+      },
+    });
+  });
+});
+
+// ============================================================================
+// Suite 6: Signal-Driven Near-<h1> Author Profile Link Extraction Invariants
+// ============================================================================
+
+describe("Property Suite 6: Signal-Driven Near-<h1> Author Extraction Invariants", () => {
+  const AUTHOR_PATH_SEGMENTS = [
+    "author",
+    "authors",
+    "writer",
+    "writers",
+    "contributor",
+    "contributors",
+    "people",
+    "person",
+    "profile",
+    "columnist",
+    "journalist",
+    "byline",
+    "staff",
+    "editor",
+    "editors",
+  ];
+  const FIRST_NAMES = [
+    "Simon",
+    "Elena",
+    "Clara",
+    "Marcus",
+    "Hannah",
+    "Darius",
+    "Nadia",
+    "Lukas",
+    "Miriam",
+    "Tomas",
+  ];
+  const LAST_NAMES = [
+    "Garnett",
+    "Vance",
+    "Mayer",
+    "Heller",
+    "Keller",
+    "Nowak",
+    "Berger",
+    "Richter",
+    "Lindholm",
+    "Sato",
+  ];
+  const SITE_STEMS = ["meridian", "chronicle", "veritas", "dispatch", "almanac", "folio"];
+  const DESK_SUFFIXES = ["Editorial", "Staff", "Editors", "Newsroom", "Desk", "Team"];
+  const CTA_AND_NOISE_TEXTS = [
+    "Read more",
+    "More from Newsroom",
+    "Follow",
+    "Subscribe",
+    "Support",
+    "Comments",
+    "All authors",
+    "View all",
+    "21 June 2024",
+    "2024-06-21",
+    "06/21/2024",
+    "12345",
+    "https://example.org/authors/fake",
+    "www.example.org",
+    "editor@example.org",
+    "A",
+  ];
+  const SOCIAL_AND_CROSS_HOSTS = [
+    "https://twitter.com",
+    "https://x.com",
+    "https://www.facebook.com",
+    "https://www.linkedin.com",
+    "https://unrelated-other.example.net",
+  ];
+  const FORBIDDEN_REGION_AUTHORS = [
+    "Nav Poison",
+    "Banner Poison",
+    "Footer Poison",
+    "Aside Poison",
+    "Related Poison",
+    "Comment Poison",
+    "Inline Cited Poison",
+    "Pagination Poison",
+    "CrossSite Poison",
+  ];
+
+  it("Prop 6.1: zero URL/CTA/date/nav/footer/aside/related/prose-citation/cross-site leaks across 160 randomized DOM fixtures", async () => {
+    await runProperty({
+      name: "near-h1 author extraction zero-leak & desk-filtering invariant",
+      seedOffset: 0x601,
+      trials: 160,
+      generate(rng) {
+        const stem = rng.pick(SITE_STEMS);
+        const siteLabel = stem.charAt(0).toUpperCase() + stem.slice(1);
+        const deskSuffix = rng.pick(DESK_SUFFIXES);
+        const deskName = `${siteLabel} ${deskSuffix}`;
+        const url = `https://www.${stem}.example/essays/${rng.alnum(8)}/`;
+        const pathSeg = rng.pick(AUTHOR_PATH_SEGMENTS);
+        const layout = rng.pick([
+          "h1_ul_sibling",
+          "h1_in_article_header",
+          "wrapped_h1_div_sibling",
+          "compact_byline_p",
+          "no_header_author",
+        ]);
+        const realName = `${rng.pick(FIRST_NAMES)} ${rng.pick(LAST_NAMES)}`;
+        const realSlug = realName.toLowerCase().replace(/\s+/g, "-");
+        const includeDeskAlongsideReal = layout !== "no_header_author" && rng.bool(0.65);
+        const deskFirst = rng.bool(0.5);
+        const includeCtaNoise = rng.bool(0.8);
+        const ctaText = rng.pick(CTA_AND_NOISE_TEXTS);
+        const crossHost = rng.pick(SOCIAL_AND_CROSS_HOSTS);
+        const includePaginationNoise = rng.bool(0.75);
+        const includeExplicitMeta = rng.bool(0.2);
+        const explicitMetaAuthor = includeExplicitMeta
+          ? `${rng.pick(FIRST_NAMES)} ${rng.pick(LAST_NAMES)} Meta`
+          : null;
+        return {
+          stem,
+          siteLabel,
+          deskName,
+          url,
+          pathSeg,
+          layout,
+          realName,
+          realSlug,
+          includeDeskAlongsideReal,
+          deskFirst,
+          includeCtaNoise,
+          ctaText,
+          crossHost,
+          includePaginationNoise,
+          explicitMetaAuthor,
+        };
+      },
+      shrink(sample) {
+        const next = [];
+        if (sample.includeCtaNoise) next.push({ ...sample, includeCtaNoise: false });
+        if (sample.includePaginationNoise) next.push({ ...sample, includePaginationNoise: false });
+        if (sample.includeDeskAlongsideReal) next.push({ ...sample, includeDeskAlongsideReal: false });
+        if (sample.explicitMetaAuthor) next.push({ ...sample, explicitMetaAuthor: null });
+        return next;
+      },
+      async check(sample) {
+        const prose =
+          "Modern institutions rely on sustained reporting and careful civic debate across regions and generations. " +
+          `In a recent monograph, <a href="/${sample.pathSeg}/inline-cited-poison">Inline Cited Poison</a> argues that historical memory shapes public law. ` +
+          "Long-form essays demand clear attribution grounded in transparent editorial metadata.";
+        const realLink = `<a href="https://www.${sample.stem}.example/${sample.pathSeg}/${sample.realSlug}/">${sample.realName}</a>`;
+        const deskLink = `<a href="https://www.${sample.stem}.example/${sample.pathSeg}/${sample.stem}-${sample.deskName.split(" ")[1].toLowerCase()}/">${sample.deskName}</a>`;
+        const noiseLinks = [
+          sample.includeCtaNoise
+            ? `<a href="https://www.${sample.stem}.example/${sample.pathSeg}/cta-target/">${sample.ctaText}</a>`
+            : "",
+          sample.includePaginationNoise
+            ? `<a href="https://www.${sample.stem}.example/${sample.pathSeg}/page/2/">Pagination Poison</a>`
+            : "",
+          `<a href="${sample.crossHost}/${sample.pathSeg}/cross-site-poison/">CrossSite Poison</a>`,
+          `<a href="https://www.${sample.stem}.example/${sample.pathSeg}/">All authors</a>`,
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const orderedAuthorLinks = sample.includeDeskAlongsideReal
+          ? sample.deskFirst
+            ? [deskLink, realLink]
+            : [realLink, deskLink]
+          : [realLink];
+
+        let articleInner = "";
+        if (sample.layout === "h1_ul_sibling") {
+          articleInner = `
+            <h1>European Constitutional Reflections</h1>
+            <ul>
+              ${orderedAuthorLinks.map((l) => `<li>${l}</li>`).join("")}
+              <li>${noiseLinks}</li>
+              <li><time itemprop="datePublished" datetime="2024-06-21">21 June 2024</time></li>
+            </ul>
+            <p>${prose}</p>
+            <p>${prose}</p>`;
+        } else if (sample.layout === "h1_in_article_header") {
+          articleInner = `
+            <header class="article-header">
+              <h1>European Constitutional Reflections</h1>
+              <div class="meta">${orderedAuthorLinks.join(" · ")} ${noiseLinks}</div>
+            </header>
+            <p>${prose}</p>
+            <p>${prose}</p>`;
+        } else if (sample.layout === "wrapped_h1_div_sibling") {
+          articleInner = `
+            <div class="headline-box"><h1>European Constitutional Reflections</h1></div>
+            <div class="meta-row">${orderedAuthorLinks.join(", ")} ${noiseLinks}</div>
+            <div class="article-body"><p>${prose}</p><p>${prose}</p></div>`;
+        } else if (sample.layout === "compact_byline_p") {
+          articleInner = `
+            <h1>European Constitutional Reflections</h1>
+            <p>By ${orderedAuthorLinks.join(" and ")}</p>
+            <p>${prose}</p>
+            <p>${prose}</p>`;
+        } else {
+          articleInner = `
+            <h1>European Constitutional Reflections</h1>
+            <div class="meta-noise">${noiseLinks}</div>
+            <p>${prose}</p>
+            <p>${prose}</p>`;
+        }
+
+        const html = `<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>European Constitutional Reflections</title>
+            ${sample.explicitMetaAuthor ? `<meta name="author" content="${sample.explicitMetaAuthor}">` : ""}
+          </head>
+          <body>
+            <header role="banner">
+              <h1><a href="/">Home ${sample.siteLabel}</a></h1>
+              <a href="/${sample.pathSeg}/banner-poison">Banner Poison</a>
+              <nav><a href="/${sample.pathSeg}/nav-poison">Nav Poison</a></nav>
+            </header>
+            <aside><a href="/${sample.pathSeg}/aside-poison">Aside Poison</a></aside>
+            <main>
+              <article>
+                ${articleInner}
+                <section class="related-articles">
+                  <h2>Related Articles</h2>
+                  <a href="/${sample.pathSeg}/related-poison">Related Poison</a>
+                </section>
+                <div id="comments">
+                  <a href="/${sample.pathSeg}/comment-poison">Comment Poison</a>
+                </div>
+              </article>
+            </main>
+            <footer><a href="/${sample.pathSeg}/footer-poison">Footer Poison</a></footer>
+          </body>
+          </html>`;
+
+        const { document } = parseHTML(html);
+        const nearLinks = extractNearH1AuthorLinks(document, sample.url);
+        const origin = extractOriginMetadataFromHtml(html, sample.url);
+        const full = await extractArticleFromHtml(html, sample.url);
+
+        const allReturned = [
+          ...nearLinks.map((c) => c.name),
+          ...origin.authors,
+          ...full.authors,
+        ];
+
+        // Invariant 1: ZERO forbidden region / pagination / cross-site / inline-prose / CTA / URL leaks
+        for (const leaked of FORBIDDEN_REGION_AUTHORS) {
+          assert.equal(allReturned.includes(leaked), false, `Forbidden author leaked: ${leaked}`);
+        }
+        for (const cta of CTA_AND_NOISE_TEXTS) {
+          assert.equal(allReturned.includes(cta), false, `CTA/URL/date noise leaked: ${cta}`);
+        }
+        for (const name of nearLinks.map((c) => c.name)) {
+          assert.ok(name.length >= 2 && name.length <= 80, `Invalid near-h1 author length: ${name}`);
+          assert.equal(/https?:\/\/|www\.|@/i.test(name), false, `URL/email leaked into near-h1 author: ${name}`);
+        }
+
+        // Invariant 2: Exact expected authors across near-<h1>, origin metadata, and full extraction
+        if (sample.layout === "no_header_author") {
+          assert.deepEqual(nearLinks, []);
+          if (sample.explicitMetaAuthor) {
+            assert.deepEqual(origin.authors, [sample.explicitMetaAuthor]);
+            assert.deepEqual(full.authors, [sample.explicitMetaAuthor]);
+          } else {
+            assert.deepEqual(origin.authors, []);
+            assert.deepEqual(full.authors, [`${sample.stem}.example`]);
+          }
+        } else {
+          assert.deepEqual(nearLinks.map((c) => c.name), [sample.realName]);
+          const expectedAuthors = sample.explicitMetaAuthor ? [sample.explicitMetaAuthor] : [sample.realName];
+          assert.deepEqual(origin.authors, expectedAuthors);
+          assert.deepEqual(full.authors, expectedAuthors);
         }
       },
     });

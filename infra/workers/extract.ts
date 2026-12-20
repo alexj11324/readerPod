@@ -8,6 +8,7 @@ import { capturePostHogEvent, shouldRevalidateIncompleteAuthorRecord, type PostH
 import {
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
+  isSharedHostingApexHost,
   lookupAuthorRegistry,
   normalizeRegistryDomain,
   resolvePublicAvatarUrl,
@@ -340,8 +341,1122 @@ function splitOriginAuthors(raw: string | null | undefined): string[] {
   return raw
     .split(/[;,]|(?:\s+and\s+)/i)
     .map((part) => cleanTextWhitespace(part.replace(/^by\s+/i, "")))
-    .filter(Boolean)
+    .filter((part) => Boolean(part) && !/^https?:\/\//i.test(part))
     .slice(0, 8);
+}
+
+export interface NearH1AuthorCandidate {
+  name: string;
+  profileUrl: string;
+}
+
+export interface PublicationAuthorContext {
+  siteName?: string | null;
+  publisherName?: string | null;
+}
+
+const AUTHOR_PROFILE_PATH_RE =
+  /(?:^|\/)(?:author|authors|writer|writers|contributor|contributors|people|person|profile|columnist|journalist|byline|staff|editor|editors)\/([^/?#]+)/i;
+
+const NON_PROFILE_AUTHOR_SEGMENTS = new Set([
+  "page",
+  "paged",
+  "all",
+  "index",
+  "index.html",
+  "index.htm",
+  "index.php",
+  "list",
+  "lists",
+  "archive",
+  "archives",
+  "directory",
+  "search",
+  "feed",
+  "rss",
+  "rss.xml",
+  "atom",
+  "atom.xml",
+  "tag",
+  "tags",
+  "category",
+  "categories",
+  "topic",
+  "topics",
+  "letter",
+  "a-z",
+  "about",
+  "contact",
+  "subscribe",
+  "login",
+  "signin",
+  "signup",
+  "register",
+  "share",
+  "comments",
+]);
+
+const AUTHOR_PAGINATION_PATH_RE = /\/(?:page|paged)\/\d+(?:\/|$)/i;
+const AUTHOR_FEED_OR_DATA_EXT_RE = /\.(?:xml|rss|atom|json|css|js|png|jpe?g|gif|svg|webp|ico|pdf)$/i;
+const SOCIAL_SHARE_PATH_RE =
+  /(?:^|\/)(?:sharer(?:\.php)?|share(?:\.php)?|intent\/(?:tweet|post|like|follow|retweet)|pin\/create|submit)(?:\/|$)/i;
+const AUTHOR_PAGINATION_QUERY_KEYS = new Set(["page", "paged", "offset"]);
+
+const SECOND_LEVEL_PUBLIC_SUFFIXES_FOR_AUTHOR_LINK = new Set([
+  "ac",
+  "co",
+  "com",
+  "edu",
+  "gov",
+  "mil",
+  "net",
+  "nom",
+  "org",
+  "sch",
+]);
+
+const SKIP_ANCHOR_CHILD_TAGS = new Set([
+  "svg",
+  "style",
+  "script",
+  "noscript",
+  "template",
+  "img",
+  "picture",
+  "time",
+  "figure",
+]);
+
+const BLOCK_SEPARATOR_TAGS = new Set(["div", "p", "li", "br", "dt", "dd"]);
+
+const EXCLUDED_AUTHOR_TAGS = new Set([
+  "nav",
+  "footer",
+  "aside",
+  "form",
+  "button",
+  "script",
+  "style",
+  "noscript",
+  "template",
+  "svg",
+  "canvas",
+  "figure",
+  "figcaption",
+  "table",
+  "dialog",
+]);
+
+const EXCLUDED_AUTHOR_ROLES = new Set([
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "dialog",
+  "menu",
+  "menubar",
+  "toolbar",
+  "search",
+]);
+
+const NEAR_H1_EXCLUDED_REGION_RE =
+  /(?:^|[\s_-])(related[-_]?(?:posts?|articles?|stories|links?|content|items?|reading|widget|section|box|list)|recommended[-_]?(?:posts?|articles?|stories|reading|widget|section|list)|more[-_]?(?:stories|articles|from)|read[-_]?next|also[-_]?read|up[-_]?next|further[-_]?reading|trending[-_]?(?:posts?|articles?|stories|now|widget|list)|most[-_]?(?:read|popular|viewed)|comments?[-_](?:section|list|area|box|wrap(?:per)?|container|thread)|disqus|navbar|navigation|site[-_]?nav|main[-_]?nav|top[-_]?nav|sub[-_]?nav|breadcrumbs?|masthead|topbar|site[-_]?(?:header|footer|bar)|page[-_]?(?:header|footer)|footer[-_]?widget|sidebar|promo[-_]?(?:box|card|banner|widget|bar|slot)|ad[-_]?slot|advertisement|sponsor(?:ed)?[-_]?(?:box|card|banner|widget|content|post)?|newsletter[-_](?:signup|box|form|cta|banner|widget|card|promo)|subscribe[-_](?:box|form|banner|cta|widget|card|modal|prompt|wall)|share[-_](?:bar|box|buttons?|links?|tools?|widget|menu)|social[-_](?:share|links?|bar|buttons?|icons?|widget|media|nav|menu)|tags[-_]?list|post[-_]?tags|article[-_]?tags|topic[-_]?tags)(?:$|[\s_-])|(?:^|\s)(?:related|recommended|comments?|respond|nav|share|subscribe)(?:$|\s)/i;
+
+const NEAR_H1_TERMINATING_REGION_RE =
+  /(?:^|[\s_-])(related[-_]?(?:posts?|articles?|stories|links?|content|items?|reading|widget|section|box|list)|recommended[-_]?(?:posts?|articles?|stories|reading|widget|section|list)|more[-_]?(?:stories|articles|from)|read[-_]?next|also[-_]?read|up[-_]?next|further[-_]?reading|comments?[-_](?:section|list|area|box|wrap(?:per)?|container|thread)|disqus|site[-_]?footer|page[-_]?footer|footer[-_]?widget)(?:$|[\s_-])|(?:^|\s)(?:related|recommended|comments?|respond)(?:$|\s)/i;
+
+const SITE_BANNER_HEADER_RE =
+  /(?:^|[\s_-])(?:(?:site|global|page|main|top)[-_]?(?:header|bar|banner)|masthead|navbar|topbar)(?:$|[\s_-])/i;
+
+const SUBTITLE_P_CLASS_RE =
+  /(?:^|[\s_-])(subtitle|subhead|subheading|standfirst|dek|deck|lead|lede|excerpt|abstract|summary|description|intro|kicker)(?:$|[\s_-])/i;
+
+const RELATED_SECTION_HEADING_RE =
+  /\b(?:related|recommended|more\s+(?:from|stories|articles|in|on)|read\s+next|also\s+read|up\s+next|trending|popular|latest|comments?|discussion|about\s+the\s+author|newsletter|subscribe|most\s+read|further\s+reading)\b/i;
+
+const AUTHOR_NAV_CTA_EXACT = new Set([
+  "read more",
+  "more",
+  "more from",
+  "more by",
+  "more articles",
+  "more stories",
+  "see more",
+  "see all",
+  "view all",
+  "show all",
+  "browse all",
+  "all authors",
+  "all writers",
+  "all contributors",
+  "all editors",
+  "our authors",
+  "our writers",
+  "our contributors",
+  "our staff",
+  "our team",
+  "meet the team",
+  "about",
+  "about us",
+  "about the author",
+  "author",
+  "authors",
+  "writer",
+  "writers",
+  "contributor",
+  "contributors",
+  "columnist",
+  "columnists",
+  "journalist",
+  "journalists",
+  "staff",
+  "editor",
+  "editors",
+  "people",
+  "profile",
+  "view profile",
+  "full profile",
+  "author profile",
+  "author bio",
+  "read bio",
+  "read full bio",
+  "follow",
+  "follow us",
+  "unfollow",
+  "subscribe",
+  "subscribe now",
+  "sign up",
+  "sign in",
+  "log in",
+  "login",
+  "register",
+  "join",
+  "join us",
+  "support",
+  "support us",
+  "donate",
+  "contribute",
+  "membership",
+  "become a member",
+  "comment",
+  "comments",
+  "leave a comment",
+  "reply",
+  "share",
+  "tweet",
+  "email",
+  "print",
+  "save",
+  "bookmark",
+  "home",
+  "menu",
+  "search",
+  "next",
+  "previous",
+  "prev",
+  "back",
+  "top",
+  "skip to content",
+  "continue reading",
+  "learn more",
+  "click here",
+  "contact",
+  "contact us",
+  "newsletter",
+  "rss",
+  "feed",
+  "archive",
+  "archives",
+  "index",
+]);
+
+const AUTHOR_NAV_CTA_PREFIX_RE =
+  /^(?:read\s+more|more\s+(?:from|by|on|about|stories|articles|posts)|see\s+(?:all|more)|view\s+(?:all|more|full|profile|bio)|show\s+all|browse\s+all|all\s+(?:authors|writers|contributors|editors|staff|articles|posts|stories)|follow\b|unfollow\b|subscribe\b|support\b|donate\b|share\b|leave\s+a\s+comment|post\s+a\s+comment|sign\s+(?:in|up)|log\s+in|continue\s+reading|click\s+here|learn\s+more|about\s+(?:us|the\s+author)|published\s+(?:on|in|by)|updated\s+(?:on|at)|posted\s+(?:on|in|by))/i;
+
+const AUTHOR_DATE_MONTH_RE =
+  /^(?:(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b[\s,.-]*\d{1,2}(?:st|nd|rd|th)?(?:[\s,.-]+\d{2,4})?|\d{1,2}(?:st|nd|rd|th)?[\s,.-]+(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)(?:[\s,.-]+\d{2,4})?|\d{4}[-/.]\d{1,2}[-/.]\d{1,2}(?:[T\s]\d{1,2}:\d{2}(?::\d{2})?.*)?|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})$/i;
+
+const AUTHOR_RELATIVE_OR_METRIC_RE =
+  /^(?:\d+\s+(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|days?|weeks?|months?|years?)\s+ago|\d+\s+min(?:ute)?s?\s+read|\d+\s+(?:comments?|replies|shares?|likes?|views?|articles?|posts?|stories)|page\s+\d+|issue\s+#?\d+)$/i;
+
+const AUTHOR_URL_OR_DOMAIN_RE =
+  /(?:https?:\/\/|mailto:|www\.|[^\s@]+@[^\s@]+\.[^\s@]+|^(?:[a-z0-9-]+\.)+(?:com|org|net|io|co|edu|gov|news|app|dev|eu|uk|de|fr|es|it|nl|ch|at|ca|au|jp|cn|info|biz|me|tv|ai|media|press|online|site|blog|substack|medium)(?:\/.*)?$)/i;
+
+const PUBLICATION_DESK_TOKENS = new Set([
+  "editorial",
+  "editor",
+  "editors",
+  "staff",
+  "newsroom",
+  "desk",
+  "team",
+  "board",
+  "collective",
+  "bureau",
+  "wire",
+  "wires",
+  "contributors",
+  "correspondents",
+  "reporters",
+  "writers",
+  "journalists",
+  "redaktion",
+  "redaction",
+  "redaccion",
+  "redazione",
+  "admin",
+  "administrator",
+  "webmaster",
+  "news",
+  "magazine",
+  "review",
+  "journal",
+  "press",
+  "media",
+  "group",
+  "office",
+]);
+
+const PURE_DESK_ONLY_TOKENS = new Set([
+  "editorial",
+  "editor",
+  "editors",
+  "staff",
+  "newsroom",
+  "desk",
+  "team",
+  "board",
+  "collective",
+  "bureau",
+  "contributors",
+  "correspondents",
+  "reporters",
+  "writers",
+  "journalists",
+  "redaktion",
+  "redaction",
+  "redaccion",
+  "redazione",
+  "admin",
+  "administrator",
+  "webmaster",
+  "anonymous",
+  "unknown",
+]);
+
+const PUBLICATION_STOP_TOKENS = new Set([
+  "the",
+  "of",
+  "at",
+  "by",
+  "for",
+  "and",
+  "in",
+  "on",
+  "de",
+  "la",
+  "le",
+  "der",
+  "die",
+  "das",
+]);
+
+function normalizeAuthorMatchText(raw: string): string {
+  return raw
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function registrableHostForAuthorLink(host: string): string {
+  const clean = normalizeRegistryDomain(host);
+  if (!clean || !clean.includes(".")) return clean;
+  const labels = clean.split(".").filter(Boolean);
+  if (labels.length <= 2) return clean;
+  const last = labels[labels.length - 1];
+  const secondLast = labels[labels.length - 2];
+  if (last.length === 2 && SECOND_LEVEL_PUBLIC_SUFFIXES_FOR_AUTHOR_LINK.has(secondLast)) {
+    return labels.slice(-3).join(".");
+  }
+  return labels.slice(-2).join(".");
+}
+
+function isSameSiteAuthorLink(linkUrl: URL, articleUrl: URL): boolean {
+  const linkHost = normalizeRegistryDomain(linkUrl.hostname);
+  const articleHost = normalizeRegistryDomain(articleUrl.hostname);
+  if (!linkHost || !articleHost) return false;
+  if (linkHost === articleHost) return true;
+  const linkApex = registrableHostForAuthorLink(linkHost);
+  const articleApex = registrableHostForAuthorLink(articleHost);
+  if (!linkApex || linkApex !== articleApex) return false;
+  if (isSharedHostingApexHost(linkApex)) return false;
+  return true;
+}
+
+function extractPublicationIdentitySignals(
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): {
+  cleanHost: string;
+  stemNormalized: string;
+  stemSquashed: string;
+  siteLabels: Set<string>;
+} {
+  const cleanHost = normalizeRegistryDomain(effectiveUrl);
+  const apex = registrableHostForAuthorLink(cleanHost);
+  let rawStem = "";
+  if (cleanHost && apex) {
+    if (isSharedHostingApexHost(apex) && cleanHost.length > apex.length + 1 && cleanHost.endsWith(`.${apex}`)) {
+      rawStem = cleanHost.slice(0, -(apex.length + 1)).split(".")[0] || "";
+    } else {
+      rawStem = apex.split(".")[0] || "";
+    }
+  }
+  const stemNormalized = normalizeAuthorMatchText(rawStem);
+  const stemSquashed = stemNormalized.replace(/\s+/g, "");
+  const siteLabels = new Set<string>();
+  for (const label of [context?.siteName, context?.publisherName]) {
+    const norm = label ? normalizeAuthorMatchText(label) : "";
+    if (!norm) continue;
+    siteLabels.add(norm);
+    if (norm.startsWith("the ")) {
+      const withoutThe = norm.slice(4).trim();
+      if (withoutThe.length >= 4) siteLabels.add(withoutThe);
+    }
+  }
+  return { cleanHost, stemNormalized, stemSquashed, siteLabels };
+}
+
+export function isBareSiteOrDomainAuthorName(
+  name: string,
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): boolean {
+  const cleaned = cleanTextWhitespace(name);
+  if (!cleaned) return true;
+  const rawLower = cleaned.toLowerCase();
+  const { cleanHost, stemNormalized, siteLabels } = extractPublicationIdentitySignals(effectiveUrl, context);
+  if (cleanHost && (rawLower === cleanHost || rawLower === `www.${cleanHost}`)) {
+    return true;
+  }
+  const norm = normalizeAuthorMatchText(cleaned);
+  if (!norm) return true;
+  if (siteLabels.has(norm)) return true;
+  if (stemNormalized.length >= 3 && norm === stemNormalized) {
+    return true;
+  }
+  return false;
+}
+
+export function isPublicationDeskOrBoilerplateAuthor(
+  name: string,
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): boolean {
+  if (isBareSiteOrDomainAuthorName(name, effectiveUrl, context)) return true;
+  const norm = normalizeAuthorMatchText(name);
+  const tokens = norm.split(" ").filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  const meaningful = tokens.filter((t) => !PUBLICATION_STOP_TOKENS.has(t));
+  if (meaningful.length > 0 && meaningful.every((t) => PURE_DESK_ONLY_TOKENS.has(t))) {
+    return true;
+  }
+
+  const { stemNormalized, stemSquashed, siteLabels } = extractPublicationIdentitySignals(effectiveUrl, context);
+  const phrases: string[] = [];
+  for (const label of siteLabels) {
+    if (label.length >= 3) phrases.push(label);
+  }
+  if (stemNormalized.length >= 3 && !siteLabels.has(stemNormalized)) {
+    phrases.push(stemNormalized);
+  }
+
+  for (const phrase of phrases) {
+    const phraseTokens = phrase.split(" ").filter(Boolean);
+    if (phraseTokens.length === 0 || phraseTokens.length >= tokens.length) continue;
+    for (let start = 0; start <= tokens.length - phraseTokens.length; start += 1) {
+      let matched = true;
+      for (let j = 0; j < phraseTokens.length; j += 1) {
+        if (tokens[start + j] !== phraseTokens[j]) {
+          matched = false;
+          break;
+        }
+      }
+      if (!matched) continue;
+      const remaining = [
+        ...tokens.slice(0, start),
+        ...tokens.slice(start + phraseTokens.length),
+      ].filter((t) => !PUBLICATION_STOP_TOKENS.has(t));
+      if (remaining.length > 0 && remaining.every((t) => PUBLICATION_DESK_TOKENS.has(t))) {
+        return true;
+      }
+    }
+  }
+
+  if (stemSquashed.length >= 4 && tokens.length >= 2) {
+    for (let start = 0; start < tokens.length; start += 1) {
+      let acc = "";
+      for (let end = start; end < tokens.length; end += 1) {
+        acc += tokens[end];
+        if (acc.length > stemSquashed.length) break;
+        if (acc === stemSquashed) {
+          const remaining = [...tokens.slice(0, start), ...tokens.slice(end + 1)].filter(
+            (t) => !PUBLICATION_STOP_TOKENS.has(t)
+          );
+          if (remaining.length > 0 && remaining.every((t) => PUBLICATION_DESK_TOKENS.has(t))) {
+            return true;
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
+export function areAllPublicationBoilerplateAuthors(
+  authors: ReadonlyArray<string>,
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): boolean {
+  if (authors.length === 0) return true;
+  return authors.every((author) => isPublicationDeskOrBoilerplateAuthor(author, effectiveUrl, context));
+}
+
+function getElementRegionTokens(el: Element): string {
+  const rawClasses = (el.getAttribute("class") || "")
+    .split(/\s+/)
+    .filter((cls) => cls && !/^(?:tag|category|topic)-/i.test(cls))
+    .join(" ");
+  return [
+    rawClasses,
+    el.getAttribute("id") || "",
+    el.getAttribute("aria-label") || "",
+    el.getAttribute("data-component") || "",
+    el.getAttribute("data-testid") || "",
+    el.getAttribute("itemprop") || "",
+  ]
+    .join(" ")
+    .trim();
+}
+
+function isSiteBannerHeader(el: Element): boolean {
+  if (el.tagName.toLowerCase() !== "header") return false;
+  const role = (el.getAttribute("role") || "").toLowerCase();
+  if (role === "banner") return true;
+  const attrs = getElementRegionTokens(el);
+  if (attrs && SITE_BANNER_HEADER_RE.test(attrs)) return true;
+  if (!el.closest("article") && el.querySelector("nav, [role='navigation']")) {
+    return true;
+  }
+  return false;
+}
+
+function isExcludedAuthorElement(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (EXCLUDED_AUTHOR_TAGS.has(tag)) return true;
+  if (tag === "header" && isSiteBannerHeader(el)) return true;
+  const role = (el.getAttribute("role") || "").toLowerCase();
+  if (EXCLUDED_AUTHOR_ROLES.has(role)) return true;
+  if ((el.getAttribute("aria-hidden") || "").toLowerCase() === "true" || el.hasAttribute("hidden")) {
+    return true;
+  }
+  if (tag === "body" || tag === "html" || tag === "main" || role === "main") {
+    return false;
+  }
+  if (tag === "article" && !el.parentElement?.closest("article")) {
+    return false;
+  }
+  const attrs = getElementRegionTokens(el);
+  if (attrs && NEAR_H1_EXCLUDED_REGION_RE.test(attrs)) {
+    return true;
+  }
+  return false;
+}
+
+function hasExcludedAuthorAncestor(el: Element, stopAt: Element | null = null): boolean {
+  let cur: Element | null = el.parentElement;
+  while (cur && cur !== stopAt) {
+    if (isExcludedAuthorElement(cur)) return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function collectVisibleAnchorText(node: Node): string {
+  if (node.nodeType === 3) {
+    return node.textContent || "";
+  }
+  if (node.nodeType !== 1) return "";
+  const el = node as Element;
+  const tag = el.tagName.toLowerCase();
+  if (SKIP_ANCHOR_CHILD_TAGS.has(tag)) return "";
+  if ((el.getAttribute("aria-hidden") || "").toLowerCase() === "true" || el.hasAttribute("hidden")) {
+    return "";
+  }
+  if (tag === "br") return " ";
+  let inner = "";
+  for (const child of Array.from(el.childNodes)) {
+    inner += collectVisibleAnchorText(child);
+  }
+  return BLOCK_SEPARATOR_TAGS.has(tag) ? ` ${inner} ` : inner;
+}
+
+function validateAndNormalizeNearH1AuthorName(rawText: string, articleTitle: string | null): string | null {
+  let text = cleanTextWhitespace(rawText);
+  if (!text) return null;
+  text = text
+    .replace(/^(?:by|author|written\s+by|words\s+by|text\s+by)\s*[:\-–—]?\s+/i, "")
+    .replace(/^[,;:·•|/—–\-]+|[,;:·•|/—–\-]+$/g, "")
+    .trim();
+  if (text.length < 2 || text.length > 80) return null;
+  if (!/\p{L}/u.test(text)) return null;
+  if (/^\d/.test(text)) return null;
+  if (text.startsWith("/") || AUTHOR_URL_OR_DOMAIN_RE.test(text)) return null;
+  if (AUTHOR_DATE_MONTH_RE.test(text) || AUTHOR_RELATIVE_OR_METRIC_RE.test(text)) return null;
+  if (/\d/.test(text) && parseIsoDate(text) !== null) return null;
+  if (/[?!]/.test(text)) return null;
+
+  const words = text.split(/\s+/).filter(Boolean);
+  if (words.length > 10) return null;
+
+  const lower = text.toLowerCase();
+  if (AUTHOR_NAV_CTA_EXACT.has(lower) || AUTHOR_NAV_CTA_PREFIX_RE.test(lower)) {
+    return null;
+  }
+  if (articleTitle && lower === articleTitle.toLowerCase()) {
+    return null;
+  }
+  return text;
+}
+
+function normalizePathnameForCompare(pathname: string): string {
+  return pathname.replace(/\/+$/, "").toLowerCase() || "/";
+}
+
+function extractNearH1AuthorCandidateFromAnchor(
+  anchor: Element,
+  effectiveUrl: string,
+  articleUrl: URL,
+  articleTitle: string | null
+): NearH1AuthorCandidate | null {
+  const rawHref = (anchor.getAttribute("href") || "").trim();
+  if (!rawHref || rawHref.startsWith("#")) return null;
+
+  const relTokens = (anchor.getAttribute("rel") || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (relTokens.includes("tag") || relTokens.includes("next") || relTokens.includes("prev")) {
+    return null;
+  }
+  const hasAuthorRel = relTokens.includes("author");
+
+  const resolved = resolveHttpUrl(rawHref, effectiveUrl);
+  if (!resolved) return null;
+
+  let linkUrl: URL;
+  try {
+    linkUrl = new URL(resolved);
+  } catch {
+    return null;
+  }
+
+  if (!isSameSiteAuthorLink(linkUrl, articleUrl)) return null;
+  if (SOCIAL_SHARE_PATH_RE.test(linkUrl.pathname)) return null;
+  if (AUTHOR_PAGINATION_PATH_RE.test(linkUrl.pathname)) return null;
+  if (AUTHOR_FEED_OR_DATA_EXT_RE.test(linkUrl.pathname)) return null;
+  for (const key of Array.from(linkUrl.searchParams.keys())) {
+    if (AUTHOR_PAGINATION_QUERY_KEYS.has(key.toLowerCase())) return null;
+  }
+
+  const normalizedArticlePath = normalizePathnameForCompare(articleUrl.pathname);
+  const normalizedLinkPath = normalizePathnameForCompare(linkUrl.pathname);
+  if (normalizedLinkPath === normalizedArticlePath) return null;
+
+  const pathMatch = AUTHOR_PROFILE_PATH_RE.exec(linkUrl.pathname);
+  if (pathMatch) {
+    let firstSeg = pathMatch[1] || "";
+    try {
+      firstSeg = decodeURIComponent(firstSeg);
+    } catch {
+      // Keep raw segment if percent-decoding fails
+    }
+    const cleanSeg = firstSeg.trim().toLowerCase();
+    if (!cleanSeg || NON_PROFILE_AUTHOR_SEGMENTS.has(cleanSeg)) {
+      return null;
+    }
+    if (/(?:^|\/)(?:feed|rss|atom)(?:\/|$)/i.test(linkUrl.pathname)) {
+      return null;
+    }
+  } else if (!hasAuthorRel) {
+    return null;
+  }
+
+  const rawText = collectVisibleAnchorText(anchor);
+  const name = validateAndNormalizeNearH1AuthorName(rawText, articleTitle);
+  if (!name) return null;
+
+  linkUrl.hash = "";
+  return {
+    name,
+    profileUrl: linkUrl.toString(),
+  };
+}
+
+function scanElementForAuthorCandidates(
+  container: Element,
+  effectiveUrl: string,
+  articleUrl: URL,
+  articleTitle: string | null,
+  skipSubtree: Element | null = null
+): NearH1AuthorCandidate[] {
+  if (isExcludedAuthorElement(container)) return [];
+  const results: NearH1AuthorCandidate[] = [];
+  const anchors = Array.from(container.querySelectorAll("a[href]"));
+  for (const anchor of anchors) {
+    if (skipSubtree && (anchor === skipSubtree || skipSubtree.contains(anchor))) continue;
+    if (isExcludedAuthorElement(anchor) || hasExcludedAuthorAncestor(anchor, container)) continue;
+    const candidate = extractNearH1AuthorCandidateFromAnchor(anchor, effectiveUrl, articleUrl, articleTitle);
+    if (candidate) results.push(candidate);
+  }
+  return results;
+}
+
+function extractCompactBylineParagraphCandidates(
+  p: Element,
+  effectiveUrl: string,
+  articleUrl: URL,
+  articleTitle: string | null
+): NearH1AuthorCandidate[] {
+  if (p.tagName.toLowerCase() !== "p") return [];
+  if (isExcludedAuthorElement(p)) return [];
+  const fullText = cleanTextWhitespace(collectVisibleAnchorText(p));
+  if (!fullText || fullText.length > 180) return [];
+
+  const candidates = scanElementForAuthorCandidates(p, effectiveUrl, articleUrl, articleTitle);
+  if (candidates.length === 0) return [];
+
+  let residual = fullText;
+  for (const candidate of candidates) {
+    residual = residual.replace(candidate.name, " ");
+  }
+  residual = residual
+    .replace(
+      /\b(?:by|written\s+by|words\s+by|text\s+by|edited\s+by|interview\s+by|authors?|published(?:\s+on)?|updated(?:\s+on)?|posted(?:\s+on)?|and|with|on|in|jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/gi,
+      " "
+    )
+    .replace(/\d+/g, " ")
+    .replace(/[^\p{L}]+/gu, " ")
+    .trim();
+
+  const leftoverWords = residual ? residual.split(/\s+/).filter(Boolean) : [];
+  if (leftoverWords.length > 3 || residual.length > 28) {
+    return [];
+  }
+  return candidates;
+}
+
+function isProseBodyParagraph(
+  p: Element,
+  effectiveUrl: string,
+  articleUrl: URL,
+  articleTitle: string | null
+): boolean {
+  if (p.tagName.toLowerCase() !== "p") return false;
+  if (isExcludedAuthorElement(p)) return false;
+  const text = cleanTextWhitespace(p.textContent || "");
+  if (!text) return false;
+  if (extractCompactBylineParagraphCandidates(p, effectiveUrl, articleUrl, articleTitle).length > 0) {
+    return false;
+  }
+  if (text.length < 260 && SUBTITLE_P_CLASS_RE.test(getElementRegionTokens(p))) {
+    return false;
+  }
+  return true;
+}
+
+function containsProseBodyParagraph(
+  el: Element,
+  effectiveUrl: string,
+  articleUrl: URL,
+  articleTitle: string | null
+): boolean {
+  for (const p of Array.from(el.querySelectorAll("p"))) {
+    if (isProseBodyParagraph(p, effectiveUrl, articleUrl, articleTitle)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function looksLikeRelatedOrCardContainer(el: Element): boolean {
+  if (el.querySelector("article")) return true;
+  for (const heading of Array.from(el.querySelectorAll("h2, h3, h4, h5, h6"))) {
+    if (heading.querySelector("a[href]")) return true;
+    const text = cleanTextWhitespace(heading.textContent || "");
+    if (text && RELATED_SECTION_HEADING_RE.test(text)) return true;
+  }
+  return false;
+}
+
+function isSiteLogoHomeH1(h1: Element, effectiveUrl: string, articleUrl: URL): boolean {
+  const link = h1.querySelector("a[href]");
+  if (!link) return false;
+  const h1Text = cleanTextWhitespace(h1.textContent || "");
+  const linkText = cleanTextWhitespace(link.textContent || "");
+  if (!h1Text || h1Text !== linkText) return false;
+  const resolved = resolveHttpUrl(link.getAttribute("href"), effectiveUrl);
+  if (!resolved) return false;
+  try {
+    const target = new URL(resolved);
+    if (!isSameSiteAuthorLink(target, articleUrl)) return false;
+    const targetPath = normalizePathnameForCompare(target.pathname);
+    const articlePath = normalizePathnameForCompare(articleUrl.pathname);
+    return targetPath === "/" && articlePath !== "/";
+  } catch {
+    return false;
+  }
+}
+
+function findPrimaryArticleH1(doc: Document, effectiveUrl: string, articleUrl: URL): Element | null {
+  const h1s = Array.from(doc.querySelectorAll("h1"));
+  let fallbackH1: Element | null = null;
+  for (const h1 of h1s) {
+    if (isExcludedAuthorElement(h1) || hasExcludedAuthorAncestor(h1)) continue;
+    const text = cleanTextWhitespace(h1.textContent || "");
+    if (!text) continue;
+    if (isSiteLogoHomeH1(h1, effectiveUrl, articleUrl)) continue;
+    if (h1.closest("article, main, [role='main']")) {
+      return h1;
+    }
+    if (!fallbackH1) {
+      fallbackH1 = h1;
+    }
+  }
+  return fallbackH1;
+}
+
+function deprioritizePublicationDeskAuthors(
+  authors: ReadonlyArray<string>,
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): string[] {
+  if (authors.length <= 1) return [...authors];
+  const individuals = authors.filter(
+    (author) => !isPublicationDeskOrBoilerplateAuthor(author, effectiveUrl, context)
+  );
+  return individuals.length > 0 ? individuals : [...authors];
+}
+
+function isDefuddleBylineBackedOnlyByExcludedOrProseLink(
+  name: string,
+  doc: Document,
+  effectiveUrl: string
+): boolean {
+  const targetNorm = normalizeAuthorMatchText(name);
+  if (!targetNorm) return true;
+
+  // Structured meta tags that Defuddle also inspects always count as explicit backing.
+  const extraMeta = getMetaContent(doc, ["sailthru.author", "byl", "authorList", "citation_author"]);
+  if (extraMeta && normalizeAuthorMatchText(extraMeta).includes(targetNorm)) {
+    return false;
+  }
+
+  let articleUrl: URL;
+  try {
+    articleUrl = new URL(effectiveUrl);
+  } catch {
+    return false;
+  }
+
+  const matchingAuthorLinks = Array.from(doc.querySelectorAll('a[href*="/author/"]')).filter((anchor) => {
+    const cleaned = cleanTextWhitespace(collectVisibleAnchorText(anchor));
+    return normalizeAuthorMatchText(cleaned) === targetNorm;
+  });
+  if (matchingAuthorLinks.length === 0) {
+    return false;
+  }
+
+  // If any explicit non-excluded byline/author element backs this name, keep it.
+  const primaryH1 = findPrimaryArticleH1(doc, effectiveUrl, articleUrl);
+  const articleTitle = primaryH1 ? cleanTextWhitespace(primaryH1.textContent || "") || null : null;
+  const isNodeInExcludedOrProse = (el: Element): boolean => {
+    if (isExcludedAuthorElement(el) || hasExcludedAuthorAncestor(el)) return true;
+    let cur: Element | null = el.parentElement;
+    while (cur) {
+      if (looksLikeRelatedOrCardContainer(cur)) return true;
+      if (cur.tagName.toLowerCase() === "p" && isProseBodyParagraph(cur, effectiveUrl, articleUrl, articleTitle)) {
+        return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+
+  for (const explicitEl of Array.from(doc.querySelectorAll('[itemprop="author"], [rel~="author"], .author, .byline'))) {
+    if (isNodeInExcludedOrProse(explicitEl)) continue;
+    const text = normalizeAuthorMatchText(explicitEl.textContent || "");
+    if (text && text.includes(targetNorm)) return false;
+  }
+
+  // Otherwise check whether at least one matching a[href*="/author/"] sits cleanly outside excluded/prose/related regions
+  // and passes our strict near-<h1> or pre-prose author link validation.
+  const validNearH1Names = new Set(
+    extractNearH1AuthorLinks(doc, effectiveUrl).map((c) => normalizeAuthorMatchText(c.name))
+  );
+  if (validNearH1Names.has(targetNorm)) return false;
+
+  for (const anchor of matchingAuthorLinks) {
+    if (isNodeInExcludedOrProse(anchor)) continue;
+    const candidate = extractNearH1AuthorCandidateFromAnchor(anchor, effectiveUrl, articleUrl, articleTitle);
+    if (!candidate) continue;
+    // Reject if the link only appears AFTER a prose body paragraph (e.g. bottom related/unclassed footer box)
+    const articleRoot = anchor.closest("article, main, [role='main']") || doc.body;
+    if (articleRoot) {
+      let sawProseBefore = false;
+      for (const p of Array.from(articleRoot.querySelectorAll("p"))) {
+        if (!isProseBodyParagraph(p, effectiveUrl, articleUrl, articleTitle)) continue;
+        // Compare document order via compareDocumentPosition when available
+        if (typeof p.compareDocumentPosition === "function") {
+          const pos = p.compareDocumentPosition(anchor);
+          if ((pos & 4) !== 0) {
+            sawProseBefore = true;
+            break;
+          }
+        }
+      }
+      if (sawProseBefore) continue;
+    }
+    return false;
+  }
+
+  return true;
+}
+
+function filterNearH1AuthorCandidates(
+  candidates: ReadonlyArray<NearH1AuthorCandidate>,
+  effectiveUrl: string,
+  context?: PublicationAuthorContext
+): NearH1AuthorCandidate[] {
+  const deduped: NearH1AuthorCandidate[] = [];
+  const seen = new Set<string>();
+  for (const candidate of candidates) {
+    const key = normalizeAuthorMatchText(candidate.name);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    deduped.push(candidate);
+  }
+  if (deduped.length === 0) return [];
+
+  const nonBare = deduped.filter(
+    (candidate) => !isBareSiteOrDomainAuthorName(candidate.name, effectiveUrl, context)
+  );
+  if (nonBare.length === 0) return [];
+
+  if (nonBare.length > 1) {
+    const individuals = nonBare.filter(
+      (candidate) => !isPublicationDeskOrBoilerplateAuthor(candidate.name, effectiveUrl, context)
+    );
+    if (individuals.length > 0) {
+      return individuals.slice(0, 8);
+    }
+  }
+
+  return nonBare.slice(0, 8);
+}
+
+/**
+ * Signal-driven near-`<h1>` author profile link fallback (ZERO site/domain whitelists).
+ * Scans ONLY the compact article header/intro region tightly anchored to the primary article `<h1>`
+ * before body prose `<p>` paragraphs, strictly excluding `<nav>`, site banner `<header>`,
+ * `<footer>`, `<aside>`, comments, and related-articles widgets.
+ */
+export function extractNearH1AuthorLinks(
+  doc: Document,
+  effectiveUrl: string,
+  options?: PublicationAuthorContext
+): NearH1AuthorCandidate[] {
+  let articleUrl: URL;
+  try {
+    articleUrl = new URL(effectiveUrl);
+  } catch {
+    return [];
+  }
+
+  const primaryH1 = findPrimaryArticleH1(doc, effectiveUrl, articleUrl);
+  if (!primaryH1) return [];
+  const articleTitle = cleanTextWhitespace(primaryH1.textContent || "") || null;
+  const collected: NearH1AuthorCandidate[] = [];
+
+  const hasDistinctIndividual = (list: ReadonlyArray<NearH1AuthorCandidate>): boolean =>
+    list.some((c) => !isPublicationDeskOrBoilerplateAuthor(c.name, effectiveUrl, options));
+
+  const isDocumentContainer = (el: Element): boolean => {
+    const tag = el.tagName.toLowerCase();
+    const role = (el.getAttribute("role") || "").toLowerCase();
+    return tag === "body" || tag === "html" || tag === "main" || tag === "article" || role === "main";
+  };
+
+  // 1. Scan primaryH1's immediate compact header/intro container (when it has no prose <p>)
+  const immediateParent = primaryH1.parentElement;
+  if (
+    immediateParent &&
+    !isDocumentContainer(immediateParent) &&
+    !isExcludedAuthorElement(immediateParent) &&
+    !hasExcludedAuthorAncestor(immediateParent) &&
+    !looksLikeRelatedOrCardContainer(immediateParent) &&
+    !containsProseBodyParagraph(immediateParent, effectiveUrl, articleUrl, articleTitle)
+  ) {
+    const extraChars =
+      cleanTextWhitespace(immediateParent.textContent || "").length - (articleTitle?.length || 0);
+    if (extraChars <= 800) {
+      const parentRaw = scanElementForAuthorCandidates(
+        immediateParent,
+        effectiveUrl,
+        articleUrl,
+        articleTitle,
+        primaryH1
+      );
+      if (parentRaw.length > 0) {
+        collected.push(...parentRaw);
+        const filtered = filterNearH1AuthorCandidates(collected, effectiveUrl, options);
+        if (filtered.length > 0 && hasDistinctIndividual(filtered)) {
+          return filtered;
+        }
+      }
+    }
+  }
+
+  // 2. Walk immediate following siblings of primaryH1 (and up to 2 compact heading-only wrapper ancestors)
+  //    strictly before the first prose <p> body paragraph.
+  const anchorsToWalk: Element[] = [primaryH1];
+  let climb: Element | null = immediateParent;
+  for (let depth = 0; depth < 2 && climb; depth += 1) {
+    if (
+      isDocumentContainer(climb) ||
+      isExcludedAuthorElement(climb) ||
+      hasExcludedAuthorAncestor(climb) ||
+      looksLikeRelatedOrCardContainer(climb) ||
+      containsProseBodyParagraph(climb, effectiveUrl, articleUrl, articleTitle)
+    ) {
+      break;
+    }
+    const extraChars = cleanTextWhitespace(climb.textContent || "").length - (articleTitle?.length || 0);
+    if (extraChars > 600) break;
+    anchorsToWalk.push(climb);
+    climb = climb.parentElement;
+  }
+
+  const collectFromSibling = (sib: Element): "continue" | "break" => {
+    const tag = sib.tagName.toLowerCase();
+    if (tag === "footer" || looksLikeRelatedOrCardContainer(sib)) {
+      return "break";
+    }
+    if (isExcludedAuthorElement(sib)) {
+      const attrs = getElementRegionTokens(sib);
+      if (attrs && NEAR_H1_TERMINATING_REGION_RE.test(attrs)) {
+        return "break";
+      }
+      return "continue";
+    }
+    if (tag === "p") {
+      const bylineCands = extractCompactBylineParagraphCandidates(sib, effectiveUrl, articleUrl, articleTitle);
+      if (bylineCands.length > 0) {
+        collected.push(...bylineCands);
+        return "continue";
+      }
+      if (!isProseBodyParagraph(sib, effectiveUrl, articleUrl, articleTitle)) {
+        return "continue";
+      }
+      return "break";
+    }
+    if (containsProseBodyParagraph(sib, effectiveUrl, articleUrl, articleTitle)) {
+      // Inspect only leading non-prose header children BEFORE the first prose <p> inside this container
+      const leadingChildren = Array.from(sib.children).slice(0, 3);
+      for (const child of leadingChildren) {
+        const childTag = child.tagName.toLowerCase();
+        if (childTag === "footer" || looksLikeRelatedOrCardContainer(child)) break;
+        if (isExcludedAuthorElement(child)) {
+          const attrs = getElementRegionTokens(child);
+          if (attrs && NEAR_H1_TERMINATING_REGION_RE.test(attrs)) break;
+          continue;
+        }
+        if (childTag === "p") {
+          const bylineCands = extractCompactBylineParagraphCandidates(
+            child,
+            effectiveUrl,
+            articleUrl,
+            articleTitle
+          );
+          if (bylineCands.length > 0) {
+            collected.push(...bylineCands);
+            continue;
+          }
+          if (!isProseBodyParagraph(child, effectiveUrl, articleUrl, articleTitle)) continue;
+          break;
+        }
+        if (containsProseBodyParagraph(child, effectiveUrl, articleUrl, articleTitle)) break;
+        if (cleanTextWhitespace(child.textContent || "").length <= 800) {
+          collected.push(
+            ...scanElementForAuthorCandidates(child, effectiveUrl, articleUrl, articleTitle)
+          );
+        }
+      }
+      return "break";
+    }
+    if (cleanTextWhitespace(sib.textContent || "").length <= 800) {
+      collected.push(...scanElementForAuthorCandidates(sib, effectiveUrl, articleUrl, articleTitle));
+    }
+    return "continue";
+  };
+
+  for (const anchorEl of anchorsToWalk) {
+    let sib = anchorEl.nextElementSibling;
+    let steps = 0;
+    while (sib && steps < 6) {
+      steps += 1;
+      if (collectFromSibling(sib) === "break") break;
+      sib = sib.nextElementSibling;
+    }
+    const filtered = filterNearH1AuthorCandidates(collected, effectiveUrl, options);
+    if (filtered.length > 0 && hasDistinctIndividual(filtered)) {
+      return filtered;
+    }
+  }
+
+  const afterFollowing = filterNearH1AuthorCandidates(collected, effectiveUrl, options);
+  if (afterFollowing.length > 0) {
+    return afterFollowing;
+  }
+
+  // 3. Fallback: immediate preceding compact metadata sibling inside <article>/<main>
+  if (primaryH1.closest("article, main, [role='main']")) {
+    const outerAnchor = anchorsToWalk[anchorsToWalk.length - 1];
+    const prev = outerAnchor.previousElementSibling;
+    if (
+      prev &&
+      prev.tagName.toLowerCase() !== "header" &&
+      !isExcludedAuthorElement(prev) &&
+      !looksLikeRelatedOrCardContainer(prev) &&
+      !containsProseBodyParagraph(prev, effectiveUrl, articleUrl, articleTitle) &&
+      cleanTextWhitespace(prev.textContent || "").length <= 240 &&
+      prev.querySelectorAll("a[href]").length <= 6
+    ) {
+      const prevRaw = scanElementForAuthorCandidates(prev, effectiveUrl, articleUrl, articleTitle);
+      const filtered = filterNearH1AuthorCandidates(prevRaw, effectiveUrl, options);
+      if (filtered.length > 0) {
+        return filtered;
+      }
+    }
+  }
+
+  return [];
 }
 
 function parsePositiveInt(raw: string | null | undefined): number | null {
@@ -456,6 +1571,26 @@ export function extractOriginMetadataFromHtml(rawHtml: string, effectiveUrl: str
 
   const siteName = getMetaContent(doc, ["og:site_name", "application-name"]);
   const defuddleSite = cleanTextWhitespace(defuddleMeta?.site || "");
+  const authorContext: PublicationAuthorContext = {
+    siteName: siteName || null,
+    publisherName: jsonLd.publisherName,
+  };
+  if (
+    !botChallenge &&
+    (authors.length === 0 || areAllPublicationBoilerplateAuthors(authors, effectiveUrl, authorContext))
+  ) {
+    const nearH1Candidates = extractNearH1AuthorLinks(fullDocument, effectiveUrl, authorContext);
+    if (
+      nearH1Candidates.length > 0 &&
+      (authors.length === 0 ||
+        nearH1Candidates.some(
+          (candidate) => !isPublicationDeskOrBoilerplateAuthor(candidate.name, effectiveUrl, authorContext)
+        ))
+    ) {
+      authors = nearH1Candidates.map((candidate) => candidate.name);
+      evidence.add("dom:near_h1_author");
+    }
+  }
   const authorNamesLower = new Set(authors.map((author) => author.toLowerCase()));
   const publisher =
     jsonLd.publisherName ||
@@ -875,6 +2010,10 @@ const NOISE_CONTAINER_SELECTOR = [
   "[role='contentinfo']",
   "[role='complementary']",
   "[aria-hidden='true']",
+  "#comments",
+  ".comments",
+  "#disqus_thread",
+  "#respond",
   "#js_tags",
   "#js_profile_qrcode",
   ".qr_code_pc",
@@ -2505,12 +3644,13 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     }
 
     if (!articleHtml) {
-      normalizeLazyImagesAndStripNoise(origDoc, effectiveUrl);
+      const { document: fallbackDoc } = parseHTML(rawHtml);
+      normalizeLazyImagesAndStripNoise(fallbackDoc, effectiveUrl);
       const fallbackRoot =
-        origDoc.querySelector("article") ||
-        origDoc.querySelector("main") ||
-        origDoc.querySelector('[role="main"]') ||
-        origDoc.body;
+        fallbackDoc.querySelector("article") ||
+        fallbackDoc.querySelector("main") ||
+        fallbackDoc.querySelector('[role="main"]') ||
+        fallbackDoc.body;
       articleHtml = fallbackRoot ? fallbackRoot.innerHTML : "";
       usedProvider = "dom_readability";
     }
@@ -2530,7 +3670,12 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   const siteName = getMetaContent(origDoc, ["og:site_name", "application-name"]);
   const resolvedSiteName = siteName || jsonLd.publisherName || null;
   const resolvedThemeColor = extractChromaticThemeColor(origDoc);
+  const authorContext: PublicationAuthorContext = {
+    siteName: siteName || null,
+    publisherName: jsonLd.publisherName || null,
+  };
   let authors: string[] = [];
+  let authorProfileUrl: string | null = jsonLd.authorProfileUrl;
 
   if (jsonLd.authorNames.length > 0) {
     authors = jsonLd.authorNames;
@@ -2542,19 +3687,41 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     authors = rawMetaAuthor
       .split(",")
       .map((s) => cleanTextWhitespace(s))
-      .filter(Boolean);
+      .filter((s) => Boolean(s) && !/^https?:\/\//i.test(s));
   } else if (readabilityByline) {
-    authors = readabilityByline
-      .replace(/^by\s+/i, "")
-      .split(",")
-      .map((s) => cleanTextWhitespace(s))
-      .filter(Boolean);
-  } else if (siteName) {
-    authors = [siteName];
-  } else if (jsonLd.publisherName) {
-    authors = [jsonLd.publisherName];
-  } else if (cleanHost) {
-    authors = [cleanHost];
+    const parsedByline = splitOriginAuthors(readabilityByline).filter(
+      (name) => !isDefuddleBylineBackedOnlyByExcludedOrProseLink(name, origDoc, effectiveUrl)
+    );
+    authors = deprioritizePublicationDeskAuthors(parsedByline, effectiveUrl, authorContext);
+  }
+
+  if (
+    !isWeChat &&
+    (authors.length === 0 || areAllPublicationBoilerplateAuthors(authors, effectiveUrl, authorContext))
+  ) {
+    const nearH1Candidates = extractNearH1AuthorLinks(origDoc, effectiveUrl, authorContext);
+    if (
+      nearH1Candidates.length > 0 &&
+      (authors.length === 0 ||
+        nearH1Candidates.some(
+          (candidate) => !isPublicationDeskOrBoilerplateAuthor(candidate.name, effectiveUrl, authorContext)
+        ))
+    ) {
+      authors = nearH1Candidates.map((candidate) => candidate.name);
+      if (!authorProfileUrl) {
+        authorProfileUrl = nearH1Candidates[0].profileUrl;
+      }
+    }
+  }
+
+  if (authors.length === 0) {
+    if (siteName) {
+      authors = [siteName];
+    } else if (jsonLd.publisherName) {
+      authors = [jsonLd.publisherName];
+    } else if (cleanHost) {
+      authors = [cleanHost];
+    }
   }
 
   if (isWeChat && wechatMeta.nickname) {
@@ -2790,7 +3957,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
     site_name: resolvedSiteName,
     theme_color: resolvedThemeColor,
     author_avatar_url: authorAvatarUrl,
-    author_profile_url: jsonLd.authorProfileUrl,
+    author_profile_url: authorProfileUrl,
     summary:
       accessAssessment.accessState === "fetch_failed"
         ? metaDescription || resolvedTitle
