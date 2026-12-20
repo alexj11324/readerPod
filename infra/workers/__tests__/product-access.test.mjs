@@ -151,3 +151,196 @@ test("an existing owner can hear a cold official voice preview through authorize
   assert.equal(forwarded.length,1);
   assert.equal(forwarded[0].voice_id,"en-US-AriaNeural");
 });
+
+test("POST /v1/feeds/directory/refresh authorizes X-Worker-Secret (200) and fails closed (401) for unauth, wrong secret, and user JWT", async t => {
+  const secret = "synthetic-only-worker-key";
+  const r2Store = new Map();
+  const bucket = {
+    async get(key) {
+      if (!r2Store.has(key)) return null;
+      const val = r2Store.get(key);
+      return { key, uploaded: new Date(), async text() { return val; }, async json() { return JSON.parse(val); } };
+    },
+    async head(key) {
+      return r2Store.has(key) ? { key, uploaded: new Date() } : null;
+    },
+    async put(key, val) {
+      r2Store.set(key, typeof val === "string" ? val : String(val));
+      return { key };
+    },
+    async delete(key) { r2Store.delete(key); },
+    async list() { return { objects: [], truncated: false }; },
+  };
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("hn.algolia.com")) {
+      return Response.json({ hits: [{ title: "Live Engineering Essay", url: "https://example.org/essay", points: 250, num_comments: 42 }] });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  setClerkJwtVerifierForTests(async token => token === owner ? { ok: true, sub: owner } : { ok: false, reason: "invalid" });
+  setContainerFetchForTests(async request => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === proof) return existingOwnerReceipt(request, "Bearer " + owner);
+    return Response.json({ items: [] });
+  });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  });
+
+  const env = {
+    WORKER_SHARED_SECRET: secret,
+    CONTENT_BUCKET: bucket,
+  };
+  const sendRefresh = (headers = {}, body = JSON.stringify({ mode: "fast_bootstrap", probe_batch_size: 0 })) =>
+    worker.fetch(
+      new Request("https://readerpod.invalid/v1/feeds/directory/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...headers },
+        body,
+      }),
+      env,
+      { waitUntil() {} }
+    );
+
+  // 1. Unauthenticated fails closed with 401
+  const unauth = await sendRefresh();
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(unauth.headers.get("Vary"), "Authorization");
+
+  // 2. Wrong X-Worker-Secret fails closed with 401
+  const wrongSecret = await sendRefresh({ "X-Worker-Secret": "wrong-secret" });
+  assert.equal(wrongSecret.status, 401);
+
+  // 3. Regular user Bearer JWT (without valid X-Worker-Secret) fails closed with 401
+  const userJwt = await sendRefresh({ Authorization: "Bearer " + owner });
+  assert.equal(userJwt.status, 401);
+
+  // 4. Valid X-Worker-Secret bypasses user session gate and reaches handleFeedDirectoryRefreshPost -> 200
+  const validOperator = await sendRefresh({ "X-Worker-Secret": secret });
+  assert.equal(validOperator.status, 200);
+  const payload = await validOperator.json();
+  assert.equal(payload.ok, true);
+  assert.equal(payload.mode, "fast_bootstrap");
+  assert.equal(validOperator.headers.get("Cache-Control"), "private, no-store");
+  assert.equal(validOperator.headers.get("Vary"), "Authorization");
+});
+
+test("GET /v1/feeds/directory preserves private max-age=300 SWR=3600 cache headers and interactive GET container calls enforce bounded timeout", async t => {
+  const authorization = "Bearer " + owner;
+  const freshDirectorySnapshot = {
+    schema_version: 2,
+    generated_at: new Date().toISOString(),
+    sync_mode: "full",
+    item_count: 1,
+    writer_count: 0,
+    items: [
+      {
+        id: "live-eng-1",
+        title: "Systems Engineering Blog",
+        subtitle: "Deep systems essays",
+        feed_url: "https://systems.example.org/feed.xml",
+        fallback_feed_url: null,
+        site_url: "https://systems.example.org",
+        site_domain: "systems.example.org",
+        language: "en",
+        categories: ["popular", "engineering"],
+        source_kind: "feed",
+        transport: "direct_rss",
+        featured_rank: 1,
+        rank: 1,
+        authority_score: 95.0,
+        subscriber_count: 10,
+        origin_source: "hn_algolia",
+        source_badge: "HN Top",
+        provenance_sources: ["hn_algolia"],
+        recent_posts_7d: 3,
+        last_published_at: new Date().toISOString(),
+        verified_at: new Date().toISOString(),
+      },
+    ],
+    writers: [],
+    starter_packs_by_lang: {},
+  };
+  const r2Store = new Map([
+    ["feeds/directory-live/v2.json", JSON.stringify(freshDirectorySnapshot)],
+  ]);
+  const bucket = {
+    async get(key) {
+      if (!r2Store.has(key)) return null;
+      const val = r2Store.get(key);
+      return { key, uploaded: new Date(), async text() { return val; }, async json() { return JSON.parse(val); } };
+    },
+    async head(key) { return r2Store.has(key) ? { key, uploaded: new Date() } : null; },
+    async put(key, val) { r2Store.set(key, typeof val === "string" ? val : String(val)); return { key }; },
+    async delete(key) { r2Store.delete(key); },
+    async list() { return { objects: [], truncated: false }; },
+  };
+  let seenInteractiveGetSignal = null;
+  let simulateTimeout = false;
+  setClerkJwtVerifierForTests(async token => ({ ok: token === owner, sub: owner }));
+  setContainerFetchForTests(async request => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === proof) return existingOwnerReceipt(request, authorization);
+    if (pathname === "/v1/library/items") {
+      seenInteractiveGetSignal = request.signal;
+      if (simulateTimeout) {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }
+      return Response.json({ items: [] });
+    }
+    return Response.json({ ok: true });
+  });
+  t.after(() => {
+    setClerkJwtVerifierForTests(null);
+    setContainerFetchForTests(null);
+  });
+
+  // 1. Authenticated GET /v1/feeds/directory preserves private max-age=300 + stale-while-revalidate=3600 + Vary: Authorization
+  const dirResp = await worker.fetch(
+    new Request("https://readerpod.invalid/v1/feeds/directory?langs=en", {
+      headers: { Authorization: authorization },
+    }),
+    { CONTENT_BUCKET: bucket },
+    { waitUntil() {} }
+  );
+  assert.equal(dirResp.status, 200);
+  assert.equal(dirResp.headers.get("Cache-Control"), "private, max-age=300, stale-while-revalidate=3600");
+  assert.equal(dirResp.headers.get("Vary"), "Authorization");
+
+  // Unauthenticated GET /v1/feeds/directory still fails closed with 401 + private, no-store
+  const unauthDir = await worker.fetch(
+    new Request("https://readerpod.invalid/v1/feeds/directory?langs=en"),
+    { CONTENT_BUCKET: bucket },
+    { waitUntil() {} }
+  );
+  assert.equal(unauthDir.status, 401);
+  assert.equal(unauthDir.headers.get("Cache-Control"), "private, no-store");
+
+  // 2. Interactive GET /v1/library/items receives bounded AbortSignal and maps TimeoutError cleanly to 504
+  const okItems = await worker.fetch(
+    new Request("https://readerpod.invalid/v1/library/items", {
+      headers: { Authorization: authorization },
+    }),
+    {},
+    { waitUntil() {} }
+  );
+  assert.equal(okItems.status, 200);
+  assert.ok(seenInteractiveGetSignal instanceof AbortSignal, "Interactive GET container fetch must carry a timeout AbortSignal");
+
+  simulateTimeout = true;
+  const timedOutItems = await worker.fetch(
+    new Request("https://readerpod.invalid/v1/library/items", {
+      headers: { Authorization: authorization },
+    }),
+    {},
+    { waitUntil() {} }
+  );
+  assert.equal(timedOutItems.status, 504);
+  assert.equal(timedOutItems.headers.get("Cache-Control"), "private, no-store");
+  assert.equal((await timedOutItems.json()).error_code, "upstream_timeout");
+});
