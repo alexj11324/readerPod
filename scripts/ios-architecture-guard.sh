@@ -144,7 +144,7 @@ while IFS= read -r hit; do
   msg="${rest#*|}"
   report_violation "$rule" "$file" "$line" "$msg"
 done < <(python3 - "$ROOT_DIR" "$APP_DIR" "$EXT_DIR" <<'PYEOF'
-import glob, os, plistlib, re, sys
+import glob, json, os, plistlib, re, sys
 
 root_dir, app_dir, ext_dir = sys.argv[1], sys.argv[2], sys.argv[3]
 swift_files = sorted(
@@ -964,12 +964,10 @@ domain_guard_roots = [
     os.path.join(root_dir, "ios", "Packages", "ReaderPodCore", "Sources"),
 ]
 sanctioned_editorial_domain_files = {
-    # Sanctioned registries (bundled .xcassets icons, offline paywall compliance fallback, editorial seed catalogs)
+    # Sanctioned registries (bundled .xcassets icons, offline paywall compliance fallback, library seed catalog)
     "SourceFaviconView.swift",
     "LiveWebArticleExtractor.swift",
-    "AuthorDirectory.swift",
     "LibrarySeedCatalog.swift",
-    "SubscriptionsView.swift",
     "ProfileGmailConnectionView.swift",
 }
 banned_domain_list_symbols = re.compile(
@@ -2026,6 +2024,90 @@ for path in all_prod_swift_files:
                     idx,
                     "Do not call `.glassEffect(.regular.interactive(), ...)` directly outside LiquidGlassModifiers.swift; use `.buttonStyle(.readerPodGlassCircle)` / `.buttonStyle(.readerPodGlassCapsule)` or non-interactive glass chrome."
                 )
+# Rule 72: Permanent D9 Zero-Hardcoding Feed / Writer Directory Guard
+# Forbids reintroducing static publication/writer catalogs (`feed-directory-v1.json`, `DiscoverWritersCatalog`,
+# `bundledFallbackDirectory`, `bundledFallbackStarterPacks`, `FeedDirectoryBundleDTO`, `AuthorDirectory.curatedSeeds`,
+# or static hardcoded publication arrays in `ios/Apps/` or `feed-directory-config.json`).
+for banned_json in sorted(glob.glob(f"{os.path.join(root_dir, 'ios')}/**/feed-directory-v1.json", recursive=True)):
+    emit(
+        "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+        banned_json,
+        1,
+        "Legacy hardcoded static publication directory `feed-directory-v1.json` is permanently banned (AGENTS.md D9); consume live `/v1/feeds/directory` + Application Support last-refresh disk cache."
+    )
+
+ios_config_json = os.path.join(app_dir, "Resources", "feed-directory-config.json")
+if os.path.exists(ios_config_json):
+    try:
+        cfg_raw = open(ios_config_json, encoding="utf-8").read()
+        cfg_doc = json.loads(cfg_raw)
+        for forbidden_key in ("items", "writers", "starter_packs", "item_ids"):
+            if forbidden_key in cfg_doc:
+                emit(
+                    "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+                    ios_config_json,
+                    1,
+                    f"feed-directory-config.json must be pure structural (route_builders only); forbidden key '{forbidden_key}' detected (AGENTS.md D9)."
+                )
+        if '"feed_url"' in cfg_raw or '"item_ids"' in cfg_raw or '"sparkles"' in cfg_raw:
+            emit(
+                "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+                ios_config_json,
+                1,
+                "feed-directory-config.json must contain ZERO hardcoded feed_url, item_ids, or sparkles references (AGENTS.md D9)."
+            )
+    except Exception as exc:
+        emit(
+            "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+            ios_config_json,
+            1,
+            f"feed-directory-config.json failed JSON validation: {exc}"
+        )
+
+r72_banned_app_symbols_re = re.compile(
+    r"\b(?:DiscoverWritersCatalog|bundledFallbackDirectory|bundledFallbackStarterPacks|FeedDirectoryBundleDTO|curatedSeedProfile)\b"
+)
+r72_curated_seeds_decl_re = re.compile(r"\b(?:let|var)\s+curatedSeeds\b")
+r72_static_item_ctor_re = re.compile(r"\bFeedDirectoryItemDTO\s*\(")
+for path in app_swift_files + ext_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    static_item_hits = []
+    for idx, (raw, code) in enumerate(zip(raw_lines, code_lines), 1):
+        stripped = raw.strip()
+        if stripped.startswith("//"):
+            continue
+        m_sym = r72_banned_app_symbols_re.search(code)
+        if m_sym:
+            emit(
+                "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+                path,
+                idx,
+                f"Banned hardcoded static directory/catalog symbol `{m_sym.group(0)}`; feed & writer discovery must be 100% live Edge-backed with honest offline disk cache (AGENTS.md D9)."
+            )
+        if r72_curated_seeds_decl_re.search(code):
+            emit(
+                "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+                path,
+                idx,
+                "Hardcoded `curatedSeeds` author table is forbidden in iOS app targets; populate AuthorRegistryCacheStore strictly from live backend responses (AGENTS.md D9)."
+            )
+        if "feed-directory-v1" in raw:
+            emit(
+                "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+                path,
+                idx,
+                "References to removed `feed-directory-v1` static catalog are forbidden (AGENTS.md D9)."
+            )
+        if r72_static_item_ctor_re.search(code):
+            static_item_hits.append(idx)
+    if len(static_item_hits) >= 3:
+        emit(
+            "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+            path,
+            static_item_hits[0],
+            f"Detected {len(static_item_hits)} hardcoded FeedDirectoryItemDTO literals in production app file; static publication catalogs are forbidden (AGENTS.md D9)."
+        )
 PYEOF
 )
 
@@ -2057,7 +2139,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '\.confirmationDialog\(' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (71 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (72 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1

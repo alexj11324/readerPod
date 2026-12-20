@@ -14,262 +14,6 @@ public enum AuthorDirectory {
         AuthorIdentityMatcher.isSharedHostingDomain(rawDomain)
     }
 
-    private nonisolated static let curatedSeeds: [String: AuthorEntityProfile] = {
-        let profiles: [AuthorEntityProfile] = [
-            AuthorEntityProfile(
-                domain: "paulgraham.com",
-                displayName: "Paul Graham",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/paulg",
-                feedURL: "https://feeds.feedburner.com/PaulGrahamEssays"
-            ),
-            AuthorEntityProfile(
-                domain: "andymatuschak.org",
-                displayName: "Andy Matuschak",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/andy_matuschak",
-                feedURL: "https://andymatuschak.org/feed.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "notes.andymatuschak.org",
-                displayName: "Andy Matuschak",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/andy_matuschak",
-                feedURL: "https://andymatuschak.org/feed.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "stratechery.com",
-                displayName: "Ben Thompson",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/benthompson",
-                feedURL: "https://stratechery.com/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "simonwillison.net",
-                displayName: "Simon Willison",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/simonw",
-                feedURL: "https://simonwillison.net/atom/everything/"
-            ),
-            AuthorEntityProfile(
-                domain: "daringfireball.net",
-                displayName: "John Gruber",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/gruber",
-                feedURL: "https://daringfireball.net/feeds/main"
-            ),
-            AuthorEntityProfile(
-                domain: "overreacted.io",
-                displayName: "Dan Abramov",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/dan_abramov",
-                feedURL: "https://overreacted.io/rss.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "danluu.com",
-                displayName: "Dan Luu",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/danluu",
-                feedURL: "https://danluu.com/atom.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "gwern.net",
-                displayName: "Gwern Branwen",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/gwern",
-                feedURL: "https://gwern.substack.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "patrickcollison.com",
-                displayName: "Patrick Collison",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/patrickc",
-                feedURL: nil
-            ),
-            AuthorEntityProfile(
-                domain: "kalzumeus.com",
-                displayName: "Patrick McKenzie",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/patio11",
-                feedURL: "https://www.kalzumeus.com/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "astralcodexten.com",
-                displayName: "Scott Alexander",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/slatestarcodex",
-                feedURL: "https://www.astralcodexten.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "slatestarcodex.com",
-                displayName: "Scott Alexander",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/slatestarcodex",
-                feedURL: "https://slatestarcodex.com/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "rootsofprogress.org",
-                displayName: "The Roots of Progress",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://rootsofprogress.org/feed.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "afterbabel.com",
-                displayName: "After Babel",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.afterbabel.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "lesswrong.com",
-                displayName: "LessWrong",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.lesswrong.com/feed.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "wired.com",
-                displayName: "WIRED",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.wired.com/feed/rss"
-            ),
-            AuthorEntityProfile(
-                domain: "waitbutwhy.com",
-                displayName: "Tim Urban",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/waitbutwhy",
-                feedURL: "https://waitbutwhy.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "aeon.co",
-                displayName: "Aeon",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://aeon.co/feed.rss"
-            ),
-            AuthorEntityProfile(
-                domain: "theatlantic.com",
-                displayName: "The Atlantic",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.theatlantic.com/feed/all/"
-            ),
-            AuthorEntityProfile(
-                domain: "theguardian.com",
-                displayName: "The Guardian",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.theguardian.com/news/series/the-long-read/rss"
-            ),
-            AuthorEntityProfile(
-                domain: "newyorker.com",
-                displayName: "The New Yorker",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.newyorker.com/feed/everything"
-            ),
-            AuthorEntityProfile(
-                domain: "marginalrevolution.com",
-                displayName: "Tyler Cowen",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/tylercowen",
-                feedURL: "https://marginalrevolution.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "paulkrugman.substack.com",
-                displayName: "Paul Krugman",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/paulkrugman",
-                feedURL: "https://paulkrugman.substack.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "quantamagazine.org",
-                displayName: "Quanta Magazine",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://www.quantamagazine.org/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "worksinprogress.co",
-                displayName: "Works in Progress",
-                isPersonalSite: false,
-                avatarURL: nil,
-                feedURL: "https://worksinprogress.co/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "craigmod.com",
-                displayName: "Craig Mod",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/craigmod",
-                feedURL: "https://craigmod.com/index.xml"
-            ),
-            AuthorEntityProfile(
-                domain: "platformer.news",
-                displayName: "Casey Newton",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/caseynewton",
-                feedURL: nil
-            ),
-            AuthorEntityProfile(
-                domain: "blog.pragmaticengineer.com",
-                displayName: "Gergely Orosz",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/GergelyOrosz",
-                feedURL: nil
-            ),
-            AuthorEntityProfile(
-                domain: "lennysnewsletter.com",
-                displayName: "Lenny Rachitsky",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/lennysan",
-                feedURL: nil
-            ),
-            AuthorEntityProfile(
-                domain: "oneusefulthing.org",
-                displayName: "Ethan Mollick",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/emollick",
-                feedURL: nil
-            ),
-            AuthorEntityProfile(
-                domain: "collabfund.com",
-                displayName: "Morgan Housel",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/morganhousel",
-                feedURL: "https://collabfund.com/blog/rss/"
-            ),
-            AuthorEntityProfile(
-                domain: "avc.com",
-                displayName: "Fred Wilson",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/fredwilson",
-                feedURL: "https://avc.com/feed/"
-            ),
-            AuthorEntityProfile(
-                domain: "eladgil.com",
-                displayName: "Elad Gil",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/eladgil",
-                feedURL: "https://blog.eladgil.com/feed"
-            ),
-            AuthorEntityProfile(
-                domain: "blog.eladgil.com",
-                displayName: "Elad Gil",
-                isPersonalSite: true,
-                avatarURL: "https://unavatar.io/x/eladgil",
-                feedURL: "https://blog.eladgil.com/feed"
-            )
-        ]
-        var dict: [String: AuthorEntityProfile] = [:]
-        dict.reserveCapacity(profiles.count)
-        for profile in profiles {
-            dict[profile.domain] = profile
-        }
-        return dict
-    }()
-
     private nonisolated static let cacheDirectoryURL: URL = {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -277,11 +21,11 @@ public enum AuthorDirectory {
     }()
 
     /// Schema-v3 (`author_directory_v3.json`) isolated store backed by `ReaderPodCore`.
-    /// Migrates valid entries from `author_directory_v2.json` on first load while explicitly
-    /// purging any poisoned bare-domain entry where `isPersonalSite == false`.
+    /// Populated strictly from live backend `AuthorProfile`, `/v1/authors/batch`, and Discover
+    /// responses — zero hardcoded author seed tables (AGENTS.md D9).
     private nonisolated static let cacheStore = AuthorRegistryCacheStore(
         cacheDirectory: cacheDirectoryURL,
-        curatedSeeds: curatedSeeds,
+        curatedSeeds: [:],
         migrateLegacyDefaults: true
     )
 
@@ -289,25 +33,19 @@ public enum AuthorDirectory {
         maxBatchSize: AuthorBatchHydrationCoordinator.defaultMaxBatchSize
     )
 
-    // MARK: - Domain Normalization & Nonisolated Seed Lookup
+    // MARK: - Domain Normalization & Nonisolated Live Cache Lookup
 
     public nonisolated static func normalizedDomain(from raw: String) -> String {
         AuthorIdentityMatcher.normalizedDomain(from: raw)
     }
 
-    public nonisolated static func curatedSeedProfile(forDomain rawDomain: String) -> AuthorEntityProfile? {
-        let domain = normalizedDomain(from: rawDomain)
-        guard !domain.isEmpty, !isSharedHostingDomain(domain) else { return nil }
-        return curatedSeeds[domain]
-    }
-
-    public nonisolated static func curatedSeedProfile(forAuthorName name: String) -> AuthorEntityProfile? {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        let needle = trimmed.lowercased()
-        return curatedSeeds.values
-            .sorted(by: { $0.domain.count < $1.domain.count })
-            .first(where: { $0.displayName.lowercased() == needle })
+    /// Thread-safe nonisolated lookup against the live persisted Author Registry v3 cache.
+    public nonisolated static func cachedProfile(
+        forAuthorID authorID: String? = nil,
+        authorName: String? = nil,
+        domain rawDomain: String? = nil
+    ) -> AuthorEntityProfile? {
+        cacheStore.profile(forAuthorID: authorID, authorName: authorName, domain: rawDomain)
     }
 
     // MARK: - Strict MainActor Directory Lookups & Persistence
@@ -789,7 +527,6 @@ public enum AuthorDirectory {
             && !isXAuthor
             && !isWriterDistinctFromDomain
             && !isSharedHostingDomain(effectiveDomain)
-            && (curatedSeeds[effectiveDomain]?.isPersonalSite ?? true)
 
         if allowBareDomainWrite {
             recordDiscovered(

@@ -2650,7 +2650,6 @@ public enum LiveWebArticleExtractor {
 
         let jsonLD = extractJSONLDMetadata(in: html, baseURL: baseURL)
         let discoveredFeedURL = extractAlternateFeedURL(in: html, baseURL: baseURL)
-        let curatedSeed = AuthorDirectory.curatedSeedProfile(forDomain: cleanHost)
 
         let rawAuthor = extractMetaContent(in: html, keys: ["author", "article:author", "parsely-author", "dc.creator"])
         let siteName = extractMetaContent(in: html, keys: ["og:site_name", "application-name"])
@@ -2671,8 +2670,6 @@ public enum LiveWebArticleExtractor {
                 .map { normalizeWhitespace(String($0)) }
                 .filter { !$0.isEmpty }
             authors = parts
-        } else if let seedName = curatedSeed?.displayName, !seedName.isEmpty {
-            authors = [seedName]
         } else if let siteName, !siteName.isEmpty {
             authors = [siteName]
         } else if let publisherName = jsonLD.publisherName, !publisherName.isEmpty {
@@ -2731,9 +2728,7 @@ public enum LiveWebArticleExtractor {
             return nil
         }()
 
-        let authorAvatarURL: URL? = wechatHeadImgURL
-            ?? jsonLD.authorAvatarURL
-            ?? curatedSeed?.avatarURL.flatMap { resolveHTTPURL($0, relativeTo: baseURL) }
+        let authorAvatarURL: URL? = wechatHeadImgURL ?? jsonLD.authorAvatarURL
 
         let heroImageURL: URL? = {
             guard let rawImage = extractMetaContent(in: html, keys: ["og:image", "og:image:secure_url", "twitter:image"]),

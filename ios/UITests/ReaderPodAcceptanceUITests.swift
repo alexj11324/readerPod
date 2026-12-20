@@ -395,6 +395,9 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
     @MainActor
     func testAddSources_MultiLanguage_And_Trending() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "add_sources"]
         app.launch()
 
@@ -408,7 +411,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let firstDirectoryFollow = app.buttons.matching(
             NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
         ).firstMatch
-        XCTAssertTrue(firstDirectoryFollow.waitForExistence(timeout: 6), "Curated Popular feeds must appear directly below category chips")
+        XCTAssertTrue(firstDirectoryFollow.waitForExistence(timeout: 6), "Live dynamic Popular feeds must appear directly below category chips")
         XCTAssertFalse(app.staticTexts["Trending Feeds"].exists, "Legacy 'Trending Feeds' header must not appear")
         XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
@@ -429,7 +432,29 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     }
 
     @MainActor
+    func testAddSources_OfflineColdStart_ShowsHonestUnavailableState() throws {
+        app.launchEnvironment["READERPOD_TEST_DIRECTORY_OFFLINE"] = "1"
+        app.launchEnvironment["READERPOD_TEST_DIRECTORY_CACHE_ISOLATION"] = UUID().uuidString
+        app.launchArguments = ["--acceptance-screen", "add_sources"]
+        app.launch()
+
+        let retryButton = app.buttons["addSources.offline.retryButton"].firstMatch
+        XCTAssertTrue(retryButton.waitForExistence(timeout: 6), "Cold-start offline Add Sources must show an honest ContentUnavailableView with Try Again")
+        let firstDirectoryFollow = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
+        ).firstMatch
+        XCTAssertFalse(firstDirectoryFollow.exists, "Cold-start offline must NEVER fabricate or load hardcoded static feeds")
+        snap("add_sources_offline_cold_start")
+        try app.performAccessibilityAudit(for: .textClipped) { issue in
+            issue.element?.elementType == .searchField
+        }
+    }
+
+    @MainActor
     func testFeedsEmptyState_ShowsTrending() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
         app.launchArguments = ["--acceptance-screen", "feeds_empty"]
         app.launch()
 
@@ -446,6 +471,10 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         )
         let seeAll = app.buttons["feeds.empty.trending.see_all"].firstMatch
         XCTAssertTrue(seeAll.waitForExistence(timeout: 6), "Entitled empty Feeds must display Popular See All action")
+        let firstPopularFollow = app.buttons.matching(
+            NSPredicate(format: "identifier BEGINSWITH 'feedDirectory.followButton.'")
+        ).firstMatch
+        XCTAssertTrue(firstPopularFollow.waitForExistence(timeout: 6), "Entitled empty Feeds must display live Popular rows from Edge")
         snap("feeds_empty_popular")
         try app.performAccessibilityAudit(for: .textClipped)
     }

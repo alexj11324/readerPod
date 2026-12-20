@@ -26,18 +26,18 @@
     "advisory"
   ],
   "summary": {
-    "total_rules": 144,
+    "total_rules": 145,
     "by_category": {
       "compiler": 5,
       "swiftlint": 28,
       "ast": 13,
-      "static_guard": 85,
+      "static_guard": 86,
       "supply_chain": 8,
       "runtime_a11y": 2,
       "manual_review": 3
     },
     "by_enforcement_level": {
-      "pr_blocking": 140,
+      "pr_blocking": 141,
       "nightly": 1,
       "release": 1,
       "advisory": 2
@@ -2200,6 +2200,20 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": null
+    },
+    {
+      "id": "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+      "source": "scripts/ios-architecture-guard.sh#R72",
+      "category": "static_guard",
+      "title": "Forbid hardcoded static feed/writer/author catalogs (feed-directory-v1.json, DiscoverWritersCatalog, curatedSeeds, bundledFallbackStarterPacks, static FeedDirectoryItemDTO arrays) in iOS app targets",
+      "official_reference": "AGENTS.md D9 (Zero Hardcoded Publication/Writer Catalogs)",
+      "scope": "ios/Apps/{ReaderPodApp,ShareExtension}",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": "gate-c:no-static-feed-or-writer-directory"
     }
   ]
 }

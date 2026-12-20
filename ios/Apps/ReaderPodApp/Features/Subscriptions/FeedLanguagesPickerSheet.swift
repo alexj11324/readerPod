@@ -145,7 +145,7 @@ public struct FeedLanguagesPickerSheet: View {
             }
             .task {
                 if directory.availableLanguages.isEmpty {
-                    await directory.loadDirectoryIfNeeded()
+                    await directory.loadDirectoryIfNeeded(languages: preferences.activeFeedDiscoveryFilterCodes)
                 }
             }
         }

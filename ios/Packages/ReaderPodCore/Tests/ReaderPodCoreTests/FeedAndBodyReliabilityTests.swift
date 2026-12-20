@@ -367,49 +367,87 @@ struct FeedAndBodyReliabilityTests {
         #expect(decoded.entries[0].hasFullContent == false)
     }
 
-    @Test("FeedStarterPackDTO decodes offline bundle + Edge hydrated payloads, resolves locales, and preserves backward compatibility")
+    @Test("FeedDirectoryResponseDTO, FeedDirectoryConfigDTO & FeedStarterPackDTO decode live provenance signals, writers, and strict language isolation")
     func starterPackDecodingHydrationAndOrdering() throws {
-        // 1. Offline bundled JSON (item_ids only, no inline hydrated items)
-        let bundleJSON = """
+        // 1. Live Edge FeedDirectoryResponseDTO with additive provenance fields, dynamic writers, and language-agnostic Topic Starter Packs
+        let liveResponseJSON = """
         {
           "contract_version": 1,
+          "generated_at": "2026-12-20T00:00:00Z",
+          "capabilities": { "rsshub_enabled": false },
+          "available_languages": [
+            { "code": "en", "count": 42 },
+            { "code": "zh-Hans", "count": 28 }
+          ],
+          "available_categories": ["popular", "ai-tech", "engineering", "writers"],
           "items": [
             {
-              "id": "openai-news",
-              "title": "OpenAI News",
-              "subtitle": "Research releases",
-              "feed_url": "https://openai.com/news/rss.xml",
+              "id": "live-ai-feed",
+              "title": "Frontier Research Dispatch",
+              "subtitle": "Open-weight research notes",
+              "feed_url": "https://research.example.org/rss.xml",
               "fallback_feed_url": null,
-              "site_url": "https://openai.com/news",
-              "site_domain": "openai.com",
+              "site_url": "https://research.example.org",
+              "site_domain": "research.example.org",
               "language": "en",
               "categories": ["popular", "ai-tech"],
               "source_kind": "feed",
               "transport": "direct_rss",
-              "featured_rank": 4,
+              "rank": 1,
+              "authority_score": 94.5,
+              "source_badge": "HN Top",
+              "provenance_sources": ["hn_algolia", "discover_authority"],
+              "recent_posts_7d": 4,
+              "last_published_at": "2026-12-19T18:00:00Z",
+              "verified_at": "2026-12-19T23:00:00Z",
               "subscriber_count": null
             },
             {
-              "id": "sspai-index",
-              "title": "少数派",
-              "subtitle": "高效工作，品质生活",
-              "feed_url": "rsshub://sspai/index",
-              "fallback_feed_url": "https://sspai.com/feed",
-              "site_url": "https://sspai.com",
-              "site_domain": "sspai.com",
+              "id": "live-zh-feed",
+              "title": "前沿系统周刊",
+              "subtitle": "开源基础设施与工程实践",
+              "feed_url": "rsshub://example/systems",
+              "fallback_feed_url": "https://systems.example.cn/feed",
+              "site_url": "https://systems.example.cn",
+              "site_domain": "systems.example.cn",
               "language": "zh-Hans",
-              "categories": ["popular", "ai-tech"],
+              "categories": ["popular", "engineering"],
               "source_kind": "feed",
               "transport": "rsshub",
-              "featured_rank": 2,
+              "rank": 2,
+              "authority_score": 88.0,
+              "source_badge": "Discover Verified",
+              "provenance_sources": ["discover_authority"],
+              "recent_posts_7d": 3,
+              "subscriber_count": null
+            }
+          ],
+          "writers": [
+            {
+              "id": "writer-en-1",
+              "title": "Ada Example",
+              "subtitle": "Distributed systems essays",
+              "feed_url": "https://ada.example.org/atom.xml",
+              "fallback_feed_url": null,
+              "site_url": "https://ada.example.org",
+              "site_domain": "ada.example.org",
+              "language": "en",
+              "categories": ["engineering", "writers"],
+              "source_kind": "writer",
+              "transport": "direct_rss",
+              "author_id": "11111111-2222-5333-8444-555555555555",
+              "rank": 1,
+              "authority_score": 91.2,
+              "source_badge": "Discover Verified",
+              "recent_posts_7d": 2,
               "subscriber_count": null
             }
           ],
           "route_builders": [],
           "starter_packs": [
             {
-              "id": "ai-frontier-tech",
-              "slug": "ai-frontier-tech",
+              "id": "ai-frontier",
+              "slug": "ai-frontier",
               "title": {
                 "en": "AI & Frontier Tech",
                 "zh-Hans": "AI 与前沿科技",
@@ -420,66 +458,91 @@ struct FeedAndBodyReliabilityTests {
                 "ko": "AI와 프런티어 테크"
               },
               "subtitle": {
-                "en": "Frontier labs and practical LLM notes",
-                "zh-Hans": "前沿实验室与工程笔记"
+                "en": "Research labs and practical LLM engineering",
+                "zh-Hans": "前沿实验室与大模型工程笔记"
               },
               "icon": "cpu",
               "accent_token": "indigo",
-              "languages": ["en"],
-              "item_ids": ["openai-news"]
-            },
-            {
-              "id": "chinese-tech-indie",
-              "slug": "chinese-tech-indie",
-              "title": {
-                "en": "Chinese Tech & Indie Media",
-                "zh-Hans": "中文科技与深度独立媒体",
-                "zh-Hant": "中文科技與深度獨立媒體"
-              },
-              "subtitle": {
-                "en": "Chinese independent media",
-                "zh-Hans": "华语独立博客精选"
-              },
-              "icon": "globe.asia.australia",
-              "accent_token": "orange",
-              "languages": ["zh-Hans"],
-              "item_ids": ["sspai-index"]
+              "languages": ["en", "zh-Hans"],
+              "item_ids": ["live-ai-feed", "live-zh-feed"],
+              "generated_at": "2026-12-20T00:00:00Z"
             }
           ]
         }
         """
 
-        let bundle = try JSONDecoder().decode(FeedDirectoryBundleDTO.self, from: Data(bundleJSON.utf8))
-        #expect(bundle.starterPacks.count == 2)
-        #expect(bundle.starterPacks[0].items.isEmpty)
+        let response = try JSONDecoder().decode(FeedDirectoryResponseDTO.self, from: Data(liveResponseJSON.utf8))
+        #expect(response.generatedAt == "2026-12-20T00:00:00Z")
+        #expect(response.items.count == 2)
+        #expect(response.items[0].rank == 1)
+        #expect(response.items[0].authorityScore == 94.5)
+        #expect(response.items[0].sourceBadge == "HN Top")
+        #expect(response.items[0].recentPosts7d == 4)
+        #expect(response.items[0].provenanceSources == ["hn_algolia", "discover_authority"])
+        #expect(response.writers.count == 1)
+        #expect(response.writers[0].canonicalAuthorID == "11111111-2222-5333-8444-555555555555")
+        #expect(response.starterPacks.count == 1)
+        #expect(response.starterPacks[0].generatedAt == "2026-12-20T00:00:00Z")
 
-        let hydrated = bundle.hydratedStarterPacks()
-        #expect(hydrated.count == 2)
-        #expect(hydrated[0].items.map(\.id) == ["openai-news"])
-        #expect(hydrated[1].items.map(\.id) == ["sspai-index"])
+        let itemsByID = Dictionary(uniqueKeysWithValues: response.items.map { ($0.id, $0) })
+        let hydrated = response.starterPacks[0].hydrated(using: itemsByID)
+        #expect(hydrated.items.map(\.id) == ["live-ai-feed", "live-zh-feed"])
 
-        // RSSHub item with direct fallback remains available offline (rsshubEnabled == false)
-        #expect(hydrated[1].availableItems(rsshubEnabled: false).map(\.id) == ["sspai-index"])
+        // Strict language isolation ensures single-language users never receive foreign-language items
+        let enOnly = hydrated.availableItems(
+            rsshubEnabled: false,
+            allowedLanguages: Set(["en"]),
+            normalizeLanguage: { $0 }
+        )
+        #expect(enOnly.map(\.id) == ["live-ai-feed"])
+
+        let zhOnly = hydrated.availableItems(
+            rsshubEnabled: false,
+            allowedLanguages: Set(["zh-Hans"]),
+            normalizeLanguage: { $0 }
+        )
+        #expect(zhOnly.map(\.id) == ["live-zh-feed"])
 
         // Localized title & subtitle resolution across BCP-47 regional tags
-        #expect(hydrated[0].localizedTitle(for: "en-US") == "AI & Frontier Tech")
-        #expect(hydrated[0].localizedTitle(for: "zh-CN") == "AI 与前沿科技")
-        #expect(hydrated[0].localizedTitle(for: "zh-TW") == "AI 與前沿科技")
-        #expect(hydrated[0].localizedTitle(for: "fr-CA") == "IA et technologies de pointe")
-        #expect(hydrated[0].localizedTitle(for: "ja-JP") == "AI・先端テクノロジー")
-        #expect(hydrated[0].localizedTitle(for: "de-DE") == "AI & Frontier Tech")
+        #expect(hydrated.localizedTitle(for: "en-US") == "AI & Frontier Tech")
+        #expect(hydrated.localizedTitle(for: "zh-CN") == "AI 与前沿科技")
+        #expect(hydrated.localizedTitle(for: "zh-TW") == "AI 與前沿科技")
+        #expect(hydrated.localizedTitle(for: "fr-CA") == "IA et technologies de pointe")
+        #expect(hydrated.localizedTitle(for: "ja-JP") == "AI・先端テクノロジー")
+        #expect(hydrated.localizedTitle(for: "de-DE") == "AI & Frontier Tech")
 
-        // Language preference ordering places matching-language pack first
-        let zhFirst = FeedStarterPackDTO.orderedForLanguages(
-            hydrated,
-            preferredLanguages: ["zh-Hans"],
-            normalizeLanguage: { raw in
-                raw.lowercased().hasPrefix("zh") ? "zh-Hans" : raw.lowercased()
-            }
+        // Authority-score ordering ranks higher authorityScore ahead of lower authorityScore
+        let ranked = FeedDirectoryItemDTO.interleavedByLanguage(
+            [response.items[1], response.items[0]],
+            preferredLanguages: nil,
+            normalizeLanguage: { _ in "en" }
         )
-        #expect(zhFirst.map(\.id) == ["chinese-tech-indie", "ai-frontier-tech"])
+        #expect(ranked.map(\.id) == ["live-ai-feed", "live-zh-feed"])
 
-        // 2. Legacy Edge FeedDirectoryResponseDTO JSON without `starter_packs` decodes cleanly to []
+        // Pure structural config decodes route_builders with zero items
+        let configJSON = """
+        {
+          "contract_version": 2,
+          "route_builders": [
+            {
+              "id": "github-releases",
+              "platform": "GitHub Releases",
+              "icon": "chevron.left.forwardslash.chevron.right",
+              "placeholder": "owner/repo",
+              "example": "swiftlang/swift",
+              "hint": "Repository owner/repo",
+              "route_template": "https://github.com/{input}/releases.atom",
+              "site_domain": "github.com",
+              "languages": ["en"]
+            }
+          ]
+        }
+        """
+        let config = try JSONDecoder().decode(FeedDirectoryConfigDTO.self, from: Data(configJSON.utf8))
+        #expect(config.contractVersion == 2)
+        #expect(config.routeBuilders.count == 1)
+
+        // 2. Legacy Edge FeedDirectoryResponseDTO JSON without `starter_packs`, `writers`, or `generated_at` decodes cleanly
         let legacyResponseJSON = """
         {
           "contract_version": 1,
@@ -495,5 +558,7 @@ struct FeedAndBodyReliabilityTests {
             from: Data(legacyResponseJSON.utf8)
         )
         #expect(legacyResponse.starterPacks.isEmpty)
+        #expect(legacyResponse.writers.isEmpty)
+        #expect(legacyResponse.generatedAt == nil)
     }
 }

@@ -427,6 +427,13 @@ public struct StarterPackDetailSheet: View {
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
 
+                    if let provenance = item.provenanceMetadataLine {
+                        Text(provenance)
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
                     if !item.subtitle.isEmpty {
                         Text(item.subtitle)
                             .font(DesignTokens.Typography.caption)

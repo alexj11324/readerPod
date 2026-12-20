@@ -694,14 +694,6 @@ public struct AuthorPortraitAvatarView: View {
         ) {
             return cached
         }
-        if !cleanDomain.isEmpty,
-           let seed = AuthorDirectory.curatedSeedProfile(forDomain: cleanDomain),
-           seed.isPersonalSite,
-           AuthorRegistryCacheStore.isAuthorNameCompatible(requested: trimmedName, candidate: seed.displayName),
-           let raw = seed.avatarURL,
-           let url = URL(string: raw) {
-            return url
-        }
         return nil
     }
 

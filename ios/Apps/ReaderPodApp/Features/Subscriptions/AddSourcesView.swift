@@ -130,9 +130,8 @@ public struct AddSourcesView: View {
         languagePreferences.activeFeedDiscoveryFilterCodes
     }
 
-    private var includesEnglishWritersCatalog: Bool {
-        guard let langs = activeLanguageFilter else { return true }
-        return langs.contains { LanguagePreferences.normalizeLanguageCode($0) == "en" }
+    private var directoryReloadTaskID: String {
+        FeedDirectoryService.canonicalLangsKey(for: activeLanguageFilter)
     }
 
     private var categoryDirectoryItems: [FeedDirectoryItemDTO] {
@@ -143,26 +142,8 @@ public struct AddSourcesView: View {
         )
     }
 
-    private var writersDirectoryItems: [FeedDirectoryItemDTO] {
-        let base = categoryDirectoryItems
-        guard includesEnglishWritersCatalog else { return base }
-        let catalogFeedKeys = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
-        let catalogNames = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedAuthorName($0.name) })
-        let catalogDomains = Set(DiscoverWritersCatalog.all.map { AuthorIdentityMatcher.normalizedDomain(from: $0.domain) })
-        return base.filter { item in
-            let feedKey = AuthorIdentityMatcher.normalizedFeedURL(item.feedURL)
-            if catalogFeedKeys.contains(feedKey) { return false }
-            let normalizedTitle = AuthorIdentityMatcher.normalizedAuthorName(item.title)
-            if catalogNames.contains(normalizedTitle) { return false }
-            let itemDomain = AuthorIdentityMatcher.normalizedDomain(from: item.siteDomain)
-            if !itemDomain.isEmpty,
-               !AuthorIdentityMatcher.isSharedHostingDomain(itemDomain),
-               catalogDomains.contains(itemDomain),
-               catalogNames.contains(where: { !normalizedTitle.isEmpty && normalizedTitle.contains($0) }) {
-                return false
-            }
-            return true
-        }
+    private var dynamicWriterGroups: [DynamicWriterGroup] {
+        feedDirectory.groupedWriters(languages: activeLanguageFilter)
     }
 
     private var visibleRouteBuilders: [PlatformRouteBuilderDTO] {
@@ -180,12 +161,27 @@ public struct AddSourcesView: View {
             category: .popular,
             query: trimmedQuery,
             limit: 40
-        )
+        ).filter { $0.resolvedFollowedSourceKind != .writer }
+    }
+
+    private var matchingDirectoryWriters: [FeedDirectoryItemDTO] {
+        guard !trimmedQuery.isEmpty else { return [] }
+        let feedKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        return feedDirectory.filteredWriters(
+            languages: nil,
+            query: trimmedQuery,
+            limit: 30
+        ).filter { writer in
+            !feedKeys.contains(AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL))
+        }
     }
 
     private var remoteResolveCandidates: [FeedResolveCandidateDTO] {
         guard let response = resolvedRemoteResponse else { return [] }
         var excludedKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        for writer in matchingDirectoryWriters {
+            excludedKeys.insert(AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL))
+        }
         if looksLikeURLInput, !normalizedEnteredFeedURL.isEmpty {
             excludedKeys.insert(AuthorIdentityMatcher.normalizedFeedURL(normalizedEnteredFeedURL))
         }
@@ -199,24 +195,10 @@ public struct AddSourcesView: View {
         }
     }
 
-    private var matchingSuggestedWriters: [SuggestedWriter] {
-        guard !trimmedQuery.isEmpty else { return [] }
-        let needle = trimmedQuery.lowercased()
-        let directoryKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
-        return DiscoverWritersCatalog.all.filter { writer in
-            guard !directoryKeys.contains(AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL)) else {
-                return false
-            }
-            return writer.name.lowercased().contains(needle)
-                || writer.domain.lowercased().contains(needle)
-                || writer.feedURL.lowercased().contains(needle)
-        }
-    }
-
     private var matchingFollowedSources: [FeedSubscriptionItem] {
         guard !trimmedQuery.isEmpty else { return [] }
         let needle = trimmedQuery.lowercased()
-        let matchedWriterFeedKeys = Set(matchingSuggestedWriters.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
+        let matchedWriterFeedKeys = Set(matchingDirectoryWriters.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
         let matchedDirectoryKeys = Set(matchingDirectoryItems.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
         return store.subscriptions.filter { sub in
             let subKey = AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL)
@@ -231,15 +213,18 @@ public struct AddSourcesView: View {
 
     private var visibleHydrationCandidates: [AuthorBatchLookupItem] {
         if !trimmedQuery.isEmpty {
-            return matchingSuggestedWriters.prefix(25).map(\.batchLookupItem)
+            return matchingDirectoryWriters.prefix(25).map(\.writerBatchLookupItem)
         }
-        guard selectedCategory == .writers, includesEnglishWritersCatalog else { return [] }
-        return DiscoverWritersCatalog.all.prefix(25).map(\.batchLookupItem)
+        guard selectedCategory == .writers else { return [] }
+        return feedDirectory.filteredWriters(languages: activeLanguageFilter, limit: 25).map(\.writerBatchLookupItem)
     }
 
     private var hydrationBatchTaskID: String {
         guard selectedTab == .feedsAndWriters else { return "newsletters" }
-        return trimmedQuery.isEmpty ? "catalog-\(selectedCategory.rawValue)" : "search:\(trimmedQuery.lowercased())"
+        let writerDigest = visibleHydrationCandidates.prefix(6).compactMap(\.authorID).joined(separator: ",")
+        return trimmedQuery.isEmpty
+            ? "catalog-\(selectedCategory.rawValue)-\(directoryReloadTaskID)-\(writerDigest)"
+            : "search:\(trimmedQuery.lowercased())-\(writerDigest)"
     }
 
     private var resolveSearchTaskID: String {
@@ -417,8 +402,8 @@ public struct AddSourcesView: View {
             AddSourcesSnapshotWitness.signal("surface-appeared")
             #endif
         }
-        .task {
-            await feedDirectory.loadDirectoryIfNeeded()
+        .task(id: directoryReloadTaskID) {
+            await feedDirectory.loadDirectoryIfNeeded(languages: activeLanguageFilter)
         }
         .task(id: podcastsRefreshTaskID) {
             guard !podcastsRefreshTaskID.isEmpty else { return }
@@ -490,27 +475,46 @@ public struct AddSourcesView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     if trimmedQuery.isEmpty {
-                        if selectedCategory == .writers {
-                            if includesEnglishWritersCatalog {
-                                ForEach(WriterCategory.allCases) { category in
+                        if feedDirectory.isShowingOfflineCache && feedDirectory.hasAnyLoadedContent {
+                            FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "addSources") {
+                                Task {
+                                    await feedDirectory.loadDirectoryIfNeeded(
+                                        languages: activeLanguageFilter,
+                                        forceRefresh: true
+                                    )
+                                }
+                            }
+                        }
+
+                        if feedDirectory.isColdStartUnavailable, let loadError = feedDirectory.lastLoadError {
+                            FeedDirectoryColdStartUnavailableView(
+                                error: loadError,
+                                accessibilityPrefix: "addSources"
+                            ) {
+                                Task {
+                                    await feedDirectory.loadDirectoryIfNeeded(
+                                        languages: activeLanguageFilter,
+                                        forceRefresh: true
+                                    )
+                                }
+                            }
+                            .padding(.top, DesignTokens.Spacing.xxl)
+                        } else if selectedCategory == .writers {
+                            if !dynamicWriterGroups.isEmpty {
+                                ForEach(dynamicWriterGroups) { group in
                                     AddSourcesWriterCarouselSection(
-                                        category: category,
+                                        group: group,
+                                        rsshubEnabled: feedDirectory.rsshubEnabled,
                                         store: store,
                                         resolvingFeedKeys: resolvingFeedKeys,
                                         matchingSubscription: { matchingSubscription(for: $0) },
-                                        onToggleFollow: { toggleFollowWriter($0, existing: $1) }
-                                    )
-                                }
-                                if !writersDirectoryItems.isEmpty {
-                                    directorySection(
-                                        title: "More Curated Writers",
-                                        items: writersDirectoryItems
+                                        onToggleFollow: { toggleFollowDirectoryItem($0, existing: $1) }
                                     )
                                 }
                             } else {
                                 directorySection(
                                     title: nil,
-                                    items: writersDirectoryItems
+                                    items: []
                                 )
                             }
                         } else {
@@ -539,14 +543,12 @@ public struct AddSourcesView: View {
                             resolvingFeedKeys: resolvingFeedKeys,
                             remoteResolveCandidates: remoteResolveCandidates,
                             matchingDirectoryItems: matchingDirectoryItems,
-                            matchingSuggestedWriters: matchingSuggestedWriters,
+                            matchingDirectoryWriters: matchingDirectoryWriters,
                             matchingFollowedSources: matchingFollowedSources,
                             matchingDirectorySubscription: { matchingSubscription(for: $0) },
-                            matchingWriterSubscription: { matchingSubscription(for: $0) },
                             onFollowCustomURL: { followCustomFeedURL($0, host: $1) },
                             onToggleDirectoryItem: { toggleFollowDirectoryItem($0, existing: $1) },
                             onOpenDirectoryItem: { pushedDirectoryItem = $0 },
-                            onToggleWriter: { toggleFollowWriter($0, existing: $1) },
                             onUnfollowSubscription: { sub in
                                 withAnimation(.snappy) {
                                     store.unsubscribeFeed(sub.id, clearUnreadInbox: false)
@@ -788,7 +790,14 @@ public struct AddSourcesView: View {
             urlString: targetURL,
             title: item.title,
             sourceKind: kind,
-            authorID: item.authorID,
+            authorID: kind == .writer ? item.canonicalAuthorID : item.authorID,
+            authorAvatarURL: kind == .writer
+                ? AuthorAvatarCache.url(
+                    authorID: item.canonicalAuthorID,
+                    authorName: item.title,
+                    domain: item.siteDomain
+                )?.absoluteString
+                : nil,
             siteDomainOverride: item.siteDomain,
             fallbackFeedURL: item.fallbackFeedURL,
             telemetryTimer: timer
@@ -801,79 +810,6 @@ public struct AddSourcesView: View {
             alertTitle = String(localized: "Couldn't Follow \(item.title)")
             alertMessage = String(localized: "We couldn't subscribe to \"\(item.title)\". Please verify the feed route and try again.")
             alertAction = .none
-        }
-    }
-
-    private func matchingSubscription(for writer: SuggestedWriter) -> FeedSubscriptionItem? {
-        let targetAuthorID = writer.canonicalAuthorID.lowercased()
-        let targetFeedKey = AuthorIdentityMatcher.normalizedFeedURL(writer.feedURL)
-        return store.subscriptions.first { sub in
-            if let subAuthorID = sub.authorID?.lowercased(), subAuthorID == targetAuthorID {
-                return true
-            }
-            return AuthorIdentityMatcher.normalizedFeedURL(sub.feedURL) == targetFeedKey
-        }
-    }
-
-    private func toggleFollowWriter(_ writer: SuggestedWriter, existing: FeedSubscriptionItem?) {
-        if let existing {
-            withAnimation(.snappy) {
-                store.unsubscribeFeed(existing.id, clearUnreadInbox: false)
-            }
-            showStatusBanner(String(localized: "Unfollowed \(writer.name)"))
-            return
-        }
-
-        let key = writer.canonicalAuthorID
-        guard !resolvingFeedKeys.contains(key) else { return }
-        resolvingFeedKeys.insert(key)
-        let timer = ReliabilityOperationTimer()
-        let networkState = ReliabilityNetworkState(isOffline: store.isOfflineMode)
-        LiveServicesManager.reliabilityTelemetry.recordSourceAddStarted(
-            operationID: timer.operationID,
-            sourceType: .rss,
-            networkState: networkState
-        )
-
-        Task { @MainActor in
-            defer { resolvingFeedKeys.remove(key) }
-            do {
-                let (_, resolvedURL) = try await RSSFeedFetcher.shared.fetchFeedWithDiscovery(
-                    from: writer.feedURL,
-                    maxEntries: 12
-                )
-                let cachedAvatar = AuthorAvatarCache.url(
-                    authorID: writer.canonicalAuthorID,
-                    authorName: writer.name,
-                    domain: writer.domain
-                )?.absoluteString
-                if store.subscribeFeed(
-                    urlString: resolvedURL.absoluteString,
-                    title: writer.name,
-                    sourceKind: .writer,
-                    authorID: writer.canonicalAuthorID,
-                    authorAvatarURL: cachedAvatar,
-                    telemetryTimer: timer
-                ) {
-                    store.sourceAddCoordinator.notifySourceAdded(title: writer.name, kind: .writer)
-                    showStatusBanner(String(localized: "Following \(writer.name)"))
-                } else {
-                    alertTitle = String(localized: "Couldn't Follow \(writer.name)")
-                    alertMessage = String(localized: "We couldn't subscribe to \"\(writer.name)\". Please verify the feed URL and try again.")
-                    alertAction = .none
-                }
-            } catch {
-                LiveServicesManager.reliabilityTelemetry.recordSourceAddFailed(
-                    operationID: timer.operationID,
-                    sourceType: .rss,
-                    errorCategory: ReliabilityErrorCategory.classify(error),
-                    durationMS: timer.elapsedMilliseconds(),
-                    networkState: networkState
-                )
-                alertTitle = String(localized: "Couldn't Follow \(writer.name)")
-                alertMessage = ReaderPodAppStore.friendlyFeedErrorMessage(for: error)
-                alertAction = .none
-            }
         }
     }
 

@@ -924,6 +924,67 @@ struct BorderlessTabBar: View {
   });
 });
 
+// 12e. Zero hardcoded static feed/writer/author directories (Rule 72 — AGENTS.md D9)
+runCase("gate-c:no-static-feed-or-writer-directory", "Hardcoded feed-directory-v1.json, DiscoverWritersCatalog, curatedSeeds, & items in feed-directory-config.json fail non-zero; pure structural route_builders config passes", () => {
+  withFixture((root) => {
+    writeRel(root, "ios/Apps/ReaderPodApp/Resources/feed-directory-v1.json", '{"contract_version":1,"items":[]}');
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for bundled feed-directory-v1.json");
+    assert.match(res.output, /\[NO_STATIC_FEED_OR_WRITER_DIRECTORY\]/);
+  });
+
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Services/BadStaticCatalog.swift",
+      `import Foundation
+enum DiscoverWritersCatalog { static let all: [String] = [] }
+let curatedSeeds: [String: String] = [:]
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for DiscoverWritersCatalog & curatedSeeds");
+    const hits = res.output.split("\n").filter((l) => l.includes("[NO_STATIC_FEED_OR_WRITER_DIRECTORY]"));
+    assert.ok(hits.length >= 2, `Expected >= 2 D9 static directory hits, got:\n${res.output}`);
+  });
+
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Resources/feed-directory-config.json",
+      JSON.stringify({ contract_version: 2, route_builders: [], items: [{ id: "bad", feed_url: "https://bad.example/rss" }] })
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit when feed-directory-config.json contains items/feed_url");
+    assert.match(res.output, /\[NO_STATIC_FEED_OR_WRITER_DIRECTORY\]/);
+  });
+
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Resources/feed-directory-config.json",
+      JSON.stringify({
+        contract_version: 2,
+        route_builders: [
+          {
+            id: "github-releases",
+            platform: "GitHub Releases",
+            icon: "chevron.left.forwardslash.chevron.right",
+            placeholder: "owner/repo",
+            example: "owner/repo",
+            hint: "Repository owner/repo",
+            route_template: "https://github.com/{input}/releases.atom",
+            site_domain: "github.com",
+            languages: ["en"],
+          },
+        ],
+      })
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected pure structural feed-directory-config.json to pass:\n${res.output}`);
+  });
+});
+
 // 13. Unified Rule Registry Schema & 100% Parity Check
 runCase("gate-c:registry-schema-and-parity", "code-architecture-rule-registry.json has 100% parity with ios-architecture-guard.sh, .swiftlint.yml, & supply-chain guard", () => {
   const registryPath = path.join(REPO_ROOT, "docs", "governance", "code-architecture-rule-registry.json");

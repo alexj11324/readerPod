@@ -1,0 +1,158 @@
+{
+  "contract_version": 2,
+  "route_builders": [
+    {
+      "id": "youtube-handle",
+      "platform": "YouTube",
+      "icon": "play.rectangle.fill",
+      "placeholder": "@handle",
+      "example": "@handle",
+      "hint": "Channel @handle",
+      "route_template": "rsshub://youtube/user/{input}",
+      "site_domain": "youtube.com",
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
+    },
+    {
+      "id": "github-releases",
+      "platform": "GitHub Releases",
+      "icon": "chevron.left.forwardslash.chevron.right",
+      "placeholder": "owner/repo",
+      "example": "owner/repo",
+      "hint": "Repository owner/repo",
+      "route_template": "https://github.com/{input}/releases.atom",
+      "site_domain": "github.com",
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
+    },
+    {
+      "id": "telegram-channel",
+      "platform": "Telegram",
+      "icon": "paperplane.fill",
+      "placeholder": "channel",
+      "example": "telegram",
+      "hint": "Public channel username",
+      "route_template": "rsshub://telegram/channel/{input}",
+      "site_domain": "t.me",
+      "languages": [
+        "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
+        "fr",
+        "de",
+        "pt",
+        "ru",
+        "ar"
+      ]
+    },
+    {
+      "id": "bilibili-space",
+      "platform": "Bilibili",
+      "icon": "play.tv.fill",
+      "placeholder": "UID",
+      "example": "946974",
+      "hint": "Creator numeric UID",
+      "route_template": "rsshub://bilibili/user/video/{input}",
+      "site_domain": "bilibili.com",
+      "languages": [
+        "zh-Hans",
+        "zh-Hant",
+        "ja"
+      ]
+    },
+    {
+      "id": "mastodon-account",
+      "platform": "Mastodon",
+      "icon": "at",
+      "placeholder": "mastodon.social/@user",
+      "example": "mastodon.social/@Mastodon",
+      "hint": "Instance host and @username",
+      "route_template": "https://{input}.rss",
+      "site_domain": "mastodon.social",
+      "languages": [
+        "en",
+        "fr",
+        "de",
+        "es",
+        "ja"
+      ]
+    },
+    {
+      "id": "bluesky-profile",
+      "platform": "Bluesky",
+      "icon": "cloud.fill",
+      "placeholder": "handle.bsky.social",
+      "example": "bsky.app",
+      "hint": "Bluesky handle",
+      "route_template": "https://bsky.app/profile/{input}/rss",
+      "site_domain": "bsky.app",
+      "languages": [
+        "en",
+        "ja",
+        "fr",
+        "es",
+        "pt",
+        "ko"
+      ]
+    },
+    {
+      "id": "substack-publication",
+      "platform": "Substack",
+      "icon": "newspaper.fill",
+      "placeholder": "subdomain",
+      "example": "newsletter",
+      "hint": "Publication subdomain",
+      "route_template": "https://{input}.substack.com/feed",
+      "site_domain": "substack.com",
+      "languages": [
+        "en",
+        "es",
+        "fr",
+        "de",
+        "pt"
+      ]
+    },
+    {
+      "id": "reddit-subreddit",
+      "platform": "Reddit",
+      "icon": "bubble.left.and.bubble.right.fill",
+      "placeholder": "subreddit",
+      "example": "programming",
+      "hint": "Subreddit name (without r/)",
+      "route_template": "https://www.reddit.com/r/{input}/.rss",
+      "site_domain": "reddit.com",
+      "languages": [
+        "en",
+        "es",
+        "fr",
+        "de",
+        "pt"
+      ]
+    }
+  ]
+}
