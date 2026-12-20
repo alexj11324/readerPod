@@ -35,6 +35,15 @@ def git(*args, root=ROOT):
     return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
 
 
+def pr_base(head_sha, root=ROOT):
+    # The event may still name the base from when the PR opened. The checkout
+    # contains GitHub's trial merge with the base actually used by these tests.
+    _, *parents = git("rev-list", "--parents", "-1", "HEAD", root=root).split()
+    if len(parents) != 2 or parents[1] != head_sha:
+        raise ValueError("Expected GitHub's trial merge for the current PR head.")
+    return parents[0]
+
+
 def source_at(path, revision, root):
     if not revision:
         file = root / path
@@ -277,7 +286,16 @@ def main():
         "--destination", help="Run affected tests locally with this Xcode simulator destination."
     )
     parser.add_argument("--github-output", type=Path)
+    parser.add_argument(
+        "--pr-base-for", metavar="HEAD_SHA", help="Print the base of this GitHub PR checkout."
+    )
     args = parser.parse_args()
+    if args.pr_base_for:
+        try:
+            print(pr_base(args.pr_base_for))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
     if args.destination and args.head:
         parser.error("--destination runs the checked-out tree only")
     base = git("merge-base", args.base, args.head or "HEAD").strip()

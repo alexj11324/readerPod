@@ -60,7 +60,9 @@ class ReaderImpactTests(unittest.TestCase):
     def git(self, *args):
         # Run in a disposable repository even if called from a local pre-commit hook.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        subprocess.run(["git", *args], cwd=self.root, check=True, env=env, capture_output=True)
+        return subprocess.check_output(
+            ["git", *args], cwd=self.root, env=env, text=True, stderr=subprocess.PIPE
+        ).strip()
 
     def commit(self):
         self.git("add", ".")
@@ -70,6 +72,37 @@ class ReaderImpactTests(unittest.TestCase):
         target = self.root / path
         target.parent.mkdir(exist_ok=True, parents=True)
         target.write_text(data)
+
+    def test_review_only_covers_the_topic_when_another_pr_lands_during_review(self):
+        earlier = self.git("rev-parse", "HEAD")
+        self.git("branch", "-m", "trunk")
+        self.git("checkout", "-b", "topic")
+        self.write(TESTS, APP_TESTS % BEHAVIOR)
+        self.commit()
+        head = self.git("rev-parse", "HEAD")
+
+        self.git("checkout", "trunk")
+        self.write(CORE, (self.root / CORE).read_text().replace(" > 0", " >= 1"))
+        self.commit()
+        current = self.git("rev-parse", "HEAD")
+        self.git(
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=fixture@example.org",
+            "merge",
+            "--no-ff",
+            "-m",
+            "trial",
+            "topic",
+        )
+
+        self.assertEqual(inspect(earlier, root=self.root)[2], {TARGET, "TypesettingTests/sliderChange"})
+        base = policy["pr_base"](head, root=self.root)
+        self.assertEqual(base, current)
+        self.assertEqual(inspect(base, root=self.root)[2], {TARGET})
+        with self.assertRaises(ValueError):
+            policy["pr_base"](earlier, root=self.root)
 
     def test_old_check_is_found_even_when_only_the_computed_body_changed(self):
         for amount in [0, 1, 4]:
