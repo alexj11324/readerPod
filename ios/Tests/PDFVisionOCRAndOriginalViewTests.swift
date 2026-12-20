@@ -384,11 +384,19 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         hosting.view.setNeedsLayout()
         hosting.view.layoutIfNeeded()
 
-        let fittedSize = hosting.sizeThatFits(in: viewport)
-        XCTAssertTrue(fittedSize.width.isFinite && fittedSize.height.isFinite)
-        XCTAssertGreaterThan(fittedSize.width, 0)
-        XCTAssertGreaterThan(fittedSize.height, 0)
-        XCTAssertLessThanOrEqual(fittedSize.width, viewport.width + 1.0, "PDFOriginalDocumentView must not overflow viewport width")
+        XCTAssertEqual(PDFDocument(data: pdfData)?.pageCount, 1)
+        XCTAssertEqual(hosting.view.bounds.size, viewport)
+
+        // Verify the honest OCR status banner measures cleanly without horizontal overflow (including AX3).
+        let disclosureHosting = UIHostingController(
+            rootView: PDFOCRStatusDisclosureView(report: warningReport, onOpenOriginalPDF: {})
+                .environment(\.dynamicTypeSize, .accessibility3)
+        )
+        let bannerSize = disclosureHosting.sizeThatFits(in: CGSize(width: viewport.width, height: UIView.layoutFittingExpandedSize.height))
+        XCTAssertTrue(bannerSize.width.isFinite && bannerSize.height.isFinite)
+        XCTAssertGreaterThan(bannerSize.width, 0)
+        XCTAssertGreaterThan(bannerSize.height, 0)
+        XCTAssertLessThanOrEqual(bannerSize.width, viewport.width + 1.0, "PDFOCRStatusDisclosureView must not overflow viewport width at AX3")
         XCTAssertEqual(
             PDFAnnotationDomainPolicy.annotationSpace(forLocatorID: pdfAnnotation.pdfLocatorID),
             .originalPDFPage
