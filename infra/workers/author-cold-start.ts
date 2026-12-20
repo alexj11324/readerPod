@@ -13,6 +13,11 @@ import {
   fetchDiscoverCatalogSourceDirectory,
   type DiscoverCatalogSourceDirectoryEntry,
 } from "./discover-catalog-sync";
+import {
+  areAllPublicationBoilerplateAuthors,
+  extractNearH1AuthorLinks,
+  isPublicationDeskOrBoilerplateAuthor,
+} from "./extract";
 import { parseCanonicalFeed, resolveFeedUrl } from "./feed-parser";
 import { sha256Hex } from "./r2-cache";
 import { validateSafePublicHttpUrl } from "./url-safety";
@@ -1709,7 +1714,7 @@ function extractArticleBylineNames(html: string, articleUrl: string | null = nul
   const names = new Set<string>();
   for (const match of html.matchAll(/<meta\s+(?:name|property)=["'](?:author|article:author|parsely-author)["']\s+content=["']([^"']+)["'][^>]*>/gi)) {
     const value = match[1]?.trim();
-    if (value) names.add(value);
+    if (value && !/^https?:\/\//i.test(value)) names.add(value);
   }
   for (const match of html.matchAll(/<script\b[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi)) {
     try {
@@ -1721,6 +1726,26 @@ function extractArticleBylineNames(html: string, articleUrl: string | null = nul
       }
     } catch {
       // Ignore malformed publisher metadata.
+    }
+  }
+  if (articleUrl && /<h1\b/i.test(html)) {
+    const existing = Array.from(names);
+    if (existing.length === 0 || areAllPublicationBoilerplateAuthors(existing, articleUrl)) {
+      const { document } = parseHTML(html);
+      const siteName =
+        document.querySelector('meta[property="og:site_name"]')?.getAttribute("content")?.trim() || null;
+      const context = { siteName };
+      if (existing.length === 0 || areAllPublicationBoilerplateAuthors(existing, articleUrl, context)) {
+        const nearH1 = extractNearH1AuthorLinks(document, articleUrl, context);
+        if (
+          nearH1.length > 0 &&
+          (existing.length === 0 ||
+            nearH1.some((candidate) => !isPublicationDeskOrBoilerplateAuthor(candidate.name, articleUrl, context)))
+        ) {
+          names.clear();
+          for (const candidate of nearH1) names.add(candidate.name);
+        }
+      }
     }
   }
   return Array.from(names);
