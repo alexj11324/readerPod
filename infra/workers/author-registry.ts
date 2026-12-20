@@ -1094,7 +1094,7 @@ export function mergeRegistryArticlePair(
   const prevAuthoritative = (prev as { kind_authoritative?: boolean }).kind_authoritative === true;
   const normAuthoritative = (norm as { kind_authoritative?: boolean }).kind_authoritative === true;
   let rawMergedKind: string;
-  let mergedAuthoritative = prevAuthoritative || normAuthoritative;
+  const mergedAuthoritative = prevAuthoritative || normAuthoritative;
   if (hasAudioEvidence) {
     rawMergedKind = "podcast";
   } else if (prevAuthoritative && !normAuthoritative) {
@@ -1178,9 +1178,8 @@ export function mergeRegistryArticlePair(
     reading_time_minutes: prev.reading_time_minutes ?? norm.reading_time_minutes,
     audio_url: mergedAudioUrl,
     content_kind: mergedKind,
-    // Kind/evidence precedence must match createArticleAppender: when the incoming row
-    // carries a more specific archive/adapter-verified kind, its provenance replaces the
-    // weaker sliding-feed evidence instead of first-write-wins.
+    // Keep provenance with the data that determined the type. An inferred
+    // podcast label cannot replace a verified essay's archive link.
     ...((): { evidence_url?: string | null; evidence_source_url?: string | null } => {
       const rank = (kind: string | null | undefined): number => {
         switch (kind) {
@@ -1194,7 +1193,12 @@ export function mergeRegistryArticlePair(
           default: return kind === "article" ? 1 : 0;
         }
       };
-      if (rank(norm.content_kind) > rank(prev.content_kind)) {
+      const preferIncomingEvidence = hasAudioEvidence
+        ? !prev.audio_url && Boolean(norm.audio_url)
+        : prevAuthoritative !== normAuthoritative
+          ? normAuthoritative
+          : rank(norm.content_kind) > rank(prev.content_kind);
+      if (preferIncomingEvidence) {
         return {
           evidence_url: norm.evidence_url ?? prev.evidence_url,
           evidence_source_url: norm.evidence_source_url ?? prev.evidence_source_url,
