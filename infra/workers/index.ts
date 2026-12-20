@@ -59,7 +59,12 @@ import {
 import { handleWebExtract, isBlocklistedDomain, type WebExtractResponse, withheldReading } from "./extract";
 import { readingKey } from "./public-reading";
 import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
-import { handleFeedDirectoryGet, handleFeedResolvePost } from "./feed-directory";
+import { maybeRunScheduledDirectorySync } from "./directory-sync";
+import {
+  handleFeedDirectoryGet,
+  handleFeedDirectoryRefreshPost,
+  handleFeedResolvePost,
+} from "./feed-directory";
 import { handleMediaImageProxy } from "./media-image-proxy";
 import {
   handleHNDigest,
@@ -5325,7 +5330,19 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     if (request.method === "GET" && url.pathname === "/v1/feeds/directory") {
       const limited = checkEdgeRateLimit(request, env, "feeds");
       if (limited) return limited;
-      return handleFeedDirectoryGet(request, env);
+      return handleFeedDirectoryGet(request, env, { ctx });
+    }
+    if (request.method === "POST" && url.pathname === "/v1/feeds/directory/refresh") {
+      if (!hasValidWorkerSecret(request, env)) {
+        return Response.json(
+          {
+            code: "UNAUTHORIZED",
+            message: "X-Worker-Secret is required for live feed directory refresh.",
+          },
+          { status: 401, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      return handleFeedDirectoryRefreshPost(request, env);
     }
     if (request.method === "POST" && url.pathname === "/v1/feeds/resolve") {
       const auth = await verifyOptionalEdgeAuth(request, env, verifiedApiUserId);
@@ -5832,6 +5849,16 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         await runScheduledSyntheticCanary(controller, env, ctx);
       } catch {
         // Canary failures are reported via PostHog; never fail RSS polling cron
+      }
+    }
+
+    // 5. Dynamic authoritative feed directory sync on :15 and :45 ticks (R2 timestamp-gated:
+    //    6h realtime refresh, 24h MIT/CC0 open registry + RSSHub refresh — zero new Crons).
+    if (scheduledDate.getUTCMinutes() % 30 === 15) {
+      try {
+        await maybeRunScheduledDirectorySync(env, scheduledDate);
+      } catch {
+        // Non-fatal: never interrupt Inbox RSS polling or Discover collection
       }
     }
   },

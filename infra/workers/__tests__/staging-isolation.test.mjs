@@ -139,6 +139,8 @@ test("Zone A read-through allowlist permits only public corpus keys and rejects 
   assert.equal(isPublicZoneAReadThroughKey("authors/by-id/auth_1.json"), true);
   assert.equal(isPublicZoneAReadThroughKey("publishers/by-domain/quantamagazine.org.json"), true);
   assert.equal(isPublicZoneAReadThroughKey("publishers/assets/logo.png"), true);
+  assert.equal(isPublicZoneAReadThroughKey("feeds/directory-live/v2.json"), true);
+  assert.equal(isPublicZoneAReadThroughKey("feeds/directory-live/v2-domain-index.json"), true);
 
   // Per-user personalization signals & Zone B/C private content MUST fail closed
   assert.equal(isPublicZoneAReadThroughKey("discover/signals/user_prod_123.json"), false);
@@ -147,6 +149,7 @@ test("Zone A read-through allowlist permits only public corpus keys and rejects 
   assert.equal(isPublicZoneAReadThroughKey("pdfs/doc_1.pdf"), false);
   assert.equal(isPublicZoneAReadThroughKey("sync/snapshot.json"), false);
   assert.equal(isPublicZoneAReadThroughKey("discover/publication/v1/../../signals/user_1.json"), false);
+  assert.equal(isPublicZoneAReadThroughKey("feeds/directory-live/../../users/user_1.json"), false);
   assert.equal(isPublicZoneAReadThroughKey("/discover/catalog_v1.json"), false);
 });
 

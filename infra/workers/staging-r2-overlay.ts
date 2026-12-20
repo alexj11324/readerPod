@@ -27,6 +27,7 @@ const PUBLIC_ZONE_A_PREFIXES: readonly string[] = [
   "cache/classify/v1/",
   "cache/voice-previews/v1/",
   "feeds/apple-podcasts-top/v1/",
+  "feeds/directory-live/",
   "feeds/rsshub-cache/v1/",
   "authors/",
   "publishers/by-domain/",
