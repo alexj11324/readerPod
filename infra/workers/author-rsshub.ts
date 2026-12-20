@@ -146,22 +146,51 @@ export interface Layer1AuthorDiscoveryResult {
   sourceFeeds?: Layer1AuthorSourceFeed[];
 }
 
+// Apply the limit to distinct works, not to feed rows. Later evidence can
+// add explicit coauthors without moving the work or replacing its source.
+function feedArticleCollector(limit: number, keyOf = layer1ArticleDedupKey) {
+  const articles: Layer1Article[] = [];
+  const positions = new Map<string, number>();
+  function append(article: Layer1Article): boolean {
+    const key = keyOf(article.url);
+    if (!key) return false;
+    const index = positions.get(key);
+    if (index !== undefined) {
+      if (article.byline_authors?.length) {
+        const current = articles[index];
+        const authors = [...(current.byline_authors || [])];
+        const normalize = (name: string) => name.trim().normalize("NFC").toLowerCase().replace(/\s+/g, " ");
+        const seen = new Set(authors.map(normalize));
+        for (const name of article.byline_authors) {
+          const normalized = normalize(name);
+          if (!normalized || seen.has(normalized)) continue;
+          authors.push(name.trim());
+          seen.add(normalized);
+        }
+        if (authors.length > (current.byline_authors?.length ?? 0)) {
+          articles[index] = { ...current, byline_authors: authors };
+        }
+      }
+      return false;
+    }
+    if (articles.length >= limit) return false;
+    positions.set(key, articles.length);
+    articles.push(article);
+    return true;
+  }
+  return { articles, append };
+}
+
 export function mergeLayer1AuthorDiscoveryResults(
   primary: Layer1AuthorDiscoveryResult,
   supplemental: Layer1AuthorDiscoveryResult | null,
   maxArticles = MAX_PERSISTED_AUTHOR_ARTICLES
 ): Layer1AuthorDiscoveryResult {
   if (!supplemental) return primary;
-  const seenArticleUrls = new Set(
-    primary.articles.map((article) => layer1ArticleDedupKey(article.url)).filter(Boolean)
-  );
-  const mergedArticles = [...primary.articles];
+  const { articles: mergedArticles, append } = feedArticleCollector(maxArticles);
+  primary.articles.forEach(append);
   for (const article of supplemental.articles) {
-    if (mergedArticles.length >= maxArticles) break;
-    const key = layer1ArticleDedupKey(article.url);
-    if (!key || seenArticleUrls.has(key)) continue;
-    seenArticleUrls.add(key);
-    mergedArticles.push({
+    append({
       ...article,
       evidence_url: article.evidence_url || supplemental.discoveryFeedUrl || supplemental.feedUrl || null,
       evidence_source_url:
@@ -819,7 +848,9 @@ export function parseFeedDocument(
   const limit = Math.max(1, maxArticles);
   // A publisher feed can contain thousands of unrelated posts before the first
   // target byline. Apply the caller's limit to matches, inside the parser's byte budget.
-  const canonical = parseCompleteCanonicalFeed(rawText, feedUrl, undefined, contentType);
+  const canonical = parseCompleteCanonicalFeed(rawText, feedUrl, undefined, contentType, {
+    preserveDuplicateUrls: true,
+  });
   if (!canonical) return null;
 
   // A publication can redirect its native feed to a custom domain or vice versa.
@@ -832,7 +863,7 @@ export function parseFeedDocument(
     return url;
   };
 
-  const articles: Layer1Article[] = [];
+  const { articles, append } = feedArticleCollector(limit);
   const authorEvidenceNames: string[] = [];
   const authorEvidenceGroups: string[][] = [];
   const channelIdentityNames = canonical.channel_identity_names || [];
@@ -854,7 +885,7 @@ export function parseFeedDocument(
     const credits = entry.has_explicit_authorship ? entry.authors : [];
     authorEvidenceNames.push(...entry.authors);
     authorEvidenceGroups.push([...entry.authors]);
-    if (articles.length >= limit) continue;
+    if (articles.length >= limit && !credits.length) continue;
     // A named column can omit repeated signatures, but an inherited credit
     // naming a different writer still rules the item out.
     if (targetName && !entry.has_explicit_authorship && entry.authors.length &&
@@ -889,7 +920,7 @@ export function parseFeedDocument(
     // otherwise catalog/event rows or mismatched bylines can starve valid older target works.
     if (!layer1ArticleMatchesTargetByline(candidate, targetInput)) continue;
     if (!isCleanAuthorWorkItem(candidate, { isPersonalSite: true })) continue;
-    articles.push(candidate);
+    append(candidate);
   }
 
   return {
@@ -1575,7 +1606,7 @@ async function paginateParsedFeed(
     isPersonalSite?: boolean;
   } = {}
 ): Promise<ParsedFeedDocument> {
-  const maxArticles = Math.max(1, Math.min(LAYER1_MAX_ARTICLES, options.maxArticles ?? LAYER1_MAX_ARTICLES));
+  const maxArticles = Math.max(1, Math.min(MAX_PERSISTED_AUTHOR_ARTICLES, options.maxArticles ?? LAYER1_MAX_ARTICLES));
   const maxPages = Math.max(1, Math.min(6, options.maxPages ?? DEFAULT_MAX_FEED_PAGES));
   const paginationTimeoutMs = options.paginationTimeoutMs ?? PAGINATION_FETCH_TIMEOUT_MS;
 
@@ -1588,10 +1619,8 @@ async function paginateParsedFeed(
     return firstPage;
   }
 
-  const mergedArticles: Layer1Article[] = [...firstPage.articles];
-  const seenArticleUrls = new Set<string>(
-    mergedArticles.map((a) => a.url.trim().toLowerCase().replace(/\/+$/, ""))
-  );
+  const { articles: mergedArticles, append } = feedArticleCollector(maxArticles);
+  firstPage.articles.forEach(append);
   const distinctAuthorSet = new Set<string>(firstPage.distinctAuthors);
   const visitedFeedUrls = new Set<string>([firstPage.feedUrl.trim().toLowerCase()]);
   let currentNextUrl = firstPage.nextPageUrl || null;
@@ -1611,10 +1640,10 @@ async function paginateParsedFeed(
     if (visitedFeedUrls.has(nextKey)) break;
     visitedFeedUrls.add(nextKey);
 
-    const remaining = maxArticles - mergedArticles.length;
     const parsedPage = await fetchAndParseFeed(nextUrl, {
       timeoutMs: paginationTimeoutMs,
-      maxArticles: Math.max(remaining, firstPage.articles.length),
+      // Repeated entries at the front of the next page do not consume free slots.
+      maxArticles,
       authorName: options.authorName,
       isPersonalSite: options.isPersonalSite,
     });
@@ -1629,26 +1658,23 @@ async function paginateParsedFeed(
       distinctAuthorSet.add(author);
     }
     for (const article of parsedPage.articles) {
-      if (mergedArticles.length >= maxArticles) break;
-      const urlKey = article.url.trim().toLowerCase().replace(/\/+$/, "");
-      if (!urlKey || seenArticleUrls.has(urlKey)) continue;
-      seenArticleUrls.add(urlKey);
-      mergedArticles.push(article);
-      addedCount += 1;
+      if (append(article)) addedCount += 1;
     }
 
     currentNextUrl = parsedPage.nextPageUrl || null;
-    if (addedCount === 0 && parsedPage.articles.length > 0) {
-      // Server ignored `?paged=N` and returned duplicate visible items -> stop immediately.
-      // If every scanned entry was filtered as noise, keep following the bounded pagination
-      // chain instead of mistaking editorial filtering for end-of-feed.
+    if (currentNextUrl && visitedFeedUrls.has(currentNextUrl.trim().toLowerCase())) {
+      currentNextUrl = null;
       break;
     }
+    // A repeated guessed page ends the walk. A fresh explicit next link
+    // can lead to older works even if every visible row overlapped.
+    if (!currentNextUrl && addedCount === 0 && parsedPage.articles.length > 0) break;
   }
 
   return {
     ...firstPage,
-    articles: mergedArticles.slice(0, maxArticles),
+    articles: mergedArticles,
+    nextPageUrl: currentNextUrl,
     distinctAuthors: Array.from(distinctAuthorSet),
   };
 }
@@ -1708,7 +1734,7 @@ export function feedUrlMatchesProfilePrefix(feedUrl: string, profileUrl: string)
  *      suffixes (`<profileUrl>/rss`, `<profileUrl>/feed`, etc.).
  *   3. Personal-site `<link rel="alternate">` and common root feed paths (ONLY when `isPersonalSite` is true).
  *
- * Returns up to 30 real parsed articles plus feed avatar/bio/distinctAuthors.
+ * Returns the requested bibliography plus feed avatar/bio/distinctAuthors.
  */
 async function discoverAuthorViaLayer1FirstHit(
   input: Layer1AuthorDiscoveryInput,
@@ -1868,15 +1894,10 @@ async function discoverAuthorViaLayer1FirstHit(
           canonicalMetadataResult ||
           articleResults[0] ||
           rssHubResults[0];
-        const seenArticleUrls = new Set<string>();
-        const mergedArticles: Layer1Article[] = [];
+        const { articles: mergedArticles, append } = feedArticleCollector(maxArticles);
         const mergeArticlesFrom = (result: Layer1AuthorDiscoveryResult) => {
           for (const article of result.articles) {
-            if (mergedArticles.length >= maxArticles) break;
-            const key = layer1ArticleDedupKey(article.url);
-            if (!key || seenArticleUrls.has(key)) continue;
-            seenArticleUrls.add(key);
-            mergedArticles.push({
+            append({
               ...article,
               evidence_url: article.evidence_url || result.discoveryFeedUrl || result.feedUrl || null,
               evidence_source_url: article.evidence_source_url || result.discoverySourceUrl || result.rsshubRouteSourceUrl || null,
@@ -2441,26 +2462,22 @@ function mergeLayer1DiscoveryResults(
   })[0];
   const orderedEntries = [primaryEntry, ...entries.filter((entry) => entry !== primaryEntry)];
 
-  const seenArticles = new Set<string>();
-  const mergedArticles: Layer1Article[] = [];
+  const { articles: mergedArticles, append } = feedArticleCollector(maxArticles, normalizeLayer1ArticleDedupeKey);
   const articleIndexes = orderedEntries.map(() => 0);
-  while (mergedArticles.length < maxArticles) {
-    let progressed = false;
-    for (let entryIndex = 0; entryIndex < orderedEntries.length && mergedArticles.length < maxArticles; entryIndex += 1) {
-      const articles = orderedEntries[entryIndex].result.articles;
-      while (articleIndexes[entryIndex] < articles.length) {
-        const article = articles[articleIndexes[entryIndex]];
-        articleIndexes[entryIndex] += 1;
-        const key = normalizeLayer1ArticleDedupeKey(article.url);
-        if (!key || seenArticles.has(key)) continue;
-        seenArticles.add(key);
-        mergedArticles.push(article);
+  // Keep round-robin admission. After the last slot is taken, finish the
+  // already downloaded rows so a later source can still supply a byline.
+  let progressed: boolean;
+  do {
+    progressed = false;
+    for (let i = 0; i < orderedEntries.length; i += 1) {
+      const articles = orderedEntries[i].result.articles;
+      while (articleIndexes[i] < articles.length) {
+        if (!append(articles[articleIndexes[i]++])) continue;
         progressed = true;
         break;
       }
     }
-    if (!progressed) break;
-  }
+  } while (progressed);
 
   const sourceFeeds: Layer1AuthorSourceFeed[] = [];
   const seenSourceFeeds = new Set<string>();
@@ -2508,7 +2525,7 @@ export async function discoverAuthorViaLayer1(
   input: Layer1AuthorDiscoveryInput,
   env?: RssHubEnv
 ): Promise<Layer1AuthorDiscoveryResult> {
-  const maxArticles = input.maxArticles ?? LAYER1_MAX_ARTICLES;
+  const maxArticles = input.maxArticles ?? MAX_PERSISTED_AUTHOR_ARTICLES;
   const firstHit = await discoverAuthorViaLayer1FirstHit(input, env);
 
   const rawSources = [
