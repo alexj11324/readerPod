@@ -6,7 +6,29 @@ import SwiftUI
 extension ArticleReaderView {
     var notebookRecallTaskKey: String {
         let current = liveItem
-        return "\(current.id)|\(current.articleID)|b\(displayBlocks.count)|a\(store.annotationsRevision)|d\(isRelatedNotesDismissed)"
+        let authorKey = current.authorID ?? current.authors.joined(separator: ",")
+        let tagsKey = current.tags.joined(separator: ",")
+        return "\(current.id)|\(current.articleID)|b\(displayBlocks.count)|a\(store.annotationsRevision)|t\(tagsKey)|au\(authorKey)|d\(isRelatedNotesDismissed)"
+    }
+
+    static func cleanRecallAuthorName(for item: LibraryItemViewModel) -> String? {
+        let cleanAuthors = item.authors
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter {
+                !$0.isEmpty
+                    && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0)
+                    && !LiveWebArticleExtractor.isAggregatorWrapperHost($0)
+            }
+        guard !cleanAuthors.isEmpty else { return nil }
+        return cleanAuthors.joined(separator: ", ")
+    }
+
+    static func cleanRecallDomain(for item: LibraryItemViewModel) -> String {
+        let publisherDomain = item.effectivePublisherDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !publisherDomain.isEmpty {
+            return publisherDomain
+        }
+        return item.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     func resetRelatedNotesState() {
@@ -84,30 +106,62 @@ extension ArticleReaderView {
             return
         }
 
+        let currentDomain = Self.cleanRecallDomain(for: current)
         let context = NotebookRecallArticleContext(
             itemID: current.id,
             articleID: current.articleID,
             title: current.title,
             tags: current.tags,
-            plainTextSample: String(sample.prefix(6_000))
+            plainTextSample: String(sample.prefix(6_000)),
+            authorName: Self.cleanRecallAuthorName(for: current),
+            authorID: current.authorID,
+            sourceDomain: currentDomain.isEmpty ? nil : currentDomain
         )
 
+        struct RecallItemMetadata {
+            let title: String
+            let sourceDomain: String
+            let authorName: String?
+            let authorID: String?
+            let tags: [String]
+        }
+
         let itemMetadataByID = Dictionary(
-            store.items.map { ($0.id, ($0.title, $0.sourceDomain)) },
+            store.items.map { item in
+                (
+                    item.id,
+                    RecallItemMetadata(
+                        title: item.title,
+                        sourceDomain: Self.cleanRecallDomain(for: item),
+                        authorName: Self.cleanRecallAuthorName(for: item),
+                        authorID: item.authorID,
+                        tags: item.tags
+                    )
+                )
+            },
             uniquingKeysWith: { first, _ in first }
         )
         let itemMetadataByArticleID = Dictionary(
-            store.items.compactMap { item -> (String, (String, String))? in
+            store.items.compactMap { item -> (String, RecallItemMetadata)? in
                 guard !item.articleID.isEmpty else { return nil }
-                return (item.articleID, (item.title, item.sourceDomain))
+                return (
+                    item.articleID,
+                    RecallItemMetadata(
+                        title: item.title,
+                        sourceDomain: Self.cleanRecallDomain(for: item),
+                        authorName: Self.cleanRecallAuthorName(for: item),
+                        authorID: item.authorID,
+                        tags: item.tags
+                    )
+                )
             },
             uniquingKeysWith: { first, _ in first }
         )
 
         let recallHighlights: [NotebookRecallHighlight] = store.annotations.map { ann in
-            let fallbackMeta = itemMetadataByID[ann.itemID] ?? itemMetadataByArticleID[ann.articleID]
-            let title = ann.articleTitle.isEmpty ? (fallbackMeta?.0 ?? "") : ann.articleTitle
-            let domain = ann.sourceDomain.isEmpty ? (fallbackMeta?.1 ?? "") : ann.sourceDomain
+            let sourceMeta = itemMetadataByID[ann.itemID] ?? itemMetadataByArticleID[ann.articleID]
+            let title = ann.articleTitle.isEmpty ? (sourceMeta?.title ?? "") : ann.articleTitle
+            let domain = ann.sourceDomain.isEmpty ? (sourceMeta?.sourceDomain ?? "") : ann.sourceDomain
             return NotebookRecallHighlight(
                 annotationID: ann.id,
                 itemID: ann.itemID,
@@ -118,7 +172,10 @@ extension ArticleReaderView {
                 quote: ann.quotedText,
                 note: ann.noteBody,
                 highlightColor: ReaderPodCore.HighlightColor(rawValue: ann.color.rawValue) ?? .yellow,
-                createdAt: ann.createdAt
+                createdAt: ann.createdAt,
+                authorName: sourceMeta?.authorName,
+                authorID: sourceMeta?.authorID,
+                tags: sourceMeta?.tags ?? []
             )
         }
 
@@ -163,7 +220,7 @@ extension ArticleReaderView {
     }
 
     private func compareRelatedNoteMatchInFolio(_ match: NotebookRecallMatch) {
-        let prompt = buildRelatedNoteComparativePrompt(for: match)
+        let prompt = Self.buildRelatedNoteComparativePrompt(for: match)
         pendingSheetAfterDismiss = .folio(
             selectedBlock: nil,
             selectedQuote: nil,
@@ -172,11 +229,49 @@ extension ArticleReaderView {
         activeSheet = nil
     }
 
-    private func buildRelatedNoteComparativePrompt(for match: NotebookRecallMatch) -> String {
+    static func connectionPromptReason(for connection: NotebookRecallConnection?) -> String? {
+        guard let connection else { return nil }
+        switch connection {
+        case .sameAuthor(let author):
+            let clean = author.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            return String(localized: "Connection: both articles are by \(clean).")
+        case .sharedConcept(let concept):
+            let clean = concept.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            return String(localized: "Connection: both discuss \(clean).")
+        case .sharedTag(let tag):
+            let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return nil }
+            return String(localized: "Connection: both are tagged \(clean).")
+        case .relatedPassage(let terms):
+            let cleanTerms = terms
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !cleanTerms.isEmpty else { return nil }
+            let joined = cleanTerms.prefix(3).joined(separator: ", ")
+            return String(localized: "Connection: related ideas around \(joined).")
+        }
+    }
+
+    static func buildRelatedNoteComparativePrompt(for match: NotebookRecallMatch) -> String {
         let sourceTitle = match.highlight.articleTitle.isEmpty
             ? String(localized: "an earlier article")
             : match.highlight.articleTitle
         let trimmedNote = match.highlight.note.trimmingCharacters(in: .whitespacesAndNewlines)
+        let connectionLine = connectionPromptReason(for: match.primaryConnection)
+
+        if let connectionLine {
+            if trimmedNote.isEmpty {
+                return String(
+                    localized: "Compare this current article with a highlight I saved earlier from \"\(sourceTitle)\":\n\"\(match.highlight.quote)\"\n\(connectionLine)\nWhere do the two ideas agree, contrast, or build on each other?"
+                )
+            }
+            return String(
+                localized: "Compare this current article with a highlight and note I saved earlier from \"\(sourceTitle)\":\n\"\(match.highlight.quote)\"\nMy note: \(trimmedNote)\n\(connectionLine)\nWhere do the two ideas agree, contrast, or build on each other?"
+            )
+        }
+
         if trimmedNote.isEmpty {
             return String(
                 localized: "Compare this current article with a highlight I saved earlier from \"\(sourceTitle)\":\n\"\(match.highlight.quote)\"\nWhere do the two ideas agree, contrast, or build on each other?"

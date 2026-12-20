@@ -328,4 +328,374 @@ struct NotebookRecallEngineTests {
         #expect(elapsedMS < 15.0, "Expected < 15ms Release recall for 1,000 highlights; took \(elapsedMS)ms")
         #endif
     }
+
+    // MARK: - Deterministic Link-Graph Tests (Author / Entity / Wiki-Link / CJK / Tag)
+
+    @Test("Recalls cross-article highlights by the same author via authorID or normalized authorName even when wording differs")
+    func recallsSameAuthorAcrossDistinctArticlesWithDifferentWording() {
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-pg-2",
+            articleID: "art-pg-2",
+            title: "How to Do Great Work",
+            plainTextSample: "Curiosity and independent ambition compound quietly over decades when you choose problems that genuinely pull at you.",
+            authorName: "Paul Graham",
+            authorID: "author-pg-canonical",
+            sourceDomain: "paulgraham.com"
+        )
+
+        let highlights = [
+            // Exact authorID match with completely disjoint vocabulary
+            NotebookRecallHighlight(
+                annotationID: "h-pg-by-id",
+                itemID: "item-pg-1",
+                articleID: "art-pg-1",
+                articleTitle: "Maker's Schedule, Manager's Schedule",
+                sourceDomain: "paulgraham.com",
+                locatorID: "blk_4",
+                quote: "A single meeting can blow a whole afternoon by breaking it into two pieces each too small to do anything hard in.",
+                authorName: "Paul Graham",
+                authorID: "author-pg-canonical"
+            ),
+            // Normalized authorName match (handle suffix & casing normalized) when authorID absent
+            NotebookRecallHighlight(
+                annotationID: "h-pg-by-name",
+                itemID: "item-pg-0",
+                articleID: "art-pg-0",
+                articleTitle: "Taste for Makers",
+                sourceDomain: "paulgraham.com",
+                locatorID: "blk_9",
+                quote: "Good design is simple, timeless, and solves the right problem cleanly.",
+                authorName: "paul graham (@paulg)"
+            ),
+            // Fail-closed disambiguation: same display name, DIFFERENT canonical authorID -> must NOT match
+            NotebookRecallHighlight(
+                annotationID: "h-different-person-same-name",
+                itemID: "item-other-pg",
+                articleID: "art-other-pg",
+                articleTitle: "Gardening Tips for Spring",
+                sourceDomain: "gardening.example.com",
+                locatorID: "blk_2",
+                quote: "Composting fallen leaves improves soil drainage before planting tomatoes.",
+                authorName: "Paul Graham",
+                authorID: "author-gardener-other"
+            ),
+            // Same article by same author -> strictly excluded!
+            NotebookRecallHighlight(
+                annotationID: "h-same-article",
+                itemID: "item-pg-2",
+                articleID: "art-pg-2",
+                articleTitle: "How to Do Great Work",
+                sourceDomain: "paulgraham.com",
+                locatorID: "blk_1",
+                quote: "Curiosity compounds quietly.",
+                authorName: "Paul Graham",
+                authorID: "author-pg-canonical"
+            )
+        ]
+
+        let matches = NotebookRecallEngine.findMatches(for: currentArticle, in: highlights)
+        #expect(matches.count == 2)
+        #expect(Set(matches.map(\.highlight.annotationID)) == Set(["h-pg-by-id", "h-pg-by-name"]))
+        for match in matches {
+            #expect(match.primaryConnection == .sameAuthor("Paul Graham"))
+            #expect(match.connections.contains(.sameAuthor("Paul Graham")))
+        }
+    }
+
+    @Test("Rejects generic placeholder author names like Staff or Editor to prevent false same-author links")
+    func rejectsGenericPlaceholderAuthors() {
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-news-1",
+            articleID: "art-news-1",
+            title: "Central Bank Holds Benchmark Rate Steady",
+            plainTextSample: "Policymakers kept overnight interest rates unchanged while monitoring quarterly inflation.",
+            authorName: "Editorial Staff",
+            sourceDomain: "news.example.com"
+        )
+        let unrelatedHighlight = NotebookRecallHighlight(
+            annotationID: "h-staff",
+            itemID: "item-news-2",
+            articleID: "art-news-2",
+            articleTitle: "Alpine Ski Resort Opens Early",
+            sourceDomain: "travel.example.com",
+            locatorID: "blk_1",
+            quote: "Fresh powder coated the northern gondola slopes ahead of December.",
+            authorName: "Staff"
+        )
+        let exactGeneric = NotebookRecallHighlight(
+            annotationID: "h-staff-exact",
+            itemID: "item-news-3",
+            articleID: "art-news-3",
+            articleTitle: "Vintage Camera Auction Results",
+            sourceDomain: "auction.example.com",
+            locatorID: "blk_2",
+            quote: "Rangefinder lenses from the 1960s fetched record bids.",
+            authorName: "Editorial Team"
+        )
+
+        let staffArticle = NotebookRecallArticleContext(
+            itemID: "item-staff-a",
+            articleID: "art-staff-a",
+            title: "Oceanography Expedition Update",
+            plainTextSample: "Deep-sea submersibles mapped hydrothermal vents along the ridge.",
+            authorName: "Staff"
+        )
+
+        #expect(NotebookRecallEngine.findMatches(for: currentArticle, in: [unrelatedHighlight, exactGeneric]).isEmpty)
+        #expect(NotebookRecallEngine.findMatches(for: staffArticle, in: [unrelatedHighlight]).isEmpty)
+    }
+
+    @Test("DeterministicEntityExtractor extracts wiki-links, capitalized proper nouns & technical terms while filtering sentence-initial stopwords")
+    func deterministicEntityExtractorEnglishAndWikiLinks() {
+        let sample = """
+        The Liquid Glass chrome stays responsive in SwiftUI. This approach avoids layout shifts.
+        When PostgreSQL runs behind Cloudflare Workers, RevenueCat and Apple Silicon keep latency low.
+        However, simple abstractions still matter. After deployment, see [[Spaced Repetition]] and [[Liquid Glass|glass UI]].
+        HOW TO READ BOOKS FASTER should not be treated as an entity.
+        """
+
+        let entities = DeterministicEntityExtractor.extract(from: sample)
+        let canonicals = Set(entities.map(\.canonical))
+
+        // Must extract explicit wiki-links, multi-word proper nouns, and CamelCase technical terms
+        #expect(canonicals.contains("spaced repetition"))
+        #expect(canonicals.contains("liquid glass"))
+        #expect(canonicals.contains("swiftui"))
+        #expect(canonicals.contains("postgresql"))
+        #expect(canonicals.contains("cloudflare workers"))
+        #expect(canonicals.contains("revenuecat"))
+        #expect(canonicals.contains("apple silicon"))
+
+        // Wiki-link wins kind precedence for [[Liquid Glass|glass UI]]
+        let liquidGlass = entities.first { $0.canonical == "liquid glass" }
+        #expect(liquidGlass?.kind == .wikiLink)
+
+        // Must reject sentence-initial stopwords & shouting ALL-CAPS phrases
+        for noise in ["the", "this", "when", "however", "after", "the liquid glass", "how to read books"] {
+            #expect(!canonicals.contains(noise), "Unexpected noisy entity extracted: \(noise)")
+        }
+
+        // Pure stopword sentences produce zero entities
+        let pureStopwords = "The quick brown fox jumps. This works well. When rain falls, however, people stay inside. After dinner, everyone rested."
+        #expect(DeterministicEntityExtractor.extract(from: pureStopwords).isEmpty)
+    }
+
+    @Test("Recalls highlights via explicit [[wiki-links]] and shared English entities with highest connection priority")
+    func recallsViaWikiLinksAndSharedEnglishConcepts() {
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-edge-now",
+            articleID: "art-edge-now",
+            title: "Deploying Low-Latency Services on Cloudflare Workers",
+            plainTextSample: """
+            Running stateless edge logic on Cloudflare Workers alongside PostgreSQL connection pooling
+            dramatically reduces cold-start tail latency for global mobile readers.
+            """
+        )
+
+        let highlights = [
+            // Explicit [[wiki-link]] in user note (different prose wording in quote!)
+            NotebookRecallHighlight(
+                annotationID: "h-wikilink",
+                itemID: "item-wl-1",
+                articleID: "art-wl-1",
+                articleTitle: "Personal Architecture Notebook",
+                sourceDomain: "notes.example.com",
+                locatorID: "blk_1",
+                quote: "Moving routing closer to users eliminates cross-ocean TCP handshakes.",
+                note: "Remember this pattern for [[Cloudflare Workers]] deployments."
+            ),
+            // Shared CamelCase technical entity (PostgreSQL) without wiki-link
+            NotebookRecallHighlight(
+                annotationID: "h-entity",
+                itemID: "item-pg-ent",
+                articleID: "art-pg-ent",
+                articleTitle: "Schema Safety in Production",
+                sourceDomain: "db.example.com",
+                locatorID: "blk_5",
+                quote: "PostgreSQL metadata-only defaults let teams add columns without rewriting large tables."
+            ),
+            // Unrelated highlight starting with stopwords
+            NotebookRecallHighlight(
+                annotationID: "h-noise",
+                itemID: "item-noise-stop",
+                articleID: "art-noise-stop",
+                articleTitle: "Evening Walks",
+                sourceDomain: "journal.example.com",
+                locatorID: "blk_2",
+                quote: "However, walking through autumn parks clears the mind. After sunset, streetlights flicker on.",
+                note: "This habit feels calming."
+            )
+        ]
+
+        let matches = NotebookRecallEngine.findMatches(for: currentArticle, in: highlights)
+        #expect(matches.count == 2)
+        #expect(matches.first?.highlight.annotationID == "h-wikilink")
+        #expect(matches.first?.primaryConnection == .sharedConcept("Cloudflare Workers"))
+
+        let pgMatch = matches.first { $0.highlight.annotationID == "h-entity" }
+        #expect(pgMatch?.primaryConnection == .sharedConcept("PostgreSQL"))
+    }
+
+    @Test("DeterministicEntityExtractor extracts CJK quoted concepts (《》/「」/『』/“”) and recalls cross-article Chinese/Japanese notes")
+    func extractsAndRecallsCJKQuotedConcepts() {
+        let cjkText = """
+        在深度阅读中，《卡片盒笔记法》与「第一性原理」和『深度阅读』常被反复提及，
+        作者把这种方法称为“间隔重复”，但她说：“今天天气很好，我们一起去公园散步吧。”
+        单字“好”和超长句子《这是一段超过十六个汉字而且非常冗长不应该被当成核心概念提取的句子》应被过滤。
+        """
+
+        let extracted = DeterministicEntityExtractor.extractQuotedCJKConcepts(from: cjkText)
+        let canonicals = Set(extracted.map(\.canonical))
+
+        #expect(canonicals.contains("卡片盒笔记法"))
+        #expect(canonicals.contains("第一性原理"))
+        #expect(canonicals.contains("深度阅读"))
+        #expect(canonicals.contains("间隔重复"))
+        #expect(!canonicals.contains("好"))
+        #expect(!canonicals.contains("今天天气很好，我们一起去公园散步吧。"))
+        #expect(!canonicals.contains("这是一段超过十六个汉字而且非常冗长不应该被当成核心概念提取的句子"))
+
+        // Cross-article recall via CJK quoted concept even when rest of sentence differs
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-zh-now",
+            articleID: "art-zh-now",
+            title: "长期写作的底层方法",
+            plainTextSample: "许多高产作家在整理灵感时都会重新审视《卡片盒笔记法》带来的复利效应。"
+        )
+        let pastHighlights = [
+            NotebookRecallHighlight(
+                annotationID: "h-zh-concept",
+                itemID: "item-zh-prev",
+                articleID: "art-zh-prev",
+                articleTitle: "阅读与思考习惯",
+                sourceDomain: "book.example.com",
+                locatorID: "blk_3",
+                quote: "把零散想法写成独立卡片，而不是按文件夹死板归档。",
+                note: "呼应了「卡片盒笔记法」的核心原则。"
+            ),
+            NotebookRecallHighlight(
+                annotationID: "h-zh-noise",
+                itemID: "item-zh-noise",
+                articleID: "art-zh-noise",
+                articleTitle: "手冲咖啡水温控制",
+                sourceDomain: "coffee.example.com",
+                locatorID: "blk_1",
+                quote: "浅烘豆建议用九十二度热水焖蒸三十秒。"
+            )
+        ]
+
+        let matches = NotebookRecallEngine.findMatches(for: currentArticle, in: pastHighlights)
+        #expect(matches.count == 1)
+        #expect(matches.first?.highlight.annotationID == "h-zh-concept")
+        #expect(matches.first?.primaryConnection == .sharedConcept("卡片盒笔记法"))
+    }
+
+    @Test("Recalls highlights sharing normalized case-insensitive user tags and ignores system state tags")
+    func recallsSharedUserTags() {
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-tag-now",
+            articleID: "art-tag-now",
+            title: "Designing Calm Reading Surfaces",
+            tags: ["Typography", "iOS-Craft", "queue"],
+            plainTextSample: "Generous vertical rhythm and crisp serif headings let long essays breathe on small screens."
+        )
+
+        let highlights = [
+            NotebookRecallHighlight(
+                annotationID: "h-tag-hit",
+                itemID: "item-tag-past",
+                articleID: "art-tag-past",
+                articleTitle: "Swiss Grid History",
+                sourceDomain: "design.example.com",
+                locatorID: "blk_6",
+                quote: "Baseline alignment gives dense pages an effortless sense of order.",
+                tags: ["#ios_craft"]
+            ),
+            // Only shares system-state tag "queue" -> must NOT trigger false positive!
+            NotebookRecallHighlight(
+                annotationID: "h-system-tag-only",
+                itemID: "item-tag-sys",
+                articleID: "art-tag-sys",
+                articleTitle: "Marine Biology Notes",
+                sourceDomain: "ocean.example.com",
+                locatorID: "blk_1",
+                quote: "Coral polyps build calcium carbonate reefs in sunlit shallow waters.",
+                tags: ["queue"]
+            )
+        ]
+
+        let matches = NotebookRecallEngine.findMatches(for: currentArticle, in: highlights)
+        #expect(matches.count == 1)
+        #expect(matches.first?.highlight.annotationID == "h-tag-hit")
+        #expect(matches.first?.primaryConnection == .sharedTag("ios_craft"))
+    }
+
+    @Test("Orders multi-signal connections strongest first (wiki-link > sameAuthor > sharedConcept > sharedTag > relatedPassage)")
+    func ordersConnectionsStrongestFirst() {
+        let currentArticle = NotebookRecallArticleContext(
+            itemID: "item-multi-now",
+            articleID: "art-multi-now",
+            title: "SwiftUI Animation Performance and Liquid Glass",
+            tags: ["swiftui-craft"],
+            plainTextSample: """
+            Building fluid SwiftUI interfaces with Liquid Glass requires keeping frame pacing steady
+            and avoiding unnecessary view invalidation across scrolling lists.
+            """,
+            authorName: "Jane Doe",
+            authorID: "author-jane-doe"
+        )
+
+        let highlight = NotebookRecallHighlight(
+            annotationID: "h-multi",
+            itemID: "item-multi-past",
+            articleID: "art-multi-past",
+            articleTitle: "Rendering Pipelines on iOS",
+            sourceDomain: "swift.example.com",
+            locatorID: "blk_8",
+            quote: "Avoiding unnecessary view invalidation keeps SwiftUI scrolling lists steady at 120Hz.",
+            note: "Connects directly to [[Liquid Glass]] chrome rules.",
+            authorName: "Jane Doe",
+            authorID: "author-jane-doe",
+            tags: ["swiftui-craft"]
+        )
+
+        let matches = NotebookRecallEngine.findMatches(for: currentArticle, in: [highlight])
+        #expect(matches.count == 1)
+        let connections = matches.first?.connections ?? []
+        #expect(connections.count >= 4)
+        #expect(connections.first == .sharedConcept("Liquid Glass"))
+        #expect(connections.contains(.sameAuthor("Jane Doe")))
+        #expect(connections.contains(.sharedTag("swiftui-craft")))
+
+        if let wlIdx = connections.firstIndex(of: .sharedConcept("Liquid Glass")),
+           let authorIdx = connections.firstIndex(of: .sameAuthor("Jane Doe")),
+           let tagIdx = connections.firstIndex(of: .sharedTag("swiftui-craft")) {
+            #expect(wlIdx < authorIdx)
+            #expect(authorIdx < tagIdx)
+        }
+    }
+
+    @Test("Entity extraction stays under 5ms on 6,000-character bilingual article in Release builds")
+    func entityExtractionPerformanceBudget() {
+        let bilingualSample = String(
+            repeating: "When Cloudflare Workers queries PostgreSQL behind Liquid Glass and SwiftUI, 《卡片盒笔记法》与「第一性原理」和 [[Spaced Repetition]] stay responsive on Apple Silicon. ",
+            count: 42
+        )
+        _ = DeterministicEntityExtractor.extract(from: bilingualSample)
+
+        let clock = ContinuousClock()
+        var extracted: [ExtractedEntity] = []
+        let elapsed = clock.measure {
+            extracted = DeterministicEntityExtractor.extract(from: bilingualSample)
+        }
+        #expect(!extracted.isEmpty)
+
+        let elapsedMS = Double(elapsed.components.seconds) * 1_000.0
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000.0
+        #if DEBUG
+        #expect(elapsedMS < 500.0, "Unexpected Debug/TSan slowdown in DeterministicEntityExtractor: \(elapsedMS)ms")
+        #else
+        #expect(elapsedMS < 5.0, "Expected < 5ms Release entity extraction; took \(elapsedMS)ms")
+        #endif
+    }
 }

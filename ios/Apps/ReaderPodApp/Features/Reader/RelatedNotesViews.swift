@@ -216,19 +216,10 @@ private struct RelatedNoteMatchCard: View {
                 )
             }
 
-            // Matched Context Keywords
-            if !match.matchedTerms.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "link")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .accessibilityHidden(true)
-
-                    Text("Connected via \(match.matchedTerms.joined(separator: " · "))")
-                        .font(DesignTokens.Typography.caption)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .lineLimit(2)
-                }
+            // Deterministic Connection Reason Chip (AX3 Dynamic Type safe — wraps cleanly without clipping)
+            if let primaryConnection = match.primaryConnection {
+                RelatedNoteConnectionChipView(connection: primaryConnection)
+                    .accessibilityIdentifier("reader.relatedNotes.connection.\(match.id)")
             }
 
             // Two Crisp Actions (Adaptive Stack at Accessibility Text Sizes)
@@ -279,5 +270,67 @@ private struct RelatedNoteMatchCard: View {
         }
         .buttonStyle(.plain)
         .accessibilityIdentifier("reader.relatedNotes.compare.\(match.id)")
+    }
+}
+
+// MARK: - Editorial Connection Reason Presentation
+
+extension NotebookRecallConnection {
+    var systemImageName: String {
+        switch self {
+        case .sameAuthor:
+            return "person"
+        case .sharedConcept:
+            return "link"
+        case .sharedTag:
+            return "tag"
+        case .relatedPassage:
+            return "text.quote"
+        }
+    }
+
+    var localizedChipLabel: String {
+        switch self {
+        case .sameAuthor(let author):
+            return String(localized: "Same author · \(author)")
+        case .sharedConcept(let concept):
+            return String(localized: "Shared concept · \(concept)")
+        case .sharedTag(let tag):
+            return String(localized: "Shared topic · \(tag)")
+        case .relatedPassage(let terms):
+            let clean = terms
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if clean.isEmpty {
+                return String(localized: "Related passage")
+            }
+            return String(localized: "Related passage · \(clean.prefix(3).joined(separator: " · "))")
+        }
+    }
+}
+
+private struct RelatedNoteConnectionChipView: View {
+    let connection: NotebookRecallConnection
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.xs) {
+            Image(systemName: connection.systemImageName)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .accessibilityHidden(true)
+
+            Text(connection.localizedChipLabel)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.sm)
+        .padding(.vertical, 6)
+        .background(
+            DesignTokens.Colors.elevatedSurface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+        )
+        .accessibilityElement(children: .combine)
     }
 }
