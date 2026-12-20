@@ -406,6 +406,9 @@ export interface UserSignalProfile {
   recent_signals: Array<UserSignalRecord & {
     applied_penalty?: { topics: Array<[string, number]>; source: number };
   }>;
+  // Private ordering only. Retain no score receipt after the event ages
+  // out of recent_signals, even when its ordering still matters for retries.
+  previous_feedback?: Array<[url: string, recordedAt: string]>;
   seen_impressions?: Record<string, SeenImpressionEntry>;
   opened_urls?: Record<string, string>;
 }
@@ -5844,6 +5847,13 @@ export function computeExposureFatiguePenalty(
   return Math.min(EXPOSURE_FATIGUE_MAX_PENALTY, primary + secondary);
 }
 
+const MAX_DISMISSED_URLS = 200;
+const MAX_RECENT_SIGNALS = 100;
+
+function isDismissalOrUndo(record: UserSignalRecord): boolean {
+  return record.signal === "dismiss" || record.signal === "thumbs_down" || record.signal === "undo_not_interested";
+}
+
 export function applySignalToProfile(
   existing: UserSignalProfile | null,
   userId: string,
@@ -5891,16 +5901,18 @@ export function applySignalToProfile(
   let event: UserSignalProfile["recent_signals"][number] = { ...record };
   if (negative || undo) {
     const sameTarget = (prior: UserSignalRecord) =>
-      prior.item_url === record.item_url &&
-      (prior.signal === "dismiss" || prior.signal === "thumbs_down" || prior.signal === "undo_not_interested");
+      prior.item_url === record.item_url && isDismissalOrUndo(prior);
     const previous = profile.recent_signals.find(sameTarget);
     // Match PostgreSQL's ordering: an Undo wins a same-second tie. Keep one bounded
     // tombstone per target so retries never count as another vote.
-    if (previous) {
-      const elapsed = Date.parse(record.recorded_at) - Date.parse(previous.recorded_at);
-      if (elapsed < 0 || (elapsed === 0 && (negative || previous.signal === "undo_not_interested"))) {
-        return profile;
-      }
+    const previousTime = previous?.recorded_at ??
+      profile.previous_feedback?.find(([url]) => url === record.item_url)?.[1];
+    if (previousTime) {
+      const elapsed = Date.parse(record.recorded_at) - Date.parse(previousTime);
+      if (elapsed < 0 || (elapsed === 0 && (negative || !alreadyDismissed))) return profile;
+    }
+    if (profile.previous_feedback) {
+      profile.previous_feedback = profile.previous_feedback.filter(([url]) => url !== record.item_url);
     }
     profile.recent_signals = profile.recent_signals.filter((prior) => !sameTarget(prior));
     if (undo) {
@@ -5916,7 +5928,7 @@ export function applySignalToProfile(
     } else if (alreadyDismissed && previous && previous.signal !== "undo_not_interested") {
       event = { ...previous, recorded_at: record.recorded_at };
     } else if (!alreadyDismissed) {
-      profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, 200);
+      profile.dismissed_urls = [record.item_url, ...profile.dismissed_urls].slice(0, MAX_DISMISSED_URLS);
     }
   }
 
@@ -5950,7 +5962,14 @@ export function applySignalToProfile(
     }
   }
   profile.updated_at = record.recorded_at;
-  profile.recent_signals = [event, ...profile.recent_signals].slice(0, 100);
+  // Opening or saving unrelated articles must not erase the ordering of
+  // feedback retries. Keep just the old URL and time, bounded like dismissals.
+  const expired = profile.recent_signals[MAX_RECENT_SIGNALS - 1];
+  if (expired && isDismissalOrUndo(expired)) {
+    const older = (profile.previous_feedback ?? []).filter(([url]) => url !== expired.item_url);
+    profile.previous_feedback = [[expired.item_url, expired.recorded_at], ...older.slice(0, MAX_DISMISSED_URLS - 1)];
+  }
+  profile.recent_signals = [event, ...profile.recent_signals].slice(0, MAX_RECENT_SIGNALS);
   return profile;
 }
 
