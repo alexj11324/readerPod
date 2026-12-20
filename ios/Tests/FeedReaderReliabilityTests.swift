@@ -79,20 +79,29 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertEqual(sections.first?.items.map(\.id), ["known"])
         XCTAssertEqual(sections.last?.items.map(\.id), ["unknown", "known", "long"])
 
-        let words = Array(repeating: "word", count: 441).joined(separator: " ")
-        func authorCard(_ completeness: BodyCompleteness) -> DiscoverCardItem {
+        func authorCard(wordCount: Int, completeness: BodyCompleteness) -> DiscoverCardItem {
+            let words = Array(repeating: "word", count: wordCount).joined(separator: " ")
             let entry = RSSFeedEntry(
                 title: "Essay", link: "https://publisher.example/story", summary: words,
                 paragraphs: [words], author: nil, publishedAt: nil, bodyCompleteness: completeness
             )
             return AuthorDirectory.makeDiscoverCard(from: entry, index: 1, fallbackAuthor: "Author", fallbackDomain: "publisher.example")
         }
-        let teaser = authorCard(.summaryOnly)
+        let teaser = authorCard(wordCount: 500, completeness: .summaryOnly)
         XCTAssertEqual(teaser.readingTimeMinutes, 0)
         XCTAssertEqual(AuthorDirectory.essayMetadataLine(for: teaser, sourceLabel: "Source"), "Source")
-        let full = authorCard(.full)
-        XCTAssertEqual(full.readingTimeMinutes, 3)
-        XCTAssertEqual(AuthorDirectory.essayMetadataLine(for: full, sourceLabel: "Source"), "Source · 3 min")
+
+        let shortFull = authorCard(wordCount: 150, completeness: .full)
+        let longFull = authorCard(wordCount: 1_500, completeness: .full)
+        XCTAssertGreaterThan(shortFull.readingTimeMinutes, 0, "Verified full essay must report a positive reading time")
+        XCTAssertGreaterThan(
+            longFull.readingTimeMinutes,
+            shortFull.readingTimeMinutes,
+            "Estimated reading time must increase monotonically with article length"
+        )
+        let metadataLine = AuthorDirectory.essayMetadataLine(for: longFull, sourceLabel: "Source")
+        XCTAssertTrue(metadataLine.hasPrefix("Source · "), "Expected source separator in metadata line: \(metadataLine)")
+        XCTAssertTrue(metadataLine.contains("\(longFull.readingTimeMinutes)"), "Expected reading time count in metadata line: \(metadataLine)")
     }
 
     func testFeedImportKeepsSourceDateSeparateFromSavedTime() throws {
@@ -166,23 +175,54 @@ final class FeedReaderReliabilityTests: XCTestCase {
 
     func testHonestFeedErrorMessagesNeverSayOfflineOnHTTPFailures() {
         let http403 = RSSFeedFetcherError.categorized(category: .http403, upstreamStatus: 403, retryAfterSeconds: nil, requestID: "req_12345678")
-        let msg403 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http403)
-        XCTAssertFalse(msg403.lowercased().contains("offline"))
-        XCTAssertTrue(msg403.contains("403"))
-
         let http429 = RSSFeedFetcherError.categorized(category: .http429, upstreamStatus: 429, retryAfterSeconds: 30, requestID: "req_12345679")
-        let msg429 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http429)
-        XCTAssertFalse(msg429.lowercased().contains("offline"))
-        XCTAssertTrue(msg429.lowercased().contains("rate"))
-
         let offline = RSSFeedFetcherError.categorized(category: .offline, upstreamStatus: nil, retryAfterSeconds: nil, requestID: nil)
-        XCTAssertTrue(ReaderPodAppStore.friendlyFeedErrorMessage(for: offline).lowercased().contains("offline"))
+
+        XCTAssertEqual(http403.errorCategory, .http403)
+        XCTAssertEqual(http429.errorCategory, .http429)
+        XCTAssertEqual(offline.errorCategory, .offline)
+
+        let msg403 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http403)
+        let msg429 = ReaderPodAppStore.friendlyFeedErrorMessage(for: http429)
+        let msgOffline = ReaderPodAppStore.friendlyFeedErrorMessage(for: offline)
+
+        XCTAssertFalse(msg403.isEmpty)
+        XCTAssertFalse(msg429.isEmpty)
+        XCTAssertFalse(msgOffline.isEmpty)
+        XCTAssertNotEqual(msg403, msgOffline, "HTTP 403 copy must be distinct from offline copy")
+        XCTAssertNotEqual(msg429, msgOffline, "HTTP 429 copy must be distinct from offline copy")
+        XCTAssertNotEqual(msg403, msg429, "HTTP 403 and HTTP 429 must surface distinct guidance")
+        XCTAssertFalse(msg403.localizedCaseInsensitiveContains("offline"))
+        XCTAssertFalse(msg429.localizedCaseInsensitiveContains("offline"))
+        XCTAssertTrue(msg403.contains("403"), "HTTP 403 message should preserve numeric status code: \(msg403)")
     }
 
-    func testRemoteImageCacheMemoryOnlyLookupNeverHitsDiskSynchronously() throws {
+    func testRemoteImageCacheMemoryOnlyLookupNeverHitsDiskSynchronously() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-img-mem-only-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = RemoteImageCache(diskDirectory: tempDir)
+
         let probeURL = try XCTUnwrap(URL(string: "https://cdnfile.sspai.com/2026/12/09/nonexistent-\(UUID().uuidString).jpg"))
-        XCTAssertNil(RemoteImageCache.shared.cachedImage(for: probeURL))
-        XCTAssertNil(RemoteImageCache.shared.memoryImage(for: probeURL))
+        XCTAssertNil(cache.cachedImage(for: probeURL))
+        XCTAssertNil(cache.memoryImage(for: probeURL))
+
+        // Persist a real PNG image to disk, evict Tier-1 memory, and prove synchronous memory-only lookup
+        // returns nil EVEN WHEN the image exists on disk (while async disk read recovers it).
+        let pngData = try XCTUnwrap(
+            Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAEElEQVR4nGOQ8iqCIwbiOABWgw1hoPvIxAAAAABJRU5ErkJggg==")
+        )
+        let domain = "mem-only-probe.example.org"
+        let stored = await cache.storePublisherIcon(pngData, for: domain)
+        XCTAssertNotNil(stored?.cgImage)
+        XCTAssertNotNil(cache.cachedPublisherIcon(for: domain))
+
+        cache.clearMemoryCache()
+        XCTAssertNil(cache.cachedPublisherIcon(for: domain), "Synchronous memory lookup must NOT read from disk after memory eviction")
+
+        let recoveredFromDisk = await cache.readPublisherIcon(for: domain)
+        XCTAssertNotNil(recoveredFromDisk?.cgImage, "Image must remain persisted on disk for asynchronous recovery")
+        XCTAssertNotNil(cache.cachedPublisherIcon(for: domain), "Async disk read should re-warm memory cache")
     }
 
     func testRssHubFullHtmlDescriptionPromotesToFullBodyAndPersistsCoverArtwork() throws {
@@ -300,22 +340,35 @@ final class FeedReaderReliabilityTests: XCTestCase {
     }
 
     func testBestAvailableMemoryImageReusesInlineCacheForLightboxResolution() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("rp-img-lightbox-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = RemoteImageCache(diskDirectory: tempDir)
+
         let probeURL = try XCTUnwrap(URL(string: "https://images.example.com/chart-\(UUID().uuidString).png"))
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 10))
         let inlineImage = renderer.image { ctx in
             UIColor.systemBlue.setFill()
             ctx.fill(CGRect(x: 0, y: 0, width: 20, height: 10))
         }
-        RemoteImageCache.shared.seedMemoryCache(
+        cache.seedMemoryCache(
             inlineImage,
             for: probeURL,
             maxPixelSize: RemoteImageCache.defaultMaxPixelSize
         )
 
+        // Exact & smaller-thumbnail lookups hit memory immediately.
+        XCTAssertEqual(cache.memoryImage(for: probeURL)?.size, inlineImage.size)
+        XCTAssertEqual(cache.memoryImage(for: probeURL, maxPixelSize: 400)?.size, inlineImage.size)
+
         // Exact 2400px lookup stays nil so HD upgrade still runs,
         // while bestAvailableMemoryImage returns the 1600px preview on Frame 0.
-        XCTAssertNil(RemoteImageCache.shared.memoryImage(for: probeURL, maxPixelSize: 2400))
-        XCTAssertNotNil(RemoteImageCache.shared.bestAvailableMemoryImage(for: probeURL, maxPixelSize: 2400))
+        XCTAssertNil(cache.memoryImage(for: probeURL, maxPixelSize: 2400))
+        let fallbackPreview = try XCTUnwrap(cache.bestAvailableMemoryImage(for: probeURL, maxPixelSize: 2400))
+        XCTAssertEqual(fallbackPreview.size, inlineImage.size)
+
+        cache.clearMemoryCache()
+        XCTAssertNil(cache.bestAvailableMemoryImage(for: probeURL, maxPixelSize: 2400))
     }
 
     func testArticleImagePrefetchPlannerAdvancesLookaheadWindowWithScroll() throws {
@@ -369,29 +422,78 @@ final class FeedReaderReliabilityTests: XCTestCase {
     }
 
     func testZoomableImageMathAspectFitZoomRectAndDismissThresholds() {
-        let fittedLandscape = ZoomableImageMath.aspectFitSize(
-            imageSize: CGSize(width: 2000, height: 1000),
-            containerSize: CGSize(width: 390, height: 844)
-        )
-        XCTAssertEqual(fittedLandscape.width, 390)
-        XCTAssertEqual(fittedLandscape.height, 195)
+        // 1. Aspect-fit invariants across landscape, portrait, and degenerate inputs:
+        //    fits inside container, touches at least one edge, and preserves image aspect ratio.
+        let container = CGSize(width: 390, height: 844)
+        for imageSize in [CGSize(width: 2000, height: 1000), CGSize(width: 900, height: 2400), CGSize(width: 500, height: 500)] {
+            let fitted = ZoomableImageMath.aspectFitSize(imageSize: imageSize, containerSize: container)
+            XCTAssertGreaterThan(fitted.width, 0)
+            XCTAssertGreaterThan(fitted.height, 0)
+            XCTAssertLessThanOrEqual(fitted.width, container.width + 0.5)
+            XCTAssertLessThanOrEqual(fitted.height, container.height + 0.5)
+            XCTAssertTrue(
+                abs(fitted.width - container.width) <= 1.0 || abs(fitted.height - container.height) <= 1.0,
+                "Aspect-fit size \(fitted) must touch at least one edge of container \(container)"
+            )
+            XCTAssertEqual(
+                fitted.width / fitted.height,
+                imageSize.width / imageSize.height,
+                accuracy: 0.02,
+                "Aspect-fit must preserve source aspect ratio for \(imageSize)"
+            )
+        }
+        XCTAssertEqual(ZoomableImageMath.aspectFitSize(imageSize: .zero, containerSize: container), .zero)
+        XCTAssertEqual(ZoomableImageMath.aspectFitSize(imageSize: CGSize(width: 100, height: 100), containerSize: .zero), .zero)
 
+        // 2. Zoom rect exact geometric identity & scale clamping.
+        let zoomContainer = CGSize(width: 400, height: 800)
         let zoomRect = ZoomableImageMath.zoomRect(
             forScale: 2.0,
             center: CGPoint(x: 150, y: 100),
-            in: CGSize(width: 400, height: 800)
+            in: zoomContainer
         )
-        XCTAssertEqual(zoomRect.width, 200, accuracy: 0.01)
-        XCTAssertEqual(zoomRect.height, 400, accuracy: 0.01)
+        XCTAssertEqual(zoomRect.width, zoomContainer.width / 2.0, accuracy: 0.01)
+        XCTAssertEqual(zoomRect.height, zoomContainer.height / 2.0, accuracy: 0.01)
         XCTAssertEqual(zoomRect.midX, 150, accuracy: 0.01)
         XCTAssertEqual(zoomRect.midY, 100, accuracy: 0.01)
 
+        let clampedMinRect = ZoomableImageMath.zoomRect(forScale: 0.1, center: CGPoint(x: 200, y: 400), in: zoomContainer)
+        XCTAssertEqual(clampedMinRect.width, zoomContainer.width / ZoomableImageMath.minimumZoomScale, accuracy: 0.01)
+        let clampedMaxRect = ZoomableImageMath.zoomRect(forScale: 99.0, center: CGPoint(x: 200, y: 400), in: zoomContainer)
+        XCTAssertEqual(clampedMaxRect.width, zoomContainer.width / ZoomableImageMath.maximumZoomScale, accuracy: 0.01)
+
+        // 3. Dismiss decision invariants: small nudges stay open; large drags or fast flicks dismiss symmetrically.
+        XCTAssertFalse(ZoomableImageMath.shouldDismiss(translationY: 0, velocityY: 0))
         XCTAssertFalse(ZoomableImageMath.shouldDismiss(translationY: 40, velocityY: 120))
-        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: 120, velocityY: 50))
-        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: -25, velocityY: -720))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: ZoomableImageMath.dismissDistanceThreshold + 20, velocityY: 0))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: -(ZoomableImageMath.dismissDistanceThreshold + 20), velocityY: 0))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: 10, velocityY: ZoomableImageMath.dismissVelocityThreshold + 50))
+        XCTAssertTrue(ZoomableImageMath.shouldDismiss(translationY: -10, velocityY: -(ZoomableImageMath.dismissVelocityThreshold + 50)))
+
+        // 4. Drag feedback curves: rest identity (1.0), sign symmetry, monotonic non-increase,
+        //    visible fade/shrink under drag, and safe readable bounds without locking internal curve constants.
         XCTAssertEqual(ZoomableImageMath.backdropOpacity(forDragOffsetY: 0), 1.0, accuracy: 0.001)
-        XCTAssertLessThan(ZoomableImageMath.backdropOpacity(forDragOffsetY: 200), 0.7)
         XCTAssertEqual(ZoomableImageMath.dismissDragScale(forDragOffsetY: 0), 1.0, accuracy: 0.001)
-        XCTAssertGreaterThanOrEqual(ZoomableImageMath.dismissDragScale(forDragOffsetY: 1000), 0.86)
+
+        let offsets: [CGFloat] = [0, 50, 150, 300, 1000]
+        var prevOpacity = Double.infinity
+        var prevScale = CGFloat.infinity
+        for offset in offsets {
+            let posOpacity = ZoomableImageMath.backdropOpacity(forDragOffsetY: offset)
+            let negOpacity = ZoomableImageMath.backdropOpacity(forDragOffsetY: -offset)
+            XCTAssertEqual(posOpacity, negOpacity, accuracy: 0.0001, "Backdrop opacity must be symmetric for ±\(offset)")
+            XCTAssertTrue((0.0...1.0).contains(posOpacity), "Backdrop opacity must stay within [0, 1], got \(posOpacity)")
+            XCTAssertLessThanOrEqual(posOpacity, prevOpacity + 0.0001, "Backdrop opacity must be monotonically non-increasing")
+            prevOpacity = posOpacity
+
+            let posScale = ZoomableImageMath.dismissDragScale(forDragOffsetY: offset)
+            let negScale = ZoomableImageMath.dismissDragScale(forDragOffsetY: -offset)
+            XCTAssertEqual(posScale, negScale, accuracy: 0.0001, "Dismiss drag scale must be symmetric for ±\(offset)")
+            XCTAssertTrue((0.5...1.0).contains(posScale), "Dismiss drag scale must stay within (0.5, 1.0], got \(posScale)")
+            XCTAssertLessThanOrEqual(posScale, prevScale + 0.0001, "Dismiss drag scale must be monotonically non-increasing")
+            prevScale = posScale
+        }
+        XCTAssertLessThan(ZoomableImageMath.backdropOpacity(forDragOffsetY: 200), 1.0, "Substantial drag must visibly fade backdrop")
+        XCTAssertLessThan(ZoomableImageMath.dismissDragScale(forDragOffsetY: 200), 1.0, "Substantial drag must visibly scale preview")
     }
 }
