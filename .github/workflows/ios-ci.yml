@@ -9,6 +9,7 @@ on:
       - "scripts/ios-architecture-guard.sh"
       - "scripts/reader-test-impact.py"
       - "scripts/__tests__/test_reader_test_impact.py"
+      - "scripts/__tests__/test_ios_runtime_inputs.py"
       - "scripts/test-gate-c-guards.mjs"
       - "scripts/verify-apple-gates.sh"
       - "docs/governance/apple-diagnostics-gate-registry.json"
@@ -54,7 +55,7 @@ jobs:
           if grep -qE '^(ios/Packages/ReaderPodCore/|\.github/workflows/ios-ci\.yml$)' <<< "$CHANGED"; then
             echo "benchmark=true" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(ios/|scripts/reader-test-impact\.py|scripts/__tests__/test_reader_test_impact\.py|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/reader-test-impact\.py|scripts/__tests__/test_reader_test_impact\.py|scripts/__tests__/test_ios_runtime_inputs\.py|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -98,6 +99,8 @@ jobs:
         run: bash scripts/verify-apple-gates.sh --validate-only
       - name: Verify Apple Diagnostics Gate Fail-Closed Self-Test
         run: bash scripts/verify-apple-gates.sh --self-test
+      - name: Rehearse the simulator handoff without a checkout
+        run: python3 scripts/__tests__/test_ios_runtime_inputs.py
       - name: Verify Release.xcconfig Has Zero Dev Keys
         run: |
           set -euo pipefail
@@ -260,11 +263,24 @@ jobs:
           du -sh ../build/ReaderPod-RuntimeAPI.xctestproducts "$GITHUB_WORKSPACE/.ci-xcode-cas" || true
           tar -cf ../build/ReaderPod-RuntimeAPI.xctestproducts.tar -C ../build ReaderPod-RuntimeAPI.xctestproducts
           ls -lh ../build/ReaderPod-RuntimeAPI.xctestproducts.tar
+      # The four simulator jobs only need the compiled app, test sources,
+      # baselines and diagnostic inputs. Fonts already travel inside the app.
+      - name: Package tracked RuntimeAPI inputs from the build revision
+        id: package-inputs
+        run: |
+          set -euo pipefail
+          git archive --format=tar --output=build/ReaderPod-RuntimeAPI.inputs.tar HEAD -- \
+            ios ':!ios/Apps/ReaderPodApp/Resources/Fonts/*.ttf' ':!ios/Apps/ReaderPodApp/Resources/Fonts/*.otf' \
+            scripts/verify-apple-gates.sh docs/governance/apple-diagnostics-gate-registry.json \
+            docs/governance/apple-diagnostics-matrix.md .github/workflows/ios-ci.yml \
+            .github/workflows/ios-diagnostics-nightly.yml
       - name: Upload Shared RuntimeAPI Test Products
         uses: actions/upload-artifact@v7
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
-          path: build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          path: |
+            build/ReaderPod-RuntimeAPI.xctestproducts.tar
+            build/ReaderPod-RuntimeAPI.inputs.tar
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
@@ -283,7 +299,7 @@ jobs:
     if: github.event_name != 'pull_request' || needs.changes.outputs.should_run == 'true'
     timeout-minutes: 10
     steps:
-      - name: Resolve & Start Booting iPhone Simulator (Overlapped with Checkout & Download)
+      - name: Resolve & Start Booting iPhone Simulator (Overlapped with Download)
         id: sim
         run: |
           set -euo pipefail
@@ -311,16 +327,23 @@ jobs:
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
           echo "Selected iOS Simulator UDID: ${SIM_UDID} (booting in background)"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
-      - uses: actions/checkout@v7
       - name: Download Shared RuntimeAPI Test Products
         uses: actions/download-artifact@v7
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
       - name: Extract Shared RuntimeAPI Test Products
+        id: extract-inputs
         run: |
           set -euo pipefail
+          inputs=build/ReaderPod-RuntimeAPI.inputs.tar
+          if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
+            exit 1
+          fi
           test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          tar -xf "$inputs"
+          rm -f "$inputs"
           tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
           rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
           test -d build/ReaderPod-RuntimeAPI.xctestproducts
@@ -330,11 +353,9 @@ jobs:
         run: |
           set -euo pipefail
           xcrun simctl bootstatus "${SIM_UDID}" -b
-      # Run on just one simulator. The app suite runs first in the shared
-      # matrix. A dedicated app job has no matrix fields to inspect.
       - name: Run directly affected app tests
         id: focused-tests
-        if: needs.changes.outputs.focused != '' && (!strategy.job-total || strategy.job-index == 0)
+        if: needs.changes.outputs.focused != ''
         env:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
           FOCUSED: ${{ needs.changes.outputs.focused }}
@@ -440,7 +461,7 @@ jobs:
           - shard: accessibility-fuzz-ui
             ui_mode: accessibility-fuzz
     steps:
-      - name: Resolve & Start Booting iPhone Simulator (Overlapped with Checkout & Download)
+      - name: Resolve & Start Booting iPhone Simulator (Overlapped with Download)
         id: sim
         run: |
           set -euo pipefail
@@ -468,16 +489,23 @@ jobs:
           echo "udid=${SIM_UDID}" >> "$GITHUB_OUTPUT"
           echo "Selected iOS Simulator UDID: ${SIM_UDID} (booting in background)"
           xcrun simctl boot "${SIM_UDID}" >/dev/null 2>&1 || true
-      - uses: actions/checkout@v7
       - name: Download Shared RuntimeAPI Test Products
         uses: actions/download-artifact@v7
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
       - name: Extract Shared RuntimeAPI Test Products
+        id: extract-inputs
         run: |
           set -euo pipefail
+          inputs=build/ReaderPod-RuntimeAPI.inputs.tar
+          if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
+            echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
+            exit 1
+          fi
           test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+          tar -xf "$inputs"
+          rm -f "$inputs"
           tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
           rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
           test -d build/ReaderPod-RuntimeAPI.xctestproducts
