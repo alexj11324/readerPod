@@ -1067,7 +1067,7 @@ export function mergePaginationLedgers(input: {
 /**
  * Deduplicates incoming articles against existing articles by canonical URL SHA-256 hash
  * (and normalized title), preserving existing item indices for cursor pagination stability
- * and appending genuinely new works up to `maxCount` (default 200).
+ * and appending genuinely new works up to `maxCount`. Later duplicates can still enrich those works.
  */
 function xSourcePostIdFromRegistryUrl(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -1295,6 +1295,9 @@ export async function deduplicateAndMergeArticles(
       merged[existingIdx] = mergeRegistryArticlePair(merged[existingIdx], norm);
       continue;
     }
+    // Cap new slots only. A later row can still carry a coauthor credit,
+    // publication date or other evidence for a work already in the list.
+    if (merged.length >= cap) continue;
 
     const titleKey = `${norm.content_kind}:${norm.title.toLowerCase()}`;
     const titleDomain = normalizeRegistryDomain(norm.source_domain || (() => {
@@ -1309,7 +1312,6 @@ export async function deduplicateAndMergeArticles(
     // canonical URLs (for example a two-part essay published a month apart). Title-only fallback
     // is therefore exclusively a cross-platform dedupe heuristic, never a same-domain drop rule.
     if (norm.x_article_verified !== true && titleDomains && !titleDomains.has(titleDomain)) continue;
-    if (merged.length >= cap) break;
 
     indexByHash.set(urlHash, merged.length);
     if (xSourcePostId) indexByXSourcePostId.set(xSourcePostId, merged.length);
