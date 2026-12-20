@@ -53,6 +53,7 @@ public struct ArticleReaderView: View {
     @State private var heroLoadFailed: Bool = false
     @State var isScrolledPastMasthead: Bool = false
     @State private var resolvedMastheadIsDarkSurface: Bool? = nil
+    @State private var resolvedMastheadSiteName: String? = nil
     @State private var depthLease = ReaderDepthLease()
     @State private var completedExtractionTaskKey: String? = nil
     @State var authorAvatarRefreshToken: Int = 0
@@ -277,7 +278,8 @@ public struct ArticleReaderView: View {
             ? nil
             : (isPaywallHandoff ? ArticleEditorialMetadata.heroImageURL(for: currentItem) : ArticleEditorialMetadata.heroBannerURL(for: currentItem))
         let mastheadDomain = currentItem.effectivePublisherDomain
-        let mastheadTitle = ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
+        let mastheadTitle = (currentItem.sourceType == .web ? resolvedMastheadSiteName : nil)
+            ?? ArticlePublicationMastheadView.resolvedTitle(for: currentItem)
         let showBrandMasthead = !isAwaitingExtraction && !mastheadTitle.isEmpty
         let locatorAliases = ArticleDocumentProjectionCache.shared.locatorAliases(for: currentItem.articleID)
         let articleContentVersion = ArticleDocumentProjectionCache.shared.contentVersion(for: currentItem.articleID)
@@ -299,13 +301,14 @@ public struct ArticleReaderView: View {
                             sourceType: currentItem.sourceType,
                             publicationTitle: mastheadTitle,
                             theme: theme,
-                            onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } }
+                            onSurfacePolarityChanged: { if resolvedMastheadIsDarkSurface != $0 { resolvedMastheadIsDarkSurface = $0 } },
+                            onSiteNameResolved: { if resolvedMastheadSiteName != $0 { resolvedMastheadSiteName = $0 } }
                         )
                     }
                     LazyVStack(alignment: .leading, spacing: 18) {
                         if isAwaitingExtraction {
                             VStack(alignment: .leading, spacing: 18) {
-                                    articleHeader(isPaywallHandoff: false, isLoading: true)
+                                    articleHeader(isPaywallHandoff: false, showsPublicationMasthead: showBrandMasthead, mastheadTitle: mastheadTitle, isLoading: true)
                                     ArticleLoadingSkeletonView(appearance: store.appearance)
                                 }
                                 .redacted(reason: .placeholder)
@@ -314,7 +317,7 @@ public struct ArticleReaderView: View {
                                     Text("Loading article").accessibilityIdentifier("reader.loading")
                                 }
                             } else if isPaywallHandoff {
-                                articleHeader(isPaywallHandoff: true)
+                                articleHeader(isPaywallHandoff: true, showsPublicationMasthead: showBrandMasthead, mastheadTitle: mastheadTitle)
                                 ArticleReaderHeroMediaSection(
                                     heroVideo: nil, heroBannerURL: heroBannerURL, articleRefererURL: articleRefererURL, heroLoadFailed: heroLoadFailed,
                                     caption: ArticleEditorialMetadata.heroCaption(for: currentItem), theme: theme,
@@ -329,7 +332,7 @@ public struct ArticleReaderView: View {
                                 )
                                 .id("paywall_handoff_cta")
                             } else {
-                                articleHeader(isPaywallHandoff: false)
+                                articleHeader(isPaywallHandoff: false, showsPublicationMasthead: showBrandMasthead, mastheadTitle: mastheadTitle)
 
                                 if isSummaryExpanded {
                                     InlineArticleSummaryCard(
@@ -656,7 +659,7 @@ public struct ArticleReaderView: View {
                 hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
                 findController.requestDismissFindNavigator(); findController.clearResults()
                 scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
-                centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil
+                centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
             }
@@ -942,12 +945,6 @@ public struct ArticleReaderView: View {
             ?? liveItem.authorAvatarURL.flatMap(URL.init(string:))
             ?? cachedAuthorProfile?.avatarURL.flatMap(URL.init(string:))
     }
-    var resolvedAuthorDisplayName: String {
-        let raw = liveItem.effectiveBylineDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
-        let domain = liveItem.effectivePublisherDomain
-        if let profile = cachedAuthorProfile, raw.isEmpty || raw.contains(".") || raw.caseInsensitiveCompare(domain) == .orderedSame { return profile.displayName }
-        return raw.isEmpty ? liveItem.effectivePublisherDisplayName : raw
-    }
     func refreshAuthorIdentityState() {
         let current = liveItem
         let effectiveDomain = current.effectivePublisherDomain
@@ -969,18 +966,16 @@ public struct ArticleReaderView: View {
             authorAvatarRefreshToken += 1
         }
     }
-    private func articleHeader(isPaywallHandoff: Bool, isLoading: Bool = false) -> some View {
+    private func articleHeader(isPaywallHandoff: Bool, showsPublicationMasthead: Bool, mastheadTitle: String, isLoading: Bool = false) -> some View {
         ArticleReaderHeaderView(
             item: liveItem, languageMode: languageMode, targetLanguage: targetLanguage,
             detectedArticleLanguage: detectedArticleLanguage, appearance: store.appearance,
-            authorDisplayName: resolvedAuthorDisplayName, authorProfile: resolvedAuthorProfile,
-            authorID: resolvedAuthorID, preResolvedAvatarURL: resolvedAuthorAvatarURL,
-            formattedPublishDate: formattedPublishDate,
+            authorProfile: resolvedAuthorProfile, authorID: resolvedAuthorID,
+            preResolvedAvatarURL: resolvedAuthorAvatarURL, formattedPublishDate: formattedPublishDate,
             showReadingTime: !isPaywallHandoff && liveItem.shouldDisplayReadingTime,
-            isSummaryExpanded: isSummaryExpanded,
-            isTranslating: isActivelyTranslatingThisArticle,
-            isLoading: isLoading,
-            onTapAuthor: { isShowingAuthorDetail = true },
+            showsPublicationMasthead: showsPublicationMasthead, mastheadPublicationTitle: mastheadTitle,
+            isSummaryExpanded: isSummaryExpanded, isTranslating: isActivelyTranslatingThisArticle,
+            isLoading: isLoading, onTapAuthor: { isShowingAuthorDetail = true },
             onTapSummary: isPaywallHandoff ? nil : { withAnimation(.snappy(duration: 0.25)) { isSummaryExpanded.toggle() } },
             onToggleTranslate: isPaywallHandoff ? nil : { toggleOrStopTranslation() }
         )

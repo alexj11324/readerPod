@@ -527,15 +527,27 @@ public struct TranscriptReaderView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
 
-            HStack(spacing: 8) {
-                Text(liveItem.authorsDisplay)
+            let bylineMode = ReaderHeaderBylinePolicy.decide(
+                rawAuthors: liveItem.authors,
+                resolvedProfileDisplayName: nil,
+                isPersonalSiteProfile: false,
+                publisherDisplayName: liveItem.effectivePublisherDisplayName,
+                publisherDomain: liveItem.effectivePublisherDomain,
+                showsPublicationMasthead: false
+            )
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                if case .author(let displayName) = bylineMode {
+                    Text(displayName)
+                    if liveItem.shouldDisplayReadingTime {
+                        Text(verbatim: "·")
+                            .accessibilityHidden(true)
+                    }
+                }
                 if liveItem.shouldDisplayReadingTime {
-                    Text(verbatim: "·")
-                        .accessibilityHidden(true)
                     Text("\(liveItem.estimatedMinutes) min")
                 }
             }
-            .font(.subheadline)
+            .font(DesignTokens.Typography.subheadline)
             .foregroundStyle(.secondary)
 
             if let metadata = displayedMetadata {

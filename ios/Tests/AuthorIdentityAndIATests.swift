@@ -57,6 +57,93 @@ struct AuthorIdentityAndIATests {
         #expect(ArticleReaderHeaderView.displayTitle(for: article) == "1984")
     }
 
+    @Test("ArticleReaderHeaderView suppresses redundant publisher row below masthead while preserving human & personal-site authors")
+    func readerHeaderBylineDeduplicationContract() throws {
+        var base = try #require(ReaderPodAppStore.sampleItems.first)
+        base.sourceType = .web
+        base.sourceDomain = "eurozine.com"
+        base.canonicalURL = "https://www.eurozine.com/omri-boehms-speech-to-europe/"
+        base.title = "Omri Boehm's 'Speech to Europe'"
+
+        func makeHeader(
+            item: LibraryItemViewModel,
+            profile: AuthorEntityProfile? = nil,
+            showsMasthead: Bool = true,
+            mastheadTitle: String? = "Eurozine"
+        ) -> ArticleReaderHeaderView {
+            ArticleReaderHeaderView(
+                item: item,
+                languageMode: .original,
+                targetLanguage: .zhHans,
+                appearance: ReaderAppearanceSettings(),
+                authorProfile: profile,
+                formattedPublishDate: "Jun 21, 2024",
+                showReadingTime: true,
+                showsPublicationMasthead: showsMasthead,
+                mastheadPublicationTitle: mastheadTitle,
+                onTapAuthor: {}
+            )
+        }
+
+        // 1. Unsigned Eurozine article below [E] Eurozine masthead -> compactMetadataOnly (no 48x48 [E] eurozine.com)
+        var unsignedEurozine = base
+        unsignedEurozine.authors = []
+        #expect(makeHeader(item: unsignedEurozine).bylineDisplayMode == .compactMetadataOnly)
+
+        // 2. Domain-as-author or publisher-name-as-author below masthead -> compactMetadataOnly
+        var domainAuthor = base
+        domainAuthor.authors = ["eurozine.com"]
+        #expect(makeHeader(item: domainAuthor).bylineDisplayMode == .compactMetadataOnly)
+
+        var pubNameAuthor = base
+        pubNameAuthor.authors = ["Eurozine"]
+        #expect(makeHeader(item: pubNameAuthor).bylineDisplayMode == .compactMetadataOnly)
+
+        // 3. No masthead displayed -> unsigned article falls back to human-readable publisher name
+        #expect(makeHeader(item: unsignedEurozine, showsMasthead: false).bylineDisplayMode == .author(displayName: "Eurozine"))
+
+        // 4. Signed Eurozine article -> keeps human author row
+        var signedEurozine = base
+        signedEurozine.authors = ["Simon Garnett"]
+        #expect(makeHeader(item: signedEurozine).bylineDisplayMode == .author(displayName: "Simon Garnett"))
+
+        // 5. Personal blog human author (Andy Matuschak on andymatuschak.org) -> NEVER hidden
+        var personalArticle = base
+        personalArticle.sourceDomain = "andymatuschak.org"
+        personalArticle.canonicalURL = "https://andymatuschak.org/books/"
+        personalArticle.authors = ["Andy Matuschak"]
+        let personalProfile = AuthorEntityProfile(
+            authorID: AuthorIdentityMatcher.deterministicAuthorID(domain: "andymatuschak.org", authorName: "Andy Matuschak", isPersonalSite: true),
+            domain: "andymatuschak.org",
+            displayName: "Andy Matuschak",
+            isPersonalSite: true,
+            bio: "Applied researcher",
+            sourceDomains: ["andymatuschak.org"]
+        )
+        #expect(
+            makeHeader(
+                item: personalArticle,
+                profile: personalProfile,
+                showsMasthead: true,
+                mastheadTitle: "Andy Matuschak"
+            ).bylineDisplayMode == .author(displayName: "Andy Matuschak")
+        )
+
+        // 6. Paywall handoff unsigned WSJ article below WSJ masthead -> compactMetadataOnly
+        var wsjUnsigned = base
+        wsjUnsigned.sourceDomain = "apple.news"
+        wsjUnsigned.canonicalURL = "https://www.wsj.com/tech/ai/sample-story"
+        wsjUnsigned.authors = ["The Wall Street Journal"]
+        wsjUnsigned.accessState = .paywallPreview
+        #expect(
+            makeHeader(
+                item: wsjUnsigned,
+                showsMasthead: true,
+                mastheadTitle: "The Wall Street Journal"
+            ).bylineDisplayMode == .compactMetadataOnly
+        )
+    }
+
     @Test("ArticleEditorialMetadata.rowImageDescriptor enforces strict 4-class separation")
     func fourClassRowImageDescriptorSeparation() throws {
         let coverURL = try #require(URL(string: "https://cdn.example.org/hero.jpg"))

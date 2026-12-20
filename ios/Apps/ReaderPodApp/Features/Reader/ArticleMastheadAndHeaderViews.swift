@@ -60,6 +60,7 @@ struct ArticlePublicationMastheadView: View {
     let publicationTitle: String
     let theme: ReaderTheme
     var onSurfacePolarityChanged: ((Bool) -> Void)? = nil
+    var onSiteNameResolved: ((String) -> Void)? = nil
 
     @Environment(\.colorScheme) private var systemColorScheme
     @State private var resolvedBrandHex: String?
@@ -146,13 +147,15 @@ struct ArticlePublicationMastheadView: View {
         sourceType: SourceType,
         publicationTitle: String,
         theme: ReaderTheme,
-        onSurfacePolarityChanged: ((Bool) -> Void)? = nil
+        onSurfacePolarityChanged: ((Bool) -> Void)? = nil,
+        onSiteNameResolved: ((String) -> Void)? = nil
     ) {
         self.domain = domain
         self.sourceType = sourceType
         self.publicationTitle = publicationTitle
         self.theme = theme
         self.onSurfacePolarityChanged = onSurfacePolarityChanged
+        self.onSiteNameResolved = onSiteNameResolved
         let brandDomain = EditorialMastheadPolicy.canonicalBrandDomain(for: domain, sourceType: sourceType)
         let isXSource = sourceType == .xPost || sourceType == .xArticle
         let skipRemoteBrand = EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: domain, sourceType: sourceType)
@@ -276,6 +279,9 @@ struct ArticlePublicationMastheadView: View {
                     if let updatedSiteName = EditorialBrandMetadataCache.siteName(for: brandDomain) ?? profile.siteName,
                        !updatedSiteName.isEmpty {
                         resolvedSiteName = updatedSiteName
+                        if sourceType == .web {
+                            onSiteNameResolved?(updatedSiteName)
+                        }
                     }
                     resolvedBrandHex = EditorialBrandColorExtractor.cachedTrueBrandHex(for: brandDomain)
                     resolvedDarkSurfaceHex = EditorialBrandMetadataCache.darkSurfaceColorHex(for: brandDomain)
@@ -491,12 +497,13 @@ struct ArticleReaderHeaderView: View {
     let targetLanguage: SupportedLanguage
     var detectedArticleLanguage: ArticleLanguageCode = "en"
     let appearance: ReaderAppearanceSettings
-    let authorDisplayName: String
     let authorProfile: AuthorEntityProfile?
     var authorID: String? = nil
     var preResolvedAvatarURL: URL? = nil
     let formattedPublishDate: String
     var showReadingTime: Bool = true
+    var showsPublicationMasthead: Bool = false
+    var mastheadPublicationTitle: String? = nil
     var isSummaryExpanded: Bool = false
     var isTranslating: Bool = false
     var isLoading: Bool = false
@@ -508,6 +515,34 @@ struct ArticleReaderHeaderView: View {
     @State private var remotePortraitURL: URL? = nil
 
     private var theme: ReaderTheme { appearance.theme }
+
+    private var metadataLineText: String {
+        showReadingTime
+            ? String(localized: "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
+            : formattedPublishDate
+    }
+
+    internal var bylineDisplayMode: ReaderHeaderBylineDisplayMode {
+        let effectiveDomain = item.effectivePublisherDomain
+        let resolvedTitle: String = {
+            if let explicit = mastheadPublicationTitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !explicit.isEmpty {
+                return explicit
+            }
+            return ArticlePublicationMastheadView.resolvedTitle(for: item)
+        }()
+        let publisherName = !resolvedTitle.isEmpty
+            ? resolvedTitle
+            : item.effectivePublisherDisplayName
+        return ReaderHeaderBylinePolicy.decide(
+            rawAuthors: item.authors,
+            resolvedProfileDisplayName: authorProfile?.displayName,
+            isPersonalSiteProfile: authorProfile?.isPersonalSite ?? false,
+            publisherDisplayName: publisherName,
+            publisherDomain: effectiveDomain,
+            showsPublicationMasthead: showsPublicationMasthead
+        )
+    }
 
     static func displayTitle(for item: LibraryItemViewModel) -> String {
         let title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -522,90 +557,17 @@ struct ArticleReaderHeaderView: View {
     }
 
     var body: some View {
+        let displayMode = bylineDisplayMode
+        let showsAuthorRow = isLoading || displayMode != .compactMetadataOnly
+
         VStack(alignment: .leading, spacing: 0) {
-            Button(action: onTapAuthor) {
-                HStack(spacing: 12) {
-                    let effectiveDomain = item.effectivePublisherDomain
-                    let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
-                    let resolvedAvatarURL = remotePortraitURL
-                        ?? preResolvedAvatarURL
-                        ?? item.authorAvatarURL.flatMap(URL.init(string:))
-                        ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
-                        ?? AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: effectiveDomain)
-                    if isLoading {
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(theme.secondarySurfaceColor(for: systemColorScheme))
-                            .frame(width: 48, height: 48)
-                    } else {
-                        AuthorPortraitAvatarView(
-                            authorName: authorDisplayName,
-                            domain: effectiveDomain,
-                            avatarURL: resolvedAvatarURL,
-                            isPersonalSite: authorProfile?.isPersonalSite ?? false,
-                            size: 48,
-                            cornerRadius: 12
-                        )
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(isLoading ? String(localized: "Article author") : authorDisplayName)
-                            .font(.headline)
-                            .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
-                        Text(
-                            isLoading
-                                ? String(localized: "Article metadata")
-                                : showReadingTime
-                                    ? String(localized: "\(formattedPublishDate) · \(max(1, item.estimatedMinutes)) min read")
-                                    : formattedPublishDate
-                        )
-                            .font(.subheadline)
-                            .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .frame(minHeight: 48, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(
-                showReadingTime
-                    ? String(localized: "Author: \(authorDisplayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
-                    : String(localized: "Publisher: \(authorDisplayName), \(formattedPublishDate)")
-            )
-            .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(authorDisplayName)") {
-                guard !isLoading else { return }
-                remotePortraitURL = nil
-                let effectiveDomain = item.effectivePublisherDomain
-                let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
-                let validAvatar: (URL?) -> Bool = { url in
-                    guard let url else { return false }
-                    return !LiveWebArticleExtractor.isWrapperAppIconURL(url)
-                }
-                let hasFrameZeroAvatar = validAvatar(preResolvedAvatarURL)
-                    || validAvatar(item.authorAvatarURL.flatMap(URL.init(string:)))
-                    || validAvatar(authorProfile?.avatarURL.flatMap(URL.init(string:)))
-                    || validAvatar(AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: authorDisplayName, domain: effectiveDomain))
-                guard !hasFrameZeroAvatar, (effectiveAuthorID != nil || !effectiveDomain.isEmpty) else { return }
-                let trimmed = authorDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
-                let authorHint = (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
-                if let remote = await AuthorDirectory.resolveRemote(
-                    domain: effectiveDomain,
-                    sampleTitle: authorHint,
-                    authorID: effectiveAuthorID,
-                    xHandle: AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL),
-                    articleURL: item.canonicalURL,
-                    refresh: false
-                ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: authorDisplayName, candidate: remote.displayName),
-                   let raw = remote.avatarURL,
-                   let url = URL(string: raw),
-                   !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
-                    remotePortraitURL = url
-                }
+            if isLoading {
+                authorBylineRow(displayName: String(localized: "Article author"))
+            } else if case .author(let resolvedAuthorName) = displayMode {
+                authorBylineRow(displayName: resolvedAuthorName)
             }
 
-            VStack(spacing: 12) {
+            VStack(spacing: DesignTokens.Spacing.md) {
                 let translatedTitle = LiveTranslationCache.shared.translatedTitle(
                     for: item.articleID,
                     originalTitle: item.title,
@@ -631,6 +593,16 @@ struct ArticleReaderHeaderView: View {
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity)
+                }
+
+                if !isLoading && displayMode == .compactMetadataOnly {
+                    Text(metadataLineText)
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity)
+                        .accessibilityIdentifier("reader.header.compactMetadata")
                 }
 
                 let offersInlineTranslate = onToggleTranslate != nil
@@ -670,12 +642,92 @@ struct ArticleReaderHeaderView: View {
                             )
                         }
                     }
-                    .padding(.top, 4)
+                    .padding(.top, DesignTokens.Spacing.xs)
                 }
             }
-            .padding(.top, 20)
+            .padding(.top, showsAuthorRow ? DesignTokens.Spacing.xl : DesignTokens.Spacing.xs)
         }
-        .padding(.bottom, 8)
+        .padding(.bottom, DesignTokens.Spacing.sm)
+    }
+
+    @ViewBuilder
+    private func authorBylineRow(displayName: String) -> some View {
+        Button(action: onTapAuthor) {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                let effectiveDomain = item.effectivePublisherDomain
+                let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
+                let resolvedAvatarURL = remotePortraitURL
+                    ?? preResolvedAvatarURL
+                    ?? item.authorAvatarURL.flatMap(URL.init(string:))
+                    ?? authorProfile?.avatarURL.flatMap(URL.init(string:))
+                    ?? AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: displayName, domain: effectiveDomain)
+                if isLoading {
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.md)
+                        .fill(theme.secondarySurfaceColor(for: systemColorScheme))
+                        .frame(width: 48, height: 48)
+                } else {
+                    AuthorPortraitAvatarView(
+                        authorName: displayName,
+                        domain: effectiveDomain,
+                        avatarURL: resolvedAvatarURL,
+                        isPersonalSite: authorProfile?.isPersonalSite ?? false,
+                        size: 48,
+                        cornerRadius: DesignTokens.Radius.md
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                    Text(displayName)
+                        .font(DesignTokens.Typography.cardTitle)
+                        .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                    Text(isLoading ? String(localized: "Article metadata") : metadataLineText)
+                        .font(DesignTokens.Typography.subheadline)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(minHeight: 48, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+            showReadingTime
+                ? String(localized: "Author: \(displayName), \(formattedPublishDate), \(max(1, item.estimatedMinutes)) minute read")
+                : String(localized: "Publisher: \(displayName), \(formattedPublishDate)")
+        )
+        .accessibilityIdentifier("reader.header.authorByline")
+        .task(id: "\(authorID ?? item.authorID ?? "")|\(item.effectivePublisherDomain)|\(displayName)") {
+            guard !isLoading else { return }
+            remotePortraitURL = nil
+            let effectiveDomain = item.effectivePublisherDomain
+            let effectiveAuthorID = authorID ?? item.authorID ?? authorProfile?.authorID
+            let validAvatar: (URL?) -> Bool = { url in
+                guard let url else { return false }
+                return !LiveWebArticleExtractor.isWrapperAppIconURL(url)
+            }
+            let hasFrameZeroAvatar = validAvatar(preResolvedAvatarURL)
+                || validAvatar(item.authorAvatarURL.flatMap(URL.init(string:)))
+                || validAvatar(authorProfile?.avatarURL.flatMap(URL.init(string:)))
+                || validAvatar(AuthorAvatarCache.url(authorID: effectiveAuthorID, itemID: item.id, authorName: displayName, domain: effectiveDomain))
+            guard !hasFrameZeroAvatar, (effectiveAuthorID != nil || !effectiveDomain.isEmpty) else { return }
+            let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let authorHint = (trimmed.contains(".") && !trimmed.contains(" ")) ? nil : trimmed
+            if let remote = await AuthorDirectory.resolveRemote(
+                domain: effectiveDomain,
+                sampleTitle: authorHint,
+                authorID: effectiveAuthorID,
+                xHandle: AuthorIdentityMatcher.extractXHandle(from: item.canonicalURL),
+                articleURL: item.canonicalURL,
+                refresh: false
+            ), AuthorRegistryCacheStore.isAuthorNameCompatible(requested: displayName, candidate: remote.displayName),
+               let raw = remote.avatarURL,
+               let url = URL(string: raw),
+               !LiveWebArticleExtractor.isWrapperAppIconURL(url) {
+                remotePortraitURL = url
+            }
+        }
     }
 }
 
