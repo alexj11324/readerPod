@@ -791,17 +791,22 @@ def poll_feed_source(
             feed.last_error_code = ""
             feed.last_polled_at = current_time
             feed.next_poll_at = current_time + timedelta(minutes=feed.poll_interval_minutes)
-            feed.save(
-                update_fields=[
-                    "consecutive_failures",
-                    "last_error_code",
-                    "last_polled_at",
-                    "next_poll_at",
-                ]
+            # A reader may have joined during the request. An older 304 cannot
+            # postpone the unconditional refresh requested by that subscription.
+            applied = FeedSource.objects.filter(
+                pk=feed.pk, etag=feed.etag, last_modified=feed.last_modified
+            ).update(
+                consecutive_failures=feed.consecutive_failures,
+                last_error_code=feed.last_error_code,
+                last_polled_at=feed.last_polled_at,
+                next_poll_at=feed.next_poll_at,
             )
-            FeedSubscription.objects.filter(
-                feed=feed, status=FeedSubscription.Status.ERROR
-            ).update(status=FeedSubscription.Status.ACTIVE)
+            if applied:
+                FeedSubscription.objects.filter(
+                    feed=feed, status=FeedSubscription.Status.ERROR
+                ).update(status=FeedSubscription.Status.ACTIVE)
+            else:
+                feed.refresh_from_db()
         return PollResult(
             status="not_modified",
             entries_created=0,
@@ -809,7 +814,7 @@ def poll_feed_source(
             new_import_jobs=(
                 _active_import_jobs_for_feed(feed, current_time) if create_import_jobs else None
             ),
-            consecutive_failures=0,
+            consecutive_failures=feed.consecutive_failures,
             next_poll_at=feed.next_poll_at,
         )
 
@@ -895,11 +900,11 @@ def subscribe_user_to_feed(
     canonical_feed_url, _ = canonicalize_feed_url(feed_url, resolve_dns=False)
     current_time = now or timezone.now()
 
-    feed = FeedSource.objects.filter(canonical_feed_url=canonical_feed_url).first()
+    known = FeedSource.objects.filter(canonical_feed_url=canonical_feed_url).exists()
     parsed: Any = None
     response: FetchedFeedResponse | None = None
 
-    if feed is None:
+    if not known:
         fetch_fn = fetcher or default_feed_fetcher
         try:
             response = fetch_fn(canonical_feed_url, "", "")
@@ -929,31 +934,41 @@ def subscribe_user_to_feed(
             if not feed_title and not entries:
                 raise InvalidFeedError("Feed is empty or not a recognized RSS/Atom document.")
 
-    with transaction.atomic():
-        if feed is None:
-            feed_meta = getattr(parsed, "feed", {}) or {}
-            resolved_site = (feed_meta.get("link") or "").strip()
-            if not resolved_site.startswith(("http://", "https://")) and is_rsshub_url(canonical_feed_url):
-                resolved_site = resolve_rsshub_site_url(canonical_feed_url)
-            feed = FeedSource.objects.create(
-                canonical_feed_url=canonical_feed_url,
-                title=(feed_meta.get("title") or canonical_feed_url).strip()[:255],
-                site_url=resolved_site,
-                etag=(response.etag if response else "")[:255],
-                last_modified=(response.last_modified if response else "")[:255],
-                last_polled_at=current_time if response is not None else None,
-                next_poll_at=current_time,
-            )
+    feed_meta = getattr(parsed, "feed", {}) or {}
+    resolved_site = (feed_meta.get("link") or "").strip()
+    if not resolved_site.startswith(("http://", "https://")) and is_rsshub_url(canonical_feed_url):
+        resolved_site = resolve_rsshub_site_url(canonical_feed_url)
 
-        subscription, _ = FeedSubscription.objects.get_or_create(
+    with transaction.atomic():
+        # Two readers can both finish validation before either has saved the feed.
+        feed, new_source = FeedSource.objects.select_for_update().get_or_create(
+            canonical_feed_url=canonical_feed_url,
+            defaults={
+                "title": (feed_meta.get("title") or canonical_feed_url).strip()[:255],
+                "site_url": resolved_site,
+                "etag": (response.etag if response else "")[:255],
+                "last_modified": (response.last_modified if response else "")[:255],
+                "last_polled_at": current_time if response is not None else None,
+                "next_poll_at": current_time,
+            },
+        )
+        subscription, joined = FeedSubscription.objects.get_or_create(
             user=user,
             feed=feed,
             defaults={"status": FeedSubscription.Status.ACTIVE},
         )
         subscription.feed = feed
 
-        if parsed is not None:
+        if joined and parsed is not None:
             _ingest_parsed_entries(feed, parsed, [subscription], import_jobs_out=[])
+        if joined and not new_source:
+            # A 304 proves the source is unchanged, not that this reader received it.
+            # Coalesce new readers into one full refresh, preserving any retry delay.
+            feed.etag = ""
+            feed.last_modified = ""
+            if not feed.consecutive_failures and feed.next_poll_at and feed.next_poll_at > current_time:
+                feed.next_poll_at = current_time
+            feed.save(update_fields=["etag", "last_modified", "next_poll_at"])
 
     return subscription
 
