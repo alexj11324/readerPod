@@ -2962,13 +2962,15 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
       assert.deepEqual(new Set(current),new Set(expected));
       assert.equal(new Set([...prefix.cards.map(c=>c.canonical_url),...current]).size,2+expected.length);
     };
-    f.verifyTimeout=true;
-    const interrupted=await visit(cursor);
-    assert.equal(interrupted.status,503);
-    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
-    assert.equal(interrupted.headers.get("Vary"),"Authorization");
-    assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
-    f.verifyTimeout=false;
+    for (const failure of ["verifyTimeout", "verifyDown", "verifyDown", "verifyTimeout"]) {
+      f[failure] = true;
+      const interrupted=await visit(cursor);
+      assert.equal(interrupted.status,503);
+      assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
+      assert.equal(interrupted.headers.get("Vary"),"Authorization");
+      assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
+      f[failure] = false;
+    }
     await complete([f.items[2].canonical_url,pg.canonical_url]);
     f.history.archive.length=0; // authoritative absence, not a transport error
     await complete([f.items[2].canonical_url]);
