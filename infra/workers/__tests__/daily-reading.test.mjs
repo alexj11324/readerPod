@@ -1,3 +1,4 @@
+import { catalogReceipt } from "./fixtures/catalog-receipt.mjs";
 import { existingOwnerReceipt, useProductFixture } from "./authenticated-product-fixture.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -3932,7 +3933,7 @@ for(const loseAck of [false,true]) test("verified empty ordinary collection repl
       assert.deepEqual(request.items,[]);
       finalCalls++;
       const hash=request.run.source_capture.outbox_fingerprint+":"+request.run.source_capture_digest;
-      return Response.json({ok:true,sync_key:request.sync_key,skipped_items:0},{headers:{"X-ReaderPod-Source-Capture-Final":hash,"Cache-Control":"private, no-store"}});
+      return Response.json(catalogReceipt(request),{headers:{"X-ReaderPod-Source-Capture-Final":hash,"Cache-Control":"private, no-store"}});
     }
     assert.equal(new URL(String(value)).host,origin);
     upstream++;

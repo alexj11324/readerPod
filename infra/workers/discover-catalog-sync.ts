@@ -961,12 +961,22 @@ export async function postBatchToDjango(
       const body = await resp.text().catch(() => "");
       throw new Error(`django_catalog_sync_http_${resp.status}:${body.slice(0, 160)}`);
     }
-    const result = (await resp.json().catch(() => null)) as { skipped_items?: unknown } | null;
-    if (!result || typeof result.skipped_items !== "number") {
+    // A success marker removes this chunk from future retries. Only the exact
+    // batch's terminal response can do that. Policy-blocked items are accounted
+    // for separately from incomplete writes, which must be retried.
+    const result = (await resp.json().catch(() => null)) as Record<string, unknown> | null;
+    const isCount = (n: unknown): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+    if (resp.status !== 200 || result?.ok !== true ||
+        result.sync_key !== payload.sync_key || result.run_date !== payload.run_date ||
+        !isCount(result.skipped_items)) {
       throw new Error("django_catalog_sync_invalid_response");
     }
     if (result.skipped_items > 0) {
       throw new Error(`django_catalog_sync_skipped_items_${result.skipped_items}`);
+    }
+    if (!Array.isArray(payload.items) || !isCount(result.items_upserted) || !isCount(result.blocked_items) ||
+        result.items_upserted + result.blocked_items !== payload.items.length) {
+      throw new Error("django_catalog_sync_invalid_response");
     }
     if (final?.source_capture &&
         (!captureFingerprint || !settlementDigest || resp.status !== 200 || resp.redirected ||

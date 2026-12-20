@@ -1,3 +1,4 @@
+import { catalogReceipt } from "./fixtures/catalog-receipt.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runAuthorJev } from "../author-jev.ts";
@@ -26,7 +27,7 @@ test("author decisions survive failed sync without repeating Jev, and budget sto
     if (url.includes("author-pending")) return Response.json({ items: [row] });
     assert.ok(url.endsWith("/catalog/upsert-batch"));
     assert.match(JSON.parse(init.body).sync_key, /^jev-refresh:author:/);
-    return ++posts === 1 ? new Response(null, {status: 503}) : Response.json({ skipped_items: 0 });
+    return ++posts === 1 ? new Response(null, {status: 503}) : Response.json(catalogReceipt(JSON.parse(init.body)));
   };
   const prefix = "discover/author-jev/" + start + "/";
   store.set(prefix + "0-decisions.json", JSON.stringify({items:[{...row, jev_assessed:true}], pending:1}));
