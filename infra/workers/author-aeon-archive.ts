@@ -41,20 +41,26 @@ function aeonTypePath(type: string): string {
 export async function walkAeonAuthorArchive(options: {
   authorSlug: string;
   authorDisplayName: string;
+  startCursor?: string | null;
+  deadlineMs?: number | null;
   fetchImpl?: FetchLike;
   auditRows?: Array<Record<string, unknown>>;
 }): Promise<{
   works: AeonWork[];
   exhausted: boolean;
   failure: string | null;
+  lastCursor: string | null;
 }> {
   const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const works: AeonWork[] = [];
   const seenSlugs = new Set<string>();
-  let afterCursor: string | null = null;
+  let afterCursor = options.startCursor ?? null;
+  const seenCursors = new Set(afterCursor ? [afterCursor] : []);
+  const incomplete = (failure: string) => ({ works, exhausted: false, failure, lastCursor: afterCursor });
   let pages = 0;
 
   while (pages < MAX_PAGES) {
+    if (options.deadlineMs != null && Date.now() >= options.deadlineMs) return incomplete("deadline");
     pages += 1;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -74,12 +80,12 @@ export async function walkAeonAuthorArchive(options: {
       });
       clearTimeout(timer);
       if (!resp.ok) {
-        return { works, exhausted: false, failure: `http_${resp.status}` };
+        return incomplete(`http_${resp.status}`);
       }
       payload = JSON.parse(await resp.text());
     } catch (error) {
       clearTimeout(timer);
-      return { works, exhausted: false, failure: `fetch_error:${error instanceof Error ? error.name : "unknown"}` };
+      return incomplete(`fetch_error:${error instanceof Error ? error.name : "unknown"}`);
     }
 
     const data = (payload as { data?: { author?: { authoredArticles?: {
@@ -87,11 +93,11 @@ export async function walkAeonAuthorArchive(options: {
       pageInfo?: { hasNextPage?: unknown; endCursor?: unknown };
     } | null } | null } })?.data;
     if (data && data.author === null) {
-      return { works, exhausted: false, failure: "author_not_found" };
+      return incomplete("author_not_found");
     }
     const authored = data?.author?.authoredArticles ?? null;
     if (!authored || !Array.isArray(authored.nodes)) {
-      return { works, exhausted: false, failure: "malformed_graphql_response" };
+      return incomplete("malformed_graphql_response");
     }
 
     for (const node of authored.nodes) {
@@ -120,17 +126,21 @@ export async function walkAeonAuthorArchive(options: {
     }
 
     const pageInfo = authored.pageInfo ?? {};
-    const hasNext = pageInfo.hasNextPage === true;
+    if (typeof pageInfo.hasNextPage !== "boolean") {
+      return incomplete("malformed_graphql_response");
+    }
+    const hasNext = pageInfo.hasNextPage;
     const endCursor = typeof pageInfo.endCursor === "string" && pageInfo.endCursor ? pageInfo.endCursor : null;
     if (!hasNext) {
-      return { works, exhausted: true, failure: null };
+      return { works, exhausted: true, failure: null, lastCursor: null };
     }
-    if (!endCursor || endCursor === afterCursor) {
+    if (!endCursor?.trim() || seenCursors.has(endCursor)) {
       // Cursor not advancing despite hasNextPage — never loop forever, never claim exhaustion.
-      return { works, exhausted: false, failure: "cursor_not_advancing" };
+      return incomplete("cursor_not_advancing");
     }
+    seenCursors.add(endCursor);
     afterCursor = endCursor;
   }
 
-  return { works, exhausted: false, failure: `page_budget_exceeded:${MAX_PAGES}` };
+  return incomplete(`page_budget_exceeded:${MAX_PAGES}`);
 }

@@ -36,10 +36,11 @@ export function extractPreloadedRecentWork(html: string): {
     const data = JSON.parse(match[1]) as Record<string, unknown>;
     const transformed = data.transformed as Record<string, unknown> | undefined;
     const recentWork = transformed?.recentWork as Record<string, unknown> | undefined;
-    if (!recentWork) return null;
+    if (!recentWork || !Array.isArray(recentWork.items)) return null;
+    if (recentWork.nextPage != null && typeof recentWork.nextPage !== "string") return null;
     return {
       total: typeof recentWork.total === "number" ? (recentWork.total as number) : null,
-      items: Array.isArray(recentWork.items) ? (recentWork.items as Array<Record<string, unknown>>) : [],
+      items: recentWork.items as Array<Record<string, unknown>>,
       nextPage: typeof recentWork.nextPage === "string" && recentWork.nextPage ? (recentWork.nextPage as string) : null,
     };
   } catch {
@@ -67,13 +68,26 @@ export async function walkNewYorkerContributorArchive(options: {
   const impl: FetchLike = options.fetchImpl ?? ((url: string, init?: Record<string, unknown>) => authorFetch(url, init as RequestInit) as never);
   const maxPages = options.maxPages ?? 150;
   const seen = new Set<string>();
+  const visitedPages = new Set<string>();
   const works: NewYorkerWork[] = [];
   let officialTotal: number | null = null;
   let lastPage = 0;
   let nextPath: string | null = options.contributorPath;
 
+  const finish = () => {
+    const reconciled = officialTotal === null || seen.size === officialTotal;
+    return {
+      works, exhausted: reconciled, lastPage, officialTotal,
+      failure: reconciled ? null : `total_mismatch:${seen.size}vs${officialTotal}`,
+    };
+  };
+
   for (let pageNum = 1; pageNum <= maxPages && nextPath; pageNum++) {
     const url = nextPath.startsWith("http") ? nextPath : `https://www.newyorker.com${nextPath}`;
+    if (visitedPages.has(url)) {
+      return { works, exhausted: false, lastPage, failure: "cursor_not_advancing", officialTotal };
+    }
+    visitedPages.add(url);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
     let html: string | null = null;
@@ -88,7 +102,7 @@ export async function walkNewYorkerContributorArchive(options: {
           // Positive exhaustion only after at least one valid page; a first-page
           // 404/410 is an absent or wrong contributor archive, never empty-proof.
           if (works.length > 0 || lastPage > 0) {
-            return { works, exhausted: true, lastPage, failure: null, officialTotal };
+            return finish();
           }
           return { works, exhausted: false, lastPage, failure: "archive_absent", officialTotal };
         }
@@ -131,17 +145,7 @@ export async function walkNewYorkerContributorArchive(options: {
       options.auditRows?.push({ page: pageNum, url: absolute, title, typename, counted, count_reason: reason });
     }
     nextPath = state.nextPage;
-    if (!nextPath) {
-      // Positive exhaustion: nextPage empty. Reconcile against official total.
-      const reconciled = officialTotal === null || seen.size === officialTotal;
-      return {
-        works,
-        exhausted: reconciled,
-        lastPage,
-        failure: reconciled ? null : `total_mismatch:${seen.size}vs${officialTotal}`,
-        officialTotal,
-      };
-    }
+    if (!nextPath) return finish();
   }
   return { works, exhausted: false, lastPage, failure: nextPath ? "max_pages_exceeded" : null, officialTotal };
 }
