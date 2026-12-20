@@ -340,11 +340,58 @@ jobs:
         run: |
           set -euo pipefail
           xcrun simctl bootstatus "${SIM_UDID}" -b
+      # Run once, with the app tests, whether they share a shard with UI tests
+      # or use their own job. Preserve diagnostics even if this step fails.
+      - name: Run directly affected app tests
+        id: focused-tests
+        if: needs.changes.outputs.focused != '' && (!matrix.shard || matrix.run_app_tests == true)
+        env:
+          SIM_UDID: ${{ steps.sim.outputs.udid }}
+          FOCUSED: ${{ needs.changes.outputs.focused }}
+        run: |
+          set -euo pipefail
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 || true
+          TPC_ARGS=()
+          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+            TPC_ARGS+=(-enableThreadPerformanceChecker YES)
+          fi
+          read -r -a tests <<< "$FOCUSED"
+          selectors=()
+          for test_id in "${tests[@]}"; do
+            selectors+=("-only-testing:ReaderPodAppTests/$test_id")
+          done
+          focus_result=build/ReaderPodFocused.xcresult
+          focus_log=build/ReaderPodFocused.log
+          xcodebuild test-without-building \
+            -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
+            -testPlan RuntimeAPI "${selectors[@]}" \
+            -destination "platform=iOS Simulator,id=${SIM_UDID}" \
+            ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
+            -resultBundlePath "$focus_result" 2>&1 | tee "$focus_log"
+          for test_id in "${tests[@]}"; do
+            if ! awk -v method="${test_id#*/}" 'index($0, method) && /passed/ { ok=1 } END { exit !ok }' "$focus_log"; then
+              echo "::error::Expected a passing result for $test_id in the early test run."
+              exit 1
+            fi
+          done
+          bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild \
+            --require-xcresult "$focus_result" --require-clean-runtime-log "$focus_log"
+      - name: Upload directly affected app test results
+        if: always() && (steps.focused-tests.outcome == 'success' || steps.focused-tests.outcome == 'failure')
+        uses: actions/upload-artifact@v7
+        with:
+          name: ReaderPod-RuntimeAPI-xcresult-focused
+          path: |
+            build/ReaderPodFocused.xcresult
+            build/ReaderPodFocused.log
+          retention-days: 7
+          if-no-files-found: warn
       - name: Run ReaderPodAppTests under RuntimeAPI (Zero Retries — Unit, Snapshot & Runtime Diagnostics)
         if: matrix.run_app_tests == true
         env:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
-          FOCUSED: ${{ needs.changes.outputs.focused }}
         run: |
           set -euo pipefail
           rm -rf build/ReaderPodAppTests-RuntimeAPI.xcresult build/ReaderPodAppTests-RuntimeAPI.log
@@ -355,29 +402,6 @@ jobs:
           TPC_ARGS=()
           if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
-          fi
-          if [[ -n "$FOCUSED" ]]; then
-            read -r -a tests <<< "$FOCUSED"
-            selectors=()
-            for test_id in "${tests[@]}"; do
-              selectors+=("-only-testing:ReaderPodAppTests/$test_id")
-            done
-            focus_result=build/ReaderPodFocused.xcresult
-            focus_log=build/ReaderPodFocused.log
-            xcodebuild test-without-building \
-              -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
-              -testPlan RuntimeAPI "${selectors[@]}" \
-              -destination "platform=iOS Simulator,id=${SIM_UDID}" \
-              ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
-              -resultBundlePath "$focus_result" 2>&1 | tee "$focus_log"
-            for test_id in "${tests[@]}"; do
-              if ! awk -v method="${test_id#*/}" 'index($0, method) && /passed/ { ok=1 } END { exit !ok }' "$focus_log"; then
-                echo "::error::Expected a passing result for $test_id in the early test run."
-                exit 1
-              fi
-            done
-            bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild \
-              --require-xcresult "$focus_result" --require-clean-runtime-log "$focus_log"
           fi
           xcodebuild test-without-building \
             -testProductsPath build/ReaderPod-RuntimeAPI.xctestproducts \
@@ -483,8 +507,6 @@ jobs:
         with:
           name: ReaderPod-RuntimeAPI-xcresult-${{ matrix.shard }}
           path: |
-            build/ReaderPodFocused.xcresult
-            build/ReaderPodFocused.log
             build/ReaderPodAppTests-RuntimeAPI.xcresult
             build/ReaderPodAppTests-RuntimeAPI.log
             build/ReaderPodUITests-RuntimeAPI-${{ matrix.shard }}.xcresult
