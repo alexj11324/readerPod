@@ -148,11 +148,28 @@ func paragraph() {
         (self.root / TESTS).unlink()
         self.assertTrue(inspect("HEAD", root=self.root)[-1])
 
+    def test_layout_comments_are_ignored_but_the_space_in_reader_text_matters(self):
+        expected = 'XCTAssertEqual(content.text, "两 个字")'
+        self.write(TESTS, APP_TESTS % expected)
+        self.commit()
+        for reformatted in [
+            'XCTAssertEqual(content.text, /* editorial choice */ "两 个字")',
+            'XCTAssertEqual(\n        content.text, // original paragraph\n        "两 个字"\n    )',
+        ]:
+            with self.subTest(reformatted=reformatted):
+                self.write(TESTS, APP_TESTS % reformatted)
+                self.assertEqual(inspect("HEAD", root=self.root)[2:4], (set(), set()))
+        for value in ["两个字", "两  个字"]:
+            with self.subTest(value=value):
+                self.write(TESTS, APP_TESTS % expected.replace("两 个字", value))
+                self.assertEqual(inspect("HEAD", root=self.root)[2:4], ({TARGET}, {TARGET}))
+
     def test_whitespace_casts_and_swift_testing(self):
         for expr in [
             "XCTAssertLessThan(\n    settings.lineSpacing,\n    Double(settings.opticalChineseLineSpacing))",
             "#expect(settings.opticalChineseLineSpacing > CGFloat(settings.lineSpacing))",
             "XCTAssertTrue(settings.lineSpacing < settings.opticalChineseLineSpacing)",
+            "XCTAssertGreaterThan(settings.opticalChineseLineSpacing, /* raw */ CGFloat(settings.lineSpacing))",
         ]:
             self.write(TESTS, APP_TESTS % expr)
             self.assertTrue(any("slider" in message for message in inspect("HEAD", root=self.root)[-1]))

@@ -340,11 +340,11 @@ jobs:
         run: |
           set -euo pipefail
           xcrun simctl bootstatus "${SIM_UDID}" -b
-      # Run once, with the app tests, whether they share a shard with UI tests
-      # or use their own job. Preserve diagnostics even if this step fails.
+      # Run on just one simulator. The app suite runs first in the shared
+      # matrix. A dedicated app job has no matrix fields to inspect.
       - name: Run directly affected app tests
         id: focused-tests
-        if: needs.changes.outputs.focused != '' && (!matrix.shard || matrix.run_app_tests == true)
+        if: needs.changes.outputs.focused != '' && (!strategy.job-total || strategy.job-index == 0)
         env:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
           FOCUSED: ${{ needs.changes.outputs.focused }}

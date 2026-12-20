@@ -27,6 +27,7 @@ IGNORED = re.compile(
     r'//[^\n]*|/\*.*?\*/|(?P<raw>#+)(?:""".*?"""|"[^\n]*?")(?P=raw)|""".*?"""|"(?:\\.|[^"\\\n])*"',
     re.DOTALL,
 )
+CHECK_PARTS = re.compile(IGNORED.pattern + r"|\s+", IGNORED.flags)
 BRACES = re.compile(r"[{}]")
 
 
@@ -70,7 +71,12 @@ def checks(method):
         for i in range(start.end(), len(stripped)):
             level += (stripped[i] == "(") - (stripped[i] == ")")
             if level == 0:
-                expr = re.sub(r"\s+", "", method[start.start() : i + 1])
+                # Whitespace in an expected article is reader content. Only drop
+                # comments and spacing outside Swift literals.
+                expr = CHECK_PARTS.sub(
+                    lambda part: "" if part[0].isspace() or part[0].startswith("/") else part[0],
+                    method[start.start() : i + 1],
+                )
                 if expr not in {
                     "#expect(true)",
                     "XCTAssert(true)",
