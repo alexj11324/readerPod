@@ -3,9 +3,11 @@
 READERPOD_LOCAL_CACHE = NO
 #include? "LocalWorktreeCache.xcconfig"
 READERPOD_CAS_PATH_YES = $(HOME)/Library/Caches/app.readerpod.xcode/CompilationCache.noindex
+READERPOD_CAS_LIMIT_SIZE_YES = 15G
 COMPILATION_CACHE_ENABLE_CACHING = $(READERPOD_LOCAL_CACHE)
 COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS = $(READERPOD_LOCAL_CACHE)
 COMPILATION_CACHE_CAS_PATH = $(READERPOD_CAS_PATH_$(READERPOD_LOCAL_CACHE))
+COMPILATION_CACHE_LIMIT_SIZE = $(READERPOD_CAS_LIMIT_SIZE_$(READERPOD_LOCAL_CACHE))
 
 // Xcode 27 native mappings cover SDK/build/project paths. Cover the checkout
 // root as well for inputs outside ios/; use the same virtual root in every tree.

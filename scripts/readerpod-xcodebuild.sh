@@ -22,6 +22,121 @@ if [[ "$#" == 1 && ( "$1" == -version || "$1" == -showsdks ) ]]; then
   exec /usr/bin/xcodebuild "$1"
 fi
 
+resolve_account_home() {
+  local raw_home
+  raw_home="$(/usr/bin/perl -e 'print((getpwuid($>))[7] // "")')"
+  [[ "$raw_home" == /* && -d "$raw_home" ]] || { echo 'Cannot identify the effective user home.' >&2; exit 2; }
+  account_home="$(cd -P "$raw_home" && pwd -P)"
+}
+
+hydrate_host_local_xcconfigs() {
+  local config_base host_config_dir name src dst dir git_top
+  if [[ -n "${XDG_CONFIG_HOME:-}" ]]; then
+    config_base="$XDG_CONFIG_HOME"
+    if [[ "$config_base" != /* ]]; then
+      echo 'Refusing a non-absolute XDG_CONFIG_HOME path.' >&2
+      exit 2
+    fi
+    while [[ "$config_base" != "/" && "$config_base" == */ ]]; do
+      config_base="${config_base%/}"
+    done
+  else
+    config_base="$account_home/.config"
+  fi
+  if [[ -L "$config_base" || ( -e "$config_base" && ! -d "$config_base" ) ]]; then
+    echo 'Refusing a linked or non-directory host config root.' >&2
+    exit 2
+  fi
+  host_config_dir="$config_base/readerpod"
+  if [[ -L "$host_config_dir" || ( -e "$host_config_dir" && ! -d "$host_config_dir" ) ]]; then
+    echo 'Refusing a linked or non-directory host config directory.' >&2
+    exit 2
+  fi
+  if [[ ! -d "$host_config_dir" ]]; then
+    return 0
+  fi
+
+  local -a to_hydrate=()
+  for name in Local.Development.xcconfig Local.Release.xcconfig; do
+    src="$host_config_dir/$name"
+    dst="$root/ios/Config/$name"
+    if [[ -L "$src" || ( -e "$src" && ! -f "$src" ) ]]; then
+      printf 'Refusing a linked or non-regular host config file: %s\n' "$name" >&2
+      exit 2
+    fi
+    if [[ -L "$dst" || ( -e "$dst" && ! -f "$dst" ) ]]; then
+      printf 'Refusing a linked or non-regular worktree config file: ios/Config/%s\n' "$name" >&2
+      exit 2
+    fi
+    if [[ ! -f "$src" ]]; then
+      continue
+    fi
+    for dir in "$root/ios" "$root/ios/Config"; do
+      if [[ -L "$dir" || ! -d "$dir" ]]; then
+        echo 'Refusing a linked or missing worktree ios/Config directory.' >&2
+        exit 2
+      fi
+    done
+    if [[ -f "$dst" ]]; then
+      continue
+    fi
+    git_top="$(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+      git -C "$root" rev-parse --show-toplevel 2>/dev/null || true)"
+    if [[ "$git_top" != "$root" ]] ||
+       ! env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+         git -C "$root" check-ignore -q -- "ios/Config/$name" ||
+       env -u GIT_DIR -u GIT_WORK_TREE -u GIT_COMMON_DIR -u GIT_INDEX_FILE \
+         git -C "$root" ls-files --error-unmatch -- "ios/Config/$name" >/dev/null 2>&1; then
+      printf 'Refusing to hydrate non-gitignored or tracked config: ios/Config/%s\n' "$name" >&2
+      exit 2
+    fi
+    to_hydrate+=("$name")
+  done
+
+  if (( ${#to_hydrate[@]} == 0 )); then
+    return 0
+  fi
+
+  for name in "${to_hydrate[@]}"; do
+    src="$host_config_dir/$name"
+    dst="$root/ios/Config/$name"
+    /usr/bin/perl -MFcntl=:DEFAULT -MErrno=EEXIST -MFile::Temp=tempfile -e '
+      use strict;
+      use warnings;
+      my ($src, $dst, $dir, $name) = @ARGV;
+      sysopen(my $in, $src, O_RDONLY | O_NOFOLLOW) or die "Cannot open host config safely: $!\n";
+      my @st = stat($in);
+      die "Host config must be an owned regular file\n" unless @st && -f $in && $st[4] == $>;
+      umask(0077);
+      my ($out, $tmp) = tempfile(".$name.hydrate.XXXXXX", DIR => $dir, UNLINK => 0);
+      chmod(0600, $out) or do { unlink($tmp); die "Cannot set 0600 permissions: $!\n"; };
+      while (1) {
+        my $n = sysread($in, my $buf, 8192);
+        if (!defined $n) { unlink($tmp); die "Read failed: $!\n"; }
+        last if $n == 0;
+        my $off = 0;
+        while ($off < $n) {
+          my $w = syswrite($out, $buf, $n - $off, $off);
+          if (!defined $w) { unlink($tmp); die "Write failed: $!\n"; }
+          $off += $w;
+        }
+      }
+      close($out) or do { unlink($tmp); die "Close failed: $!\n"; };
+      close($in);
+      if (!link($tmp, $dst)) {
+        my $errno = 0 + $!;
+        my $errstr = "$!";
+        unlink($tmp);
+        if ($errno == EEXIST && !-l $dst && -f $dst) {
+          exit 0;
+        }
+        die "Cannot install hydrated config safely: $errstr\n";
+      }
+      unlink($tmp);
+    ' "$src" "$dst" "$root/ios/Config" "$name" || exit 2
+  done
+}
+
 # Xcode GUI user settings can override shared settings. Configure only this
 # worktree, preserve other workspace preferences, and never use Xcode defaults.
 if [[ "${1:-}" == --configure-xcode ]]; then
@@ -50,6 +165,8 @@ if [[ "${1:-}" == --configure-xcode ]]; then
     echo 'Refusing to overwrite existing local cache settings.' >&2
     exit 2
   fi
+  resolve_account_home
+  hydrate_host_local_xcconfigs
   mkdir -p "$settings_dir"
   if [[ ! -e "$settings" ]]; then
     cp "$workspace/xcshareddata/WorkspaceSettings.xcsettings" "$settings"
@@ -96,12 +213,17 @@ for arg in "$@"; do
         printf 'Managed build setting override refused: %s\n' "${arg%%=*}" >&2
         exit 2
       fi ;;
-    -derivedDataPath|-derivedDataPath=*|-project|-project=*|-workspace|-workspace=*|-xcconfig|-xcconfig=*|-clonedSourcePackagesDirPath|-clonedSourcePackagesDirPath=*|-packageCachePath|-packageCachePath=*|SYMROOT=*|OBJROOT=*|DSTROOT=*|BUILD_DIR=*|BUILD_ROOT=*|CONFIGURATION_BUILD_DIR=*|CONFIGURATION_TEMP_DIR=*|COMPILATION_CACHE_*=*|SWIFT_OTHER_PREFIX_MAPPINGS=*|CLANG_OTHER_PREFIX_MAPPINGS=*|SWIFT_ENABLE_*PREFIX_MAPPING=*|CLANG_ENABLE_*PREFIX_MAPPING=*|READERPOD_WORKTREE_ROOT=*|READERPOD_PREFIX_MAPPING=*|READERPOD_LOCAL_CACHE=*)
+    -derivedDataPath|-derivedDataPath=*|-project|-project=*|-workspace|-workspace=*|-xcconfig|-xcconfig=*|-clonedSourcePackagesDirPath|-clonedSourcePackagesDirPath=*|-packageCachePath|-packageCachePath=*|SYMROOT=*|OBJROOT=*|DSTROOT=*|BUILD_DIR=*|BUILD_ROOT=*|CONFIGURATION_BUILD_DIR=*|CONFIGURATION_TEMP_DIR=*|COMPILATION_CACHE_*=*|SWIFT_OTHER_PREFIX_MAPPINGS=*|CLANG_OTHER_PREFIX_MAPPINGS=*|SWIFT_ENABLE_*PREFIX_MAPPING=*|CLANG_ENABLE_*PREFIX_MAPPING=*|READERPOD_WORKTREE_ROOT=*|READERPOD_PREFIX_MAPPING=*|READERPOD_LOCAL_CACHE=*|READERPOD_CAS_LIMIT_SIZE=*)
       printf 'Build path/cache settings are managed by %s: %s\n' "$0" "$arg" >&2
       exit 2 ;;
   esac
 done
 case "$mapping" in YES|NO) ;; *) echo 'READERPOD_PREFIX_MAPPING must be YES or NO' >&2; exit 2 ;; esac
+cas_limit_size="${READERPOD_CAS_LIMIT_SIZE:-15G}"
+if [[ ! "$cas_limit_size" =~ ^[1-9][0-9]*[MG]$ ]]; then
+  echo 'READERPOD_CAS_LIMIT_SIZE must match ^[1-9][0-9]*[MG]$ (e.g. 15G or 512M).' >&2
+  exit 2
+fi
 mapping_value=""
 if [[ "$mapping" == YES ]]; then mapping_value="\"$root=/^readerpod\""; fi
 
@@ -130,9 +252,7 @@ if [[ -L "$derived" || ( -e "$derived" && ! -d "$derived" ) ]]; then
   echo 'Refusing a linked or non-directory DerivedData path.' >&2
   exit 2
 fi
-account_home="$(/usr/bin/perl -e 'print((getpwuid($>))[7] // "")')"
-[[ "$account_home" == /* && -d "$account_home" ]] || { echo 'Cannot identify the effective user home.' >&2; exit 2; }
-account_home="$(cd -P "$account_home" && pwd -P)"
+resolve_account_home
 cache="$account_home/Library/Caches/app.readerpod.xcode"
 for dir in "$account_home/Library" "$account_home/Library/Caches" "$cache" "$cache/CompilationCache.noindex"; do
   if [[ -L "$dir" || ( -e "$dir" && ! -d "$dir" ) ]]; then
@@ -147,6 +267,8 @@ if (( maintenance )); then
   exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" "$root" "$cache" '' --reap-completed
 fi
 
+hydrate_host_local_xcconfigs
+
 # The platform Perl runtime supplies flock; no additional tool or service.
 # The helper repeats capacity/process checks while holding the local lease.
 exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" \
@@ -155,6 +277,7 @@ exec /usr/bin/perl "$root/scripts/readerpod-build-lifecycle.pl" \
   "READERPOD_WORKTREE_ROOT=$root" "READERPOD_PREFIX_MAPPING=$mapping" READERPOD_LOCAL_CACHE=YES \
   COMPILATION_CACHE_ENABLE_CACHING=YES COMPILATION_CACHE_ENABLE_DIAGNOSTIC_REMARKS=YES \
   "COMPILATION_CACHE_CAS_PATH=$cache/CompilationCache.noindex" \
+  "COMPILATION_CACHE_LIMIT_SIZE=$cas_limit_size" \
   "SWIFT_ENABLE_PREFIX_MAPPING=$mapping" "SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=$mapping" \
   "CLANG_ENABLE_PREFIX_MAPPING=$mapping" "CLANG_ENABLE_PROJECT_PREFIX_MAPPING=$mapping" \
   "SWIFT_OTHER_PREFIX_MAPPINGS=$mapping_value" \

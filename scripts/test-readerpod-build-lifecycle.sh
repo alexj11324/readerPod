@@ -64,6 +64,7 @@ for w in a b; do
       "$homebase/scripts/readerpod-build-lifecycle.pl" > "$qa/$w/scripts/readerpod-build-lifecycle.pl"
 done
 export QA="$qa" HOME="$qa/home" PATH="$qa/bin:$PATH"
+unset XDG_CONFIG_HOME READERPOD_CAS_LIMIT_SIZE
 export ONE=11111111-1111-1111-1111-111111111111 TWO=22222222-2222-2222-2222-222222222222
 cat > "$qa/bin/df" <<'EOF'
 #!/bin/bash
@@ -221,9 +222,21 @@ grep -Fx -- "$base" "$qa/managed-paths" >/dev/null
 grep -Fx -- "$pin" "$qa/managed-paths" >/dev/null
 grep -Fx -- "$base/SourcePackages" "$qa/managed-paths" >/dev/null
 grep -Fx -- "$base/PackageCache" "$qa/managed-paths" >/dev/null
+grep -Fx -- 'COMPILATION_CACHE_LIMIT_SIZE=15G' "$qa/managed-paths" >/dev/null
 [[ "$(grep -Fc -- '-clonedSourcePackagesDirPath' "$qa/managed-paths")" == 1 ]]
 [[ "$(grep -Fc -- '-packageCachePath' "$qa/managed-paths")" == 1 ]]
 [[ "$(grep -Fc -- '-derivedDataPath' "$qa/managed-paths")" == 1 && -f "$lease" ]]
+READERPOD_CAS_LIMIT_SIZE=8G OUT="$qa/cas-limit-8g" build
+grep -Fx -- 'COMPILATION_CACHE_LIMIT_SIZE=8G' "$qa/cas-limit-8g" >/dev/null
+READERPOD_CAS_LIMIT_SIZE=512M OUT="$qa/cas-limit-512m" build
+grep -Fx -- 'COMPILATION_CACHE_LIMIT_SIZE=512M' "$qa/cas-limit-512m" >/dev/null
+for bad_limit in 0G 15 15GB 15g -5G unlimited 15T 1.5G; do
+  READERPOD_CAS_LIMIT_SIZE="$bad_limit" deny "bad-cas-limit-${bad_limit}" build
+done
+deny cli-cas-limit build COMPILATION_CACHE_LIMIT_SIZE=99G
+deny cli-readerpod-cas-limit build READERPOD_CAS_LIMIT_SIZE=99G
+grep -Fx -- 'READERPOD_CAS_LIMIT_SIZE_YES = 15G' "$homebase/ios/Config/WorktreeCache.xcconfig" >/dev/null
+grep -Fx -- 'COMPILATION_CACHE_LIMIT_SIZE = $(READERPOD_CAS_LIMIT_SIZE_$(READERPOD_LOCAL_CACHE))' "$homebase/ios/Config/WorktreeCache.xcconfig" >/dev/null
 mkdir "$pin"
 deny existing-result run a "$ONE" -resultBundlePath "$pin"
 [[ -d "$pin" ]]
@@ -352,4 +365,127 @@ status=0
 RACE="$qa/foreign-started" HOLD="$qa/not-released" OUT="$qa/race" run a "$ONE" >"$qa/race.log" 2>&1 || status=$?
 [[ "$status" == 75 && -f "$qa/foreign-started" ]]
 grep -Fq 'protected stop (owned Xcode only): unknown active iOS destination' "$qa/race.log"
+
+test_host_local_xcconfig_hydration() {
+  local repo="$qa/hydrate" xdg="$qa/xdg" non_git="$qa/hydrate-nongit"
+  mkdir -p "$repo"/{scripts,ios/Config,ios/ReaderPod.xcodeproj/project.xcworkspace/xcshareddata} \
+           "$non_git"/{scripts,ios/Config} "$xdg/readerpod"
+  cp "$qa/a/scripts/readerpod-xcodebuild.sh" "$repo/scripts/readerpod-xcodebuild.sh"
+  cp "$qa/a/scripts/readerpod-build-lifecycle.pl" "$repo/scripts/readerpod-build-lifecycle.pl"
+  cp "$qa/a/scripts/readerpod-xcodebuild.sh" "$non_git/scripts/readerpod-xcodebuild.sh"
+  cp "$qa/a/scripts/readerpod-build-lifecycle.pl" "$non_git/scripts/readerpod-build-lifecycle.pl"
+  cp "$homebase/ios/ReaderPod.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings" \
+     "$repo/ios/ReaderPod.xcodeproj/project.xcworkspace/xcshareddata/WorkspaceSettings.xcsettings"
+
+  git init -q "$repo"
+  cat > "$repo/.gitignore" <<'EOF'
+DerivedData/
+ios/Config/Local.Development.xcconfig
+ios/Config/Local.Release.xcconfig
+/ios/Config/LocalWorktreeCache.xcconfig
+EOF
+  git -C "$repo" add .gitignore
+  git -C "$repo" -c user.name=fixture -c user.email=fixture@example.test commit -qm init
+
+  printf 'DEVELOPMENT_TEAM = FIXTUREDEV\n' > "$xdg/readerpod/Local.Development.xcconfig"
+  printf 'READERPOD_PROD_CLERK_PUBLISHABLE_KEY = pk_fixture_only\n' > "$xdg/readerpod/Local.Release.xcconfig"
+  chmod 644 "$xdg/readerpod/Local.Development.xcconfig" "$xdg/readerpod/Local.Release.xcconfig"
+
+  assert_mode_0600() {
+    /usr/bin/perl -e '
+      my ($p) = @ARGV;
+      my @st = lstat($p);
+      die "missing or symlink: $p\n" unless @st && !-l $p && -f _;
+      my $mode = $st[2] & 07777;
+      die sprintf("expected 0600, got %04o for %s\n", $mode, $p) unless $mode == 0600;
+    ' "$1"
+  }
+
+  # Maintenance mode must never hydrate config files.
+  XDG_CONFIG_HOME="$xdg" bash "$repo/scripts/readerpod-xcodebuild.sh" --reap-completed >/dev/null
+  [[ ! -e "$repo/ios/Config/Local.Development.xcconfig" && ! -e "$repo/ios/Config/Local.Release.xcconfig" ]]
+
+  # Happy path: hydrates both gitignored files with 0600 permissions.
+  XDG_CONFIG_HOME="$xdg" OUT="$qa/hydrate-ok" bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  cmp -s "$xdg/readerpod/Local.Development.xcconfig" "$repo/ios/Config/Local.Development.xcconfig"
+  cmp -s "$xdg/readerpod/Local.Release.xcconfig" "$repo/ios/Config/Local.Release.xcconfig"
+  assert_mode_0600 "$repo/ios/Config/Local.Development.xcconfig"
+  assert_mode_0600 "$repo/ios/Config/Local.Release.xcconfig"
+  [[ -z "$(git -C "$repo" status --porcelain -- ios/Config/Local.Development.xcconfig ios/Config/Local.Release.xcconfig)" ]]
+  grep -Fx -- 'COMPILATION_CACHE_LIMIT_SIZE=15G' "$qa/hydrate-ok" >/dev/null
+
+  # Preserves existing regular worktree-local file without overwriting.
+  printf 'DEVELOPMENT_TEAM = WORKTREELOCAL\n' > "$repo/ios/Config/Local.Development.xcconfig"
+  XDG_CONFIG_HOME="$xdg" OUT="$qa/hydrate-preserve" bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ "$(cat "$repo/ios/Config/Local.Development.xcconfig")" == 'DEVELOPMENT_TEAM = WORKTREELOCAL' ]]
+
+  # --configure-xcode hydrates missing host configs too.
+  rm -f "$repo/ios/Config/Local.Development.xcconfig" "$repo/ios/Config/Local.Release.xcconfig"
+  XDG_CONFIG_HOME="$xdg" bash "$repo/scripts/readerpod-xcodebuild.sh" --configure-xcode >/dev/null
+  assert_mode_0600 "$repo/ios/Config/Local.Development.xcconfig"
+  assert_mode_0600 "$repo/ios/Config/Local.Release.xcconfig"
+  [[ "$(cat "$repo/ios/Config/LocalWorktreeCache.xcconfig")" == 'READERPOD_LOCAL_CACHE = YES' ]]
+
+  # Fail-closed when target is not gitignored.
+  rm -f "$repo/ios/Config/Local.Development.xcconfig" "$repo/ios/Config/Local.Release.xcconfig"
+  printf 'DerivedData/\nios/Config/Local.Release.xcconfig\n' > "$repo/.gitignore"
+  XDG_CONFIG_HOME="$xdg" deny hydrate-not-ignored bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ ! -e "$repo/ios/Config/Local.Development.xcconfig" && ! -e "$repo/ios/Config/Local.Release.xcconfig" ]]
+  git -C "$repo" checkout -- .gitignore
+
+  # Fail-closed when target is tracked in git index despite matching .gitignore.
+  printf 'TRACKED_STUB = 1\n' > "$repo/ios/Config/Local.Development.xcconfig"
+  git -C "$repo" add -f ios/Config/Local.Development.xcconfig
+  rm -f "$repo/ios/Config/Local.Development.xcconfig"
+  XDG_CONFIG_HOME="$xdg" deny hydrate-tracked bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ ! -e "$repo/ios/Config/Local.Development.xcconfig" ]]
+  git -C "$repo" rm -q --cached ios/Config/Local.Development.xcconfig
+
+  # Fail-closed when checkout is not a git repository and host config exists.
+  XDG_CONFIG_HOME="$xdg" deny hydrate-non-git bash "$non_git/scripts/readerpod-xcodebuild.sh" build
+  [[ ! -e "$non_git/ios/Config/Local.Development.xcconfig" ]]
+
+  # Fail-closed when a host config file is a symlink (and no partial hydration of sibling file).
+  printf 'SYMLINK_SOURCE = 1\n' > "$qa/symlink-source.xcconfig"
+  rm -f "$xdg/readerpod/Local.Release.xcconfig"
+  ln -s "$qa/symlink-source.xcconfig" "$xdg/readerpod/Local.Release.xcconfig"
+  XDG_CONFIG_HOME="$xdg" deny hydrate-host-file-symlink bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ ! -e "$repo/ios/Config/Local.Development.xcconfig" && ! -e "$repo/ios/Config/Local.Release.xcconfig" ]]
+  rm -f "$xdg/readerpod/Local.Release.xcconfig"
+  printf 'READERPOD_PROD_CLERK_PUBLISHABLE_KEY = pk_fixture_only\n' > "$xdg/readerpod/Local.Release.xcconfig"
+
+  # Fail-closed when host config dir or XDG_CONFIG_HOME is a symlink or relative path.
+  mkdir -p "$qa/xdg-linked-dir"
+  ln -s "$xdg/readerpod" "$qa/xdg-linked-dir/readerpod"
+  XDG_CONFIG_HOME="$qa/xdg-linked-dir" deny hydrate-host-dir-symlink bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  ln -s "$xdg" "$qa/xdg-root-link"
+  XDG_CONFIG_HOME="$qa/xdg-root-link" deny hydrate-xdg-root-symlink bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  XDG_CONFIG_HOME="$qa/xdg-root-link/" deny hydrate-xdg-root-symlink-slash bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  XDG_CONFIG_HOME="relative/xdg" deny hydrate-xdg-relative bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ ! -e "$repo/ios/Config/Local.Development.xcconfig" ]]
+
+  # Fail-closed when worktree target file or ios/Config directory is a symlink.
+  printf 'PROTECTED_TARGET = 1\n' > "$qa/protected-target.xcconfig"
+  ln -s "$qa/protected-target.xcconfig" "$repo/ios/Config/Local.Development.xcconfig"
+  XDG_CONFIG_HOME="$xdg" deny hydrate-worktree-file-symlink bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  [[ "$(cat "$qa/protected-target.xcconfig")" == 'PROTECTED_TARGET = 1' ]]
+  rm -f "$repo/ios/Config/Local.Development.xcconfig"
+  mv "$repo/ios/Config" "$repo/ios/Config.real"
+  ln -s "$repo/ios/Config.real" "$repo/ios/Config"
+  XDG_CONFIG_HOME="$xdg" deny hydrate-worktree-dir-symlink bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  rm -f "$repo/ios/Config"
+  mv "$repo/ios/Config.real" "$repo/ios/Config"
+
+  # Fallback to $HOME/.config/readerpod when XDG_CONFIG_HOME is unset.
+  mkdir -p -m 700 "$HOME/.config/readerpod"
+  cp "$xdg/readerpod/Local.Development.xcconfig" "$HOME/.config/readerpod/Local.Development.xcconfig"
+  OUT="$qa/hydrate-home-fallback" bash "$repo/scripts/readerpod-xcodebuild.sh" build
+  cmp -s "$HOME/.config/readerpod/Local.Development.xcconfig" "$repo/ios/Config/Local.Development.xcconfig"
+  assert_mode_0600 "$repo/ios/Config/Local.Development.xcconfig"
+  rm -rf "$HOME/.config"
+
+  printf 'PASS: CAS size cap and host local xcconfig hydration (mock toolchain only)\n'
+}
+
+test_host_local_xcconfig_hydration
 printf 'PASS: managed destination and output scheduling (mock toolchain only)\n'
