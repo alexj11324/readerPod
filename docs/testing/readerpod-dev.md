@@ -27,6 +27,19 @@ READERPOD_DEV_CLERK_PUBLISHABLE_KEY =
 READERPOD_DEV_REVENUECAT_TEST_STORE_KEY =
 ```
 
+**Recommended host-level storage (multi-worktree safe):** Store
+`Local.Development.xcconfig` (and optional `Local.Release.xcconfig`) once
+outside any checkout under `${XDG_CONFIG_HOME:-$HOME/.config}/readerpod/`
+(`chmod 700` directory, `chmod 600` files; keep other projects isolated under
+`~/.config/<project>/`). Every managed `scripts/readerpod-xcodebuild.sh` build
+and `--configure-xcode` run automatically copies missing gitignored files into
+`<worktree>/ios/Config/` with `0600` permissions (preserving existing regular
+worktree files and failing closed on symlinks or non-gitignored paths), so
+worktrees stay disposable without losing signing or Dev/Release settings.
+See [Xcode worktree build cache](../architecture/xcode-worktree-cache.md) for
+the full hydration and shared CAS cap (`READERPOD_CAS_LIMIT_SIZE`, default
+`15G`) contract.
+
 Use `https:/$()/` for the HTTPS scheme in xcconfig files. The Dev API must
 verify the Clerk development instance and use isolated storage. Sign in with
 Apple and Google require the Dev app registered in that Clerk instance. Do

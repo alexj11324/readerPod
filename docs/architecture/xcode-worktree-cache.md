@@ -5,7 +5,14 @@ Every checkout, including the primary checkout, keeps Xcode DerivedData at
 index data, SwiftPM checkouts, or result bundles between worktrees. Only share
 Xcode's local content-addressed compilation cache, at
 `~/Library/Caches/app.readerpod.xcode/CompilationCache.noindex` on the same
-Mac/user account. Do not clean that shared cache as part of worktree cleanup.
+Mac/user account. Both `scripts/readerpod-xcodebuild.sh` and
+`ios/Config/WorktreeCache.xcconfig` (when `READERPOD_LOCAL_CACHE = YES`) cap
+that shared CAS at **`15G`** via `COMPILATION_CACHE_LIMIT_SIZE` by default so
+it cannot grow unboundedly across worktrees. Override per CLI invocation with
+`READERPOD_CAS_LIMIT_SIZE=<N>[M|G]` (for example `READERPOD_CAS_LIMIT_SIZE=8G`
+or `512M`); invalid values fail closed (`exit 2`), and direct
+`COMPILATION_CACHE_*` CLI overrides remain refused. Do not clean that shared
+cache as part of worktree cleanup.
 
 From the worktree root, regenerate the Xcode project with the same XcodeGen step used by CI when the checked-in project is stale; then build:
 
@@ -78,6 +85,32 @@ worktrees, never in purgeable build scratch. Push each publishable commit to
 its authorized GitHub work branch under ordinary repository gate rules.
 Keep private fixtures, credentials and protected proof in approved durable
 private custody, never in public branches. Do not push directly to main.
+
+### Host-level private xcconfig hydration (`~/.config/readerpod/`)
+
+Keep every Git worktree stateless and disposable by storing machine-local
+private signing and Dev/Release overrides outside any checkout, in
+`${XDG_CONFIG_HOME:-$HOME/.config}/readerpod/` (`chmod 700` directory,
+`chmod 600` files; keep other projects cleanly isolated in
+`~/.config/<project>/`):
+
+- `${XDG_CONFIG_HOME:-$HOME/.config}/readerpod/Local.Development.xcconfig`
+- `${XDG_CONFIG_HOME:-$HOME/.config}/readerpod/Local.Release.xcconfig`
+
+Before invoking `xcodebuild` (and during `--configure-xcode`),
+`scripts/readerpod-xcodebuild.sh` checks that directory for each file:
+
+- If `<worktree>/ios/Config/<name>` does not yet exist and the host file exists
+  as an owned regular non-symlink file, the wrapper verifies that
+  `ios/Config/<name>` is both gitignored (`git check-ignore -q`) and untracked
+  in this worktree, then installs a `0600` copy into
+  `<worktree>/ios/Config/<name>`.
+- Existing regular worktree-local files are preserved and never overwritten.
+- Symlinked or non-regular paths (host root, host directory, host file,
+  `ios/Config`, or worktree target), relative `XDG_CONFIG_HOME` values, and
+  non-gitignored or tracked target paths fail closed (`exit 2`) without
+  copying.
+- Maintenance mode (`--reap-completed`) never hydrates config files.
 
 The project uses Xcode 27's native Swift and Clang source/build prefix mapping,
 including a stable virtual prefix for the absolute checkout root. The native
