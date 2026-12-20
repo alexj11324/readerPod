@@ -1246,3 +1246,27 @@ RGB: 255, 255, 255
     }
   });
 });
+
+it("brand lookup attributes attempts to the publisher and makes no attempt when turned off", async t => {
+  const metadata = [];
+  let status;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.match(String(url), /custom-firecrawl\/v2\/scrape/);
+    metadata.push(JSON.parse(new Headers(init.headers).get("cf-aig-metadata")));
+    return Response.json({ data: { markdown: "" } }, { status });
+  });
+  for (status of [200, 404, 429, 503]) {
+    for (const enabled of [true, false]) {
+      const before = metadata.length;
+      const env = {
+        CONTENT_BUCKET: createMemoryR2(), CF_AIG_TOKEN: "synthetic",
+        CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl", PUBLISHER_BRAND_FIRECRAWL_ENABLED: String(enabled),
+      };
+      await enrichPublisherBrand(env, { domain: "press-" + status + ".example" });
+      assert.equal(metadata.length - before, enabled ? 1 : 0);
+      if (enabled) assert.deepEqual(metadata.at(-1), {
+        action: "publishers:firecrawl_brandfetch_scrape", trigger: "system_publisher_brand_enrichment", surface: "edge_worker",
+      });
+    }
+  }
+});

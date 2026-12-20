@@ -1175,3 +1175,25 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.ok(chunksPulled <= 12, `Must stop reading near 1 MiB cap, pulled ${chunksPulled} chunks`);
   });
 });
+
+it("directory entries expire at the cache boundary, on clock rollback and independently across buckets", async () => {
+  const t0 = Date.parse("2026-12-20T01:00:00.000Z");
+  for (const age of [-1, 0, 1, 89_999, 90_000, 90_001, 120_000]) {
+    const counts = [0, 0];
+    const buckets = counts.map((_, index) => {
+      const base = createMemoryR2([[DIRECTORY_LIVE_SNAPSHOT_R2_KEY, makeLiveSnapshotFixture()]]);
+      return { async get(key) {
+        if (key === DIRECTORY_LIVE_SNAPSHOT_R2_KEY) counts[index]++;
+        return base.get(key);
+      } };
+    });
+    for (const [index, offset, lang] of [[0, 0, "en"], [1, 0, "en"], [0, age, "zh-Hans"], [1, 1, "fr"]]) {
+      const response = await handleFeedDirectoryGet(
+        new Request("https://example.org/v1/feeds/directory?langs=" + lang),
+        { CONTENT_BUCKET: buckets[index] }, { now: new Date(t0 + offset) },
+      );
+      assert.equal(response.status, 200);
+    }
+    assert.deepEqual(counts, [age < 0 || age >= 90_000 ? 2 : 1, 1], "age " + age);
+  }
+});
