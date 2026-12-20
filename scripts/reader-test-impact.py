@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Preflight for ReaderPod's Swift tests. Selection only changes the order of feedback."""
+
+import argparse
+import collections
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = "ios/Tests/"
+CORE = "ios/Packages/ReaderPodCore/Tests/"
+UI = "ios/UITests/"
+BASELINES = APP + "__Snapshots__/"
+# Swift package suites use @Test and app tests use XCTest. Keep selector syntax
+# deliberately narrow. Unrecognized declarations still run in the full suite.
+SUITE = re.compile(r"^(?:[\w@()]+[ \t]+)*(?:class|struct|extension)\s+(\w+Tests)\b", re.MULTILINE | re.ASCII)
+METHOD = re.compile(r"^(    |)(?:@\w+[^\n]*?\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.ASCII)
+DECL = re.compile(
+    r"^(?P<indent> {0,4})(?:[\w@()]+[ \t]+)*"
+    r"(?:(?P<kind>func|let|var|struct|class|enum|actor|protocol|extension|typealias)\s+(?P<name>[A-Za-z_]\w*)\b"
+    r"|init[?!]?(?=\s*[<(]))",
+    re.MULTILINE | re.ASCII,
+)
+CHECK = re.compile(r"(?:\bXCT(?:Assert\w*|Unwrap)|#(?:expect|require))\s*\(")
+IGNORED = re.compile(
+    r'//[^\n]*|/\*.*?\*/|(?P<raw>#+)(?:""".*?"""|"[^\n]*?")(?P=raw)|""".*?"""|"(?:\\.|[^"\\\n])*"',
+    re.DOTALL,
+)
+CHECK_PARTS = re.compile(IGNORED.pattern + r"|\s+", IGNORED.flags)
+BRACES = re.compile(r"[{}]")
+
+
+def git(*args, root=ROOT):
+    return subprocess.check_output(["git", *args], cwd=root).decode("utf-8")
+
+
+def pr_base(head_sha, root=ROOT):
+    # The event may still name the base from when the PR opened. The checkout
+    # contains GitHub's trial merge with the base actually used by these tests.
+    _, *parents = git("rev-list", "--parents", "-1", "HEAD", root=root).split()
+    if len(parents) != 2 or parents[1] != head_sha:
+        raise ValueError("Expected GitHub's trial merge for the current PR head.")
+    return parents[0]
+
+
+def source_at(path, revision, root):
+    if not revision:
+        file = root / path
+        return file.read_text() if file.is_file() else ""
+    return git("show", f"{revision}:{path}", root=root)
+
+
+def file_list(revision, root):
+    args = (
+        ("ls-tree", "-r", "--name-only", "-z", revision)
+        if revision
+        else ("ls-files", "-co", "--exclude-standard", "-z")
+    )
+    return set(git(*args, "--", "ios", root=root).split("\0")) - {""}
+
+
+def declarations(source):
+    """Compare complete member regions, including edits inside a computed property."""
+    members = collections.defaultdict(list)
+    matches = list(DECL.finditer(source))
+    owner = None
+    for index, match in enumerate(matches):
+        if not match["indent"] and match["kind"] in {"struct", "class", "enum", "actor", "extension"}:
+            owner = match["name"]
+        # A call to SavedNote(...) does not spell "init". Attribute changes in
+        # initializers to the type, never to the last field declared above it.
+        symbol = match["name"] or owner
+        if symbol:
+            stop = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+            members[symbol].append(source[match.start() : stop].strip())
+    return members
+
+
+def checks(method):
+    # Keep strings in comparisons. Ignore parentheses in them and comments, so
+    # a multiline comparison moved to a new line is still the same assertion.
+    stripped = IGNORED.sub(lambda m: " " * len(m[0]) if m[0].startswith("/") else "s" * len(m[0]), method)
+    result = collections.Counter()
+    for start in CHECK.finditer(stripped):
+        level = 1
+        for i in range(start.end(), len(stripped)):
+            level += (stripped[i] == "(") - (stripped[i] == ")")
+            if level == 0:
+                # Whitespace in an expected article is reader content. Only drop
+                # comments and spacing outside Swift literals.
+                expr = CHECK_PARTS.sub(
+                    lambda part: "" if part[0].isspace() or part[0].startswith("/") else part[0],
+                    method[start.start() : i + 1],
+                )
+                if expr not in {
+                    "#expect(true)",
+                    "XCTAssert(true)",
+                    "XCTAssertTrue(true)",
+                    "XCTAssertFalse(false)",
+                }:
+                    result[expr] += 1
+                break
+    return result
+
+
+def test_bodies(source):
+    # Swift Testing also accepts free functions and attributes spanning multiple
+    # lines. Ignore fake scopes in titles and comments while preserving offsets.
+    masked = IGNORED.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
+    current = None
+    offset = 0
+    marked = False
+    for line in masked.splitlines(keepends=True):
+        if match := SUITE.match(line):
+            current = match[1]
+        elif line.startswith("}"):
+            current = None
+        if re.match(r"^ {0,4}(?:@\w+\s+)*@Test\b", line):
+            marked = True
+        if method := METHOD.match(line):
+            indent, name = method.groups()
+            suite = current if indent else None
+            if marked or (suite and name.startswith("test")):
+                selector = f"{suite}/{name}" if suite else name
+                level = 0
+                for brace in BRACES.finditer(masked, offset + method.end()):
+                    level += 1 if brace[0] == "{" else -1
+                    if level == 0:
+                        yield selector, source[offset : brace.end()]
+                        break
+            marked = False
+        offset += len(line)
+
+
+def changed_symbols(before, after):
+    old, new = declarations(before), declarations(after)
+    return {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
+
+
+def retired_spacing_condition(assertion):
+    # The slider and optical adjustment measure different quantities. Comparing
+    # them directly failed when line height was calibrated for the actual font.
+    compact = re.sub(r"(?:CGFloat|Double|Int)\(([\w.]+)\)", r"\1", assertion)
+    optical = r"(?:\w+\.)*opticalChineseLineSpacing"
+    slider = r"(?:\w+\.)*lineSpacing"
+    for lhs, rhs in [(optical, slider), (slider, optical)]:
+        if re.match(rf"XCTAssert(?:GreaterThan|LessThan|Equal)\w*\({lhs},{rhs}[,)]", compact):
+            return True
+        if re.match(rf"(?:#expect|#require|XCTAssert(?:True|False)?)\({lhs}(?:[><]=?|==){rhs}[,)]", compact):
+            return True
+    return False
+
+
+def skip_count(code):
+    pattern = r"\bXCTSkip(?:If|Unless)?\b|@(?:Test|Suite)\s*\([^)]*\.disabled\b"
+    return len(re.findall(pattern, IGNORED.sub("", code)))
+
+
+def inspect_changes(base, head="", root=ROOT):
+    previous, current = file_list(base, root), file_list(head, root)
+    changed = (
+        set(
+            git(
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                base,
+                *([head] if head else []),
+                "--",
+                "ios",
+                root=root,
+            ).split("\0")
+        )
+        | (current - previous)
+    ) - {""}
+    symbols = set()
+    owners = collections.defaultdict(set)
+    for path in sorted(changed):
+        if path.endswith(".swift") and not path.startswith((APP, CORE, UI)):
+            old = source_at(path, base, root) if path in previous else ""
+            new = source_at(path, head, root) if path in current else ""
+            names = changed_symbols(old, new)
+            symbols.update(names)
+            types = set(
+                re.findall(
+                    r"^(?:[\w@()]+[ \t]+)*(?:class|struct|enum|extension|protocol) +(\w+)",
+                    old + "\n" + new,
+                    re.MULTILINE,
+                )
+            )
+            for name in names:
+                owners[name].update(types)
+
+    focused, package, errors = {}, set(), []
+    old_checks, new_checks = {}, {}
+    for path in sorted(previous | current):
+        if not (path.startswith((APP, CORE, UI)) and path.endswith(".swift")):
+            continue
+        if not symbols and path not in changed:
+            continue
+        before = source_at(path, base, root) if path in previous and path in changed else ""
+        for case, method in test_bodies(before):
+            old_checks[case] = checks(method)
+        if path not in current:
+            continue
+        source = source_at(path, head, root)
+        if path in changed and skip_count(source) > skip_count(before):
+            errors.append(f"{path} introduces a skipped check. Keep the regression executable.")
+        for case, method in test_bodies(source):
+            references = set(re.findall(r"\b\w+\b", IGNORED.sub("", method)))
+            # Single words like .zero and .body are shared by many unrelated
+            # framework types. Require type context for such references.
+            hits = {s for s in symbols & references if not s.islower() or references & owners[s]}
+            if path in changed:
+                new_checks[case] = checks(method)
+            if (hits or path in changed) and any(retired_spacing_condition(expr) for expr in checks(method)):
+                errors.append(
+                    f"{case} compares the slider directly with optical spacing. "
+                    "Check rendered line height, clipping or how the setting responds instead."
+                )
+            # The preview run is for plain XCTest methods with stable selectors.
+            if (
+                hits
+                and path.startswith(APP)
+                and re.search(r"func test\w+\(\)", method)
+                and "XCTSkip" not in method
+            ):
+                focused[case] = len(hits)
+            if hits and path.startswith(CORE):
+                package.add(case)
+    removed = {case for case, old in old_checks.items() if case not in new_checks or old - new_checks[case]}
+    added = {case for case, new in new_checks.items() if new - old_checks.get(case, collections.Counter())}
+    images = sorted(p for p in changed if p.startswith(BASELINES) and p.lower().endswith(".png"))
+    if removed and not added:
+        errors.append(
+            "Existing checks were removed without a replacement assertion. Restore coverage for "
+            + ", ".join(sorted(removed))
+        )
+    ranked = sorted(focused, key=lambda name: (-focused[name], name))
+    return ranked, sorted(package), removed, added, images, errors
+
+
+def review_evidence(body, removed, added, images):
+    errors = []
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+    if (removed or images) and not re.search(r"(?mi)^[-* ]*Reader impact[ \t]*[-—:][ \t]*\S.+$", body):
+        errors.append("Describe the before and after behavior on a 'Reader impact — …' line in the PR.")
+    # A new assertion elsewhere in a large PR must not silently excuse the
+    # deletion of a different regression. Make moves explicit for reviewers.
+    selector = r"(\w+(?:/\w+)?)"
+    replacements = re.findall(
+        rf"(?mi)^[-* ]*Regression check[ \t]*[-—:][ \t]*`?{selector}`?"
+        rf"(?:[ \t]*(?:->|→)[ \t]*`?{selector}`?)?[ \t]*\r?$",
+        body,
+    )
+    missing = removed - {old for old, new in replacements if (new or old) in added}
+    if missing:
+        errors.append(
+            "Add 'Regression check — Suite/test' for each changed test or "
+            "'Regression check — old -> new' for a move. Missing: "
+            + ", ".join(sorted(missing))
+            + ". New assertions occur in "
+            + ", ".join(sorted(added))
+        )
+    if images:
+        pictures = []
+        for field in ("Before", "After"):
+            match = re.search(rf"(?mi)^[-* ]*{field}[ \t]*[-—:][ \t]*(.+)$", body)
+            reference = match and re.search(
+                r"https://[^\s<>()[\]]+|[^\s<>()[\]]+\.png\b", match[1], re.IGNORECASE
+            )
+            if not reference:
+                errors.append(f"Include the {field.lower()} screenshot on a '{field} — …' line in the PR.")
+            else:
+                pictures.append(reference[0].split("#", 1)[0].removeprefix("./"))
+        if len(pictures) == 2 and pictures[0] == pictures[1]:
+            errors.append("Use distinct screenshots for the previous and proposed appearance.")
+    return errors
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--base", default="origin/main", help="Compare with the common ancestor of this revision."
+    )
+    parser.add_argument("--head", default="", help="Inspect a commit instead of the local tree.")
+    parser.add_argument(
+        "--pr", action="store_true", help="Check reader impact and replacement evidence in PR_BODY."
+    )
+    parser.add_argument(
+        "--destination", help="Run affected tests locally with this Xcode simulator destination."
+    )
+    parser.add_argument("--github-output", type=Path)
+    parser.add_argument(
+        "--pr-base-for", metavar="HEAD_SHA", help="Print the base of this GitHub PR checkout."
+    )
+    args = parser.parse_args()
+    if args.pr_base_for:
+        try:
+            print(pr_base(args.pr_base_for))
+        except ValueError as exc:
+            parser.error(str(exc))
+        return 0
+    if args.destination and args.head:
+        parser.error("--destination runs the checked-out tree only")
+    base = git("merge-base", args.base, args.head or "HEAD").strip()
+    app, core, removed, added, images, errors = inspect_changes(base, args.head)
+    for category, selectors in [
+        ("App", app),
+        ("Package", core),
+        ("Changed expectations", sorted(removed)),
+        ("New expectations", sorted(added)),
+        ("Snapshots", images),
+    ]:
+        if selectors:
+            print(category, *selectors, sep="\n  ")
+    if args.pr and not os.getenv("GITHUB_HEAD_REF", "").startswith("mergify/merge-queue/"):
+        errors.extend(review_evidence(os.getenv("PR_BODY", ""), removed, added, images))
+    if errors:
+        print("\n".join(errors), file=sys.stderr)
+        return 1
+    if args.github_output:
+        if (
+            not app
+            and git(
+                "diff",
+                "--name-only",
+                base,
+                args.head or "HEAD",
+                "--",
+                "scripts/reader-test-impact.py",
+                ".github/workflows/ios-ci.yml",
+            ).strip()
+        ):
+            # Exercise the selector and diagnostics wiring on changes to the gate itself.
+            app = ["ReaderPodSnapshotTests/testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes"]
+        # Bound the extra simulator work. The required complete suite still runs.
+        with args.github_output.open("a") as output:
+            print("focused=" + " ".join(app[:8]), file=output)
+    if args.destination:
+        if core:
+            subprocess.run(
+                [
+                    "swift",
+                    "test",
+                    "--package-path",
+                    "ios/Packages/ReaderPodCore",
+                    "--sanitize=thread",
+                    "--filter",
+                    "|".join(core),
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+        if app:
+            subprocess.run(
+                [
+                    "scripts/readerpod-xcodebuild.sh",
+                    "-scheme",
+                    "ReaderPodApp",
+                    "-configuration",
+                    "Debug",
+                    "-destination",
+                    args.destination,
+                    "-testPlan",
+                    "RuntimeAPI",
+                    "test",
+                    *["-only-testing:ReaderPodAppTests/" + name for name in app],
+                ],
+                cwd=ROOT,
+                check=True,
+            )
+    if not (app or core):
+        print("No direct Swift test reference found. Full suites still apply.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
