@@ -3389,6 +3389,14 @@ function summaryContainsStandaloneBylineLabel(summary: string | null | undefined
   return false;
 }
 
+function containsLabeledName(text: string, name: string, labels: string[]): boolean {
+  if (!name) return false;
+  const words = ` ${text} `;
+  return labels.some(label => words.includes(` ${label} ${name} `));
+}
+
+const AUTHOR_ROLES = ["interview with", "podcast with", "conversation with", "featuring"];
+
 export function hasExplicitAuthorAttribution(
   article: Pick<FirecrawlAuthorArticle, "title" | "url" | "summary" | "author_name" | "page_evidence">,
   authorName: string
@@ -3397,7 +3405,7 @@ export function hasExplicitAuthorAttribution(
   if (!cleanAuthor) return false;
   if (
     article.author_name &&
-    hasCompleteAuthorNameEvidence(cleanAuthor, article.author_name, article.author_name)
+    normalizedTextContainsCompleteName(article.author_name, cleanAuthor)
   ) {
     return true;
   }
@@ -3418,27 +3426,21 @@ export function hasExplicitAuthorAttribution(
   if (
     structuredAuthorEvidenceContainsName(structuredEvidenceText, cleanAuthor) ||
     summaryContainsStandaloneBylineLabel(article.summary, cleanAuthor) ||
-    normalizedStructuredEvidence.includes(`meta author ${normalizedName}`) ||
-    normalizedStructuredEvidence.includes(`meta author: ${normalizedName}`) ||
-    normalizedStructuredEvidence.includes(`jsonld author ${normalizedName}`) ||
-    normalizedStructuredEvidence.includes(`jsonld author: ${normalizedName}`) ||
-    normalizedStructuredEvidence.includes(`byline ${normalizedName}`) ||
-    normalizedStructuredEvidence.includes(`byline: ${normalizedName}`) ||
-    normalizedEvidence.includes(`featuring ${normalizedName}`) ||
-    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
-    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
-    normalizedEvidence.includes(`conversation with ${normalizedName}`)
+    containsLabeledName(normalizedStructuredEvidence, normalizedName, ["meta author", "jsonld author", "byline"]) ||
+    containsLabeledName(normalizedEvidence, normalizedName, AUTHOR_ROLES)
   ) {
     return true;
   }
 
   const rawEvidence = evidenceText.toLowerCase();
-  const escapedName = escapeRegExpText(cleanAuthor.toLowerCase());
-  const lineStartByline = new RegExp(`^\\s*(?:by|written by)\\s+${escapedName}\\b`, "i");
+  // A JavaScript word boundary splits before accented suffixes and misses CJK endings.
+  const nameChar = "[\\p{L}\\p{M}\\p{N}]";
+  const escapedName = `(?<!${nameChar})${escapeRegExpText(cleanAuthor)}(?!${nameChar})`;
+  const lineStartByline = new RegExp(`^\\s*(?:by|written by)\\s+${escapedName}`, "iu");
   if (evidenceText.split(/\r?\n/).some((line) => lineStartByline.test(line))) return true;
-  const roleBeforeName = new RegExp(`\\b(?:interview with|featuring|podcast with|conversation with)\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
-  const episodeContextBeforeName = new RegExp(`\\b(?:podcast|episode|interview|conversation|guest)\\b[^.\\n]{0,80}\\bwith\\b[^.\\n]{0,60}\\b${escapedName}\\b`, "i");
-  const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}\\b${escapedName}\\b`, "i");
+  const roleBeforeName = new RegExp(`\\b(?:interview with|featuring|podcast with|conversation with)\\b[^.\\n]{0,60}${escapedName}`, "iu");
+  const episodeContextBeforeName = new RegExp(`\\b(?:podcast|episode|interview|conversation|guest)\\b[^.\\n]{0,80}\\bwith\\b[^.\\n]{0,60}${escapedName}`, "iu");
+  const guestBeforeName = new RegExp(`\\bguest\\b[^.\\n]{0,30}${escapedName}`, "iu");
   if (roleBeforeName.test(rawEvidence) || episodeContextBeforeName.test(rawEvidence) || guestBeforeName.test(rawEvidence)) return true;
 
   // URL slugs are only weak retrieval hints. In particular, publisher review URLs such as
@@ -3486,11 +3488,7 @@ function assessStructuredAuthorEvidence(
   if (strongValues.some((value) => normalizedTextContainsCompleteName(value, cleanAuthor))) return "supportive";
   const normalizedEvidence = normalizeAuthorEvidenceText(evidence);
   const normalizedName = normalizeAuthorEvidenceText(cleanAuthor);
-  const hasRoleEvidence =
-    normalizedEvidence.includes(`interview with ${normalizedName}`) ||
-    normalizedEvidence.includes(`podcast with ${normalizedName}`) ||
-    normalizedEvidence.includes(`conversation with ${normalizedName}`) ||
-    normalizedEvidence.includes(`featuring ${normalizedName}`);
+  const hasRoleEvidence = containsLabeledName(normalizedEvidence, normalizedName, AUTHOR_ROLES);
   if (weakValues.some((value) => normalizedTextContainsCompleteName(value, cleanAuthor)) || hasRoleEvidence) {
     return "mixed";
   }
