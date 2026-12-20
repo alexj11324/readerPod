@@ -138,7 +138,6 @@ export function formatMarkdownToContentBlocks(markdown: string, baseUrl: string)
   const parsed = parseMarkdownToCanonicalDocument(cleanedSource, null, {
     baseUrl,
     splitInlineImages: true,
-    tightenCjkSpacing: true,
   });
 
   const seenImages = new Set<string>();

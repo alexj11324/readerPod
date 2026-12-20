@@ -102,7 +102,6 @@ export interface FigureCaptionEntry {
 export interface ParseMarkdownOptions {
   baseUrl?: string;
   splitInlineImages?: boolean;
-  tightenCjkSpacing?: boolean;
 }
 
 export interface HtmlToCanonicalMarkdownOptions {
@@ -138,9 +137,6 @@ export interface MarkdownMarkerIntegrityResult {
 type DefuddleWithMarkdownCtor = typeof Defuddle & {
   createMarkdownContent?: (content: string, url: string) => string;
 };
-
-const CJK_PAIR_SPACE_RE =
-  /([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]) ([\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef])/g;
 
 const ALLOWED_BLOCK_TYPES = new Set<MarkdownBlockType>([
   "heading",
@@ -379,55 +375,6 @@ function cleanWhitespace(raw: string): string {
     .trim();
 }
 
-function tightenCjkInPlainText(text: string, spans: MarkdownRichSpan[]): { text: string; spans: MarkdownRichSpan[] } {
-  if (!CJK_PAIR_SPACE_RE.test(text)) {
-    CJK_PAIR_SPACE_RE.lastIndex = 0;
-    return { text, spans };
-  }
-  CJK_PAIR_SPACE_RE.lastIndex = 0;
-
-  // Build UTF-16 index mapping when removing single spaces between adjacent CJK characters
-  const removedIndices = new Set<number>();
-  const chars = text;
-  const cjkRe = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/;
-  for (let i = 1; i < chars.length - 1; i += 1) {
-    if (chars[i] === " " && cjkRe.test(chars[i - 1]) && cjkRe.test(chars[i + 1])) {
-      removedIndices.add(i);
-    }
-  }
-  if (removedIndices.size === 0) {
-    return { text, spans };
-  }
-
-  const indexMap = new Int32Array(chars.length + 1);
-  let out = "";
-  let outPos = 0;
-  for (let i = 0; i < chars.length; i += 1) {
-    indexMap[i] = outPos;
-    if (!removedIndices.has(i)) {
-      out += chars[i];
-      outPos += 1;
-    }
-  }
-  indexMap[chars.length] = outPos;
-
-  const adjustedSpans: MarkdownRichSpan[] = [];
-  for (const span of spans) {
-    const nextStart = indexMap[Math.min(Math.max(span.start, 0), chars.length)];
-    const nextEnd = indexMap[Math.min(Math.max(span.end, 0), chars.length)];
-    if (nextEnd > nextStart) {
-      adjustedSpans.push({
-        start: nextStart,
-        end: nextEnd,
-        kind: span.kind,
-        href: span.href,
-      });
-    }
-  }
-
-  return { text: out, spans: adjustedSpans };
-}
-
 function createMarkdownParser() {
   const parser = new MarkdownIt({
     html: false,
@@ -480,8 +427,7 @@ function sortRichSpans(spans: MarkdownRichSpan[]): MarkdownRichSpan[] {
 
 function renderInlineChildren(
   children: Token[] | null | undefined,
-  baseUrl?: string,
-  tightenCjk: boolean = false
+  baseUrl?: string
 ): { plainText: string; richSpans: MarkdownRichSpan[] } {
   if (!children || children.length === 0) {
     return { plainText: "", richSpans: [] };
@@ -584,14 +530,9 @@ function renderInlineChildren(
     }
   }
 
-  let finalText = plainText;
-  let finalSpans = sortRichSpans(richSpans);
-  if (tightenCjk) {
-    const tightened = tightenCjkInPlainText(finalText, finalSpans);
-    finalText = tightened.text;
-    finalSpans = sortRichSpans(tightened.spans);
-  }
-  return { plainText: finalText, richSpans: finalSpans };
+  // Stored Markdown is authoritative. Rewriting text after parsing makes
+  // links and highlights land on different characters when it is reopened.
+  return { plainText, richSpans: sortRichSpans(richSpans) };
 }
 
 function getTokenAttrString(token: Token, name: string): string | null {
@@ -602,7 +543,7 @@ function getTokenAttrString(token: Token, name: string): string | null {
 
 function extractImageAltText(imageToken: Token, baseUrl?: string): string {
   if (imageToken.children && imageToken.children.length > 0) {
-    const rendered = renderInlineChildren(imageToken.children, baseUrl, false).plainText.trim();
+    const rendered = renderInlineChildren(imageToken.children, baseUrl).plainText.trim();
     if (rendered) return rendered;
   }
   const content = (imageToken.content || "").trim();
@@ -724,7 +665,7 @@ function parseTableTokens(
       }
       const next = tokens[idx + 1];
       if (next && next.type === "inline") {
-        const cell = renderInlineChildren(next.children, baseUrl, false);
+        const cell = renderInlineChildren(next.children, baseUrl);
         const text = cell.plainText.trim();
         const startTrim = cell.plainText.length - cell.plainText.trimStart().length;
         const row = inHead && headers.length === 0 ? 0 : rows.length + (headers.length === 0 ? 0 : 1);
@@ -838,7 +779,6 @@ export function parseMarkdownToCanonicalDocument(
   const source = typeof markdownBody === "string" ? markdownBody : "";
   const baseUrl = options?.baseUrl;
   const splitInlineImages = options?.splitInlineImages === true;
-  const tightenCjk = options?.tightenCjkSpacing === true;
   const lineStarts = buildLineStartOffsets(source);
   const tokens = source.length > 0 ? CANONICAL_MD_PARSER.parse(source, {}) : [];
 
@@ -977,7 +917,7 @@ export function parseMarkdownToCanonicalDocument(
           segmentTokens.shift();
         }
         if (segmentTokens.length === 0) return;
-        const rendered = renderInlineChildren(segmentTokens, baseUrl, tightenCjk);
+        const rendered = renderInlineChildren(segmentTokens, baseUrl);
         const trimmed = rendered.plainText.trim();
         if (trimmed) {
           const leadingDelta = rendered.plainText.length - rendered.plainText.trimStart().length;
@@ -1028,7 +968,7 @@ export function parseMarkdownToCanonicalDocument(
       return;
     }
 
-    const rendered = renderInlineChildren(inlineToken.children, baseUrl, tightenCjk);
+    const rendered = renderInlineChildren(inlineToken.children, baseUrl);
     if (rendered.plainText.trim().length > 0) {
       intermediate.push({
         block_type: targetType,
@@ -1058,7 +998,7 @@ export function parseMarkdownToCanonicalDocument(
         const level = Math.max(1, Math.min(6, Number.parseInt(token.tag.slice(1), 10) || 1));
         const inlineTok = tokens[i + 1];
         if (inlineTok && inlineTok.type === "inline") {
-          const rendered = renderInlineChildren(inlineTok.children, baseUrl, tightenCjk);
+          const rendered = renderInlineChildren(inlineTok.children, baseUrl);
           const range = sliceRangeFromMap(source, lineStarts, token.map ?? inlineTok.map);
           if (rendered.plainText.trim().length > 0) {
             intermediate.push({
@@ -1179,7 +1119,7 @@ export function parseMarkdownToCanonicalDocument(
                   });
                 }
               } else {
-                const rendered = renderInlineChildren(inlineTok.children, baseUrl, tightenCjk);
+                const rendered = renderInlineChildren(inlineTok.children, baseUrl);
                 if (rendered.plainText.trim().length > 0) {
                   const offset = quoteText.length > 0 ? quoteText.length + 1 : 0;
                   if (quoteText.length > 0) quoteText += "\n";
@@ -1204,7 +1144,7 @@ export function parseMarkdownToCanonicalDocument(
             // Flatten nested blockquote paragraphs into quoteText cleanly
             for (let k = j + 1; k < nestedClose; k += 1) {
               if (tokens[k].type === "inline") {
-                const rendered = renderInlineChildren(tokens[k].children, baseUrl, tightenCjk);
+                const rendered = renderInlineChildren(tokens[k].children, baseUrl);
                 if (rendered.plainText.trim().length > 0) {
                   const offset = quoteText.length > 0 ? quoteText.length + 1 : 0;
                   if (quoteText.length > 0) quoteText += "\n";
@@ -1300,7 +1240,7 @@ export function parseMarkdownToCanonicalDocument(
                       });
                     }
                   } else {
-                    const rendered = renderInlineChildren(inlineTok.children, baseUrl, tightenCjk);
+                    const rendered = renderInlineChildren(inlineTok.children, baseUrl);
                     if (rendered.plainText.trim().length > 0) {
                       const pRange = sliceRangeFromMap(source, lineStarts, child.map ?? inlineTok.map);
                       if (itemRange.md_start === undefined) itemRange.md_start = pRange.md_start;
@@ -1723,6 +1663,55 @@ function separateStandaloneImagesOutsideFences(markdown: string): string {
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+// WeChat often wraps parts of the same word in separate styled spans.
+// Remove layout whitespace at inline boundaries before generating Markdown,
+// so a reader reopening the saved body computes the same text and link ranges.
+function joinCjkInlineRuns(root: Element): void {
+  const inline = new Set(["span", "a", "em", "i", "strong", "b", "u", "s", "del", "mark", "small", "font"]);
+  const literal = new Set(["pre", "code", "kbd", "samp", "math", "script", "style", "textarea", "svg"]);
+  const cjk = /[\u3000-\u303f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uff00-\uffef]/;
+  const stack: (Node | null)[] = [root];
+  const whitespace: Node[] = [];
+  let previous: Node | null = null;
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || node.nodeType === 1) {
+      const tag = (node as Element | null)?.localName;
+      if (!tag || !inline.has(tag)) {
+        previous = null;
+        whitespace.length = 0;
+        if (!node || !tag || literal.has(tag)) continue;
+        stack.push(null); // End the run again when leaving a block.
+      }
+      if (node) {
+        for (let child = node.lastChild; child; child = child.previousSibling) stack.push(child);
+      }
+      continue;
+    }
+    if (node.nodeType !== 3) continue;
+    const value = node.textContent ?? "";
+    // Only collapsible HTML whitespace. Keep nonbreaking spaces, explicit
+    // breaks, and any spacing authored inside a single text node.
+    const first = value.search(/[^ \t\n\r\f]/);
+    if (first < 0) {
+      if (previous) whitespace.push(node);
+      continue;
+    }
+    if (previous && cjk.test(value[first])) {
+      const left = previous.textContent ?? "";
+      let end = left.length;
+      while (end > 0 && /[ \t\n\r\f]/.test(left[end - 1])) end--;
+      if (end && cjk.test(left[end - 1])) {
+        if (end < left.length) previous.textContent = left.slice(0, end);
+        for (const blank of whitespace) blank.textContent = "";
+        if (first) node.textContent = value.slice(first);
+      }
+    }
+    whitespace.length = 0;
+    previous = node;
+  }
+}
+
 export function htmlToCanonicalMarkdown(
   cleanedHtml: string,
   baseUrl: string,
@@ -1791,6 +1780,7 @@ export function htmlToCanonicalMarkdown(
     }
   }
 
+  if (options?.tightenCjkSpacing && workDoc.body) joinCjkInlineRuns(workDoc.body);
   const preparedHtml = workDoc.body ? workDoc.body.innerHTML : cleanedHtml;
   // Pure alphanumeric sentinel (zero Markdown metacharacters like `_` that Turndown would escape)
   const h1Sentinel = "RPXPRESERVELEADINGH1SENTINEL9F3A";
@@ -1814,7 +1804,6 @@ export function htmlToCanonicalMarkdown(
   const parsed = parseMarkdownToCanonicalDocument(markdownBody, null, {
     baseUrl,
     splitInlineImages: true,
-    tightenCjkSpacing: options?.tightenCjkSpacing,
   });
 
   // Index the exact original figure entries once, preserving legacy map aliases
