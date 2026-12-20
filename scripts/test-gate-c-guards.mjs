@@ -17,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Script } from "node:vm";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -922,6 +923,165 @@ struct BorderlessTabBar: View {
     assert.notEqual(res.status, 0, "Expected non-zero exit for reintroduced BorderlessTabBar");
     assert.match(res.output, /\[NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION\]/);
   });
+});
+
+runCase("gate-c:historical-control-properties", "Button size, gesture, glass and navigation violations remain detectable", () => {
+  withFixture(root => {
+    const probes = [];
+    function control(code, rule = null) {
+      const file = "ios/Apps/ReaderPodApp/Features/FixtureControl" + probes.length + ".swift";
+      writeRel(root, file, "import SwiftUI\nstruct Control" + probes.length + ": View {\nvar body: some View {\n" + code + "\n}\n}\n");
+      probes.push({ file, rule });
+    }
+    for (const size of [16, 22, 32, 43, 44, 45, 64]) {
+      const icon = 'Image(systemName: "plus").frame(width: ' + size + ', height: ' + size + ')';
+      control("Button {} label: { " + icon + " }", size < 44 ? "NO_SUB_44PT_ICON_BUTTON" : null);
+      control("Button {} label: { " + icon + ".frame(minWidth: 44, minHeight: 44) }");
+    }
+    for (const modifier of [".frame(width: 100)", ".frame(maxWidth: .infinity)", ".background(.regularMaterial)"]) {
+      control('Button("Continue") {}\n' + modifier, "NO_OUTER_FRAME_ON_BUTTON");
+      control('Button {} label: { Text("Continue")' + modifier + '.contentShape(Rectangle()) }');
+    }
+    for (const color of [".white", ".mint", ".yellow", ".secondary"]) {
+      control('Text("Continue").foregroundStyle(' + color + ').readerPodGlassCapsule(prominent: true)',
+        "NO_LOW_CONTRAST_ON_PROMINENT_GLASS");
+    }
+    for (const kind of ["Circle", "Capsule", "RoundedRect"]) {
+      control('Text("Action").readerPodGlass' + kind + "(interactive: true)", "NO_INTERACTIVE_GLASS_IN_CONTROL");
+    }
+    control('Text("Row").onTapGesture {}', "NO_TAP_GESTURE_WITHOUT_CONTENT_SHAPE");
+    control('Text("Row").contentShape(Rectangle()).onTapGesture {}');
+    control('Text("Item").navigationBarBackButtonHidden(true)', "NO_BROKEN_SWIPE_BACK_GESTURE");
+    control('Text("Item").navigationBarBackButtonDisplayMode(.minimal)');
+    for (const token of ["readerPodTabPillGlass", "readerPodHorizontalGlassLens", "horizontalGlassLens"]) {
+      control('Text("Tab").' + token + "()", "NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION");
+    }
+    const result = runGuard(IOS_GUARD, root);
+    assert.notEqual(result.status, 0);
+    const diagnostics = result.output.split("\n").filter(line => line.startsWith("::error file="));
+    for (const { file, rule } of probes) {
+      const actual = diagnostics.filter(line => line.includes(file + ","));
+      if (rule) assert.ok(actual.some(line => line.includes("[" + rule + "]")), file + " should fail " + rule + "\n" + actual.join("\n"));
+      else assert.deepEqual(actual, [], file);
+    }
+  });
+});
+
+runCase("gate-c:share-metadata", "Safari exports one link and title without inspecting the page body", () => {
+  const source = fs.readFileSync(path.join(REPO_ROOT, "ios/Apps/ShareExtension/SafariPagePreprocessor.js"), "utf8");
+  const preprocessor = new Script(source);
+  for (const title of ["", "World news", "标题 🌎", undefined]) {
+    for (const url of ["https://news.example/story?a=1#section", "", undefined]) {
+      for (const fallback of ["", "https://news.example/current"]) {
+        const accesses = [];
+        const page = new Proxy({ title, URL: url }, {
+          get(target, key) {
+            accesses.push(key);
+            return target[key];
+          },
+        });
+        const context = { document: page, window: { location: { href: fallback } } };
+        preprocessor.runInNewContext(context);
+        const results = [];
+        context.ExtensionPreprocessingJS.run({ completionFunction: value => results.push({ ...value }) });
+        assert.deepEqual(results, [{ url: url || fallback, title: title || "" }]);
+        assert.ok(accesses.every(key => key === "title" || key === "URL"), "Only metadata may be read");
+      }
+    }
+  }
+});
+
+runCase("gate-c:handoff-and-playback", "Share handoff waits for writes and playback respects mute and dismissal", () => {
+  const read = file => fs.readFileSync(path.join(REPO_ROOT, "ios/Apps", file), "utf8");
+  const share = read("ShareExtension/ShareViewController.swift");
+  const handoff = share.slice(share.indexOf("func openInMainApp()"), share.indexOf("private func announceVoiceOver"));
+  const saved = handoff.indexOf("await inFlight?.value");
+  const scene = handoff.indexOf("await windowScene.open(");
+  const fallback = handoff.indexOf("await context.open(");
+  assert.ok(saved >= 0 && saved < scene && scene < fallback);
+  assert.ok(handoff.indexOf("openError = String(localized:", fallback) > fallback, "report failure when neither route opens the app");
+
+  const appearance = read("ReaderPodApp/Features/Profile/ProfileAppearanceView.swift");
+  assert.match(appearance, /\.onDisappear\s*\{\s*store\.audioPlayer\.stopVoicePreview\(\)/);
+  const media = read("ReaderPodApp/Features/Reader/ReaderContentBlockView.swift");
+  assert.match(media, /@State private var isMuted:\s*Bool\s*=\s*true/);
+  assert.match(media, /isMuted\.toggle\(\)\s*queuePlayer\?\.isMuted\s*=\s*isMuted/);
+  const autoplay = media.slice(media.indexOf("func startAutoPlayIfNeeded()"));
+  for (const name of ["existing", "player"]) {
+    const muted = autoplay.indexOf(name + ".isMuted = isMuted");
+    assert.ok(muted >= 0 && muted < autoplay.indexOf(name + ".play()"));
+  }
+});
+
+runCase("gate-c:ordered-dithering", "Bayer tiles have one threshold per cell and preserve premultiplied color", () => {
+  const metal = fs.readFileSync(path.join(REPO_ROOT,
+    "ios/Packages/ReaderPodCore/Sources/ReaderPodShaders/Dithering.metal"), "utf8");
+  // Reconstruct the recursive Bayer ordering independently of the checked-in constants.
+  let previous = [0];
+  for (const size of [2, 4, 8]) {
+    const name = "BAYER_" + size + "X" + size;
+    const area = size * size;
+    const definition = metal.match(new RegExp(name + "\\[" + area + "\\]\\s*=\\s*\\{([^}]+)\\}"));
+    assert.ok(definition, name);
+    const cells = definition[1].split(",").map(s => s.trim()).filter(Boolean).map(Number);
+    assert.equal(cells.length, area);
+    const half = size / 2;
+    for (let index = 0; index < area; index++) {
+      const x = index % size;
+      const y = Math.floor(index / size);
+      const parent = previous[(y % half) * half + (x % half)];
+      const phase = [[0, 2], [3, 1]][Number(y >= half)][Number(x >= half)];
+      assert.equal(cells[index], 4 * parent + phase, name + " cell " + index);
+    }
+    for (let level = 0; level <= area; level++) {
+      assert.equal(cells.filter(cell => cell < level).length, level);
+    }
+    previous = cells;
+  }
+  const compact = metal.replace(/\/\/[^\n]*/g, "").replace(/\s+/g, "");
+  assert.ok(compact.includes("fgOverBg=colorFront.rgb+colorBack.rgb*(half(1.0)-colorFront.a);"));
+  assert.ok(compact.includes("outRgb=mix(colorBack.rgb,fgOverBg,half(resMask));"));
+});
+
+runCase("gate-c:native-tab-destinations", "Each primary destination has one matching native tab", () => {
+  const app = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp");
+  const models = fs.readFileSync(path.join(app, "Features/Library/LibraryModels.swift"), "utf8");
+  const shell = fs.readFileSync(path.join(app, "iPhone/MainTabView.swift"), "utf8");
+  const declaration = models.match(/enum PrimaryDestination[^{]*\{([^}]+)/);
+  assert.ok(declaration);
+  const destinations = Array.from(declaration[1].matchAll(/^\s*case (\w+)/gm), m => m[1]);
+  const tabs = Array.from(shell.matchAll(/\bTab\(\s*PrimaryDestination\.(\w+)\.title,\s*systemImage:\s*PrimaryDestination\.(\w+)\.systemImage,\s*value:\s*PrimaryDestination\.(\w+)(,\s*role:\s*\.search)?\s*\)/g));
+  assert.ok(destinations.includes("search"));
+  assert.deepEqual(tabs.map(tab => tab[3]).sort(), destinations.sort());
+  for (const [, title, icon, value, role] of tabs) {
+    assert.equal(title, value);
+    assert.equal(icon, value);
+    assert.equal(Boolean(role), value === "search");
+  }
+  assert.match(shell, /\.tabBarMinimizeBehavior\(\.onScrollDown\)/);
+  assert.doesNotMatch(shell, /\.sensoryFeedback\([^)]*selectedPrimaryTab/);
+});
+
+runCase("gate-c:release-settings-properties", "Large multi-target build settings retain symbol validation without early pipe exits", () => {
+  const workflow = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/ios-release.yml"), "utf8");
+  const preflight = workflow.split("-showBuildSettings)")[1].split("\n      - name:")[0];
+  const checks = preflight.split("\n").filter(line => /\bgrep\b/.test(line) && line.includes("$SETTINGS"));
+  assert.ok(checks.length >= 3);
+  for (const check of checks) assert.match(check, /<<<\s*"\$SETTINGS"/);
+  const symbolCheck = preflight.match(/awk '([\s\S]+?)'\s*<<< "\$SETTINGS"/);
+  assert.ok(symbolCheck, "missing resolved release symbol check");
+  const format = "DEBUG_INFORMATION_FORMAT = dwarf-with-dsym";
+  const layout = "DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = NO";
+  for (const targets of [1, 2, 9]) {
+    const lines = Array.from({ length: targets }, () => [format, layout]).flat();
+    for (const invalid of [null, 0, lines.length - 1]) {
+      const entries = [...lines];
+      if (invalid !== null) entries[invalid] = entries[invalid].replace(/= .+$/, "= invalid");
+      const input = entries.join("\n") + "\n" + "UNRELATED_SETTING = value\n".repeat(8192);
+      const result = spawnSync("awk", [symbolCheck[1]], { input, encoding: "utf8" });
+      assert.equal(result.status, invalid === null ? 0 : 1, result.stderr);
+    }
+  }
 });
 
 // 12e. Zero hardcoded static feed/writer/author directories (Rule 72 — AGENTS.md D9)

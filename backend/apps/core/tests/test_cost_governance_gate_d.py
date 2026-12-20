@@ -1503,3 +1503,52 @@ def test_tts_4xx_does_not_retry_storm_and_stt_enforces_budget_cap_usd(
             use_direct_fish_fallback=True,
         )
     assert attempts == 0
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_reservation_histories_charge_once_and_release_only_the_completed_slot(seed):
+    import random
+
+    rng = random.Random(seed)
+    controller = BudgetAdmissionController()
+    sku = "google_vertex_ai:gemini-3.8-flash"
+
+    def reserve(job):
+        return controller.reserve_budget(
+            sku_id=sku, action="translate:history", user_id="history-owner", estimated_units=10_000,
+            allow_paid_fallback=True, trigger="user_tap_translate", idempotency_key=f"request-{job}",
+            now=PRE_PROMO,
+        )
+
+    jobs = list(range(3))
+    active = {job: reserve(job) for job in jobs}
+    spend = 0
+    rng.shuffle(jobs)
+    for job in jobs:
+        for _ in range(rng.randrange(1, 4)):
+            current = active[job]
+            assert reserve(job).reservation_id == current.reservation_id
+            assert controller.get_active_concurrency(sku) == len(active)
+            result = controller.reconcile_reservation(
+                current.reservation_id, succeeded=False, cancelled=True, now=PRE_PROMO,
+            )
+            assert result.outcome == "refunded"
+            assert controller.get_active_concurrency(sku) == len(active) - 1
+            assert controller.get_spend_summary().gross_settled_microusd == spend
+            active[job] = reserve(job)
+            assert current.reservation_id != active[job].reservation_id
+        units = rng.randrange(1, 11) * 1000
+        original = active.pop(job)
+        paid = controller.reconcile_reservation(
+            original.reservation_id, actual_units=units, succeeded=True, now=PRE_PROMO,
+        )
+        spend += units * 15 // 100
+        for _ in range(rng.randrange(1, 6)):
+            replay = reserve(job)
+            assert replay.reservation_id == original.reservation_id
+            duplicate = controller.reconcile_reservation(
+                replay.reservation_id, actual_units=units, succeeded=True, now=PRE_PROMO,
+            )
+            assert duplicate.audit_id == paid.audit_id
+            assert controller.get_spend_summary().gross_settled_microusd == spend
+            assert controller.get_active_concurrency(sku) == len(active)
