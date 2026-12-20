@@ -1,3 +1,4 @@
+import CoreText
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -24,6 +25,7 @@ final class ReaderFontCache {
     private var pairedCache: [PairedKey: UIFont] = [:]
     private var chineseCache: [ChineseKey: UIFont] = [:]
     private var cascadeTagByFontID: [ObjectIdentifier: String] = [:]
+    private var punctuationCompressedFontIDs: Set<ObjectIdentifier> = []
     private var lastContentSizeCategory: String = ""
 
     private init() {}
@@ -38,10 +40,16 @@ final class ReaderFontCache {
         pairedCache.removeAll(keepingCapacity: true)
         chineseCache.removeAll(keepingCapacity: true)
         cascadeTagByFontID.removeAll(keepingCapacity: true)
+        punctuationCompressedFontIDs.removeAll(keepingCapacity: true)
         lastContentSizeCategory = category
     }
 
     func cascadeKey(for font: UIFont) -> String? { cascadeTagByFontID[ObjectIdentifier(font)] }
+    func isCJKPunctuationCompressed(for font: UIFont) -> Bool { punctuationCompressedFontIDs.contains(ObjectIdentifier(font)) }
+    func markCJKPunctuationCompressed(_ font: UIFont, compressed: Bool) {
+        let id = ObjectIdentifier(font)
+        if compressed { punctuationCompressedFontIDs.insert(id) } else { punctuationCompressedFontIDs.remove(id) }
+    }
 
     private static func safeRoundedInt(_ value: CGFloat, scale: CGFloat = 1, fallback: Int = 0) -> Int {
         let scaled = value * scale
@@ -123,7 +131,13 @@ extension ReaderFontFamily {
                 chineseFont: chineseFont,
                 cjkOpticalScale: cjkOpticalScale
             )
-            return UIFontMetrics(forTextStyle: .body).scaledFont(for: cascaded)
+            let scaled = UIFontMetrics(forTextStyle: .body).scaledFont(for: cascaded)
+            if !self.isLatinScript {
+                let (featured, compressed) = ReaderCJKTypographySupport.applyOpticalPunctuationCompression(to: scaled)
+                ReaderFontCache.shared.markCJKPunctuationCompressed(featured, compressed: compressed)
+                return featured
+            }
+            return scaled
         }
     }
 
@@ -182,6 +196,7 @@ extension ReaderFontFamily {
         }
     }
 
+    @MainActor
     private func applyCJKCascade(
         to baseFont: UIFont,
         latinSize: CGFloat,
@@ -192,8 +207,12 @@ extension ReaderFontFamily {
         guard isLatinScript else { return baseFont }
         let cjkSize = max(12, (latinSize * cjkOpticalScale * 2).rounded() / 2)
         let zhName = bold ? chineseFont.boldPostScriptName : chineseFont.regularPostScriptName
+        let zhDescriptor = ReaderCJKTypographySupport.applyOpticalPunctuationDescriptor(
+            to: UIFontDescriptor(name: zhName, size: cjkSize),
+            size: cjkSize
+        )
         var cascadeDescriptors: [UIFontDescriptor] = [
-            UIFontDescriptor(name: zhName, size: cjkSize),
+            zhDescriptor,
             UIFontDescriptor(name: "ShipporiMincho-Regular", size: cjkSize),
             UIFontDescriptor(name: "GowunBatang-Regular", size: cjkSize)
         ]
@@ -239,7 +258,10 @@ extension ReaderAppearanceSettings {
             let raw = UIFont(name: psName, size: cjkSize)
                 ?? UIFont(name: chineseFontFamily.regularPostScriptName, size: cjkSize)
                 ?? UIFont.systemFont(ofSize: cjkSize, weight: bold ? .semibold : .regular)
-            return UIFontMetrics(forTextStyle: .body).scaledFont(for: raw)
+            let scaled = UIFontMetrics(forTextStyle: .body).scaledFont(for: raw)
+            let (featured, compressed) = ReaderCJKTypographySupport.applyOpticalPunctuationCompression(to: scaled)
+            ReaderFontCache.shared.markCJKPunctuationCompressed(featured, compressed: compressed)
+            return featured
         }
     }
 
@@ -287,7 +309,10 @@ extension ReaderAppearanceSettings {
 
 struct TextKit2LayoutMetricsKey: Hashable {
     let text: String; let fontName: String; let fontSizeTenths: Int; let cascadePrimaryName: String?
-    let cjkFontName: String?; let cjkFontSizeTenths: Int; let lineSpacingTenths: Int; let richSpans: [RichSpan]
+    let cjkFontName: String?; let cjkFontSizeTenths: Int; let lineSpacingTenths: Int
+    let targetLineHeightTenths: Int; let minimumLineHeightTenths: Int; let maximumLineHeightTenths: Int
+    let alignmentRawValue: Int; let lineBreakStrategyRawValue: UInt; let cjkPunctuationCompression: Bool
+    let richSpans: [RichSpan]
 }
 
 struct TextKit2AttributedKey: Hashable { let metrics: TextKit2LayoutMetricsKey; let primaryColorRGBA: UInt32 }
@@ -386,6 +411,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     var activeWordRange: NSRange? = nil
     var followsSpokenLine: Bool = false
     var isNarrationCaption: Bool = false
+    var paragraphRole: ReaderParagraphRole = .prose
     var onHighlightSelection: ((HighlightAnchor, HighlightColor, HighlightPresentationStyle) -> Void)? = nil
     var onNoteSelection: ((HighlightAnchor?, String) -> Void)? = nil
     var onAskFolioSelection: ((String) -> Void)? = nil
@@ -703,6 +729,21 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         defer {
             context.coordinator.speechFollow.revealSpeechLine(in: textView, range: followsSpokenLine ? effectiveSpokenRange : nil)
         }
+        let effectiveRole: ReaderParagraphRole = isNarrationCaption ? .narrationCaption : paragraphRole
+        let isCJKDominant = ReaderTypographyMetrics.isCJKDominant(text)
+        let intrinsicLineHeight = Double(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
+        let lineMetrics = ReaderTypographyMetrics.lineMetrics(
+            fontSize: Double(font.pointSize),
+            userLineSpacing: Double(lineSpacing),
+            isCJKDominant: isCJKDominant,
+            intrinsicLineHeight: intrinsicLineHeight
+        )
+        let preferredAlignment = ReaderTypographyMetrics.preferredAlignment(for: text, blockRole: effectiveRole)
+        let resolvedAlignment: NSTextAlignment = preferredAlignment == .justified ? .justified : .natural
+        let resolvedLineBreakStrategy: NSParagraphStyle.LineBreakStrategy = [.standard, .pushOut]
+        let cjkPunctuationCompressed = cjkFont.map { ReaderFontCache.shared.isCJKPunctuationCompressed(for: $0) }
+            ?? ReaderFontCache.shared.isCJKPunctuationCompressed(for: font)
+
         let metricsKey = TextKit2LayoutMetricsKey(
             text: text,
             fontName: font.fontName,
@@ -710,7 +751,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font),
             cjkFontName: cjkFont?.fontName,
             cjkFontSizeTenths: cjkFont.map { Self.safeMetricInt($0.pointSize, scale: 10) } ?? 0,
-            lineSpacingTenths: Self.safeMetricInt(lineSpacing, scale: 10),
+            lineSpacingTenths: Self.safeMetricInt(CGFloat(lineMetrics.effectiveLineSpacing), scale: 10),
+            targetLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.targetLineHeight), scale: 10),
+            minimumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.minimumLineHeight), scale: 10),
+            maximumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.maximumLineHeight), scale: 10),
+            alignmentRawValue: resolvedAlignment.rawValue,
+            lineBreakStrategyRawValue: resolvedLineBreakStrategy.rawValue,
+            cjkPunctuationCompression: cjkPunctuationCompressed,
             richSpans: richSpans
         )
         let primaryRGBA = Self.colorKey(primaryColor)
@@ -755,8 +802,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 finalAttributed = cached
             } else {
                 let paragraphStyle = NSMutableParagraphStyle()
-                paragraphStyle.lineSpacing = lineSpacing
+                paragraphStyle.minimumLineHeight = CGFloat(lineMetrics.minimumLineHeight)
+                paragraphStyle.maximumLineHeight = CGFloat(lineMetrics.maximumLineHeight)
+                paragraphStyle.lineSpacing = CGFloat(lineMetrics.effectiveLineSpacing)
                 paragraphStyle.lineBreakMode = .byWordWrapping
+                paragraphStyle.lineBreakStrategy = resolvedLineBreakStrategy
+                paragraphStyle.alignment = resolvedAlignment
+                paragraphStyle.hyphenationFactor = 0.0
 
                 let attributes: [NSAttributedString.Key: Any] = [
                     .font: font,
@@ -798,6 +850,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 }
             }
             textView.attributedText = finalAttributed
+            textView.invalidateIntrinsicContentSize()
             if let savedSelection {
                 let maxLength = finalAttributed.length
                 let clampedLoc = min(savedSelection.location, maxLength)
@@ -888,8 +941,14 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         guard rawWidth.isFinite else {
             let previousContainerSize = textView.textContainer.size
             textView.textContainer.size = CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-            defer { textView.textContainer.size = previousContainerSize }
+            defer {
+                textView.textContainer.size = previousContainerSize
+                if let textLayoutManager = textView.textLayoutManager {
+                    textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
+                }
+            }
             if let textLayoutManager = textView.textLayoutManager {
+                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
                 textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
                 let bounds = textLayoutManager.usageBoundsForTextContainer
                 let finiteWidth = bounds.width.isFinite ? max(ceil(bounds.width), 1) : 350
@@ -913,8 +972,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             return cachedSize
         }
 
-        if abs(textView.textContainer.size.width - targetWidth) > 0.5 {
+        let widthChanged = abs(textView.textContainer.size.width - targetWidth) > 0.5
+        let heightConstrained = textView.textContainer.size.height < 10_000_000
+        if widthChanged || heightConstrained {
             textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
+            if let textLayoutManager = textView.textLayoutManager {
+                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
+            }
         }
 
         if let metricsKey = coordinator.lastLayoutMetricsKey,
@@ -942,8 +1006,12 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             return size
         }
 
+        let minLineHeightFloor = ceil(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
         let measuredHeight: CGFloat
         if let textLayoutManager = textView.textLayoutManager {
+            if !widthChanged && !heightConstrained {
+                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
+            }
             textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
             if !coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil {
                 updateMinimalYellowBackdropLayer(
@@ -961,11 +1029,49 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     isDarkSurface: coordinator.lastIsDarkSurface
                 )
             }
+            // Defensive 3-signal height measurement eliminates Apple's TextKit 2 last-line clipping
+            // under lineSpacing > 0 + mixed CJK/Latin fonts while staying 100% pure TextKit 2.
             let bounds = textLayoutManager.usageBoundsForTextContainer
-            measuredHeight = max(ceil(bounds.height), ceil(font.lineHeight))
+            let usageMaxY: CGFloat = bounds.maxY.isFinite ? max(bounds.maxY, bounds.height) : 0
+
+            var lastFragmentMaxY: CGFloat = 0
+            textLayoutManager.enumerateTextLayoutFragments(
+                from: textLayoutManager.documentRange.endLocation,
+                options: [.reverse, .ensuresLayout]
+            ) { fragment in
+                let frame = fragment.layoutFragmentFrame
+                if frame.maxY.isFinite {
+                    lastFragmentMaxY = max(lastFragmentMaxY, frame.maxY)
+                }
+                if let lastLine = fragment.textLineFragments.last {
+                    let lineBottom = frame.minY + lastLine.typographicBounds.maxY
+                    if lineBottom.isFinite {
+                        lastFragmentMaxY = max(lastFragmentMaxY, lineBottom)
+                    }
+                }
+                return lastFragmentMaxY <= 0
+            }
+
+            var coreTextHeight: CGFloat = 0
+            if let attributed = textView.attributedText, attributed.length > 0 {
+                let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
+                let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
+                    framesetter,
+                    CFRange(location: 0, length: 0),
+                    nil,
+                    CGSize(width: targetWidth, height: .greatestFiniteMagnitude),
+                    nil
+                )
+                if suggested.height.isFinite {
+                    coreTextHeight = suggested.height
+                }
+            }
+
+            let defensiveMaxY = max(usageMaxY, max(lastFragmentMaxY, coreTextHeight))
+            measuredHeight = max(ceil(defensiveMaxY + 2.0), minLineHeightFloor)
         } else {
             let fitted = textView.sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
-            measuredHeight = ceil(fitted.height)
+            measuredHeight = max(ceil(fitted.height + 2.0), minLineHeightFloor)
         }
 
         let size = CGSize(width: targetWidth, height: measuredHeight)
@@ -998,189 +1104,6 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let bb = UInt32(max(0, min(255, safeMetricInt(b, scale: 255))))
         let ab = UInt32(max(0, min(255, safeMetricInt(a, scale: 255))))
         return (rb << 24) | (gb << 16) | (bb << 8) | ab
-    }
-
-    /// Deterministically resolves each annotation against this paragraph's text and track via
-    /// `HighlightAnchorResolver`. Unresolved anchors are skipped cleanly (NEVER expanded to
-    /// the whole paragraph and NEVER blindly bound to the first duplicate occurrence).
-    private func resolveHighlights(
-        in fullText: String,
-        annotations: [ReaderAnnotation]
-    ) -> [ResolvedHighlight] {
-        guard !fullText.isEmpty, !annotations.isEmpty else { return [] }
-        let effectiveLocatorID = locatorID.isEmpty ? (annotations.first?.locatorID ?? "") : locatorID
-
-        var results: [ResolvedHighlight] = []
-        results.reserveCapacity(annotations.count)
-
-        for ann in annotations {
-            let anchor = ann.highlightAnchor(articleDetectedLanguage: articleDetectedLanguage)
-            let resolution = HighlightAnchorResolver.resolve(
-                anchor: anchor,
-                in: fullText,
-                targetLocatorID: effectiveLocatorID,
-                targetTrack: track,
-                targetLanguage: track == .translation ? viewLanguage : nil,
-                locatorAliases: locatorAliases
-            )
-            guard resolution.isResolved, let utf16Range = resolution.utf16Range else {
-                continue
-            }
-            let hasNote = !ann.noteBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            let backend = TextKit2HighlightPresentation.renderBackend(
-                color: ann.color,
-                style: ann.presentationStyle
-            )
-            results.append(
-                ResolvedHighlight(
-                    annotation: ann,
-                    quote: ann.quotedText,
-                    range: utf16Range.nsRange,
-                    color: ann.color,
-                    style: ann.presentationStyle,
-                    hasNote: hasNote,
-                    backend: backend
-                )
-            )
-        }
-        return results
-    }
-
-    private func applyNativeHighlights(
-        to attributed: NSMutableAttributedString,
-        highlights: [ResolvedHighlight]
-    ) {
-        for item in highlights {
-            TextKit2HighlightPresentation.applyAttributes(
-                to: attributed,
-                range: item.range,
-                color: item.color,
-                style: item.style,
-                hasNote: item.hasNote
-            )
-        }
-    }
-
-    /// Maintains a single tight glyph-bound `CAShapeLayer` ONLY for `.yellow` highlights
-    /// (ADR-0047 minimal justified exception). Native `.blue`/`.green`/`.pink` highlights
-    /// and explicit `.underline` annotations allocate zero `CAShapeLayer`s.
-    private func updateMinimalYellowBackdropLayer(
-        on textView: UITextView,
-        coordinator: Coordinator,
-        highlights: [ResolvedHighlight],
-        isDarkSurface: Bool
-    ) {
-        TextKit2SpokenWordBackdrop.updateYellowHighlights(
-            on: textView,
-            layerSlot: &coordinator.yellowBackdropLayer,
-            ranges: highlights.compactMap { $0.backend == .minimalTightBackdrop && $0.range.length > 0 ? $0.range : nil },
-            isDarkSurface: isDarkSurface
-        )
-    }
-
-    private func applySpokenColors(
-        to attributed: NSMutableAttributedString,
-        spokenRange: NSRange?,
-        primaryColor: UIColor,
-        dimmedColor: UIColor
-    ) {
-        TextKit2SpokenWordBackdrop.applySpokenColors(
-            to: attributed,
-            spokenRange: spokenRange,
-            primaryColor: primaryColor,
-            dimmedColor: dimmedColor
-        )
-    }
-
-    private func applyRichSpans(to attributed: NSMutableAttributedString, baseFont: UIFont) {
-        let maxLength = attributed.length
-        guard maxLength > 0, !richSpans.isEmpty else { return }
-
-        for span in richSpans {
-            let start = max(0, min(span.start, maxLength))
-            let end = max(start, min(span.end, maxLength))
-            let length = end - start
-            guard length > 0 else { continue }
-            let range = NSRange(location: start, length: length)
-
-            switch span.kind {
-            case "bold":
-                var runs: [(NSRange, UIFont)] = []
-                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
-                    runs.append((subrange, (value as? UIFont) ?? baseFont))
-                }
-                for (subrange, currentFont) in runs {
-                    if let styled = fontWithAddedTrait(currentFont, trait: .traitBold) {
-                        attributed.addAttribute(.font, value: styled, range: subrange)
-                    } else {
-                        attributed.addAttribute(.strokeWidth, value: -2.0, range: subrange)
-                    }
-                }
-
-            case "italic":
-                var runs: [(NSRange, UIFont)] = []
-                attributed.enumerateAttribute(.font, in: range, options: []) { value, subrange, _ in
-                    runs.append((subrange, (value as? UIFont) ?? baseFont))
-                }
-                for (subrange, currentFont) in runs {
-                    if let styled = fontWithAddedTrait(currentFont, trait: .traitItalic) {
-                        attributed.addAttribute(.font, value: styled, range: subrange)
-                    } else {
-                        attributed.addAttribute(.obliqueness, value: 0.16, range: subrange)
-                    }
-                }
-
-            case "code", "inline_code":
-                let monoSize = max(12, baseFont.pointSize * 0.88)
-                let monoFont = UIFont.monospacedSystemFont(ofSize: monoSize, weight: .regular)
-                attributed.addAttributes(
-                    [
-                        .font: monoFont,
-                        .backgroundColor: UIColor.secondarySystemFill
-                    ],
-                    range: range
-                )
-
-            case "strike":
-                attributed.addAttribute(
-                    .strikethroughStyle,
-                    value: NSUnderlineStyle.single.rawValue,
-                    range: range
-                )
-
-            case "link":
-                if let safeHref = MarkdownBlockProjector.sanitizedLinkURL(span.href),
-                   let url = URL(string: safeHref) {
-                    attributed.addAttributes(
-                        [
-                            .link: url,
-                            .underlineStyle: NSUnderlineStyle.single.rawValue
-                        ],
-                        range: range
-                    )
-                }
-
-            default:
-                break
-            }
-        }
-    }
-
-    private func fontWithAddedTrait(
-        _ existingFont: UIFont,
-        trait: UIFontDescriptor.SymbolicTraits
-    ) -> UIFont? {
-        let descriptor = existingFont.fontDescriptor
-        let combined = descriptor.symbolicTraits.union(trait)
-        guard let styled = descriptor.withSymbolicTraits(combined) else {
-            return nil
-        }
-        if let cascade = descriptor.object(forKey: .cascadeList) as? [UIFontDescriptor],
-           !cascade.isEmpty {
-            let cascaded = styled.addingAttributes([.cascadeList: cascade])
-            return UIFont(descriptor: cascaded, size: existingFont.pointSize)
-        }
-        return UIFont(descriptor: styled, size: existingFont.pointSize)
     }
 }
 #endif

@@ -89,6 +89,8 @@ struct ReaderContentBlockView: View {
     var articleRefererURL: URL? = nil
     var isDeviceOffline: Bool = false
     var paragraphStyleContext: ReaderParagraphStyleContext? = nil
+    var extraTopSpacing: CGFloat = 0
+    var extraBottomSpacing: CGFloat = 0
 
     @Environment(\.colorScheme) private var systemColorScheme
 
@@ -161,8 +163,18 @@ struct ReaderContentBlockView: View {
         showCenteredAudioPreview ? -10 : -4
     }
 
+    private var blockParagraphRole: ReaderParagraphRole {
+        switch block.blockType {
+        case "blockquote", "quote": return .blockquote
+        case "list_item": return .listItem
+        case "heading": return .heading
+        case "code": return .code
+        default: return .prose
+        }
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: CGFloat(ReaderTypographyMetrics.bilingualIntraBlockSpacing(fontSize: appearance.fontSize))) {
             primaryBlockBody
 
             if languageMode == .bilingual
@@ -240,6 +252,8 @@ struct ReaderContentBlockView: View {
             }
         }
         .zIndex(showCenteredAudioPreview ? 5 : 0)
+        .padding(.top, extraTopSpacing)
+        .padding(.bottom, extraBottomSpacing)
     }
 
     @ViewBuilder
@@ -344,7 +358,6 @@ struct ReaderContentBlockView: View {
         case "heading":
             Text(headingAttributedString(displayText, level: block.level ?? 2, track: primaryTrack))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                .padding(.top, 8)
                 .accessibilityAddTraits(.isHeader)
 
         case "blockquote", "quote":
@@ -365,7 +378,7 @@ struct ReaderContentBlockView: View {
                 Text(highlightedAttributedString(displayText, track: primaryTrack))
                     .font(appearance.fontFamily.bodyFont(size: fontSize).italic())
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .lineSpacing(appearance.effectiveSwiftUILineSpacing(for: displayText))
                     .fixedSize(horizontal: false, vertical: true)
                 #endif
             }
@@ -427,7 +440,7 @@ struct ReaderContentBlockView: View {
                 Text(highlightedAttributedString(displayText, track: primaryTrack))
                     .font(appearance.fontFamily.bodyFont(size: fontSize))
                     .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                    .lineSpacing(CGFloat(appearance.lineSpacing))
+                    .lineSpacing(appearance.effectiveSwiftUILineSpacing(for: displayText))
                     .fixedSize(horizontal: false, vertical: true)
                 #endif
             }
@@ -503,7 +516,7 @@ struct ReaderContentBlockView: View {
             Text(highlightedAttributedString(displayText, track: primaryTrack))
                 .font(appearance.fontFamily.bodyFont(size: fontSize))
                 .foregroundStyle(theme.primaryTextColor(for: systemColorScheme))
-                .lineSpacing(CGFloat(appearance.lineSpacing))
+                .lineSpacing(appearance.effectiveSwiftUILineSpacing(for: displayText))
                 .fixedSize(horizontal: false, vertical: true)
             #endif
         }
@@ -550,9 +563,7 @@ struct ReaderContentBlockView: View {
                 : theme.primaryTextColor(for: systemColorScheme)
             return UIColor(textColor.opacity(0.36))
         }()
-        let effectiveLineSpacing = hasCJK
-            ? appearance.opticalChineseLineSpacing
-            : CGFloat(appearance.lineSpacing)
+        let userLineSpacing = CGFloat(appearance.lineSpacing)
         let trackAnnotations = paragraphAnnotations.isEmpty
             ? []
             : paragraphAnnotations.filter {
@@ -567,7 +578,7 @@ struct ReaderContentBlockView: View {
                     text: text,
                     font: font,
                     cjkFont: effectiveCJKFont,
-                    lineSpacing: effectiveLineSpacing,
+                    lineSpacing: userLineSpacing,
                     primaryColor: primaryUIColor,
                     dimmedColor: dimmedUIColor,
                     locatorID: block.locatorID,
@@ -583,6 +594,7 @@ struct ReaderContentBlockView: View {
                     spokenRange: spokenRange,
                     activeWordRange: activeWordRange,
                     followsSpokenLine: followsSpokenLine,
+                    paragraphRole: blockParagraphRole,
                     onHighlightSelection: { anchor, color, style in
                         onQuickHighlight(anchor, color, style)
                     },
@@ -607,7 +619,7 @@ struct ReaderContentBlockView: View {
                 text: text,
                 font: font,
                 cjkFont: effectiveCJKFont,
-                lineSpacing: effectiveLineSpacing,
+                lineSpacing: userLineSpacing,
                 primaryColor: primaryUIColor,
                 dimmedColor: dimmedUIColor,
                 locatorID: block.locatorID,
@@ -623,6 +635,7 @@ struct ReaderContentBlockView: View {
                 spokenRange: nil,
                 activeWordRange: nil,
                 followsSpokenLine: false,
+                paragraphRole: blockParagraphRole,
                 onHighlightSelection: { anchor, color, style in
                     onQuickHighlight(anchor, color, style)
                 },

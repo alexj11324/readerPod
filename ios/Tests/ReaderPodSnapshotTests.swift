@@ -1953,12 +1953,45 @@ extension ReaderPodSnapshotTests {
 extension ReaderPodSnapshotTests {
     func testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes() {
         let passages = ["History 历史", "Café\u{301} 你好 👩🏽‍💻", "https://journal.example/日本語", "0123 简体 繁體"]
+        var previousChineseLineSpacing: CGFloat = 0
+        var previousParagraphSpacing: CGFloat = 0
+
+        let defaultSettings = ReaderAppearanceSettings()
+        let defaultCJKMetrics = ReaderTypographyMetrics.lineMetrics(
+            fontSize: defaultSettings.fontSize,
+            userLineSpacing: defaultSettings.lineSpacing,
+            isCJKDominant: true,
+            intrinsicLineHeight: Double(defaultSettings.opticalChineseBodySize) * 1.44
+        )
+        let defaultCJKRatio = defaultCJKMetrics.targetLineHeight / Double(defaultSettings.opticalChineseBodySize)
+        XCTAssertGreaterThanOrEqual(defaultCJKRatio, 1.55)
+        XCTAssertLessThanOrEqual(defaultCJKRatio, 1.75)
+
         for size in stride(from: 12.0, through: 36.0, by: 1.5) {
             var settings = ReaderAppearanceSettings()
             settings.fontSize = size
             settings.lineSpacing = size / 3
+            let cjkIntrinsic = Double(settings.opticalChineseBodySize) * 1.44
+            let cjkMetrics = ReaderTypographyMetrics.lineMetrics(
+                fontSize: settings.fontSize,
+                userLineSpacing: settings.lineSpacing,
+                isCJKDominant: true,
+                intrinsicLineHeight: cjkIntrinsic
+            )
+            let cjkParagraphGap = settings.paragraphSpacing(isCJKDominant: true)
+
             XCTAssertGreaterThanOrEqual(settings.opticalChineseBodySize, 13.5)
-            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, CGFloat(settings.lineSpacing))
+            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, 0)
+            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, previousChineseLineSpacing)
+            XCTAssertGreaterThanOrEqual(cjkMetrics.targetLineHeight, cjkIntrinsic)
+            XCTAssertGreaterThanOrEqual(cjkParagraphGap, 24.0)
+            XCTAssertGreaterThanOrEqual(Double(cjkParagraphGap), cjkMetrics.estimatedInterLineGap * 1.75)
+            if size > 14.0 {
+                XCTAssertGreaterThan(cjkParagraphGap, previousParagraphSpacing)
+            }
+            previousChineseLineSpacing = settings.opticalChineseLineSpacing
+            previousParagraphSpacing = cjkParagraphGap
+
             for passage in passages {
                 var text = AttributedString(passage)
                 settings.applyPairedBodyFonts(to: &text, sourceText: passage)
