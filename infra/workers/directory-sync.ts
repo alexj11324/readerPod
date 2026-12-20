@@ -2050,7 +2050,7 @@ export function parseAuthorityFeedSource(
   }
 
   let selfCandidate: DirectoryCandidate | null = null;
-  if (meta.registerSelfAsFeed && isSafePublicHttpUrl(feedUrl)) {
+  if (meta.registerSelfAsFeed && isSafePublicHttpUrl(feedUrl) && !isThirdPartyFeedProxyUrl(feedUrl)) {
     const { siteUrl, siteDomain } = extractDomainAndSite(doc.site_url, feedUrl);
     const title = cleanText(doc.title || siteDomain, 120);
     const subtitle = cleanText(doc.description || siteDomain, 160) || siteDomain;
@@ -3258,6 +3258,14 @@ export function buildRankedDirectoryItems(
   const merged = new Map<string, MergedFeedAccumulator>();
 
   for (const cand of candidates) {
+    if (!isRssHubUrl(cand.feed_url) && isThirdPartyFeedProxyUrl(cand.feed_url)) {
+      continue;
+    }
+    const safeFallbackFeedUrl =
+      cand.fallback_feed_url &&
+      (isRssHubUrl(cand.fallback_feed_url) || !isThirdPartyFeedProxyUrl(cand.fallback_feed_url))
+        ? cand.fallback_feed_url
+        : null;
     const feedKey = canonicalFeedKey(cand.feed_url);
     if (!feedKey) continue;
 
@@ -3281,8 +3289,8 @@ export function buildRankedDirectoryItems(
       if (cand.subtitle && existing.subtitle === existing.site_domain && cand.subtitle !== cand.site_domain) {
         existing.subtitle = cand.subtitle;
       }
-      if (!existing.fallback_feed_url && cand.fallback_feed_url) {
-        existing.fallback_feed_url = cand.fallback_feed_url;
+      if (!existing.fallback_feed_url && safeFallbackFeedUrl) {
+        existing.fallback_feed_url = safeFallbackFeedUrl;
       }
       if (!existing.author_id && cand.author_id) {
         existing.author_id = cand.author_id;
@@ -3347,7 +3355,7 @@ export function buildRankedDirectoryItems(
       title: cand.title,
       subtitle: cand.subtitle || cand.site_domain,
       feed_url: cand.feed_url,
-      fallback_feed_url: cand.fallback_feed_url ?? null,
+      fallback_feed_url: safeFallbackFeedUrl,
       site_url: cand.site_url,
       site_domain: cand.site_domain,
       language: resolvedLang,

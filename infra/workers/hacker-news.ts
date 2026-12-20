@@ -397,14 +397,43 @@ export function decodeHtmlEntities(input: string): string {
   });
 }
 
+function stripExecutableBlocks(html: string): string {
+  let current = html;
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = current
+      .replace(/<script\b[^>]*>[\s\S]*?(?:<\/script\b[^>]*>|$)/gi, "")
+      .replace(/<style\b[^>]*>[\s\S]*?(?:<\/style\b[^>]*>|$)/gi, "");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
 function stripTags(html: string): string {
-  return html.replace(/<[^>]+>/g, "");
+  let current = stripExecutableBlocks(html);
+  for (let pass = 0; pass < 8; pass += 1) {
+    const next = stripExecutableBlocks(current)
+      .replace(/<[^>]+>/g, "")
+      .replace(/<\/?[a-zA-Z][^>]*$/g, "");
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function isUnsafeHrefScheme(href: string): boolean {
+  const normalized = href.replace(/[\u0000-\u001f\s]+/g, "").toLowerCase();
+  return (
+    normalized.startsWith("javascript:") ||
+    normalized.startsWith("vbscript:") ||
+    normalized.startsWith("data:")
+  );
 }
 
 function formatAnchorTag(hrefRaw: string, innerHtml: string): string {
   const href = decodeHtmlEntities(hrefRaw).trim();
   const label = decodeHtmlEntities(stripTags(innerHtml)).trim();
-  if (!href) return label;
+  if (!href || isUnsafeHrefScheme(href)) return label;
   if (!label) return href;
 
   // HN auto-links raw URLs and truncates the display label with "...".
@@ -422,9 +451,12 @@ function formatAnchorTag(hrefRaw: string, innerHtml: string): string {
 export function sanitizeHNCommentHtml(rawHtml: string | null | undefined): string {
   if (!rawHtml) return "";
 
+  // Strip raw <script> and <style> elements before extracting code/link spans.
+  const preCleaned = stripExecutableBlocks(rawHtml);
+
   // Extract fenced <pre><code> blocks first so inner code whitespace and operators stay pristine.
   const codeBlocks: string[] = [];
-  let working = rawHtml.replace(
+  let working = preCleaned.replace(
     /<pre\b[^>]*>\s*<code\b[^>]*>([\s\S]*?)<\/code>\s*<\/pre>/gi,
     (_match, codeInner: string) => {
       const cleanedCode = decodeHtmlEntities(stripTags(codeInner)).replace(/\r\n/g, "\n").trim();
@@ -463,8 +495,13 @@ export function sanitizeHNCommentHtml(rawHtml: string | null | undefined): strin
     .replace(/<\/p>/gi, "\n\n")
     .replace(/<p\b[^>]*>/gi, "\n\n");
 
-  // Remove any remaining tags cleanly and decode HTML entities in a single pass.
+  // Remove any remaining tags cleanly (fixed-point), decode entities, and neutralize
+  // any entity-decoded executable HTML tags outside code blocks.
   working = decodeHtmlEntities(stripTags(working));
+  working = stripExecutableBlocks(working).replace(
+    /<\/?(?:script|style|iframe|object|embed|svg)\b[^>]*>?/gi,
+    ""
+  );
 
   // Restore fenced code blocks.
   working = working.replace(/\u0000HNCODEBLOCK(\d+)\u0000/g, (_match, idxStr: string) => {
