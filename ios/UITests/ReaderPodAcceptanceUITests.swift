@@ -464,6 +464,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Trending"].exists, "Legacy 'Trending' header must not appear in Feeds empty state")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Feeds empty state")
         XCTAssertFalse(app.buttons["inbox.toolbar.followingButton"].exists, "Empty Feeds must hide dead Following toolbar button")
+        XCTAssertFalse(app.buttons["inbox.toolbar.addSourcesButton"].exists, "Feeds toolbar must not show redundant + Add Sources button")
         XCTAssertFalse(app.buttons["inbox.toolbar.moreButton"].exists, "Empty Feeds must hide disabled More toolbar button")
         XCTAssertFalse(app.otherElements["feeds.empty.starterPacks"].exists, "Starter Packs carousel must not appear in Feeds empty state")
 
