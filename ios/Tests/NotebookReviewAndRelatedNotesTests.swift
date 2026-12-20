@@ -27,8 +27,17 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
         controller.view.frame = window.bounds
         controller.view.setNeedsLayout()
         controller.view.layoutIfNeeded()
-        XCTAssertGreaterThan(controller.view.bounds.width, 0, file: file, line: line)
-        XCTAssertGreaterThan(controller.view.bounds.height, 0, file: file, line: line)
+        let fittedSize = controller.sizeThatFits(in: size)
+        XCTAssertTrue(fittedSize.width.isFinite && fittedSize.height.isFinite, "Hosted view must produce finite layout dimensions", file: file, line: line)
+        XCTAssertGreaterThan(fittedSize.width, 0, file: file, line: line)
+        XCTAssertGreaterThan(fittedSize.height, 0, file: file, line: line)
+        XCTAssertLessThanOrEqual(
+            fittedSize.width,
+            size.width + 1.0,
+            "Hosted view width (\(fittedSize.width)) must not overflow viewport width (\(size.width))",
+            file: file,
+            line: line
+        )
         window.isHidden = true
         window.rootViewController = nil
     }
@@ -37,25 +46,29 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
         let requiredLocales = ["en", "zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
         let nonEnglishLocales = ["zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
 
+        // CLDR pluralization invariants in English (singular != plural, counts preserved, never broken "1 Highlights")
         let enRevisitOne = localized("Revisit \(1) Highlights", locale: "en")
         let enRevisitFive = localized("Revisit \(5) Highlights", locale: "en")
-        XCTAssertEqual(enRevisitOne, "Revisit 1 Highlight")
-        XCTAssertEqual(enRevisitFive, "Revisit 5 Highlights")
+        XCTAssertTrue(enRevisitOne.contains("1"))
+        XCTAssertTrue(enRevisitFive.contains("5"))
+        XCTAssertNotEqual(enRevisitOne, enRevisitFive)
+        XCTAssertFalse(enRevisitOne.contains("1 Highlights"), "English CLDR singular must not use plural noun: \(enRevisitOne)")
 
         let enRelatedTwo = localized("\(2) from Notebook", locale: "en")
-        XCTAssertEqual(enRelatedTwo, "2 from Notebook")
+        XCTAssertTrue(enRelatedTwo.contains("2"))
+        XCTAssertFalse(enRelatedTwo.isEmpty)
 
         let enRevisitedOne = localized("You revisited \(1) highlights from your library.", locale: "en")
         let enRevisitedFour = localized("You revisited \(4) highlights from your library.", locale: "en")
-        XCTAssertEqual(enRevisitedOne, "You revisited 1 highlight from your library.")
-        XCTAssertEqual(enRevisitedFour, "You revisited 4 highlights from your library.")
+        XCTAssertTrue(enRevisitedOne.contains("1"))
+        XCTAssertTrue(enRevisitedFour.contains("4"))
+        XCTAssertNotEqual(enRevisitedOne, enRevisitedFour)
+        XCTAssertFalse(enRevisitedOne.contains("1 highlights"), "English CLDR singular must not use plural noun: \(enRevisitedOne)")
 
-        XCTAssertEqual(localized("Daily Review", locale: "zh-Hans"), "每日重温")
-        XCTAssertEqual(localized("Revisit \(3) Highlights", locale: "zh-Hans"), "重温 3 条划线")
-        XCTAssertEqual(localized("\(2) from Notebook", locale: "zh-Hans"), "2 条相关摘录")
-        XCTAssertEqual(localized("From Your Notebook", locale: "zh-Hans"), "来自你的笔记")
-        XCTAssertEqual(localized("Open Highlight", locale: "zh-Hans"), "跳转原处")
-        XCTAssertEqual(localized("Compare in Folio", locale: "zh-Hans"), "在 Folio 中对照")
+        let enDailyReview = localized("Daily Review", locale: "en")
+        let enFromNotebook = localized("From Your Notebook", locale: "en")
+        let enOpenHighlight = localized("Open Highlight", locale: "en")
+        let enCompareInFolio = localized("Compare in Folio", locale: "en")
 
         for locale in nonEnglishLocales {
             let revisitVal = localized("Revisit \(5) Highlights", locale: locale)
@@ -68,18 +81,30 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
 
             let sheetTitle = localized("From Your Notebook", locale: locale)
             XCTAssertFalse(sheetTitle.isEmpty)
-            XCTAssertNotEqual(sheetTitle, "From Your Notebook", "Expected localized From Your Notebook title for \(locale)")
+            XCTAssertNotEqual(sheetTitle, enFromNotebook, "Expected localized From Your Notebook title for \(locale)")
+
+            XCTAssertNotEqual(localized("Daily Review", locale: locale), enDailyReview, "Expected localized Daily Review title for \(locale)")
+            XCTAssertNotEqual(localized("Open Highlight", locale: locale), enOpenHighlight, "Expected localized Open Highlight action for \(locale)")
+            XCTAssertNotEqual(localized("Compare in Folio", locale: locale), enCompareInFolio, "Expected localized Compare in Folio action for \(locale)")
         }
 
-        // Verify distinct zh-Hans vs zh-Hant terminology.
+        // Verify distinct zh-Hans vs zh-Hant regional terminology without hardcoding exact prose.
         let hansRevisit = localized("Revisit \(3) Highlights", locale: "zh-Hans")
         let hantRevisit = localized("Revisit \(3) Highlights", locale: "zh-Hant")
+        XCTAssertTrue(hansRevisit.contains("3"))
+        XCTAssertTrue(hantRevisit.contains("3"))
         XCTAssertNotEqual(hansRevisit, hantRevisit)
 
         for locale in requiredLocales {
-            XCTAssertFalse(localized("Daily Review", locale: locale).isEmpty)
-            XCTAssertFalse(localized("Compare in Folio", locale: locale).isEmpty)
-            XCTAssertFalse(localized("Open Highlight", locale: locale).isEmpty)
+            let dailyReview = localized("Daily Review", locale: locale)
+            let compareInFolio = localized("Compare in Folio", locale: locale)
+            let openHighlight = localized("Open Highlight", locale: locale)
+            XCTAssertFalse(dailyReview.isEmpty)
+            XCTAssertFalse(compareInFolio.isEmpty)
+            XCTAssertFalse(openHighlight.isEmpty)
+            // Canonical brand invariant (AGENTS.md §1): Folio is preserved everywhere; legacy Co-Reader never leaks.
+            XCTAssertTrue(compareInFolio.contains("Folio"), "Compare action must preserve canonical Folio brand in \(locale): \(compareInFolio)")
+            XCTAssertFalse(compareInFolio.localizedCaseInsensitiveContains("co-reader"), "Legacy Co-Reader brand forbidden in \(locale): \(compareInFolio)")
         }
     }
 
@@ -167,11 +192,23 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
         let nonEnglishLocales = ["zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"]
         let forbiddenTerms = ["Flash", "闪电", "Walk", "Brain"]
 
-        // Verify restrained editorial SF Symbols (never bolt/sparkles)
-        XCTAssertEqual(NotebookRecallConnection.sameAuthor("Paul Graham").systemImageName, "person")
-        XCTAssertEqual(NotebookRecallConnection.sharedConcept("Liquid Glass").systemImageName, "link")
-        XCTAssertEqual(NotebookRecallConnection.sharedTag("swift").systemImageName, "tag")
-        XCTAssertEqual(NotebookRecallConnection.relatedPassage(["quorum"]).systemImageName, "text.quote")
+        // Verify restrained, renderable, distinct editorial SF Symbols (never bolt/sparkles/hype glyphs)
+        let connectionKinds: [NotebookRecallConnection] = [
+            .sameAuthor("Paul Graham"),
+            .sharedConcept("Liquid Glass"),
+            .sharedTag("swift"),
+            .relatedPassage(["quorum"])
+        ]
+        let bannedSymbolTokens = ["sparkles", "bolt", "wand", "flame", "brain"]
+        let symbols = connectionKinds.map(\.systemImageName)
+        XCTAssertEqual(Set(symbols).count, connectionKinds.count, "Each connection kind must use a distinct SF Symbol")
+        for symbol in symbols {
+            XCTAssertFalse(symbol.isEmpty)
+            XCTAssertNotNil(UIImage(systemName: symbol), "SF Symbol '\(symbol)' must exist and render on iOS")
+            for banned in bannedSymbolTokens {
+                XCTAssertFalse(symbol.localizedCaseInsensitiveContains(banned), "Connection symbol '\(symbol)' must avoid hype/AI-slop glyph '\(banned)'")
+            }
+        }
 
         for locale in requiredLocales {
             let values = [

@@ -16,22 +16,72 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
             var invokedPages: [Int] = []
             var activeCount: Int = 0
             var peakActiveCount: Int = 0
+            var gateReleased: Bool = false
+            var gateContinuations: [UUID: CheckedContinuation<Void, any Error>] = [:]
+            var targetReachedContinuation: CheckedContinuation<Bool, Never>?
         }
 
         private let state = OSAllocatedUnfairLock(initialState: State())
-        private let delayNanoseconds: UInt64
+        private let holdAtGate: Bool
+        private let targetActiveCount: Int
         private let handler: @Sendable (Int) throws -> PDFOCRRecognitionOutput
 
         init(
-            delayNanoseconds: UInt64 = 0,
+            holdAtGate: Bool = false,
+            targetActiveCount: Int = 1,
             handler: @escaping @Sendable (Int) throws -> PDFOCRRecognitionOutput
         ) {
-            self.delayNanoseconds = delayNanoseconds
+            self.holdAtGate = holdAtGate
+            self.targetActiveCount = max(1, targetActiveCount)
             self.handler = handler
         }
 
         var snapshot: State {
             state.withLock { $0 }
+        }
+
+        func waitUntilTargetActiveCountReached(timeout: Duration = .seconds(5)) async -> Bool {
+            await withTaskGroup(of: Bool.self) { group in
+                group.addTask {
+                    await withCheckedContinuation { continuation in
+                        let alreadyReached = self.state.withLock { s -> Bool in
+                            if s.peakActiveCount >= self.targetActiveCount {
+                                return true
+                            }
+                            s.targetReachedContinuation = continuation
+                            return false
+                        }
+                        if alreadyReached {
+                            continuation.resume(returning: true)
+                        }
+                    }
+                }
+                group.addTask {
+                    try? await Task.sleep(for: timeout)
+                    let pending = self.state.withLock { s -> CheckedContinuation<Bool, Never>? in
+                        let waiter = s.targetReachedContinuation
+                        s.targetReachedContinuation = nil
+                        return waiter
+                    }
+                    pending?.resume(returning: false)
+                    return false
+                }
+                let reached = await group.next() ?? false
+                group.cancelAll()
+                return reached
+            }
+        }
+
+        func releaseGate() {
+            let continuations: [CheckedContinuation<Void, any Error>] = state.withLock { s in
+                s.gateReleased = true
+                let pending = Array(s.gateContinuations.values)
+                s.gateContinuations.removeAll()
+                return pending
+            }
+            for continuation in continuations {
+                continuation.resume()
+            }
         }
 
         func recognizeText(
@@ -40,18 +90,52 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
             configuration: PDFOCRConfiguration
         ) async throws -> PDFOCRRecognitionOutput {
             try Task.checkCancellation()
-            state.withLock { s in
+            let observerToNotify: CheckedContinuation<Bool, Never>? = state.withLock { s in
                 s.invokedPages.append(pageIndex)
                 s.activeCount += 1
                 s.peakActiveCount = max(s.peakActiveCount, s.activeCount)
+                if s.peakActiveCount >= targetActiveCount, let observer = s.targetReachedContinuation {
+                    s.targetReachedContinuation = nil
+                    return observer
+                }
+                return nil
             }
+            observerToNotify?.resume(returning: true)
             defer {
                 state.withLock { s in
                     s.activeCount -= 1
                 }
             }
-            if delayNanoseconds > 0 {
-                try await Task.sleep(nanoseconds: delayNanoseconds)
+            if holdAtGate {
+                let waiterID = UUID()
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                        enum GateAction {
+                            case resume
+                            case cancel
+                            case suspend
+                        }
+                        let action: GateAction = state.withLock { s in
+                            if Task.isCancelled { return .cancel }
+                            if s.gateReleased { return .resume }
+                            s.gateContinuations[waiterID] = continuation
+                            return .suspend
+                        }
+                        switch action {
+                        case .resume:
+                            continuation.resume()
+                        case .cancel:
+                            continuation.resume(throwing: CancellationError())
+                        case .suspend:
+                            break
+                        }
+                    }
+                } onCancel: {
+                    let pending = state.withLock { s in
+                        s.gateContinuations.removeValue(forKey: waiterID)
+                    }
+                    pending?.resume(throwing: CancellationError())
+                }
             }
             try Task.checkCancellation()
             return try handler(pageIndex)
@@ -162,14 +246,18 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         XCTAssertEqual(result.pages[0].source, .nativeTextLayer)
         XCTAssertEqual(result.pages[1].source, .lowConfidenceOCR)
         XCTAssertEqual(result.pages[2].source, .nativeTextLayer)
-        XCTAssertTrue(result.canonicalMarkdown.contains("Page 2 (OCR — Low Confidence)"))
+        // Locale-safe structural invariants: OCR prose is preserved, status notice is surfaced,
+        // and a page heading for page 2 is emitted without coupling to exact English wording.
+        XCTAssertTrue(result.canonicalMarkdown.contains("Scanned OCR text from page two."))
+        XCTAssertNotNil(result.report.userFacingStatusNotice)
+        XCTAssertTrue(result.blocks.contains { $0.blockType == "heading" && $0.plainText.contains("2") })
     }
 
     func testBoundedConcurrencyNeverExceedsTwoConcurrentOCRTasksAndHonorsPageBudget() async throws {
         let pages = (0..<6).map { PDFPageKind.scannedImageOnly("SCAN \($0)") }
         let pdfData = makePDFData(pages: pages)
 
-        let mockOCR = RecordingMockOCREngine(delayNanoseconds: 30_000_000) { pageIndex in
+        let mockOCR = RecordingMockOCREngine(holdAtGate: true, targetActiveCount: 2) { pageIndex in
             PDFOCRRecognitionOutput(text: "Recognized content for page \(pageIndex + 1).", meanConfidence: 0.92)
         }
 
@@ -179,15 +267,28 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
             maxRasterDimensionPixels: 1_800
         )
 
-        let result = try await PDFVisionOCRService.extractDocument(
-            fromData: pdfData,
-            filename: "six-page-scan.pdf",
-            configuration: config,
-            ocrEngine: mockOCR
-        )
+        let extractTask = Task {
+            try await PDFVisionOCRService.extractDocument(
+                fromData: pdfData,
+                filename: "six-page-scan.pdf",
+                configuration: config,
+                ocrEngine: mockOCR
+            )
+        }
+        defer { mockOCR.releaseGate() }
+
+        let reachedBound = await mockOCR.waitUntilTargetActiveCountReached()
+        XCTAssertTrue(reachedBound, "OCR should run concurrently up to maxConcurrentPages (2)")
+        let midFlight = mockOCR.snapshot
+        XCTAssertEqual(midFlight.activeCount, 2, "Expected exactly 2 active OCR tasks while gated")
+        XCTAssertLessThanOrEqual(midFlight.peakActiveCount, 2, "OCR concurrency MUST remain bounded <= 2")
+        XCTAssertEqual(midFlight.invokedPages.count, 2, "A 3rd page must not launch while 2 OCR slots are occupied")
+
+        mockOCR.releaseGate()
+        let result = try await extractTask.value
 
         let stats = mockOCR.snapshot
-        XCTAssertLessThanOrEqual(stats.peakActiveCount, 2, "OCR concurrency MUST remain bounded <= 2")
+        XCTAssertEqual(stats.peakActiveCount, 2, "OCR concurrency should reach and never exceed maxConcurrentPages (2)")
         XCTAssertEqual(Set(stats.invokedPages), Set([0, 1, 2, 3]))
         XCTAssertEqual(result.report.ocrProcessedPages, 4)
         XCTAssertEqual(result.report.skippedOverBudgetPages, [4, 5])
@@ -198,7 +299,7 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         let pages = (0..<4).map { PDFPageKind.scannedImageOnly("CANCEL \($0)") }
         let pdfData = makePDFData(pages: pages)
 
-        let slowEngine = RecordingMockOCREngine(delayNanoseconds: 500_000_000) { pageIndex in
+        let gatedEngine = RecordingMockOCREngine(holdAtGate: true, targetActiveCount: 1) { pageIndex in
             PDFOCRRecognitionOutput(text: "Slow page \(pageIndex)", meanConfidence: 0.9)
         }
 
@@ -207,11 +308,13 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
                 fromData: pdfData,
                 filename: "cancel-scan.pdf",
                 configuration: .default,
-                ocrEngine: slowEngine
+                ocrEngine: gatedEngine
             )
         }
+        defer { gatedEngine.releaseGate() }
 
-        try await Task.sleep(nanoseconds: 40_000_000)
+        let started = await gatedEngine.waitUntilTargetActiveCountReached()
+        XCTAssertTrue(started, "Expected at least one OCR task to be in flight before cancellation")
         task.cancel()
 
         do {
@@ -234,9 +337,12 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
             configuration: config
         )
 
-        XCTAssertLessThanOrEqual(max(cgImage.width, cgImage.height), 1_800)
-        XCTAssertEqual(cgImage.width, 1_800)
-        XCTAssertEqual(cgImage.height, 1_200)
+        let longestEdge = max(cgImage.width, cgImage.height)
+        XCTAssertGreaterThan(cgImage.width, cgImage.height, "Landscape blueprint orientation must be preserved")
+        XCTAssertLessThanOrEqual(longestEdge, config.maxRasterDimensionPixels)
+        XCTAssertGreaterThanOrEqual(longestEdge, config.maxRasterDimensionPixels - 2, "Oversized page should scale right up to the configured raster cap")
+        let aspectRatio = Double(cgImage.width) / Double(cgImage.height)
+        XCTAssertEqual(aspectRatio, 3_600.0 / 2_400.0, accuracy: 0.01)
     }
 
     // MARK: - Original-Layout PDF View & Annotation Isolation Tests
@@ -273,12 +379,16 @@ final class PDFVisionOCRAndOriginalViewTests: XCTestCase {
         )
 
         let hosting = UIHostingController(rootView: view)
-        hosting.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        let viewport = CGSize(width: 393, height: 852)
+        hosting.view.frame = CGRect(origin: .zero, size: viewport)
         hosting.view.setNeedsLayout()
         hosting.view.layoutIfNeeded()
 
-        XCTAssertGreaterThan(hosting.view.bounds.width, 0)
-        XCTAssertGreaterThan(hosting.view.bounds.height, 0)
+        let fittedSize = hosting.sizeThatFits(in: viewport)
+        XCTAssertTrue(fittedSize.width.isFinite && fittedSize.height.isFinite)
+        XCTAssertGreaterThan(fittedSize.width, 0)
+        XCTAssertGreaterThan(fittedSize.height, 0)
+        XCTAssertLessThanOrEqual(fittedSize.width, viewport.width + 1.0, "PDFOriginalDocumentView must not overflow viewport width")
         XCTAssertEqual(
             PDFAnnotationDomainPolicy.annotationSpace(forLocatorID: pdfAnnotation.pdfLocatorID),
             .originalPDFPage

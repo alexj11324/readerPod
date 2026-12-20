@@ -43,10 +43,30 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
             }
         )
         await primer.loadDirectoryIfNeeded(languages: ["en"], isDeviceOffline: false)
-        for _ in 0..<40 where !FileManager.default.fileExists(atPath: cacheURL.path) {
-            try? await Task.sleep(for: .milliseconds(25))
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: cacheURL.path) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path))
+    }
+
+    private func assertHonestNonOfflineCategory(
+        _ category: AppNetworkErrorCategory?,
+        expected: AppNetworkErrorCategory,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        let resolved = try XCTUnwrap(category, "Expected non-nil error category", file: file, line: line)
+        XCTAssertEqual(resolved, expected, file: file, line: line)
+        XCTAssertNotEqual(resolved, .offline, file: file, line: line)
+        let presentation = resolved.presentation(context: .directory)
+        XCTAssertTrue(presentation.shouldPresent, file: file, line: line)
+        XCTAssertFalse(presentation.systemImage.isEmpty, file: file, line: line)
+        XCTAssertNotEqual(presentation.systemImage, "wifi.slash", "Non-offline failure must never display offline wifi.slash icon", file: file, line: line)
+        XCTAssertFalse(presentation.systemImage.localizedCaseInsensitiveContains("wifi"), file: file, line: line)
+        XCTAssertFalse(presentation.title.localizedCaseInsensitiveContains("offline"), file: file, line: line)
+        XCTAssertFalse(presentation.message.localizedCaseInsensitiveContains("offline"), file: file, line: line)
+        XCTAssertFalse(presentation.cachedNotice.localizedCaseInsensitiveContains("offline"), file: file, line: line)
     }
 
     func testFeedDirectoryHTTP503WithCacheNeverClaimsOffline() async throws {
@@ -67,15 +87,11 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
 
         await service.loadDirectoryIfNeeded(languages: ["en"], isDeviceOffline: false)
         XCTAssertTrue(service.hasLoadedDiskCache)
-        XCTAssertEqual(service.staleNoticeCategory, .serverUnavailable(statusCode: 503))
-        XCTAssertEqual(service.lastErrorCategory, .serverUnavailable(statusCode: 503))
-        XCTAssertNotEqual(service.staleNoticeCategory, .offline)
-        let presentation = service.staleNoticeCategory?.presentation(context: .directory)
-        XCTAssertEqual(presentation?.systemImage, "exclamationmark.icloud")
-        XCTAssertFalse(presentation?.cachedNotice.lowercased().contains("offline") ?? true)
+        try assertHonestNonOfflineCategory(service.staleNoticeCategory, expected: .serverUnavailable(statusCode: 503))
+        try assertHonestNonOfflineCategory(service.lastErrorCategory, expected: .serverUnavailable(statusCode: 503))
     }
 
-    func testFeedDirectoryTimeoutAndUnauthorizedAndConnectionLostAreHonestNonOffline() async {
+    func testFeedDirectoryTimeoutAndUnauthorizedAndConnectionLostAreHonestNonOffline() async throws {
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-honest-cold-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let cacheURL = tempDir.appendingPathComponent(FeedDirectoryService.cacheFileName)
@@ -88,8 +104,7 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
         )
         await timeoutService.loadDirectoryIfNeeded(languages: ["en"], isDeviceOffline: false)
         XCTAssertTrue(timeoutService.isColdStartUnavailable)
-        XCTAssertEqual(timeoutService.lastErrorCategory, .timedOut)
-        XCTAssertEqual(timeoutService.lastErrorCategory?.systemImage, "clock.badge.exclamationmark")
+        try assertHonestNonOfflineCategory(timeoutService.lastErrorCategory, expected: .timedOut)
 
         // 2. HTTP 401
         let authService = FeedDirectoryService(
@@ -102,8 +117,7 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
             }
         )
         await authService.loadDirectoryIfNeeded(languages: ["en"], isDeviceOffline: false)
-        XCTAssertEqual(authService.lastErrorCategory, .unauthorized)
-        XCTAssertEqual(authService.lastErrorCategory?.systemImage, "person.crop.circle.badge.exclamationmark")
+        try assertHonestNonOfflineCategory(authService.lastErrorCategory, expected: .unauthorized)
 
         // 3. Raw -1005 networkConnectionLost while online -> .connectionInterrupted, NEVER .offline
         let lostOnlineService = FeedDirectoryService(
@@ -112,8 +126,7 @@ final class HonestErrorsAndFastRefreshTests: XCTestCase {
             customDataLoader: { _ in throw URLError(.networkConnectionLost) }
         )
         await lostOnlineService.loadDirectoryIfNeeded(languages: ["en"], isDeviceOffline: false)
-        XCTAssertEqual(lostOnlineService.lastErrorCategory, .connectionInterrupted)
-        XCTAssertEqual(lostOnlineService.lastErrorCategory?.systemImage, "exclamationmark.icloud")
+        try assertHonestNonOfflineCategory(lostOnlineService.lastErrorCategory, expected: .connectionInterrupted)
     }
 
     func testFeedDirectoryIgnoresURLAndTaskCancellationSilently() async throws {

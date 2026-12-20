@@ -182,7 +182,13 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         let signOutReport = await service.handleSignOut(previousAccountID: "acct-A")
         XCTAssertTrue(signOutReport.didDeleteAll)
 
-        // Wait past debounce window to prove cancelled upsert never resurrects art-2.
+        // Deterministically verify pending upserts were cleared immediately on sign-out,
+        // and flushing produces zero writes (no stale art-2 resurrection).
+        let pendingAfterSignOut = await service.pendingUpsertCount()
+        XCTAssertEqual(pendingAfterSignOut, 0)
+        let postSignOutFlush = await service.flushPendingWork()
+        XCTAssertEqual(postSignOutFlush.indexedItemsCount, 0)
+        // Also wait past debounce window to confirm no stale background timer resurrects art-2.
         try? await Task.sleep(for: .milliseconds(80))
         XCTAssertTrue(client.snapshot().activeDocumentsByID.isEmpty)
         let domainAfterSignOut = await service.currentIndexedDomainIdentifier()
@@ -610,7 +616,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         // 3. Metadata update (setTags) updates Spotlight asynchronously off MainActor.
         store.setTags(["swift6", "spotlight"], for: "lib-fts-1")
-        for _ in 0..<40 {
+        let tagsDeadline = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < tagsDeadline {
             _ = await store.flushSpotlightIndexing()
             if client.snapshot().activeDocumentsByID["article:art-fts-1"]?.keywords.contains("swift6") == true {
                 break
@@ -655,10 +662,8 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
 
         // 6. Single article delete removes item from Spotlight immediately.
         store.deleteItem("lib-fts-2")
-        for _ in 0..<40 {
-            if client.snapshot().activeDocumentsByID["article:art-fts-2"] == nil {
-                break
-            }
+        let deleteDeadline = ContinuousClock.now + .seconds(5)
+        while client.snapshot().activeDocumentsByID["article:art-fts-2"] != nil && ContinuousClock.now < deleteDeadline {
             try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertNil(client.snapshot().activeDocumentsByID["article:art-fts-2"])

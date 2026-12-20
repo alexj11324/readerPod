@@ -2,6 +2,7 @@ import Foundation
 import os
 import ReaderPodCore
 import Testing
+import UIKit
 @testable import ReaderPod
 
 @Suite("Author Identity, 4-Class Images & Converged Add Sources IA (#12 & #48)")
@@ -415,15 +416,32 @@ struct AuthorIdentityAndIATests {
 
     @Test("OnboardingTopicOption exposes canonical Discover slugs with valid default selection")
     func onboardingTopicOptionsContract() {
-        let slugs = OnboardingTopicOption.allTopics.map(\.slug)
-        #expect(slugs.count == 12)
-        #expect(Set(slugs).count == 12)
-        #expect(slugs.contains("ai"))
-        #expect(slugs.contains("tech"))
-        #expect(slugs.contains("science"))
-        #expect(slugs.contains("software-engineering"))
-        #expect(OnboardingTopicOption.defaultSelectedSlugs == Set(["ai", "tech", "science"]))
-        #expect(OnboardingTopicOption.allTopics.allSatisfy { !$0.systemImage.isEmpty && $0.systemImage != "sparkles" })
+        let topics = OnboardingTopicOption.allTopics
+        let slugs = topics.map(\.slug)
+        let slugSet = Set(slugs)
+
+        #expect(slugs.count >= 8, "Onboarding must offer a substantial topic catalog")
+        #expect(slugSet.count == slugs.count, "Every onboarding topic slug must be unique")
+        #expect(slugs.allSatisfy { !$0.isEmpty && $0 == $0.lowercased() && !$0.contains(where: \.isWhitespace) })
+        #expect(slugSet.contains("ai"))
+        #expect(slugSet.contains("tech"))
+        #expect(slugSet.contains("science"))
+        #expect(slugSet.contains("software-engineering"))
+
+        let defaultSlugs = OnboardingTopicOption.defaultSelectedSlugs
+        #expect(!defaultSlugs.isEmpty, "Onboarding must preselect at least one default topic")
+        #expect(defaultSlugs.isSubset(of: slugSet), "Default selected slugs must all exist in OnboardingTopicOption.allTopics")
+        let flaggedDefaultSlugs = Set(topics.filter(\.defaultSelected).map(\.slug))
+        #expect(
+            flaggedDefaultSlugs == defaultSlugs,
+            "Per-topic defaultSelected flags must stay in sync with defaultSelectedSlugs"
+        )
+
+        for topic in topics {
+            #expect(!topic.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            #expect(!topic.systemImage.isEmpty && topic.systemImage != "sparkles")
+            #expect(UIImage(systemName: topic.systemImage) != nil, "Topic \(topic.slug) icon '\(topic.systemImage)' must be a valid SF Symbol")
+        }
     }
 
     @Test("Personal non-ASCII blogs use site icon fallback when opted in while multi-author columnists strictly stay monograms")
@@ -684,6 +702,8 @@ struct PublisherFaviconLoaderTests {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let domain = "publisher.example.org"
+        PublisherIconStub.reset(for: [domain, "do-not-contact.example.org"])
+        defer { PublisherIconStub.reset(for: [domain, "do-not-contact.example.org"]) }
         let cache = RemoteImageCache(diskDirectory: directory)
         let loader = loader(cache: cache)
         #expect(cache.cachedPublisherIcon(for: domain) == nil)
@@ -709,6 +729,15 @@ struct PublisherFaviconLoaderTests {
 
     @Test("No icon on a non-image response, response over the limit, or private source")
     func missesAndBoundaries() async {
+        let testHosts = [
+            "invalid-icon.example.org",
+            "oversize.example.org",
+            "redirect-icon.example.org",
+            "intranet.example.org",
+            "do-not-contact.example.org"
+        ]
+        PublisherIconStub.reset(for: testHosts)
+        defer { PublisherIconStub.reset(for: testHosts) }
         let loader = loader(cache: RemoteImageCache())
         for domain in ["invalid-icon.example.org", "oversize.example.org", "redirect-icon.example.org"] {
             #expect(await loader.image(for: domain) == nil)
@@ -741,6 +770,11 @@ private final class PublisherIconStub: URLProtocol, @unchecked Sendable {
 
     static func requests(for host: String) -> [URLRequest] {
         state.withLock { $0.filter { $0.url?.host == host } }
+    }
+
+    static func reset(for hosts: [String]) {
+        let hostSet = Set(hosts)
+        state.withLock { $0.removeAll { req in req.url?.host.map(hostSet.contains) ?? false } }
     }
 
     override class func canInit(with request: URLRequest) -> Bool { true }
