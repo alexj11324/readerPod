@@ -3184,8 +3184,7 @@ function convertArticleHtmlToFilteredBlocks(
 
 function finalizeCanonicalMarkdownBlocks(
   finalRawBlocks: RawBlock[],
-  effectiveUrl: string,
-  tightenCjk: boolean
+  effectiveUrl: string
 ): {
   markdownBody: string;
   contentSha256: string;
@@ -3284,7 +3283,6 @@ function finalizeCanonicalMarkdownBlocks(
 
   const canonical = parseMarkdownToCanonicalDocument(markdownBody, draftSidecar, {
     baseUrl: effectiveUrl,
-    tightenCjkSpacing: tightenCjk,
   });
 
   const blocks: ExtractedBlock[] = canonical.blocks.map((b) => {
@@ -3898,8 +3896,7 @@ export async function extractArticleFromHtml(rawHtml: string, effectiveUrl: stri
   // 7. Build canonical markdown_v1 envelope (markdown_body + minimal sidecar + deterministic blocks[])
   const { markdownBody, contentSha256, sidecar, blocks } = finalizeCanonicalMarkdownBlocks(
     finalRawBlocks,
-    effectiveUrl,
-    isWeChat
+    effectiveUrl
   );
 
   const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
@@ -4454,7 +4451,6 @@ async function buildExtractResponseFromMarkdown(params: {
   const parsedDoc = parseMarkdownToCanonicalDocument(cleanedSource, null, {
     baseUrl: params.effectiveUrl,
     splitInlineImages: true,
-    tightenCjkSpacing: true,
   });
   if (parsedDoc.blocks.length === 0) return null;
 
@@ -4587,8 +4583,7 @@ async function buildExtractResponseFromMarkdown(params: {
 
   const { markdownBody, contentSha256, sidecar, blocks } = finalizeCanonicalMarkdownBlocks(
     rawBlocks,
-    params.effectiveUrl,
-    true
+    params.effectiveUrl
   );
 
   const firstPara = blocks.find((b) => b.block_type === "paragraph" && b.plain_text.length > 0)?.plain_text;
