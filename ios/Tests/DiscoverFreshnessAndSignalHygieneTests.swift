@@ -214,20 +214,25 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(initialFeed.sections.first?.cards.first?.id == "c1")
         #expect(transport.feedRequests().count == 1)
 
-        // Within 10 minutes (599s), passive fetch serves cached snapshot without hitting network.
-        clock.advance(by: 599)
-        #expect(!service.isFeedCacheStaleOrExpired())
-        let withinTTL = await service.fetchFeedResult(forceRefresh: false)
-        guard case .success(let cachedFeed) = withinTTL else {
-            Issue.record("Expected cached fetch within TTL to succeed")
-            return
+        // Repeated passive reads cannot slide the original ten-minute deadline.
+        var elapsed: TimeInterval = 0
+        let readTimes: [TimeInterval] = [0, 1, 90, 300, 598, 599, 600]
+        for instant in readTimes {
+            clock.advance(by: instant - elapsed)
+            elapsed = instant
+            #expect(!service.isFeedCacheStaleOrExpired())
+            let withinTTL = await service.fetchFeedResult(forceRefresh: false)
+            guard case .success(let cachedFeed) = withinTTL else {
+                Issue.record("Expected cached fetch within TTL to succeed")
+                return
+            }
+            #expect(cachedFeed.sections.first?.cards.first?.id == "c1")
+            #expect(transport.feedRequests().count == 1)
         }
-        #expect(cachedFeed.sections.first?.cards.first?.id == "c1")
-        #expect(transport.feedRequests().count == 1)
 
         // At 601s (> 600s TTL, well under old 1800s TTL), cache is expired for online refresh
         // yet offline fallback snapshot remains intact.
-        clock.advance(by: 2)
+        clock.advance(by: 601 - elapsed)
         #expect(service.isFeedCacheStaleOrExpired())
         #expect(service.loadCachedFeedSnapshot(allowExpired: false) == nil)
         #expect(service.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.id == "c1")

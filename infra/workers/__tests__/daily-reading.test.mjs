@@ -390,16 +390,23 @@ test("a rate-limited or ambiguous POST consumes at most one slot even if its rec
 });
 
 test("the paid switch and the global kill switch independently preserve free delivery and pending gaps",async t=>{
-  for(const overrides of [{FIRECRAWL_DAILY_ENABLED:"false"},{COST_KILL_SWITCH:"true"}]){
-    await t.test(JSON.stringify(overrides),async context=>{
-      const f=await setup(context,["free","render"]);
-      Object.assign(f.env,overrides);
-      await f.start();await f.drain();
-      const r=await f.read(base+"complete.json");
-      assert.equal(f.posts.length,0);
-      assert.equal(r.published.articles,1);
-      assert.equal(r.deferred,1);
-    });
+  for (const [free, pending] of [[1, 1], [3, 2], [7, 1]]) {
+    for (const overrides of [{FIRECRAWL_DAILY_ENABLED:"false"}, {COST_KILL_SWITCH:"true"},
+      {FIRECRAWL_DAILY_ENABLED:"false", COST_KILL_SWITCH:"true"}]) {
+      await t.test(JSON.stringify({free,pending,...overrides}), async context=>{
+        const available = Array.from({length:free}, (_, i) => "free-" + i);
+        const gaps = Array.from({length:pending}, (_, i) => "render-" + i);
+        const f=await setup(context, [...gaps,...available]);
+        Object.assign(f.env,overrides);
+        await f.start();await f.drain();
+        const r=await f.read(base+"complete.json");
+        assert.equal(f.posts.length,0);
+        assert.equal(r.published.articles,free);
+        assert.equal(r.deferred,pending);
+        const pool = await f.read(PUBLISHED_READING_KEY);
+        assert.deepEqual(pool.items.map(item => item.canonical_url.split("/").at(-1)).sort(), available);
+      });
+    }
   }
 });
 

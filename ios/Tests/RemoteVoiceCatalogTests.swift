@@ -218,6 +218,40 @@ final class RemoteVoiceCatalogTests: XCTestCase {
 }
 
 extension RemoteVoiceCatalogTests {
+    func testVoiceChoiceUsesCurrentAccessAndOnlyTheListeningAccountsPreference() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for reversed in [false, true] {
+            let catalog = RemoteVoiceCatalog()
+            let first = reversed ? "voice-b" : "voice-a"
+            let second = reversed ? "voice-a" : "voice-b"
+            try catalog.acceptCatalog(
+                response(state: "complete", defaultID: "standard", voices: [
+                    (first, "fish_audio"), ("standard", "edge_tts"), (second, "fish_audio")
+                ]),
+                forLanguageCode: "en"
+            )
+            for allowed in [false, true] {
+                for preferred in [false, true] {
+                    for chosen in ["standard", second] {
+                        let preferences = try JSONEncoder().encode(["listener": ["en": chosen]])
+                        for account in ["listener", "peer"] {
+                            let result = TTSVoiceCatalog.playbackVoice(
+                                forLanguageCode: "en", accountID: account, frontierAllowed: allowed,
+                                prefersFrontierByDefault: preferred, explicitPreferences: preferences,
+                                defaults: defaults, catalog: catalog
+                            )
+                            let automatic = allowed && preferred ? first : "standard"
+                            let explicit = allowed ? chosen : "standard"
+                            XCTAssertEqual(try result.get().id, account == "listener" ? explicit : automatic)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     func testEverySequenceOfPartialCatalogsPreservesStandardChoicesUntilReplacement() async throws {
         let suite = "voices.properties.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
