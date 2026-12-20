@@ -13,6 +13,7 @@ import worker, { setClerkJwtVerifierForTests, setContainerFetchForTests } from "
 import {
   isPrivateOrBlockedHost,
   resolveCanonicalUrl,
+  URL_RESOLVER_NEGATIVE_CACHE_TTL_MS,
   validateSafePublicHttpUrl,
 } from "../url-resolver.ts";
 
@@ -237,7 +238,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     }
   });
 
-  it("does not start publisher extraction after a known wrapper resolves past the import handoff", async () => {
+  async function checkLateImport(response) {
     const originalFetch = globalThis.fetch;
     const originalSetTimeout = globalThis.setTimeout;
     let expireImport;
@@ -251,7 +252,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     globalThis.setTimeout = (fn, delay, ...args) => {
       if (delay !== 8_000 || expireImport) return originalSetTimeout(fn, delay, ...args);
       expireImport = fn;
-      return originalSetTimeout(() => {}, 60_000);
+      return originalSetTimeout(() => {}, 60_000).unref();
     };
     globalThis.fetch = async (input) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
@@ -261,9 +262,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       }
       wrapperEntered();
       await hold;
-      return new Response(APPLE_NEWS_WSJ_FIXTURE, {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
-      });
+      return response();
     };
     setClerkJwtVerifierForTests(async token=>({ok:token==="fixture-clerk",sub:"synthetic-handoff-owner"}));
     setContainerFetchForTests(async (request) => {
@@ -307,6 +306,16 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       setClerkJwtVerifierForTests(null);
       setContainerFetchForTests(null);
     }
+  }
+
+  it("does not start publisher extraction after a known wrapper resolves past the import handoff", async () => {
+    for (const response of [
+      () => new Response(APPLE_NEWS_WSJ_FIXTURE, { headers: { "Content-Type": "text/html" } }),
+      () => new Response(APPLE_NEWS_WSJ_FIXTURE.replaceAll("www.wsj.com", "journal.example.org"),
+        { headers: { "Content-Type": "text/html" } }),
+      () => new Response("unavailable", { status: 503 }),
+      () => { throw new Error("timed out"); },
+    ]) await checkLateImport(response);
   });
 
   it("POST /v1/library/imports rewrites Apple News URL to canonical publisher URL for deduplication and preserves original_url", async () => {
@@ -607,6 +616,54 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     assert.equal(killSwitchBlocked.status, "failed");
     assert.equal(killSwitchBlocked.creditsUsed, 0);
     assert.equal(firecrawlCalls, 1, "cost kill switch must prevent a second paid Firecrawl scrape");
+  });
+
+  it("a transient wrapper outage can recover after expiry without duplicate paid work", async t => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    for (const code of [429, 500, 502, 503, 504]) {
+      for (const enabled of [false, true]) {
+        for (const stop of [false, true]) {
+          let healthy = false;
+          const calls = [];
+          const bucket = createMemoryR2Bucket();
+          const fetchFn = async target => {
+            calls.push(String(target));
+            if (String(target) === APPLE_NEWS_WSJ_URL) {
+              return healthy
+                ? new Response(APPLE_NEWS_WSJ_FIXTURE, { headers: { "Content-Type": "text/html" } })
+                : new Response("temporarily unavailable", { status: code });
+            }
+            return Response.json({ success: true, data: {
+              markdown: "Recovered article.", metadata: { url: EXPECTED_WSJ_URL },
+            } });
+          };
+          const env = { CONTENT_BUCKET: bucket, FIRECRAWL_API_KEY: "test-only",
+            ALLOW_PAID_EXTRACTION_FALLBACK: String(enabled), COST_KILL_SWITCH: String(stop) };
+          const resolve = () => resolveCanonicalUrl(APPLE_NEWS_WSJ_URL, env, undefined, { fetchFn });
+          const first = await resolve();
+          const paid = enabled && !stop;
+          assert.equal(first.status, paid ? "resolved" : "failed");
+          assert.equal(first.creditsUsed, paid ? 1 : 0);
+          assert.deepEqual(calls, [APPLE_NEWS_WSJ_URL, ...(paid ? ["https://api.firecrawl.dev/v2/scrape"] : [])]);
+          if (paid) {
+            assert.equal(first.resolvedUrl, EXPECTED_WSJ_URL);
+          } else {
+            healthy = true;
+            now += URL_RESOLVER_NEGATIVE_CACHE_TTL_MS - 1;
+            const delayed = await resolve();
+            assert.equal(delayed.status, "failed");
+            assert.equal(delayed.cacheHit, true);
+            assert.deepEqual(calls, [APPLE_NEWS_WSJ_URL]);
+            now++;
+            const retry = await resolve();
+            assert.equal(retry.resolvedUrl, EXPECTED_WSJ_URL);
+            assert.equal(retry.creditsUsed, 0);
+            assert.deepEqual(calls, [APPLE_NEWS_WSJ_URL, APPLE_NEWS_WSJ_URL]);
+          }
+        }
+      }
+    }
   });
 
   it("does not start or overrun the paid wrapper scrape after the resolver deadline is exhausted", async () => {

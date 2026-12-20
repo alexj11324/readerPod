@@ -274,3 +274,40 @@ test("a full native proof canceled before TCP does not attempt a fetch or log a 
   assert.equal(fetches, 0);
   assert.equal(log.mock.callCount(), 0);
 });
+
+test("cold and running instances need the exact Django health response on the first HTTP reply", async () => {
+  const healthy = { status: "ok", service: "readerpod-backend", version: "0.7.0" };
+  const replies = [
+    ...[200, 201, 301, 404, 429, 500, 503].map(status => [status, healthy]),
+    ...[null, {}, { ...healthy, status: "pending" }, { ...healthy, service: "other" },
+      { ...healthy, version: "1.2" }, { ...healthy, detail: "pending" }].map(body => [200, body]),
+  ];
+  for (const running of [true, false]) {
+    for (const [status, body] of replies) {
+      const events = [];
+      const container = {
+        running,
+        getTcpPort(port) {
+          events.push(port);
+          return { fetch: async request => {
+            events.push([request.method, request.url, request.redirect]);
+            return Response.json(body, { status });
+          } };
+        },
+      };
+      const result = await nativeReleaseContainerFetch(container, "ops.example.test", true, "", "",
+        async () => { events.push("start"); container.running = true; },
+        () => events.push("renew"));
+      assert.deepEqual(events, [
+        ...(running ? [] : ["start"]), "renew", 8000, ["GET", "http://ops.example.test/v1/health", "manual"],
+      ]);
+      if (status === 200 && body === healthy) {
+        assert.equal(result.status, 200);
+        assert.deepEqual(await result.json(), healthy);
+      } else {
+        assert.equal(result.status, 503);
+        assert.equal(await result.text(), "");
+      }
+    }
+  }
+});

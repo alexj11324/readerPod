@@ -890,3 +890,118 @@ def test_build_discover_feed_reuses_suppression_feedback_and_skips_redundant_sna
     assert sum(1 for sql in third_sql if "discovery_recommendation_snapshot" in sql) == 1
     snap.refresh_from_db()
     assert snap.is_invalidated is False
+
+
+def test_recall_requires_both_index_flags_and_preserves_dense_distinct_terms():
+    from itertools import product
+
+    names = ["discovery_catalog_title_tin", "discovery_catalog_summary_tin"]
+    for flags in product([False, True], repeat=4):
+        rows = [(names[i], flags[2 * i], flags[2 * i + 1]) for i in range(2)]
+        for order in [rows, rows[::-1]]:
+            assert service_module._tin_index_rows_ready(order) == all(flags)
+            assert not service_module._tin_index_rows_ready(order[:1])
+            assert service_module._tin_index_rows_ready([("unrelated", False, False), *order]) == all(flags)
+
+    for count in [1, 2, 3, 8, 9, 61]:
+        words = ["海洋", "history", *[f"publication{i}" for i in range(count)]][:count]
+        for limit in [1, 2, 3, 8, 16]:
+            for separator in [" ", ", ", "\n", " — "]:
+                text = separator.join([*words, *reversed(words)])
+                terms = _ordered_lexical_query_terms([text, text.upper()], max_terms=limit)
+                assert terms == words[:limit]
+                parts = [word + "^1.0" for word in terms]
+                expected = " OR ".join(parts) if len(parts) < 3 else "AT LEAST 2 OF [" + " ".join(parts) + "]"
+                assert _build_tinql_query(terms) == expected
+
+
+@pytest.mark.django_db
+def test_mixed_publication_dates_follow_effective_recency_across_prefixes():
+    now = timezone.now().replace(microsecond=0)
+    items = []
+    for i in range(12):
+        published = now - timedelta(hours=2 * i + 1) if i % 3 else None
+        item = _make_item(
+            slug=f"new-fieldwork-{i}",
+            title=f"New observations of coastal seabirds in year {1990 + i}",
+            domain=f"publication-{i}.example.org",
+            topics=["history"],
+            published_at=published,
+        )
+        item.discovered_at = now - timedelta(hours=24 - 2 * i)
+        item.save(update_fields=["discovered_at"])
+        items.append(item)
+    for cutoff in [None, 1, 2]:
+        for removed in [set(), {items[0].id}, {item.id for item in items[::2]}]:
+            expected = [
+                item
+                for item in items
+                if item.id not in removed and (
+                    cutoff is None or (item.published_at or item.discovered_at) >= now - timedelta(days=cutoff)
+                )
+            ]
+            expected.sort(key=lambda item: item.published_at or item.discovered_at, reverse=True)
+            for limit in [1, 3, 10, 13]:
+                rows = service_module._sql_bounded_candidate_recall(
+                    base_qs=service_module._active_discover_base_qs(),
+                    exclude_ids=removed,
+                    suppression=service_module._SuppressionFilter(set(), set(), set(), set()),
+                    limit=limit,
+                    max_age_days=cutoff,
+                    now=now,
+                )
+                assert [row.id for row in rows] == [item.id for item in expected[:limit]]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("workers", [2, 3, 5])
+@pytest.mark.parametrize("undo_tie", [False, True])
+def test_concurrent_feedback_and_retries_converge_on_the_latest_user_action(workers, undo_tie):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent feedback ordering uses PostgreSQL row locking")
+
+    now = timezone.now().replace(microsecond=0)
+    reader = UserProfile.objects.create(clerk_user_id="feedback-reader", email="reader@example.org")
+    other = UserProfile.objects.create(clerk_user_id="feedback-other", email="other@example.org")
+    item = _align_item_url_hash(_make_item(
+        slug="ordered-feedback",
+        title="How the wetlands have changed in the last twenty years",
+        domain="nature.example.org",
+        topics=["history"],
+        published_at=now,
+    ))
+    barrier = Barrier(workers, timeout=15)
+    events = [("dismiss", now), ("undo_not_interested", now if undo_tie else now - timedelta(seconds=1))]
+    events.extend(("thumbs_down", now - timedelta(seconds=i)) for i in range(2, workers))
+
+    def deliver(event):
+        try:
+            barrier.wait()
+            return record_discover_url_signal(
+                user=reader, item_url=item.canonical_url, signal=event[0], occurred_at=event[1],
+            )
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for wave in [events, events[::-1]]:
+            assert all(list(pool.map(deliver, wave)))
+            feedback = UserDiscoveryFeedback.objects.get(user=reader)
+            assert feedback.target_value == str(item.id)
+            assert feedback.event_at == now
+            assert feedback.feedback_kind == ("undo_not_interested" if undo_tie else "not_interested")
+            assert get_dismissed_article_urls(reader) == ([] if undo_tie else [item.canonical_url])
+            assert get_dismissed_article_urls(other) == []
+            assert not UserSignal.objects.filter(user=reader).exists()
+
+    for key in [item.id, item.article_id]:
+        assert get_dismissed_article_urls(reader, dismissed_article_ids=[str(key), "bad", str(key)]) == [item.canonical_url]
+    assert not record_discover_url_signal(
+        user=reader, item_url=item.canonical_url + "/not-yet-replicated", signal="dismiss", occurred_at=now,
+    )
+    assert UserDiscoveryFeedback.objects.filter(user=reader).count() == 1
