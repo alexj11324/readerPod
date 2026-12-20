@@ -23,19 +23,27 @@ import {
   resolveRssHubTransport,
   type RssHubRadarRulesMap,
 } from "./author-rsshub";
+import { readBoundedBytes } from "./bounded-body";
 import {
+  APPLE_LOOKUP_BATCH_SIZE,
   DIRECTORY_DOMAIN_INDEX_R2_KEY,
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
+  DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
   DIRECTORY_PROBE_STATE_R2_KEY,
   DIRECTORY_REALTIME_REFRESH_MS,
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
+  DIRECTORY_SYNC_LOCK_R2_KEY,
+  DIRECTORY_SYNC_LOCK_TTL_MS,
+  DISCOVER_AUTHORITY_TIMEOUT_MS,
+  FAST_BOOTSTRAP_BUDGET_MS,
   FEED_DIRECTORY_CONTRACT_VERSION,
   LANGUAGE_TO_APPLE_STOREFRONT,
   PREFERRED_DIRECTORY_CATEGORIES,
   RSSHUB_SYNC_TIMEOUT_MS,
   STARTER_PACK_ACCENT_TOKENS,
+  acquireDirectorySyncLock,
   assembleDynamicStarterPacks,
   buildRankedDirectoryItems,
   canonicalFeedKey,
@@ -45,7 +53,9 @@ import {
   filterDirectoryItems,
   getFeedDirectoryConfig,
   interleaveDirectoryItemsByLanguage,
+  isStagingDirectoryEnv,
   lookupDomainInIndex,
+  mapWithConcurrency,
   matchesSearchQuery,
   normalizeCategorySlug,
   normalizeDomain,
@@ -53,6 +63,7 @@ import {
   parseLanguageFilter,
   readLiveDirectorySnapshot,
   readLiveDomainIndex,
+  releaseDirectorySyncLock,
   syncLiveFeedDirectory,
   type DirectorySyncEnv,
   type FeedDirectoryConfig,
@@ -85,13 +96,19 @@ import {
 } from "./rsshub-route";
 
 export {
+  APPLE_LOOKUP_BATCH_SIZE,
   DIRECTORY_DOMAIN_INDEX_R2_KEY,
   DIRECTORY_LIVE_SCHEMA_VERSION,
   DIRECTORY_LIVE_SNAPSHOT_R2_KEY,
+  DIRECTORY_MAX_OUTBOUND_CONCURRENCY,
   DIRECTORY_PROBE_STATE_R2_KEY,
   DIRECTORY_REALTIME_REFRESH_MS,
   DIRECTORY_REGISTRY_CACHE_R2_KEY,
   DIRECTORY_REGISTRY_REFRESH_MS,
+  DIRECTORY_SYNC_LOCK_R2_KEY,
+  DIRECTORY_SYNC_LOCK_TTL_MS,
+  DISCOVER_AUTHORITY_TIMEOUT_MS,
+  FAST_BOOTSTRAP_BUDGET_MS,
   FEED_DIRECTORY_CONTRACT_VERSION,
   LANGUAGE_TO_APPLE_STOREFRONT,
   PREFERRED_DIRECTORY_CATEGORIES,
@@ -102,6 +119,7 @@ export {
   filterDirectoryItems,
   getFeedDirectoryConfig,
   interleaveDirectoryItemsByLanguage,
+  mapWithConcurrency,
   normalizeCategorySlug,
   normalizeLanguageCode,
   type FeedDirectoryConfig,
@@ -123,16 +141,20 @@ export {
   type StarterPackRecipeConfig,
 };
 
+export const DIRECTORY_ISOLATE_CACHE_TTL_MS = 90_000;
+
 export type FeedDirectoryEnv = DirectorySyncEnv;
 
 export interface HandleFeedDirectoryGetOptions {
   fetchImpl?: FetchLike;
   ctx?: Pick<ExecutionContext, "waitUntil">;
   now?: Date;
+  bootstrapBudgetMs?: number;
 }
 
 export interface HandleFeedResolvePostOptions {
   fetchImpl?: FetchLike;
+  now?: Date;
 }
 
 export interface HandleFeedDirectoryRefreshOptions {
@@ -148,7 +170,127 @@ export interface HydrateStarterPacksOptions {
 const DEFAULT_DIRECTORY_LIMIT = 60;
 const MAX_DIRECTORY_LIMIT = 200;
 const RESOLVE_FETCH_TIMEOUT_MS = 8_000;
-const RESOLVE_MAX_HTML_BYTES = 512 * 1024;
+const RESOLVE_MAX_HTML_BYTES = 1024 * 1024;
+
+interface IsolateDirectoryCacheState {
+  snapshot?: { value: LiveDirectorySnapshot; cachedAtMs: number };
+  domainIndex?: { value: Map<string, string>; cachedAtMs: number };
+  inFlightSwr: Promise<void> | null;
+}
+
+const isolateCacheByBucket = new WeakMap<R2Bucket, Map<string, IsolateDirectoryCacheState>>();
+const bucketCacheIds = new WeakMap<R2Bucket, number>();
+let nextBucketCacheId = 1;
+const inFlightBootstrapPromises = new Map<string, Promise<LiveDirectorySnapshot>>();
+
+function resolveEnvironmentCacheName(env: FeedDirectoryEnv | undefined): string {
+  return (env?.READERPOD_ENVIRONMENT || "production").trim().toLowerCase() || "production";
+}
+
+function resolveCacheIdentityBucket(env: FeedDirectoryEnv | undefined): R2Bucket | null {
+  if (!env) return null;
+  // In Staging, `CONTENT_BUCKET` is wrapped in a per-request overlay object while
+  // `PROD_PUBLIC_CONTENT_BUCKET` is the stable R2 binding identity across requests.
+  if (isStagingDirectoryEnv(env) && env.PROD_PUBLIC_CONTENT_BUCKET) {
+    return env.PROD_PUBLIC_CONTENT_BUCKET;
+  }
+  return env.CONTENT_BUCKET ?? null;
+}
+
+function getIsolateCacheState(env: FeedDirectoryEnv | undefined): IsolateDirectoryCacheState | null {
+  const bucket = resolveCacheIdentityBucket(env);
+  if (!bucket) return null;
+  const envName = resolveEnvironmentCacheName(env);
+  let byEnv = isolateCacheByBucket.get(bucket);
+  if (!byEnv) {
+    byEnv = new Map<string, IsolateDirectoryCacheState>();
+    isolateCacheByBucket.set(bucket, byEnv);
+  }
+  let state = byEnv.get(envName);
+  if (!state) {
+    state = { inFlightSwr: null };
+    byEnv.set(envName, state);
+  }
+  return state;
+}
+
+function getSingleFlightBucketKey(env: FeedDirectoryEnv | undefined): string {
+  const envName = resolveEnvironmentCacheName(env);
+  const bucket = resolveCacheIdentityBucket(env);
+  if (!bucket) return `${envName}:no-bucket`;
+  let id = bucketCacheIds.get(bucket);
+  if (!id) {
+    id = nextBucketCacheId;
+    nextBucketCacheId += 1;
+    bucketCacheIds.set(bucket, id);
+  }
+  return `${envName}:bucket-${id}`;
+}
+
+export function clearFeedDirectoryMemoryCache(env?: FeedDirectoryEnv): void {
+  if (!env) return;
+  const bucket = resolveCacheIdentityBucket(env);
+  if (!bucket) return;
+  const byEnv = isolateCacheByBucket.get(bucket);
+  if (byEnv) {
+    byEnv.delete(resolveEnvironmentCacheName(env));
+  }
+}
+
+function isCacheFresh(cachedAtMs: number, nowMs: number): boolean {
+  return nowMs >= cachedAtMs && nowMs - cachedAtMs < DIRECTORY_ISOLATE_CACHE_TTL_MS;
+}
+
+function writeSnapshotToIsolateCache(
+  env: FeedDirectoryEnv | undefined,
+  snapshot: LiveDirectorySnapshot,
+  nowMs: number
+): void {
+  const state = getIsolateCacheState(env);
+  if (!state) return;
+  state.snapshot = { value: snapshot, cachedAtMs: nowMs };
+}
+
+function writeDomainIndexToIsolateCache(
+  env: FeedDirectoryEnv | undefined,
+  domainIndex: Map<string, string>,
+  nowMs: number
+): void {
+  if (domainIndex.size === 0) return;
+  const state = getIsolateCacheState(env);
+  if (!state) return;
+  state.domainIndex = { value: domainIndex, cachedAtMs: nowMs };
+}
+
+async function readCachedLiveDirectorySnapshot(
+  env: FeedDirectoryEnv | undefined,
+  nowMs: number
+): Promise<LiveDirectorySnapshot | null> {
+  const state = getIsolateCacheState(env);
+  if (state?.snapshot && isCacheFresh(state.snapshot.cachedAtMs, nowMs)) {
+    return state.snapshot.value;
+  }
+  const fresh = await readLiveDirectorySnapshot(env);
+  if (fresh && state) {
+    state.snapshot = { value: fresh, cachedAtMs: nowMs };
+  }
+  return fresh;
+}
+
+async function readCachedLiveDomainIndex(
+  env: FeedDirectoryEnv | undefined,
+  nowMs: number
+): Promise<Map<string, string>> {
+  const state = getIsolateCacheState(env);
+  if (state?.domainIndex && isCacheFresh(state.domainIndex.cachedAtMs, nowMs)) {
+    return state.domainIndex.value;
+  }
+  const fresh = await readLiveDomainIndex(env);
+  if (fresh.size > 0 && state) {
+    state.domainIndex = { value: fresh, cachedAtMs: nowMs };
+  }
+  return fresh;
+}
 
 export function isRssHubEnabled(env?: FeedDirectoryEnv): boolean {
   return resolveRssHubTransport(env).kind !== "none";
@@ -252,10 +394,8 @@ export async function fetchAppleTopPodcasts(
   }
   if (uniqueStorefronts.length === 0) return [];
 
-  const settled = await Promise.allSettled(
-    uniqueStorefronts.map((sf) =>
-      fetchApplePodcastsChartsForStorefront(sf, { fetchImpl, includeGenres: true })
-    )
+  const settled = await mapWithConcurrency(uniqueStorefronts, 2, (sf) =>
+    fetchApplePodcastsChartsForStorefront(sf, { fetchImpl, includeGenres: true })
   );
   const candidates = settled.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
   const { items } = buildRankedDirectoryItems(candidates, {
@@ -367,13 +507,76 @@ function collectLiveWritersPool(snapshot: LiveDirectorySnapshot): FeedDirectoryI
   return merged;
 }
 
+function scheduleBackgroundSwrRefresh(
+  env: FeedDirectoryEnv,
+  snapshot: LiveDirectorySnapshot,
+  options: {
+    ctx: Pick<ExecutionContext, "waitUntil">;
+    fetchImpl: FetchLike;
+    now: Date;
+    useExplicitNow: boolean;
+  }
+): void {
+  const bucket = env.CONTENT_BUCKET;
+  if (!bucket || isStagingDirectoryEnv(env)) return;
+  const cacheState = getIsolateCacheState(env);
+  if (cacheState?.inFlightSwr) return;
+
+  const nowMs = options.now.getTime();
+  const registrySyncedAtMs =
+    Date.parse(snapshot.registry_synced_at || snapshot.generated_at) || 0;
+  const refreshMode: "full" | "realtime" =
+    nowMs - registrySyncedAtMs >= DIRECTORY_REGISTRY_REFRESH_MS ? "full" : "realtime";
+
+  const swrTask = (async (): Promise<void> => {
+    const lock = await acquireDirectorySyncLock(bucket, nowMs, refreshMode);
+    if (!lock.acquired) return;
+    try {
+      const result = await syncLiveFeedDirectory(env, {
+        mode: refreshMode,
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+      });
+      if (result.snapshot.items.length > 0) {
+        const refreshedMs = options.useExplicitNow ? options.now.getTime() : Date.now();
+        writeSnapshotToIsolateCache(env, result.snapshot, refreshedMs);
+        writeDomainIndexToIsolateCache(
+          env,
+          new Map(Object.entries(result.domainIndex.domains)),
+          refreshedMs
+        );
+      }
+    } catch (err) {
+      console.warn(
+        JSON.stringify({
+          event: "directory_swr_refresh_failed",
+          mode: refreshMode,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      );
+    } finally {
+      await releaseDirectorySyncLock(bucket, lock.holderId);
+      if (cacheState) {
+        cacheState.inFlightSwr = null;
+      }
+    }
+  })();
+
+  if (cacheState) {
+    cacheState.inFlightSwr = swrTask;
+  }
+  options.ctx.waitUntil(swrTask);
+}
+
 /**
  * `GET /v1/feeds/directory?langs=...&category=...&q=...&limit=...`
  *
- * Reads live R2 snapshot (`feeds/directory-live/v2.json`). On cold start (missing R2 key),
- * dynamically builds a live bootstrap snapshot from authoritative endpoints and persists it
- * via `ctx.waitUntil` — NEVER falling back to static hardcoded publication lists.
- * Enforces strict content-language isolation across `items`, `writers`, and `starter_packs`.
+ * Serves parsed live R2 snapshots (`feeds/directory-live/v2.json`) through a 90s L1 isolate
+ * memory cache for <10ms hot reads. When a snapshot is stale (`age >= 6h`), returns it
+ * immediately and triggers a single-flight, R2-lease-guarded (`sync-lock.json`, 5m TTL)
+ * background refresh via `ctx.waitUntil`. On cold deploy (missing R2 key), runs an ultra-fast
+ * single-flight `fast_bootstrap` (<2.2s hard budget, zero GitHub registries / zero Django
+ * wakeups) and defers serialization + R2 persistence inside `ctx.waitUntil`.
  */
 export async function handleFeedDirectoryGet(
   request: Request,
@@ -393,16 +596,54 @@ export async function handleFeedDirectoryGet(
   const config = getFeedDirectoryConfig();
   const rsshubEnabled = isRssHubEnabled(env);
   const effectiveFetch = options?.fetchImpl ?? fetch;
+  const now = options?.now ?? new Date();
+  const nowMs = now.getTime();
 
-  let snapshot = await readLiveDirectorySnapshot(env);
-  if (!snapshot) {
-    const bootstrap = await syncLiveFeedDirectory(env, {
-      mode: "fast_bootstrap",
-      fetchImpl: effectiveFetch,
-      ctx: options?.ctx,
-      now: options?.now,
-    });
-    snapshot = bootstrap.snapshot;
+  let snapshot = await readCachedLiveDirectorySnapshot(env, nowMs);
+  if (snapshot) {
+    const syncedAtMs = Date.parse(snapshot.realtime_synced_at || snapshot.generated_at) || 0;
+    const isStale = nowMs - syncedAtMs >= DIRECTORY_REALTIME_REFRESH_MS;
+    if (
+      isStale &&
+      env?.CONTENT_BUCKET &&
+      !isStagingDirectoryEnv(env) &&
+      options?.ctx &&
+      typeof options.ctx.waitUntil === "function"
+    ) {
+      scheduleBackgroundSwrRefresh(env, snapshot, {
+        ctx: options.ctx,
+        fetchImpl: effectiveFetch,
+        now,
+        useExplicitNow: Boolean(options.now),
+      });
+    }
+  } else {
+    const langKey = langs ? [...langs].sort().join(",") : "all";
+    const flightKey = `${getSingleFlightBucketKey(env)}|${langKey}`;
+    let bootstrapPromise = inFlightBootstrapPromises.get(flightKey);
+    if (!bootstrapPromise) {
+      bootstrapPromise = (async (): Promise<LiveDirectorySnapshot> => {
+        const bootstrap = await syncLiveFeedDirectory(env, {
+          mode: "fast_bootstrap",
+          langs,
+          bootstrapBudgetMs: options?.bootstrapBudgetMs,
+          fetchImpl: effectiveFetch,
+          ctx: options?.ctx,
+          now,
+        });
+        if (bootstrap.snapshot.items.length > 0 && !isStagingDirectoryEnv(env)) {
+          writeSnapshotToIsolateCache(env, bootstrap.snapshot, nowMs);
+        }
+        return bootstrap.snapshot;
+      })();
+      inFlightBootstrapPromises.set(flightKey, bootstrapPromise);
+      bootstrapPromise.finally(() => {
+        if (inFlightBootstrapPromises.get(flightKey) === bootstrapPromise) {
+          inFlightBootstrapPromises.delete(flightKey);
+        }
+      });
+    }
+    snapshot = await bootstrapPromise;
   }
 
   const allSnapshotItems = snapshot.items ?? [];
@@ -500,6 +741,16 @@ export async function handleFeedDirectoryRefreshPost(
     fetchImpl: options?.fetchImpl,
     now: options?.now,
   });
+
+  if (result.snapshot.items.length > 0 && !(mode === "fast_bootstrap" && isStagingDirectoryEnv(env))) {
+    const refreshedMs = (options?.now ?? new Date()).getTime();
+    writeSnapshotToIsolateCache(env, result.snapshot, refreshedMs);
+    writeDomainIndexToIsolateCache(
+      env,
+      new Map(Object.entries(result.domainIndex.domains)),
+      refreshedMs
+    );
+  }
 
   return Response.json(
     {
@@ -675,9 +926,10 @@ export async function handleFeedResolvePost(
     candidates.push(candidate);
   };
 
+  const nowMs = (options?.now ?? new Date()).getTime();
   const [liveSnapshot, domainIndex] = await Promise.all([
-    readLiveDirectorySnapshot(env),
-    readLiveDomainIndex(env),
+    readCachedLiveDirectorySnapshot(env, nowMs),
+    readCachedLiveDomainIndex(env, nowMs),
   ]);
 
   const liveSearchPool: FeedDirectoryItemDTO[] = [];
@@ -840,6 +1092,7 @@ export async function handleFeedResolvePost(
     }
 
     // 2e. Direct HTTP probe (direct feed parse OR HTML `<link rel="alternate">` discovery)
+    const probeStartedAtMs = Date.now();
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), RESOLVE_FETCH_TIMEOUT_MS);
     try {
@@ -856,7 +1109,9 @@ export async function handleFeedResolvePost(
       const finalUrl = resp.url || normalizedUrl;
       if (resp.ok && isSafePublicHttpUrl(finalUrl)) {
         const contentType = resp.headers.get("Content-Type") || "";
-        const rawText = (await resp.text()).slice(0, RESOLVE_MAX_HTML_BYTES);
+        const remainingBodyMs = Math.max(100, RESOLVE_FETCH_TIMEOUT_MS - (Date.now() - probeStartedAtMs));
+        const bodyBytes = await readBoundedBytes(resp, RESOLVE_MAX_HTML_BYTES, remainingBodyMs);
+        const rawText = new TextDecoder("utf-8", { fatal: false }).decode(bodyBytes);
         const directFeed = parseCanonicalFeed(rawText, finalUrl, { contentType, maxEntries: 3 });
         if (directFeed && (directFeed.entries.length > 0 || directFeed.title)) {
           const siteUrl = directFeed.site_url || new URL(finalUrl).origin;
