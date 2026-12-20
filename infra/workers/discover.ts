@@ -389,6 +389,11 @@ export interface UserSignalRecord {
   recorded_at: string;
 }
 
+export interface SeenImpressionEntry {
+  count: number;
+  last_seen_at: string;
+}
+
 export interface UserSignalProfile {
   user_id: string;
   updated_at: string;
@@ -401,6 +406,8 @@ export interface UserSignalProfile {
   recent_signals: Array<UserSignalRecord & {
     applied_penalty?: { topics: Array<[string, number]>; source: number };
   }>;
+  seen_impressions?: Record<string, SeenImpressionEntry>;
+  opened_urls?: Record<string, string>;
 }
 
 const CATALOG_R2_KEY = DISCOVER_CATALOG_R2_KEY;
@@ -5600,6 +5607,243 @@ async function loadUserSignalProfile(
   }
 }
 
+const OPENED_URLS_MAX_ENTRIES = 300;
+const OPENED_URLS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SEEN_IMPRESSIONS_MAX_ENTRIES = 400;
+const SEEN_IMPRESSIONS_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+
+const SAVED_FATIGUE_PENALTY = 0.55;
+const OPENED_FATIGUE_MAX_PENALTY = 0.45;
+const OPENED_FATIGUE_WINDOW_DAYS = 14;
+const SEEN_FATIGUE_WINDOW_DAYS = 7;
+const EXPOSURE_FATIGUE_MAX_PENALTY = 0.72;
+
+export interface ExposureFatigueLookup {
+  savedUrls: Set<string>;
+  openedUrls: Map<string, number>;
+  seenImpressions: Map<string, { count: number; lastSeenMs: number }>;
+}
+
+function pruneOpenedUrls(
+  raw: Record<string, string> | undefined,
+  nowMs: number
+): Record<string, string> {
+  if (!raw) return {};
+  const deduped = new Map<string, { iso: string; ts: number }>();
+  for (const [rawKey, iso] of Object.entries(raw)) {
+    const key = canonicalizeUrl(rawKey);
+    if (!key || typeof iso !== "string") continue;
+    const ts = Date.parse(iso);
+    if (!Number.isFinite(ts)) continue;
+    if (nowMs - ts > OPENED_URLS_TTL_MS) continue;
+    const prev = deduped.get(key);
+    if (!prev || ts > prev.ts) {
+      deduped.set(key, { iso, ts });
+    }
+  }
+  const sorted = Array.from(deduped.entries())
+    .sort((a, b) => b[1].ts - a[1].ts || a[0].localeCompare(b[0]))
+    .slice(0, OPENED_URLS_MAX_ENTRIES);
+  const out: Record<string, string> = {};
+  for (const [key, entry] of sorted) {
+    out[key] = entry.iso;
+  }
+  return out;
+}
+
+export function recordServedImpressionsToProfile(
+  existing: UserSignalProfile | null,
+  userId: string,
+  servedUrls: Iterable<string>,
+  nowIso: string = new Date().toISOString()
+): UserSignalProfile {
+  const parsedNow = Date.parse(nowIso);
+  const safeNowMs = Number.isFinite(parsedNow) ? parsedNow : Date.now();
+  const safeNowIso = new Date(safeNowMs).toISOString();
+
+  const profile: UserSignalProfile = existing
+    ? {
+        ...existing,
+        saved_urls: [...(existing.saved_urls || [])],
+        dismissed_urls: [...(existing.dismissed_urls || [])],
+        topic_weights: { ...(existing.topic_weights || {}) },
+        source_weights: { ...(existing.source_weights || {}) },
+        recent_signals: [...(existing.recent_signals || [])],
+        ...(existing.opened_urls ? { opened_urls: { ...existing.opened_urls } } : {}),
+      }
+    : {
+        user_id: userId,
+        updated_at: safeNowIso,
+        saved_urls: [],
+        dismissed_urls: [],
+        topic_weights: {},
+        source_weights: {},
+        recent_signals: [],
+      };
+
+  const merged = new Map<string, { count: number; last_seen_at: string; ts: number }>();
+  if (existing?.seen_impressions) {
+    for (const [rawKey, entry] of Object.entries(existing.seen_impressions)) {
+      const key = canonicalizeUrl(rawKey);
+      if (!key || !entry || typeof entry !== "object") continue;
+      const ts = typeof entry.last_seen_at === "string" ? Date.parse(entry.last_seen_at) : Number.NaN;
+      const count =
+        typeof entry.count === "number" && Number.isFinite(entry.count) && entry.count > 0
+          ? Math.floor(entry.count)
+          : 0;
+      if (!Number.isFinite(ts) || count <= 0) continue;
+      if (safeNowMs - ts > SEEN_IMPRESSIONS_TTL_MS) continue;
+      const prev = merged.get(key);
+      if (!prev) {
+        merged.set(key, { count, last_seen_at: entry.last_seen_at, ts });
+      } else {
+        merged.set(key, {
+          count: Math.min(999, prev.count + count),
+          last_seen_at: ts >= prev.ts ? entry.last_seen_at : prev.last_seen_at,
+          ts: Math.max(prev.ts, ts),
+        });
+      }
+    }
+  }
+
+  const uniqueServed = new Set<string>();
+  for (const rawUrl of servedUrls) {
+    const key = canonicalizeUrl(rawUrl);
+    if (key) uniqueServed.add(key);
+  }
+
+  for (const key of uniqueServed) {
+    const prev = merged.get(key);
+    if (prev) {
+      merged.set(key, {
+        count: Math.min(999, prev.count + 1),
+        last_seen_at: safeNowMs >= prev.ts ? safeNowIso : prev.last_seen_at,
+        ts: Math.max(prev.ts, safeNowMs),
+      });
+    } else {
+      merged.set(key, {
+        count: 1,
+        last_seen_at: safeNowIso,
+        ts: safeNowMs,
+      });
+    }
+  }
+
+  const sorted = Array.from(merged.entries())
+    .sort((a, b) => b[1].ts - a[1].ts || b[1].count - a[1].count || a[0].localeCompare(b[0]))
+    .slice(0, SEEN_IMPRESSIONS_MAX_ENTRIES);
+
+  const seenImpressions: Record<string, SeenImpressionEntry> = {};
+  for (const [key, entry] of sorted) {
+    seenImpressions[key] = { count: entry.count, last_seen_at: entry.last_seen_at };
+  }
+
+  profile.seen_impressions = seenImpressions;
+  profile.updated_at = safeNowIso;
+  return profile;
+}
+
+function hasExposureFatigueSignals(profile: UserSignalProfile | null): boolean {
+  if (!profile) return false;
+  if (profile.saved_urls && profile.saved_urls.length > 0) return true;
+  if (profile.opened_urls && Object.keys(profile.opened_urls).length > 0) return true;
+  if (profile.seen_impressions && Object.keys(profile.seen_impressions).length > 0) return true;
+  return false;
+}
+
+export function buildExposureFatigueLookup(
+  profile: UserSignalProfile,
+  nowMs: number
+): ExposureFatigueLookup | null {
+  const savedUrls = new Set<string>();
+  for (const rawUrl of profile.saved_urls || []) {
+    const key = canonicalizeUrl(rawUrl);
+    if (key) savedUrls.add(key);
+  }
+
+  const openedUrls = new Map<string, number>();
+  if (profile.opened_urls) {
+    const openedMaxAgeMs = OPENED_FATIGUE_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    for (const [rawKey, iso] of Object.entries(profile.opened_urls)) {
+      const key = canonicalizeUrl(rawKey);
+      if (!key || typeof iso !== "string") continue;
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) continue;
+      if (nowMs - ts >= openedMaxAgeMs) continue;
+      const prev = openedUrls.get(key);
+      if (prev === undefined || ts > prev) openedUrls.set(key, ts);
+    }
+  }
+
+  const seenImpressions = new Map<string, { count: number; lastSeenMs: number }>();
+  if (profile.seen_impressions) {
+    const seenMaxAgeMs = SEEN_FATIGUE_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+    for (const [rawKey, entry] of Object.entries(profile.seen_impressions)) {
+      const key = canonicalizeUrl(rawKey);
+      if (!key || !entry || typeof entry !== "object") continue;
+      const count =
+        typeof entry.count === "number" && Number.isFinite(entry.count) && entry.count > 0
+          ? Math.floor(entry.count)
+          : 0;
+      const ts = typeof entry.last_seen_at === "string" ? Date.parse(entry.last_seen_at) : Number.NaN;
+      if (count <= 0 || !Number.isFinite(ts)) continue;
+      if (nowMs - ts >= seenMaxAgeMs) continue;
+      const prev = seenImpressions.get(key);
+      if (!prev) {
+        seenImpressions.set(key, { count, lastSeenMs: ts });
+      } else {
+        seenImpressions.set(key, {
+          count: prev.count + count,
+          lastSeenMs: Math.max(prev.lastSeenMs, ts),
+        });
+      }
+    }
+  }
+
+  if (savedUrls.size === 0 && openedUrls.size === 0 && seenImpressions.size === 0) {
+    return null;
+  }
+  return { savedUrls, openedUrls, seenImpressions };
+}
+
+export function computeExposureFatiguePenalty(
+  canonicalUrl: string,
+  nowMs: number,
+  lookup: ExposureFatigueLookup
+): number {
+  const key = canonicalizeUrl(canonicalUrl);
+  if (!key) return 0;
+
+  const savedPenalty = lookup.savedUrls.has(key) ? SAVED_FATIGUE_PENALTY : 0;
+
+  let openedPenalty = 0;
+  const openedMs = lookup.openedUrls.get(key);
+  if (openedMs !== undefined) {
+    const ageDays = Math.max(0, (nowMs - openedMs) / (1000 * 60 * 60 * 24));
+    if (ageDays < OPENED_FATIGUE_WINDOW_DAYS) {
+      openedPenalty = OPENED_FATIGUE_MAX_PENALTY * (1 - ageDays / OPENED_FATIGUE_WINDOW_DAYS);
+    }
+  }
+
+  let seenPenalty = 0;
+  const seen = lookup.seenImpressions.get(key);
+  if (seen && seen.count > 0) {
+    const ageDays = Math.max(0, (nowMs - seen.lastSeenMs) / (1000 * 60 * 60 * 24));
+    if (ageDays < SEEN_FATIGUE_WINDOW_DAYS) {
+      const base = seen.count === 1 ? 0.26 : seen.count === 2 ? 0.44 : 0.58;
+      const smoothDecay = 0.5 * (1 + Math.cos((Math.PI * ageDays) / SEEN_FATIGUE_WINDOW_DAYS));
+      seenPenalty = base * smoothDecay;
+    }
+  }
+
+  if (savedPenalty === 0 && openedPenalty === 0 && seenPenalty === 0) return 0;
+  const primary = Math.max(savedPenalty, openedPenalty, seenPenalty);
+  let secondary = 0;
+  if (savedPenalty > 0 && (openedPenalty > 0 || seenPenalty > 0)) secondary += 0.1;
+  if (openedPenalty > 0 && seenPenalty > 0) secondary += 0.06;
+  return Math.min(EXPOSURE_FATIGUE_MAX_PENALTY, primary + secondary);
+}
+
 export function applySignalToProfile(
   existing: UserSignalProfile | null,
   userId: string,
@@ -5613,6 +5857,14 @@ export function applySignalToProfile(
         topic_weights: { ...(existing.topic_weights || {}) },
         source_weights: { ...(existing.source_weights || {}) },
         recent_signals: [...(existing.recent_signals || [])],
+        ...(existing.seen_impressions
+          ? {
+              seen_impressions: Object.fromEntries(
+                Object.entries(existing.seen_impressions).map(([k, v]) => [k, { ...v }])
+              ),
+            }
+          : {}),
+        ...(existing.opened_urls ? { opened_urls: { ...existing.opened_urls } } : {}),
       }
     : {
         user_id: userId,
@@ -5684,6 +5936,19 @@ export function applySignalToProfile(
   if (record.signal === "save" && !profile.saved_urls.includes(record.item_url)) {
     profile.saved_urls = [record.item_url, ...profile.saved_urls].slice(0, 200);
   }
+  if (record.signal === "open") {
+    const openedKey = canonicalizeUrl(record.item_url);
+    if (openedKey) {
+      const openNowMs = Date.parse(record.recorded_at);
+      const safeOpenNowMs = Number.isFinite(openNowMs) ? openNowMs : Date.now();
+      const safeOpenIso = Number.isFinite(openNowMs) ? record.recorded_at : new Date(safeOpenNowMs).toISOString();
+      const nextOpened = profile.opened_urls ? { ...profile.opened_urls } : {};
+      const prevIso = nextOpened[openedKey];
+      const prevTs = typeof prevIso === "string" ? Date.parse(prevIso) : Number.NaN;
+      nextOpened[openedKey] = Number.isFinite(prevTs) && prevTs > safeOpenNowMs ? prevIso : safeOpenIso;
+      profile.opened_urls = pruneOpenedUrls(nextOpened, safeOpenNowMs);
+    }
+  }
   profile.updated_at = record.recorded_at;
   profile.recent_signals = [event, ...profile.recent_signals].slice(0, 100);
   return profile;
@@ -5711,7 +5976,7 @@ export function applyPublisherDiversityCap<T extends { source_domain: string }>(
 const JEV_TIMELINESS_HALF_LIFE_DAYS: Record<string, number> = {
   breaking_news: 2,
   timely_discussion: 21,
-  evergreen_deep: 1095,
+  evergreen_deep: 45,
 };
 
 function scoreArticleHybrid(
@@ -5719,7 +5984,8 @@ function scoreArticleHybrid(
   nowMs: number,
   preferredTopics: Set<string>,
   profile: UserSignalProfile | null,
-  halfLifeDays: number = 10
+  halfLifeDays: number = 10,
+  fatigueLookup?: ExposureFatigueLookup | null
 ): number {
   const pubMs = Date.parse(item.published_at || item.discovered_at || "") || nowMs;
   const ageDays = Math.max(0, (nowMs - pubMs) / (1000 * 60 * 60 * 24));
@@ -5729,7 +5995,7 @@ function scoreArticleHybrid(
   const effectiveHalfLifeDays = item.jev_timeliness_type
     ? timelinessHalfLifeDays
     : halfLifeDays;
-  const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" ? 0.65 : 0;
+  const evergreenFloor = item.jev_timeliness_type === "evergreen_deep" ? 0.35 : 0;
   const rawFreshness = Math.max(
     evergreenFloor,
     Math.exp((-Math.log(2) * ageDays) / effectiveHalfLifeDays)
@@ -5772,7 +6038,10 @@ function scoreArticleHybrid(
   const rawScore =
     (effectiveQuality * 0.45 + freshness * 0.35 + topicBoost * 0.25 + sourceAffinity + mediaBonus) *
     downrankFactor;
-  return Number(Math.max(0.01, rawScore).toFixed(4));
+  const fatiguePenalty = fatigueLookup
+    ? computeExposureFatiguePenalty(item.canonical_url, nowMs, fatigueLookup)
+    : 0;
+  return Number(Math.max(0.01, rawScore - fatiguePenalty).toFixed(4));
 }
 
 function isEnrichableDiscoverAuthor(authorName: string | null | undefined, domain: string): boolean {
@@ -6169,6 +6438,7 @@ export function buildSectionItems(
     profile: UserSignalProfile | null;
     excludeUrls?: Set<string>;
     preFiltered?: boolean;
+    applyExposureFatigue?: boolean;
   }
 ): Array<{ item: DiscoverCatalogArticle; score: number; reasonType: string; reasonLabel: string }> {
   // Missing covers do not disqualify text cards. A missing review does.
@@ -6182,6 +6452,10 @@ export function buildSectionItems(
   const personalized = section === "for_you";
   const affinity = personalized ? options.preferredTopics : new Set<string>();
   const profile = personalized ? options.profile : null;
+  const fatigueLookup =
+    options.applyExposureFatigue && options.profile
+      ? buildExposureFatigueLookup(options.profile, options.nowMs)
+      : null;
 
   let filtered: DiscoverCatalogArticle[] = eligible;
   let halfLifeDays = 10;
@@ -6224,7 +6498,7 @@ export function buildSectionItems(
 
   return filtered
     .map((item) => {
-      let score = scoreArticleHybrid(item, options.nowMs, affinity, profile, halfLifeDays);
+      let score = scoreArticleHybrid(item, options.nowMs, affinity, profile, halfLifeDays, fatigueLookup);
       if (hasQualifiedDiscoverCover(item)) {
         score += 0.08;
       }
@@ -6780,19 +7054,27 @@ export async function handleDiscoverFeed(
   // Stabilize scoring only. Every request still rechecks live publication,
   // current rights, withdrawals, expiration, visibility and read state.
   const rankTime = scanToken && Number.isFinite(editionTime) ? Math.min(editionTime, nowMs) : nowMs;
-  const rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
+  const previousImpression = request.headers.get(HOME_IMPRESSION);
+  const candidateExposureFatigue = Boolean(
+    userId &&
+    scanToken === null &&
+    previousImpression === null &&
+    hasExposureFatigueSignals(profile)
+  );
+  let rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
     nowMs: rankTime,
     preferredTopics,
     profile,
     preFiltered: true,
+    applyExposureFatigue: candidateExposureFatigue,
   });
-  const rankedHome = scanToken !== null && recommendationKeys
+  let rankedHome = scanToken !== null && recommendationKeys
     ? discoverWindows(rawRankedHome, 20, recommendationWindowCap(20, operatingPolicy), operatingPolicy).flat()
     : rawRankedHome;
   if (start && start >= rankedHome.length) return invalidDiscoverCursor();
-  const top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
-  const initialEnd = start + top.length;
-  const initialMore = initialEnd < rankedHome.length;
+  let top = loadProjection ? rankedHome.slice(start, start + MAX_REFRESH_WINDOW) : rankedHome;
+  let initialEnd = start + top.length;
+  let initialMore = initialEnd < rankedHome.length;
   // A hidden server reserve cannot safely change the final denominator
   // when swapped into an independently filtered client view.
   const wantsRefill = !recommendationKeys && url.searchParams.get("top_reserve") === "1";
@@ -6803,29 +7085,29 @@ export async function handleDiscoverFeed(
   if (scan === null) return invalidDiscoverCursor();
   // Legacy deployments with no publication gate and a single cohort may
   // still admit Django's own, independently read-filtered archive recall.
-  const scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
+  let scoped = !!loadProjection && (scanToken !== null || initialMore || env.DISCOVER_PUBLIC_READING === "true");
   let homeItems = scoped ? top.map(row => row.item) : recommendationItems;
 
   const fullInventoryFits = canCheckTogether(readableItems) &&
     (!loadProjection || readableItems.length <= MAX_REFRESH_WINDOW);
-  const authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
-  const checkWholeWindow = canCheckTogether(authorityItems);
+  let authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
+  let checkWholeWindow = canCheckTogether(authorityItems);
 
   // Verify bounded R2 HEAD proofs BEFORE invoking Django projection so proof outages fail closed
   // with zero wasted projection calls and zero full-directory R2 LIST scans.
   let windowProof: Awaited<ReturnType<typeof prepareBoundedReadingFilter>> | undefined;
   const proofDenied = new Set<string>();
-  if (useBoundedHead && checkWholeWindow) {
-    const windowUrls = new Set(authorityItems.map(item => item.canonical_url));
+  const runWindowProof = async (itemsToProve: DiscoverCatalogArticle[]): Promise<boolean> => {
+    const windowUrls = new Set(itemsToProve.map(item => item.canonical_url));
     windowProof = await timeFeedIO(observation, "proof", () => prepareBoundedReadingFilter(env, snapshot, {
       urls: windowUrls,
       maxWindowSize: 200,
       requestCache,
       observation,
     }));
-    if (!windowProof.ready) return selectionUnavailable();
+    if (!windowProof.ready) return false;
     const missingProofUrls = new Set<string>();
-    for (const item of authorityItems) {
+    for (const item of itemsToProve) {
       if (!windowProof.eligible(item)) {
         missingProofUrls.add(item.canonical_url);
         const key = canonicalizeUrl(item.canonical_url);
@@ -6836,14 +7118,60 @@ export async function handleDiscoverFeed(
       readableItems = readableItems.filter(item => !missingProofUrls.has(item.canonical_url));
       homeItems = homeItems.filter(item => !missingProofUrls.has(item.canonical_url));
     }
+    return true;
+  };
+  if (useBoundedHead && checkWholeWindow) {
+    if (!(await runWindowProof(authorityItems))) return selectionUnavailable();
   }
 
-  const shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
+  let shortlist = loadProjection ? top.filter(row => row.item.content_kind !== "podcast_episode")
     .map(row => canonicalizeUrl(row.item.canonical_url)!) : [];
-  const projection = loadProjection ? await timeFeedIO(observation, "projection",
+  let projection = loadProjection ? await timeFeedIO(observation, "projection",
     () => loadFeedPersonalization(loadProjection, shortlist, observation)) : null;
   if (projection instanceof Response) return projection;
-  const backend = projection?.backend;
+  let backend = projection?.backend;
+  const optedOut = backend?.personalization_state === "personalization_disabled";
+
+  if (candidateExposureFatigue && optedOut) {
+    const previousShortlistSet = new Set(shortlist);
+    rawRankedHome = buildSectionItems("top_picks", recommendationItems, {
+      nowMs: rankTime,
+      preferredTopics,
+      profile,
+      preFiltered: true,
+      applyExposureFatigue: false,
+    });
+    rankedHome = rawRankedHome;
+    top = loadProjection ? rankedHome.slice(0, MAX_REFRESH_WINDOW) : rankedHome;
+    initialEnd = top.length;
+    initialMore = initialEnd < rankedHome.length;
+    scoped = !!loadProjection && (initialMore || env.DISCOVER_PUBLIC_READING === "true");
+    homeItems = (scoped ? top.map(row => row.item) : recommendationItems).filter(item => {
+      const key = canonicalizeUrl(item.canonical_url);
+      return !key || !proofDenied.has(key);
+    });
+    authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
+    checkWholeWindow = canCheckTogether(authorityItems);
+    const nextShortlist = loadProjection
+      ? top.filter(row => row.item.content_kind !== "podcast_episode")
+          .map(row => canonicalizeUrl(row.item.canonical_url)!)
+      : [];
+    const needsRevalidation = nextShortlist.some(urlKey => !previousShortlistSet.has(urlKey));
+    if (needsRevalidation) {
+      if (useBoundedHead && checkWholeWindow) {
+        if (!(await runWindowProof(authorityItems))) return selectionUnavailable();
+      }
+      shortlist = nextShortlist;
+      projection = loadProjection
+        ? await timeFeedIO(observation, "projection", () =>
+            loadFeedPersonalization(loadProjection, shortlist, observation)
+          )
+        : null;
+      if (projection instanceof Response) return projection;
+      backend = projection?.backend;
+    }
+  }
+
   const excluded = hiddenKeys(profile, projection?.excluded);
   for (const deniedKey of proofDenied) excluded.add(deniedKey);
 
@@ -6869,11 +7197,9 @@ export async function handleDiscoverFeed(
     for (const item of homeItems) if (!authority(item)) excluded.add(canonicalizeUrl(item.canonical_url)!);
     homeItems = homeItems.filter(authority);
   }
-  const optedOut = backend?.personalization_state === "personalization_disabled";
   const personal = !optedOut && (!loadProjection || !!backend);
   if (scan?.previous !== undefined && scan.previous !== optedOut) return invalidDiscoverCursor();
 
-  const previousImpression = request.headers.get(HOME_IMPRESSION);
   let impression: Awaited<ReturnType<typeof impressionCodec>> | undefined;
   let seenImpressions = new Set<string>();
   if (previousImpression !== null) {
@@ -6919,6 +7245,10 @@ export async function handleDiscoverFeed(
     for (const [key, tag] of keyed) if (seenImpressions.has(tag)) excluded.add(key);
   }
 
+  const applyExposureFatigue = Boolean(
+    userId && personal && !optedOut && scanToken === null && !impression
+  );
+
   const randomEntropy = crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff;
   const refreshSeed = userPullRefresh && !impression ? (nowMs ^ randomEntropy) : null;
   let rankingEngine: RankingEngineName = "sql_rules_hybrid";
@@ -6935,6 +7265,7 @@ export async function handleDiscoverFeed(
       profile,
       excludeUrls: excluded,
       preFiltered: true,
+      applyExposureFatigue,
     });
     const rerankInputPool =
       refreshSeed !== null
@@ -6994,6 +7325,7 @@ export async function handleDiscoverFeed(
             profile,
             excludeUrls: new Set(excludedSet),
             preFiltered: true,
+            applyExposureFatigue,
           });
       // A sparse feed should be short, not repeat the same article across rails.
       const scoredRaw =
@@ -7004,10 +7336,10 @@ export async function handleDiscoverFeed(
         refreshSeed !== null
           ? scoredRaw
               .map((entry, idx) => {
-                // Apply gentle bounded exploration only within the top qualified pool so pull-to-refresh
+                // Apply gentle bounded exploration across the full Home window so pull-to-refresh
                 // surfaces fresh high-quality picks without ever promoting low-quality tail items.
                 const boost =
-                  idx < 32
+                  idx < MAX_REFRESH_WINDOW
                     ? refreshExplorationBoost(entry.item.canonical_url, refreshSeed + slug.length * 31)
                     : 0;
                 return { ...entry, score: Number((entry.score + boost).toFixed(4)) };
@@ -7394,6 +7726,36 @@ export async function handleDiscoverFeed(
       refill.top_pick_refill?.cards.length ?? 0,
       !!receipt && finalMore,
     );
+  }
+  const servedCanonicalUrls = Array.from(served.keys()).filter((key): key is string => Boolean(key));
+  if (
+    applyExposureFatigue &&
+    userId &&
+    servedCanonicalUrls.length > 0 &&
+    env.CONTENT_BUCKET &&
+    typeof env.CONTENT_BUCKET.put === "function"
+  ) {
+    const capturedUserId = userId;
+    const capturedServedUrls = servedCanonicalUrls;
+    const capturedNowIso = new Date(nowMs).toISOString();
+    deferredEnrichTasks.push(async () => {
+      try {
+        const key = signalProfileKey(capturedUserId);
+        const obj = await env.CONTENT_BUCKET!.get(key);
+        const latest = obj ? ((await obj.json()) as UserSignalProfile) : profile;
+        const updated = recordServedImpressionsToProfile(
+          latest,
+          capturedUserId,
+          capturedServedUrls,
+          capturedNowIso
+        );
+        await env.CONTENT_BUCKET!.put(key, JSON.stringify(updated), {
+          httpMetadata: { contentType: "application/json; charset=utf-8" },
+        });
+      } catch {
+        // Non-blocking best-effort impression persistence: never break or fail the served feed.
+      }
+    });
   }
   if (deferredEnrichTasks.length > 0 && ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(
