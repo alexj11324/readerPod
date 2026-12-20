@@ -1010,11 +1010,18 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
     assert lookup(payload={**base, "url": "https://readable.example.org/other"}).status_code == 404
     assert CanonicalArticle.objects.filter(pk=article.pk).values().get() == content_before
-    # Stale stored Markdown edition must not be replayed as a current readable copy.
-    CanonicalArticle.objects.filter(pk=article.pk).update(content_version=2)
-    assert lookup().status_code == 404
-    CanonicalArticle.objects.filter(pk=article.pk).update(content_version=1)
-    assert lookup().status_code == 200
+    # A hit must not survive a version change or leak across readers. Alternate
+    # misses and hits to catch both sticky positive and sticky negative caches.
+    for version in [2, 1, 7, 255, 1, 4096, 1]:
+        CanonicalArticle.objects.filter(pk=article.pk).update(content_version=version)
+        for token in ["tok-bob", "tok-alice", "tok-bob"]:
+            candidate = lookup(token)
+            if token == "tok-alice" and version == 1:
+                assert candidate.status_code == 200
+                assert candidate.json()["library_item"] == seed.json()["library_item"]
+            else:
+                assert candidate.status_code == 404
+        assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
     content_store.clear_memory()
     CanonicalArticle.objects.filter(pk=article.pk).update(
         content_json=None,
