@@ -1,12 +1,12 @@
 {
-  "contract_version": 2,
+  "contract_version": 1,
   "route_builders": [
     {
       "id": "youtube-handle",
       "platform": "YouTube",
       "icon": "play.rectangle.fill",
-      "placeholder": "@handle",
-      "example": "@handle",
+      "placeholder": "@channel",
+      "example": "@creator",
       "hint": "Channel @handle",
       "route_template": "rsshub://youtube/user/{input}",
       "site_domain": "youtube.com",
@@ -29,7 +29,7 @@
       "platform": "GitHub Releases",
       "icon": "chevron.left.forwardslash.chevron.right",
       "placeholder": "owner/repo",
-      "example": "owner/repo",
+      "example": "owner/project",
       "hint": "Repository owner/repo",
       "route_template": "https://github.com/{input}/releases.atom",
       "site_domain": "github.com",
@@ -48,11 +48,26 @@
       ]
     },
     {
+      "id": "bilibili-space",
+      "platform": "Bilibili",
+      "icon": "play.tv.fill",
+      "placeholder": "123456",
+      "example": "100001",
+      "hint": "Creator numeric UID",
+      "route_template": "rsshub://bilibili/user/video/{input}",
+      "site_domain": "bilibili.com",
+      "languages": [
+        "zh-Hans",
+        "zh-Hant",
+        "ja"
+      ]
+    },
+    {
       "id": "telegram-channel",
       "platform": "Telegram",
       "icon": "paperplane.fill",
-      "placeholder": "channel",
-      "example": "telegram",
+      "placeholder": "channelname",
+      "example": "publicchannel",
       "hint": "Public channel username",
       "route_template": "rsshub://telegram/channel/{input}",
       "site_domain": "t.me",
@@ -71,35 +86,24 @@
       ]
     },
     {
-      "id": "bilibili-space",
-      "platform": "Bilibili",
-      "icon": "play.tv.fill",
-      "placeholder": "UID",
-      "example": "946974",
-      "hint": "Creator numeric UID",
-      "route_template": "rsshub://bilibili/user/video/{input}",
-      "site_domain": "bilibili.com",
-      "languages": [
-        "zh-Hans",
-        "zh-Hant",
-        "ja"
-      ]
-    },
-    {
       "id": "mastodon-account",
       "platform": "Mastodon",
       "icon": "at",
-      "placeholder": "mastodon.social/@user",
-      "example": "mastodon.social/@Mastodon",
-      "hint": "Instance host and @username",
+      "placeholder": "mastodon.social/@handle",
+      "example": "instance.social/@user",
+      "hint": "Server and @handle",
       "route_template": "https://{input}.rss",
       "site_domain": "mastodon.social",
       "languages": [
         "en",
+        "zh-Hans",
+        "zh-Hant",
+        "ja",
+        "ko",
+        "es",
         "fr",
         "de",
-        "es",
-        "ja"
+        "pt"
       ]
     },
     {
@@ -107,30 +111,16 @@
       "platform": "Bluesky",
       "icon": "cloud.fill",
       "placeholder": "handle.bsky.social",
-      "example": "bsky.app",
-      "hint": "Bluesky handle",
+      "example": "user.bsky.social",
+      "hint": "Bluesky profile handle",
       "route_template": "https://bsky.app/profile/{input}/rss",
       "site_domain": "bsky.app",
       "languages": [
         "en",
+        "zh-Hans",
+        "zh-Hant",
         "ja",
-        "fr",
-        "es",
-        "pt",
-        "ko"
-      ]
-    },
-    {
-      "id": "substack-publication",
-      "platform": "Substack",
-      "icon": "newspaper.fill",
-      "placeholder": "subdomain",
-      "example": "newsletter",
-      "hint": "Publication subdomain",
-      "route_template": "https://{input}.substack.com/feed",
-      "site_domain": "substack.com",
-      "languages": [
-        "en",
+        "ko",
         "es",
         "fr",
         "de",
@@ -141,11 +131,28 @@
       "id": "reddit-subreddit",
       "platform": "Reddit",
       "icon": "bubble.left.and.bubble.right.fill",
-      "placeholder": "subreddit",
-      "example": "programming",
+      "placeholder": "programming",
+      "example": "science",
       "hint": "Subreddit name (without r/)",
       "route_template": "https://www.reddit.com/r/{input}/.rss",
       "site_domain": "reddit.com",
+      "languages": [
+        "en",
+        "es",
+        "fr",
+        "de",
+        "pt"
+      ]
+    },
+    {
+      "id": "substack-publication",
+      "platform": "Substack",
+      "icon": "newspaper.fill",
+      "placeholder": "publication",
+      "example": "newsletter",
+      "hint": "Publication subdomain",
+      "route_template": "https://{input}.substack.com/feed",
+      "site_domain": "substack.com",
       "languages": [
         "en",
         "es",

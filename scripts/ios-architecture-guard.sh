@@ -2028,13 +2028,17 @@ for path in all_prod_swift_files:
 # Forbids reintroducing static publication/writer catalogs (`feed-directory-v1.json`, `DiscoverWritersCatalog`,
 # `bundledFallbackDirectory`, `bundledFallbackStarterPacks`, `FeedDirectoryBundleDTO`, `AuthorDirectory.curatedSeeds`,
 # or static hardcoded publication arrays in `ios/Apps/` or `feed-directory-config.json`).
-for banned_json in sorted(glob.glob(f"{os.path.join(root_dir, 'ios')}/**/feed-directory-v1.json", recursive=True)):
-    emit(
-        "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
-        banned_json,
-        1,
-        "Legacy hardcoded static publication directory `feed-directory-v1.json` is permanently banned (AGENTS.md D9); consume live `/v1/feeds/directory` + Application Support last-refresh disk cache."
-    )
+for banned_pattern in (
+    f"{os.path.join(root_dir, 'ios')}/**/feed-directory-v1.json",
+    f"{os.path.join(root_dir, 'shared')}/**/feed-directory-v1.json",
+):
+    for banned_json in sorted(glob.glob(banned_pattern, recursive=True)):
+        emit(
+            "NO_STATIC_FEED_OR_WRITER_DIRECTORY",
+            banned_json,
+            1,
+            "Legacy hardcoded static publication directory `feed-directory-v1.json` is permanently banned (AGENTS.md D9); consume live `/v1/feeds/directory` + Application Support last-refresh disk cache."
+        )
 
 ios_config_json = os.path.join(app_dir, "Resources", "feed-directory-config.json")
 if os.path.exists(ios_config_json):

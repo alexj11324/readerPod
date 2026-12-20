@@ -420,17 +420,23 @@ public struct StarterPackDetailSheet: View {
                     Text(item.title)
                         .font(DesignTokens.Typography.body.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
 
                     Text(item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled))
                         .font(DesignTokens.Typography.caption)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
 
                     if let provenance = item.provenanceMetadataLine {
                         Text(provenance)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -438,6 +444,8 @@ public struct StarterPackDetailSheet: View {
                         Text(item.subtitle)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -451,13 +459,14 @@ public struct StarterPackDetailSheet: View {
                             Text(errorMessage)
                                 .font(DesignTokens.Typography.caption)
                                 .foregroundStyle(DesignTokens.Colors.warning)
+                                .multilineTextAlignment(.leading)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(.top, 2)
                     }
                 }
-
-                Spacer(minLength: DesignTokens.Spacing.sm)
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 trailingIndicator(for: rowState)
             }

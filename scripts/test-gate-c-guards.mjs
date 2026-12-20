@@ -934,6 +934,13 @@ runCase("gate-c:no-static-feed-or-writer-directory", "Hardcoded feed-directory-v
   });
 
   withFixture((root) => {
+    writeRel(root, "shared/feed-directory-v1.json", '{"contract_version":1,"items":[]}');
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for shared/feed-directory-v1.json");
+    assert.match(res.output, /\[NO_STATIC_FEED_OR_WRITER_DIRECTORY\]/);
+  });
+
+  withFixture((root) => {
     writeRel(
       root,
       "ios/Apps/ReaderPodApp/Services/BadStaticCatalog.swift",
