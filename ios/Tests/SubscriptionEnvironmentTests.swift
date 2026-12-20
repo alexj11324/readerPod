@@ -172,3 +172,32 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertTrue(LiveServicesManager.matchesStoreEnvironment(.xcode, isSandbox: true))
     }
 }
+
+extension SubscriptionEnvironmentTests {
+    func testTierAndRenewalDateDependOnlyOnActiveEntitlementsInTheCurrentStore() {
+        let sandbox = entitlement("probe", .pro, sandbox: true).isActiveInCurrentEnvironment
+        for mask in 0..<32 {
+            let proActive = mask & 1 != 0
+            let plusActive = mask & 2 != 0
+            let unrelatedActive = mask & 4 != 0
+            let swappedProducts = mask & 8 != 0
+            let allowFree = mask & 16 != 0
+            let pro = entitlement("pro", swappedProducts ? .plus : .pro, sandbox: proActive ? sandbox : !sandbox, days: 4)
+            let plus = entitlement("plus", swappedProducts ? .pro : .plus, sandbox: plusActive ? sandbox : !sandbox, days: 30)
+            let extra = entitlement("legacy", .pro, sandbox: unrelatedActive ? sandbox : !sandbox, days: 60)
+            for entries in [[pro, plus, extra], [plus, extra, pro], [extra, pro, plus]] {
+                let result = LiveServicesManager.subscriptionVerification(
+                    from: info(entries), allowingFree: allowFree, testStore: false
+                )
+                if proActive || plusActive {
+                    XCTAssertEqual(result?.tier, proActive ? .pro : .plus)
+                    XCTAssertEqual(result?.expiresAt, proActive ? pro.expirationDate : plus.expirationDate)
+                } else if allowFree && !unrelatedActive {
+                    XCTAssertEqual(result?.tier, .free)
+                } else {
+                    XCTAssertNil(result)
+                }
+            }
+        }
+    }
+}

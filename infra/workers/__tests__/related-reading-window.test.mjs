@@ -73,3 +73,36 @@ test("Related revalidates a chart edition's lifetime at final response time", as
   assert.equal(proof.freshAt(episode, now.getTime() + READING_TTL - 1), true);
   assert.equal(proof.freshAt(episode, now.getTime() + READING_TTL), false);
 });
+
+test("every offered window proves only its published members and rechecks expiry at response time", async () => {
+  const now = new Date();
+  const items = await Promise.all(Array.from({ length: 25 }, (_, index) => article(index, now)));
+  for (const size of [1, 2, 5, 10, 19, 20, 21, 25]) {
+    const offered = new Set(items.slice(0, size).map(row => row.canonical_url));
+    const published = items.filter((_, index) => index % 3 !== 1).reverse();
+    const expected = new Set(published.map(row => row.canonical_url).filter(url => offered.has(url)));
+    const heads = [];
+    const env = { DISCOVER_PUBLIC_READING: "true", DISCOVER_AUTOMATIC_READING: "true", CONTENT_BUCKET: {
+      async head(key) { heads.push(key); return { key, uploaded: now }; },
+      async list() { assert.fail("Related must not scan all objects"); },
+    } };
+    const proof = await prepareReadingFilter(env, {
+      automated: true, run_completed_at: now.toISOString(), items: published,
+    }, undefined, offered);
+    assert.equal(proof.ready, size <= 20);
+    if (!proof.ready) {
+      assert.equal(heads.length, 0);
+      continue;
+    }
+    assert.deepEqual(heads.sort(), Array.from(expected, url => readingKey(url)).sort());
+    for (const item of items) {
+      const member = expected.has(item.canonical_url);
+      assert.equal(proof.eligible(item), member);
+      if (member) {
+        for (const delta of [-1000, -1, 0, 1, 1000]) {
+          assert.equal(proof.freshAt(item, now.getTime() + READING_TTL + delta), delta < 0);
+        }
+      }
+    }
+  }
+});

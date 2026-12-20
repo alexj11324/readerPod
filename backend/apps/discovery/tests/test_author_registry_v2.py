@@ -2882,3 +2882,67 @@ def test_substack_enrichment_reads_only_current_feed_and_requires_byline(domain)
         firecrawl_client=PaidClient(),
     )
     assert not page["used_firecrawl"]
+
+
+@pytest.mark.parametrize("batch", [1, 2, 5])
+@pytest.mark.parametrize("interrupted_at", ["upsert_articles", "apply_catalog_attribution", "upsert_evidence"])
+def test_author_backfill_converges_after_interruption_and_late_arrivals(monkeypatch, batch, interrupted_at):
+    """An interrupted backfill must resume even after article links were already committed."""
+    import importlib
+
+    from django.apps import apps as django_apps
+
+    from apps.extraction.security import canonicalize_url
+
+    backfill = importlib.import_module("apps.discovery.migrations.0013_backfill_author_catalog")
+    arrivals = importlib.import_module("apps.discovery.migrations.0014_backfill_author_catalog_stragglers")
+    repair = importlib.import_module("apps.discovery.migrations.0015_reconcile_author_catalog_provenance")
+    monkeypatch.setattr(backfill, "BACKFILL_BATCH_SIZE", batch)
+    writers = [
+        resolve_or_upsert_author(
+            display_name=name, primary_domain=f"{domain}.example", feed_url=f"https://{domain}.example/feed",
+        ).author
+        for name, domain in [("Ada Quinn", "ada"), ("林 明", "lin"), ("Ravi Shah", "ravi")]
+    ]
+    expected = {}
+
+    def arrive(author, indexes):
+        for index in indexes:
+            url = f"https://journal.example/essays/{index}"
+            AuthorArticle.objects.create(
+                author=author, canonical_url=url, url_hash=canonicalize_url(url)[1],
+                title=f"Collaborative essay {index}", source_domain="journal.example",
+            )
+            expected.setdefault(url, set()).add(author.display_name)
+
+    def stop(*args, **kwargs):
+        raise TimeoutError("simulated interrupted backfill")
+
+    arrive(writers[0], range(7))
+    arrive(writers[1], range(0, 7, 2))
+    with monkeypatch.context() as patch:
+        patch.setattr(backfill, interrupted_at, stop)
+        with pytest.raises(TimeoutError, match="simulated"):
+            backfill.backfill_author_catalog(django_apps, None)
+    arrive(writers[2], range(3, 9))
+    arrivals.backfill_author_catalog(django_apps, None)
+
+    prior_snapshot = None
+    for _ in range(3):
+        repair.reconcile_author_catalog_provenance(django_apps, None)
+        snapshot = {}
+        for url, names in expected.items():
+            catalog = CatalogItem.objects.get(canonical_url=url)
+            links = AuthorArticle.objects.filter(canonical_url=url).select_related("canonical_article")
+            assert {row.catalog_item_id for row in links} == {catalog.pk}
+            assert len({row.canonical_article_id for row in links}) == 1
+            assert sorted(links[0].canonical_article.authors) == sorted(names)
+            assert sorted(entry["name"] for entry in catalog.authors) == sorted(names)
+            evidence = ArticleDiscoveryEvidence.objects.filter(catalog_item=catalog)
+            assert sorted(evidence.values_list("evidence_url", flat=True)) == sorted(
+                writer.feed_url for writer in writers if writer.display_name in names
+            )
+            snapshot[url] = (catalog.pk, links[0].canonical_article_id, frozenset(evidence.values_list("pk", flat=True)))
+        if prior_snapshot is not None:
+            assert snapshot == prior_snapshot
+        prior_snapshot = snapshot

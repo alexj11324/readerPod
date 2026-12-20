@@ -615,3 +615,78 @@ def test_synthesize_speech_clip_maps_billing_concurrency_and_429_cleanly(
     assert resp_429["Retry-After"] == "4"
     assert json.loads(resp_429.content)["code"] == "TTS_RATE_LIMITED"
 
+
+
+@pytest.mark.parametrize("prefix", [0, 1, 2, 8])
+@pytest.mark.parametrize("temporary", [429, 502, 503, 504, "timeout"])
+def test_stream_retries_before_audio_and_never_replays_audible_bytes(monkeypatch, prefix, temporary):
+    from apps.core.provider_governance import FISH_SHARED_CONCURRENCY_POOL
+
+    _configure_gateway_env(monkeypatch)
+    attempts = []
+    pauses = []
+
+    def pause(delay):
+        assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+        pauses.append(delay)
+
+    def chunks():
+        yield b""
+        for i in range(prefix):
+            yield bytes([i])
+        raise httpx.ReadTimeout("stream interrupted")
+
+    @contextmanager
+    def upstream(method, url, **kwargs):
+        attempts.append(url)
+        if len(attempts) == 1 and temporary != "timeout":
+            yield httpx.Response(temporary, request=httpx.Request(method, url))
+        elif len(attempts) == 3:
+            yield httpx.Response(200, content=b"complete", request=httpx.Request(method, url))
+        else:
+            yield SimpleNamespace(status_code=200, raise_for_status=lambda: None, iter_bytes=chunks)
+
+    monkeypatch.setattr(time, "sleep", pause)
+    monkeypatch.setattr(httpx, "stream", upstream)
+    stream = UnifiedTTSService().stream_fish_audio("Narrated passage", reference_id="ref")
+    if prefix:
+        for i in range(prefix):
+            assert next(stream) == bytes([i])
+        with pytest.raises(httpx.ReadTimeout):
+            next(stream)
+        assert len(attempts) == (1 if temporary == "timeout" else 2)
+    else:
+        assert b"".join(stream) == b"complete"
+        assert len(attempts) == 3
+    assert len(pauses) == len(attempts) - 1
+    assert FISH_SHARED_CONCURRENCY_POOL._active_total == 0
+
+
+@pytest.mark.parametrize("temporary", [429, 500, 502, 503, 504])
+@pytest.mark.parametrize("final", [200, 400, 401, 402, 403, 404, 413, 415, 422, 503])
+def test_transcription_stops_at_permanent_failure_or_retry_limit(monkeypatch, temporary, final):
+    _configure_gateway_env(monkeypatch)
+    attempts = []
+    pauses = []
+
+    def upstream(url, **kwargs):
+        status = temporary if not attempts else final
+        attempts.append(status)
+        payload = {"text": "Transcript", "segments": []} if status == 200 else {
+            "status": status, "message": "Denied", "code": "fixture_error",
+        }
+        return httpx.Response(
+            status, json=payload, headers={"Retry-After": "120"}, request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    monkeypatch.setattr(httpx, "post", upstream)
+    service = FishAudioSTTService()
+    if final == 200:
+        assert service.transcribe_bytes(b"audio")["text"] == "Transcript"
+    else:
+        with pytest.raises(FishSTTError) as exc:
+            service.transcribe_bytes(b"audio")
+        assert exc.value.status_code == final
+    assert attempts == [temporary, final] + ([final] if final == 503 else [])
+    assert pauses == [8.0] * (len(attempts) - 1)

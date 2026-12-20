@@ -1675,3 +1675,352 @@ final class AccountErasureAcknowledgementTests: XCTestCase {
         }
     }
 }
+
+extension ReaderPodSnapshotTests {
+    private func historyItem(_ index: Int, host: String = "history.example", suffix: String = "") -> LibraryItemViewModel {
+        let paragraphs = (0...index).map { position in
+            ContentBlock(locatorID: "p-\(position)", position: position, blockType: "paragraph",
+                         plainText: "The library keeps the most complete copy of this article. Paragraph \(position).")
+        }
+        return makeSampleLibraryItem(
+            id: "historical-\(host)-\(index)", canonicalURL: "https://\(host)/article\(suffix)",
+            sourceDomain: host, title: "Library copy \(index)", authors: ["Alice"], accessState: .publicFull,
+            blocks: paragraphs
+        )
+    }
+
+    func testTrackingVariantsMergeWithoutLosingUserStateAcrossRefreshOrders() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let variants = ["/", "?UTM_campaign=share", "?gclid=4", "?ref=home", "?fbclid=5", ""]
+        let copies = variants.enumerated().map { index, suffix in
+            var item = historyItem(index, suffix: suffix)
+            item.isFavorite = index == 0
+            item.isPinned = index == 1
+            item.note = index == 2 ? "Saved note" : ""
+            item.tags = ["shared", "tag-\(index)"]
+            item.progressRatio = index == 3 ? 0.8 : 0.2
+            return item
+        }
+        let winner = try XCTUnwrap(copies.last)
+        let unrelated = historyItem(0, host: "another.example")
+        for rotation in copies.indices {
+            let rotated = Array(copies.dropFirst(rotation)) + Array(copies.prefix(rotation))
+            for order in [rotated, Array(rotated.reversed())] {
+                store.items = [unrelated] + order
+                store.selectedArticleID = order.first?.id
+                store.deduplicateLibraryItems()
+                XCTAssertEqual(store.items.map(\.id), [unrelated.id, winner.id])
+                let merged = try XCTUnwrap(store.items.last)
+                XCTAssertEqual(merged.blocks, winner.blocks)
+                XCTAssertEqual(store.selectedArticleID, winner.id)
+                XCTAssertTrue(merged.isFavorite && merged.isPinned)
+                XCTAssertEqual(merged.progressRatio, 0.8)
+                XCTAssertEqual(merged.note, "Saved note")
+                XCTAssertEqual(Set(merged.tags), Set(copies.flatMap(\.tags)))
+                XCTAssertEqual(merged.tags.count, variants.count + 1)
+                let previous = store.items
+                store.deduplicateLibraryItems()
+                XCTAssertEqual(store.items, previous)
+            }
+        }
+    }
+
+    func testQueueActionsApplyToExactlyTheSelectionAndManualOrderSurvives() throws {
+        let key = "readerpod.queue.hasManualOrder"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let originals = (0..<5).map { historyItem($0, suffix: "?edition=\($0)") }
+        let ids = originals.map(\.id)
+        for mask in 0..<(1 << ids.count) {
+            let selected = Set(ids.indices.filter { mask & (1 << $0) != 0 }.map { ids[$0] })
+            store.items = originals
+            for id in selected { store.toggleFavorite(id) }
+            store.bulkArchive(selected)
+            XCTAssertEqual(Set(store.items.filter(\.isFavorite).map(\.id)), selected)
+            XCTAssertEqual(Set(store.items.filter { $0.state == .archive }.map(\.id)), selected)
+            store.bulkMoveToQueue(selected)
+            for id in selected { store.toggleFavorite(id) }
+            XCTAssertTrue(store.items.allSatisfy { $0.state == .queue && !$0.isFavorite })
+            let start = mask % ids.count
+            store.reorderQueueItems(visibleIDs: ids, from: IndexSet(integer: start), to: ids.count)
+            let expected = ids.filter { $0 != ids[start] } + [ids[start]]
+            XCTAssertTrue(UserDefaults.standard.bool(forKey: key))
+            XCTAssertEqual(store.items.sorted { $0.queueOrder < $1.queueOrder }.map(\.id), expected)
+        }
+    }
+
+    func testWebBodyVersionAndPreviewAreScopedToTheSavedArticle() {
+        let previous = historyItem(5)
+        for access in AccessState.allCases {
+            for source in SavedVia.allCases {
+                for index in [0, 5] {
+                    var incoming = historyItem(index)
+                    incoming.savedVia = source
+                    incoming.accessState = access
+                    var prior = previous
+                    prior.bodyCompleteness = .full
+                    prior.contentVersion = 42
+                    incoming.keepPreviousWebBody(prior)
+                    let matches = index == 5 && source == .manual && access == .publicFull
+                    XCTAssertEqual(incoming.blocks, matches ? previous.blocks : [])
+                    XCTAssertEqual(incoming.bodyCompleteness, matches ? .full : .unknown)
+                    XCTAssertEqual(incoming.contentVersion, matches ? 42 : 1)
+                }
+            }
+            for wrapper in ["apple.news", "www.apple.news"] {
+                var item = historyItem(1)
+                item.sourceDomain = wrapper
+                item.accessState = access
+                item.originalURL = "https://\(wrapper)/handoff"
+                item.discoveryCoverURL = URL(string: "https://cdn.example/\(access.rawValue).jpg")
+                XCTAssertEqual(item.effectivePublisherDomain, "history.example")
+                XCTAssertEqual(item.appleNewsURL?.host, wrapper)
+                XCTAssertEqual(ArticleEditorialMetadata.heroImageURL(for: item), item.discoveryCoverURL)
+            }
+        }
+    }
+
+    func testTableCountAndPositionCannotChangeSpokenProseOrLanguage() {
+        let prose = historyItem(2).blocks
+        let language = LanguagePreferences.detectArticleLanguage(title: "", blocks: prose)
+        XCTAssertEqual(language, "en")
+        for count in 1...9 {
+            let tables = (0..<count).map { index in
+                ContentBlock(locatorID: "t-\(index)", position: index, blockType: "table",
+                             plainText: String(repeating: "| 城市名称 | 样本数量 | 统计结果 |\n", count: 32))
+            }
+            for start in 0...prose.count {
+                var blocks = prose
+                blocks.insert(contentsOf: tables, at: start)
+                XCTAssertEqual(AudioPlayerController.filterSpokenBlocks(blocks), prose)
+                XCTAssertEqual(LanguagePreferences.detectArticleLanguage(title: "", blocks: blocks), language)
+            }
+            for table in tables {
+                XCTAssertFalse(LiveTranslationCache.isTranslatableBlock(table))
+                XCTAssertEqual(ArticleTranslationHelper.translatedText(for: table, targetLanguage: .zhHans), table.plainText)
+            }
+        }
+    }
+}
+
+extension ReaderTranslationTriggerBoundaryTests {
+    func testOpenRequiresOptInDifferentLanguagesAndCompleteReadableContentTogether() {
+        withIsolatedTranslationDefaults {
+            for layout in [ReaderLanguageMode.bilingual, .fullTranslation] {
+                ReaderTranslationPolicy.setPreferredTranslationLayout(layout)
+                for preference in [nil, true, false] as [Bool?] {
+                    ReaderTranslationPolicy.clearPerLanguageOverrides()
+                    if let preference { ReaderTranslationPolicy.setAutoTranslate(preference, for: "en") }
+                    for mask in 0..<32 {
+                        let global = mask & 1 != 0
+                        let userDisabled = mask & 2 != 0
+                        let complete = mask & 4 != 0
+                        let placeholder = mask & 8 != 0
+                        let sameLanguage = mask & 16 != 0
+                        let decision = ReaderTranslationPolicy.resolveInitialOpenDecision(
+                            articleLanguage: sameLanguage ? "zh-Hans" : "en", targetLanguage: .zhHans,
+                            globalAutoTranslate: global, currentMode: .original,
+                            hasUserDisabledTranslation: userDisabled, canRunFullArticleFeatures: complete,
+                            hasPlaceholderOnlyBlocks: placeholder
+                        )
+                        let expected = (preference ?? global) && !sameLanguage && !userDisabled && complete && !placeholder
+                        XCTAssertEqual(decision.authorizesTranslationGeneration, expected, "mask \(mask)")
+                        XCTAssertEqual(decision.displayMode, expected ? layout : .original)
+                        for mode in ReaderLanguageMode.allCases {
+                            let allowed = ReaderTranslationPolicy.allowsTranslationGenerationRequest(
+                                translationGenerationApproved: decision.authorizesTranslationGeneration,
+                                languageMode: mode, needsTranslation: !sameLanguage
+                            )
+                            XCTAssertEqual(allowed, expected && mode != .original)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+extension AccountErasureAcknowledgementTests {
+    func testOnlyBothCompletedAndDeletedCanClearTheDevice() throws {
+        for status in ["", "completed", "pending", "failed", "complete", "COMPLETED"] {
+            for deleted: Any in [true, false, "true", NSNull(), 1] as [Any] {
+                let record: [String: Any] = ["status": status, "receipt": ["clerk_deleted": deleted]]
+                let data = try JSONSerialization.data(withJSONObject: record)
+                let confirmed = LiveServicesManager.ErasureConfirmation.confirmsDeletion(data)
+                XCTAssertEqual(confirmed, status == "completed" && (deleted as? Bool) == true)
+            }
+        }
+    }
+}
+
+extension DiscoverPublicationTimeTests {
+    func testAdaptiveLayoutsRetainEveryItemAndUseStableRowIdentities() throws {
+        let ratios = [0.5, 0.91, 1.0, 1.4, 1.74, 1.75, 2.5, 4.0]
+        let cards = try (0..<32).map { index -> DiscoverCardItem in
+            let record: [String: Any] = [
+                "id": "story-\(index)", "url": "https://journal.example/story-\(index)",
+                "title": "Editorial story \(index)", "cover_image_aspect_ratio": ratios[index % ratios.count]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: record)
+            return try JSONDecoder().decode(LiveDiscoverCard.self, from: data).toDiscoverCardItem(index: index)
+        }
+        for width in [true, false] {
+            for section in ["top_picks", "latest"] {
+                for count in 0...cards.count {
+                    let input = Array(cards.suffix(count))
+                    let rows = DiscoverAdaptiveLayoutPlanner.planRows(cards: input, sectionSlug: section, isRegularWidth: width)
+                    let repeated = DiscoverAdaptiveLayoutPlanner.planRows(cards: input, sectionSlug: section, isRegularWidth: width)
+                    XCTAssertEqual(rows.map(\.id), repeated.map(\.id))
+                    XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+                    var ids: [String] = []
+                    var heroes = 0
+                    for row in rows {
+                        switch row {
+                        case .wideFeature(let card, let aspect, let isLead):
+                            ids.append(card.id)
+                            XCTAssertTrue((1.45...2.5).contains(aspect))
+                            if isLead {
+                                heroes += 1
+                                XCTAssertEqual(ids.count, 1)
+                                XCTAssertTrue(input.prefix(3).contains { $0.id == card.id })
+                            }
+                        case .editorialPair(let left, let right, let aspect):
+                            ids += [left.id, right.id]
+                            XCTAssertFalse(left.isWideBannerArtwork || right.isWideBannerArtwork)
+                            XCTAssertTrue((0.85...1.28).contains(aspect))
+                        case .editorialTrio(let first, let second, let third, let aspect):
+                            XCTAssertTrue(width)
+                            let group = [first, second, third]
+                            ids += group.map(\.id)
+                            XCTAssertFalse(group.contains(where: \.isWideBannerArtwork))
+                            XCTAssertTrue((0.85...1.28).contains(aspect))
+                        }
+                    }
+                    XCTAssertEqual(heroes, section == "top_picks" && count > 0 ? 1 : 0)
+                    XCTAssertEqual(ids.sorted(), input.map(\.id).sorted())
+                }
+            }
+        }
+    }
+
+    func testDatesAndReadingLengthsStayUnknownUntilThePublisherProvidesThem() throws {
+        for year in stride(from: 1990, through: 2026, by: 3) {
+            for minutes in [-1, 0, 1, 4, 5, 6, 60] {
+                let published = "\(year)-06-01T12:00:00Z"
+                let data = try JSONSerialization.data(withJSONObject: [
+                    "id": "story-\(year)", "url": "https://journal.example/\(year)",
+                    "title": "Story", "published_at": published, "reading_time_minutes": minutes
+                ] as [String: Any])
+                let card = try JSONDecoder().decode(LiveDiscoverCard.self, from: data)
+                let restored = try JSONDecoder().decode(LiveDiscoverCard.self, from: JSONEncoder().encode(card))
+                let item = restored.toDiscoverCardItem(index: 0)
+                XCTAssertEqual(item.readingTimeMinutes, max(0, minutes))
+                XCTAssertEqual(item.qualifiesForFiveMinuteReads, (1...5).contains(minutes))
+                XCTAssertEqual(item.publishedAt, ISO8601DateFormatter().date(from: published))
+            }
+            let missing = try decodeCard(publication: "not-a-date-\(year)").toDiscoverCardItem(index: 0)
+            XCTAssertEqual(missing.readingTimeMinutes, 0)
+            XCTAssertFalse(missing.qualifiesForFiveMinuteReads)
+            XCTAssertEqual(missing.publishedAt, .distantPast)
+        }
+    }
+}
+
+extension ReaderPodSnapshotTests {
+    func testQueueAndSearchRenderColdAndReadyRowsAtEverySupportedTrait() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        let item = historyItem(1)
+        for trait in multiTraitMatrix {
+            func render<V: View>(_ view: V, name: String) throws {
+                let image = try renderSwiftUIView(view, minHeight: 320, trait: trait)
+                let pixels = try XCTUnwrap(image.cgImage)
+                XCTAssertEqual(image.size.width, trait.size.width, accuracy: 1)
+                XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 1, "\(name) \(trait.suffix)")
+            }
+            try render(LibraryLoadingRows(label: "Loading Queue") {
+                LibraryRowView(item: $0, previewStyle: store.previewStyle)
+            }, name: "Queue loading")
+            try render(LibraryRowView(item: item, previewStyle: store.previewStyle), name: "Queue")
+            try render(LibrarySearchLoadingResults {
+                SearchResultRowView(item: $0, query: "")
+            }.frame(height: 320), name: "Search loading")
+            try render(SearchResultRowView(item: item, query: "Library"), name: "Search results")
+        }
+    }
+}
+
+extension ReaderPodSnapshotTests {
+    func testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes() {
+        let passages = ["History 历史", "Café\u{301} 你好 👩🏽‍💻", "https://journal.example/日本語", "0123 简体 繁體"]
+        for size in stride(from: 12.0, through: 36.0, by: 1.5) {
+            var settings = ReaderAppearanceSettings()
+            settings.fontSize = size
+            settings.lineSpacing = size / 3
+            XCTAssertGreaterThanOrEqual(settings.opticalChineseBodySize, 13.5)
+            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, CGFloat(settings.lineSpacing))
+            for passage in passages {
+                var text = AttributedString(passage)
+                settings.applyPairedBodyFonts(to: &text, sourceText: passage)
+                XCTAssertEqual(String(text.characters), passage)
+                settings.applyPairedTranslationFonts(to: &text, sourceText: passage)
+                XCTAssertEqual(String(text.characters), passage)
+                for run in text.runs {
+                    let font: Font? = run.font
+                    XCTAssertNotNil(font)
+                }
+            }
+        }
+    }
+
+    func testVisibleImportAndAppearanceSheetsAndPaywallTilesAcrossTraits() throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        for trait in multiTraitMatrix {
+            func check<V: View>(_ view: V, _ name: String) throws {
+                let image = try renderSwiftUIView(view, minHeight: 280, trait: trait)
+                let pixels = try XCTUnwrap(image.cgImage)
+                XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 1, "\(name) \(trait.suffix)")
+            }
+            var settings = ReaderAppearanceSettings()
+            settings.theme = trait.readerTheme
+            try check(AppearanceSheetView(
+                settings: .constant(settings), includesChineseScript: trait.dynamicTypeSize.isAccessibilitySize
+            ).frame(height: 600), "Appearance")
+            try check(ImportLibrarySheet(store: store).frame(height: 600), "Import")
+            let animated = !trait.dynamicTypeSize.isAccessibilitySize
+            let pricing = VStack {
+                ContinuousPressMarquee(wordmarks: [("WordmarkWSJ", 17), ("WordmarkNYT", 21)], isAnimated: animated)
+                ForEach([false, true], id: \.self) { selected in
+                    PaywallPlanTileContentView(
+                        title: selected ? "Monthly" : "Yearly", headlinePrice: selected ? "€4,99" : "¥328",
+                        periodSuffix: selected ? "/mo" : "/yr", subCaption: "Store price",
+                        savingsBadge: selected ? nil : "Save 15%", isSelected: selected
+                    )
+                    .padding()
+                    .background(selected ? Color.black : Color.white)
+                }
+            }
+            try check(pricing, "Subscription prices")
+        }
+    }
+}
+
+extension ReaderPodSnapshotTests {
+    func testEditorialLabelsDistinguishPastYearsAndUseCalendarDatesOutsideTheWeek() throws {
+        let calendar = Calendar.current
+        let now = try XCTUnwrap(calendar.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 12)))
+        var labels = Set<String>()
+        for years in [-40, -12, -2, -1, 0, 1, 5] {
+            let date = try XCTUnwrap(calendar.date(byAdding: .year, value: years, to: now))
+            let label = EditorialDateFormatter.calendarDateLabel(for: date, now: now)
+            XCTAssertTrue(labels.insert(label).inserted)
+            if years != 0 {
+                XCTAssertEqual(label, date.formatted(.dateTime.month(.abbreviated).day().year()))
+                XCTAssertEqual(EditorialDateFormatter.inboxBucketLabel(for: date, now: now), label)
+                XCTAssertEqual(EditorialDateFormatter.shortLabel(for: date, now: now), label)
+            } else {
+                XCTAssertEqual(label, date.formatted(.dateTime.month(.abbreviated).day()))
+            }
+        }
+    }
+}

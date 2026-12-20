@@ -469,3 +469,45 @@ def test_verified_subscription_extension_unknown_event_and_no_grace(sync_client,
     entitlement.refresh_from_db()
     assert entitlement.tier == UserEntitlement.Tier.FREE
     assert entitlement.grace_period_expires_at is None
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("seed", range(12))
+def test_only_latest_production_pro_event_can_change_access_across_replays(sync_client, sync_users, seed):
+    import random
+
+    user = sync_users["alice"]
+    rng = random.Random(seed)
+    events = ["INITIAL_PURCHASE", "RENEWAL", "REFUND", "RENEWAL", "EXPIRATION", "RENEWAL", "SUBSCRIPTION_REVOKED"]
+    sequence = list(range(len(events))) + rng.choices(range(len(events)), k=6)
+    rng.shuffle(sequence)
+    newest = -1
+    baseline = 1_800_000_010_000
+    seen = set()
+
+    def deliver(body):
+        response = sync_client.post("/billing/webhooks/revenuecat", json=body, headers=WEBHOOK_AUTH)
+        assert response.status_code == 200, response.content
+        return response.json()["status"]
+
+    for index in sequence:
+        body = _webhook_body(
+            event_id=f"event-{index}", event_type=events[index], app_user_id=user.clerk_user_id,
+            ts_ms=baseline + index, expiration_at_ms=int((timezone.now() + timedelta(days=30)).timestamp() * 1000),
+        )
+        body["event"]["environment"] = "SANDBOX"
+        assert deliver(body) == "ignored_environment"
+        body["event"]["environment"] = "PRODUCTION"
+        if index not in seen:
+            body["event"]["entitlement_ids"] = ["plus"]
+            assert deliver(body) == "ignored_entitlement"
+            assert not EntitlementEvent.objects.filter(event_id=f"event-{index}").exists()
+        body["event"]["entitlement_ids"] = ["pro"]
+        expected = "ignored_duplicate" if index in seen else "ignored_stale" if index < newest else "applied"
+        assert deliver(body) == expected
+        seen.add(index)
+        newest = max(newest, index)
+        user.refresh_from_db()
+        assert user.pro_entitlement_active == (events[newest] in {"INITIAL_PURCHASE", "RENEWAL"})
+        assert UserEntitlement.objects.get(user=user).last_event_timestamp_ms == baseline + newest
+        assert EntitlementEvent.objects.filter(user=user).count() == len(seen)

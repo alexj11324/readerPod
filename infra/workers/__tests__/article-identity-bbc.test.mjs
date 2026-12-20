@@ -26,3 +26,19 @@ test("BBC RSS attribution cannot widen ambiguous addresses or other authorities"
     uk.replace("https://", "https://fixture@") + "?" + attribution,
   ]) assert.notEqual(new URL(canonicalizeUrl(url)).search, "", url);
 });
+
+test("RSS tracking is cosmetic only for exact BBC story links and never for the feed identity", () => {
+  for (let i = 0; i < 32; i++) {
+    for (const article of [uk, global]) {
+      const path = article + i;
+      for (const campaign of [attribution, "at_campaign=rss&at_medium=RSS"]) {
+        const decorated = path + "?" + campaign;
+        assert.equal(canonicalizeUrl(decorated), path);
+        assert.equal(canonicalizeUrl(canonicalizeUrl(decorated)), path);
+        assert.equal(feedEntryIdentity(decorated), decorated);
+        assert.equal(directoryFeedKey(decorated), decorated);
+        assert.notEqual(canonicalizeUrl(decorated + "&edition=" + i), path);
+      }
+    }
+  }
+});
