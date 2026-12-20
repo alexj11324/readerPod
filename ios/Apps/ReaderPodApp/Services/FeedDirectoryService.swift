@@ -180,6 +180,9 @@ public final class FeedDirectoryService {
     private nonisolated static let legacyCacheFileName = "feed-directory-cache-v1.json"
     private static let cacheTTL: TimeInterval = 15 * 60
 
+    /// Minimum number of genuine authoritative items required to surface `"Popular"` (strict 宁缺毋滥).
+    public nonisolated static let minimumAuthoritativePopularCount = 3
+
     public private(set) var items: [FeedDirectoryItemDTO] = []
     public private(set) var writers: [FeedDirectoryItemDTO] = []
     public private(set) var routeBuilders: [PlatformRouteBuilderDTO] = []
@@ -213,7 +216,7 @@ public final class FeedDirectoryService {
     private var fetchGeneration: UInt64 = 0
 
     public var hasAnyLoadedContent: Bool {
-        !items.isEmpty || !writers.isEmpty || !starterPacks.isEmpty
+        !items.isEmpty || !writers.isEmpty
     }
 
     /// True when the directory has no live or cached content and a live fetch failed (State B).
@@ -375,6 +378,7 @@ public final class FeedDirectoryService {
             var existingURLs = Set(items.map { AuthorIdentityMatcher.normalizedFeedURL($0.feedURL) })
             var appended: [FeedDirectoryItemDTO] = []
             for item in decoded.items {
+                guard !item.isRawURLTitle else { continue }
                 if let allowedLangSet,
                    !allowedLangSet.contains(LanguagePreferences.normalizeLanguageCode(item.language)) {
                     continue
@@ -517,7 +521,7 @@ public final class FeedDirectoryService {
         }
 
         let matching = pool.filter { item in
-            guard item.isAvailable(rsshubEnabled: rsshubEnabled) else { return false }
+            guard !item.isRawURLTitle, item.isAvailable(rsshubEnabled: rsshubEnabled) else { return false }
 
             if let langSet = normalizedFilterSet {
                 let itemLang = LanguagePreferences.normalizeLanguageCode(item.language)
@@ -590,7 +594,7 @@ public final class FeedDirectoryService {
         var combined: [FeedDirectoryItemDTO] = []
 
         func appendIfUnique(_ candidate: FeedDirectoryItemDTO) {
-            guard candidate.isAvailable(rsshubEnabled: rsshubEnabled) else { return }
+            guard !candidate.isRawURLTitle, candidate.isAvailable(rsshubEnabled: rsshubEnabled) else { return }
             if let langSet = normalizedFilterSet {
                 let itemLang = LanguagePreferences.normalizeLanguageCode(candidate.language)
                 guard langSet.contains(itemLang) else { return }
@@ -678,32 +682,32 @@ public final class FeedDirectoryService {
         }
     }
 
-    /// Returns Popular feeds strictly matching `languages` (never leaking foreign-language feeds).
+    /// Returns Popular feeds strictly matching `languages` and real live `"popular"` authority
+    /// (never leaking foreign-language feeds, never backfilling `"popular"` from unranked items,
+    /// and hiding Popular unless at least `minimumAuthoritativePopularCount` authoritative items exist).
     public func popularResult(languages: [String]?, limit: Int = 6) -> PopularFeedResult {
-        let primary = filteredItems(languages: languages, category: .popular, limit: limit)
-        if !primary.isEmpty {
-            return PopularFeedResult(items: primary, isGlobalFallback: false)
-        }
-        if let languages, !languages.isEmpty {
-            let langSet = Set(languages.map(LanguagePreferences.normalizeLanguageCode))
-            let anyInLang = items.filter {
-                $0.isAvailable(rsshubEnabled: rsshubEnabled)
-                    && langSet.contains(LanguagePreferences.normalizeLanguageCode($0.language))
-            }
-            if !anyInLang.isEmpty {
-                let interleaved = FeedDirectoryItemDTO.interleavedByLanguage(
-                    anyInLang,
-                    preferredLanguages: languages,
-                    normalizeLanguage: LanguagePreferences.normalizeLanguageCode
-                )
-                return PopularFeedResult(
-                    items: Array(interleaved.prefix(limit)),
-                    isGlobalFallback: false
-                )
-            }
+        let allPopular = filteredItems(languages: languages, category: .popular, query: "", limit: nil)
+        guard allPopular.count >= Self.minimumAuthoritativePopularCount else {
             return PopularFeedResult(items: [], isGlobalFallback: false)
         }
-        return PopularFeedResult(items: [], isGlobalFallback: false)
+        let capped = limit > 0 ? Array(allPopular.prefix(limit)) : allPopular
+        return PopularFeedResult(items: capped, isGlobalFallback: false)
+    }
+
+    /// Returns ONLY categories that have genuine available content for `languages` (strict 宁缺毋滥):
+    /// `.popular` requires `>= minimumAuthoritativePopularCount` authoritative items; all other
+    /// categories require at least 1 available item/writer.
+    public func visibleCategories(languages: [String]?) -> [FeedDirectoryCategory] {
+        FeedDirectoryCategory.allCases.filter { category in
+            switch category {
+            case .popular:
+                return !popularItems(languages: languages, limit: Self.minimumAuthoritativePopularCount).isEmpty
+            case .writers:
+                return !filteredWriters(languages: languages, limit: 1).isEmpty
+            default:
+                return !filteredItems(languages: languages, category: category, query: "", limit: 1).isEmpty
+            }
+        }
     }
 
     /// Convenience helper for Popular feeds strictly matching `languages`.
@@ -907,8 +911,10 @@ public final class FeedDirectoryService {
         fromEdge: Bool,
         refreshedAt: Date?
     ) {
-        self.items = response.items
-        self.writers = response.writers
+        let cleanItems = Self.sanitizeDirectoryItems(response.items)
+        let cleanWriters = Self.sanitizeDirectoryItems(response.writers)
+        self.items = cleanItems
+        self.writers = cleanWriters
         if !response.routeBuilders.isEmpty {
             self.routeBuilders = response.routeBuilders
         }
@@ -916,13 +922,13 @@ public final class FeedDirectoryService {
         self.generatedAt = response.generatedAt
         self.starterPacks = Self.resolveStarterPacks(
             from: response.starterPacks,
-            items: response.items
+            items: cleanItems
         )
         if !response.availableLanguages.isEmpty {
             self.availableLanguages = response.availableLanguages
         } else {
             self.availableLanguages = Self.computeLanguageCounts(
-                items: response.items,
+                items: cleanItems,
                 rsshubEnabled: response.capabilities.rsshubEnabled
             )
         }
@@ -932,6 +938,12 @@ public final class FeedDirectoryService {
         if fromEdge {
             self.isLoadedFromEdge = true
         }
+    }
+
+    internal nonisolated static func sanitizeDirectoryItems(
+        _ incoming: [FeedDirectoryItemDTO]
+    ) -> [FeedDirectoryItemDTO] {
+        incoming.filter { !$0.isRawURLTitle }
     }
 
     private func applyMatchingCachedSnapshot(

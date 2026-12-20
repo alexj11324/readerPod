@@ -235,7 +235,7 @@ public struct SourceFaviconView: View {
         return nil
     }
 
-    private var effectiveArtworkURL: URL? {
+    internal var effectiveArtworkURL: URL? {
         preferSiteIconOnly ? nil : artworkURL
     }
 
@@ -633,6 +633,8 @@ public struct AuthorPortraitAvatarView: View {
     public let authorID: String?
     public let isPersonalSite: Bool
     public let isOrganization: Bool
+    public let allowPersonalSiteIconFallback: Bool
+    public let feedURL: String?
     public let size: CGFloat
     public let cornerRadius: CGFloat
     public let isCircular: Bool
@@ -640,25 +642,37 @@ public struct AuthorPortraitAvatarView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     public init(
-        authorName: String,
-        domain: String,
-        avatarURL: URL? = nil,
-        authorID: String? = nil,
-        isPersonalSite: Bool = false,
-        isOrganization: Bool = false,
-        size: CGFloat = 82,
-        cornerRadius: CGFloat = 22,
-        isCircular: Bool = false
+        authorName: String, domain: String, avatarURL: URL? = nil, authorID: String? = nil,
+        isPersonalSite: Bool = false, isOrganization: Bool = false,
+        allowPersonalSiteIconFallback: Bool = false, feedURL: String? = nil,
+        size: CGFloat = 82, cornerRadius: CGFloat = 22, isCircular: Bool = false
     ) {
-        self.authorName = authorName
-        self.domain = domain
-        self.avatarURL = avatarURL
-        self.authorID = authorID
-        self.isPersonalSite = isPersonalSite
-        self.isOrganization = isOrganization
-        self.size = size
-        self.cornerRadius = cornerRadius
-        self.isCircular = isCircular
+        self.authorName = authorName; self.domain = domain; self.avatarURL = avatarURL; self.authorID = authorID
+        self.isPersonalSite = isPersonalSite; self.isOrganization = isOrganization
+        self.allowPersonalSiteIconFallback = allowPersonalSiteIconFallback; self.feedURL = feedURL
+        self.size = size; self.cornerRadius = cornerRadius; self.isCircular = isCircular
+    }
+
+    /// Signal-driven check returning `true` when `rawDomain` is an independent personal-blog host
+    /// eligible for site-icon fallback (never bundled publisher brands, paywalled publications,
+    /// multi-tenant UGC platforms, author-scoped columnist feeds, or multi-author AuthorDirectory hosts).
+    public nonisolated static func isEligibleForPersonalSiteIconFallback(
+        authorName: String, domain rawDomain: String, authorID: String? = nil,
+        feedURL: String? = nil, cachedProfile: AuthorEntityProfile? = nil
+    ) -> Bool {
+        let clean = AuthorIdentityMatcher.normalizedDomain(from: rawDomain)
+        guard !clean.isEmpty, clean.contains(".") else { return false }
+        if let feedURL, !feedURL.isEmpty, AuthorIdentityMatcher.isAuthorScopedFeedURL(feedURL) { return false }
+        if SourceFaviconView.hasBundledBrand(for: clean)
+            || LiveWebArticleExtractor.isNonAllowlistedPaywallHost(clean)
+            || AuthorIdentityMatcher.isMultiTenantPlatformHost(clean) {
+            return false
+        }
+        let profile = cachedProfile ?? AuthorDirectory.cachedProfile(forAuthorID: authorID, authorName: authorName, domain: clean)
+        if let profile, AuthorDirectory.isMultiAuthorHost(normalizedDomain: clean, displayAuthorName: authorName, profile: profile) {
+            return false
+        }
+        return !AuthorDirectory.hasMultiAuthorSignal(forDomain: clean)
     }
 
     private var cleanDomain: String {
@@ -675,26 +689,31 @@ public struct AuthorPortraitAvatarView: View {
     }
 
     /// Resolves verified writer portrait strictly via canonical `author_id` / composite `(domain, authorName)` cache
-    /// or name-compatible personal-site seed — NEVER returning a publisher logo or multi-author favicon.
-    private var resolvedPortraitURL: URL? {
+    /// or explicit `avatarURL` — NEVER returning a wrapper app icon or multi-author publisher logo.
+    internal var resolvedPortraitURL: URL? {
         // Subscribe to batch hydration updates without per-cell network calls.
         _ = AuthorAvatarRegistryObserver.shared.revision
 
-        if let avatarURL, !LiveWebArticleExtractor.isWrapperAppIconURL(avatarURL) {
-            return avatarURL
+        if let avatarURL {
+            if !LiveWebArticleExtractor.isWrapperAppIconURL(avatarURL) { return avatarURL }
+            let lower = avatarURL.absoluteString.lowercased()
+            if !lower.contains("apple.news/images/"), !lower.contains("appicon_v"), shouldUsePersonalSiteIconFallback {
+                return avatarURL
+            }
         }
         guard !isOrganization else { return nil }
 
         let trimmedName = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cached = AuthorAvatarCache.url(
-            authorID: effectiveAuthorID,
-            itemID: "",
-            authorName: trimmedName,
-            domain: cleanDomain.isEmpty ? nil : cleanDomain
-        ) {
-            return cached
-        }
-        return nil
+        return AuthorAvatarCache.url(
+            authorID: effectiveAuthorID, itemID: "", authorName: trimmedName, domain: cleanDomain.isEmpty ? nil : cleanDomain
+        )
+    }
+
+    private var shouldUsePersonalSiteIconFallback: Bool {
+        guard allowPersonalSiteIconFallback, !isOrganization else { return false }
+        return Self.isEligibleForPersonalSiteIconFallback(
+            authorName: authorName, domain: cleanDomain, authorID: effectiveAuthorID, feedURL: feedURL
+        )
     }
 
     private var shouldUsePersonalMonogramFallback: Bool {
@@ -716,11 +735,11 @@ public struct AuthorPortraitAvatarView: View {
         return true
     }
 
-    private var shouldUsePublisherLogoFallback: Bool {
+    internal var usesSiteIconFallback: Bool {
         if isOrganization { return true }
         let trimmed = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty || (trimmed.contains(".") && !trimmed.contains(" ")) { return true }
-        return !shouldUsePersonalMonogramFallback
+        return shouldUsePersonalSiteIconFallback || !shouldUsePersonalMonogramFallback
     }
 
     private var avatarShape: AnyShape {
@@ -765,7 +784,7 @@ public struct AuthorPortraitAvatarView: View {
 
     @ViewBuilder
     private var fallbackView: some View {
-        if shouldUsePublisherLogoFallback {
+        if usesSiteIconFallback {
             SourceFaviconView(
                 domain: domain,
                 fallbackTitle: authorName,

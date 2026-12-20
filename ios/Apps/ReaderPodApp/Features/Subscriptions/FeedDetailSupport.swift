@@ -126,7 +126,10 @@ struct WriterCategoryListView: View {
                                     AuthorPortraitAvatarView(
                                         authorName: writer.title,
                                         domain: writer.siteDomain,
+                                        avatarURL: writer.resolvedIconURL,
                                         authorID: writer.canonicalAuthorID,
+                                        allowPersonalSiteIconFallback: true,
+                                        feedURL: effectiveFeedURL,
                                         size: 44,
                                         cornerRadius: 22,
                                         isCircular: true
@@ -162,7 +165,7 @@ struct WriterCategoryListView: View {
                                     title: writer.title,
                                     sourceKind: .writer,
                                     authorID: writer.canonicalAuthorID,
-                                    authorAvatarURL: AuthorAvatarCache.url(
+                                    authorAvatarURL: writer.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
                                         authorID: writer.canonicalAuthorID,
                                         authorName: writer.title,
                                         domain: writer.siteDomain

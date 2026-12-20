@@ -787,6 +787,8 @@ struct FollowingFeedLinkContent: View {
                     domain: subscription.siteDomain,
                     authorName: subscription.title
                 ),
+                allowPersonalSiteIconFallback: true,
+                feedURL: subscription.feedURL,
                 size: 44,
                 cornerRadius: 22,
                 isCircular: true

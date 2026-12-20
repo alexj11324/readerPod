@@ -338,6 +338,256 @@ struct AuthorIdentityAndIATests {
         #expect(OnboardingTopicOption.defaultSelectedSlugs == Set(["ai", "tech", "science"]))
         #expect(OnboardingTopicOption.allTopics.allSatisfy { !$0.systemImage.isEmpty && $0.systemImage != "sparkles" })
     }
+
+    @Test("Personal non-ASCII blogs use site icon fallback when opted in while multi-author columnists strictly stay monograms")
+    func personalBlogSiteIconFallbackVsMultiAuthorColumnists() {
+        AuthorDirectory.clearCache()
+        AuthorAvatarCache.clearMemoryCache()
+        defer {
+            AuthorDirectory.clearCache()
+            AuthorAvatarCache.clearMemoryCache()
+        }
+
+        // 1. Standalone non-ASCII personal blogs immediately use site icon fallback when opted in
+        let nonMatchingPersonalBlogs: [(name: String, domain: String, feedURL: String)] = [
+            ("謝懿 Shine", "futseyi.com", "https://futseyi.com/feed/"),
+            ("肘子的 Swift 记事本", "fatbobman.com", "https://fatbobman.com/zh/rss.xml")
+        ]
+        for blog in nonMatchingPersonalBlogs {
+            let optedIn = AuthorPortraitAvatarView(
+                authorName: blog.name,
+                domain: blog.domain,
+                allowPersonalSiteIconFallback: true,
+                feedURL: blog.feedURL
+            )
+            #expect(optedIn.usesSiteIconFallback, "Expected personal blog \(blog.name) (\(blog.domain)) to use site icon fallback")
+
+            // Default (allowPersonalSiteIconFallback == false) strictly keeps ADR-0012 monogram behavior
+            let defaultView = AuthorPortraitAvatarView(
+                authorName: blog.name,
+                domain: blog.domain,
+                feedURL: blog.feedURL
+            )
+            #expect(!defaultView.usesSiteIconFallback, "Default AuthorPortraitAvatarView must remain fail-closed monogram for \(blog.name)")
+        }
+
+        let subdomainPersonalBlog = AuthorPortraitAvatarView(
+            authorName: "云风的 BLOG",
+            domain: "blog.codingnow.com",
+            allowPersonalSiteIconFallback: true,
+            feedURL: "https://blog.codingnow.com/atom.xml"
+        )
+        #expect(subdomainPersonalBlog.usesSiteIconFallback, "Expected standalone subdomain personal blog to use site icon fallback")
+
+        // 2. Multi-author newspaper/magazine columnists strictly render monograms (NEVER publisher logos)
+        let guardianDefault = AuthorPortraitAvatarView(authorName: "Hannah Wohl", domain: "theguardian.com")
+        #expect(!guardianDefault.usesSiteIconFallback)
+
+        let guardianAuthorFeed = AuthorPortraitAvatarView(
+            authorName: "Hannah Wohl",
+            domain: "theguardian.com",
+            allowPersonalSiteIconFallback: true,
+            feedURL: "https://www.theguardian.com/profile/hannah-wohl/rss"
+        )
+        #expect(!guardianAuthorFeed.usesSiteIconFallback, "Author-scoped Guardian feed must remain monogram")
+
+        let cachedGuardianProfile = AuthorEntityProfile(
+            authorID: "auth-hannah-wohl-test",
+            domain: "theguardian.com",
+            displayName: "Hannah Wohl",
+            isPersonalSite: false,
+            avatarURL: nil,
+            feedURL: "https://www.theguardian.com/profile/hannah-wohl/rss",
+            articles: []
+        )
+        #expect(!AuthorPortraitAvatarView.isEligibleForPersonalSiteIconFallback(
+            authorName: "Hannah Wohl",
+            domain: "theguardian.com",
+            authorID: "auth-hannah-wohl-test",
+            cachedProfile: cachedGuardianProfile
+        ))
+
+        let wsjColumnist = AuthorPortraitAvatarView(
+            authorName: "Sam Schechner",
+            domain: "wsj.com",
+            allowPersonalSiteIconFallback: true
+        )
+        #expect(!wsjColumnist.usesSiteIconFallback, "WSJ columnist must strictly use monogram fallback")
+
+        let nytColumnist = AuthorPortraitAvatarView(
+            authorName: "Ezra Klein",
+            domain: "nytimes.com",
+            allowPersonalSiteIconFallback: true
+        )
+        #expect(!nytColumnist.usesSiteIconFallback, "NYT columnist must strictly use monogram fallback")
+
+        // 3. Shared multi-tenant hosting platforms strictly render monograms even with allowPersonalSiteIconFallback == true
+        let sharedPlatformDomains = [
+            "substack.com",
+            "writer.substack.com",
+            "medium.com",
+            "writer.medium.com",
+            "x.com",
+            "twitter.com",
+            "youtube.com",
+            "github.com",
+            "zhihu.com",
+            "mp.weixin.qq.com",
+            "wordpress.com",
+            "blog.wordpress.com",
+            "blogspot.com",
+            "note.com",
+            "zenn.dev",
+            "qiita.com",
+            "hatenablog.com",
+            "podcasts.apple.com"
+        ]
+        for host in sharedPlatformDomains {
+            let platformWriter = AuthorPortraitAvatarView(
+                authorName: "Independent Author",
+                domain: host,
+                allowPersonalSiteIconFallback: true
+            )
+            #expect(!platformWriter.usesSiteIconFallback, "Shared platform host \(host) must strictly stay monogram")
+        }
+    }
+
+    @Test("FeedDirectoryItemDTO.resolvedIconURL takes top priority in both SourceFaviconView and AuthorPortraitAvatarView")
+    func directoryItemResolvedIconURLTakesTopPriority() throws {
+        let applePodcastArtwork = "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/11/22/33/600x600bb.jpg"
+        let podcastItem = FeedDirectoryItemDTO(
+            id: "pod-1",
+            title: "Acquired",
+            subtitle: "Business history",
+            feedURL: "https://feeds.transistor.fm/acquired",
+            siteURL: "https://acquired.fm",
+            siteDomain: "acquired.fm",
+            language: "en",
+            categories: ["popular", "podcasts"],
+            sourceKind: "podcast",
+            iconURL: applePodcastArtwork
+        )
+        let resolvedURL = try #require(podcastItem.resolvedIconURL)
+        #expect(resolvedURL.absoluteString == applePodcastArtwork)
+
+        let faviconView = SourceFaviconView(
+            domain: podcastItem.siteDomain,
+            fallbackTitle: podcastItem.title,
+            artworkURL: podcastItem.resolvedIconURL,
+            size: 40,
+            cornerRadius: 10,
+            preferSiteIconOnly: podcastItem.resolvedIconURL == nil
+        )
+        #expect(faviconView.effectiveArtworkURL == resolvedURL)
+
+        let writerIcon = "https://cdn.futseyi.com/avatar.jpg"
+        let writerItem = FeedDirectoryItemDTO(
+            id: "writer-shine",
+            title: "謝懿 Shine",
+            subtitle: "Essays",
+            feedURL: "https://futseyi.com/feed/",
+            siteURL: "https://futseyi.com",
+            siteDomain: "futseyi.com",
+            language: "zh-Hant",
+            categories: ["writers"],
+            sourceKind: "writer",
+            iconURL: writerIcon
+        )
+        let writerAvatarView = AuthorPortraitAvatarView(
+            authorName: writerItem.title,
+            domain: writerItem.siteDomain,
+            avatarURL: writerItem.resolvedIconURL,
+            authorID: writerItem.canonicalAuthorID,
+            allowPersonalSiteIconFallback: true,
+            feedURL: writerItem.feedURL,
+            size: 44,
+            cornerRadius: 22,
+            isCircular: true
+        )
+        #expect(writerAvatarView.resolvedPortraitURL?.absoluteString == writerIcon)
+    }
+
+    @Test("FeedDirectoryService enforces >=3 Popular threshold, zero unranked backfill, dynamic visibleCategories, and raw-URL title hygiene")
+    func feedDirectoryStrictQualityAuthorityAndStaleCacheHygiene() async throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("rp-dir-quality-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cacheURL = tempDir.appendingPathComponent(FeedDirectoryService.cacheFileName)
+
+        // Two zh-Hans popular items (< 3 threshold), one unranked zh-Hans engineering item,
+        // one stale raw-URL title item, and three authoritative en popular items.
+        let zhPop1 = FeedDirectoryItemDTO(
+            id: "zh-pop-1", title: "中文权威播客 1", subtitle: "", feedURL: "https://zh1.example.cn/rss",
+            siteURL: "https://zh1.example.cn", siteDomain: "zh1.example.cn", language: "zh-Hans",
+            categories: ["popular", "podcasts"], sourceKind: "podcast"
+        )
+        let zhPop2 = FeedDirectoryItemDTO(
+            id: "zh-pop-2", title: "中文权威播客 2", subtitle: "", feedURL: "https://zh2.example.cn/rss",
+            siteURL: "https://zh2.example.cn", siteDomain: "zh2.example.cn", language: "zh-Hans",
+            categories: ["popular", "podcasts"], sourceKind: "podcast"
+        )
+        let zhUnranked = FeedDirectoryItemDTO(
+            id: "zh-unranked", title: "工程专栏", subtitle: "", feedURL: "https://zh3.example.cn/rss",
+            siteURL: "https://zh3.example.cn", siteDomain: "zh3.example.cn", language: "zh-Hans",
+            categories: ["engineering"], sourceKind: "feed"
+        )
+        let staleRawURLItem = FeedDirectoryItemDTO(
+            id: "zh-raw-url", title: "https://stale-cache.example.cn/feed.xml", subtitle: "", feedURL: "https://stale-cache.example.cn/feed.xml",
+            siteURL: "https://stale-cache.example.cn", siteDomain: "stale-cache.example.cn", language: "zh-Hans",
+            categories: ["popular", "engineering"], sourceKind: "feed"
+        )
+        let enPopItems = (1...3).map { idx in
+            FeedDirectoryItemDTO(
+                id: "en-pop-\(idx)", title: "Authoritative Feed \(idx)", subtitle: "", feedURL: "https://en\(idx).example.org/rss",
+                siteURL: "https://en\(idx).example.org", siteDomain: "en\(idx).example.org", language: "en",
+                categories: ["popular", "ai-tech"], sourceKind: "feed"
+            )
+        }
+
+        let response = FeedDirectoryResponseDTO(
+            contractVersion: 1,
+            capabilities: FeedDirectoryCapabilitiesDTO(rsshubEnabled: false),
+            availableLanguages: [],
+            availableCategories: ["popular", "podcasts", "engineering", "ai-tech"],
+            items: [zhPop1, zhPop2, zhUnranked, staleRawURLItem] + enPopItems,
+            writers: [],
+            routeBuilders: [],
+            starterPacks: [],
+            generatedAt: "2026-12-20T00:00:00Z"
+        )
+        let payload = try JSONEncoder().encode(response)
+
+        let service = FeedDirectoryService(
+            cacheFileURL: cacheURL,
+            configLoader: { nil },
+            customDataLoader: { req in
+                let url = req.url ?? URL(string: "https://getreaderpod.app/v1/feeds/directory")!
+                let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (payload, http)
+            }
+        )
+        await service.loadDirectoryIfNeeded(languages: nil)
+
+        // 1. Stale raw-URL title entry is stripped completely (never shown as raw URL)
+        #expect(!service.items.contains(where: { $0.id == "zh-raw-url" }))
+        #expect(service.items.allSatisfy { !$0.isRawURLTitle })
+
+        // 2. zh-Hans has only 2 valid popular items (< 3) -> popularItems MUST return empty (zero backfill from unranked engineering!)
+        #expect(service.popularItems(languages: ["zh-Hans"], limit: 6).isEmpty)
+        let zhCategories = service.visibleCategories(languages: ["zh-Hans"])
+        #expect(!zhCategories.contains(.popular), "Popular category must be hidden when < 3 authoritative items exist")
+        #expect(zhCategories.contains(.podcasts))
+        #expect(zhCategories.contains(.engineering))
+        #expect(!zhCategories.contains(.design), "Empty categories must stay hidden")
+
+        // 3. en has 3 authoritative popular items (>= 3) -> Popular & AI & Tech appear, empty categories hidden
+        #expect(service.popularItems(languages: ["en"], limit: 6).count == 3)
+        let enCategories = service.visibleCategories(languages: ["en"])
+        #expect(enCategories == [.popular, .aiTech])
+
+        // 4. Language with 0 directory items returns empty visibleCategories (triggers clean search/URL actions, zero error)
+        #expect(service.visibleCategories(languages: ["ko"]).isEmpty)
+        #expect(service.popularItems(languages: ["ko"], limit: 6).isEmpty)
+    }
 }
 
 @Suite("Saved publisher icons")

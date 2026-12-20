@@ -35,7 +35,10 @@ struct AddSourcesWriterCategoryView: View {
                             AuthorPortraitAvatarView(
                                 authorName: writer.title,
                                 domain: writer.siteDomain,
+                                avatarURL: writer.resolvedIconURL,
                                 authorID: targetID,
+                                allowPersonalSiteIconFallback: true,
+                                feedURL: effectiveFeedURL,
                                 size: 44,
                                 cornerRadius: 22,
                                 isCircular: true
@@ -99,7 +102,7 @@ struct AddSourcesWriterCategoryView: View {
         .listStyle(.plain)
         .navigationTitle(group.title)
         .navigationBarTitleDisplayMode(.inline)
-        .task(id: group.id) {
+        .task(id: "\(group.id)-\(group.writers.count)") {
             _ = await AuthorDirectory.hydrateWritersBatch(group.writers.prefix(25).map(\.writerBatchLookupItem))
         }
         .alert(
@@ -130,7 +133,7 @@ struct AddSourcesWriterCategoryView: View {
         )
         Task { @MainActor in
             defer { resolvingIDs.remove(targetID) }
-            let cachedAvatar = AuthorAvatarCache.url(
+            let cachedAvatar = writer.resolvedIconURL?.absoluteString ?? AuthorAvatarCache.url(
                 authorID: targetID,
                 authorName: writer.title,
                 domain: writer.siteDomain
@@ -377,6 +380,11 @@ struct AddSourcesWriterCarouselSection: View {
                 .padding(.horizontal, DesignTokens.Spacing.lg)
             }
         }
+        .task(id: "\(group.id)-\(group.writers.count)") {
+            let candidates = group.writers.prefix(25).map(\.writerBatchLookupItem)
+            guard !candidates.isEmpty else { return }
+            _ = await AuthorDirectory.hydrateWritersBatch(candidates)
+        }
     }
 
     private func writerCard(_ writer: FeedDirectoryItemDTO) -> some View {
@@ -400,7 +408,10 @@ struct AddSourcesWriterCarouselSection: View {
                     AuthorPortraitAvatarView(
                         authorName: writer.title,
                         domain: writer.siteDomain,
+                        avatarURL: writer.resolvedIconURL,
                         authorID: writer.canonicalAuthorID,
+                        allowPersonalSiteIconFallback: true,
+                        feedURL: effectiveFeedURL,
                         size: 86,
                         cornerRadius: 43,
                         isCircular: true
@@ -697,7 +708,10 @@ struct AddSourcesSearchResultsView: View {
                     AuthorPortraitAvatarView(
                         authorName: writer.title,
                         domain: writer.siteDomain,
+                        avatarURL: writer.resolvedIconURL,
                         authorID: writer.canonicalAuthorID,
+                        allowPersonalSiteIconFallback: true,
+                        feedURL: effectiveFeedURL,
                         size: 44,
                         cornerRadius: 22,
                         isCircular: true
@@ -828,6 +842,8 @@ struct AddSourcesSearchResultsView: View {
                 domain: sub.siteDomain,
                 avatarURL: sub.authorAvatarURL.flatMap(URL.init(string:)),
                 authorID: sub.authorID,
+                allowPersonalSiteIconFallback: true,
+                feedURL: sub.feedURL,
                 size: 44,
                 cornerRadius: 22,
                 isCircular: true
@@ -848,5 +864,99 @@ struct AddSourcesSearchResultsView: View {
                 preferSiteIconOnly: true
             )
         }
+    }
+}
+
+// MARK: - Clean Empty-Language Direct-Subscribe Actions (Strict 宁缺毋滥 — Zero Error / Zero Fake Charts)
+
+struct AddSourcesEmptyLanguageActionsView: View {
+    let hasRouteBuilders: Bool
+    let isShowingAllLanguages: Bool
+    let onOpenRouteBuilder: () -> Void
+    let onOpenNewsletters: () -> Void
+    let onShowAllLanguages: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text("Add Sources")
+                    .font(DesignTokens.Typography.sectionHeader)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text("Paste any blog, RSS/Atom URL, or rsshub:// route (for example, sspai.com/feed or rsshub://github/trending/daily/any) to subscribe directly.")
+                    .font(DesignTokens.Typography.subheadline)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                if hasRouteBuilders {
+                    actionRow(
+                        title: "Add Platform Channel",
+                        systemImage: "plus.circle",
+                        identifier: "addSources.emptyLanguage.routeBuilderButton",
+                        action: onOpenRouteBuilder
+                    )
+                }
+
+                actionRow(
+                    title: "Newsletters",
+                    systemImage: "envelope.badge",
+                    identifier: "addSources.emptyLanguage.newslettersButton",
+                    action: onOpenNewsletters
+                )
+
+                if !isShowingAllLanguages {
+                    actionRow(
+                        title: "Show All Languages",
+                        systemImage: "globe",
+                        identifier: "addSources.emptyLanguage.showAllLanguagesButton",
+                        action: onShowAllLanguages
+                    )
+                }
+            }
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.top, DesignTokens.Spacing.md)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("addSources.emptyLanguageActions")
+    }
+
+    private func actionRow(
+        title: LocalizedStringKey,
+        systemImage: String,
+        identifier: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: DesignTokens.Spacing.md) {
+                Image(systemName: systemImage)
+                    .font(DesignTokens.Typography.body.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.readableLink(for: colorScheme))
+                    .frame(width: 24)
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(DesignTokens.Typography.subheadlineMedium)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: DesignTokens.Spacing.xs)
+
+                Image(systemName: "chevron.right")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
+            .readerPodGroupedSurface(cornerRadius: DesignTokens.Radius.md)
+            .contentShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(identifier)
     }
 }
