@@ -16,6 +16,7 @@ public struct DiscoverView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.scenePhase) private var scenePhase
 
     static func nonDuplicatedSummary(_ summary: String, title: String) -> String {
         let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -36,6 +37,7 @@ public struct DiscoverView: View {
     @State private var feedbackToastMessage: String? = nil
     @State private var feedbackToastIsError: Bool = false
     @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
+    @State private var isDiscoverVisible: Bool = false
 
     public init(
         store: ReaderPodAppStore,
@@ -132,29 +134,30 @@ public struct DiscoverView: View {
                         }
                         .padding(.top, 48)
                     } else if allVisibleCards.isEmpty {
+                        let hasHiddenPicks = !store.dismissedDiscoverTargets.isEmpty
                         ContentUnavailableView {
                             Label(
-                                store.discoverCatalog.isEmpty
-                                    ? String(localized: "Nothing New Right Now")
-                                    : String(localized: "You've Seen Today's Picks"),
+                                hasHiddenPicks
+                                    ? String(localized: "You've Seen Today's Picks")
+                                    : String(localized: "Nothing New Right Now"),
                                 systemImage: "safari"
                             )
                         } description: {
                             Text(
-                                store.discoverCatalog.isEmpty
-                                    ? String(localized: "Check back soon for fresh picks.")
-                                    : String(localized: "You've hidden all of today's recommendations.")
+                                hasHiddenPicks
+                                    ? String(localized: "You've hidden all of today's recommendations.")
+                                    : String(localized: "Check back soon for fresh picks.")
                             )
                         } actions: {
-                            if store.discoverCatalog.isEmpty {
-                                primaryCapsuleButton("Try Again") {
-                                    Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
-                                }
-                            } else {
+                            if hasHiddenPicks {
                                 primaryCapsuleButton(isRestoringHiddenPicks ? "Restoring…" : "Restore Hidden Picks") {
                                     Task { await restoreHiddenPicks() }
                                 }
                                 .disabled(isRestoringHiddenPicks)
+                            } else {
+                                primaryCapsuleButton("Try Again") {
+                                    Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
+                                }
                             }
                         }
                         .padding(.top, 48)
@@ -185,15 +188,45 @@ public struct DiscoverView: View {
                 .padding(.bottom, 112)
             }
             .task {
-                if store.liveDiscoverSections.isEmpty {
-                    await store.fetchDiscoverFromCloud(forceRefresh: false)
+                if !isDiscoverLocked {
+                    await store.refreshDiscoverIfStale()
                 }
                 imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
+            }
+            .onAppear {
+                isDiscoverVisible = true
+                triggerStaleRefreshIfNeeded()
             }
             .onChange(of: allVisibleCards.count) { _, _ in
                 imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
             }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active && isDiscoverVisible {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
+            .onChange(of: store.selectedPrimaryTab) { _, newTab in
+                if newTab == .discover {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
+            .onChange(of: store.selectedSidebarDestination) { _, newDestination in
+                if newDestination == .primary(.discover) {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
+            .onChange(of: store.discoverTabReselectionRevision) { _, _ in
+                if store.selectedPrimaryTab == .discover {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
+            .onChange(of: store.isOfflineMode) { wasOffline, isNowOffline in
+                if wasOffline && !isNowOffline && isDiscoverVisible {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
             .onDisappear {
+                isDiscoverVisible = false
                 imagePrefetchCoordinator.reset()
             }
             .refreshable {
@@ -391,7 +424,7 @@ public struct DiscoverView: View {
             onNotInterested: { target in
                 feedbackToastMessage = nil
                 withAnimation(.snappy) {
-                    store.markNotInterested(target, itemURL: card.canonicalURL, section: sectionSlug)
+                    store.markNotInterested(target, card: card, section: sectionSlug)
                 }
             },
             onCoverFailed: {
@@ -446,9 +479,16 @@ public struct DiscoverView: View {
         }
     }
 
+    private func triggerStaleRefreshIfNeeded() {
+        guard !isDiscoverLocked else { return }
+        Task {
+            await store.refreshDiscoverIfStale()
+        }
+    }
+
     private func recordPositiveFeedback(for card: DiscoverCardItem, section: String) {
         UserDefaults.standard.set("like", forKey: Self.feedbackPreferenceKey(for: card.id))
-        store.sendDiscoverSignal(itemURL: card.canonicalURL, signal: "thumbs_up", section: section)
+        store.recordDiscoverSignal(.thumbsUp, card: card, section: section)
         showFeedbackToast(String(localized: "We'll show more like this"))
     }
 
@@ -477,7 +517,7 @@ public struct DiscoverView: View {
         store.resetPersonalization()
         store.bannerMessage = nil
 
-        let resetSucceeded = await LiveDiscoverService.shared.resetHiddenPreferences()
+        let resetSucceeded = await store.resetDiscoverHiddenPreferences()
         await store.fetchDiscoverFromCloud(forceRefresh: true)
 
         if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
@@ -503,8 +543,7 @@ public struct DiscoverView: View {
     }
 
     private func openCard(_ card: DiscoverCardItem, section: String? = nil) {
-        store.sendDiscoverSignal(itemURL: card.canonicalURL, signal: "open", section: section)
-        let item = store.makePreviewItem(from: card)
+        let item = store.openDiscoverCardPreview(card, section: section)
         if usesSplitDetailSelection, store.item(for: item.id) != nil { store.selectedArticleID = item.id } else { pushedArticle = item }
     }
 }
@@ -521,7 +560,7 @@ public struct SimilarArticlesSheet: View {
     @State private var liveCandidates: [DiscoverCardItem]?
 
     private var activeCandidates: [DiscoverCardItem] {
-        (liveCandidates ?? candidates).filter(\.hasValidCoverImageURL)
+        (liveCandidates ?? candidates).filter { $0.hasValidCoverImageURL && !store.isCardDismissed($0) }
     }
 
     private func displayedSummary(for card: DiscoverCardItem) -> String {
@@ -560,7 +599,16 @@ public struct SimilarArticlesSheet: View {
                                     card: card,
                                     title: card.title,
                                     summary: displayedSummary(for: card),
-                                    onOpen: { onOpen(card) }
+                                    isSaved: store.isDiscoverCardSaved(card),
+                                    onOpen: { onOpen(card) },
+                                    onToggleSave: {
+                                        _ = store.toggleDiscoverCardInQueue(card, section: "related", suppressBanner: true)
+                                    },
+                                    onDismiss: {
+                                        withAnimation(.snappy) {
+                                            store.markNotInterested(.article(card.id), card: card, section: "related")
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -595,7 +643,10 @@ private struct SimilarArticleTileButton: View {
     let card: DiscoverCardItem
     let title: String
     let summary: String
+    let isSaved: Bool
     let onOpen: () -> Void
+    let onToggleSave: () -> Void
+    let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -683,6 +734,17 @@ private struct SimilarArticleTileButton: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button(action: onToggleSave) {
+                Label(
+                    isSaved ? "Remove from Queue" : "Save to Queue",
+                    systemImage: isSaved ? "bookmark.slash" : "bookmark"
+                )
+            }
+            Button(role: .destructive, action: onDismiss) {
+                Label("Hide This Article", systemImage: "hand.thumbsdown")
+            }
+        }
     }
 }
 

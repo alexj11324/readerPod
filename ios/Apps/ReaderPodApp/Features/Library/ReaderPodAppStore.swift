@@ -274,6 +274,20 @@ public final class ReaderPodAppStore {
     }
     public var lastDismissedTarget: NotInterestedTarget? = nil
     public var lastDismissedItemURL: String? = nil
+    public var discoverTabReselectionRevision: Int = 0
+    @ObservationIgnored internal var lastDismissedFeedBackup: (
+        liveSections: [LiveDiscoverSectionModel],
+        catalog: [DiscoverSectionModel],
+        cachedResponse: LiveDiscoverFeedResponse?
+    )? = nil
+    @ObservationIgnored internal var openedDiscoverCardMetadataByURLKey: [String: (
+        section: String?,
+        topics: [String],
+        sourceDomain: String
+    )] = [:]
+    @ObservationIgnored private var isFetchingDiscoverFromCloud: Bool = false
+    @ObservationIgnored private var discoverFetchRequestID: UInt64 = 0
+    @ObservationIgnored private var pendingDiscoverSignalTasks: [UUID: Task<Void, Never>] = [:]
 
     public var appearance = ReaderAppearanceSettings() {
         didSet {
@@ -365,6 +379,7 @@ public final class ReaderPodAppStore {
     private let syncEngine: OfflineImportSyncEngine?
     @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
     internal let spotlightIndexService: CoreSpotlightIndexService
+    internal let discoverService: LiveDiscoverService
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
     @ObservationIgnored internal var lastReconciledSpotlightAccountID: String? = nil
     @ObservationIgnored internal var activeSpotlightOperationCount: Int = 0
@@ -385,7 +400,8 @@ public final class ReaderPodAppStore {
         authTokenProvider: (any AuthTokenProvider)? = nil,
         overrideOnboardingCompleted: Bool? = nil,
         spotlightIndexService: CoreSpotlightIndexService = .shared,
-        spotlightAccountIDProvider: (@MainActor () -> String?)? = nil
+        spotlightAccountIDProvider: (@MainActor () -> String?)? = nil,
+        discoverService: LiveDiscoverService = .shared
     ) {
         let resolvedDatabase = database ?? Self.openPersistentDatabase()
         self.database = resolvedDatabase
@@ -393,6 +409,7 @@ public final class ReaderPodAppStore {
         self.apiBaseURL = apiBaseURL
         self.authTokenProvider = authTokenProvider
         self.spotlightIndexService = spotlightIndexService
+        self.discoverService = discoverService
         self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
         if spotlightIndexService === CoreSpotlightIndexService.shared {
             self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
@@ -465,7 +482,7 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
-        if let cachedDiscover = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+        if let cachedDiscover = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cachedDiscover)
         }
         if apiBaseURL != nil {
@@ -594,6 +611,7 @@ public final class ReaderPodAppStore {
         Task { [weak self] in
             await self?.refreshFromCloud()
         }
+        discoverService.markFeedCacheStaleImmediately()
         Task { [weak self] in
             await self?.fetchDiscoverFromCloud()
         }
@@ -691,6 +709,11 @@ public final class ReaderPodAppStore {
         lastReadTimestamps = [:]
         dismissedDiscoverTargets = []
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
+        lastDismissedFeedBackup = nil
+        openedDiscoverCardMetadataByURLKey.removeAll()
+        liveDiscoverSections.removeAll()
+        discoverCatalog.removeAll()
         selectedArticleID = nil
         userKindleEmail = ""
 
@@ -748,6 +771,9 @@ public final class ReaderPodAppStore {
         subscriptions.removeAll()
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
+        lastDismissedItemURL = nil
+        lastDismissedFeedBackup = nil
+        openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
         lastReadTimestamps.removeAll()
@@ -1346,22 +1372,36 @@ public final class ReaderPodAppStore {
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
         // Hydrate instantaneously from bounded disk cache if memory is empty.
         if liveDiscoverSections.isEmpty,
-           let cached = LiveDiscoverService.loadCachedFeedSnapshot(allowExpired: true) {
+           let cached = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cached)
         }
 
+        if !forceRefresh && isFetchingDiscoverFromCloud {
+            return
+        }
+
+        discoverFetchRequestID &+= 1
+        let requestID = discoverFetchRequestID
+        isFetchingDiscoverFromCloud = true
         isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
-        discoverErrorMessage = nil
-        discoverErrorCategory = nil
-        defer { isLoadingDiscover = false }
+        if forceRefresh || liveDiscoverSections.isEmpty {
+            discoverErrorMessage = nil
+            discoverErrorCategory = nil
+        }
+        defer {
+            if discoverFetchRequestID == requestID {
+                isFetchingDiscoverFromCloud = false
+                isLoadingDiscover = false
+            }
+        }
 
         let topics = preferredDiscoverTopics()
-        let result = await LiveDiscoverService.shared.fetchFeedResult(
+        let result = await discoverService.fetchFeedResult(
             topics: topics,
             forceRefresh: forceRefresh,
             isDeviceOffline: isOfflineMode
         )
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, discoverFetchRequestID == requestID else { return }
 
         switch result {
         case .success(let liveResponse):
@@ -1378,35 +1418,170 @@ public final class ReaderPodAppStore {
         }
     }
 
-    public func sendDiscoverSignal(itemURL: String, signal: String, section: String? = nil) {
+    /// Triggers a non-blocking background refresh when Discover's cache is stale (after
+    /// `.open`/`.save`/`.dismiss`) or past its passive TTL (> 600s), without flashing a
+    /// loading skeleton or dropping offline cached cards.
+    public func refreshDiscoverIfStale() async {
+        if liveDiscoverSections.isEmpty,
+           let cached = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
+            applyLiveDiscoverResponse(cached)
+        }
+        guard !isOfflineMode else { return }
+        let topics = preferredDiscoverTopics()
+        guard liveDiscoverSections.isEmpty || discoverService.isFeedCacheStaleOrExpired(topics: topics) else {
+            return
+        }
+        await fetchDiscoverFromCloud(forceRefresh: false)
+    }
+
+    /// Canonical Discover user-signal handler used across all Discover surfaces.
+    /// Synchronously marks the local feed cache stale (preserving offline fallback) before
+    /// firing the non-blocking `POST /v1/discover/signals` request.
+    public func recordDiscoverSignal(
+        _ signal: DiscoverSignalKind,
+        itemURL: String,
+        section: String? = nil,
+        topics: [String] = [],
+        sourceDomain: String? = nil
+    ) {
         let trimmed = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        if signal.removesItemFromFeedCache {
+            let normalizedTarget = LiveDiscoverService.normalizedCanonicalURLKey(trimmed)
+            _ = discoverService.pruneCachedFeedImmediately { card in
+                !normalizedTarget.isEmpty
+                    && LiveDiscoverService.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTarget
+            }
+        } else if signal.invalidatesFeedFreshness {
+            discoverService.markFeedCacheStaleImmediately()
+        }
+
         LiveServicesManager.track(
             "discover_signal_sent",
             properties: [
-                "signal": signal,
+                "signal": signal.rawValue,
                 "section": section ?? "unknown"
             ]
         )
-        Task {
-            await LiveDiscoverService.shared.sendSignal(
+        let service = discoverService
+        trackPendingDiscoverSignal {
+            await service.recordSignal(
+                signal,
                 itemURL: trimmed,
-                signal: signal,
-                section: section
+                section: section,
+                topics: topics,
+                sourceDomain: sourceDomain
             )
         }
+    }
+
+    public func recordDiscoverSignal(
+        _ signal: DiscoverSignalKind,
+        card: DiscoverCardItem,
+        section: String? = nil
+    ) {
+        recordDiscoverSignal(
+            signal,
+            itemURL: card.canonicalURL,
+            section: section,
+            topics: card.topics,
+            sourceDomain: card.sourceDomain
+        )
+    }
+
+    public func sendDiscoverSignal(
+        itemURL: String,
+        signal: String,
+        section: String? = nil,
+        topics: [String] = [],
+        sourceDomain: String? = nil
+    ) {
+        let normalized = signal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let kind = DiscoverSignalKind(rawValue: normalized) {
+            recordDiscoverSignal(
+                kind,
+                itemURL: itemURL,
+                section: section,
+                topics: topics,
+                sourceDomain: sourceDomain
+            )
+            return
+        }
+        let trimmed = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !normalized.isEmpty else { return }
+        discoverService.markFeedCacheStaleImmediately()
+        LiveServicesManager.track(
+            "discover_signal_sent",
+            properties: [
+                "signal": normalized,
+                "section": section ?? "unknown"
+            ]
+        )
+        let service = discoverService
+        trackPendingDiscoverSignal {
+            await service.sendSignal(
+                itemURL: trimmed,
+                signal: normalized,
+                section: section,
+                topics: topics,
+                sourceDomain: sourceDomain
+            )
+        }
+    }
+
+    internal func trackPendingDiscoverSignal(_ operation: @escaping @Sendable () async -> Void) {
+        let taskID = UUID()
+        let task = Task { [weak self] in
+            await operation()
+            await MainActor.run {
+                _ = self?.pendingDiscoverSignalTasks.removeValue(forKey: taskID)
+            }
+        }
+        pendingDiscoverSignalTasks[taskID] = task
+    }
+
+    internal func waitForPendingDiscoverSignals() async {
+        while !pendingDiscoverSignalTasks.isEmpty {
+            let tasks = Array(pendingDiscoverSignalTasks.values)
+            for task in tasks {
+                await task.value
+            }
+        }
+    }
+
+    @discardableResult
+    public func resetDiscoverHiddenPreferences(scope: String = "dismissals") async -> Bool {
+        await discoverService.resetHiddenPreferences(scope: scope)
     }
 
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
         guard !mapped.liveSections.isEmpty else { return }
-        let allCards = mapped.liveSections.flatMap(\.items)
+        let filteredLiveSections = mapped.liveSections.compactMap { section -> LiveDiscoverSectionModel? in
+            let remaining = section.items.filter { !isCardDismissed($0) }
+            guard !remaining.isEmpty else { return nil }
+            return LiveDiscoverSectionModel(
+                slug: section.slug,
+                title: section.title,
+                subtitle: section.subtitle,
+                isPersonalized: section.isPersonalized,
+                items: remaining
+            )
+        }
+        let filteredCatalogSections = mapped.catalogSections.compactMap { section -> DiscoverSectionModel? in
+            let remaining = section.items.filter { !isCardDismissed($0) }
+            guard !remaining.isEmpty else { return nil }
+            return DiscoverSectionModel(key: section.key, items: remaining)
+        }
+        let allCards = filteredLiveSections.flatMap(\.items)
         // Immediately hydrate Frame-0 author avatars & registry IDs for every Discover card.
         AuthorDirectory.hydrateDiscoverCards(allCards)
         // Immediately hydrate Frame-0 permanent R2 publisher brand metadata & warm R2 logo assets.
         hydrateDiscoverPublisherBrands(allCards)
-        liveDiscoverSections = mapped.liveSections
-        discoverCatalog = mapped.catalogSections
+        liveDiscoverSections = filteredLiveSections
+        discoverCatalog = filteredCatalogSections
+        lastDismissedFeedBackup = nil
         discoverRankingEngine = response.rankingEngine
         discoverErrorMessage = nil
         discoverErrorCategory = nil

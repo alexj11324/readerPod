@@ -563,10 +563,31 @@ private struct LiveDiscoverRelatedResponse: Decodable {
     }
 }
 
+public enum DiscoverSignalKind: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
+    case open = "open"
+    case save = "save"
+    case thumbsUp = "thumbs_up"
+    case thumbsDown = "thumbs_down"
+    case dismiss = "dismiss"
+    case undoNotInterested = "undo_not_interested"
+
+    /// Whether recording this interaction invalidates passive feed freshness so the next
+    /// online Discover visit fetches server-rotated rankings while preserving the offline cache.
+    public var invalidatesFeedFreshness: Bool { true }
+
+    /// Whether this signal optimistically removes the article from all sections in the live
+    /// Discover feed and persisted offline cache.
+    public var removesItemFromFeedCache: Bool {
+        self == .dismiss || self == .thumbsDown
+    }
+}
+
 private struct LiveDiscoverSignalPayload: Encodable, Sendable {
     let itemURL: String
     let signal: String
     let section: String?
+    let topics: [String]?
+    let sourceDomain: String?
     let userID: String?
     let timestamp: String
 
@@ -574,6 +595,8 @@ private struct LiveDiscoverSignalPayload: Encodable, Sendable {
         case itemURL = "item_url"
         case signal
         case section
+        case topics
+        case sourceDomain = "source_domain"
         case userID = "user_id"
         case timestamp
     }
@@ -587,26 +610,329 @@ private struct CachedDiscoverFeedEnvelope: Codable, Sendable {
     let cachedAt: Date
     let topicsKey: String
     let response: LiveDiscoverFeedResponse
+    let isStale: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case cachedAt
+        case topicsKey
+        case response
+        case isStale
+    }
+
+    init(
+        cachedAt: Date,
+        topicsKey: String,
+        response: LiveDiscoverFeedResponse,
+        isStale: Bool = false
+    ) {
+        self.cachedAt = cachedAt
+        self.topicsKey = topicsKey
+        self.response = response
+        self.isStale = isStale
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.cachedAt = try container.decode(Date.self, forKey: .cachedAt)
+        self.topicsKey = try container.decode(String.self, forKey: .topicsKey)
+        self.response = try container.decode(LiveDiscoverFeedResponse.self, forKey: .response)
+        self.isStale = try container.decodeIfPresent(Bool.self, forKey: .isStale) ?? false
+    }
+}
+
+/// Lock-protected in-memory + bounded disk cache for Discover feed snapshots.
+/// Supports synchronous non-blocking freshness checks and in-memory staleness/pruning from `@MainActor`
+/// without performing disk writes on the main thread, while preserving the last cached payload for offline fallback.
+private final class DiscoverFeedCacheStore: Sendable {
+    private struct State: Sendable {
+        var loadedFromDisk: Bool = false
+        var envelope: CachedDiscoverFeedEnvelope? = nil
+        var markedStaleWithoutEnvelope: Bool = false
+        var mutationGeneration: UInt64 = 0
+    }
+
+    private let fileURL: URL?
+    private let maxCacheBytes: Int
+    private let nowProvider: @Sendable () -> Date
+    private let logger: Logger
+    private let state = OSAllocatedUnfairLock<State>(initialState: State())
+
+    init(
+        fileURL: URL?,
+        maxCacheBytes: Int,
+        nowProvider: @escaping @Sendable () -> Date,
+        logger: Logger
+    ) {
+        self.fileURL = fileURL
+        self.maxCacheBytes = maxCacheBytes
+        self.nowProvider = nowProvider
+        self.logger = logger
+    }
+
+    func loadSnapshot(allowExpired: Bool, ttlSeconds: TimeInterval) -> LiveDiscoverFeedResponse? {
+        let now = nowProvider()
+        let (envelope, markedStaleWithoutEnvelope) = readLockedEnvelope()
+        guard let envelope else { return nil }
+        if !allowExpired {
+            guard !markedStaleWithoutEnvelope,
+                  !envelope.isStale,
+                  now.timeIntervalSince(envelope.cachedAt) <= ttlSeconds,
+                  !envelope.response.sections.isEmpty else {
+                return nil
+            }
+        }
+        return envelope.response
+    }
+
+    func freshSnapshot(forTopicsKey topicsKey: String, ttlSeconds: TimeInterval) -> LiveDiscoverFeedResponse? {
+        let now = nowProvider()
+        let (envelope, markedStaleWithoutEnvelope) = readLockedEnvelope()
+        guard let envelope,
+              !markedStaleWithoutEnvelope,
+              !envelope.isStale,
+              envelope.topicsKey == topicsKey,
+              now.timeIntervalSince(envelope.cachedAt) <= ttlSeconds,
+              !envelope.response.sections.isEmpty else {
+            return nil
+        }
+        return envelope.response
+    }
+
+    func isStaleOrExpired(topicsKey: String, ttlSeconds: TimeInterval) -> Bool {
+        freshSnapshot(forTopicsKey: topicsKey, ttlSeconds: ttlSeconds) == nil
+    }
+
+    func currentGeneration() -> UInt64 {
+        state.withLock { $0.mutationGeneration }
+    }
+
+    func currentEnvelopeForPersistence() -> CachedDiscoverFeedEnvelope? {
+        readLockedEnvelope().envelope
+    }
+
+    @discardableResult
+    func markStaleInMemory() -> CachedDiscoverFeedEnvelope? {
+        ensureLoadedFromDiskIfNeeded()
+        return state.withLock { state in
+            state.mutationGeneration &+= 1
+            guard let existing = state.envelope else {
+                state.markedStaleWithoutEnvelope = true
+                return nil
+            }
+            let updated = CachedDiscoverFeedEnvelope(
+                cachedAt: existing.cachedAt,
+                topicsKey: existing.topicsKey,
+                response: existing.response,
+                isStale: true
+            )
+            state.envelope = updated
+            return updated
+        }
+    }
+
+    func pruneInMemory(
+        matching shouldRemove: @Sendable (LiveDiscoverCard) -> Bool,
+        markStale: Bool = true
+    ) -> (previous: LiveDiscoverFeedResponse?, updated: CachedDiscoverFeedEnvelope?) {
+        ensureLoadedFromDiskIfNeeded()
+        return state.withLock { state in
+            state.mutationGeneration &+= 1
+            guard let existing = state.envelope else {
+                if markStale {
+                    state.markedStaleWithoutEnvelope = true
+                }
+                return (nil, nil)
+            }
+            let prunedSections = existing.response.sections.compactMap { section -> LiveDiscoverSection? in
+                let remaining = section.cards.filter { !shouldRemove($0) }
+                guard !remaining.isEmpty else { return nil }
+                return LiveDiscoverSection(
+                    sectionKey: section.sectionKey,
+                    title: section.title,
+                    subtitle: section.subtitle,
+                    cards: remaining
+                )
+            }
+            let prunedResponse = LiveDiscoverFeedResponse(
+                personalizationState: existing.response.personalizationState,
+                rankingEngine: existing.response.rankingEngine,
+                generatedAt: existing.response.generatedAt,
+                sections: prunedSections
+            )
+            let updated = CachedDiscoverFeedEnvelope(
+                cachedAt: existing.cachedAt,
+                topicsKey: existing.topicsKey,
+                response: prunedResponse,
+                isStale: markStale || existing.isStale
+            )
+            state.envelope = updated
+            return (existing.response, updated)
+        }
+    }
+
+    @discardableResult
+    func restoreInMemory(
+        response: LiveDiscoverFeedResponse,
+        isStale: Bool = true
+    ) -> CachedDiscoverFeedEnvelope {
+        ensureLoadedFromDiskIfNeeded()
+        let now = nowProvider()
+        return state.withLock { state in
+            state.mutationGeneration &+= 1
+            let restored = CachedDiscoverFeedEnvelope(
+                cachedAt: state.envelope?.cachedAt ?? now,
+                topicsKey: state.envelope?.topicsKey ?? "",
+                response: response,
+                isStale: isStale
+            )
+            state.envelope = restored
+            if !isStale {
+                state.markedStaleWithoutEnvelope = false
+            }
+            return restored
+        }
+    }
+
+    func storeFreshInMemory(
+        response: LiveDiscoverFeedResponse,
+        topicsKey: String,
+        expectedGeneration: UInt64
+    ) -> CachedDiscoverFeedEnvelope {
+        let now = nowProvider()
+        return state.withLock { state in
+            let becameStaleDuringFetch = state.mutationGeneration != expectedGeneration
+            if !becameStaleDuringFetch {
+                state.markedStaleWithoutEnvelope = false
+            }
+            let envelope = CachedDiscoverFeedEnvelope(
+                cachedAt: now,
+                topicsKey: topicsKey,
+                response: response,
+                isStale: becameStaleDuringFetch
+            )
+            state.loadedFromDisk = true
+            state.envelope = envelope
+            return envelope
+        }
+    }
+
+    func persistToDisk(_ envelope: CachedDiscoverFeedEnvelope) {
+        guard let url = fileURL else { return }
+        do {
+            let directory = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(envelope)
+            guard data.count <= maxCacheBytes else {
+                logger.warning("Skipping Discover disk cache write (\(data.count) bytes exceeds cap)")
+                return
+            }
+            try data.write(to: url, options: [.atomic])
+        } catch {
+            logger.warning("Failed to persist Discover disk cache: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func clearAll() {
+        state.withLock { state in
+            state.loadedFromDisk = true
+            state.envelope = nil
+            state.markedStaleWithoutEnvelope = false
+            state.mutationGeneration &+= 1
+        }
+        guard let url = fileURL else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func readLockedEnvelope() -> (envelope: CachedDiscoverFeedEnvelope?, markedStaleWithoutEnvelope: Bool) {
+        ensureLoadedFromDiskIfNeeded()
+        return state.withLock { ($0.envelope, $0.markedStaleWithoutEnvelope) }
+    }
+
+    private func ensureLoadedFromDiskIfNeeded() {
+        let alreadyLoaded = state.withLock { $0.loadedFromDisk }
+        guard !alreadyLoaded else { return }
+        let diskEnvelope = readEnvelopeFromDisk()
+        state.withLock { state in
+            guard !state.loadedFromDisk else { return }
+            state.loadedFromDisk = true
+            if state.envelope == nil, let diskEnvelope {
+                if state.markedStaleWithoutEnvelope {
+                    state.envelope = CachedDiscoverFeedEnvelope(
+                        cachedAt: diskEnvelope.cachedAt,
+                        topicsKey: diskEnvelope.topicsKey,
+                        response: diskEnvelope.response,
+                        isStale: true
+                    )
+                } else {
+                    state.envelope = diskEnvelope
+                }
+            }
+        }
+    }
+
+    private func readEnvelopeFromDisk() -> CachedDiscoverFeedEnvelope? {
+        guard let url = fileURL,
+              FileManager.default.fileExists(atPath: url.path) else {
+            return nil
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            guard data.count <= maxCacheBytes else {
+                try? FileManager.default.removeItem(at: url)
+                return nil
+            }
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            return try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
+        } catch {
+            logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
 }
 
 // MARK: - Live Discover Service (ResilientHTTPClient + Bounded Disk Cache)
 
 public actor LiveDiscoverService {
     public static let shared = LiveDiscoverService()
-    public static let cacheTTLSeconds: TimeInterval = 30 * 60
+    /// Passive cache TTL (10 minutes) so returning later in the day picks up new publications
+    /// and server-side rotation automatically, while preserving the cached snapshot for offline fallback.
+    public static let cacheTTLSeconds: TimeInterval = 10 * 60
     public static let maxCacheBytes: Int = 2 * 1024 * 1024
 
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveDiscoverService")
     private let httpClient: ResilientHTTPClient
     private let interactiveHTTPClient: ResilientHTTPClient
+    private nonisolated let cacheStore: DiscoverFeedCacheStore
+    private let apiBaseURLProvider: @Sendable () -> URL
+    private let userIDProvider: @Sendable () async -> String?
+    private let authTokenProvider: @Sendable () async -> String?
+    private let nowProvider: @Sendable () -> Date
 
     public init(
         httpClient: ResilientHTTPClient = .shared,
-        interactiveHTTPClient: ResilientHTTPClient? = nil
+        interactiveHTTPClient: ResilientHTTPClient? = nil,
+        cacheFileURL: URL? = LiveDiscoverService.cacheFileURL,
+        apiBaseURLProvider: @escaping @Sendable () -> URL = { LiveServicesManager.apiBaseURL },
+        userIDProvider: @escaping @Sendable () async -> String? = { await MainActor.run { LiveServicesManager.currentUserID } },
+        authTokenProvider: @escaping @Sendable () async -> String? = { try? await ClerkAuthTokenProvider().bearerToken() },
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.httpClient = httpClient
         self.interactiveHTTPClient = interactiveHTTPClient
             ?? (httpClient === ResilientHTTPClient.shared ? .interactive : httpClient)
+        self.apiBaseURLProvider = apiBaseURLProvider
+        self.userIDProvider = userIDProvider
+        self.authTokenProvider = authTokenProvider
+        self.nowProvider = nowProvider
+        self.cacheStore = DiscoverFeedCacheStore(
+            fileURL: cacheFileURL,
+            maxCacheBytes: Self.maxCacheBytes,
+            nowProvider: nowProvider,
+            logger: Self.logger
+        )
     }
 
     public nonisolated static var cacheFileURL: URL? {
@@ -618,18 +944,97 @@ public actor LiveDiscoverService {
             .appendingPathComponent("discover_feed_v1.json")
     }
 
-    /// Synchronously loads the persisted disk-cached Discover feed for instant launch hydration.
+    /// Synchronously loads the persisted disk-cached Discover feed for instant launch hydration
+    /// and offline fallback.
     public nonisolated static func loadCachedFeedSnapshot(allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
-        guard let envelope = readCacheEnvelope() else { return nil }
-        if !allowExpired, Date().timeIntervalSince(envelope.cachedAt) > cacheTTLSeconds {
-            return nil
+        shared.loadCachedFeedSnapshot(allowExpired: allowExpired)
+    }
+
+    /// Synchronously loads this service's cached Discover feed snapshot.
+    /// When `allowExpired` is `true`, stale or TTL-expired snapshots are still returned so
+    /// offline mode always displays the last refreshed result.
+    public nonisolated func loadCachedFeedSnapshot(allowExpired: Bool = true) -> LiveDiscoverFeedResponse? {
+        cacheStore.loadSnapshot(allowExpired: allowExpired, ttlSeconds: Self.cacheTTLSeconds)
+    }
+
+    /// Returns `true` if no fresh cached snapshot matches `topics` (missing, marked stale after
+    /// interaction, or older than `cacheTTLSeconds`).
+    public nonisolated func isFeedCacheStaleOrExpired(topics: [String] = []) -> Bool {
+        let topicsKey = Self.normalizeTopics(topics).joined(separator: ",")
+        return cacheStore.isStaleOrExpired(topicsKey: topicsKey, ttlSeconds: Self.cacheTTLSeconds)
+    }
+
+    /// Synchronously marks the in-memory cache stale without deleting the cached snapshot payload
+    /// or performing main-thread disk I/O. Follow up with `markFeedCacheStale()` or `persistCurrentCacheEnvelope()`
+    /// to persist the staleness flag to disk.
+    public nonisolated func markFeedCacheStaleImmediately() {
+        _ = cacheStore.markStaleInMemory()
+    }
+
+    /// Synchronously removes matching cards across all sections in the in-memory cached snapshot
+    /// and marks the cache stale, returning the previous snapshot for Undo support.
+    public nonisolated func pruneCachedFeedImmediately(
+        matching shouldRemove: @Sendable (LiveDiscoverCard) -> Bool
+    ) -> LiveDiscoverFeedResponse? {
+        cacheStore.pruneInMemory(matching: shouldRemove, markStale: true).previous
+    }
+
+    /// Synchronously restores a previously backed-up snapshot in memory (used for Undo),
+    /// keeping the cache marked stale so the next online visit re-syncs with the server.
+    public nonisolated func restoreCachedFeedImmediately(_ response: LiveDiscoverFeedResponse) {
+        _ = cacheStore.restoreInMemory(response: response, isStale: true)
+    }
+
+    /// Clears both the in-memory and on-disk Discover feed cache (sign-out / cache wipe only).
+    public nonisolated func clearCachedFeed() {
+        cacheStore.clearAll()
+    }
+
+    /// Marks the feed cache stale in memory AND persists the staleness flag to disk
+    /// WITHOUT deleting the cached snapshot payload so offline fallback remains intact.
+    public func markFeedCacheStale() {
+        if let updated = cacheStore.markStaleInMemory() {
+            cacheStore.persistToDisk(updated)
         }
-        return envelope.response
+    }
+
+    /// Persists the current in-memory cache envelope atomically to disk off the main thread.
+    public func persistCurrentCacheEnvelope() {
+        if let envelope = cacheStore.currentEnvelopeForPersistence() {
+            cacheStore.persistToDisk(envelope)
+        }
+    }
+
+    /// Removes cards matching `itemURL` (or any ID in `matchingIDs`) from every section in the
+    /// cached snapshot, marks the cache stale, and persists the updated snapshot to disk.
+    public func pruneCachedFeed(removingURL itemURL: String, matchingIDs: Set<String> = []) {
+        let normalizedTargetURL = Self.normalizedCanonicalURLKey(itemURL)
+        guard !normalizedTargetURL.isEmpty || !matchingIDs.isEmpty else {
+            markFeedCacheStale()
+            return
+        }
+        let (_, updated) = cacheStore.pruneInMemory(
+            matching: { card in
+                if !matchingIDs.isEmpty && (matchingIDs.contains(card.catalogItemID) || matchingIDs.contains(card.articleID)) {
+                    return true
+                }
+                if !normalizedTargetURL.isEmpty
+                    && Self.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTargetURL {
+                    return true
+                }
+                return false
+            },
+            markStale: true
+        )
+        if let updated {
+            cacheStore.persistToDisk(updated)
+        }
     }
 
     /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL
-    /// and preserving the honest `AppNetworkErrorCategory` on failure.
+    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 10-minute passive TTL,
+    /// bypassing local cache when stale or explicitly force-refreshed, and preserving the last
+    /// cached snapshot + honest `AppNetworkErrorCategory` on failure.
     public func fetchFeedResult(
         topics: [String] = [],
         forceRefresh: Bool = false,
@@ -639,14 +1044,12 @@ public actor LiveDiscoverService {
         let topicsKey = normalizedTopics.joined(separator: ",")
 
         if !forceRefresh,
-           let cached = Self.readCacheEnvelope(),
-           cached.topicsKey == topicsKey,
-           Date().timeIntervalSince(cached.cachedAt) <= Self.cacheTTLSeconds,
-           !cached.response.sections.isEmpty {
-            return .success(cached.response)
+           let cached = cacheStore.freshSnapshot(forTopicsKey: topicsKey, ttlSeconds: Self.cacheTTLSeconds) {
+            return .success(cached)
         }
 
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/feed")
+        let startGeneration = cacheStore.currentGeneration()
+        let endpoint = apiBaseURLProvider().appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return .failure(.serverUnavailable(statusCode: nil))
         }
@@ -655,7 +1058,7 @@ public actor LiveDiscoverService {
         if !topicsKey.isEmpty {
             queryItems.append(URLQueryItem(name: "topics", value: topicsKey))
         }
-        if let userID = await MainActor.run(body: { LiveServicesManager.currentUserID }), !userID.isEmpty {
+        if let userID = await userIDProvider(), !userID.isEmpty {
             queryItems.append(URLQueryItem(name: "user_id", value: userID))
         }
         if forceRefresh {
@@ -671,10 +1074,13 @@ public actor LiveDiscoverService {
 
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
-        request.cachePolicy = forceRefresh ? .reloadIgnoringLocalCacheData : .useProtocolCachePolicy
+        // LiveDiscoverService manages its own 10-minute bounded disk cache and staleness flags;
+        // once a network refresh is triggered (forceRefresh, stale, or expired), bypass URLCache
+        // so server-side rotation is never replayed from an older HTTP cache entry.
+        request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = forceRefresh ? 10 : 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+        if let token = await authTokenProvider(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -711,9 +1117,12 @@ public actor LiveDiscoverService {
             guard !decoded.sections.isEmpty else {
                 return .failure(.serverUnavailable(statusCode: nil))
             }
-            Self.writeCacheEnvelope(
-                CachedDiscoverFeedEnvelope(cachedAt: Date(), topicsKey: topicsKey, response: decoded)
+            let envelope = cacheStore.storeFreshInMemory(
+                response: decoded,
+                topicsKey: topicsKey,
+                expectedGeneration: startGeneration
             )
+            cacheStore.persistToDisk(envelope)
             return .success(decoded)
         } catch {
             let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
@@ -725,30 +1134,101 @@ public actor LiveDiscoverService {
     }
 
     /// Fetches the live 6-section Discover feed (`GET <API_BASE_URL>/discover/feed`),
-    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 30-minute TTL.
-    public func fetchFeed(topics: [String] = [], forceRefresh: Bool = false) async -> LiveDiscoverFeedResponse? {
-        switch await fetchFeedResult(topics: topics, forceRefresh: forceRefresh) {
+    /// caching to `Library/Caches/ReaderPod/discover_feed_v1.json` with a 10-minute TTL
+    /// and falling back to the last persisted cached snapshot when offline or network fails.
+    public func fetchFeed(
+        topics: [String] = [],
+        forceRefresh: Bool = false,
+        isDeviceOffline: Bool = false
+    ) async -> LiveDiscoverFeedResponse? {
+        switch await fetchFeedResult(topics: topics, forceRefresh: forceRefresh, isDeviceOffline: isDeviceOffline) {
         case .success(let response):
             return response
         case .failure:
-            return forceRefresh ? nil : Self.readCacheEnvelope()?.response
+            return forceRefresh ? nil : cacheStore.loadSnapshot(allowExpired: true, ttlSeconds: Self.cacheTTLSeconds)
         }
+    }
+
+    /// Canonical user-signal reporter (`open`, `save`, `thumbs_up`, `thumbs_down`, `dismiss`, `undo_not_interested`)
+    /// to `POST <API_BASE_URL>/discover/signals`.
+    /// Immediately marks the local Discover cache stale (preserving offline fallback) and, for
+    /// dismissal signals, prunes the dismissed article from every section in the cached snapshot.
+    public func recordSignal(
+        _ signal: DiscoverSignalKind,
+        itemURL: String,
+        section: String? = nil,
+        topics: [String] = [],
+        sourceDomain: String? = nil
+    ) async {
+        let trimmedURL = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return }
+
+        if signal.removesItemFromFeedCache {
+            pruneCachedFeed(removingURL: trimmedURL)
+        } else if signal.invalidatesFeedFreshness {
+            markFeedCacheStale()
+        }
+
+        await postSignalRequest(
+            itemURL: trimmedURL,
+            signal: signal.rawValue,
+            section: section,
+            topics: topics,
+            sourceDomain: sourceDomain
+        )
     }
 
     /// Fires a non-blocking user feedback signal (`open`, `save`, `thumbs_up`, `thumbs_down`, `dismiss`)
     /// to `POST <API_BASE_URL>/discover/signals`.
-    public func sendSignal(itemURL: String, signal: String, section: String? = nil) async {
+    public func sendSignal(
+        itemURL: String,
+        signal: String,
+        section: String? = nil,
+        topics: [String] = [],
+        sourceDomain: String? = nil
+    ) async {
+        let normalized = signal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let kind = DiscoverSignalKind(rawValue: normalized) {
+            await recordSignal(
+                kind,
+                itemURL: itemURL,
+                section: section,
+                topics: topics,
+                sourceDomain: sourceDomain
+            )
+            return
+        }
         let trimmedURL = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedURL.isEmpty else { return }
-
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/signals")
-        let userID = await MainActor.run(body: { LiveServicesManager.currentUserID })
-        let payload = LiveDiscoverSignalPayload(
+        guard !trimmedURL.isEmpty, !normalized.isEmpty else { return }
+        markFeedCacheStale()
+        await postSignalRequest(
             itemURL: trimmedURL,
+            signal: normalized,
+            section: section,
+            topics: topics,
+            sourceDomain: sourceDomain
+        )
+    }
+
+    private func postSignalRequest(
+        itemURL: String,
+        signal: String,
+        section: String?,
+        topics: [String],
+        sourceDomain: String?
+    ) async {
+        let endpoint = apiBaseURLProvider().appendingPathComponent("discover/signals")
+        let userID = await userIDProvider()
+        let cleanedTopics = Self.normalizeTopics(topics)
+        let cleanedDomain = sourceDomain?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let payload = LiveDiscoverSignalPayload(
+            itemURL: itemURL,
             signal: signal,
             section: section,
+            topics: cleanedTopics.isEmpty ? nil : cleanedTopics,
+            sourceDomain: (cleanedDomain?.isEmpty == false) ? cleanedDomain : nil,
             userID: userID,
-            timestamp: Date().formatted(.iso8601)
+            timestamp: nowProvider().formatted(.iso8601)
         )
 
         guard let body = try? JSONEncoder().encode(payload) else { return }
@@ -759,7 +1239,7 @@ public actor LiveDiscoverService {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+        if let token = await authTokenProvider(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -786,12 +1266,12 @@ public actor LiveDiscoverService {
             )
         ).sorted()
 
-        guard let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
+        guard let token = await authTokenProvider(), !token.isEmpty else {
             Self.logger.debug("Skipping server Discover topic sync: no active bearer token")
             return false
         }
 
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/preferences")
+        let endpoint = apiBaseURLProvider().appendingPathComponent("discover/preferences")
         struct TopicPreferencesPayload: Encodable {
             let preferred_topics: [String]
         }
@@ -814,6 +1294,7 @@ public actor LiveDiscoverService {
                 Self.logger.warning("Discover preferred topics update returned HTTP \(status)")
                 return false
             }
+            markFeedCacheStale()
             return true
         } catch {
             Self.logger.warning("Discover preferred topics update failed: \(error.localizedDescription, privacy: .public)")
@@ -826,12 +1307,12 @@ public actor LiveDiscoverService {
     /// Returns `true` when the backend confirms the reset (HTTP 2xx).
     @discardableResult
     public func resetHiddenPreferences(scope: String = "dismissals") async -> Bool {
-        guard let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty else {
+        guard let token = await authTokenProvider(), !token.isEmpty else {
             Self.logger.debug("Skipping server Discover preference reset: no active bearer token")
             return false
         }
 
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/preferences/reset")
+        let endpoint = apiBaseURLProvider().appendingPathComponent("discover/preferences/reset")
         guard let body = try? JSONEncoder().encode(LiveDiscoverResetPreferencesPayload(scope: scope)) else {
             return false
         }
@@ -852,6 +1333,7 @@ public actor LiveDiscoverService {
                 Self.logger.warning("Discover preferences reset returned HTTP \(status)")
                 return false
             }
+            markFeedCacheStale()
             return true
         } catch {
             Self.logger.warning("Discover preferences reset failed: \(error.localizedDescription, privacy: .public)")
@@ -861,7 +1343,7 @@ public actor LiveDiscoverService {
 
     /// Queries `GET <API_BASE_URL>/discover/related` for live `"More like this"` recommendations.
     public func fetchRelated(url: String, title: String, limit: Int = 6) async -> [LiveDiscoverCard] {
-        let endpoint = LiveServicesManager.apiBaseURL.appendingPathComponent("discover/related")
+        let endpoint = apiBaseURLProvider().appendingPathComponent("discover/related")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return []
         }
@@ -885,7 +1367,7 @@ public actor LiveDiscoverService {
         request.httpMethod = "GET"
         request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = try? await ClerkAuthTokenProvider().bearerToken(), !token.isEmpty {
+        if let token = await authTokenProvider(), !token.isEmpty {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
@@ -949,51 +1431,39 @@ public actor LiveDiscoverService {
         return (liveSections, catalogSections)
     }
 
-    // MARK: - Private Disk Cache Helpers
+    /// Normalizes a canonical URL for deterministic cache matching & deduplication across sections.
+    public nonisolated static func normalizedCanonicalURLKey(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var components = URLComponents(string: trimmed) else {
+            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        components.scheme = components.scheme?.lowercased()
+        if let host = components.host?.lowercased() {
+            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+        }
+        if let queryItems = components.queryItems {
+            let filtered = queryItems.filter {
+                let name = $0.name.lowercased()
+                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
+            }
+            components.queryItems = filtered.isEmpty ? nil : filtered
+        }
+        components.fragment = nil
+        var result = (components.string ?? trimmed).lowercased()
+        while result.hasSuffix("/") {
+            result.removeLast()
+        }
+        return result
+    }
 
-    private static func normalizeTopics(_ topics: [String]) -> [String] {
+    // MARK: - Private Helpers
+
+    private nonisolated static func normalizeTopics(_ topics: [String]) -> [String] {
         var seen: Set<String> = []
         return topics
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
             .sorted()
-    }
-
-    private nonisolated static func readCacheEnvelope() -> CachedDiscoverFeedEnvelope? {
-        guard let url = cacheFileURL,
-              FileManager.default.fileExists(atPath: url.path) else {
-            return nil
-        }
-        do {
-            let data = try Data(contentsOf: url)
-            guard data.count <= maxCacheBytes else {
-                try? FileManager.default.removeItem(at: url)
-                return nil
-            }
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(CachedDiscoverFeedEnvelope.self, from: data)
-        } catch {
-            logger.debug("Ignoring unreadable Discover disk cache: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
-    }
-
-    private nonisolated static func writeCacheEnvelope(_ envelope: CachedDiscoverFeedEnvelope) {
-        guard let url = cacheFileURL else { return }
-        do {
-            let directory = url.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-            let encoder = JSONEncoder()
-            encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(envelope)
-            guard data.count <= maxCacheBytes else {
-                logger.warning("Skipping Discover disk cache write (\(data.count) bytes exceeds cap)")
-                return
-            }
-            try data.write(to: url, options: [.atomic])
-        } catch {
-            logger.warning("Failed to persist Discover disk cache: \(error.localizedDescription, privacy: .public)")
-        }
     }
 }

@@ -173,7 +173,10 @@ extension ArticleReaderView {
                 seedURL: liveItem.canonicalURL,
                 candidates: similarCandidates,
                 store: store,
-                onOpen: { card in activeSheet = nil; pushedReaderArticle = store.makePreviewItem(from: card) }
+                onOpen: { card in
+                    activeSheet = nil
+                    pushedReaderArticle = store.openDiscoverCardPreview(card, section: "related")
+                }
             )
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
