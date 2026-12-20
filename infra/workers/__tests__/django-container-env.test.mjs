@@ -208,3 +208,33 @@ it("optional storage, database and mail settings stay isolated across successive
     }
   }
 });
+
+it("independent account, billing and analytics settings survive restarts without carrying over", () => {
+  const options = {
+    CLERK_SECRET_KEY: "fixture-account-only",
+    REVENUECAT_WEBHOOK_SECRET: "fixture-billing-only",
+    POSTHOG_PROJECT_TOKEN: "fixture-analytics-only",
+    POSTHOG_HOST: "https://analytics.example.org",
+    EMAIL_WORKER_SECRET: "fixture-mail-only",
+  };
+  const entries = Object.entries(options);
+  for (const store of ["sandbox", "production", undefined]) {
+    for (const enabled of ["true", "false", undefined]) {
+      for (let mask = (1 << entries.length) - 1; mask >= 0; mask--) {
+        const input = {
+          ...Object.fromEntries(entries.filter((_, bit) => mask & (1 << bit))),
+          REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT: store,
+          REVENUECAT_DJANGO_MEMBERSHIP_ENABLED: enabled,
+          REVENUECAT_DJANGO_READ_ONLY_API_KEY: "fixture-gateway-only",
+        };
+        const { envVars } = new DjangoBackendContainer({}, input);
+        assert.equal(envVars.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT, store ?? "production");
+        assert.equal(envVars.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED, enabled ?? "false");
+        assert.equal(Object.hasOwn(envVars, "REVENUECAT_DJANGO_READ_ONLY_API_KEY"), false);
+        for (const [name] of entries) {
+          assert.equal(envVars[name], input[name], name + " in combination " + mask);
+        }
+      }
+    }
+  }
+});

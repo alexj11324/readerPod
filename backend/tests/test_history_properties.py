@@ -73,3 +73,33 @@ def test_request_correlation_round_trip_at_every_length():
         assert extract_safe_request_id(value) == (value if 8 <= length <= 64 else "")
         for invalid in ["eyJ" + value, value + "@example.com", value + "/path", value + "?id"]:
             assert not extract_safe_request_id(invalid)
+
+
+@pytest.mark.parametrize("analytics", [None, "", "fixture-analytics-only"])
+@pytest.mark.parametrize("store", [None, "sandbox", "production"])
+@pytest.mark.parametrize("membership", [None, "true", "false"])
+def test_optional_analytics_middleware_loads_independently_of_billing(monkeypatch, analytics, store, membership):
+    """Load a fresh copy of the settings without changing the running Django application."""
+    from runpy import run_path
+
+    from django.utils.module_loading import import_string
+
+    from readerpod import settings as project_settings
+
+    for name, value in {
+        "POSTHOG_PROJECT_TOKEN": analytics,
+        "REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT": store,
+        "REVENUECAT_DJANGO_MEMBERSHIP_ENABLED": membership,
+    }.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+    configured = run_path(project_settings.__file__)
+    middleware = [path for path in configured["MIDDLEWARE"] if path.startswith("posthog.")]
+    assert len(middleware) == int(bool(analytics))
+    for path in middleware:
+        assert callable(import_string(path))
+    assert configured["REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT"] == (store or "production")
+    assert configured["REVENUECAT_DJANGO_MEMBERSHIP_ENABLED"] is (membership == "true")
