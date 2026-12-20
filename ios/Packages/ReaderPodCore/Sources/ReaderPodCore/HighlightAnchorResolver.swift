@@ -23,18 +23,35 @@ public struct UTF16TextRange: Codable, Equatable, Hashable, Sendable {
     public var isEmpty: Bool { length <= 0 }
 
     public init(location: Int, length: Int) {
-        self.location = max(0, location)
-        self.length = max(0, length)
+        // A missing position (including NSNotFound) must never become a
+        // selection at offset zero or produce an unrepresentable upper bound.
+        guard location >= 0, length >= 0, location <= Int.max - length else {
+            self.location = 0
+            self.length = 0
+            return
+        }
+        self.location = location
+        self.length = length
     }
 
     public init(nsRange: NSRange) {
-        if nsRange.location == NSNotFound || nsRange.length <= 0 {
-            self.location = 0
-            self.length = 0
-        } else {
-            self.location = max(0, nsRange.location)
-            self.length = max(0, nsRange.length)
-        }
+        self.init(location: nsRange.length > 0 ? nsRange.location : 0, length: nsRange.length)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            location: values.decode(Int.self, forKey: .location),
+            length: values.decode(Int.self, forKey: .length)
+        )
+    }
+
+    /// Old annotations can carry just one endpoint or an unusable position.
+    /// Retain their text and context for the normal quote recovery path.
+    public static func selection(start: Int?, length: Int?) -> Self? {
+        guard let start, let length else { return nil }
+        let range = Self(location: start, length: length)
+        return range.isEmpty ? nil : range
     }
 
     public var nsRange: NSRange {
@@ -76,13 +93,9 @@ public struct HighlightAnchor: Codable, Equatable, Hashable, Sendable {
         contentVersion: Int = 1
     ) {
         self.locatorID = locatorID
-        if let start = utf16Start, let length = utf16Length, start >= 0, length > 0 {
-            self.utf16Start = start
-            self.utf16Length = length
-        } else {
-            self.utf16Start = nil
-            self.utf16Length = nil
-        }
+        let selection = UTF16TextRange.selection(start: utf16Start, length: utf16Length)
+        self.utf16Start = selection?.location
+        self.utf16Length = selection?.length
         self.quotedText = quotedText
         self.prefixContext = prefixContext?.isEmpty == true ? nil : prefixContext
         self.suffixContext = suffixContext?.isEmpty == true ? nil : suffixContext
@@ -92,12 +105,11 @@ public struct HighlightAnchor: Codable, Equatable, Hashable, Sendable {
     }
 
     public var explicitRange: UTF16TextRange? {
-        guard let start = utf16Start, let length = utf16Length, length > 0 else { return nil }
-        return UTF16TextRange(location: start, length: length)
+        UTF16TextRange.selection(start: utf16Start, length: utf16Length)
     }
 
     public var isLegacyUnanchored: Bool {
-        utf16Start == nil && utf16Length == nil && prefixContext == nil && suffixContext == nil
+        explicitRange == nil && prefixContext == nil && suffixContext == nil
     }
 }
 
@@ -276,7 +288,8 @@ public enum HighlightAnchorResolver {
         }
 
         // Step 1: Exact UTF-16 offset validation (surrogate-pair safe).
-        if let explicit = anchor.explicitRange,
+        let savedRange = anchor.explicitRange
+        if let explicit = savedRange,
            let exactSwiftRange = swiftRange(for: explicit, in: targetText) {
             let candidate = String(targetText.unicodeScalars[exactSwiftRange])
             if quotesMatch(candidate, anchor.quotedText) || quotesMatch(candidate, trimmedQuote) {
@@ -354,7 +367,7 @@ public enum HighlightAnchorResolver {
 
         let scored: [ScoredCandidate] = candidates.map { range in
             let score = contextMatchScore(anchor: anchor, candidate: range, in: targetText)
-            let distance = anchor.utf16Start.map { abs(range.location - $0) } ?? Int.max
+            let distance = savedRange.map { abs(range.location - $0.location) } ?? Int.max
             return ScoredCandidate(range: range, contextScore: score, offsetDistance: distance)
         }
 
@@ -378,7 +391,7 @@ public enum HighlightAnchorResolver {
         }
 
         // Tie-break identical positive context scores ONLY when explicit utf16Start yields a unique closest hit.
-        if anchor.utf16Start != nil {
+        if savedRange != nil {
             let minDistance = topCandidates.map(\.offsetDistance).min() ?? Int.max
             let closest = topCandidates.filter { $0.offsetDistance == minDistance }
             if closest.count == 1, let winner = closest.first {

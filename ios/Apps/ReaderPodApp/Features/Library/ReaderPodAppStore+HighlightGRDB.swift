@@ -7,12 +7,7 @@ import ReaderPodCore
 public extension ReaderAnnotation {
     /// Converts a UI `ReaderAnnotation` into a GRDB `NotebookHighlightRecord` backed by the `highlights` table.
     func toNotebookHighlightRecord(isDeleted: Bool = false) -> NotebookHighlightRecord {
-        let resolvedEnd: Int? = {
-            guard let start = utf16Start, let length = utf16Length, start >= 0, length > 0 else {
-                return nil
-            }
-            return start + length
-        }()
+        let selection = UTF16TextRange.selection(start: utf16Start, length: utf16Length)
         return NotebookHighlightRecord(
             id: id,
             articleID: articleID,
@@ -22,8 +17,8 @@ public extension ReaderAnnotation {
             color: ReaderPodCore.HighlightColor(rawValue: color.rawValue) ?? .yellow,
             createdAt: createdAt,
             updatedAt: updatedAt,
-            utf16Start: resolvedEnd != nil ? utf16Start : nil,
-            utf16End: resolvedEnd,
+            utf16Start: selection?.location,
+            utf16End: selection?.upperBound,
             isDeleted: isDeleted,
             itemID: itemID,
             articleTitle: articleTitle,
