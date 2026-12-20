@@ -108,8 +108,20 @@ public struct MainTabView: View {
         }
     }
 
+    private var tabSelectionBinding: Binding<PrimaryDestination> {
+        Binding(
+            get: { store.selectedPrimaryTab },
+            set: { newValue in
+                if newValue == .discover && store.selectedPrimaryTab == .discover {
+                    store.discoverTabReselectionRevision &+= 1
+                }
+                store.selectedPrimaryTab = newValue
+            }
+        )
+    }
+
     private var tabViewContent: some View {
-        TabView(selection: $store.selectedPrimaryTab) {
+        TabView(selection: tabSelectionBinding) {
             Tab(PrimaryDestination.discover.title, systemImage: PrimaryDestination.discover.systemImage, value: PrimaryDestination.discover) {
                 NavigationStack {
                     DiscoverView(store: store)

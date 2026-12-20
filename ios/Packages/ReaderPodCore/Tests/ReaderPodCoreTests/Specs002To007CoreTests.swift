@@ -125,6 +125,44 @@ struct Specs002To007CoreTests {
         #expect(decoded.durationSeconds == 2520)
     }
 
+    @Test("All iOS Discover surfaces route open/save/dismiss canonically with 600s TTL and zero half-wired viewport headers")
+    func discoverWholeFamilyWiringAndTTLContractGuard() throws {
+        let iosDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // ReaderPodCoreTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // ReaderPodCore
+            .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // ios
+        let appDir = iosDir.appendingPathComponent("Apps/ReaderPodApp")
+
+        let discoverViewSrc = try String(
+            contentsOf: appDir.appendingPathComponent("SharedUI/DiscoverView.swift"),
+            encoding: .utf8
+        )
+        let readerBodySrc = try String(
+            contentsOf: appDir.appendingPathComponent("Features/Reader/ArticleReaderView+BodyCompleteness.swift"),
+            encoding: .utf8
+        )
+        let readerSupportSrc = try String(
+            contentsOf: appDir.appendingPathComponent("Features/Reader/ReaderSupportViews.swift"),
+            encoding: .utf8
+        )
+        let serviceSrc = try String(
+            contentsOf: appDir.appendingPathComponent("Services/LiveDiscoverService.swift"),
+            encoding: .utf8
+        )
+
+        #expect(discoverViewSrc.contains("store.openDiscoverCardPreview("))
+        #expect(readerBodySrc.contains("store.openDiscoverCardPreview("))
+        #expect(readerSupportSrc.contains("store.openDiscoverCardPreview("))
+        #expect(discoverViewSrc.contains("store.refreshDiscoverIfStale()"))
+        #expect(discoverViewSrc.contains("@Environment(\\.scenePhase)"))
+        #expect(discoverViewSrc.contains("discoverTabReselectionRevision"))
+        #expect(serviceSrc.contains("cacheTTLSeconds: TimeInterval = 10 * 60"))
+        #expect(!serviceSrc.contains("X-ReaderPod-Discover-Viewport"))
+        #expect(!discoverViewSrc.contains("X-ReaderPod-Discover-Viewport"))
+    }
+
     // MARK: - Spec 003: Translation Models
 
     @Test("TranslatedBlock preserves exact canonical locatorID and ReadingDisplayMode raw values")

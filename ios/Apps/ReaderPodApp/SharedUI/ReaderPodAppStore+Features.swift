@@ -111,7 +111,7 @@ public extension ReaderPodAppStore {
         excludeID: String? = nil,
         limit: Int = 6
     ) async -> [DiscoverCardItem] {
-        let remoteCards = await LiveDiscoverService.shared.fetchRelated(
+        let remoteCards = await discoverService.fetchRelated(
             url: url ?? "",
             title: title,
             limit: limit
@@ -155,28 +155,41 @@ public extension ReaderPodAppStore {
     }
 
     static func normalizedCanonicalURLKey(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        guard var components = URLComponents(string: trimmed) else {
-            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        }
-        components.scheme = components.scheme?.lowercased()
-        if let host = components.host?.lowercased() {
-            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
-        if let queryItems = components.queryItems {
-            let filtered = queryItems.filter {
-                let name = $0.name.lowercased()
-                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
+        LiveDiscoverService.normalizedCanonicalURLKey(raw)
+    }
+
+    nonisolated static func matchesNotInterestedTarget(
+        _ target: NotInterestedTarget,
+        normalizedTargetURL: String,
+        catalogItemID: String,
+        articleID: String,
+        canonicalURL: String,
+        authors: [String],
+        sourceDomain: String,
+        topics: [String]
+    ) -> Bool {
+        switch target {
+        case .article(let id):
+            if catalogItemID == id || articleID == id {
+                return true
             }
-            components.queryItems = filtered.isEmpty ? nil : filtered
+            if !normalizedTargetURL.isEmpty,
+               LiveDiscoverService.normalizedCanonicalURLKey(canonicalURL) == normalizedTargetURL {
+                return true
+            }
+            return false
+        case .author(let author):
+            return authors.contains { $0.caseInsensitiveCompare(author) == .orderedSame }
+        case .source(let domain):
+            let lhs = AuthorIdentityMatcher.normalizedDomain(from: sourceDomain)
+            let rhs = AuthorIdentityMatcher.normalizedDomain(from: domain)
+            if !lhs.isEmpty && !rhs.isEmpty {
+                return lhs == rhs
+            }
+            return sourceDomain.caseInsensitiveCompare(domain) == .orderedSame
+        case .topic(let topic):
+            return topics.contains { $0.caseInsensitiveCompare(topic) == .orderedSame }
         }
-        components.fragment = nil
-        var result = (components.string ?? trimmed).lowercased()
-        while result.hasSuffix("/") {
-            result.removeLast()
-        }
-        return result
     }
 
     internal func ensureItemsIndexUpToDate() {
@@ -370,6 +383,51 @@ public extension ReaderPodAppStore {
         )
     }
 
+    /// Single canonical Discover open handler across Discover Home, Similar Articles sheets,
+    /// and Reader Next-Similar flows. Always fires `.open` and marks the local Discover cache stale.
+    @discardableResult
+    func openDiscoverCardPreview(
+        _ card: DiscoverCardItem,
+        section: String? = nil
+    ) -> LibraryItemViewModel {
+        let urlKey = Self.normalizedCanonicalURLKey(card.canonicalURL)
+        if !urlKey.isEmpty {
+            openedDiscoverCardMetadataByURLKey[urlKey] = (
+                section: section,
+                topics: card.topics,
+                sourceDomain: card.sourceDomain
+            )
+        }
+        recordDiscoverSignal(.open, card: card, section: section)
+        return makePreviewItem(from: card)
+    }
+
+    private func discoverSignalContext(
+        for item: LibraryItemViewModel
+    ) -> (section: String?, topics: [String], sourceDomain: String)? {
+        let urlKey = Self.normalizedCanonicalURLKey(item.canonicalURL)
+        if !urlKey.isEmpty, let tracked = openedDiscoverCardMetadataByURLKey[urlKey] {
+            return tracked
+        }
+        for section in liveDiscoverSections {
+            if let match = section.items.first(where: { card in
+                (!urlKey.isEmpty && Self.normalizedCanonicalURLKey(card.canonicalURL) == urlKey)
+                    || (!item.articleID.isEmpty && card.articleID == item.articleID)
+            }) {
+                return (section: section.slug, topics: match.topics, sourceDomain: match.sourceDomain)
+            }
+        }
+        for section in discoverCatalog {
+            if let match = section.items.first(where: { card in
+                (!urlKey.isEmpty && Self.normalizedCanonicalURLKey(card.canonicalURL) == urlKey)
+                    || (!item.articleID.isEmpty && card.articleID == item.articleID)
+            }) {
+                return (section: section.key.rawValue, topics: match.topics, sourceDomain: match.sourceDomain)
+            }
+        }
+        return nil
+    }
+
     @discardableResult
     func toggleDiscoverCardInQueue(
         _ card: DiscoverCardItem,
@@ -390,6 +448,15 @@ public extension ReaderPodAppStore {
         _ item: LibraryItemViewModel,
         suppressBanner: Bool = false
     ) -> LibraryItemViewModel {
+        if let discoverContext = discoverSignalContext(for: item) {
+            recordDiscoverSignal(
+                .save,
+                itemURL: item.canonicalURL,
+                section: discoverContext.section,
+                topics: discoverContext.topics,
+                sourceDomain: discoverContext.sourceDomain
+            )
+        }
         if let existing = matchingLibraryItem(
             forCanonicalURL: item.canonicalURL,
             articleID: item.articleID,
@@ -644,7 +711,7 @@ public extension ReaderPodAppStore {
         suppressBanner: Bool = false
     ) -> LibraryItemViewModel {
         if recordSaveSignal {
-            sendDiscoverSignal(itemURL: card.canonicalURL, signal: "save", section: section)
+            recordDiscoverSignal(.save, card: card, section: section)
         }
         if let existing = matchingLibraryItem(forCanonicalURL: card.canonicalURL, articleID: card.articleID) {
             if existing.state != .queue {
@@ -726,37 +793,129 @@ public extension ReaderPodAppStore {
         return newItem
     }
 
-    func markNotInterested(_ target: NotInterestedTarget, itemURL: String? = nil, section: String? = nil) {
+    func markNotInterested(
+        _ target: NotInterestedTarget,
+        card: DiscoverCardItem? = nil,
+        itemURL: String? = nil,
+        section: String? = nil
+    ) {
+        let resolvedURL = card?.canonicalURL ?? itemURL
+        let normalizedTargetURL = resolvedURL.map(Self.normalizedCanonicalURLKey) ?? ""
+
+        let previousCachedResponse = discoverService.pruneCachedFeedImmediately { liveCard in
+            Self.matchesNotInterestedTarget(
+                target,
+                normalizedTargetURL: normalizedTargetURL,
+                catalogItemID: liveCard.catalogItemID,
+                articleID: liveCard.articleID,
+                canonicalURL: liveCard.canonicalURL,
+                authors: liveCard.authors,
+                sourceDomain: liveCard.sourceDomain,
+                topics: liveCard.topics
+            )
+        }
+        lastDismissedFeedBackup = (
+            liveSections: liveDiscoverSections,
+            catalog: discoverCatalog,
+            cachedResponse: previousCachedResponse
+        )
+
         if !dismissedDiscoverTargets.contains(target) {
             dismissedDiscoverTargets.append(target)
         }
         lastDismissedTarget = target
-        lastDismissedItemURL = itemURL?.isEmpty == false ? itemURL : nil
-        if let itemURL, !itemURL.isEmpty {
-            let signal = if case .article = target { "thumbs_down" } else { "dismiss" }
-            sendDiscoverSignal(itemURL: itemURL, signal: signal, section: section)
+        lastDismissedItemURL = resolvedURL?.isEmpty == false ? resolvedURL : nil
+
+        liveDiscoverSections = liveDiscoverSections.compactMap { liveSection in
+            let remaining = liveSection.items.filter { item in
+                !Self.matchesNotInterestedTarget(
+                    target,
+                    normalizedTargetURL: normalizedTargetURL,
+                    catalogItemID: item.id,
+                    articleID: item.articleID,
+                    canonicalURL: item.canonicalURL,
+                    authors: item.authors,
+                    sourceDomain: item.sourceDomain,
+                    topics: item.topics
+                )
+            }
+            guard !remaining.isEmpty else { return nil }
+            return LiveDiscoverSectionModel(
+                slug: liveSection.slug,
+                title: liveSection.title,
+                subtitle: liveSection.subtitle,
+                isPersonalized: liveSection.isPersonalized,
+                items: remaining
+            )
+        }
+        discoverCatalog = discoverCatalog.compactMap { sectionModel in
+            let remaining = sectionModel.items.filter { item in
+                !Self.matchesNotInterestedTarget(
+                    target,
+                    normalizedTargetURL: normalizedTargetURL,
+                    catalogItemID: item.id,
+                    articleID: item.articleID,
+                    canonicalURL: item.canonicalURL,
+                    authors: item.authors,
+                    sourceDomain: item.sourceDomain,
+                    topics: item.topics
+                )
+            }
+            guard !remaining.isEmpty else { return nil }
+            return DiscoverSectionModel(key: sectionModel.key, items: remaining)
+        }
+
+        if let resolvedURL, !resolvedURL.isEmpty {
+            let signal: DiscoverSignalKind = if case .article = target { .thumbsDown } else { .dismiss }
+            recordDiscoverSignal(
+                signal,
+                itemURL: resolvedURL,
+                section: section,
+                topics: card?.topics ?? [],
+                sourceDomain: card?.sourceDomain
+            )
+        } else {
+            let service = discoverService
+            trackPendingDiscoverSignal {
+                await service.persistCurrentCacheEnvelope()
+            }
         }
     }
 
     func undoLastNotInterested() {
         guard let last = lastDismissedTarget else { return }
         dismissedDiscoverTargets.removeAll { $0 == last }
+        if let backup = lastDismissedFeedBackup {
+            liveDiscoverSections = backup.liveSections
+            discoverCatalog = backup.catalog
+            if let restoredCache = backup.cachedResponse {
+                discoverService.restoreCachedFeedImmediately(restoredCache)
+                let service = discoverService
+                trackPendingDiscoverSignal {
+                    await service.persistCurrentCacheEnvelope()
+                }
+            }
+        }
         if case .article = last, let itemURL = lastDismissedItemURL, !itemURL.isEmpty {
-            sendDiscoverSignal(itemURL: itemURL, signal: "undo_not_interested")
+            recordDiscoverSignal(.undoNotInterested, itemURL: itemURL)
         }
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedFeedBackup = nil
     }
 
     func dismissNotInterestedToast() {
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedFeedBackup = nil
     }
 
     func resetPersonalization() {
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedFeedBackup = nil
+        discoverService.markFeedCacheStaleImmediately()
         bannerMessage = String(localized: "Personalization history and dismissals reset.")
     }
 
@@ -1152,7 +1311,9 @@ public extension ReaderPodAppStore {
         // Clear local disk & memory caches (Discover feed, LiveTranslationCache disk store,
         // folio summaries, author directory, remote image cache, and URLCache).
         let fileManager = FileManager.default
-        if let discoverCacheURL = LiveDiscoverService.cacheFileURL {
+        discoverService.clearCachedFeed()
+        if discoverService === LiveDiscoverService.shared,
+           let discoverCacheURL = LiveDiscoverService.cacheFileURL {
             try? fileManager.removeItem(at: discoverCacheURL)
         }
         if let cachesBase = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first {
