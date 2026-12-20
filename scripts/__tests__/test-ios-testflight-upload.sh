@@ -540,6 +540,8 @@ if [[ "${1:-}" == "archive" ]]; then
   project_path=""
   marketing_ver=""
   build_ver=""
+  sign_style=""
+  sign_identity=""
   prev=""
   for arg in "$@"; do
     case "$prev" in
@@ -550,19 +552,36 @@ if [[ "${1:-}" == "archive" ]]; then
     case "$arg" in
       MARKETING_VERSION=*) marketing_ver="${arg#MARKETING_VERSION=}" ;;
       CURRENT_PROJECT_VERSION=*) build_ver="${arg#CURRENT_PROJECT_VERSION=}" ;;
+      CODE_SIGN_STYLE=*) sign_style="${arg#CODE_SIGN_STYLE=}" ;;
+      CODE_SIGN_IDENTITY=*) sign_identity="${arg#CODE_SIGN_IDENTITY=}" ;;
     esac
   done
-  worktree_ios="$(dirname "$project_path")"
-  if [[ ! -f "${worktree_ios}/Config/Local.Release.xcconfig" ]]; then
-    echo "mock xcodebuild: Local.Release.xcconfig was not hydrated!" >&2
+  if [[ "$sign_style" != "Automatic" ]]; then
+    echo "mock xcodebuild: expected CODE_SIGN_STYLE=Automatic (got '${sign_style}')" >&2
     exit 1
   fi
-  # Verify hydrated config has 0600 permissions without printing contents
-  python3 - "${worktree_ios}/Config/Local.Release.xcconfig" <<'PY'
+  if [[ "$sign_identity" != "Apple Development" ]]; then
+    echo "mock xcodebuild: expected CODE_SIGN_IDENTITY='Apple Development' to override project.yml '-' (got '${sign_identity}')" >&2
+    exit 1
+  fi
+  worktree_ios="$(dirname "$project_path")"
+  if [[ "${MOCK_ALLOW_ENV_KEYS:-0}" == "1" ]]; then
+    if [[ -z "${READERPOD_PROD_CLERK_PUBLISHABLE_KEY:-}" || -z "${READERPOD_PROD_POSTHOG_PROJECT_TOKEN:-}" || -z "${READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY:-}" ]]; then
+      echo "mock xcodebuild: expected READERPOD_PROD_* env vars when Local.Release.xcconfig absent" >&2
+      exit 1
+    fi
+  else
+    if [[ ! -f "${worktree_ios}/Config/Local.Release.xcconfig" ]]; then
+      echo "mock xcodebuild: Local.Release.xcconfig was not hydrated!" >&2
+      exit 1
+    fi
+    # Verify hydrated config has 0600 permissions without printing contents
+    python3 - "${worktree_ios}/Config/Local.Release.xcconfig" <<'PY'
 import os, stat, sys
 mode = stat.S_IMODE(os.stat(sys.argv[1]).st_mode)
 assert mode == 0o600, f"expected 0600, got {oct(mode)}"
 PY
+  fi
   bash "${MOCK_MAKE_ARCHIVE_HELPER}" "$archive_path" "${MOCK_ARCHIVE_MUTATION:-valid}" "$marketing_ver" "$build_ver"
 elif [[ "${1:-}" == "-exportArchive" ]]; then
   export_plist=""
@@ -716,5 +735,48 @@ OUT_SYM="$(
 grep -Fq "Refusing symlinked or non-regular host Local.Release.xcconfig" <<< "$OUT_SYM" \
   || fail "Unexpected symlink refusal message: ${OUT_SYM}"
 pass "Symlinked host Local.Release.xcconfig is refused fail-closed"
+
+# 5d. Regression guard: live fetch (`--ref origin/main` without `--no-fetch`) + env-var fallback must never pollute $(...) stdout with log_info
+BARE_ORIGIN="${TMP_ROOT}/origin.git"
+git init --bare -q "$BARE_ORIGIN"
+git -C "$FIX_REPO" remote add origin "$BARE_ORIGIN"
+git -C "$FIX_REPO" push -q origin main
+git -C "$FIX_REPO" fetch -q origin main
+
+EMPTY_HOME="${TMP_ROOT}/empty-home"
+mkdir -p "$EMPTY_HOME"
+STATE_FETCH="${TMP_ROOT}/state-fetch"
+write_default_group_fixtures "$STATE_FETCH" "true"
+printf 'IN_BETA_TESTING\n' > "${STATE_FETCH}/internal_build_state.txt"
+FETCH_ARCHIVE="${TMP_ROOT}/out/ReaderPod-Fetch.xcarchive"
+FETCH_EXPORT_MARKER="${TMP_ROOT}/fetch-exported"
+FETCH_LOG="${TMP_ROOT}/fetch.log"
+
+OUT_FETCH="$(
+  cd "$FIX_REPO" && \
+  HOME="$EMPTY_HOME" \
+  XDG_CONFIG_HOME="" \
+  READERPOD_PROD_CLERK_PUBLISHABLE_KEY="$CANARY_CLERK" \
+  READERPOD_PROD_REVENUECAT_PUBLIC_API_KEY="$CANARY_RC" \
+  READERPOD_PROD_POSTHOG_PROJECT_TOKEN="$CANARY_PH" \
+  PATH="${E2E_BIN}:${PATH}" \
+  MOCK_ASC_STATE_DIR="$STATE_FETCH" \
+  MOCK_ASC_NEXT_BUILD="18" \
+  MOCK_ASC_PROCESSING_STATE="VALID" \
+  MOCK_ASC_BUILD_ID="build-fetch-18" \
+  MOCK_E2E_LOG="$FETCH_LOG" \
+  MOCK_EXPORT_MARKER="$FETCH_EXPORT_MARKER" \
+  MOCK_MAKE_ARCHIVE_HELPER="$HELPER_MAKE_ARCH" \
+  MOCK_ARCHIVE_MUTATION="valid" \
+  MOCK_ALLOW_ENV_KEYS=1 \
+  READERPOD_TF_VERIFY_RETRY_DELAY=0 \
+  "$RUNNER" --ref origin/main --archive-path "$FETCH_ARCHIVE" 2>&1
+)" || fail "Live-fetch + env-fallback E2E release failed: ${OUT_FETCH}"
+
+assert_no_secrets_leaked "$OUT_FETCH" "live-fetch + env-fallback E2E release"
+[[ -f "$FETCH_EXPORT_MARKER" ]] || fail "Expected xcodebuild -exportArchive after live origin/main fetch + env fallback"
+grep -Fq "Version (Build)      : 1.2.3 (18)" <<< "$OUT_FETCH" || fail "Missing version/build in live-fetch summary: ${OUT_FETCH}"
+grep -Fq "Internal Build State : IN_BETA_TESTING" <<< "$OUT_FETCH" || fail "Missing IN_BETA_TESTING in live-fetch summary: ${OUT_FETCH}"
+pass "Live origin/main fetch (without --no-fetch) + READERPOD_PROD_* env fallback emit clean stderr logs without polluting command substitutions"
 
 printf '\nALL %d TESTS PASSED for scripts/ios-testflight-upload.sh.\n' "$PASS_COUNT"
