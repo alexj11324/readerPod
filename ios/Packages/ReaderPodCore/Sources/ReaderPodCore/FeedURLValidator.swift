@@ -1,3 +1,8 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 import Foundation
 
 // MARK: - Dual-Track Feed URL Validator (`http(s)://` + `rsshub://`)
@@ -202,7 +207,9 @@ public enum FeedURLValidator {
     /// When `allowBareDomain` is `true`, bare website/feed inputs such as `sspai.com/feed` are promoted to `https://`.
     public static func normalizedFeedURL(_ raw: String, allowBareDomain: Bool = true) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }) else {
+        guard !trimmed.isEmpty,
+              !trimmed.contains(where: { $0.isWhitespace || $0.isNewline }),
+              trimmed.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F }) else {
             return nil
         }
 
@@ -227,17 +234,132 @@ public enum FeedURLValidator {
         }
 
         guard let parsed = URL(string: candidate),
+              let components = URLComponents(url: parsed, resolvingAgainstBaseURL: false),
               let scheme = parsed.scheme?.lowercased(),
               scheme == "http" || scheme == "https",
+              parsed.user == nil,
+              parsed.password == nil,
+              components.user == nil,
+              components.password == nil,
               let host = parsed.host?.lowercased(),
-              !host.isEmpty,
-              host.contains("."),
-              !host.hasPrefix("."),
-              !host.hasSuffix("."),
-              !host.contains("..") else {
+              isSafePublicFeedHost(host) else {
             return nil
         }
         return parsed.absoluteString
+    }
+
+    private static func isSafePublicFeedHost(_ rawHost: String) -> Bool {
+        let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !host.isEmpty else { return false }
+
+        // Handle bracketed or raw IPv6 literals fail-closed.
+        let unbracketed: String
+        if host.hasPrefix("[") && host.hasSuffix("]") {
+            unbracketed = String(host.dropFirst().dropLast())
+        } else {
+            unbracketed = host
+        }
+        if unbracketed.contains(":") {
+            return isPublicIPv6Literal(unbracketed)
+        }
+
+        guard host.contains("."),
+              !host.hasPrefix("."),
+              !host.hasSuffix("."),
+              !host.contains("..") else {
+            return false
+        }
+
+        if host == "localhost"
+            || host.hasSuffix(".localhost")
+            || host.hasSuffix(".local")
+            || host.hasSuffix(".internal")
+            || host.hasSuffix(".localdomain")
+            || host.hasSuffix(".home.arpa") {
+            return false
+        }
+
+        let labels = host.split(separator: ".", omittingEmptySubsequences: false).map(String.init)
+        if let octets = parseCanonicalIPv4Octets(labels) {
+            return isPublicIPv4(octets.0, octets.1, octets.2, octets.3)
+        }
+
+        // Reject shorthand, octal, hex, or malformed numeric IP literals (e.g. `127.1`, `0177.0.0.1`, `0x7f.0.0.1`).
+        // Valid public DNS TLDs never begin with an ASCII digit.
+        guard let tld = labels.last,
+              let firstScalar = tld.unicodeScalars.first,
+              !(firstScalar.value >= 48 && firstScalar.value <= 57) else {
+            return false
+        }
+
+        return true
+    }
+
+    private static func parseCanonicalIPv4Octets(_ labels: [String]) -> (UInt8, UInt8, UInt8, UInt8)? {
+        guard labels.count == 4 else { return nil }
+        var values: [UInt8] = []
+        values.reserveCapacity(4)
+        for label in labels {
+            guard !label.isEmpty, label.count <= 3, label.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                return nil
+            }
+            if label.count > 1 && label.hasPrefix("0") {
+                return nil
+            }
+            guard let byte = UInt8(label) else { return nil }
+            values.append(byte)
+        }
+        return (values[0], values[1], values[2], values[3])
+    }
+
+    private static func isPublicIPv4(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> Bool {
+        _ = d
+        if a == 0 || a == 10 || a == 127 || a >= 224 {
+            return false
+        }
+        if a == 100 && (64...127).contains(b) {
+            return false
+        }
+        if a == 169 && b == 254 {
+            return false
+        }
+        if a == 172 && (16...31).contains(b) {
+            return false
+        }
+        if a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2))) {
+            return false
+        }
+        if a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)) {
+            return false
+        }
+        if a == 203 && b == 0 && c == 113 {
+            return false
+        }
+        return true
+    }
+
+    private static func isPublicIPv6Literal(_ literal: String) -> Bool {
+        var addr = in6_addr()
+        guard literal.withCString({ inet_pton(AF_INET6, $0, &addr) }) == 1 else {
+            return false
+        }
+        return withUnsafeBytes(of: &addr) { raw in
+            guard raw.count == 16 else { return false }
+            let b0 = raw[0]
+            let b1 = raw[1]
+            let b2 = raw[2]
+            let b3 = raw[3]
+            // Reject IPv4-mapped IPv6 (`::ffff:a.b.c.d`) unless embedded IPv4 is strictly public.
+            let isIPv4Mapped = (0..<10).allSatisfy { raw[$0] == 0 } && raw[10] == 0xFF && raw[11] == 0xFF
+            if isIPv4Mapped {
+                return isPublicIPv4(raw[12], raw[13], raw[14], raw[15])
+            }
+            // Global unicast (2000::/3), excluding transition/documentation/special ranges.
+            return (0x20...0x3F).contains(b0)
+                && !(b0 == 0x20 && b1 == 0x02)
+                && !(b0 == 0x20 && b1 == 0x01 && (b2 < 2 || (b2 == 0x0D && b3 == 0xB8)))
+                && !(b0 == 0x3F && b1 == 0xFF)
+        }
     }
 
     /// Returns `true` when `raw` is a valid `rsshub://` route or `http(s)://` feed/site URL.
