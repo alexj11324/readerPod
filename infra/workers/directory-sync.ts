@@ -60,6 +60,56 @@ export const ALLOWED_MANIFEST_LICENSES: ReadonlySet<string> = new Set([
   "CC0-1.0",
 ]);
 
+/**
+ * Strict professional/authoritative chart & verified catalog provenances eligible to emit
+ * user-visible directory `items` and `"popular"` (`热门`) entries.
+ *
+ * Strictly excluded from directory `items` & `"popular"` ("把榜单功能停掉吧，没有专业权威榜单的语言一律不准留，宁缺毋滥"):
+ * - Unranked GitHub community blog/OPML lists (invisible `v2-domain-index.json` auto-discovery ONLY)
+ * - `kagi_smallweb_atom` (random indie blog firehose, not a popularity chart)
+ * - `rsshub_popular` / `rsshub_catalog` (no popularity metric, alphabetical namespace dumps)
+ */
+export const LIVE_AUTHORITY_POPULAR_PROVENANCES: ReadonlySet<string> = new Set([
+  "apple_podcasts_top",
+  "discover_authority",
+  "hn_algolia",
+  "lobsters",
+  "hatena_hotentry",
+  "qiita_popular",
+  "zenn_feed",
+  "geeknews_rss",
+  "journalduhacker",
+  "linuxfr_atom",
+]);
+
+export const UNRANKED_REGISTRY_PROVENANCES: ReadonlySet<string> = new Set([
+  "timqian_chinese_indie_blogs",
+  "tidings_rss",
+  "yamadashy_tech_blogs",
+  "plenaryapp_awesome_rss",
+  "tuan3w_awesome_tech_rss",
+  "maczniak_korean_techblog",
+]);
+
+export const EXCLUDED_DIRECTORY_PROVENANCES: ReadonlySet<string> = new Set([
+  ...UNRANKED_REGISTRY_PROVENANCES,
+  "kagi_smallweb_atom",
+  "rsshub_popular",
+  "rsshub_catalog",
+]);
+
+export const MIN_POPULAR_ITEMS_PER_LANGUAGE = 3;
+
+export function hasLivePopularAuthority(provenances: Iterable<string> | null | undefined): boolean {
+  if (!provenances) return false;
+  for (const prov of provenances) {
+    if (LIVE_AUTHORITY_POPULAR_PROVENANCES.has(prov)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export const PREFERRED_DIRECTORY_CATEGORIES: readonly string[] = [
   "popular",
   "writers",
@@ -272,6 +322,7 @@ export interface FeedDirectoryItemDTO {
   source_kind: FeedSourceKind;
   transport: FeedTransportKind;
   author_id?: string | null;
+  icon_url?: string | null;
   featured_rank: number;
   subscriber_count: number | null;
   origin_source?: string;
@@ -386,6 +437,7 @@ export interface FeedResolveCandidateDTO {
   categories: string[];
   source_kind: FeedSourceKind;
   transport: FeedTransportKind;
+  icon_url?: string | null;
   discovered_via: string;
 }
 
@@ -424,6 +476,7 @@ export interface FeedProbeStateEntry {
   last_status?: number | null;
   discovered_title?: string | null;
   discovered_subtitle?: string | null;
+  discovered_icon_url?: string | null;
 }
 
 export interface DirectoryProbeState {
@@ -644,6 +697,7 @@ export interface DirectoryCandidate {
   source_kind: FeedSourceKind;
   transport: FeedTransportKind;
   author_id?: string | null;
+  icon_url?: string | null;
   subscriber_count?: number | null;
   provenance: string;
   source_badge?: string | null;
@@ -730,6 +784,8 @@ interface ItunesLookupPodcast {
   collectionViewUrl?: string;
   trackViewUrl?: string;
   primaryGenreName?: string;
+  artworkUrl600?: string;
+  artworkUrl100?: string;
 }
 
 interface ItunesLookupResponse {
@@ -762,6 +818,7 @@ interface DiscoverAuthoritySourceRow {
   site_domain?: string;
   title?: string;
   subtitle?: string;
+  icon_url?: string | null;
   language?: string;
   categories?: string[];
   topics?: string[];
@@ -784,6 +841,8 @@ interface DiscoverAuthorityWriterRow {
   primary_domain?: string;
   publication?: string;
   bio?: string;
+  avatar_url?: string | null;
+  icon_url?: string | null;
   feed_url?: string;
   site_url?: string;
   language?: string;
@@ -1186,6 +1245,78 @@ function cleanText(raw: string | null | undefined, maxLen: number): string {
   return stripHtmlToPlainText(raw).replace(/\s+/g, " ").trim().slice(0, maxLen);
 }
 
+const RAW_URL_TITLE_RE = /^(?:https?|rsshub|feed|ftp):\/\/|^(?:javascript|data|mailto|vbscript):/i;
+const BARE_URL_PATH_TITLE_RE = /^www\.[^\s/]+\/[^\s]*$/i;
+const UNKNOWN_AUTHOR_TITLE_RE = /^unknown\s+author(?:\s*\(|$)/i;
+const PLACEHOLDER_AUTHOR_RE = /^(?:unknown(?:\s+author)?|anonymous|none|null|n\/a|no\s+author|-+)$/i;
+const NOISY_RSSHUB_ROUTE_TITLE_RE =
+  /公告|活动|商店更新|开放平台|系统通知|维护通知|招聘|促销|抽奖|优惠券|报名|\b(?:announcements?|changelog|store\s+updates?|open\s+platform|maintenance\s+notice|events?\s+calendar)\b/i;
+
+/**
+ * Strictly validates an optional feed/writer icon URL: public `https://` only, zero credentials,
+ * zero private/loopback/link-local SSRF targets, zero `javascript:`/`data:`/`http:` URLs.
+ */
+export function sanitizeSafeHttpsIconUrl(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (!/^https:\/\//i.test(trimmed)) return null;
+  if (!isSafePublicHttpUrl(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns `true` when a candidate title is empty, a raw URL (`https://...`), or an unresolved
+ * `"Unknown author (...)"` placeholder that must never appear in the Feeds Directory.
+ */
+export function isDirtyDirectoryTitle(raw: string | null | undefined): boolean {
+  const cleaned = cleanText(raw, 160);
+  if (!cleaned) return true;
+  if (RAW_URL_TITLE_RE.test(cleaned)) return true;
+  if (BARE_URL_PATH_TITLE_RE.test(cleaned)) return true;
+  if (UNKNOWN_AUTHOR_TITLE_RE.test(cleaned)) return true;
+  return false;
+}
+
+/**
+ * Strips `"Unknown author "` wrappers and drops placeholder author names (such as Kagi Small Web's
+ * `"Unknown author"`) so trend resolution never produces `"Unknown author (domain)"` titles.
+ */
+function sanitizeTrendAuthorName(raw: string | null | undefined): string | null {
+  const cleaned = cleanText(raw, 100);
+  if (!cleaned) return null;
+  const wrappedParen = /^unknown\s+author\s*\(([^)]+)\)\s*$/i.exec(cleaned);
+  if (wrappedParen?.[1]) {
+    const inner = wrappedParen[1].trim();
+    if (!inner || PLACEHOLDER_AUTHOR_RE.test(inner) || isDirtyDirectoryTitle(inner)) {
+      return null;
+    }
+    return inner;
+  }
+  const stripped = cleaned.replace(/^unknown\s+author\b[\s:·\-–—]*/i, "").trim();
+  if (!stripped || PLACEHOLDER_AUTHOR_RE.test(stripped) || isDirtyDirectoryTitle(stripped)) {
+    return null;
+  }
+  return stripped;
+}
+
+/**
+ * Returns `true` for noisy admin/announcement/event/changelog RSSHub routes (e.g.
+ * `当当开放平台 · 公告`, `dbaplus社群 · 活动`, `商店更新`).
+ */
+export function isNoisyRssHubRouteTitle(raw: string | null | undefined): boolean {
+  const cleaned = cleanText(raw, 160);
+  if (!cleaned) return true;
+  return NOISY_RSSHUB_ROUTE_TITLE_RE.test(cleaned);
+}
+
 /**
  * Sanitizes bare `&` characters in OPML/XML documents while preserving valid XML entities
  * (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#123;`, `&#x1F4A1;`).
@@ -1264,7 +1395,7 @@ export function parseTimqianBlogsCsv(csvText: string): DirectoryCandidate[] {
     const siteRaw = (cols[addrIdx] || "").trim();
     const feedRaw = (cols[rssIdx] || "").trim();
     const tagsRaw = cols[tagsIdx] || "";
-    if (!title || !feedRaw) continue;
+    if (!title || isDirtyDirectoryTitle(title) || !feedRaw) continue;
     if (!isSafePublicHttpUrl(feedRaw) || isThirdPartyFeedProxyUrl(feedRaw)) continue;
 
     const feedKey = canonicalFeedKey(feedRaw);
@@ -1351,7 +1482,7 @@ export function parseTidingsFeedsJson(payload: unknown): DirectoryCandidate[] {
           ? rec.name
           : "";
     const title = cleanText(rawTitle, 120);
-    if (!title) continue;
+    if (!title || isDirtyDirectoryTitle(title)) continue;
 
     const rawSiteUrl =
       typeof rec.site_url === "string"
@@ -1509,7 +1640,8 @@ export function parseYamadashyFeedInfoList(tsSource: string): DirectoryCandidate
   while ((match = tupleRe.exec(uncommented)) !== null) {
     const rawLabel = match[2].replace(/\\(['"\\])/g, "$1").trim();
     const rawUrl = match[4].replace(/\\(['"\\])/g, "$1").trim();
-    if (!rawLabel || !rawUrl) continue;
+    const title = cleanText(rawLabel, 120);
+    if (!title || isDirtyDirectoryTitle(title) || !rawUrl) continue;
     if (!isSafePublicHttpUrl(rawUrl) || isThirdPartyFeedProxyUrl(rawUrl)) continue;
 
     const feedKey = canonicalFeedKey(rawUrl);
@@ -1520,7 +1652,7 @@ export function parseYamadashyFeedInfoList(tsSource: string): DirectoryCandidate
     if (!siteDomain) continue;
 
     out.push({
-      title: cleanText(rawLabel, 120),
+      title,
       subtitle: siteDomain,
       feed_url: rawUrl,
       fallback_feed_url: null,
@@ -1602,7 +1734,9 @@ export function parseOpmlFeeds(
             const htmlUrl = String(node["@_htmlUrl"] || node["@_htmlurl"] || "").trim();
             const { siteUrl, siteDomain } = extractDomainAndSite(htmlUrl, xmlUrl);
             if (siteDomain) {
+              if (label && isDirtyDirectoryTitle(label)) continue;
               const title = label || siteDomain;
+              if (isDirtyDirectoryTitle(title)) continue;
               const rawDesc = cleanText(String(node["@_description"] || ""), 160);
               const subtitle = rawDesc && rawDesc.toLowerCase() !== title.toLowerCase() ? rawDesc : siteDomain;
 
@@ -1750,7 +1884,7 @@ export function parseKoreanTechBlogsMarkdown(
     seen.add(feedKey);
 
     const { siteUrl: cleanSiteUrl, siteDomain } = extractDomainAndSite(siteUrl, feedUrl);
-    if (!siteDomain || !title) continue;
+    if (!siteDomain || !title || isDirtyDirectoryTitle(title)) continue;
 
     // Extract optional parenthetical alias after bullet link as subtitle
     const aliasMatch = /\)\s*\(([^)]{2,80})\)/.exec(line);
@@ -2043,7 +2177,7 @@ export function parseAuthorityFeedSource(
         categories: [...meta.defaultCategories],
         publishedAt: pubIso,
         sampleTitle: cleanText(entry.title, 140),
-        authorName: entry.primary_author || null,
+        authorName: sanitizeTrendAuthorName(entry.primary_author),
         treatAsWriter: Boolean(meta.treatLinkedAsWriters),
       });
     }
@@ -2052,9 +2186,10 @@ export function parseAuthorityFeedSource(
   let selfCandidate: DirectoryCandidate | null = null;
   if (meta.registerSelfAsFeed && isSafePublicHttpUrl(feedUrl) && !isThirdPartyFeedProxyUrl(feedUrl)) {
     const { siteUrl, siteDomain } = extractDomainAndSite(doc.site_url, feedUrl);
-    const title = cleanText(doc.title || siteDomain, 120);
+    const rawDocTitle = cleanText(doc.title, 120);
+    const title = rawDocTitle && !isDirtyDirectoryTitle(rawDocTitle) ? rawDocTitle : siteDomain;
     const subtitle = cleanText(doc.description || siteDomain, 160) || siteDomain;
-    if (title && siteDomain) {
+    if (title && !isDirtyDirectoryTitle(title) && siteDomain) {
       selfCandidate = {
         title,
         subtitle,
@@ -2066,6 +2201,7 @@ export function parseAuthorityFeedSource(
         categories: [...meta.defaultCategories],
         source_kind: "feed",
         transport: "direct_rss",
+        icon_url: sanitizeSafeHttpsIconUrl(doc.avatar_url),
         subscriber_count: null,
         provenance: meta.sourceId,
         source_badge: meta.badge,
@@ -2113,8 +2249,10 @@ export function parseDiscoverAuthorityPayload(
 
       const { siteUrl, siteDomain } = extractDomainAndSite(row.site_url, rawFeedUrl);
       const resolvedDomain = row.site_domain ? normalizeDomain(row.site_domain) : siteDomain;
-      const title = cleanText(row.title || resolvedDomain, 120);
-      if (!title || !resolvedDomain) continue;
+      const rawSourceTitle = cleanText(row.title || "", 120);
+      if (rawSourceTitle && isDirtyDirectoryTitle(rawSourceTitle)) continue;
+      const title = rawSourceTitle || resolvedDomain;
+      if (!title || isDirtyDirectoryTitle(title) || !resolvedDomain) continue;
 
       const subtitle = cleanText(row.subtitle || "", 160) || resolvedDomain;
       const language = normalizeLanguageCode(row.language || "en") || "en";
@@ -2148,6 +2286,7 @@ export function parseDiscoverAuthorityPayload(
         categories: Array.from(categories),
         source_kind: sourceKind,
         transport: isRssHub ? "rsshub" : "direct_rss",
+        icon_url: sanitizeSafeHttpsIconUrl(row.icon_url),
         subscriber_count: realSubs,
         provenance: "discover_authority",
         source_badge: "Discover Verified",
@@ -2189,7 +2328,7 @@ export function parseDiscoverAuthorityPayload(
       }
 
       const name = cleanText(row.name || row.display_name || "", 120);
-      if (!name) continue;
+      if (!name || isDirtyDirectoryTitle(name)) continue;
 
       const { siteUrl, siteDomain } = extractDomainAndSite(row.site_url, rawFeedUrl);
       const resolvedDomain = normalizeDomain(row.domain || row.primary_domain || siteDomain);
@@ -2223,6 +2362,7 @@ export function parseDiscoverAuthorityPayload(
         source_kind: "writer",
         transport: isRssHub ? "rsshub" : "direct_rss",
         author_id: typeof row.id === "string" && row.id.trim() ? row.id.trim() : null,
+        icon_url: sanitizeSafeHttpsIconUrl(row.avatar_url) ?? sanitizeSafeHttpsIconUrl(row.icon_url),
         subscriber_count: null,
         provenance: "discover_authority",
         source_badge: "Discover Verified",
@@ -2240,33 +2380,84 @@ export function parseDiscoverAuthorityPayload(
   return { sources, writers };
 }
 
-function mapRssHubCategoriesToCanonical(rawCategories?: string[]): string[] {
+const RSSHUB_EDUCATION_COURSE_RE =
+  /公开课|课程|教学|课堂|慕课|大学|学院|\b(?:course|courses|lecture|lectures|mooc|education|university|opencourseware)\b/i;
+const RSSHUB_VIDEO_MEDIA_RE =
+  /视频|直播|影视|纪录片|\b(?:video|videos|youtube|bilibili|vimeo|tiktok|livestream)\b/i;
+const RSSHUB_VIDEO_NAMESPACES = new Set(["youtube", "bilibili", "vimeo", "tiktok", "twitch", "douyu", "huya"]);
+
+function mapRssHubCategoriesToCanonical(
+  rawCategories?: string[],
+  context: {
+    isPopularSource?: boolean;
+    title?: string;
+    description?: string;
+    namespace?: string;
+  } = {}
+): string[] {
   const out = new Set<string>(["channels-video"]);
-  if (!Array.isArray(rawCategories)) return Array.from(out);
-  for (const raw of rawCategories) {
-    const lower = String(raw || "").trim().toLowerCase();
-    if (!lower) continue;
-    if (lower === "popular") out.add("popular");
-    else if (lower === "programming") out.add("engineering");
-    else if (lower === "new-media" || lower === "traditional-media" || lower === "government") out.add("news");
-    else if (lower === "finance") out.add("finance");
-    else if (lower === "design") out.add("design");
-    else if (lower === "reading" || lower === "blog") out.add("writers");
-    else if (lower === "journal" || lower === "study") out.add("science");
-    else if (lower === "anime" || lower === "game" || lower === "picture" || lower === "travel") out.add("culture");
+  const isPopularSource = context.isPopularSource ?? true;
+  const normalizedRaw = Array.isArray(rawCategories)
+    ? rawCategories.map((raw) => String(raw || "").trim().toLowerCase()).filter(Boolean)
+    : [];
+  const rawSet = new Set(normalizedRaw);
+  const metaText = `${context.title || ""} ${context.description || ""}`;
+  const namespaceLower = (context.namespace || "").trim().toLowerCase();
+
+  const isEducationalOrCourse =
+    rawSet.has("study") ||
+    rawSet.has("university") ||
+    rawSet.has("journal") ||
+    RSSHUB_EDUCATION_COURSE_RE.test(metaText);
+  const isVideoOrMultimedia =
+    rawSet.has("multimedia") ||
+    rawSet.has("live") ||
+    RSSHUB_VIDEO_NAMESPACES.has(namespaceLower) ||
+    RSSHUB_VIDEO_MEDIA_RE.test(metaText);
+
+  if (isEducationalOrCourse) {
+    out.add("science");
+  }
+
+  for (const lower of normalizedRaw) {
+    if (lower === "popular") {
+      if (isPopularSource) out.add("popular");
+    } else if (lower === "programming") {
+      out.add("engineering");
+    } else if (lower === "traditional-media" || lower === "government") {
+      if (!isEducationalOrCourse) out.add("news");
+    } else if (lower === "new-media") {
+      // Do not misclassify educational, course, or video channels as `news`.
+      if (!isEducationalOrCourse && !isVideoOrMultimedia) {
+        out.add("news");
+      }
+    } else if (lower === "finance") {
+      out.add("finance");
+    } else if (lower === "design") {
+      out.add("design");
+    } else if (lower === "reading" || lower === "blog") {
+      out.add("writers");
+    } else if (lower === "journal" || lower === "study" || lower === "university") {
+      out.add("science");
+    } else if (lower === "anime" || lower === "game" || lower === "picture" || lower === "travel") {
+      out.add("culture");
+    }
   }
   return Array.from(out);
 }
 
 /**
- * Parses `RssHubContainer` namespace payloads (`/api/category/popular`, `/api/category/programming`,
- * `/api/category/new-media`, `/api/namespace`). Skips config-gated/anti-crawler/parameterized routes
- * and never fabricates `https://<ns>.com/` for unknown namespaces.
+ * Parses `RssHubContainer` namespace payloads (`/api/category/popular` or fallback `/api/namespace`).
+ * Skips config-gated/anti-crawler/parameterized routes, filters out noisy admin/event/announcement
+ * routes, never misclassifies educational/course/video routes as `news`, never auto-tags arbitrary
+ * `/api/namespace` fallback routes as `RSSHub Popular`, and never fabricates `https://<ns>.com/`.
  */
 export function parseRssHubPopularRoutesPayload(
   payload: Record<string, RssHubApiNamespaceEntry>,
-  now: Date = new Date()
+  now: Date = new Date(),
+  options: { isPopularSource?: boolean } = {}
 ): DirectoryCandidate[] {
+  const isPopularSource = options.isPopularSource ?? true;
   const items: DirectoryCandidate[] = [];
   const seenFeedUrls = new Set<string>();
   const verifiedAt = now.toISOString();
@@ -2276,6 +2467,8 @@ export function parseRssHubPopularRoutesPayload(
     if (!ns || typeof ns !== "object" || !ns.routes || typeof ns.routes !== "object") continue;
 
     const nsName = typeof ns.name === "string" && ns.name.trim() ? ns.name.trim() : namespaceKey;
+    if (isNoisyRssHubRouteTitle(nsName)) continue;
+
     const nsLang = normalizeLanguageCode(typeof ns.lang === "string" ? ns.lang : "en") || "en";
     const resolvedLang = nsLang === "all" ? "en" : nsLang;
     const nsOrigin = resolveRssHubUpstreamOrigin(namespaceKey, null);
@@ -2313,13 +2506,18 @@ export function parseRssHubPopularRoutesPayload(
 
       const feedKey = parsedRoute.canonicalUrl.toLowerCase();
       if (seenFeedUrls.has(feedKey)) continue;
-      seenFeedUrls.add(feedKey);
 
       const routeName = typeof route.name === "string" ? route.name.trim() : "";
-      const title =
+      const rawTitle =
         routeName && !routeName.toLowerCase().includes(nsName.toLowerCase())
           ? `${nsName} · ${routeName}`
           : routeName || nsName;
+      const title = cleanText(rawTitle, 120);
+      if (isDirtyDirectoryTitle(title) || isNoisyRssHubRouteTitle(title)) {
+        continue;
+      }
+      seenFeedUrls.add(feedKey);
+
       const subtitle =
         typeof route.description === "string" && route.description.trim()
           ? cleanText(route.description, 140) || parsedRoute.canonicalUrl
@@ -2329,8 +2527,17 @@ export function parseRssHubPopularRoutesPayload(
         ...(Array.isArray(ns.categories) ? ns.categories : []),
         ...(Array.isArray(route.categories) ? route.categories : []),
       ];
-      const categories = mapRssHubCategoriesToCanonical(combinedRawCategories);
+      const categories = mapRssHubCategoriesToCanonical(combinedRawCategories, {
+        isPopularSource,
+        title,
+        description: subtitle,
+        namespace: parsedRoute.namespace,
+      });
       const slug = parsedRoute.routePath.replace(/[^a-z0-9]+/gi, "-").replace(/^-|-$/g, "").toLowerCase();
+      const isVideoKind =
+        RSSHUB_VIDEO_NAMESPACES.has(parsedRoute.namespace.toLowerCase()) ||
+        RSSHUB_VIDEO_MEDIA_RE.test(title) ||
+        RSSHUB_EDUCATION_COURSE_RE.test(title);
 
       items.push({
         id: `rsshub-catalog-${parsedRoute.namespace}-${slug || items.length + 1}`,
@@ -2342,12 +2549,11 @@ export function parseRssHubPopularRoutesPayload(
         site_domain: siteDomain,
         language: resolvedLang,
         categories,
-        source_kind:
-          parsedRoute.namespace === "youtube" || parsedRoute.namespace === "bilibili" ? "video" : "channel",
+        source_kind: isVideoKind ? "video" : "channel",
         transport: "rsshub",
         subscriber_count: null,
-        provenance: "rsshub_popular",
-        source_badge: "RSSHub Popular",
+        provenance: isPopularSource ? "rsshub_popular" : "rsshub_catalog",
+        source_badge: isPopularSource ? "RSSHub Popular" : null,
         verified_at: verifiedAt,
       });
       // At most 1 live route per namespace for balanced platform diversity
@@ -2360,10 +2566,9 @@ export function parseRssHubPopularRoutesPayload(
 
 /**
  * Fetches live popular routes from ReaderPod's own `RssHubContainer` (or configured `RSSHUB_BASE_URL`)
- * using real paths `/api/category/popular`, `/api/category/programming`, `/api/category/new-media`
- * (fallback `/api/namespace` — NEVER dead `/api/routes`!) concurrently via `Promise.allSettled`
- * within a shared 12s budget, and explicitly stops `RssHubContainer` in `finally` so zero idle
- * container compute is billed.
+ * using ONLY `/api/category/popular` (fallback `/api/namespace` without `"RSSHub Popular"` tagging —
+ * NEVER dead `/api/routes` and NEVER alphabetical category dumps!), within a shared 12s budget,
+ * and explicitly stops `RssHubContainer` in `finally` so zero idle container compute is billed.
  */
 export async function fetchRssHubContainerPopularRoutes(
   env: DirectorySyncEnv | undefined,
@@ -2377,11 +2582,7 @@ export async function fetchRssHubContainerPopularRoutes(
   const manifestEntry = DIRECTORY_CONFIG.authoritative_sources_manifest.find(
     (s) => s.id === "rsshub_container_popular"
   );
-  const primaryPaths = manifestEntry?.paths ?? [
-    "/api/category/popular",
-    "/api/category/programming",
-    "/api/category/new-media",
-  ];
+  const primaryPaths = manifestEntry?.paths ?? ["/api/category/popular"];
   const fallbackPath = manifestEntry?.fallback_path ?? "/api/namespace";
 
   const budgetMs = Math.max(250, options.budgetMs ?? RSSHUB_SYNC_TIMEOUT_MS);
@@ -2390,6 +2591,7 @@ export async function fetchRssHubContainerPopularRoutes(
 
   const combinedPayload: Record<string, RssHubApiNamespaceEntry> = {};
   let anySucceeded = false;
+  let usedFallback = false;
 
   const fetchPath = async (
     apiPath: string
@@ -2474,6 +2676,7 @@ export async function fetchRssHubContainerPopularRoutes(
     if (!anySucceeded && fallbackPath && remainingMs() >= 250) {
       const fallbackChunk = await fetchPath(fallbackPath);
       if (fallbackChunk && Object.keys(fallbackChunk).length > 0) {
+        usedFallback = true;
         for (const [nsKey, nsVal] of Object.entries(fallbackChunk)) {
           combinedPayload[nsKey] = nsVal;
         }
@@ -2485,7 +2688,9 @@ export async function fetchRssHubContainerPopularRoutes(
     }
   }
 
-  return parseRssHubPopularRoutesPayload(combinedPayload, now);
+  return parseRssHubPopularRoutesPayload(combinedPayload, now, {
+    isPopularSource: anySucceeded && !usedFallback,
+  });
 }
 
 interface OutboundFetchOptions {
@@ -2926,7 +3131,12 @@ export async function fetchApplePodcastsChartsForStorefront(
     seenFeedKeys.add(feedKey);
 
     const title = cleanText(lookup?.collectionName || lookup?.trackName || entry.name, 120);
-    if (!title) continue;
+    if (!title || isDirtyDirectoryTitle(title)) continue;
+
+    const iconUrl =
+      sanitizeSafeHttpsIconUrl(lookup?.artworkUrl600) ??
+      sanitizeSafeHttpsIconUrl(lookup?.artworkUrl100) ??
+      null;
 
     const artist = cleanText(lookup?.artistName || entry.artistName, 100);
     const genre = cleanText(lookup?.primaryGenreName || entry.primaryGenre, 60);
@@ -2957,6 +3167,7 @@ export async function fetchApplePodcastsChartsForStorefront(
       categories: Array.from(entry.categories),
       source_kind: "podcast",
       transport: "direct_rss",
+      icon_url: iconUrl,
       subscriber_count: null,
       provenance: "apple_podcasts_top",
       source_badge: badge,
@@ -3086,6 +3297,8 @@ interface MergedFeedAccumulator {
   source_kind: FeedSourceKind;
   transport: FeedTransportKind;
   author_id: string | null;
+  iconUrl: string | null;
+  iconUrlPriority: number;
   subscriber_count: number | null;
   provenances: Set<string>;
   badges: Array<{ label: string; priority: number }>;
@@ -3100,6 +3313,7 @@ interface MergedFeedAccumulator {
   verifiedAt: string | null;
   isOfficialAggregator: boolean;
   isWriterEntry: boolean;
+  hasPopularRssHubTag: boolean;
 }
 
 const BADGE_PRIORITY: Readonly<Record<string, number>> = {
@@ -3179,7 +3393,7 @@ export function computeDynamicAuthorityScore(
   // 1. Live Chart / Trend / DB Authority (0..42)
   let signalAuthority = 0;
   if (acc.bestChartRank !== null && acc.bestChartRank >= 1) {
-    const chartScore = Math.max(14, 42 - Math.log2(acc.bestChartRank) * 6.5);
+    const chartScore = Math.max(24, 42 - Math.log2(acc.bestChartRank) * 3.2);
     signalAuthority = Math.max(signalAuthority, chartScore);
   }
   if (acc.trendPoints > 0 || acc.trendHits > 0) {
@@ -3197,8 +3411,8 @@ export function computeDynamicAuthorityScore(
     signalAuthority = Math.max(signalAuthority, acc.hasPopularRssHubTag ? 32 : 26);
   }
   if (signalAuthority === 0) {
-    // Open-licensed directory baseline
-    signalAuthority = 18;
+    // Open-licensed directory baseline (always below live chart / aggregator / verified authority)
+    signalAuthority = 12;
   }
 
   // 2. Multi-Source Corroboration (0..22)
@@ -3261,6 +3475,10 @@ export function buildRankedDirectoryItems(
     if (!isRssHubUrl(cand.feed_url) && isThirdPartyFeedProxyUrl(cand.feed_url)) {
       continue;
     }
+    const cleanCandTitle = cleanText(cand.title, 120);
+    if (isDirtyDirectoryTitle(cleanCandTitle)) {
+      continue;
+    }
     const safeFallbackFeedUrl =
       cand.fallback_feed_url &&
       (isRssHubUrl(cand.fallback_feed_url) || !isThirdPartyFeedProxyUrl(cand.fallback_feed_url))
@@ -3272,6 +3490,9 @@ export function buildRankedDirectoryItems(
     const existing = merged.get(feedKey);
     const badgeLabel = cand.source_badge ?? defaultBadgeForProvenance(cand.provenance);
     const badgePriority = badgePriorityForProvenance(cand.provenance);
+    const candIconUrl = sanitizeSafeHttpsIconUrl(cand.icon_url);
+    const candPopularRssHub =
+      cand.provenance === "rsshub_popular" && cand.categories.includes("popular");
 
     if (existing) {
       existing.provenances.add(cand.provenance);
@@ -3282,9 +3503,9 @@ export function buildRankedDirectoryItems(
         const norm = normalizeCategorySlug(cat);
         if (norm && norm !== "popular") existing.categories.add(norm);
       }
-      if (cand.categories.includes("popular")) existing.categories.add("popular");
-      if (cand.title.length > existing.title.length && existing.title === existing.site_domain) {
-        existing.title = cand.title;
+      if (candPopularRssHub) existing.hasPopularRssHubTag = true;
+      if (cleanCandTitle.length > existing.title.length && existing.title === existing.site_domain) {
+        existing.title = cleanCandTitle;
       }
       if (cand.subtitle && existing.subtitle === existing.site_domain && cand.subtitle !== cand.site_domain) {
         existing.subtitle = cand.subtitle;
@@ -3294,6 +3515,10 @@ export function buildRankedDirectoryItems(
       }
       if (!existing.author_id && cand.author_id) {
         existing.author_id = cand.author_id;
+      }
+      if (candIconUrl && (!existing.iconUrl || badgePriority > existing.iconUrlPriority)) {
+        existing.iconUrl = candIconUrl;
+        existing.iconUrlPriority = badgePriority;
       }
       if (cand.source_kind === "podcast") {
         existing.source_kind = "podcast";
@@ -3339,7 +3564,7 @@ export function buildRankedDirectoryItems(
     const cats = new Set<string>();
     for (const cat of cand.categories) {
       const norm = normalizeCategorySlug(cat);
-      if (norm) cats.add(norm);
+      if (norm && norm !== "popular") cats.add(norm);
     }
     if (cand.source_kind === "podcast") cats.add("podcasts");
     if (cand.source_kind === "writer" || cand.is_writer_entry) cats.add("writers");
@@ -3352,7 +3577,7 @@ export function buildRankedDirectoryItems(
 
     merged.set(feedKey, {
       id: cand.id || makeDeterministicFeedId("dyn", cand.feed_url),
-      title: cand.title,
+      title: cleanCandTitle,
       subtitle: cand.subtitle || cand.site_domain,
       feed_url: cand.feed_url,
       fallback_feed_url: safeFallbackFeedUrl,
@@ -3363,6 +3588,8 @@ export function buildRankedDirectoryItems(
       source_kind: cand.source_kind,
       transport: cand.transport,
       author_id: cand.author_id ?? null,
+      iconUrl: candIconUrl,
+      iconUrlPriority: candIconUrl ? badgePriority : -1,
       subscriber_count: cand.subscriber_count != null && cand.subscriber_count >= 2 ? cand.subscriber_count : null,
       provenances: new Set<string>([cand.provenance]),
       badges: badgeLabel ? [{ label: badgeLabel, priority: badgePriority }] : [],
@@ -3377,13 +3604,23 @@ export function buildRankedDirectoryItems(
       verifiedAt: cand.verified_at ?? null,
       isOfficialAggregator: Boolean(cand.is_official_aggregator),
       isWriterEntry: Boolean(cand.is_writer_entry) || cand.source_kind === "writer",
+      hasPopularRssHubTag: candPopularRssHub,
     });
   }
 
   let droppedDeadCount = 0;
-  const scoredByLang = new Map<string, Array<{ item: FeedDirectoryItemDTO; isWriter: boolean; hasLiveSignal: boolean }>>();
+  const scoredByLang = new Map<
+    string,
+    Array<{ item: FeedDirectoryItemDTO; isWriter: boolean; hasLiveAuthority: boolean }>
+  >();
 
   for (const [feedKey, acc] of merged.entries()) {
+    // Strict "宁缺毋滥" authority bar: NEVER emit unranked community blog dumps,
+    // Kagi Small Web firehose, or RSSHub alphabetical namespace dumps into directory `items`.
+    if (!hasLivePopularAuthority(acc.provenances)) {
+      continue;
+    }
+
     const probe = probeState.entries[feedKey];
     const consecutiveFailures = probe?.consecutive_failures ?? 0;
     if (consecutiveFailures >= PROBE_DROP_FAILURE_THRESHOLD) {
@@ -3404,14 +3641,22 @@ export function buildRankedDirectoryItems(
       probe?.verified_at && (!acc.verifiedAt || probe.verified_at > acc.verifiedAt)
         ? probe.verified_at
         : acc.verifiedAt;
-    const title =
-      acc.title === acc.site_domain && probe?.discovered_title
-        ? probe.discovered_title
-        : acc.title;
+    const probedTitle =
+      probe?.discovered_title && !isDirtyDirectoryTitle(probe.discovered_title)
+        ? cleanText(probe.discovered_title, 120)
+        : null;
+    const title = acc.title === acc.site_domain && probedTitle ? probedTitle : acc.title;
+    if (isDirtyDirectoryTitle(title)) {
+      continue;
+    }
     const subtitle =
       acc.subtitle === acc.site_domain && probe?.discovered_subtitle
         ? probe.discovered_subtitle
         : acc.subtitle;
+    const iconUrl =
+      sanitizeSafeHttpsIconUrl(acc.iconUrl) ??
+      sanitizeSafeHttpsIconUrl(probe?.discovered_icon_url) ??
+      null;
 
     const authorityScore = computeDynamicAuthorityScore(
       {
@@ -3424,7 +3669,7 @@ export function buildRankedDirectoryItems(
         provenanceCount: acc.provenances.size,
         isOfficialAggregator: acc.isOfficialAggregator,
         hasRssHubPopular: acc.provenances.has("rsshub_popular"),
-        hasPopularRssHubTag: acc.categories.has("popular"),
+        hasPopularRssHubTag: acc.hasPopularRssHubTag,
         recentPosts7d,
         lastPublishedAt,
         subscriberCount: acc.subscriber_count,
@@ -3436,13 +3681,7 @@ export function buildRankedDirectoryItems(
     acc.badges.sort((a, b) => b.priority - a.priority || a.label.localeCompare(b.label));
     const sourceBadge = acc.badges[0]?.label ?? null;
     const provenanceSources = Array.from(acc.provenances).sort();
-    const hasLiveSignal =
-      acc.bestChartRank !== null ||
-      acc.trendPoints > 0 ||
-      acc.trendHits > 0 ||
-      acc.dbAuthorityScore !== null ||
-      acc.isOfficialAggregator ||
-      acc.provenances.has("rsshub_popular");
+    const hasLiveAuthority = hasLivePopularAuthority(acc.provenances);
 
     const item: FeedDirectoryItemDTO = {
       id: acc.id,
@@ -3457,6 +3696,7 @@ export function buildRankedDirectoryItems(
       source_kind: acc.source_kind,
       transport: acc.transport,
       ...(acc.author_id ? { author_id: acc.author_id } : {}),
+      icon_url: iconUrl,
       featured_rank: 1,
       rank: 1,
       authority_score: authorityScore,
@@ -3471,7 +3711,7 @@ export function buildRankedDirectoryItems(
 
     const langKey = acc.language;
     const bucket = scoredByLang.get(langKey);
-    const entry = { item, isWriter: acc.isWriterEntry, hasLiveSignal };
+    const entry = { item, isWriter: acc.isWriterEntry, hasLiveAuthority };
     if (bucket) bucket.push(entry);
     else scoredByLang.set(langKey, [entry]);
   }
@@ -3481,18 +3721,33 @@ export function buildRankedDirectoryItems(
 
   for (const bucket of scoredByLang.values()) {
     bucket.sort((a, b) => compareByAuthority(a.item, b.item));
-    const capped = bucket.slice(0, MAX_SNAPSHOT_ITEMS_PER_LANGUAGE);
-    const popularCutoff = Math.max(8, Math.min(30, Math.ceil(capped.length * 0.35)));
+    // Never let unranked registry entries evict live-authority entries at the per-language cap.
+    let capped = bucket;
+    if (bucket.length > MAX_SNAPSHOT_ITEMS_PER_LANGUAGE) {
+      const liveEntries = bucket.filter((e) => e.hasLiveAuthority);
+      const unrankedEntries = bucket.filter((e) => !e.hasLiveAuthority);
+      const selectedLive = liveEntries.slice(0, MAX_SNAPSHOT_ITEMS_PER_LANGUAGE);
+      const remainingSlots = MAX_SNAPSHOT_ITEMS_PER_LANGUAGE - selectedLive.length;
+      capped = [...selectedLive, ...unrankedEntries.slice(0, remainingSlots)];
+      capped.sort((a, b) => compareByAuthority(a.item, b.item));
+    }
 
+    // Strict "宁缺毋滥" authority bar: ONLY items backed by genuine professional/authoritative
+    // charts may appear in `items`, and a language MUST have `>= 3` authoritative items to
+    // expose `"popular"` (otherwise `"popular"` stays empty for that language).
+    const meetsPopularThreshold = capped.length >= MIN_POPULAR_ITEMS_PER_LANGUAGE;
     capped.forEach((entry, index) => {
       const rank = index + 1;
       entry.item.featured_rank = rank;
       entry.item.rank = rank;
+      const withoutPopular = entry.item.categories.filter((c) => c !== "popular");
       if (
-        (rank <= popularCutoff || (entry.hasLiveSignal && (entry.item.authority_score ?? 0) >= 50)) &&
-        !entry.item.categories.includes("popular")
+        meetsPopularThreshold &&
+        (rank <= 30 || (entry.item.authority_score ?? 0) >= 50)
       ) {
-        entry.item.categories = ["popular", ...entry.item.categories];
+        entry.item.categories = ["popular", ...withoutPopular];
+      } else {
+        entry.item.categories = withoutPopular;
       }
       allItems.push(entry.item);
       if (entry.isWriter || entry.item.source_kind === "writer") {
@@ -3666,16 +3921,6 @@ export function filterDirectoryItems(
   return ordered;
 }
 
-function starterPackDomainKey(item: FeedDirectoryItemDTO): string {
-  const host = normalizeDomain(item.site_domain);
-  if (!host) return canonicalFeedKey(item.feed_url);
-  // Multi-tenant platforms & Apple Podcasts store links host independent creators/shows
-  if (isMultiTenantPlatformHost(host)) {
-    return canonicalFeedKey(item.feed_url);
-  }
-  return registrableDomain(host);
-}
-
 export interface AssembleDynamicStarterPacksOptions {
   langs?: string[] | null;
   query?: string | null;
@@ -3683,121 +3928,15 @@ export interface AssembleDynamicStarterPacksOptions {
 }
 
 /**
- * Dynamically assembles language-agnostic Topic Starter Packs from live verified items.
- *
- * Guarantees:
- * - ZERO hardcoded `item_ids`
- * - STRICT content-language isolation when `langs` is specified (never backfills foreign languages!)
- * - Enforces `max_per_domain` (default 1) and `max_items` (default 8)
- * - Omits any topic pack with fewer than `min_items` (default 3) verified live items in `langs`
+ * Starter Packs are retired ("直接下掉 Starter Pack · 宁缺毋滥").
+ * Retained as a D6 backward-compatible export that always returns `[]`.
  */
 export function assembleDynamicStarterPacks(
-  recipes: readonly StarterPackRecipeConfig[],
-  items: readonly FeedDirectoryItemDTO[],
-  options: AssembleDynamicStarterPacksOptions = {}
+  _recipes: readonly StarterPackRecipeConfig[],
+  _items: readonly FeedDirectoryItemDTO[],
+  _options: AssembleDynamicStarterPacksOptions = {}
 ): FeedStarterPackDTO[] {
-  const langs = options.langs ? parseLanguageFilter(options.langs) : null;
-  const langSet = langs ? new Set(langs.map((l) => l.toLowerCase())) : null;
-  const queryLower = (options.query || "").trim().toLowerCase();
-  const rsshubEnabled = options.rsshubEnabled ?? true;
-
-  // Strict language isolation + subscribability filter
-  const eligiblePool = items.filter((item) => {
-    if (langSet && !langSet.has(normalizeLanguageCode(item.language).toLowerCase())) {
-      return false;
-    }
-    if (item.transport === "rsshub" && !rsshubEnabled && !item.fallback_feed_url) {
-      return false;
-    }
-    return true;
-  });
-
-  const assembled: FeedStarterPackDTO[] = [];
-
-  for (const recipe of recipes) {
-    const recipeCats = new Set(
-      recipe.categories.map((c) => normalizeCategorySlug(c)).filter((c): c is string => Boolean(c))
-    );
-    const recipeKinds =
-      Array.isArray(recipe.source_kinds) && recipe.source_kinds.length > 0
-        ? new Set(recipe.source_kinds)
-        : null;
-    const preferredProv = new Set(recipe.preferred_provenance ?? []);
-    const maxItems = Math.max(1, recipe.max_items || 8);
-    const maxPerDomain = Math.max(1, recipe.max_per_domain || 1);
-    const minItems = Math.max(1, recipe.min_items ?? 3);
-
-    const matching = eligiblePool.filter((item) => {
-      const catMatch = Array.from(recipeCats).some((cat) => itemMatchesCategory(item, cat));
-      if (!catMatch) return false;
-      if (recipeKinds && !recipeKinds.has(item.source_kind)) return false;
-      return true;
-    });
-
-    // Apply small preferred-provenance tie-break (+4) without overriding real authority
-    const rankedMatching = [...matching].sort((a, b) => {
-      const prefA = (a.provenance_sources ?? []).some((p) => preferredProv.has(p)) ? 4 : 0;
-      const prefB = (b.provenance_sources ?? []).some((p) => preferredProv.has(p)) ? 4 : 0;
-      const scoreA = (a.authority_score ?? 0) + prefA;
-      const scoreB = (b.authority_score ?? 0) + prefB;
-      if (scoreA !== scoreB) return scoreB - scoreA;
-      return compareByAuthority(a, b);
-    });
-
-    // If multiple languages are active, interleave fairly across requested languages
-    const candidateOrder =
-      langs && langs.length === 1
-        ? rankedMatching
-        : interleaveDirectoryItemsByLanguage(rankedMatching, langs);
-
-    const selected: FeedDirectoryItemDTO[] = [];
-    const domainCounts = new Map<string, number>();
-    const seenFeedKeys = new Set<string>();
-
-    for (const item of candidateOrder) {
-      if (selected.length >= maxItems) break;
-      const feedKey = canonicalFeedKey(item.feed_url);
-      if (!feedKey || seenFeedKeys.has(feedKey)) continue;
-
-      const domKey = starterPackDomainKey(item);
-      const count = domainCounts.get(domKey) ?? 0;
-      if (count >= maxPerDomain) continue;
-
-      seenFeedKeys.add(feedKey);
-      domainCounts.set(domKey, count + 1);
-      selected.push(item);
-    }
-
-    if (selected.length < minItems) {
-      continue;
-    }
-
-    if (queryLower) {
-      const packMatchesText =
-        recipe.id.toLowerCase().includes(queryLower) ||
-        recipe.slug.toLowerCase().includes(queryLower) ||
-        Object.values(recipe.title).some((v) => v.toLowerCase().includes(queryLower)) ||
-        Object.values(recipe.subtitle).some((v) => v.toLowerCase().includes(queryLower)) ||
-        selected.some((item) => matchesSearchQuery(item, queryLower));
-      if (!packMatchesText) continue;
-    }
-
-    const actualLanguages = Array.from(new Set(selected.map((i) => i.language)));
-
-    assembled.push({
-      id: recipe.id,
-      slug: recipe.slug,
-      title: recipe.title,
-      subtitle: recipe.subtitle,
-      icon: recipe.icon,
-      accent_token: recipe.accent_token,
-      languages: actualLanguages,
-      item_ids: selected.map((i) => i.id),
-      items: selected,
-    });
-  }
-
-  return assembled;
+  return [];
 }
 
 /**
@@ -3948,6 +4087,20 @@ export async function runRollingLivenessProbe(
             }
           }
 
+          const rawDiscoveredTitle = doc.title ? cleanText(doc.title, 120) : null;
+          const safeDiscoveredTitle =
+            rawDiscoveredTitle && !isDirtyDirectoryTitle(rawDiscoveredTitle)
+              ? rawDiscoveredTitle
+              : null;
+          const prevTitle =
+            prev?.discovered_title && !isDirtyDirectoryTitle(prev.discovered_title)
+              ? prev.discovered_title
+              : null;
+          const discoveredIconUrl =
+            sanitizeSafeHttpsIconUrl(doc.avatar_url) ??
+            sanitizeSafeHttpsIconUrl(prev?.discovered_icon_url) ??
+            null;
+
           nextEntries[key] = {
             etag,
             last_modified: lastModified,
@@ -3957,8 +4110,9 @@ export async function runRollingLivenessProbe(
             last_published_at: lastPublishedAt,
             consecutive_failures: 0,
             last_status: resp.status,
-            discovered_title: doc.title ? cleanText(doc.title, 120) : prev?.discovered_title ?? null,
+            discovered_title: safeDiscoveredTitle ?? prevTitle,
             discovered_subtitle: doc.description ? cleanText(doc.description, 160) : prev?.discovered_subtitle ?? null,
+            discovered_icon_url: discoveredIconUrl,
           };
         } catch {
           nextEntries[key] = {
@@ -4037,10 +4191,20 @@ async function resolveTrendSignalsToCandidates(
       resolveProtocolNativeFeedUrl(sig.siteUrl);
     if (resolvedFeedUrl && isSafePublicHttpUrl(resolvedFeedUrl) && !isThirdPartyFeedProxyUrl(resolvedFeedUrl)) {
       const { siteUrl, siteDomain } = extractDomainAndSite(existing?.site_url || sig.siteUrl, resolvedFeedUrl);
+      const existingCleanTitle =
+        existing?.title && !isDirtyDirectoryTitle(existing.title) ? existing.title : "";
+      const cleanAuthor = sanitizeTrendAuthorName(sig.authorName);
+      const resolvedDomainLabel = siteDomain || sig.domain;
       const title =
-        existing?.title ||
-        (sig.authorName ? `${sig.authorName} (${siteDomain})` : siteDomain);
-      const subtitle = existing?.subtitle || sig.sampleTitle || siteDomain;
+        existingCleanTitle ||
+        (cleanAuthor &&
+        resolvedDomainLabel &&
+        cleanAuthor.toLowerCase() !== resolvedDomainLabel.toLowerCase()
+          ? `${cleanAuthor} (${resolvedDomainLabel})`
+          : cleanAuthor || resolvedDomainLabel);
+      if (!title || isDirtyDirectoryTitle(title)) continue;
+
+      const subtitle = existing?.subtitle || sig.sampleTitle || resolvedDomainLabel;
       const isWriter = sig.treatAsWriter || existing?.source_kind === "writer";
       const categories = new Set<string>([...(existing?.categories ?? []), ...sig.categories]);
       if (isWriter) categories.add("writers");
@@ -4051,11 +4215,12 @@ async function resolveTrendSignalsToCandidates(
         feed_url: resolvedFeedUrl,
         fallback_feed_url: existing?.fallback_feed_url ?? null,
         site_url: siteUrl,
-        site_domain: siteDomain || sig.domain,
+        site_domain: resolvedDomainLabel,
         language: existing?.language || sig.language,
         categories: Array.from(categories),
         source_kind: existing?.source_kind ?? (isWriter ? "writer" : "feed"),
         transport: "direct_rss",
+        icon_url: sanitizeSafeHttpsIconUrl(existing?.icon_url),
         subscriber_count: null,
         provenance: sig.sourceId,
         source_badge: sig.badge,
@@ -4094,10 +4259,12 @@ async function resolveTrendSignalsToCandidates(
 
         domainIndex.set(sig.domain, safeAlt);
         const titleMatch = /<title\b[^>]*>([\s\S]*?)<\/title>/i.exec(resp.text.slice(0, 32_768));
-        const pageTitle = titleMatch?.[1] ? cleanText(titleMatch[1], 120) : sig.domain;
+        const rawPageTitle = titleMatch?.[1] ? cleanText(titleMatch[1], 120) : "";
+        const title = rawPageTitle && !isDirtyDirectoryTitle(rawPageTitle) ? rawPageTitle : sig.domain;
+        if (!title || isDirtyDirectoryTitle(title)) return null;
 
         return {
-          title: pageTitle || sig.domain,
+          title,
           subtitle: sig.sampleTitle || sig.domain,
           feed_url: safeAlt,
           fallback_feed_url: null,
@@ -4489,33 +4656,6 @@ async function runFastBootstrapSync(
       sourceStats.lobsters = signals.length;
       allTrendSignals.push(...signals);
     });
-    if (langSet) {
-      fastTasks.push(async () => {
-        const kagiRes = await fetchTextWithTimeout(
-          manifestById.get("kagi_smallweb_atom")?.url || "https://kagi.com/api/v1/smallweb/feed/",
-          Math.min(FETCH_BOOTSTRAP_TIMEOUT_MS, remainingMs()),
-          fetchImpl,
-          { maxBytes: FETCH_FEED_MAX_BODY_BYTES, signal: bootstrapAbort.signal, runInSlot }
-        );
-        if (kagiRes.status === 200 && kagiRes.text) {
-          const parsedKagi = parseAuthorityFeedSource(
-            kagiRes.text,
-            "https://kagi.com/api/v1/smallweb/feed/",
-            {
-              sourceId: "kagi_smallweb_atom",
-              badge: "Kagi Small Web",
-              language: "en",
-              defaultCategories: ["writers", "culture"],
-              registerSelfAsFeed: false,
-              treatLinkedAsWriters: true,
-              now,
-            }
-          );
-          sourceStats.kagi_smallweb_atom = parsedKagi.domainSignals.length;
-          allTrendSignals.push(...parsedKagi.domainSignals);
-        }
-      });
-    }
   }
 
   if (wantsLang("ja")) {
@@ -4698,15 +4838,6 @@ async function runFastBootstrapSync(
     now
   );
 
-  const defaultStarterPacks = assembleDynamicStarterPacks(
-    DIRECTORY_CONFIG.starter_pack_recipes,
-    items,
-    {
-      langs: null,
-      rsshubEnabled: resolveRssHubTransport(env).kind !== "none",
-    }
-  );
-
   const snapshot: LiveDirectorySnapshot = {
     schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
     generated_at: nowIso,
@@ -4715,7 +4846,7 @@ async function runFastBootstrapSync(
     registry_synced_at: "1970-01-01T00:00:00.000Z",
     items,
     writers,
-    starter_packs: defaultStarterPacks,
+    starter_packs: [],
     route_builders: DIRECTORY_CONFIG.route_builders,
   };
 
@@ -4800,10 +4931,9 @@ export async function syncLiveFeedDirectory(
   const timeoutMs = FETCH_DEFAULT_TIMEOUT_MS;
   const bucket = env?.CONTENT_BUCKET;
 
-  const [existingRegistryCache, existingProbeState, existingSnapshot] = await Promise.all([
+  const [existingRegistryCache, existingProbeState] = await Promise.all([
     readR2Json<DirectoryRegistryCache>(bucket, DIRECTORY_REGISTRY_CACHE_R2_KEY),
     readR2Json<DirectoryProbeState>(bucket, DIRECTORY_PROBE_STATE_R2_KEY),
-    readLiveDirectorySnapshot(env),
   ]);
 
   const probeState: DirectoryProbeState = existingProbeState?.entries
@@ -4821,19 +4951,14 @@ export async function syncLiveFeedDirectory(
       : appleConfig?.storefronts ?? ["us", "cn", "tw", "jp", "kr", "fr", "es"];
 
   const shouldRefreshRegistries = mode === "full" || !existingRegistryCache;
-  const shouldFetchRssHub = mode === "full" && resolveRssHubTransport(env).kind !== "none";
 
-  // Execute registries, Apple storefronts, live sources, Discover DB authority, and RSSHub
-  // concurrently while sharing the 5-slot outbound HTTP limiter.
+  // Execute domain-index registries, Apple storefronts, authoritative live chart sources, and
+  // Discover DB authority concurrently while sharing the 5-slot outbound HTTP limiter.
+  // Unranked registries feed ONLY `v2-domain-index.json` + trend metadata lookup (NEVER `items`),
+  // and `kagi_smallweb_atom` / `rsshub_container_popular` are strictly excluded from directory `items`.
   let hnPayload: unknown = null;
   let lobstersHottest: unknown = null;
   let lobstersActive: unknown = null;
-  let kagiAtomRes: { status: number; text: string | null; etag: string | null; lastModified: string | null } = {
-    status: 0,
-    text: null,
-    etag: null,
-    lastModified: null,
-  };
   const hatenaResults: Array<{
     url: string;
     res: { status: number; text: string | null; etag: string | null; lastModified: string | null };
@@ -4874,14 +4999,6 @@ export async function syncLiveFeedDirectory(
         timeoutMs,
         fetchImpl,
         { runInSlot }
-      );
-    },
-    async () => {
-      kagiAtomRes = await fetchTextWithTimeout(
-        manifestById.get("kagi_smallweb_atom")?.url || "https://kagi.com/api/v1/smallweb/feed/",
-        timeoutMs,
-        fetchImpl,
-        { maxBytes: FETCH_FEED_MAX_BODY_BYTES, runInSlot }
       );
     },
     ...hatenaUrls.map((u) => async () => {
@@ -4933,7 +5050,7 @@ export async function syncLiveFeedDirectory(
     },
   ];
 
-  const [registryRes, appleResults, , discoverAuthority, rsshubCandidates] = await Promise.all([
+  const [registryRes, appleResults, , discoverAuthority] = await Promise.all([
     refreshOpenRegistries(existingRegistryCache, {
       forceRefresh: shouldRefreshRegistries,
       fetchImpl,
@@ -4955,13 +5072,16 @@ export async function syncLiveFeedDirectory(
       timeoutMs: DISCOVER_AUTHORITY_TIMEOUT_MS,
       runInSlot,
     }),
-    shouldFetchRssHub
-      ? fetchRssHubContainerPopularRoutes(env, fetchImpl, now, { runInSlot })
-      : Promise.resolve<DirectoryCandidate[]>([]),
   ]);
 
-  const sourceStats: Record<string, number> = { ...registryRes.sourceStats };
-  const allCandidates: DirectoryCandidate[] = [...registryRes.candidates];
+  const sourceStats: Record<string, number> = {
+    ...registryRes.sourceStats,
+    kagi_smallweb_atom: 0,
+    rsshub_container_popular: 0,
+  };
+  // Open-licensed GitHub registries stay strictly inside `domainIndex` (`v2-domain-index.json`)
+  // and `existingByDomain` metadata lookup — NEVER directly pushed into user-visible `allCandidates`.
+  const allCandidates: DirectoryCandidate[] = [];
   const domainIndex = new Map<string, string>(registryRes.domainIndex);
 
   // Add Apple Podcasts live charts
@@ -4983,39 +5103,10 @@ export async function syncLiveFeedDirectory(
     }
   }
 
-  // Add RSSHub live popular routes (preserve previous snapshot's RSSHub routes during realtime-only syncs)
-  if (rsshubCandidates.length > 0) {
-    allCandidates.push(...rsshubCandidates);
-    sourceStats.rsshub_container_popular = rsshubCandidates.length;
-  } else if (mode === "realtime" && existingSnapshot) {
-    const carriedRssHub = existingSnapshot.items.filter((i) => i.transport === "rsshub");
-    for (const item of carriedRssHub) {
-      allCandidates.push({
-        id: item.id,
-        title: item.title,
-        subtitle: item.subtitle,
-        feed_url: item.feed_url,
-        fallback_feed_url: item.fallback_feed_url,
-        site_url: item.site_url,
-        site_domain: item.site_domain,
-        language: item.language,
-        categories: item.categories,
-        source_kind: item.source_kind,
-        transport: item.transport,
-        subscriber_count: item.subscriber_count,
-        provenance: "rsshub_popular",
-        source_badge: item.source_badge ?? "RSSHub Popular",
-        verified_at: item.verified_at,
-      });
-    }
-    sourceStats.rsshub_container_popular = carriedRssHub.length;
-  } else {
-    sourceStats.rsshub_container_popular = 0;
-  }
-
-  // Build existing-by-domain index before resolving trend aggregators
+  // Build existing-by-domain lookup (authoritative candidates first, then invisible open-registry metadata)
+  // purely to resolve feed URLs & clean titles for domains that actually trend on live charts.
   const existingByDomain = new Map<string, DirectoryCandidate>();
-  for (const cand of allCandidates) {
+  for (const cand of [...allCandidates, ...registryRes.candidates]) {
     if (cand.transport !== "direct_rss") continue;
     const host = normalizeDomain(cand.site_domain);
     if (host && !existingByDomain.has(host)) existingByDomain.set(host, cand);
@@ -5050,27 +5141,6 @@ export async function syncLiveFeedDirectory(
   });
   sourceStats.journalduhacker = jdhSignals.length;
   allTrendSignals.push(...jdhSignals);
-
-  // Kagi Small Web Atom
-  if (kagiAtomRes.status === 200 && kagiAtomRes.text) {
-    const parsedKagi = parseAuthorityFeedSource(
-      kagiAtomRes.text,
-      "https://kagi.com/api/v1/smallweb/feed/",
-      {
-        sourceId: "kagi_smallweb_atom",
-        badge: "Kagi Small Web",
-        language: "en",
-        defaultCategories: ["writers", "culture"],
-        registerSelfAsFeed: false,
-        treatLinkedAsWriters: true,
-        now,
-      }
-    );
-    sourceStats.kagi_smallweb_atom = parsedKagi.domainSignals.length;
-    allTrendSignals.push(...parsedKagi.domainSignals);
-  } else {
-    sourceStats.kagi_smallweb_atom = 0;
-  }
 
   // Hatena Bookmark Hotentry
   let hatenaSignalCount = 0;
@@ -5191,17 +5261,6 @@ export async function syncLiveFeedDirectory(
     now
   );
 
-  // Assemble default global starter packs snapshot (per-request `GET /v1/feeds/directory`
-  // dynamically re-assembles starter packs strictly isolated to the requested `langs`!)
-  const defaultStarterPacks = assembleDynamicStarterPacks(
-    DIRECTORY_CONFIG.starter_pack_recipes,
-    items,
-    {
-      langs: null,
-      rsshubEnabled: resolveRssHubTransport(env).kind !== "none",
-    }
-  );
-
   const snapshot: LiveDirectorySnapshot = {
     schema_version: DIRECTORY_LIVE_SCHEMA_VERSION,
     generated_at: nowIso,
@@ -5209,7 +5268,7 @@ export async function syncLiveFeedDirectory(
     registry_synced_at: registryRes.cache.updated_at,
     items,
     writers,
-    starter_packs: defaultStarterPacks,
+    starter_packs: [],
     route_builders: DIRECTORY_CONFIG.route_builders,
   };
 

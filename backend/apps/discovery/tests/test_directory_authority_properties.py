@@ -233,14 +233,24 @@ def test_directory_authority_invariants_across_randomized_datasets_properties(au
             ):
                 blocked_feed_keys.add(feed_key)
 
-            # Seed matching PublisherProfile (randomly with or without www. prefix).
+            # Seed matching PublisherProfile (randomly with or without www. prefix, plus safe/unsafe icon URLs).
             if rng.random() < 0.65 and not feed_url.startswith("rsshub://"):
                 stored_dom = f"www.{domain}" if rng.random() < 0.4 else domain
+                logo_choice = rng.choice(
+                    [
+                        "",
+                        f"https://cdn.{domain}/icon.png",
+                        "http://127.0.0.1/ssrf.png",
+                        "http://insecure.example.org/icon.png",
+                        "javascript:alert(1)",
+                    ]
+                )
                 PublisherProfile.objects.create(
                     domain=stored_dom,
                     display_name=f"Publisher T{trial_id} #{s_idx}",
                     brand_description=f"Editorial essays from {domain}.",
                     is_multi_author=rng.random() < 0.5,
+                    logo_source_url=logo_choice,
                 )
 
             # Seed randomized CatalogItems (0..4 per source) with null/valid/out-of-range scores.
@@ -405,11 +415,21 @@ def test_directory_authority_invariants_across_randomized_datasets_properties(au
             identity_conflict = rng.random() < 0.35
             article_count = rng.choice([0, 1, 3, 12, 30])
 
+            avatar_choice = rng.choice(
+                [
+                    "",
+                    f"https://cdn.{a_dom}/avatar.jpg",
+                    "http://127.0.0.1/avatar.jpg",
+                    "http://insecure.example.org/avatar.jpg",
+                    "javascript:alert(1)",
+                ]
+            )
             author = AuthorProfile.objects.create(
                 display_name=f"Writer T{trial_id} #{a_idx}",
                 normalized_name=f"writer t{trial_id} #{a_idx}",
                 primary_domain=a_dom,
                 feed_url=a_feed,
+                avatar_source_url=avatar_choice,
                 identity_conflict=identity_conflict,
                 article_count=article_count,
                 verified_at=now - timedelta(days=5) if rng.random() < 0.5 else None,
@@ -477,6 +497,10 @@ def test_directory_authority_invariants_across_randomized_datasets_properties(au
             assert 0.0 <= score <= 100.0, f"authority_score out of bounds: {score}"
             if s["avg_quality_score"] is not None:
                 assert 0.0 <= s["avg_quality_score"] <= 1.0
+            assert not s["title"].lower().startswith(("http://", "https://", "unknown author"))
+            if s["icon_url"] is not None:
+                assert s["icon_url"].startswith("https://"), f"Non-HTTPS source icon_url leaked: {s['icon_url']}"
+                assert "127.0.0.1" not in s["icon_url"] and "javascript:" not in s["icon_url"].lower()
 
             # active_subscribers MUST be None whenever < 2, and exact count when >= 2.
             subs_val = s["active_subscribers"]
@@ -519,6 +543,10 @@ def test_directory_authority_invariants_across_randomized_datasets_properties(au
             assert _canonical_feed_key(w["feed_url"]) not in blocked_feed_keys
             assert isinstance(w["authority_score"], (int, float)) and math.isfinite(w["authority_score"])
             assert 0.0 <= w["authority_score"] <= 100.0
+            assert not w["name"].lower().startswith(("http://", "https://", "unknown author"))
+            if w["avatar_url"] is not None:
+                assert w["avatar_url"].startswith("https://"), f"Non-HTTPS writer avatar_url leaked: {w['avatar_url']}"
+                assert "127.0.0.1" not in w["avatar_url"] and "javascript:" not in w["avatar_url"].lower()
 
         assert len(returned_writer_ids) == len(set(returned_writer_ids))
         writer_sort_keys = [

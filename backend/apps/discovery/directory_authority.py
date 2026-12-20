@@ -10,6 +10,8 @@ or schema migrations.
 from __future__ import annotations
 
 import math
+import os
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -17,6 +19,7 @@ from typing import Literal
 from urllib.parse import parse_qsl, urlencode, urlsplit
 from uuid import UUID
 
+from django.conf import settings
 from django.db.models import Avg, Count, Exists, Max, OuterRef, Q, Sum
 from django.utils import timezone
 from ninja import Schema
@@ -39,6 +42,7 @@ from apps.discovery.registry import (
     is_shared_hosting_apex_host,
     is_substack_host,
     normalize_domain,
+    resolve_author_avatar_url,
 )
 from apps.discovery.service import normalize_topics
 from apps.extraction.security import TRACKING_PARAMS, UnsafeURLError, assert_safe_public_url
@@ -178,12 +182,21 @@ SourceKindLiteral = Literal["feed", "writer", "newsletter", "podcast", "video", 
 TransportLiteral = Literal["direct_rss", "rsshub"]
 
 
+DEFAULT_PUBLIC_API_ORIGIN = "https://getreaderpod.app"
+_VALID_PUBLISHER_RASTER_ASSET_RE = re.compile(
+    r"^(?:publishers/assets/|/v1/publishers/asset/)?([a-f0-9]{64}\.(?:png|webp|jpg|jpeg|gif|avif))$"
+)
+_RAW_URL_TITLE_RE = re.compile(r"^(?:https?|rsshub|feed|ftp|javascript|data|mailto)://|^(?:javascript|data|mailto):", re.IGNORECASE)
+_UNKNOWN_AUTHOR_TITLE_RE = re.compile(r"^unknown\s+author(?:\s*\(|$)", re.IGNORECASE)
+
+
 class DirectoryAuthoritySourceSchema(Schema):
     feed_url: str
     site_url: str
     site_domain: str
     title: str
     subtitle: str = ""
+    icon_url: str | None = None
     language: str = ""
     categories: list[str] = Field(default_factory=list)
     topics: list[str] = Field(default_factory=list)
@@ -204,6 +217,7 @@ class DirectoryAuthorityWriterSchema(Schema):
     domain: str
     publication: str = ""
     bio: str = ""
+    avatar_url: str | None = None
     feed_url: str
     site_url: str = ""
     language: str = ""
@@ -260,6 +274,7 @@ class _PublisherInfo:
     display_name: str
     brand_description: str
     is_multi_author: bool
+    icon_url: str | None = None
 
 
 def _format_iso_utc(value: datetime | None) -> str | None:
@@ -353,6 +368,78 @@ def _is_safe_public_site_url(raw_url: str | None) -> bool:
     if cleaned.lower().startswith("rsshub://"):
         return False
     return _is_safe_public_directory_feed_url(cleaned, check_private_tokens=False)
+
+
+def _sanitize_safe_https_icon_url(raw_url: str | None) -> str | None:
+    cleaned = (raw_url or "").strip()
+    if not cleaned or len(cleaned) > 2048:
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        return None
+    try:
+        parsed = urlsplit(cleaned)
+    except ValueError:
+        return None
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    try:
+        assert_safe_public_url(cleaned, resolve_dns=False)
+    except UnsafeURLError:
+        return None
+    return cleaned
+
+
+def _resolve_public_api_origin() -> str:
+    configured = (
+        getattr(settings, "PUBLIC_API_ORIGIN", "") or os.environ.get("PUBLIC_API_ORIGIN", "")
+    ).strip().rstrip("/")
+    if configured:
+        safe = _sanitize_safe_https_icon_url(configured)
+        if safe:
+            parsed = urlsplit(safe)
+            return f"{parsed.scheme.lower()}://{parsed.netloc}"
+    return DEFAULT_PUBLIC_API_ORIGIN
+
+
+def _resolve_publisher_icon_url(
+    *,
+    icon_r2_key: str | None,
+    logo_r2_key: str | None,
+    logo_source_url: str | None,
+) -> str | None:
+    origin = _resolve_public_api_origin()
+    for raw_key in (icon_r2_key, logo_r2_key):
+        key = (raw_key or "").strip()
+        if not key:
+            continue
+        direct_https = _sanitize_safe_https_icon_url(key)
+        if direct_https:
+            return direct_https
+        match = _VALID_PUBLISHER_RASTER_ASSET_RE.match(key.lstrip("/")) or _VALID_PUBLISHER_RASTER_ASSET_RE.match(key)
+        if match:
+            return _sanitize_safe_https_icon_url(f"{origin}/v1/publishers/asset/{match.group(1)}")
+    return _sanitize_safe_https_icon_url(logo_source_url)
+
+
+def _resolve_writer_avatar_url(author: AuthorProfile) -> str | None:
+    resolved = resolve_author_avatar_url(author)
+    if not resolved:
+        return None
+    cleaned = resolved.strip()
+    if cleaned.startswith("/v1/authors/avatar/"):
+        cleaned = f"{_resolve_public_api_origin()}{cleaned}"
+    return _sanitize_safe_https_icon_url(cleaned)
+
+
+def _clean_directory_title(raw: str | None) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if _RAW_URL_TITLE_RE.match(cleaned) or _UNKNOWN_AUTHOR_TITLE_RE.match(cleaned):
+        return ""
+    return cleaned
 
 
 def _canonical_feed_key(raw_url: str | None) -> str:
@@ -579,18 +666,45 @@ def _load_publisher_profiles(domains: set[str]) -> dict[str, _PublisherInfo]:
     lookup_hosts = normalized_domains | {f"www.{domain}" for domain in normalized_domains}
     publishers: dict[str, _PublisherInfo] = {}
     rows = PublisherProfile.objects.filter(domain__in=lookup_hosts).values_list(
-        "domain", "display_name", "brand_description", "is_multi_author"
+        "domain",
+        "display_name",
+        "brand_description",
+        "is_multi_author",
+        "icon_r2_key",
+        "logo_r2_key",
+        "logo_source_url",
     )
-    for raw_domain, display_name, brand_description, is_multi_author in rows:
+    for (
+        raw_domain,
+        display_name,
+        brand_description,
+        is_multi_author,
+        icon_r2_key,
+        logo_r2_key,
+        logo_source_url,
+    ) in rows:
         norm = normalize_domain(raw_domain)
         if not norm:
             continue
+        resolved_icon_url = _resolve_publisher_icon_url(
+            icon_r2_key=icon_r2_key,
+            logo_r2_key=logo_r2_key,
+            logo_source_url=logo_source_url,
+        )
         existing = publishers.get(norm)
-        if existing is None or (not existing.brand_description and brand_description):
+        if existing is None:
             publishers[norm] = _PublisherInfo(
                 display_name=(display_name or "").strip(),
                 brand_description=(brand_description or "").strip(),
                 is_multi_author=bool(is_multi_author),
+                icon_url=resolved_icon_url,
+            )
+        else:
+            publishers[norm] = _PublisherInfo(
+                display_name=existing.display_name or (display_name or "").strip(),
+                brand_description=existing.brand_description or (brand_description or "").strip(),
+                is_multi_author=existing.is_multi_author or bool(is_multi_author),
+                icon_url=existing.icon_url or resolved_icon_url,
             )
     return publishers
 
@@ -647,6 +761,8 @@ def _load_candidate_authors() -> tuple[list[AuthorProfile], dict[UUID, list[dict
             "bio",
             "personal_website",
             "primary_domain",
+            "avatar_r2_key",
+            "avatar_source_url",
             "feed_url",
             "article_count",
             "verified_at",
@@ -1248,13 +1364,15 @@ def build_directory_authority(
                 active_subscribers = int(fs_row["active_sub_count"])
 
             title = (
-                (representative.name or "").strip()
-                or (publisher.display_name if publisher else "")
-                or (fs_row["title"].strip() if fs_row and fs_row.get("title") else "")
-                or site_domain
-                or feed_url
+                _clean_directory_title(representative.name)
+                or _clean_directory_title(publisher.display_name if publisher else "")
+                or _clean_directory_title(fs_row["title"] if fs_row and fs_row.get("title") else "")
+                or _clean_directory_title(site_domain)
             )
+            if not title:
+                continue
             subtitle = publisher.brand_description if publisher else ""
+            icon_url = publisher.icon_url if publisher else None
             site_url = _resolve_site_url(
                 site_url=fs_row["site_url"] if fs_row else "",
                 site_domain=site_domain,
@@ -1306,6 +1424,7 @@ def build_directory_authority(
                     site_domain=site_domain,
                     title=title,
                     subtitle=subtitle,
+                    icon_url=icon_url,
                     language=language,
                     categories=categories,
                     topics=merged_topics,
@@ -1340,12 +1459,14 @@ def build_directory_authority(
             publisher = publishers_by_domain.get(site_domain) if site_domain else None
             active_subscribers = int(fs_row["active_sub_count"])
             title = (
-                (fs_row["title"] or "").strip()
-                or (publisher.display_name if publisher else "")
-                or site_domain
-                or feed_url
+                _clean_directory_title(fs_row["title"])
+                or _clean_directory_title(publisher.display_name if publisher else "")
+                or _clean_directory_title(site_domain)
             )
+            if not title:
+                continue
             subtitle = publisher.brand_description if publisher else ""
+            icon_url = publisher.icon_url if publisher else None
             site_url = _resolve_site_url(
                 site_url=site_url_raw,
                 site_domain=site_domain,
@@ -1378,6 +1499,7 @@ def build_directory_authority(
                     site_domain=site_domain,
                     title=title,
                     subtitle=subtitle,
+                    icon_url=icon_url,
                     language="",
                     categories=categories,
                     topics=[],
@@ -1513,13 +1635,18 @@ def build_directory_authority(
                 is_verified=author.verified_at is not None,
             )
 
+            clean_writer_name = _clean_directory_title(author.display_name)
+            if not clean_writer_name:
+                continue
+
             writers.append(
                 DirectoryAuthorityWriterSchema(
                     id=str(author.id),
-                    name=author.display_name.strip(),
+                    name=clean_writer_name,
                     domain=domain,
                     publication=publication,
                     bio=(author.bio or "").strip(),
+                    avatar_url=_resolve_writer_avatar_url(author),
                     feed_url=feed_url,
                     site_url=site_url,
                     language=language,

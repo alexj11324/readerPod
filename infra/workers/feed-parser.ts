@@ -855,7 +855,7 @@ function parseFeedDocument(
     const feedAuthorsRaw = Array.isArray(feed.authors) ? (feed.authors as Array<Record<string, unknown>>) : [];
     const feedAuthorNames = dedupeStrings(feedAuthorsRaw.map((a) => normalizeAuthorLabel(a?.name)));
     const authorName = feedAuthorNames[0] || null;
-    const avatarUrl = resolveFeedUrl(feed.logo || feed.icon, baseUrl);
+    const avatarUrl = resolveFeedUrl(feed.icon, baseUrl) || resolveFeedUrl(feed.logo, baseUrl);
 
     const rawEntries = Array.isArray(feed.entries) ? feed.entries : [];
     options.onRawEntryCount?.(rawEntries.length);

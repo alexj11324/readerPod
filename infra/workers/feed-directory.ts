@@ -3,16 +3,17 @@
  * (`GET /v1/feeds/directory`, `POST /v1/feeds/resolve`, `POST /v1/feeds/directory/refresh`)
  *
  * 100% Dynamic Authoritative Architecture (AGENTS.md D6 & D9):
- * - ZERO hardcoded static publication/writer lists and ZERO hardcoded starter-pack `item_ids`.
+ * - ZERO hardcoded static publication/writer lists and ZERO starter packs (`starter_packs: []` kept for D6 wire compatibility).
  * - Pure structural config (`shared/feed-directory-config.json`): 8 generic multi-user platform
- *   `route_builders`, 6 language-agnostic topic `starter_pack_recipes`, and strictly compliant
+ *   `route_builders`, empty `starter_pack_recipes: []`, and strictly compliant
  *   `official_api` / `MIT` / `CC0-1.0` source manifest.
  * - `GET /v1/feeds/directory` serves live ranked R2 snapshots (`feeds/directory-live/v2.json`),
- *   performing an on-demand live bootstrap on cold deploy (persisting via `ctx.waitUntil`) and
- *   NEVER falling back to hardcoded static publication lists.
- * - Strict content-language isolation: `GET /v1/feeds/directory?langs=...` returns ONLY items,
- *   writers, and dynamically assembled Topic Starter Packs matching the requested `langs`
- *   (omitting any pack with `< 3` live items in `langs` rather than backfilling foreign feeds).
+ *   strictly limited to professional/authoritative chart & verified catalog sources (enforcing
+ *   `>= 3` authoritative items per language to expose `"popular"`), performing an on-demand
+ *   live bootstrap on cold deploy (persisting via `ctx.waitUntil`) and NEVER falling back to
+ *   hardcoded static publication lists or unranked blog dumps.
+ * - Strict content-language isolation: `GET /v1/feeds/directory?langs=...` returns ONLY items
+ *   and writers matching the requested `langs` (with `starter_packs: []`).
  * - `POST /v1/feeds/resolve` resolves `rsshub://`, URLs/domains (live R2 snapshot + zero-HTTP
  *   `v2-domain-index.json` + protocol routes + Radar rules + direct HTTP probe), and keywords.
  */
@@ -37,22 +38,27 @@ import {
   DIRECTORY_SYNC_LOCK_R2_KEY,
   DIRECTORY_SYNC_LOCK_TTL_MS,
   DISCOVER_AUTHORITY_TIMEOUT_MS,
+  EXCLUDED_DIRECTORY_PROVENANCES,
   FAST_BOOTSTRAP_BUDGET_MS,
   FEED_DIRECTORY_CONTRACT_VERSION,
   LANGUAGE_TO_APPLE_STOREFRONT,
+  LIVE_AUTHORITY_POPULAR_PROVENANCES,
+  MIN_POPULAR_ITEMS_PER_LANGUAGE,
   PREFERRED_DIRECTORY_CATEGORIES,
   RSSHUB_SYNC_TIMEOUT_MS,
   STARTER_PACK_ACCENT_TOKENS,
+  UNRANKED_REGISTRY_PROVENANCES,
   acquireDirectorySyncLock,
   assembleDynamicStarterPacks,
   buildRankedDirectoryItems,
   canonicalFeedKey,
   compareByAuthority,
   fetchApplePodcastsChartsForStorefront,
-  fetchRssHubContainerPopularRoutes,
   filterDirectoryItems,
   getFeedDirectoryConfig,
+  hasLivePopularAuthority,
   interleaveDirectoryItemsByLanguage,
+  isDirtyDirectoryTitle,
   isStagingDirectoryEnv,
   lookupDomainInIndex,
   mapWithConcurrency,
@@ -64,6 +70,7 @@ import {
   readLiveDirectorySnapshot,
   readLiveDomainIndex,
   releaseDirectorySyncLock,
+  sanitizeSafeHttpsIconUrl,
   syncLiveFeedDirectory,
   type DirectorySyncEnv,
   type FeedDirectoryConfig,
@@ -108,20 +115,27 @@ export {
   DIRECTORY_SYNC_LOCK_R2_KEY,
   DIRECTORY_SYNC_LOCK_TTL_MS,
   DISCOVER_AUTHORITY_TIMEOUT_MS,
+  EXCLUDED_DIRECTORY_PROVENANCES,
   FAST_BOOTSTRAP_BUDGET_MS,
   FEED_DIRECTORY_CONTRACT_VERSION,
   LANGUAGE_TO_APPLE_STOREFRONT,
+  LIVE_AUTHORITY_POPULAR_PROVENANCES,
+  MIN_POPULAR_ITEMS_PER_LANGUAGE,
   PREFERRED_DIRECTORY_CATEGORIES,
   RSSHUB_SYNC_TIMEOUT_MS,
   STARTER_PACK_ACCENT_TOKENS,
+  UNRANKED_REGISTRY_PROVENANCES,
   assembleDynamicStarterPacks,
   compareByAuthority,
   filterDirectoryItems,
   getFeedDirectoryConfig,
+  hasLivePopularAuthority,
   interleaveDirectoryItemsByLanguage,
+  isDirtyDirectoryTitle,
   mapWithConcurrency,
   normalizeCategorySlug,
   normalizeLanguageCode,
+  sanitizeSafeHttpsIconUrl,
   type FeedDirectoryConfig,
   type FeedDirectoryItemDTO,
   type FeedDirectoryLanguageCountDTO,
@@ -407,22 +421,15 @@ export async function fetchAppleTopPodcasts(
 }
 
 /**
- * Fetches live popular routes from ReaderPod's `RssHubContainer` using real paths
- * (`/api/category/popular`, `/api/category/programming`, `/api/category/new-media`, fallback
- * `/api/namespace`), 15s timeout, explicit stop, and fair dynamic authority scoring.
+ * RSSHub container namespaces have no popularity metric (alphabetical dumps only) and are
+ * strictly excluded from user-visible directory rankings (`items` & `"popular"`).
+ * Retained as a D6 backward-compatible export returning `[]`.
  */
 export async function fetchRssHubPopularRoutes(
-  env?: FeedDirectoryEnv,
-  fetchImpl: FetchLike = fetch
+  _env?: FeedDirectoryEnv,
+  _fetchImpl: FetchLike = fetch
 ): Promise<FeedDirectoryItemDTO[]> {
-  const candidates = await fetchRssHubContainerPopularRoutes(env, fetchImpl);
-  if (candidates.length === 0) return [];
-  const { items } = buildRankedDirectoryItems(candidates, {
-    schema_version: 1,
-    updated_at: new Date().toISOString(),
-    entries: {},
-  });
-  return items;
+  return [];
 }
 
 /**
@@ -483,7 +490,64 @@ export function hydrateStarterPacks(
   return out;
 }
 
-function collectLiveWritersPool(snapshot: LiveDirectorySnapshot): FeedDirectoryItemDTO[] {
+function itemHasServingAuthority(item: FeedDirectoryItemDTO): boolean {
+  if (Array.isArray(item.provenance_sources) && item.provenance_sources.length > 0) {
+    return hasLivePopularAuthority(item.provenance_sources);
+  }
+  if (item.origin_source) {
+    return hasLivePopularAuthority([item.origin_source]);
+  }
+  return false;
+}
+
+/**
+ * Defense-in-depth sanitization applied on `GET /v1/feeds/directory` snapshot reads so stale R2
+ * snapshots immediately honor:
+ * 1. Strict professional/authoritative provenance allowlist (drops unranked registries, Kagi Small Web, RSSHub dumps)
+ * 2. Strict title hygiene (drops raw URLs and `"Unknown author (...)"`)
+ * 3. Strictly `https://`-validated `icon_url`
+ * 4. Minimum `>= 3` authoritative items per language to expose `"popular"`
+ */
+function sanitizeServingDirectoryItems(
+  rawItems: readonly FeedDirectoryItemDTO[]
+): FeedDirectoryItemDTO[] {
+  const clean: FeedDirectoryItemDTO[] = [];
+  const popularCountByLang = new Map<string, number>();
+
+  for (const item of rawItems) {
+    if (!item || isDirtyDirectoryTitle(item.title)) continue;
+    if (!itemHasServingAuthority(item)) continue;
+    const safeIconUrl = sanitizeSafeHttpsIconUrl(item.icon_url);
+    const normalizedLang = normalizeLanguageCode(item.language).toLowerCase() || "en";
+    if (item.categories.some((c) => normalizeCategorySlug(c) === "popular")) {
+      popularCountByLang.set(normalizedLang, (popularCountByLang.get(normalizedLang) ?? 0) + 1);
+    }
+    clean.push({
+      ...item,
+      icon_url: safeIconUrl,
+    });
+  }
+
+  return clean.map((item) => {
+    const normalizedLang = normalizeLanguageCode(item.language).toLowerCase() || "en";
+    const popularCount = popularCountByLang.get(normalizedLang) ?? 0;
+    if (popularCount >= MIN_POPULAR_ITEMS_PER_LANGUAGE) {
+      return item;
+    }
+    if (!item.categories.some((c) => normalizeCategorySlug(c) === "popular")) {
+      return item;
+    }
+    return {
+      ...item,
+      categories: item.categories.filter((c) => normalizeCategorySlug(c) !== "popular"),
+    };
+  });
+}
+
+function collectLiveWritersPool(
+  snapshot: LiveDirectorySnapshot,
+  sanitizedItems: readonly FeedDirectoryItemDTO[]
+): FeedDirectoryItemDTO[] {
   const merged: FeedDirectoryItemDTO[] = [];
   const seenFeedKeys = new Set<string>();
   const seenIds = new Set<string>();
@@ -496,10 +560,10 @@ function collectLiveWritersPool(snapshot: LiveDirectorySnapshot): FeedDirectoryI
     merged.push(item);
   };
 
-  for (const writer of snapshot.writers ?? []) {
+  for (const writer of sanitizeServingDirectoryItems(snapshot.writers ?? [])) {
     add(writer);
   }
-  for (const item of snapshot.items ?? []) {
+  for (const item of sanitizedItems) {
     if (item.source_kind === "writer") {
       add(item);
     }
@@ -646,7 +710,7 @@ export async function handleFeedDirectoryGet(
     snapshot = await bootstrapPromise;
   }
 
-  const allSnapshotItems = snapshot.items ?? [];
+  const allSnapshotItems = sanitizeServingDirectoryItems(snapshot.items ?? []);
   const filteredItems = filterDirectoryItems(allSnapshotItems, {
     langs,
     category,
@@ -654,22 +718,12 @@ export async function handleFeedDirectoryGet(
     limit,
   });
 
-  const writersPool = collectLiveWritersPool(snapshot);
+  const writersPool = collectLiveWritersPool(snapshot, allSnapshotItems);
   const filteredWriters = filterDirectoryItems(writersPool, {
     langs,
     query: queryLower,
     limit,
   });
-
-  const starterPacks = assembleDynamicStarterPacks(
-    config.starter_pack_recipes,
-    allSnapshotItems,
-    {
-      langs,
-      query: queryLower,
-      rsshubEnabled,
-    }
-  );
 
   const langScopedForCategories = langs
     ? filterDirectoryItems(allSnapshotItems, { langs })
@@ -692,7 +746,7 @@ export async function handleFeedDirectoryGet(
     items: filteredItems,
     writers: filteredWriters,
     route_builders: builders,
-    starter_packs: starterPacks,
+    starter_packs: [],
     generated_at: snapshot.generated_at,
   };
 
@@ -877,6 +931,7 @@ function directoryItemToCandidate(
     categories: item.categories,
     source_kind: item.source_kind,
     transport: item.transport,
+    icon_url: sanitizeSafeHttpsIconUrl(item.icon_url),
     discovered_via: discoveredVia,
   };
 }
@@ -936,6 +991,7 @@ export async function handleFeedResolvePost(
   if (liveSnapshot) {
     const seenLive = new Set<string>();
     for (const item of [...(liveSnapshot.items ?? []), ...(liveSnapshot.writers ?? [])]) {
+      if (!item || isDirtyDirectoryTitle(item.title)) continue;
       const k = canonicalFeedKey(item.feed_url);
       if (!k || seenLive.has(k)) continue;
       seenLive.add(k);

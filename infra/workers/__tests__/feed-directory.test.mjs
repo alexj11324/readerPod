@@ -195,7 +195,7 @@ function makeLiveSnapshotFixture() {
       last_published_at: "2026-12-18T00:00:00.000Z",
       verified_at: "2026-12-20T00:00:00.000Z",
     },
-    // zh-Hans items (3 engineering/writers + 1 rsshub channel)
+    // zh-Hans items (3 Discover Verified / Apple Podcasts authoritative items + excluded/dirty items that MUST be filtered on read!)
     {
       id: "zh-eng-1",
       title: "独立系统日志",
@@ -208,11 +208,12 @@ function makeLiveSnapshotFixture() {
       categories: ["popular", "engineering", "writers"],
       source_kind: "writer",
       transport: "direct_rss",
+      icon_url: "https://cdn.zhsys-pub.example/avatar.png",
       featured_rank: 1,
       rank: 1,
       authority_score: 91.0,
       subscriber_count: null,
-      origin_source: "timqian_chinese_indie_blogs",
+      origin_source: "discover_authority",
       source_badge: "Discover Verified",
       provenance_sources: ["discover_authority", "timqian_chinese_indie_blogs"],
       recent_posts_7d: 3,
@@ -235,9 +236,9 @@ function makeLiveSnapshotFixture() {
       rank: 2,
       authority_score: 86.0,
       subscriber_count: null,
-      origin_source: "tidings_rss",
-      source_badge: null,
-      provenance_sources: ["tidings_rss"],
+      origin_source: "discover_authority",
+      source_badge: "Discover Verified",
+      provenance_sources: ["discover_authority"],
       recent_posts_7d: 2,
       last_published_at: "2026-12-18T10:00:00.000Z",
       verified_at: "2026-12-20T00:00:00.000Z",
@@ -258,12 +259,53 @@ function makeLiveSnapshotFixture() {
       rank: 3,
       authority_score: 80.5,
       subscriber_count: null,
-      origin_source: "tidings_rss",
-      source_badge: null,
-      provenance_sources: ["tidings_rss"],
+      origin_source: "discover_authority",
+      source_badge: "Discover Verified",
+      provenance_sources: ["discover_authority"],
       recent_posts_7d: 1,
       last_published_at: "2026-12-17T10:00:00.000Z",
       verified_at: "2026-12-20T00:00:00.000Z",
+    },
+    // Unranked open-list item in a stale snapshot MUST be stripped on read!
+    {
+      id: "zh-unranked-dump",
+      title: "随机个人博客",
+      subtitle: "Unranked community dump",
+      feed_url: "https://random-blog.example/rss.xml",
+      fallback_feed_url: null,
+      site_url: "https://random-blog.example",
+      site_domain: "random-blog.example",
+      language: "zh-Hans",
+      categories: ["popular", "writers"],
+      source_kind: "writer",
+      transport: "direct_rss",
+      featured_rank: 4,
+      rank: 4,
+      authority_score: 55.0,
+      subscriber_count: null,
+      origin_source: "timqian_chinese_indie_blogs",
+      source_badge: null,
+      provenance_sources: ["timqian_chinese_indie_blogs"],
+    },
+    // Raw URL title item in a stale snapshot MUST be stripped on read!
+    {
+      id: "en-raw-url-dirty",
+      title: "https://blog.fivest.one/feed",
+      subtitle: "Dirty raw URL title",
+      feed_url: "https://blog.fivest.one/feed",
+      fallback_feed_url: null,
+      site_url: "https://blog.fivest.one",
+      site_domain: "blog.fivest.one",
+      language: "en",
+      categories: ["popular", "engineering"],
+      source_kind: "feed",
+      transport: "direct_rss",
+      featured_rank: 9,
+      rank: 9,
+      authority_score: 60.0,
+      subscriber_count: null,
+      origin_source: "discover_authority",
+      provenance_sources: ["discover_authority"],
     },
     {
       id: "zh-rsshub-1",
@@ -329,11 +371,11 @@ function makeLiveSnapshotFixture() {
 }
 
 describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST /v1/feeds/resolve)", () => {
-  it("GET /v1/feeds/directory enforces strict content-language isolation (#144), serves live provenance fields, writers[], generated_at, and dynamic topic starter_packs", async () => {
+  it("GET /v1/feeds/directory enforces strict content-language isolation (#144), authoritative-only serving, >= 3 popular threshold, dirty-title defense, icon_url, and starter_packs: []", async () => {
     const snapshot = makeLiveSnapshotFixture();
     const bucket = createMemoryR2([[DIRECTORY_LIVE_SNAPSHOT_R2_KEY, snapshot]]);
 
-    // 1. Single-language EN request -> 100% EN items, 100% EN writers, 100% EN topic starter packs
+    // 1. Single-language EN request -> 100% EN authoritative items, 100% EN writers, starter_packs === [], raw URL title stripped
     const enResp = await handleFeedDirectoryGet(
       new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=en&category=popular&limit=30"),
       { CONTENT_BUCKET: bucket }
@@ -345,6 +387,7 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.equal(enBody.generated_at, "2026-12-20T00:00:00.000Z");
     assert.ok(enBody.items.length > 0);
     assert.ok(enBody.items.every((i) => i.language === "en"), "Single-language EN request must NEVER leak non-EN items");
+    assert.equal(enBody.items.some((i) => /^https?:\/\//i.test(i.title)), false, "Raw URL title must never be served");
     assert.equal(enBody.items[0].id, "en-hn-1");
     assert.equal(enBody.items[0].source_badge, "HN Top");
     assert.equal(enBody.items[0].recent_posts_7d, 4);
@@ -352,31 +395,41 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.equal(enBody.items[1].subscriber_count, null);
     assert.ok(Array.isArray(enBody.writers) && enBody.writers.length === 1);
     assert.ok(enBody.writers.every((w) => w.language === "en"), "EN writers must strictly contain EN only");
-    assert.ok(enBody.starter_packs.some((p) => p.id === "ai-frontier"));
-    assert.ok(enBody.starter_packs.some((p) => p.id === "podcasts"));
-    for (const pack of enBody.starter_packs) {
-      assert.ok(pack.items.every((i) => i.language === "en"), `Starter pack ${pack.id} leaked foreign language`);
-      assert.deepEqual(pack.item_ids, pack.items.map((i) => i.id));
-      assert.ok(STARTER_PACK_ACCENT_TOKENS.includes(pack.accent_token));
-    }
+    assert.deepEqual(enBody.starter_packs, [], "Starter Packs are retired and must always return [] for D6 wire compatibility");
+    assert.ok(STARTER_PACK_ACCENT_TOKENS.length > 0);
 
-    // 2. Single-language zh-Hans request -> 100% zh-Hans items, writers, and engineering pack ONLY (podcasts omitted since 0 zh-Hans podcasts!)
+    // 2. Single-language zh-Hans request -> 3 authoritative items ONLY (unranked timqian & rsshub_popular stripped!), starter_packs === []
     const zhResp = await handleFeedDirectoryGet(
       new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=zh-Hans&category=popular&limit=30"),
       { CONTENT_BUCKET: bucket }
     );
     assert.equal(zhResp.status, 200);
     const zhBody = await zhResp.json();
-    assert.ok(zhBody.items.length === 3);
+    assert.equal(zhBody.items.length, 3);
     assert.ok(zhBody.items.every((i) => i.language === "zh-Hans"));
+    assert.equal(zhBody.items.some((i) => i.id === "zh-unranked-dump" || i.id === "zh-rsshub-1"), false);
+    assert.equal(zhBody.items[0].icon_url, "https://cdn.zhsys-pub.example/avatar.png");
     assert.ok(zhBody.writers.every((w) => w.language === "zh-Hans"));
     assert.equal(zhBody.writers[0].id, "zh-eng-1");
-    assert.ok(zhBody.starter_packs.some((p) => p.id === "engineering"));
-    assert.equal(zhBody.starter_packs.some((p) => p.id === "podcasts"), false, "Must omit podcasts pack for zh-Hans when < 3 live zh-Hans podcasts exist");
-    assert.equal(zhBody.starter_packs.some((p) => p.id === "ai-frontier"), false);
-    for (const pack of zhBody.starter_packs) {
-      assert.ok(pack.items.every((i) => i.language === "zh-Hans"));
-    }
+    assert.deepEqual(zhBody.starter_packs, []);
+
+    // 2b. Single-language JA has only 1 authoritative item (< 3 threshold!) -> category=popular is empty [], while category=ai-tech still serves it!
+    const jaPopResp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=ja&category=popular&limit=30"),
+      { CONTENT_BUCKET: bucket }
+    );
+    const jaPopBody = await jaPopResp.json();
+    assert.deepEqual(jaPopBody.items, [], "Language with < 3 authoritative items must leave popular empty");
+    assert.equal(jaPopBody.available_categories.includes("popular"), false);
+    assert.deepEqual(jaPopBody.starter_packs, []);
+
+    const jaAiResp = await handleFeedDirectoryGet(
+      new Request("https://api.getreaderpod.app/v1/feeds/directory?langs=ja&category=ai-tech&limit=30"),
+      { CONTENT_BUCKET: bucket }
+    );
+    const jaAiBody = await jaAiResp.json();
+    assert.equal(jaAiBody.items.length, 1);
+    assert.equal(jaAiBody.items[0].id, "ja-hatena-1");
 
     // 3. Explicit legacy alias category=trending matches category=popular identically
     assert.equal(normalizeCategorySlug("trending"), "popular");
@@ -654,32 +707,16 @@ describe("Live Dynamic Feed Directory (GET /v1/feeds/directory) & Resolver (POST
     assert.equal(pods.length, 1);
     assert.equal(pods[0].featured_rank, 1, "Must rank fairly at 1 with ZERO artificial 6 + chartRank penalty");
 
-    // RSSHub helper uses fair rank 1 (NOT old 20 + i!)
+    // RSSHub helper is retired from directory rankings and always returns []
     const rsshubItems = await fetchRssHubPopularRoutes({
       RSSHUB_CONTAINER: {
         idFromName: () => ({}),
         get: () => ({
-          fetch: async (req) => {
-            const p = new URL(req.url).pathname;
-            if (req.method === "POST" && p === "/__internal/stop") return Response.json({ stopped: true });
-            if (p === "/api/category/popular") {
-              return Response.json({
-                hackernews: {
-                  name: "Hacker News",
-                  url: "news.ycombinator.com",
-                  lang: "en",
-                  categories: ["popular"],
-                  routes: { "/best": { name: "Best", example: "/hackernews/best" } },
-                },
-              });
-            }
-            return new Response("Not Found", { status: 404 });
-          },
+          fetch: async () => new Response("Should not be called", { status: 500 }),
         }),
       },
     });
-    assert.equal(rsshubItems.length, 1);
-    assert.equal(rsshubItems[0].featured_rank, 1, "Must rank fairly at 1 with ZERO artificial 20 + i penalty");
+    assert.deepEqual(rsshubItems, []);
 
     // filterDirectoryItems preserves strict language isolation & multi-language round-robin
     const snapshot = makeLiveSnapshotFixture();
