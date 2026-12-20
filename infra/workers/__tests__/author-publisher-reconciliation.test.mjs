@@ -131,3 +131,41 @@ test("structured solo bylines require the exact archive when work evidence is ab
     if (scenario === "archive") checkMerged(env.CONTENT_BUCKET.data);
   }
 });
+
+test("independent and publication histories retain the union through permuted saves and repeated sweeps", async () => {
+  for (const count of [1, 2, 11, 35]) {
+    for (const reverse of [true, false]) {
+      const records = pair();
+      const { writer, publisher } = records;
+      const extra = Array.from({ length: count }, (_, i) => ({
+        ...publisher.articles[0],
+        title: "An additional publisher essay number " + i,
+        url: "https://publisher.example/essays/extra-work-" + i,
+      }));
+      publisher.articles.push(...extra);
+      publisher.article_count = publisher.articles.length;
+      publisher.cross_platform_evidence[0].recall_work_count = publisher.articles.length;
+      if (reverse) publisher.articles.reverse();
+      const expected = new Set([...writer.articles, ...publisher.articles].map(a => a.url));
+      for (const mode of ["writer-first", "publisher-first", "concurrent"]) {
+        const snapshots = structuredClone(records);
+        const env = mode === "concurrent" ? simultaneous(snapshots) : { CONTENT_BUCKET: memory() };
+        if (mode !== "concurrent") {
+          const order = mode === "writer-first" ? ["writer", "publisher"] : ["publisher", "writer"];
+          for (const role of order) await saveAuthorRegistryRecord(env, snapshots[role]);
+        }
+        for (let pass = 0; pass < 3; pass++) {
+          const result = await reconcilePublisherEdgeDuplicateIdentities(env);
+          if (pass > 0) assert.equal(result.merged_groups, 0);
+          const canonical = env.CONTENT_BUCKET.data.get(byId(writerId));
+          assert.equal(env.CONTENT_BUCKET.data.get(byId(publisherId)).alias_of, writerId);
+          assert.equal(canonical.article_count, expected.size);
+          assert.equal(canonical.articles.length, expected.size);
+          assert.deepEqual(new Set(canonical.articles.map(a => a.url)), expected);
+          assert.deepEqual(canonical.next_archive_urls, writer.next_archive_urls);
+          assert.equal(canonical.bibliography_exhausted, false);
+        }
+      }
+    }
+  }
+});
