@@ -49,6 +49,7 @@ struct FolioMemorySettingsView: View {
     @State private var distillProposal: FolioMemoryDistillResponseDTO?
     @State private var isApplyingProposal: Bool = false
     @State private var activeAlert: ActiveAlert?
+    @State private var selectedSourceArticle: LibraryItemViewModel?
 
     private var currentMarkdownForSave: String {
         editorMode == .cards
@@ -238,6 +239,17 @@ struct FolioMemorySettingsView: View {
         )) { presentation in
             distillReviewSheet(presentation.proposal)
         }
+        .navigationDestination(item: $selectedSourceArticle) { article in
+            if let store {
+                if article.isTranscriptItem {
+                    TranscriptReaderView(item: article, store: store)
+                        .toolbarVisibility(.hidden, for: .tabBar)
+                } else {
+                    ArticleReaderView(item: article, store: store)
+                        .toolbarVisibility(.hidden, for: .tabBar)
+                }
+            }
+        }
         .alert(
             activeAlert?.title ?? "",
             isPresented: Binding(get: { activeAlert != nil }, set: { if !$0 { activeAlert = nil } }),
@@ -291,16 +303,13 @@ struct FolioMemorySettingsView: View {
         let displaySections = FolioMemoryDocumentCodec.ensureStarterSections(in: sectionsDraft)
         ForEach(displaySections) { section in
             Section {
-                if section.items.isEmpty {
+                if section.entries.isEmpty {
                     Text("No entries yet")
                         .font(DesignTokens.Typography.subheadline)
                         .foregroundStyle(DesignTokens.Colors.textSecondary)
                 } else {
-                    ForEach(Array(section.items.enumerated()), id: \.offset) { itemIndex, entry in
-                        Text(entry)
-                            .font(DesignTokens.Typography.body)
-                            .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .fixedSize(horizontal: false, vertical: true)
+                    ForEach(Array(section.entries.enumerated()), id: \.offset) { itemIndex, entry in
+                        memoryEntryRow(entry)
                             .swipeActions(edge: .trailing, allowsFullSwipe: true) {
                                 Button("Delete", systemImage: "trash", role: .destructive) {
                                     removeItem(at: itemIndex, from: section.heading)
@@ -323,6 +332,97 @@ struct FolioMemorySettingsView: View {
                 Text(localizedHeading(for: section.heading))
             }
         }
+    }
+
+    @ViewBuilder
+    private func memoryEntryRow(_ entry: FolioMemoryEntry) -> some View {
+        let matchedArticle = resolvedSourceArticle(for: entry.sourceItemID)
+        let provenance = provenanceSummary(
+            sourceTitle: entry.sourceTitle,
+            recordedAt: entry.recordedAt,
+            fallbackTitle: matchedArticle?.title
+        )
+
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            Text(entry.text)
+                .font(DesignTokens.Typography.body)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let provenance {
+                if let matchedArticle {
+                    Button {
+                        selectedSourceArticle = matchedArticle
+                    } label: {
+                        HStack(spacing: DesignTokens.Spacing.xs) {
+                            Image(systemName: "book.closed")
+                                .font(DesignTokens.Typography.caption)
+                                .accessibilityHidden(true)
+                            Text(verbatim: provenance)
+                                .font(DesignTokens.Typography.caption)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                            Image(systemName: "chevron.right")
+                                .font(DesignTokens.Typography.badge)
+                                .accessibilityHidden(true)
+                        }
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .padding(.horizontal, DesignTokens.Spacing.sm)
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .background(DesignTokens.Colors.elevatedSurface, in: Capsule())
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Open source article \(matchedArticle.title)"))
+                    .accessibilityIdentifier("settings.folioMemory.sourcePill.\(matchedArticle.id)")
+                } else {
+                    HStack(spacing: DesignTokens.Spacing.xs) {
+                        Image(systemName: "book.closed")
+                            .font(DesignTokens.Typography.caption)
+                            .accessibilityHidden(true)
+                        Text(verbatim: provenance)
+                            .font(DesignTokens.Typography.caption)
+                            .lineLimit(2)
+                    }
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private func resolvedSourceArticle(for sourceItemID: String?) -> LibraryItemViewModel? {
+        guard let rawID = sourceItemID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawID.isEmpty,
+              let items = store?.items else {
+            return nil
+        }
+        return items.first { item in
+            item.id.caseInsensitiveCompare(rawID) == .orderedSame
+                || item.articleID.caseInsensitiveCompare(rawID) == .orderedSame
+        }
+    }
+
+    private func provenanceSummary(
+        sourceTitle: String?,
+        recordedAt: String?,
+        fallbackTitle: String?
+    ) -> String? {
+        let titleCandidate = sourceTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = (titleCandidate?.isEmpty == false)
+            ? titleCandidate
+            : fallbackTitle?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let dateCandidate = recordedAt?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var parts: [String] = []
+        if let resolvedTitle, !resolvedTitle.isEmpty {
+            parts.append(resolvedTitle)
+        }
+        if let dateCandidate, !dateCandidate.isEmpty {
+            parts.append(dateCandidate)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     private var markdownEditorSection: some View {
@@ -488,23 +588,13 @@ struct FolioMemorySettingsView: View {
         NavigationStack {
             List {
                 Section {
-                    ForEach(Array(proposal.additions.enumerated()), id: \.offset) { _, addition in
-                        HStack(alignment: .top, spacing: DesignTokens.Spacing.sm) {
-                            Image(systemName: "plus.circle.fill")
-                                .font(DesignTokens.Typography.subheadline)
-                                .foregroundStyle(DesignTokens.Colors.accent)
-                                .padding(.top, 2)
-                                .accessibilityHidden(true)
-                            Text(addition)
-                                .font(DesignTokens.Typography.body)
-                                .foregroundStyle(DesignTokens.Colors.textPrimary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    ForEach(Array(proposal.effectiveProposals.enumerated()), id: \.offset) { _, item in
+                        distillProposalRow(item)
                     }
                 } header: {
-                    Text("Suggested Additions")
+                    Text("Suggested Changes")
                 } footer: {
-                    Text("Review these additions before updating your Folio Memory.")
+                    Text("Review these changes before updating your Folio Memory.")
                 }
 
                 Section {
@@ -567,6 +657,73 @@ struct FolioMemorySettingsView: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func distillProposalRow(_ item: FolioMemoryDistillProposalDTO) -> some View {
+        let isUpdate = item.action == .update
+        let statusColor = isUpdate ? DesignTokens.Colors.warning : DesignTokens.Colors.accent
+        let provenance = provenanceSummary(
+            sourceTitle: item.sourceTitle,
+            recordedAt: item.recordedAt,
+            fallbackTitle: nil
+        )
+
+        return VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: isUpdate ? "arrow.triangle.2.circlepath" : "plus.circle.fill")
+                    .font(DesignTokens.Typography.captionSemibold)
+                    .foregroundStyle(statusColor)
+                    .accessibilityHidden(true)
+
+                if isUpdate {
+                    Text("Updates previous note")
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(statusColor)
+                } else {
+                    Text("New")
+                        .font(DesignTokens.Typography.captionSemibold)
+                        .foregroundStyle(statusColor)
+                }
+
+                Text(verbatim: "·")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .accessibilityHidden(true)
+
+                Text(localizedHeading(for: item.section))
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+
+            if isUpdate,
+               let oldText = item.replacesText?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !oldText.isEmpty {
+                Text(oldText)
+                    .font(DesignTokens.Typography.footnote)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .strikethrough(true, color: DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Text(item.text)
+                .font(DesignTokens.Typography.body)
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let provenance {
+                HStack(spacing: DesignTokens.Spacing.xs) {
+                    Image(systemName: "book.closed")
+                        .font(DesignTokens.Typography.caption)
+                        .accessibilityHidden(true)
+                    Text(verbatim: provenance)
+                        .font(DesignTokens.Typography.caption)
+                        .lineLimit(2)
+                }
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .padding(.top, 2)
+            }
+        }
+        .padding(.vertical, DesignTokens.Spacing.xs)
     }
 
     // MARK: - Helpers & Networking
@@ -754,7 +911,9 @@ struct FolioMemorySettingsView: View {
                 return FolioMemoryHighlightInput(
                     quote: quote,
                     note: note.isEmpty ? nil : note,
-                    articleTitle: annotation.articleTitle.isEmpty ? nil : annotation.articleTitle
+                    articleTitle: annotation.articleTitle.isEmpty ? nil : annotation.articleTitle,
+                    itemID: annotation.itemID.isEmpty ? nil : annotation.itemID,
+                    createdAt: FolioMemoryDocumentCodec.formatISODate(annotation.createdAt)
                 )
             }
 
@@ -762,7 +921,7 @@ struct FolioMemorySettingsView: View {
             let response = try await IntegrationsService.shared.distillFolioMemory(
                 recentHighlights: recentHighlights
             )
-            if response.additions.isEmpty {
+            if response.unchanged || response.effectiveProposals.isEmpty {
                 activeAlert = ActiveAlert(
                     title: String(localized: "No New Suggestions"),
                     message: String(localized: "Your Folio Memory already reflects your recent highlights, or you have no highlights yet."),

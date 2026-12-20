@@ -1,13 +1,86 @@
 import Foundation
 
+public struct FolioMemoryEntry: Codable, Equatable, Hashable, Sendable {
+    public let text: String
+    public let sourceItemID: String?
+    public let sourceTitle: String?
+    public let recordedAt: String?
+    public let supersedesText: String?
+
+    public var hasProvenance: Bool {
+        (sourceTitle?.isEmpty == false) || (recordedAt?.isEmpty == false) || (sourceItemID?.isEmpty == false)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case text
+        case sourceItemID = "source_item_id"
+        case sourceTitle = "source_title"
+        case recordedAt = "recorded_at"
+        case supersedesText = "supersedes_text"
+    }
+
+    public init(
+        text: String,
+        sourceItemID: String? = nil,
+        sourceTitle: String? = nil,
+        recordedAt: String? = nil,
+        supersedesText: String? = nil
+    ) {
+        self.text = text
+        self.sourceItemID = sourceItemID
+        self.sourceTitle = sourceTitle
+        self.recordedAt = recordedAt
+        self.supersedesText = supersedesText
+    }
+}
+
 public struct FolioMemorySection: Codable, Equatable, Hashable, Sendable, Identifiable {
     public var id: String { heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
     public let heading: String
-    public var items: [String]
+    public var items: [String] {
+        didSet {
+            entries = items.map { FolioMemoryDocumentCodec.parseEntry(from: $0) }
+        }
+    }
+    public var entries: [FolioMemoryEntry]
 
-    public init(heading: String, items: [String] = []) {
+    enum CodingKeys: String, CodingKey {
+        case heading
+        case items
+        case entries
+    }
+
+    public init(
+        heading: String,
+        items: [String] = [],
+        entries: [FolioMemoryEntry]? = nil
+    ) {
         self.heading = heading
-        self.items = items
+        if let entries {
+            self.entries = entries
+            self.items = items.isEmpty
+                ? entries.map { FolioMemoryDocumentCodec.formatEntry($0) }.filter { !$0.isEmpty }
+                : items
+        } else {
+            self.items = items
+            self.entries = items.map { FolioMemoryDocumentCodec.parseEntry(from: $0) }
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.heading = try container.decode(String.self, forKey: .heading)
+        let decodedItems = try container.decodeIfPresent([String].self, forKey: .items) ?? []
+        if let decodedEntries = try container.decodeIfPresent([FolioMemoryEntry].self, forKey: .entries),
+           !decodedEntries.isEmpty || decodedItems.isEmpty {
+            self.entries = decodedEntries
+            self.items = decodedItems.isEmpty
+                ? decodedEntries.map { FolioMemoryDocumentCodec.formatEntry($0) }.filter { !$0.isEmpty }
+                : decodedItems
+        } else {
+            self.items = decodedItems
+            self.entries = decodedItems.map { FolioMemoryDocumentCodec.parseEntry(from: $0) }
+        }
     }
 }
 
@@ -83,17 +156,29 @@ public struct FolioMemoryHighlightInput: Codable, Equatable, Sendable {
     public let quote: String
     public let note: String?
     public let articleTitle: String?
+    public let itemID: String?
+    public let createdAt: String?
 
     enum CodingKeys: String, CodingKey {
         case quote
         case note
         case articleTitle = "article_title"
+        case itemID = "item_id"
+        case createdAt = "created_at"
     }
 
-    public init(quote: String, note: String? = nil, articleTitle: String? = nil) {
+    public init(
+        quote: String,
+        note: String? = nil,
+        articleTitle: String? = nil,
+        itemID: String? = nil,
+        createdAt: String? = nil
+    ) {
         self.quote = quote
         self.note = note
         self.articleTitle = articleTitle
+        self.itemID = itemID
+        self.createdAt = createdAt
     }
 }
 
@@ -119,17 +204,126 @@ public struct FolioMemoryStructuredAdditionDTO: Codable, Equatable, Hashable, Se
     }
 }
 
+public enum FolioMemoryProposalAction: String, Codable, Equatable, Hashable, Sendable {
+    case add
+    case update
+}
+
+public struct FolioMemoryDistillProposalDTO: Codable, Equatable, Hashable, Sendable, Identifiable {
+    public var id: String {
+        "\(action.rawValue)|\(section.lowercased())|\(text.lowercased())|\(replacesText?.lowercased() ?? "")"
+    }
+
+    public let action: FolioMemoryProposalAction
+    public let section: String
+    public let text: String
+    public let replacesText: String?
+    public let sourceItemID: String?
+    public let sourceTitle: String?
+    public let recordedAt: String?
+
+    public var hasProvenance: Bool {
+        (sourceTitle?.isEmpty == false) || (recordedAt?.isEmpty == false) || (sourceItemID?.isEmpty == false)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case section
+        case text
+        case replacesText = "replaces_text"
+        case sourceItemID = "source_item_id"
+        case sourceTitle = "source_title"
+        case recordedAt = "recorded_at"
+    }
+
+    public init(
+        action: FolioMemoryProposalAction = .add,
+        section: String,
+        text: String,
+        replacesText: String? = nil,
+        sourceItemID: String? = nil,
+        sourceTitle: String? = nil,
+        recordedAt: String? = nil
+    ) {
+        self.action = action
+        self.section = section
+        self.text = text
+        self.replacesText = replacesText
+        self.sourceItemID = sourceItemID
+        self.sourceTitle = sourceTitle
+        self.recordedAt = recordedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let rawAction = try container.decodeIfPresent(String.self, forKey: .action)?.lowercased() ?? "add"
+        self.action = FolioMemoryProposalAction(rawValue: rawAction) ?? .add
+        self.section = try container.decode(String.self, forKey: .section)
+        self.text = try container.decode(String.self, forKey: .text)
+        self.replacesText = try container.decodeIfPresent(String.self, forKey: .replacesText)
+        self.sourceItemID = try container.decodeIfPresent(String.self, forKey: .sourceItemID)
+        self.sourceTitle = try container.decodeIfPresent(String.self, forKey: .sourceTitle)
+        self.recordedAt = try container.decodeIfPresent(String.self, forKey: .recordedAt)
+    }
+}
+
 public struct FolioMemoryDistillResponseDTO: Codable, Equatable, Sendable {
     public let proposedMarkdown: String
     public let additions: [String]
     public let structuredAdditions: [FolioMemoryStructuredAdditionDTO]
+    public let proposals: [FolioMemoryDistillProposalDTO]
     public let currentMarkdown: String?
     public let unchanged: Bool
+
+    /// Returns structured proposals when provided by the server, falling back cleanly
+    /// to legacy `structuredAdditions` or `additions` for D6 backward compatibility.
+    public var effectiveProposals: [FolioMemoryDistillProposalDTO] {
+        if !proposals.isEmpty {
+            return proposals
+        }
+        if !structuredAdditions.isEmpty {
+            return structuredAdditions.map {
+                let parsed = FolioMemoryDocumentCodec.parseEntry(from: $0.entry)
+                return FolioMemoryDistillProposalDTO(
+                    action: .add,
+                    section: $0.section,
+                    text: parsed.text,
+                    sourceItemID: parsed.sourceItemID,
+                    sourceTitle: parsed.sourceTitle,
+                    recordedAt: parsed.recordedAt
+                )
+            }
+        }
+        return additions.map { raw in
+            if let match = raw.firstMatch(of: /^\[([^\]]+)\]\s*(.+)$/) {
+                let section = String(match.1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let parsed = FolioMemoryDocumentCodec.parseEntry(from: String(match.2))
+                return FolioMemoryDistillProposalDTO(
+                    action: .add,
+                    section: section,
+                    text: parsed.text,
+                    sourceItemID: parsed.sourceItemID,
+                    sourceTitle: parsed.sourceTitle,
+                    recordedAt: parsed.recordedAt
+                )
+            }
+            let parsed = FolioMemoryDocumentCodec.parseEntry(from: raw)
+            return FolioMemoryDistillProposalDTO(
+                action: .add,
+                section: "Notes",
+                text: parsed.text,
+                sourceItemID: parsed.sourceItemID,
+                sourceTitle: parsed.sourceTitle,
+                recordedAt: parsed.recordedAt
+            )
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case proposedMarkdown = "proposed_markdown"
         case additions
         case structuredAdditions = "structured_additions"
+        case proposals
         case currentMarkdown = "current_markdown"
         case unchanged
     }
@@ -138,14 +332,16 @@ public struct FolioMemoryDistillResponseDTO: Codable, Equatable, Sendable {
         proposedMarkdown: String,
         additions: [String],
         structuredAdditions: [FolioMemoryStructuredAdditionDTO] = [],
+        proposals: [FolioMemoryDistillProposalDTO] = [],
         currentMarkdown: String? = nil,
         unchanged: Bool? = nil
     ) {
         self.proposedMarkdown = proposedMarkdown
         self.additions = additions
         self.structuredAdditions = structuredAdditions
+        self.proposals = proposals
         self.currentMarkdown = currentMarkdown
-        self.unchanged = unchanged ?? additions.isEmpty
+        self.unchanged = unchanged ?? (proposals.isEmpty && additions.isEmpty)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -154,8 +350,10 @@ public struct FolioMemoryDistillResponseDTO: Codable, Equatable, Sendable {
         let additions = try container.decodeIfPresent([String].self, forKey: .additions) ?? []
         self.additions = additions
         self.structuredAdditions = try container.decodeIfPresent([FolioMemoryStructuredAdditionDTO].self, forKey: .structuredAdditions) ?? []
+        let proposals = try container.decodeIfPresent([FolioMemoryDistillProposalDTO].self, forKey: .proposals) ?? []
+        self.proposals = proposals
         self.currentMarkdown = try container.decodeIfPresent(String.self, forKey: .currentMarkdown)
-        self.unchanged = try container.decodeIfPresent(Bool.self, forKey: .unchanged) ?? additions.isEmpty
+        self.unchanged = try container.decodeIfPresent(Bool.self, forKey: .unchanged) ?? (proposals.isEmpty && additions.isEmpty)
     }
 }
 
@@ -182,6 +380,126 @@ public enum FolioMemoryDocumentCodec: Sendable {
 
     public static func exceedsByteLimit(_ markdown: String) -> Bool {
         utf8ByteCount(of: markdown) > maxUTF8Bytes
+    }
+
+    public static func sanitizeSourceItemID(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains(".."),
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              trimmed.wholeMatch(of: /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/) != nil else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func sanitizeSourceTitle(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let cleaned = sanitizeSingleLine(raw)
+            .replacingOccurrences(of: "[", with: "(")
+            .replacingOccurrences(of: "]", with: ")")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(120))
+    }
+
+    public static func normalizeRecordedAt(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let match = trimmed.firstMatch(of: /^(\d{4})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])(?:$|T)/),
+              let year = Int(match.1),
+              let month = Int(match.2),
+              let day = Int(match.3) else {
+            return nil
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        var components = DateComponents()
+        components.year = year
+        components.month = month
+        components.day = day
+        guard let date = calendar.date(from: components) else { return nil }
+        let check = calendar.dateComponents([.year, .month, .day], from: date)
+        guard check.year == year, check.month == month, check.day == day else {
+            return nil
+        }
+        return "\(match.1)-\(match.2)-\(match.3)"
+    }
+
+    public static func formatISODate(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    /// Formats a structured entry into human-readable, backward-compatible Markdown bullet text:
+    /// - Plain bullet: `Likes systems architecture`
+    /// - Cited bullet: `Prefers usage-based pricing · [Pricing in AI](readerpod://item/item_123) · 2026-12-19`
+    public static func formatEntry(_ entry: FolioMemoryEntry) -> String {
+        let cleanText = String(sanitizeSingleLine(entry.text).prefix(240))
+        guard !cleanText.isEmpty else { return "" }
+
+        let sourceID = sanitizeSourceItemID(entry.sourceItemID)
+        let sourceTitle = sanitizeSourceTitle(entry.sourceTitle)
+        let recordedAt = normalizeRecordedAt(entry.recordedAt)
+
+        var parts: [String] = [cleanText]
+        if let sourceID, let sourceTitle {
+            parts.append("[\(sourceTitle)](readerpod://item/\(sourceID))")
+        } else if let sourceID {
+            parts.append("[Source](readerpod://item/\(sourceID))")
+        } else if let sourceTitle {
+            parts.append("[\(sourceTitle)](readerpod://source)")
+        }
+        if let recordedAt {
+            parts.append(recordedAt)
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    /// Parses a raw Markdown bullet line (without leading `- `) into a structured `FolioMemoryEntry`.
+    /// Plain bullets without provenance return nil for optional metadata fields.
+    public static func parseEntry(from rawItem: String) -> FolioMemoryEntry {
+        var remaining = String(sanitizeSingleLine(rawItem).prefix(400))
+        var recordedAt: String?
+        var sourceItemID: String?
+        var sourceTitle: String?
+
+        if let dateMatch = remaining.firstMatch(of: /\s*·\s*(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))$/) {
+            let prefix = String(remaining[..<dateMatch.range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty, let validDate = normalizeRecordedAt(String(dateMatch.1)) {
+                recordedAt = validDate
+                remaining = prefix
+            }
+        }
+
+        if let linkMatch = remaining.firstMatch(
+            of: /\s*·\s*\[([^\]]*)\]\(readerpod:\/\/(?:item\/([A-Za-z0-9._-]+)|source)\)$/
+        ) {
+            let prefix = String(remaining[..<linkMatch.range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !prefix.isEmpty {
+                let rawTitle = String(linkMatch.1).trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawID = linkMatch.2.map { String($0) }
+                sourceItemID = sanitizeSourceItemID(rawID)
+                sourceTitle = rawTitle.isEmpty ? nil : rawTitle
+                remaining = prefix
+            }
+        }
+
+        return FolioMemoryEntry(
+            text: remaining,
+            sourceItemID: sourceItemID,
+            sourceTitle: sourceTitle,
+            recordedAt: recordedAt
+        )
     }
 
     public static func parseSections(from markdown: String) -> [FolioMemorySection] {
@@ -278,16 +596,28 @@ public enum FolioMemoryDocumentCodec: Sendable {
 
         var updated = ensureStarterSections(in: sections)
         let targetKey = cleanHeading.lowercased()
-        let itemKey = cleanItem.lowercased()
+        let itemClaimKey = parseEntry(from: cleanItem).text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
         if let idx = updated.firstIndex(where: { $0.heading.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == targetKey }) {
-            if !updated[idx].items.contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == itemKey }) {
+            if !updated[idx].items.contains(where: {
+                parseEntry(from: $0).text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == itemClaimKey
+            }) {
                 updated[idx].items.append(cleanItem)
             }
         } else {
             updated.append(FolioMemorySection(heading: cleanHeading, items: [cleanItem]))
         }
         return updated
+    }
+
+    public static func addingEntry(
+        _ entry: FolioMemoryEntry,
+        toSection heading: String,
+        in sections: [FolioMemorySection]
+    ) -> [FolioMemorySection] {
+        let formatted = formatEntry(entry)
+        guard !formatted.isEmpty else { return sections }
+        return addingItem(formatted, toSection: heading, in: sections)
     }
 
     public static func removingItem(

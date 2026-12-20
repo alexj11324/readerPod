@@ -5,7 +5,7 @@ import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 import worker, { setContainerFetchForTests } from "../index.ts";
 import { sha256Hex } from "../integrations.ts";
 import { writeUserFolioMemory } from "../folio-memory.ts";
-import { handleMcpRequest, MCP_MAX_ARTICLE_CHARS } from "../mcp-server.ts";
+import { handleMcpRequest, MCP_MAX_ARTICLE_CHARS, scoreRecallCandidates } from "../mcp-server.ts";
 
 function createInMemoryR2Bucket() {
   const store = new Map();
@@ -213,7 +213,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     assert.equal((await unknownToolResp.json()).error.code, -32602);
   });
 
-  it("lists and executes all 6 MCP tools and all 3 MCP resources with strict user scoping & SSRF guards", async () => {
+  it("lists and executes all 7 MCP tools and all 3 MCP resources with strict user scoping & SSRF guards", async () => {
     const bucket = createInMemoryR2Bucket();
     const token = "rp_live_mcp_all_tools_token_0001";
     await seedPersonalApiToken(bucket, { userId: "user_mcp_tools", token, scopes: ["read", "write"] });
@@ -370,6 +370,7 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
         "save_url",
         "get_reading_memory",
         "update_reading_memory",
+        "recall_reading_context",
       ]
     );
 
@@ -568,5 +569,318 @@ describe("ReaderPod Cloud MCP Server (/v1/mcp)", () => {
     );
     assert.equal(writeBlocked.status, 200);
     assert.equal((await writeBlocked.json()).result.isError, true);
+  });
+
+  it("executes recall_reading_context across memory, highlights, and articles (EN + CJK) with partial degradation and strict auth", async () => {
+    const bucket = createInMemoryR2Bucket();
+    const tokenA = "rp_live_mcp_recall_user_a_00001";
+    const tokenB = "rp_live_mcp_recall_user_b_00002";
+    await seedPersonalApiToken(bucket, { userId: "user_recall_a", token: tokenA, scopes: ["read", "write"] });
+    await seedPersonalApiToken(bucket, { userId: "user_recall_b", token: tokenB, scopes: ["read"] });
+
+    // Seed User A cited memory (EN + CJK)
+    await writeUserFolioMemory(bucket, "user_recall_a", {
+      content_markdown:
+        "# Reading Memory\n\n" +
+        "## Current Focus\n" +
+        `- Prefers usage-based pricing over seat tiers · [Pricing in AI](readerpod://item/${SAMPLE_ITEM_ID}) · 2026-12-19\n` +
+        "- 深入研究分布式存储与共识算法 · [存储架构演进](readerpod://item/item_zh_01) · 2026-12-18\n",
+      auto_inject_enabled: true,
+    });
+
+    const mockBackend = async (req) => {
+      const u = new URL(req.url);
+      if (req.method === "GET" && u.pathname === "/v1/library/items") {
+        const allItems = [
+          {
+            id: SAMPLE_ITEM_ID,
+            article_id: SAMPLE_ARTICLE_ID,
+            state: "queue",
+            tags: ["ai", "pricing"],
+            note: "Great breakdown of usage-based pricing models for developer tools",
+            progress_ratio: 0.7,
+            is_completed: false,
+            is_favorite: true,
+            saved_at: "2026-12-18T10:00:00Z",
+            article: {
+              id: SAMPLE_ARTICLE_ID,
+              title: "Pricing in AI Products",
+              canonical_url: "https://example.com/ai-pricing",
+              source_domain: "example.com",
+              source_type: "web",
+              authors: ["Alex Rivera"],
+              word_count: 3100,
+              published_at: "2026-12-17T08:00:00Z",
+            },
+          },
+          {
+            id: "44444444-5555-4666-8777-888888888888",
+            article_id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+            state: "archive",
+            tags: ["分布式存储", "系统设计"],
+            note: "重点对比了 Raft 共识与分片存储延迟",
+            progress_ratio: 1.0,
+            is_completed: true,
+            is_favorite: false,
+            saved_at: "2026-12-17T09:00:00Z",
+            article: {
+              id: "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+              title: "现代分布式存储引擎架构指南",
+              canonical_url: "https://example.cn/distributed-storage",
+              source_domain: "example.cn",
+              source_type: "web",
+              authors: ["林墨"],
+              word_count: 5200,
+              published_at: "2026-12-15T08:00:00Z",
+            },
+          },
+          {
+            id: "55555555-6666-4777-8888-999999999999",
+            article_id: "cccccccc-dddd-4eee-8fff-000000000000",
+            state: "queue",
+            tags: ["cooking"],
+            note: "Sourdough hydration guide",
+            progress_ratio: 0.1,
+            is_completed: false,
+            is_favorite: false,
+            saved_at: "2026-12-19T09:00:00Z",
+            article: {
+              id: "cccccccc-dddd-4eee-8fff-000000000000",
+              title: "Artisan Sourdough Baking",
+              canonical_url: "https://bakery.example/sourdough",
+              source_domain: "bakery.example",
+              source_type: "web",
+              authors: ["Chef Sam"],
+              word_count: 1400,
+            },
+          },
+        ];
+        const q = (u.searchParams.get("q") || "").trim().toLowerCase();
+        const filtered = q
+          ? allItems.filter(
+              (item) =>
+                item.article.title.toLowerCase().includes(q) ||
+                item.note.toLowerCase().includes(q) ||
+                item.tags.some((t) => t.toLowerCase().includes(q))
+            )
+          : allItems;
+        return Response.json({ items: filtered, next_cursor: null });
+      }
+
+      if (req.method === "GET" && u.pathname === "/v1/reader-audio/notebook/annotations") {
+        const allHighlights = [
+          {
+            article_title: "Pricing in AI Products",
+            source_domain: "example.com",
+            tags: ["ai", "pricing"],
+            annotation: {
+              id: "hl_en_1",
+              library_item_id: SAMPLE_ITEM_ID,
+              kind: "highlight",
+              quoted_text: "Usage-based pricing aligns software revenue directly with inference workloads.",
+              note_body: "Why seat tiers struggle as AI automation scales",
+              color: "yellow",
+              start_locator_id: "blk_v1_0007_p",
+              created_at: "2026-12-19T11:00:00Z",
+            },
+          },
+          {
+            article_title: "现代分布式存储引擎架构指南",
+            source_domain: "example.cn",
+            tags: ["分布式存储"],
+            annotation: {
+              id: "hl_zh_1",
+              library_item_id: "44444444-5555-4666-8777-888888888888",
+              kind: "highlight",
+              quoted_text: "共识算法在跨区容灾时会显著放大写路径尾延迟。",
+              note_body: "对照 Raft 与 Paxos 的持久化日志优化",
+              color: "blue",
+              start_locator_id: "blk_v1_0012_z",
+              created_at: "2026-12-18T16:00:00Z",
+            },
+          },
+        ];
+        const q = (u.searchParams.get("q") || "").trim().toLowerCase();
+        const filtered = q
+          ? allHighlights.filter(
+              (h) =>
+                h.article_title.toLowerCase().includes(q) ||
+                h.annotation.quoted_text.toLowerCase().includes(q) ||
+                h.annotation.note_body.toLowerCase().includes(q)
+            )
+          : allHighlights;
+        return Response.json({ items: filtered, next_cursor: null });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    const opts = { fetchBackend: mockBackend };
+
+    // 1. Fail-closed 401 on unauthenticated recall_reading_context
+    const unauthRecall = await handleMcpRequest(
+      rpcRequest("tools/call", { name: "recall_reading_context", arguments: { query: "usage pricing" } }),
+      env,
+      opts
+    );
+    assert.equal(unauthRecall.status, 401);
+
+    // 2. Empty query rejected cleanly
+    const emptyQueryResp = await handleMcpRequest(
+      rpcRequest("tools/call", { name: "recall_reading_context", arguments: { query: "   " } }, { id: 30, token: tokenA }),
+      env,
+      opts
+    );
+    assert.equal((await emptyQueryResp.json()).result.isError, true);
+
+    // 3. Cross-source English fusion across memory + highlight + article (excludes unrelated sourdough article!)
+    const enRecallResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        { name: "recall_reading_context", arguments: { query: "usage-based pricing AI", limit: 6 } },
+        { id: 31, token: tokenA }
+      ),
+      env,
+      opts
+    );
+    assert.equal(enRecallResp.status, 200);
+    const enRecall = (await enRecallResp.json()).result.structuredContent;
+    assert.equal(enRecall.query, "usage-based pricing AI");
+    assert.deepEqual(new Set(enRecall.sources_searched), new Set(["memory", "highlights", "library"]));
+    assert.equal(enRecall.results.length, 3);
+    const sourceTypes = new Set(enRecall.results.map((r) => r.source_type));
+    assert.deepEqual(sourceTypes, new Set(["memory", "highlight", "article"]));
+
+    const memHit = enRecall.results.find((r) => r.source_type === "memory");
+    assert.equal(memHit.item_id, SAMPLE_ITEM_ID);
+    assert.equal(memHit.title, "Pricing in AI");
+    assert.equal(memHit.recorded_at, "2026-12-19");
+    assert.equal(memHit.url, "https://example.com/ai-pricing");
+
+    const hlHit = enRecall.results.find((r) => r.source_type === "highlight");
+    assert.equal(hlHit.locator_id, "blk_v1_0007_p");
+    assert.equal(hlHit.item_id, SAMPLE_ITEM_ID);
+    assert.equal(hlHit.url, "https://example.com/ai-pricing");
+    assert.ok(hlHit.note.includes("seat tiers"));
+
+    // Verify unrelated sourdough article was excluded
+    assert.equal(enRecall.results.some((r) => r.title.includes("Sourdough")), false);
+
+    // 4. include_memory: false excludes memory source
+    const noMemResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        { name: "recall_reading_context", arguments: { query: "usage-based pricing", include_memory: false } },
+        { id: 32, token: tokenA }
+      ),
+      env,
+      opts
+    );
+    const noMemData = (await noMemResp.json()).result.structuredContent;
+    assert.equal(noMemData.sources_searched.includes("memory"), false);
+    assert.equal(noMemData.results.some((r) => r.source_type === "memory"), false);
+    assert.equal(noMemData.results.length, 2);
+
+    // 5. CJK bilingual bigram recall across all 3 sources
+    const zhRecallResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        { name: "recall_reading_context", arguments: { query: "分布式存储 共识算法", limit: 6 } },
+        { id: 33, token: tokenA }
+      ),
+      env,
+      opts
+    );
+    const zhRecall = (await zhRecallResp.json()).result.structuredContent;
+    assert.equal(zhRecall.results.length, 3);
+    assert.deepEqual(
+      new Set(zhRecall.results.map((r) => r.source_type)),
+      new Set(["memory", "highlight", "article"])
+    );
+
+    // 6. Strict user isolation: User B must NOT see User A's memory
+    const userBRecallResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        { name: "recall_reading_context", arguments: { query: "usage-based pricing" } },
+        { id: 34, token: tokenB }
+      ),
+      env,
+      { fetchBackend: async () => Response.json({ items: [], next_cursor: null }) }
+    );
+    const userBData = (await userBRecallResp.json()).result.structuredContent;
+    assert.equal(userBData.results.length, 0);
+
+    // 7. Graceful partial degradation when Django backend fails -> Folio Memory still recalled!
+    const degradedResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        { name: "recall_reading_context", arguments: { query: "usage-based pricing" } },
+        { id: 35, token: tokenA }
+      ),
+      env,
+      { fetchBackend: async () => new Response("Internal Server Error", { status: 500 }) }
+    );
+    const degradedResult = (await degradedResp.json()).result;
+    assert.equal(degradedResult.isError, undefined);
+    assert.deepEqual(degradedResult.structuredContent.sources_searched, ["memory"]);
+    assert.equal(degradedResult.structuredContent.results.length, 1);
+    assert.equal(degradedResult.structuredContent.results[0].source_type, "memory");
+
+    // 8. update_reading_memory optional provenance persists cited bullet
+    const citedAppendResp = await handleMcpRequest(
+      rpcRequest(
+        "tools/call",
+        {
+          name: "update_reading_memory",
+          arguments: {
+            section: "Interests",
+            entry: "Studies edge inference latency",
+            source_item_id: SAMPLE_ITEM_ID,
+            source_title: "Pricing in AI Products",
+            recorded_at: "2026-12-19",
+          },
+        },
+        { id: 36, token: tokenA }
+      ),
+      env,
+      opts
+    );
+    const citedAppend = (await citedAppendResp.json()).result.structuredContent;
+    assert.equal(citedAppend.added, true);
+    assert.ok(
+      citedAppend.content_markdown.includes(
+        `Studies edge inference latency · [Pricing in AI Products](readerpod://item/${SAMPLE_ITEM_ID}) · 2026-12-19`
+      )
+    );
+
+    // 9. Deterministic recency decay check
+    const fixedNow = Date.parse("2026-12-20T00:00:00Z");
+    const ranked = scoreRecallCandidates(
+      "edge caching",
+      [
+        {
+          source_type: "highlight",
+          title: "Old Post",
+          snippet: "Edge caching reduces p95 latency.",
+          recorded_at: "2024-01-01",
+          searchable_title: "Old Post",
+          searchable_body: "Edge caching reduces p95 latency.",
+        },
+        {
+          source_type: "highlight",
+          title: "New Post",
+          snippet: "Edge caching reduces p95 latency.",
+          recorded_at: "2026-12-19",
+          searchable_title: "New Post",
+          searchable_body: "Edge caching reduces p95 latency.",
+        },
+      ],
+      6,
+      fixedNow
+    );
+    assert.equal(ranked.length, 2);
+    assert.equal(ranked[0].title, "New Post");
+    assert.ok(ranked[0].score > ranked[1].score);
   });
 });

@@ -2,10 +2,13 @@ import { readBoundedBytes } from "./bounded-body";
 import {
   appendSectionEntryToMemory,
   FOLIO_MEMORY_MAX_BYTES,
+  parseFolioMemoryEntry,
   readUserFolioMemory,
   validateFolioMemoryUserId,
   writeUserFolioMemory,
+  type FolioMemoryDocument,
   type FolioMemoryEnv,
+  type FolioMemoryProvenance,
 } from "./folio-memory";
 import {
   extractBearerToken,
@@ -20,9 +23,12 @@ import { utf8ByteLength } from "./user-quota-do";
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 export const MCP_SERVER_NAME = "readerpod";
-export const MCP_SERVER_VERSION = "1.0.0";
+export const MCP_SERVER_VERSION = "1.1.0";
 export const MCP_MAX_REQUEST_BODY_BYTES = 256 * 1024;
 export const MCP_MAX_ARTICLE_CHARS = 32_000;
+const MCP_RECALL_SOURCE_TIMEOUT_MS = 5_000;
+const MCP_RECALL_DEFAULT_LIMIT = 6;
+const MCP_RECALL_MAX_LIMIT = 15;
 
 const PRIVATE_MCP_HEADERS: Record<string, string> = {
   "Cache-Control": "private, no-store",
@@ -238,10 +244,57 @@ export const MCP_TOOL_DEFINITIONS: readonly McpToolDefinition[] = [
           type: "boolean",
           description: "Optional toggle controlling whether Folio automatically includes MEMORY.md in Q&A.",
         },
+        source_item_id: {
+          type: "string",
+          description: "Optional ReaderPod LibraryItem ID citing the article this memory entry came from.",
+        },
+        source_title: {
+          type: "string",
+          description: "Optional article title citing where this memory entry came from.",
+        },
+        recorded_at: {
+          type: "string",
+          description: "Optional ISO date (YYYY-MM-DD) when this memory entry was recorded.",
+        },
       },
     },
     annotations: {
       readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
+  },
+  {
+    name: "recall_reading_context",
+    description:
+      "Hybrid cross-library cited recall across the authenticated user's Folio Memory, Notebook highlights/notes, and saved Library articles. Returns ranked, provenance-cited snippets (English and CJK).",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["query"],
+      properties: {
+        query: {
+          type: "string",
+          minLength: 1,
+          description: "Non-empty topic, keyword, or question to recall across Folio Memory, highlights, and saved articles.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 15,
+          default: 6,
+          description: "Maximum number of ranked cited snippets to return (1-15, default 6).",
+        },
+        include_memory: {
+          type: "boolean",
+          default: true,
+          description: "Whether to include the user's Folio Memory entries in recall results (default true).",
+        },
+      },
+    },
+    annotations: {
+      readOnlyHint: true,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: false,
@@ -622,6 +675,581 @@ async function fetchHighlightsData(
   return { ok: true, highlights };
 }
 
+export type McpRecallSourceType = "memory" | "highlight" | "article";
+
+export interface McpRecallCandidate {
+  source_type: McpRecallSourceType;
+  title: string;
+  snippet: string;
+  note?: string;
+  url?: string;
+  item_id?: string;
+  locator_id?: string;
+  recorded_at?: string;
+  searchable_title: string;
+  searchable_body: string;
+}
+
+export interface McpRecallResultItem {
+  source_type: McpRecallSourceType;
+  title: string;
+  snippet: string;
+  note?: string;
+  url?: string;
+  item_id?: string;
+  locator_id?: string;
+  recorded_at?: string;
+  score: number;
+}
+
+const ENGLISH_STOPWORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "and",
+  "or",
+  "but",
+  "in",
+  "on",
+  "at",
+  "to",
+  "for",
+  "of",
+  "with",
+  "by",
+  "from",
+  "as",
+  "is",
+  "are",
+  "was",
+  "were",
+  "be",
+  "been",
+  "being",
+  "have",
+  "has",
+  "had",
+  "do",
+  "does",
+  "did",
+  "will",
+  "would",
+  "could",
+  "should",
+  "can",
+  "may",
+  "might",
+  "this",
+  "that",
+  "these",
+  "those",
+  "it",
+  "its",
+  "my",
+  "your",
+  "our",
+  "their",
+  "about",
+  "into",
+  "over",
+  "under",
+  "what",
+  "how",
+  "why",
+  "when",
+  "where",
+  "who",
+  "which",
+  "not",
+  "no",
+  "so",
+  "if",
+  "than",
+  "then",
+]);
+
+const RECALL_SOURCE_WEIGHT: Record<McpRecallSourceType, number> = {
+  memory: 1.25,
+  highlight: 1.2,
+  article: 1.0,
+};
+
+const RECALL_SOURCE_PRIORITY: Record<McpRecallSourceType, number> = {
+  memory: 3,
+  highlight: 2,
+  article: 1,
+};
+
+const CJK_RUN_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]+/g;
+const LATIN_RUN_RE = /[a-z0-9]+/g;
+
+function stemEnglishToken(token: string): string {
+  let stem = token;
+  if (stem.length >= 6 && stem.endsWith("ing")) {
+    stem = stem.slice(0, -3);
+  } else if (stem.length >= 5 && stem.endsWith("ies")) {
+    stem = `${stem.slice(0, -3)}y`;
+  } else if (
+    stem.length >= 5 &&
+    (stem.endsWith("ches") ||
+      stem.endsWith("shes") ||
+      stem.endsWith("sses") ||
+      stem.endsWith("xes") ||
+      stem.endsWith("zes"))
+  ) {
+    stem = stem.slice(0, -2);
+  } else if (stem.length >= 5 && stem.endsWith("ed")) {
+    stem = stem.slice(0, -2);
+  } else if (
+    stem.length >= 4 &&
+    stem.endsWith("s") &&
+    !stem.endsWith("ss") &&
+    !stem.endsWith("us") &&
+    !stem.endsWith("is")
+  ) {
+    stem = stem.slice(0, -1);
+  }
+  if (
+    stem.length >= 5 &&
+    stem.endsWith("e") &&
+    !stem.endsWith("ee") &&
+    !stem.endsWith("ie") &&
+    !stem.endsWith("ue") &&
+    !stem.endsWith("oe")
+  ) {
+    stem = stem.slice(0, -1);
+  }
+  return stem;
+}
+
+export function tokenizeRecallText(raw: string): string[] {
+  const normalized = raw.normalize("NFKC").toLowerCase();
+  const latinRaw: string[] = [];
+  for (const match of normalized.matchAll(LATIN_RUN_RE)) {
+    const tok = match[0];
+    if (tok.length >= 2) {
+      latinRaw.push(tok);
+    }
+  }
+
+  const cjkTokens: string[] = [];
+  for (const match of normalized.matchAll(CJK_RUN_RE)) {
+    const run = match[0];
+    if (run.length === 1) {
+      cjkTokens.push(run);
+    } else {
+      for (let i = 0; i < run.length - 1; i += 1) {
+        cjkTokens.push(run.slice(i, i + 2));
+      }
+    }
+  }
+
+  const filteredLatin = latinRaw.filter((t) => !ENGLISH_STOPWORDS.has(t));
+  const activeLatin = filteredLatin.length > 0 || cjkTokens.length > 0 ? filteredLatin : latinRaw;
+  const stemmedLatin = activeLatin.map(stemEnglishToken);
+
+  return [...stemmedLatin, ...cjkTokens];
+}
+
+function normalizePhrase(raw: string): string {
+  return raw.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function computeRecencyMultiplier(recordedAt: string | undefined, nowMs: number): number {
+  if (!recordedAt) return 0.92;
+  const parsedMs = Date.parse(recordedAt);
+  if (!Number.isFinite(parsedMs)) return 0.92;
+  const ageDays = Math.max(0, (nowMs - parsedMs) / 86_400_000);
+  return 0.85 + 0.15 * Math.exp(-ageDays / 180);
+}
+
+/**
+ * Deterministic bilingual scorer fusing Folio Memory, Notebook highlights, and Library articles.
+ * Uses BM25-style TF-IDF + multi-term coverage + exact phrase boost + source-type boost + recency decay.
+ */
+export function scoreRecallCandidates(
+  query: string,
+  candidates: readonly McpRecallCandidate[],
+  limit: number = MCP_RECALL_DEFAULT_LIMIT,
+  nowMs: number = Date.now()
+): McpRecallResultItem[] {
+  const queryPhrase = normalizePhrase(query);
+  const queryTokens = Array.from(new Set(tokenizeRecallText(query)));
+  if ((!queryPhrase && queryTokens.length === 0) || candidates.length === 0) {
+    return [];
+  }
+
+  interface IndexedCandidate {
+    candidate: McpRecallCandidate;
+    weightedTf: Map<string, number>;
+    docLength: number;
+    normalizedAll: string;
+  }
+
+  const indexed: IndexedCandidate[] = [];
+  const docFreq = new Map<string, number>();
+  let totalDocLength = 0;
+
+  for (const candidate of candidates) {
+    const titleTokens = tokenizeRecallText(candidate.searchable_title);
+    const bodyTokens = tokenizeRecallText(candidate.searchable_body);
+    const weightedTf = new Map<string, number>();
+    for (const t of titleTokens) {
+      weightedTf.set(t, (weightedTf.get(t) ?? 0) + 1.6);
+    }
+    for (const t of bodyTokens) {
+      weightedTf.set(t, (weightedTf.get(t) ?? 0) + 1.0);
+    }
+    const docLength = Math.max(1, titleTokens.length + bodyTokens.length);
+    totalDocLength += docLength;
+
+    for (const term of weightedTf.keys()) {
+      docFreq.set(term, (docFreq.get(term) ?? 0) + 1);
+    }
+
+    indexed.push({
+      candidate,
+      weightedTf,
+      docLength,
+      normalizedAll: normalizePhrase(`${candidate.searchable_title} ${candidate.searchable_body}`),
+    });
+  }
+
+  const corpusSize = indexed.length;
+  const avgDocLength = Math.max(1, totalDocLength / corpusSize);
+  const k1 = 1.2;
+  const b = 0.75;
+
+  const scored: McpRecallResultItem[] = [];
+
+  for (const entry of indexed) {
+    let bm25 = 0;
+    let matchedCount = 0;
+
+    for (const qTerm of queryTokens) {
+      const tf = entry.weightedTf.get(qTerm) ?? 0;
+      if (tf <= 0) continue;
+      matchedCount += 1;
+      const df = docFreq.get(qTerm) ?? 0;
+      const idf = Math.log(1 + (corpusSize - df + 0.5) / (df + 0.5));
+      const denom = tf + k1 * (1 - b + b * (entry.docLength / avgDocLength));
+      bm25 += idf * ((tf * (k1 + 1)) / denom);
+    }
+
+    const hasExactPhrase = queryPhrase.length >= 2 && entry.normalizedAll.includes(queryPhrase);
+    if (matchedCount === 0 && !hasExactPhrase) {
+      continue;
+    }
+
+    const baseLexical = bm25 > 0 ? bm25 : 1.0;
+    const coverageBoost =
+      queryTokens.length > 0 ? 1 + 0.25 * (matchedCount / queryTokens.length) : 1.0;
+    const phraseBoost = hasExactPhrase ? 1.45 : 1.0;
+    const sourceBoost = RECALL_SOURCE_WEIGHT[entry.candidate.source_type];
+    const recencyBoost = computeRecencyMultiplier(entry.candidate.recorded_at, nowMs);
+
+    const rawScore = baseLexical * coverageBoost * phraseBoost * sourceBoost * recencyBoost;
+    const roundedScore = Math.round(rawScore * 10_000) / 10_000;
+
+    const item: McpRecallResultItem = {
+      source_type: entry.candidate.source_type,
+      title: entry.candidate.title,
+      snippet: entry.candidate.snippet,
+      ...(entry.candidate.note ? { note: entry.candidate.note } : {}),
+      ...(entry.candidate.url ? { url: entry.candidate.url } : {}),
+      ...(entry.candidate.item_id ? { item_id: entry.candidate.item_id } : {}),
+      ...(entry.candidate.locator_id ? { locator_id: entry.candidate.locator_id } : {}),
+      ...(entry.candidate.recorded_at ? { recorded_at: entry.candidate.recorded_at } : {}),
+      score: roundedScore,
+    };
+    scored.push(item);
+  }
+
+  scored.sort((a, bItem) => {
+    if (bItem.score !== a.score) return bItem.score - a.score;
+    const aTime = a.recorded_at ? Date.parse(a.recorded_at) : 0;
+    const bTime = bItem.recorded_at ? Date.parse(bItem.recorded_at) : 0;
+    const safeATime = Number.isFinite(aTime) ? aTime : 0;
+    const safeBTime = Number.isFinite(bTime) ? bTime : 0;
+    if (safeBTime !== safeATime) return safeBTime - safeATime;
+    const prioDiff = RECALL_SOURCE_PRIORITY[bItem.source_type] - RECALL_SOURCE_PRIORITY[a.source_type];
+    if (prioDiff !== 0) return prioDiff;
+    const titleDiff = a.title.localeCompare(bItem.title);
+    if (titleDiff !== 0) return titleDiff;
+    return a.snippet.localeCompare(bItem.snippet);
+  });
+
+  return scored.slice(0, Math.max(1, limit));
+}
+
+async function withBoundedTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  fallback: T
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const safeWork = work.catch(() => fallback);
+  try {
+    const timeoutPromise = new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), timeoutMs);
+    });
+    return await Promise.race([safeWork, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+interface RecallArticleRecord {
+  item_id: string;
+  title: string;
+  url: string;
+  source_domain: string;
+  authors: string[];
+  tags: string[];
+  note: string;
+  saved_at: string | null;
+  published_at: string | null;
+}
+
+async function fetchRecallLibraryArticles(
+  request: Request,
+  fetchBackend: McpBackendFetcher | undefined,
+  params: { query?: string; limit: number }
+): Promise<{ ok: true; articles: RecallArticleRecord[] } | { ok: false }> {
+  if (!fetchBackend) return { ok: false };
+  try {
+    const target = new URL("/v1/library/items", request.url);
+    target.searchParams.set("sort", "date_added");
+    target.searchParams.set("limit", String(params.limit));
+    if (params.query) target.searchParams.set("q", params.query);
+
+    const resp = await fetchBackend(new Request(target.toString(), { method: "GET" }));
+    if (!resp.ok) return { ok: false };
+    const data = (await resp.json()) as { items?: unknown[] };
+    const articles: RecallArticleRecord[] = [];
+    for (const raw of Array.isArray(data?.items) ? data.items : []) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const rec = raw as Record<string, unknown>;
+      const article =
+        rec.article && typeof rec.article === "object" && !Array.isArray(rec.article)
+          ? (rec.article as Record<string, unknown>)
+          : {};
+      const itemId = stringOrEmpty(rec.id);
+      if (!itemId) continue;
+      articles.push({
+        item_id: itemId,
+        title: stringOrEmpty(article.title) || "(Untitled)",
+        url: stringOrEmpty(article.canonical_url),
+        source_domain: stringOrEmpty(article.source_domain),
+        authors: stringArray(article.authors),
+        tags: stringArray(rec.tags),
+        note: stringOrEmpty(rec.note).trim(),
+        saved_at: stringOrEmpty(rec.saved_at) || null,
+        published_at: stringOrEmpty(article.published_at) || null,
+      });
+    }
+    return { ok: true, articles };
+  } catch {
+    return { ok: false };
+  }
+}
+
+async function executeRecallReadingContext(
+  request: Request,
+  env: FolioMemoryEnv,
+  auth: VerifiedMcpAuth,
+  options: McpRouteOptions,
+  params: { query: string; limit: number; includeMemory: boolean }
+): Promise<{
+  query: string;
+  count: number;
+  results: McpRecallResultItem[];
+  sources_searched: string[];
+}> {
+  type MemoryFetchResult = { ok: true; doc: FolioMemoryDocument } | { ok: false };
+  const memoryTask: Promise<MemoryFetchResult> = params.includeMemory
+    ? withBoundedTimeout<MemoryFetchResult>(
+        readUserFolioMemory(env.CONTENT_BUCKET, auth.userId).then((doc) => ({
+          ok: true,
+          doc,
+        })),
+        MCP_RECALL_SOURCE_TIMEOUT_MS,
+        { ok: false }
+      )
+    : Promise.resolve({ ok: false });
+
+  const highlightsQueryTask = options.fetchBackend
+    ? withBoundedTimeout(
+        fetchHighlightsData(request, options.fetchBackend, {
+          query: params.query,
+          limit: 30,
+        }),
+        MCP_RECALL_SOURCE_TIMEOUT_MS,
+        { ok: false as const, code: "TIMEOUT", message: "Highlights query timed out." }
+      )
+    : Promise.resolve({ ok: false as const, code: "BACKEND_UNAVAILABLE", message: "No backend." });
+
+  const highlightsRecentTask = options.fetchBackend
+    ? withBoundedTimeout(
+        fetchHighlightsData(request, options.fetchBackend, { limit: 40 }),
+        MCP_RECALL_SOURCE_TIMEOUT_MS,
+        { ok: false as const, code: "TIMEOUT", message: "Highlights recent timed out." }
+      )
+    : Promise.resolve({ ok: false as const, code: "BACKEND_UNAVAILABLE", message: "No backend." });
+
+  const articlesQueryTask = options.fetchBackend
+    ? withBoundedTimeout(
+        fetchRecallLibraryArticles(request, options.fetchBackend, {
+          query: params.query,
+          limit: 25,
+        }),
+        MCP_RECALL_SOURCE_TIMEOUT_MS,
+        { ok: false as const }
+      )
+    : Promise.resolve({ ok: false as const });
+
+  const articlesRecentTask = options.fetchBackend
+    ? withBoundedTimeout(
+        fetchRecallLibraryArticles(request, options.fetchBackend, { limit: 50 }),
+        MCP_RECALL_SOURCE_TIMEOUT_MS,
+        { ok: false as const }
+      )
+    : Promise.resolve({ ok: false as const });
+
+  const [memoryRes, hlQueryRes, hlRecentRes, artQueryRes, artRecentRes] = await Promise.all([
+    memoryTask,
+    highlightsQueryTask,
+    highlightsRecentTask,
+    articlesQueryTask,
+    articlesRecentTask,
+  ]);
+
+  const sourcesSearched: string[] = [];
+  const candidates: McpRecallCandidate[] = [];
+
+  // 1. Deduplicated Library articles (collected first so memory & highlights can enrich canonical URLs)
+  const articlesById = new Map<string, RecallArticleRecord>();
+  const librarySucceeded = artQueryRes.ok || artRecentRes.ok;
+  if (librarySucceeded) {
+    sourcesSearched.push("library");
+    for (const batch of [artQueryRes, artRecentRes]) {
+      if (!batch.ok) continue;
+      for (const art of batch.articles) {
+        if (!articlesById.has(art.item_id)) {
+          articlesById.set(art.item_id, art);
+        }
+      }
+    }
+  }
+
+  // 2. Folio Memory candidates (Zone C strictly scoped to auth.userId)
+  if (params.includeMemory && memoryRes.ok) {
+    sourcesSearched.push("memory");
+    const doc = memoryRes.doc;
+    if (!doc.is_starter_template) {
+      const fallbackDate = doc.updated_at ? doc.updated_at.slice(0, 10) : undefined;
+      for (const section of doc.sections) {
+        const entries =
+          section.entries && section.entries.length > 0
+            ? section.entries
+            : section.items.map((item) => parseFolioMemoryEntry(item));
+        for (const entry of entries) {
+          const cleanText = entry.text.trim();
+          if (!cleanText) continue;
+          const title = entry.source_title?.trim() || `Folio Memory · ${section.heading}`;
+          const itemId = entry.source_item_id?.trim() || undefined;
+          const matchedArticle = itemId ? articlesById.get(itemId) : undefined;
+          const recordedAt = entry.recorded_at?.trim() || fallbackDate;
+          candidates.push({
+            source_type: "memory",
+            title,
+            snippet: cleanText,
+            url: matchedArticle?.url || (itemId ? `readerpod://item/${itemId}` : undefined),
+            item_id: itemId,
+            recorded_at: recordedAt,
+            searchable_title: [section.heading, entry.source_title ?? ""].filter(Boolean).join(" "),
+            searchable_body: cleanText,
+          });
+        }
+      }
+    }
+  }
+
+  // 3. Deduplicated Notebook highlights & notes
+  const highlightsSucceeded = hlQueryRes.ok || hlRecentRes.ok;
+  if (highlightsSucceeded) {
+    sourcesSearched.push("highlights");
+    const seenHighlightKeys = new Set<string>();
+    for (const batch of [hlQueryRes, hlRecentRes]) {
+      if (!batch.ok) continue;
+      for (const hl of batch.highlights) {
+        const id = stringOrEmpty(hl.id);
+        const itemId = stringOrEmpty(hl.item_id);
+        const locatorId = stringOrEmpty(hl.locator_id);
+        const quoted = stringOrEmpty(hl.quoted_text).trim();
+        const noteBody = stringOrEmpty(hl.note_body).trim();
+        if (!quoted && !noteBody) continue;
+        const dedupeKey = id || `${itemId}|${locatorId}|${quoted.slice(0, 80)}`;
+        if (seenHighlightKeys.has(dedupeKey)) continue;
+        seenHighlightKeys.add(dedupeKey);
+
+        const articleTitle = stringOrEmpty(hl.article_title).trim() || "Notebook Highlight";
+        const sourceDomain = stringOrEmpty(hl.source_domain).trim();
+        const tags = stringArray(hl.tags);
+        const createdAt = stringOrEmpty(hl.created_at) || undefined;
+        const matchedArticle = itemId ? articlesById.get(itemId) : undefined;
+        const snippet = quoted || noteBody;
+        const note = quoted && noteBody ? noteBody : undefined;
+
+        candidates.push({
+          source_type: "highlight",
+          title: articleTitle,
+          snippet: snippet.slice(0, 400),
+          note: note ? note.slice(0, 300) : undefined,
+          url: matchedArticle?.url || undefined,
+          item_id: itemId || undefined,
+          locator_id: locatorId || undefined,
+          recorded_at: createdAt,
+          searchable_title: [articleTitle, sourceDomain, ...tags].filter(Boolean).join(" "),
+          searchable_body: [quoted, noteBody].filter(Boolean).join(" "),
+        });
+      }
+    }
+  }
+
+  // Add Library article candidates
+  for (const art of articlesById.values()) {
+    const metaParts: string[] = [];
+    if (art.authors.length > 0) metaParts.push(`By ${art.authors.join(", ")}`);
+    if (art.source_domain) metaParts.push(art.source_domain);
+    if (art.tags.length > 0) metaParts.push(`Tags: ${art.tags.join(", ")}`);
+    const snippetSource = art.note || [art.title, ...metaParts].filter(Boolean).join(" · ");
+
+    candidates.push({
+      source_type: "article",
+      title: art.title,
+      snippet: snippetSource.slice(0, 360),
+      note: art.note ? art.note.slice(0, 300) : undefined,
+      url: art.url || undefined,
+      item_id: art.item_id,
+      recorded_at: art.saved_at || art.published_at || undefined,
+      searchable_title: [art.title, ...art.tags].filter(Boolean).join(" "),
+      searchable_body: [art.note, ...art.authors, art.source_domain].filter(Boolean).join(" "),
+    });
+  }
+
+  const results = scoreRecallCandidates(params.query, candidates, params.limit);
+
+  return {
+    query: params.query,
+    count: results.length,
+    results,
+    sources_searched: sourcesSearched,
+  };
+}
+
 async function executeMcpTool(
   toolName: string,
   args: Record<string, unknown>,
@@ -842,8 +1470,14 @@ async function executeMcpTool(
         );
       }
 
+      const provenance: FolioMemoryProvenance = {
+        source_item_id: typeof args.source_item_id === "string" ? args.source_item_id : null,
+        source_title: typeof args.source_title === "string" ? args.source_title : null,
+        recorded_at: typeof args.recorded_at === "string" ? args.recorded_at : null,
+      };
+
       const current = await readUserFolioMemory(env.CONTENT_BUCKET, auth.userId);
-      const next = appendSectionEntryToMemory(current.content_markdown, section, entry);
+      const next = appendSectionEntryToMemory(current.content_markdown, section, entry, provenance);
       if (utf8ByteLength(next.markdown) > FOLIO_MEMORY_MAX_BYTES) {
         return toolErr(
           "MEMORY_TOO_LARGE",
@@ -867,6 +1501,30 @@ async function executeMcpTool(
         updated_at: saved.document.updated_at,
         byte_length: saved.document.byte_length,
         max_bytes: saved.document.max_bytes,
+      });
+    }
+
+    case "recall_reading_context": {
+      if (!hasScope(auth, "read")) {
+        return toolErr("FORBIDDEN", "Personal API token requires 'read' scope.");
+      }
+      const query = typeof args.query === "string" ? args.query.trim().slice(0, 500) : "";
+      if (!query) {
+        return toolErr("INVALID_QUERY", "query must be a non-empty string.");
+      }
+      const limit = clampLimit(args.limit, MCP_RECALL_DEFAULT_LIMIT, MCP_RECALL_MAX_LIMIT);
+      const includeMemory = typeof args.include_memory === "boolean" ? args.include_memory : true;
+
+      const recall = await executeRecallReadingContext(request, env, auth, options, {
+        query,
+        limit,
+        includeMemory,
+      });
+      return toolOk({
+        query: recall.query,
+        count: recall.count,
+        results: recall.results,
+        sources_searched: recall.sources_searched,
       });
     }
 
@@ -1058,7 +1716,7 @@ export async function handleMcpRequest(
           version: MCP_SERVER_VERSION,
         },
         instructions:
-          "ReaderPod personal reading library, highlights, and Folio reading memory (MEMORY.md). All tools and resources are strictly scoped to the authenticated user.",
+          "ReaderPod personal reading library, Notebook highlights, and Folio Memory. Use recall_reading_context to search across memory, highlights, and saved articles with provenance citations. All tools and resources are strictly scoped to the authenticated user.",
       });
     }
 

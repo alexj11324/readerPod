@@ -8,9 +8,12 @@ import {
   FOLIO_MEMORY_MAX_BYTES,
   FOLIO_MEMORY_MAX_PROMPT_CHARS,
   appendSectionEntryToMemory,
+  applyMemoryProposals,
   folioMemoryR2Key,
+  formatFolioMemoryEntry,
   handleFolioMemoryRoute,
   loadFolioPromptMemoryForUser,
+  parseFolioMemoryEntry,
   parseFolioMemorySections,
   sanitizeMemoryForPromptInjection,
   serializeFolioMemorySections,
@@ -423,8 +426,10 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
               {
                 article_title: "SQLite on the Edge",
                 annotation: {
+                  library_item_id: "item_sqlite_01",
                   quoted_text: "WAL mode enables concurrent reads while a single writer appends.",
                   note_body: "Compare with GRDB App Group sharing on iOS",
+                  created_at: "2026-12-19T12:30:00Z",
                 },
               },
             ],
@@ -440,10 +445,28 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
     globalThis.fetch = async () => {
       aiCalls += 1;
       return makeOpenAICompatibleJsonResponse({
-        additions: [
-          { section: "Background", entry: "iOS engineer" }, // duplicate should be filtered out
-          { section: "Interests", entry: "Local-first SQLite and GRDB storage patterns" },
-          { section: "Current Focus", entry: "App Group concurrency and WAL tuning" },
+        proposals: [
+          {
+            action: "add",
+            section: "Background",
+            text: "iOS engineer",
+            replaces_text: null,
+            source_highlight_index: 1,
+          }, // duplicate should be filtered out
+          {
+            action: "add",
+            section: "Interests",
+            text: "Local-first SQLite and GRDB storage patterns",
+            replaces_text: null,
+            source_highlight_index: 1,
+          },
+          {
+            action: "add",
+            section: "Current Focus",
+            text: "App Group concurrency and WAL tuning",
+            replaces_text: null,
+            source_highlight_index: 1,
+          },
         ],
       });
     };
@@ -466,12 +489,238 @@ describe("Folio Cloud MEMORY.md Reading Memory", () => {
       const data = await resp.json();
       assert.equal(data.unchanged, false);
       assert.equal(data.additions.length, 2);
-      assert.ok(data.proposed_markdown.includes("Local-first SQLite and GRDB storage patterns"));
+      assert.equal(data.proposals.length, 2);
+      assert.equal(data.proposals[0].action, "add");
+      assert.equal(data.proposals[0].source_item_id, "item_sqlite_01");
+      assert.equal(data.proposals[0].source_title, "SQLite on the Edge");
+      assert.equal(data.proposals[0].recorded_at, "2026-12-19");
+      assert.ok(
+        data.proposed_markdown.includes(
+          "Local-first SQLite and GRDB storage patterns · [SQLite on the Edge](readerpod://item/item_sqlite_01) · 2026-12-19"
+        )
+      );
       assert.ok(data.proposed_markdown.includes("App Group concurrency and WAL tuning"));
 
       // Verify R2 was NOT silently overwritten!
       const storedAfter = await bucket.get("users/fixture-reader/folio/memory.md");
       assert.equal(await storedAfter.text(), initialMarkdown);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("round-trips plain and cited provenance entries across GET/PUT and rejects invalid provenance", async (t) => {
+    const bucket = createInMemoryR2Bucket();
+    setClerkJwtVerifierForTests(async (tok) =>
+      tok === "jwt-cited" ? { ok: true, sub: "user_cited_1" } : { ok: false, reason: "invalid_signature" }
+    );
+    t.after(() => setClerkJwtVerifierForTests(null));
+
+    // Plain bullet stays untouched
+    const plain = parseFolioMemoryEntry("Likes systems architecture");
+    assert.deepEqual(plain, {
+      text: "Likes systems architecture",
+      source_item_id: null,
+      source_title: null,
+      recorded_at: null,
+    });
+    assert.equal(formatFolioMemoryEntry(plain), "Likes systems architecture");
+
+    // Full cited bullet round-trips cleanly
+    const citedLine = formatFolioMemoryEntry({
+      text: "Prefers usage-based pricing over seat tiers",
+      source_item_id: "item_123",
+      source_title: "Pricing in AI [2026]",
+      recorded_at: "2026-12-19T14:22:00Z",
+    });
+    assert.equal(
+      citedLine,
+      "Prefers usage-based pricing over seat tiers · [Pricing in AI (2026)](readerpod://item/item_123) · 2026-12-19"
+    );
+    assert.deepEqual(parseFolioMemoryEntry(citedLine), {
+      text: "Prefers usage-based pricing over seat tiers",
+      source_item_id: "item_123",
+      source_title: "Pricing in AI (2026)",
+      recorded_at: "2026-12-19",
+    });
+
+    // Title-only + CJK + invalid ID / invalid calendar date sanitization
+    const cjkCited = formatFolioMemoryEntry({
+      text: "偏好按用量计费模型",
+      source_item_id: "../etc/passwd",
+      source_title: "AI 产品定价策略",
+      recorded_at: "2026-02-31",
+    });
+    assert.equal(cjkCited, "偏好按用量计费模型 · [AI 产品定价策略](readerpod://source)");
+    assert.deepEqual(parseFolioMemoryEntry(cjkCited), {
+      text: "偏好按用量计费模型",
+      source_item_id: null,
+      source_title: "AI 产品定价策略",
+      recorded_at: null,
+    });
+
+    // PUT via additive sections.entries and GET returns BOTH items[] and entries[]
+    const putResp = await handleFolioMemoryRoute(
+      new Request("https://getreaderpod.app/v1/folio/memory", {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer jwt-cited",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          sections: [
+            {
+              heading: "Background",
+              items: [],
+              entries: [{ text: "Likes systems architecture" }],
+            },
+            {
+              heading: "Current Focus",
+              items: [],
+              entries: [
+                {
+                  text: "Prefers usage-based pricing over seat tiers",
+                  source_item_id: "item_123",
+                  source_title: "Pricing in AI",
+                  recorded_at: "2026-12-19",
+                },
+              ],
+            },
+          ],
+          auto_inject_enabled: true,
+        }),
+      }),
+      { CONTENT_BUCKET: bucket }
+    );
+    assert.equal(putResp?.status, 200);
+    const saved = await putResp.json();
+    assert.equal(saved.sections.length, 2);
+    assert.deepEqual(saved.sections[0].items, ["Likes systems architecture"]);
+    assert.equal(saved.sections[0].entries[0].source_item_id, null);
+    assert.deepEqual(saved.sections[1].items, [
+      "Prefers usage-based pricing over seat tiers · [Pricing in AI](readerpod://item/item_123) · 2026-12-19",
+    ]);
+    assert.deepEqual(saved.sections[1].entries[0], {
+      text: "Prefers usage-based pricing over seat tiers",
+      source_item_id: "item_123",
+      source_title: "Pricing in AI",
+      recorded_at: "2026-12-19",
+    });
+
+    // Deduplication matches core claim even when provenance differs
+    const deduped = appendSectionEntryToMemory(
+      saved.content_markdown,
+      "Current Focus",
+      "Prefers usage-based pricing over seat tiers",
+      { source_item_id: "item_999", source_title: "Other Article", recorded_at: "2026-12-20" }
+    );
+    assert.equal(deduped.added, false);
+  });
+
+  it("distills superseding update proposals with provenance without mutating R2", async (t) => {
+    const bucket = createInMemoryR2Bucket();
+    const initialMarkdown =
+      "# Reading Memory\n\n" +
+      "## Current Focus\n" +
+      "- Prefers seat-based SaaS pricing · [SaaS Benchmarks](readerpod://item/item_old) · 2026-06-01\n";
+    await writeUserFolioMemory(bucket, "user_supersede", {
+      content_markdown: initialMarkdown,
+      auto_inject_enabled: true,
+    });
+
+    setClerkJwtVerifierForTests(async (tok) =>
+      tok === "jwt-supersede" ? { ok: true, sub: "user_supersede" } : { ok: false, reason: "invalid_signature" }
+    );
+    t.after(() => setClerkJwtVerifierForTests(null));
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () =>
+      makeOpenAICompatibleJsonResponse({
+        proposals: [
+          {
+            action: "update",
+            section: "Current Focus",
+            text: "Prefers usage-based pricing over seat tiers",
+            replaces_text: "Prefers seat-based SaaS pricing",
+            source_highlight_index: 1,
+          },
+          {
+            action: "update",
+            section: "Interests",
+            text: "Evaluates inference unit economics",
+            replaces_text: "Nonexistent previous bullet",
+            source_highlight_index: 1,
+          },
+        ],
+      });
+
+    try {
+      const resp = await handleFolioMemoryRoute(
+        new Request("https://getreaderpod.app/v1/folio/memory/distill", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer jwt-supersede",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            recent_highlights: [
+              {
+                quote: "Per-seat pricing breaks down when AI agents replace headcount.",
+                note: "Switched my thesis to usage-based tiers",
+                article_title: "Pricing in AI",
+                item_id: "item_123",
+                created_at: "2026-12-19T15:00:00Z",
+              },
+            ],
+          }),
+        }),
+        { CONTENT_BUCKET: bucket, CF_AIG_TOKEN: "test-aig-token" }
+      );
+      assert.equal(resp?.status, 200);
+      const data = await resp.json();
+      assert.equal(data.unchanged, false);
+      assert.equal(data.proposals.length, 2);
+
+      // First proposal is a true superseding update
+      assert.deepEqual(data.proposals[0], {
+        action: "update",
+        section: "Current Focus",
+        text: "Prefers usage-based pricing over seat tiers",
+        replaces_text: "Prefers seat-based SaaS pricing",
+        source_item_id: "item_123",
+        source_title: "Pricing in AI",
+        recorded_at: "2026-12-19",
+      });
+
+      // Second proposal safely fell back to "add" because replaces_text did not exist
+      assert.equal(data.proposals[1].action, "add");
+      assert.equal(data.proposals[1].replaces_text, null);
+      assert.equal(data.proposals[1].source_item_id, "item_123");
+
+      // Proposed markdown supersedes the old bullet cleanly and keeps D6 fields intact
+      assert.equal(data.proposed_markdown.includes("Prefers seat-based SaaS pricing"), false);
+      assert.ok(
+        data.proposed_markdown.includes(
+          "- Prefers usage-based pricing over seat tiers · [Pricing in AI](readerpod://item/item_123) · 2026-12-19"
+        )
+      );
+      assert.equal(data.additions.length, 2);
+      assert.equal(data.structured_additions.length, 2);
+
+      // R2 must remain untouched until user approves via PUT
+      const storedAfter = await bucket.get("users/user_supersede/folio/memory.md");
+      assert.equal(await storedAfter.text(), initialMarkdown);
+
+      // Direct unit check on applyMemoryProposals no-op skip
+      const noop = applyMemoryProposals(initialMarkdown, [
+        {
+          action: "update",
+          section: "Current Focus",
+          text: "Prefers seat-based SaaS pricing",
+          replaces_text: "Prefers seat-based SaaS pricing",
+        },
+      ]);
+      assert.equal(noop.appliedProposals.length, 0);
     } finally {
       globalThis.fetch = originalFetch;
     }
