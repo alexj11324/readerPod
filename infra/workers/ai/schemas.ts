@@ -1,5 +1,7 @@
 import { z } from "zod";
 
+import { markInlineCode } from "../markdown-code";
+
 function isDigitChar(char: string | undefined): boolean {
   return char !== undefined && char >= "0" && char <= "9";
 }
@@ -8,12 +10,8 @@ function isWordChar(char: string | undefined): boolean {
   return char !== undefined && /[A-Za-z0-9_]/.test(char);
 }
 
-function fillMask(mask: boolean[], start: number, end: number): void {
-  for (let index = start; index < end; index += 1) mask[index] = true;
-}
-
-function computeMarkdownCodeMask(text: string): boolean[] {
-  const mask = new Array<boolean>(text.length).fill(false);
+function computeMarkdownCodeMask(text: string): Uint8Array {
+  const mask = new Uint8Array(text.length);
 
   let inFence = false;
   let fenceChar = "";
@@ -31,52 +29,17 @@ function computeMarkdownCodeMask(text: string): boolean[] {
         fenceChar = marker[0];
         fenceLength = marker.length;
       } else if (marker[0] === fenceChar && marker.length >= fenceLength) {
-        fillMask(mask, lineStart, lineEnd);
+        mask.fill(1, lineStart, lineEnd);
         inFence = false;
         lineStart = lineEnd;
         continue;
       }
     }
-    if (inFence) fillMask(mask, lineStart, lineEnd);
+    if (inFence) mask.fill(1, lineStart, lineEnd);
     lineStart = lineEnd;
   }
 
-  const remainingBacktickRuns = new Map<number, number>();
-  for (let index = 0; index < text.length; index += 1) {
-    if (mask[index] || text[index] !== "`") continue;
-    let end = index + 1;
-    while (end < text.length && text[end] === "`") end += 1;
-    const length = end - index;
-    remainingBacktickRuns.set(length, (remainingBacktickRuns.get(length) || 0) + 1);
-    index = end - 1;
-  }
-
-  let activeInlineLength: number | null = null;
-  for (let index = 0; index < text.length; index += 1) {
-    if (mask[index]) continue;
-    if (text[index] !== "`") {
-      if (activeInlineLength !== null) mask[index] = true;
-      continue;
-    }
-
-    let end = index + 1;
-    while (end < text.length && text[end] === "`") end += 1;
-    const length = end - index;
-    const remaining = (remainingBacktickRuns.get(length) || 0) - 1;
-    remainingBacktickRuns.set(length, remaining);
-
-    if (activeInlineLength === null) {
-      if (remaining > 0) {
-        activeInlineLength = length;
-        fillMask(mask, index, end);
-      }
-    } else {
-      fillMask(mask, index, end);
-      if (length === activeInlineLength) activeInlineLength = null;
-    }
-    index = end - 1;
-  }
-
+  markInlineCode(text, mask);
   return mask;
 }
 
@@ -152,7 +115,7 @@ function isLocatorPrefixAtEnd(text: string, start: number): boolean {
   return index === rest.length;
 }
 
-function firstUnclosedInlineCodeStart(text: string, codeMask: boolean[]): number {
+function firstUnclosedInlineCodeStart(text: string, codeMask: Uint8Array): number {
   let activeLength: number | null = null;
   let activeStart = -1;
   for (let index = 0; index < text.length; index += 1) {

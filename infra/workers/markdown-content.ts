@@ -2,6 +2,7 @@ import "./dom-parser-shim";
 import Defuddle from "defuddle/full";
 import { parseHTML } from "linkedom/worker";
 import MarkdownIt, { type Token } from "markdown-it";
+import { markInlineCode } from "./markdown-code";
 
 export const MARKDOWN_V1_SCHEMA_VERSION = 1 as const;
 export const MARKDOWN_V1_CONTENT_FORMAT = "markdown_v1" as const;
@@ -1898,34 +1899,49 @@ function escapeLegacyParagraphLine(line: string): string {
   return escaped;
 }
 
-export function stripHtmlCommentsSafely(raw: string): string {
-  let current = raw;
-  const openToken = "<" + "!--";
-  const closeTokenA = "--" + ">";
-  const closeTokenB = "--!" + ">";
-  while (true) {
-    const start = current.indexOf(openToken);
-    if (start === -1) break;
-    const searchFrom = start + openToken.length;
-    const endA = current.indexOf(closeTokenA, searchFrom);
-    const endB = current.indexOf(closeTokenB, searchFrom);
-    let endIdx = -1;
-    let closeLen = 0;
-    if (endA !== -1 && (endB === -1 || endA <= endB)) {
-      endIdx = endA;
-      closeLen = closeTokenA.length;
-    } else if (endB !== -1) {
-      endIdx = endB;
-      closeLen = closeTokenB.length;
-    }
-    if (endIdx !== -1) {
-      current = current.slice(0, start) + current.slice(endIdx + closeLen);
-    } else {
-      // Unclosed comment start: drop the opening marker and continue scanning
-      current = current.slice(0, start) + current.slice(searchFrom);
+function commentLiteralMask(raw: string): Uint8Array | undefined {
+  if (!/`|~~~|^(?: {4}|\t)/m.test(raw)) return undefined;
+  const mask = new Uint8Array(raw.length);
+  // Markdown uses normalized newlines. Keep offsets in the original source
+  // so a CRLF does not shift the rest of the protected ranges by one.
+  const lines = buildLineStartOffsets(raw.replace(/\r(?!\n)/g, "\n"));
+  const tokens: Token[] = [];
+  CANONICAL_MD_PARSER.block.parse(raw.replace(/\r\n?/g, "\n"), CANONICAL_MD_PARSER, {}, tokens);
+  for (const token of tokens) {
+    if (!token.map) continue;
+    const start = lines[token.map[0]];
+    const end = lines[token.map[1]];
+    if (token.type === "fence" || token.type === "code_block") {
+      mask.fill(1, start, end);
+    } else if (token.type === "inline" || token.type === "tr_open") {
+      // Table cells have no individual source maps. A row is one physical line.
+      markInlineCode(raw, mask, start, end);
     }
   }
-  return current.split(closeTokenB).join("").split(closeTokenA).join("");
+  return mask;
+}
+
+export function stripHtmlCommentsSafely(raw: string): string {
+  if (!/<!--|--!?>/.test(raw)) return raw;
+  const literal = commentLiteralMask(raw);
+  const parts: string[] = [];
+  let cursor = 0;
+  let beforeComment: number | undefined;
+  for (const match of raw.matchAll(/<!--|--!?>/g)) {
+    if (literal?.[match.index]) continue;
+    parts.push(raw.slice(cursor, match.index));
+    cursor = match.index + match[0].length;
+    if (match[0] === "<!--") {
+      // Keep the text after an unmatched opening marker. Only discard it
+      // once we see the closing delimiter, without rescanning the document.
+      beforeComment ??= parts.length;
+    } else if (beforeComment !== undefined) {
+      parts.length = beforeComment;
+      beforeComment = undefined;
+    }
+  }
+  parts.push(raw.slice(cursor));
+  return parts.join("");
 }
 
 function serializeLegacyTableMarkdown(
