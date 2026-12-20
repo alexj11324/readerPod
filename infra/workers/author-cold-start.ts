@@ -8,6 +8,7 @@ import {
   lookupAuthorRegistry,
   type AuthorRegistryEnv,
 } from "./author-registry";
+import { sanitizeAuthorDisplayName } from "./author-hygiene";
 import { countEditorialBibliographyWorks, namesConflict } from "./authors";
 import {
   fetchDiscoverCatalogSourceDirectory,
@@ -868,9 +869,16 @@ export function catalogCandidateToColdStart(candidate: CatalogCandidate, inputPr
   const xHandle = primaryCategory === "x_articles"
     ? (candidate.evidence || []).map((item) => xHandleFromArticleUrl(item.canonical_url)).find((handle) => Boolean(handle)) || null
     : null;
+  const rawCandidateAuthorName = splitCatalogBylineAuthorNames(candidate.author_name)[0] || candidate.author_name;
+  const cleanedCandidateAuthorName =
+    sanitizeAuthorDisplayName(
+      rawCandidateAuthorName,
+      candidate.primary_domain,
+      candidate.evidence?.[0]?.source_name
+    ) || rawCandidateAuthorName;
   return {
     seed_key: candidate.seed_key,
-    author_name: splitCatalogBylineAuthorNames(candidate.author_name)[0] || candidate.author_name,
+    author_name: cleanedCandidateAuthorName,
     primary_domain: candidate.primary_domain,
     primary_category: primaryCategory,
     discovery_channel: "existing_catalog_byline",
@@ -900,8 +908,8 @@ export function sourceDirectoryEntryToColdStartCandidate(
   entry: DiscoverCatalogSourceDirectoryEntry,
   inputPriority: number
 ): ColdStartCandidate | null {
-  const authorName = (entry.default_author || "").trim().replace(/\s+/g, " ");
   const domain = normalizeHost(entry.domain || "");
+  const authorName = sanitizeAuthorDisplayName(entry.default_author, domain, entry.name);
   const feedUrl = (entry.feed_url || "").trim();
   if (!authorName || !domain || !/^https?:\/\//i.test(feedUrl)) return null;
   if (entry.is_active === false || entry.is_withdrawn === true) return null;
@@ -1847,7 +1855,8 @@ async function fetchTraditionalSitemapSourceCandidates(
       });
       return;
     }
-    const authorName = extractTraditionalProfileAuthorName(profile.text, source.parser);
+    const rawProfileAuthorName = extractTraditionalProfileAuthorName(profile.text, source.parser);
+    const authorName = sanitizeAuthorDisplayName(rawProfileAuthorName, domain, source.sourceName);
     if (!authorName) {
       rejected.push({
         seed_key: seedKey,

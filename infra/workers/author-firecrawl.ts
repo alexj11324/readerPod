@@ -40,6 +40,11 @@ import {
   type JevQuestion,
 } from "./jev";
 import { isExcludedAuthorWork, isRetiredSubstackArchive, shouldStripArticleQueryParam } from "./author-url";
+import {
+  sanitizeAuthorDisplayName,
+  sanitizeAuthorFeedSourceName,
+  sanitizeVerifiedAuthorBio,
+} from "./author-hygiene";
 import { validateSafePublicHttpUrl } from "./url-safety";
 
 export const FIRECRAWL_CLOUD_BASE_URL = "https://api.firecrawl.dev/v2" as const;
@@ -2009,24 +2014,42 @@ export function parseArchivePageMarkdownAndLinks(input: {
   if (canonPage) fetchedLedger.add(canonPage);
 
   // 1. Metadata-derived author identity signals
+  const siteNameHint =
+    sanitizeText(
+      metadata.ogSiteName ?? metadata["og:site_name"] ?? metadata.siteName ?? metadata.site_name,
+      120
+    ) || null;
   let displayName: string | null = sanitizeText(metadata.author, 120);
   if (!displayName) {
     const h1Match = /^#\s+([^\n]+)/m.exec(markdown);
     if (h1Match?.[1]) {
       const h1Clean = cleanMarkdownInlineText(
         h1Match[1].replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-      ).split(/\s+[|\u2014\u2013]\s+/)[0];
-      displayName = sanitizeText(h1Clean, 120);
+      );
+      displayName = sanitizeText(
+        sanitizeAuthorDisplayName(h1Clean, pageHost, siteNameHint),
+        120
+      );
     }
   }
   if (!displayName && typeof metadata.title === "string") {
-    const rawTitle = metadata.title.split(/\s+[|\u2014\u2013]\s+|\s+-\s+/)[0];
-    displayName = sanitizeText(rawTitle, 120);
+    displayName = sanitizeText(
+      sanitizeAuthorDisplayName(metadata.title, pageHost, siteNameHint),
+      120
+    );
+  }
+  if (displayName) {
+    displayName = sanitizeText(
+      sanitizeAuthorDisplayName(displayName, pageHost, siteNameHint),
+      120
+    );
   }
 
-  let bio: string | null =
-    sanitizeText(metadata.description ?? metadata.ogDescription, 500) ||
-    extractBioFromMarkdown(markdown, displayName || input.authorName || null);
+  const rawMetadataBio = sanitizeText(
+    metadata.description ?? metadata.ogDescription ?? metadata["og:description"],
+    500
+  );
+  const rawMarkdownBio = extractBioFromMarkdown(markdown, displayName || input.authorName || null);
 
   let avatarUrl: string | null = null;
   let feedUrl: string | null = null;
@@ -2238,6 +2261,17 @@ export function parseArchivePageMarkdownAndLinks(input: {
     }
   }
 
+  // 5. Validate bio against extracted articles so CMS archive fallback excerpts / pulled quotes never leak as bio
+  const bioOptions = {
+    authorName: displayName || input.authorName || null,
+    domain: pageHost,
+    siteNameHint,
+  };
+  const bio: string | null =
+    sanitizeVerifiedAuthorBio(rawMetadataBio, articles, bioOptions) ||
+    sanitizeVerifiedAuthorBio(rawMarkdownBio, articles, bioOptions) ||
+    null;
+
   return {
     url: pageUrl,
     display_name: displayName,
@@ -2306,12 +2340,18 @@ function normalizeFirecrawlArticleList(
       continue;
     }
 
+    const rawSourceName = sanitizeText(obj.source_name, 100);
+    const cleanedSourceName =
+      rawSourceName && cleanOptions?.authorName
+        ? sanitizeAuthorFeedSourceName(rawSourceName, cleanOptions.authorName, sourceDomain)
+        : rawSourceName;
+
     out.push({
       title,
       url,
       published_at: publishedAt,
       summary,
-      source_name: sanitizeText(obj.source_name, 100) || sourceDomain,
+      source_name: cleanedSourceName || sourceDomain,
       source_domain: sourceDomain,
       cover_image_url: sanitizeEditorialImageUrl(
         obj.cover_image_url ?? obj.image ?? obj.imageUrl,
@@ -2360,14 +2400,19 @@ function parseScrapeDataObject(
       })
     : null;
 
-  const displayName =
+  const resolvedHost = extractDomainFromUrl(resolvedUrl);
+  const siteNameHint =
+    sanitizeText(
+      metadata.ogSiteName ?? metadata["og:site_name"] ?? metadata.siteName ?? metadata.site_name,
+      120
+    ) || null;
+  const rawDisplayName =
     sanitizeText(jsonBlock.display_name ?? jsonBlock.name, 120) ||
     parsedMd?.display_name ||
     null;
-  const bio =
-    sanitizeText(jsonBlock.bio ?? jsonBlock.description, 500) ||
-    parsedMd?.bio ||
-    sanitizeText(metadata.description, 500);
+  const displayName = rawDisplayName
+    ? sanitizeText(sanitizeAuthorDisplayName(rawDisplayName, resolvedHost, siteNameHint), 120)
+    : null;
   const avatarUrl =
     sanitizeEditorialImageUrl(jsonBlock.avatar_url ?? jsonBlock.avatarUrl, resolvedUrl, true) ||
     sanitizeEditorialImageUrl(parsedMd?.avatar_url, resolvedUrl, true) ||
@@ -2391,7 +2436,7 @@ function parseScrapeDataObject(
   const jsonArticles = normalizeFirecrawlArticleList(
     jsonBlock.articles,
     resolvedUrl,
-    extractDomainFromUrl(resolvedUrl),
+    resolvedHost,
     MAX_ENRICHED_ARTICLES,
     { authorName: options.authorName, isPersonalSite: options.isPersonalSite }
   );
@@ -2405,6 +2450,25 @@ function parseScrapeDataObject(
     if (seenUrls.has(key)) continue;
     seenUrls.add(key);
     mergedArticles.push(art);
+  }
+
+  const bioOptions = {
+    authorName: displayName || options.authorName || null,
+    domain: resolvedHost,
+    siteNameHint,
+  };
+  const bioCandidates = [
+    sanitizeText(jsonBlock.bio ?? jsonBlock.description, 500),
+    parsedMd?.bio || null,
+    sanitizeText(metadata.description ?? metadata.ogDescription ?? metadata["og:description"], 500),
+  ];
+  let bio: string | null = null;
+  for (const candidate of bioCandidates) {
+    const verified = sanitizeVerifiedAuthorBio(candidate, mergedArticles, bioOptions);
+    if (verified) {
+      bio = verified;
+      break;
+    }
   }
 
   const targetPageFailed = pageStatusCode !== undefined && pageStatusCode >= 400;
@@ -4614,8 +4678,15 @@ export async function enrichAuthorViaFirecrawl(
     if (page.url) markFetched(page.url);
     const pageHost = extractDomainFromUrl(page.url);
     if (pageHost) scrapedProfileDomains.add(pageHost);
-    if (!displayName && page.display_name) displayName = page.display_name;
-    if (!bio && page.bio) bio = page.bio;
+    if (!displayName && page.display_name) {
+      displayName = sanitizeAuthorDisplayName(page.display_name, pageHost || cleanDomain) || page.display_name;
+    }
+    if (!bio && page.bio) {
+      bio = sanitizeVerifiedAuthorBio(page.bio, [...articles, ...page.articles], {
+        authorName: displayName || cleanAuthor,
+        domain: pageHost || cleanDomain,
+      });
+    }
     if (!avatarUrl && page.avatar_url) {
       avatarUrl = page.avatar_url;
       avatarSource = "firecrawl_scrape";
@@ -5223,17 +5294,24 @@ export async function enrichAuthorViaFirecrawl(
     ? firecrawlMonitorPayload(monitorTarget, { authorName: cleanAuthor })
     : null;
 
+  const finalArticlesSlice = articles.slice(0, maxArticles);
+  const verifiedFinalBio = sanitizeVerifiedAuthorBio(bio, finalArticlesSlice, {
+    authorName: displayName || cleanAuthor,
+    domain: cleanDomain,
+  });
+  const initialTrimmedBio = input.bio?.trim() || null;
+
   return {
     usedFirecrawl: endpointsUsed.size > 0,
     endpointsUsed: Array.from(endpointsUsed),
     displayName,
-    bio: bio === (input.bio?.trim() || null) ? null : bio,
+    bio: verifiedFinalBio === initialTrimmedBio ? null : verifiedFinalBio,
     avatarUrl: avatarUrl === input.existingAvatarUrl ? null : avatarUrl,
     avatarSource,
     feedUrl,
     profileUrl,
     sameAs: Array.from(sameAs).slice(0, 20),
-    articles: articles.slice(0, maxArticles),
+    articles: finalArticlesSlice,
     fetchedPageUrls: Array.from(fetchedLedger),
     nextArchiveUrls: sortArchivePaginationUrls(Array.from(nextArchiveMap.values())).slice(0, 25),
     jevVerifiedCount,
