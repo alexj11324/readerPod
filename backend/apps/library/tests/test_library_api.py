@@ -1461,3 +1461,113 @@ def test_scanned_pdf_fallback_and_openapi_file_import_contract(auth_client, user
         "saved_via"
     ]["enum"]
     assert "file_import" not in import_req_saved_via
+
+
+@pytest.mark.django_db
+def test_list_library_items_defers_content_json_and_pushes_down_sql_pagination(auth_client, users):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+
+    alice = users["alice"]
+    now = timezone.now()
+    large_body = {
+        "schema_version": 1,
+        "blocks": [{"locator_id": "blk_1", "block_type": "paragraph", "plain_text": "body " * 512}],
+    }
+
+    created_items: list[LibraryItem] = []
+    for idx in range(12):
+        published_at = None if idx % 4 == 0 else now - timedelta(days=idx + 1)
+        duration_seconds = 0 if idx == 1 else (idx * 90 if idx % 3 == 0 else None)
+        article = CanonicalArticle.objects.create(
+            source_type="podcast" if duration_seconds is not None else "web",
+            canonical_url=f"https://perf.example.com/articles/{idx}",
+            url_hash=f"perf_hash_{idx:054d}",
+            source_domain="perf.example.com",
+            title=f"Perf Article {idx}",
+            authors=[f"Author {idx}"],
+            published_at=published_at,
+            word_count=300 + idx * 150,
+            duration_seconds=duration_seconds,
+            content_json=large_body,
+        )
+        item = LibraryItem.objects.create(
+            user=alice,
+            article=article,
+            state="queue",
+            queue_order=float(100 - idx * 5),
+            is_pinned=(idx in {2, 9}),
+            tags=["perf", f"batch-{idx % 3}"],
+            note=f"note-{idx}",
+        )
+        # Ensure distinct saved_at timestamps for deterministic ordering comparison.
+        LibraryItem.objects.filter(pk=item.pk).update(saved_at=now - timedelta(minutes=idx))
+        item.refresh_from_db()
+        created_items.append(item)
+
+    def _py_expected_ids(sort_mode: str) -> list[str]:
+        def _est_min(art: CanonicalArticle) -> float:
+            if art.duration_seconds is not None:
+                return art.duration_seconds / 60.0
+            return art.word_count / 225.0
+
+        rows = list(created_items)
+        if sort_mode == "manual":
+            rows.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp(), i.id))
+        elif sort_mode == "date_added":
+            rows.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp(), i.id))
+        elif sort_mode == "length":
+            rows.sort(key=lambda i: (not i.is_pinned, _est_min(i.article), -i.saved_at.timestamp(), i.id))
+        elif sort_mode == "publish_date":
+            rows.sort(
+                key=lambda i: (
+                    not i.is_pinned,
+                    i.article.published_at is None,
+                    -(i.article.published_at.timestamp()) if i.article.published_at else 0.0,
+                    -i.saved_at.timestamp(),
+                    i.id,
+                )
+            )
+        return [str(i.id) for i in rows]
+
+    for sort_mode in ("manual", "date_added", "length", "publish_date"):
+        collected_ids: list[str] = []
+        cursor = None
+        pages = 0
+        while True:
+            url = f"/v1/library/items?sort={sort_mode}&limit=5"
+            if cursor:
+                url += f"&cursor={cursor}"
+            with CaptureQueriesContext(connection) as ctx:
+                resp = auth_client.get(url, **_headers("tok-alice"))
+            assert resp.status_code == 200, resp.content
+            assert len(ctx.captured_queries) == 1, (
+                f"Expected 1 SQL query for sort={sort_mode}, got {len(ctx.captured_queries)}: {ctx.captured_queries}"
+            )
+            sql_lower = ctx.captured_queries[0]["sql"].lower()
+            assert "content_json" not in sql_lower, f"content_json must be deferred: {sql_lower}"
+            assert "limit" in sql_lower, f"SQL LIMIT must be pushed down: {sql_lower}"
+            payload = resp.json()
+            collected_ids.extend(row["id"] for row in payload["items"])
+            cursor = payload["next_cursor"]
+            pages += 1
+            if cursor is None:
+                break
+        assert pages == 3
+        assert collected_ids == _py_expected_ids(sort_mode), f"Sort order mismatch for {sort_mode}"
+
+    # Python-only filters (tag / q / max_minutes) still defer content_json with 1 SQL query.
+    for query_string in ("tag=batch-1", "q=Perf+Article+3", "max_minutes=3"):
+        with CaptureQueriesContext(connection) as ctx:
+            resp = auth_client.get(f"/v1/library/items?{query_string}", **_headers("tok-alice"))
+        assert resp.status_code == 200
+        assert len(ctx.captured_queries) == 1
+        assert "content_json" not in ctx.captured_queries[0]["sql"].lower()
+
+    # Single-item detail endpoint also defers content_json with 1 SQL query.
+    with CaptureQueriesContext(connection) as ctx:
+        detail = auth_client.get(f"/v1/library/items/{created_items[0].id}", **_headers("tok-alice"))
+    assert detail.status_code == 200
+    assert len(ctx.captured_queries) == 1
+    assert "content_json" not in ctx.captured_queries[0]["sql"].lower()

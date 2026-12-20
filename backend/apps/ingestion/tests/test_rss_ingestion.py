@@ -1085,3 +1085,146 @@ def test_rss2_full_html_description_promotion_keeps_truncated_sspai_summary_only
     _t_text, t_has_full, t_html = extract_visible_entry_text(parsed_trunc.entries[0])
     assert t_has_full is False
     assert t_html == ""
+
+
+@pytest.mark.django_db
+def test_ingest_parsed_entries_scales_in_constant_queries_across_entries_and_subscribers(users):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.library.models import CanonicalArticle
+
+    charlie = UserProfile.objects.create(clerk_user_id="rss_charlie", email="charlie@example.com")
+    dana = UserProfile.objects.create(clerk_user_id="rss_dana", email="dana@example.com")
+    subscribers = [users["alice"], users["bob"], charlie, dana]
+
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://bulk.example.org/feed.xml",
+        title="Bulk Essays",
+    )
+    for subscriber in subscribers:
+        FeedSubscription.objects.create(
+            user=subscriber,
+            feed=feed,
+            status=FeedSubscription.Status.ACTIVE,
+        )
+
+    # Pre-seed entry 0 as an already-extracted full article with a queued LibraryItem for Alice,
+    # and entry 1 with an empty content_json dict (must NOT count as stored content).
+    stored_url, stored_hash = canonicalize_url("https://bulk.example.org/post-0")
+    stored_article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=stored_url,
+        url_hash=stored_hash,
+        source_domain="bulk.example.org",
+        title="Stored Post 0",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        content_json={"schema_version": 1, "blocks": [{"locator_id": "blk_0", "plain_text": "Ready"}]},
+    )
+    alice_existing = LibraryItem.objects.create(
+        user=users["alice"],
+        article=stored_article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+
+    empty_json_url, empty_json_hash = canonicalize_url("https://bulk.example.org/post-1")
+    CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=empty_json_url,
+        url_hash=empty_json_hash,
+        source_domain="bulk.example.org",
+        title="Empty JSON Post 1",
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+        content_json={},
+    )
+
+    # 19 unique posts + 1 duplicate canonical URL (?utm_source=dup) = 20 entries x 4 subscribers = 80 pairs.
+    xml_items = [
+        f"""
+        <item>
+          <title>Bulk Essay {idx}</title>
+          <link>https://bulk.example.org/post-{idx}</link>
+          <description>Summary for essay {idx}.</description>
+        </item>"""
+        for idx in range(19)
+    ]
+    xml_items.append(
+        """
+        <item>
+          <title>Bulk Essay 2 Duplicate</title>
+          <link>https://bulk.example.org/post-2?utm_source=dup</link>
+          <description>Duplicate entry in same feed.</description>
+        </item>"""
+    )
+    rss_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        "<rss version=\"2.0\"><channel><title>Bulk Essays</title>"
+        "<link>https://bulk.example.org</link>"
+        + "".join(xml_items)
+        + "</channel></rss>"
+    )
+
+    with CaptureQueriesContext(connection) as first_ctx:
+        first_res = poll_feed_source(
+            feed,
+            fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=rss_xml),
+            create_import_jobs=True,
+        )
+
+    assert first_res.status == "ok"
+    assert first_res.entries_created == 19 * 4 - 1  # 75 new items
+    assert first_res.entries_skipped == 1 + 4  # 1 existing Alice item + 4 duplicate-entry skips
+    # Constant O(1) bulk query count instead of O(N*M) (~240+ serial get_or_create queries).
+    # SQLite's 999-bind-parameter ceiling splits 75-row bulk inserts into 2 batches.
+    first_sql = [
+        q["sql"]
+        for q in first_ctx.captured_queries
+        if not q["sql"].lstrip().upper().startswith(("SAVEPOINT", "RELEASE SAVEPOINT"))
+    ]
+    max_first_queries = 15 if connection.vendor == "sqlite" else 12
+    assert len(first_sql) <= max_first_queries, (
+        f"Expected O(1) bulk queries for 20 entries x 4 subscribers, got {len(first_sql)}"
+    )
+
+    alice_existing.refresh_from_db()
+    assert alice_existing.import_status == LibraryItem.ImportStatus.READY
+    assert (
+        LibraryItem.objects.filter(
+            article=stored_article, import_status=LibraryItem.ImportStatus.READY
+        ).count()
+        == 4
+    )
+    # Empty content_json={} is not stored content -> queued + receives ImportJobs.
+    assert (
+        LibraryItem.objects.filter(
+            article__url_hash=empty_json_hash, import_status=LibraryItem.ImportStatus.QUEUED
+        ).count()
+        == 4
+    )
+    assert len(first_res.new_import_jobs or []) == 18 * 4
+    assert ImportJob.objects.filter(idempotency_key__startswith=f"rss:{feed.id}:").count() == 18 * 4
+
+    # Re-polling the same feed is idempotent and runs in even fewer queries (zero inserts).
+    with CaptureQueriesContext(connection) as second_ctx:
+        second_res = poll_feed_source(
+            feed,
+            fetcher=lambda u, e, lm: FetchedFeedResponse(status_code=200, body=rss_xml),
+            create_import_jobs=True,
+        )
+
+    assert second_res.status == "ok"
+    assert second_res.entries_created == 0
+    assert second_res.entries_skipped == 20 * 4
+    assert len(second_res.new_import_jobs or []) == 18 * 4
+    second_sql = [
+        q["sql"]
+        for q in second_ctx.captured_queries
+        if not q["sql"].lstrip().upper().startswith(("SAVEPOINT", "RELEASE SAVEPOINT"))
+    ]
+    assert len(second_sql) <= 8, (
+        f"Expected O(1) bulk queries on idempotent re-poll, got {len(second_sql)}"
+    )

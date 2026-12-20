@@ -863,3 +863,108 @@ def test_directory_authority_mounted_at_v1_url(client, monkeypatch):
     payload = resp_ok.json()
     assert set(payload.keys()) == {"generated_at", "sources", "writers"}
 
+
+def test_directory_authority_uses_indexed_publisher_lookup_and_consolidated_catalog_scans(
+    authority_client,
+):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.discovery.directory_authority import SOURCE_TOPICS_SAMPLE_LIMIT
+
+    now = timezone.now()
+
+    recent_src = DiscoverySource.objects.create(
+        name="Fast Systems",
+        feed_url="https://fastsystems.example.org/rss.xml",
+        site_domain="fastsystems.example.org",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        language_hint="en",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    archive_only_src = DiscoverySource.objects.create(
+        name="Archive Essays",
+        feed_url="https://archiveessays.example.org/rss.xml",
+        site_domain="archiveessays.example.org",
+        source_kind=DiscoverySource.SourceKind.RSS,
+        language_hint="en",
+        is_active=True,
+        is_withdrawn=False,
+    )
+    PublisherProfile.objects.create(
+        domain="fastsystems.example.org",
+        display_name="Fast Systems",
+        brand_description="Systems engineering essays.",
+    )
+    PublisherProfile.objects.create(
+        domain="www.archiveessays.example.org",
+        display_name="Archive Essays",
+        brand_description="Historical Japanese essays.",
+    )
+
+    _create_public_catalog_item(
+        source=recent_src,
+        url="https://fastsystems.example.org/p1",
+        title="Query Plans",
+        source_domain="fastsystems.example.org",
+        published_at=now - timedelta(days=2),
+        quality_score=0.92,
+        detected_language="en",
+        topics=["databases", "engineering"],
+    )
+    _create_public_catalog_item(
+        source=recent_src,
+        url="https://fastsystems.example.org/p2",
+        title="Empty Topics Post",
+        source_domain="fastsystems.example.org",
+        published_at=now - timedelta(days=3),
+        quality_score=0.88,
+        detected_language="en",
+        topics=[],
+    )
+    # Older (>30d) item to verify all-time dominant language fallback without an extra SQL scan.
+    _create_public_catalog_item(
+        source=archive_only_src,
+        url="https://archiveessays.example.org/old",
+        title="Old Essay",
+        source_domain="archiveessays.example.org",
+        published_at=now - timedelta(days=90),
+        discovered_at=now - timedelta(days=90),
+        quality_score=0.80,
+        detected_language="ja",
+        topics=["history"],
+    )
+
+    with CaptureQueriesContext(connection) as ctx:
+        resp = authority_client.get("/discover/catalog/directory-authority", headers=AUTH_HEADERS)
+
+    assert resp.status_code == 200, resp.content
+    sources_by_domain = {s["site_domain"]: s for s in resp.json()["sources"]}
+    assert sources_by_domain["fastsystems.example.org"]["subtitle"] == "Systems engineering essays."
+    assert sources_by_domain["fastsystems.example.org"]["avg_quality_score"] == pytest.approx(0.9)
+    assert sources_by_domain["fastsystems.example.org"]["recent_posts_7d"] == 2
+    assert sources_by_domain["fastsystems.example.org"]["topics"] == ["databases", "engineering"]
+    assert sources_by_domain["archiveessays.example.org"]["subtitle"] == "Historical Japanese essays."
+    assert sources_by_domain["archiveessays.example.org"]["language"] == "ja"
+    assert sources_by_domain["archiveessays.example.org"]["recent_posts_30d"] == 0
+
+    sql_list = [q["sql"].lower() for q in ctx.captured_queries]
+    publisher_queries = [sql for sql in sql_list if "discovery_publisher_profile" in sql]
+    assert len(publisher_queries) == 1
+    assert "lower(" not in publisher_queries[0], (
+        f"PublisherProfile lookup must use indexed domain__in, not LOWER(): {publisher_queries[0]}"
+    )
+
+    # All 30d items already have quality_score -> ArticleDecision fallback query must be skipped.
+    assert not any("discovery_article_decision" in sql for sql in sql_list)
+
+    # Direct CatalogItem scans consolidated to 1 aggregate + 1 tightly bounded topics sample.
+    direct_catalog_queries = [
+        sql for sql in sql_list if 'from "discovery_catalog_item"' in sql
+    ]
+    assert len(direct_catalog_queries) == 2, (
+        f"Expected 2 consolidated CatalogItem queries, got {len(direct_catalog_queries)}: {direct_catalog_queries}"
+    )
+    assert any(f"limit {SOURCE_TOPICS_SAMPLE_LIMIT}" in sql for sql in direct_catalog_queries)
+
