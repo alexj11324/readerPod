@@ -924,6 +924,70 @@ struct BorderlessTabBar: View {
   });
 });
 
+runCase("gate-c:historical-control-properties", "Button size, gesture, glass and navigation violations remain detectable", () => {
+  withFixture(root => {
+    const probes = [];
+    function control(code, rule = null) {
+      const file = "ios/Apps/ReaderPodApp/Features/FixtureControl" + probes.length + ".swift";
+      writeRel(root, file, "import SwiftUI\nstruct Control" + probes.length + ": View {\nvar body: some View {\n" + code + "\n}\n}\n");
+      probes.push({ file, rule });
+    }
+    for (const size of [16, 22, 32, 43, 44, 45, 64]) {
+      const icon = 'Image(systemName: "plus").frame(width: ' + size + ', height: ' + size + ')';
+      control("Button {} label: { " + icon + " }", size < 44 ? "NO_SUB_44PT_ICON_BUTTON" : null);
+      control("Button {} label: { " + icon + ".frame(minWidth: 44, minHeight: 44) }");
+    }
+    for (const modifier of [".frame(width: 100)", ".frame(maxWidth: .infinity)", ".background(.regularMaterial)"]) {
+      control('Button("Continue") {}\n' + modifier, "NO_OUTER_FRAME_ON_BUTTON");
+      control('Button {} label: { Text("Continue")' + modifier + '.contentShape(Rectangle()) }');
+    }
+    for (const color of [".white", ".mint", ".yellow", ".secondary"]) {
+      control('Text("Continue").foregroundStyle(' + color + ').readerPodGlassCapsule(prominent: true)',
+        "NO_LOW_CONTRAST_ON_PROMINENT_GLASS");
+    }
+    for (const kind of ["Circle", "Capsule", "RoundedRect"]) {
+      control('Text("Action").readerPodGlass' + kind + "(interactive: true)", "NO_INTERACTIVE_GLASS_IN_CONTROL");
+    }
+    control('Text("Row").onTapGesture {}', "NO_TAP_GESTURE_WITHOUT_CONTENT_SHAPE");
+    control('Text("Row").contentShape(Rectangle()).onTapGesture {}');
+    control('Text("Item").navigationBarBackButtonHidden(true)', "NO_BROKEN_SWIPE_BACK_GESTURE");
+    control('Text("Item").navigationBarBackButtonDisplayMode(.minimal)');
+    for (const token of ["readerPodTabPillGlass", "readerPodHorizontalGlassLens", "horizontalGlassLens"]) {
+      control('Text("Tab").' + token + "()", "NO_DEAD_CUSTOM_TABBAR_REINTRODUCTION");
+    }
+    const result = runGuard(IOS_GUARD, root);
+    assert.notEqual(result.status, 0);
+    const diagnostics = result.output.split("\n").filter(line => line.startsWith("::error file="));
+    for (const { file, rule } of probes) {
+      const actual = diagnostics.filter(line => line.includes(file + ","));
+      if (rule) assert.ok(actual.some(line => line.includes("[" + rule + "]")), file + " should fail " + rule + "\n" + actual.join("\n"));
+      else assert.deepEqual(actual, [], file);
+    }
+  });
+});
+
+runCase("gate-c:release-settings-properties", "Large multi-target build settings retain symbol validation without early pipe exits", () => {
+  const workflow = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/ios-release.yml"), "utf8");
+  const preflight = workflow.split("-showBuildSettings)")[1].split("\n      - name:")[0];
+  const checks = preflight.split("\n").filter(line => /\bgrep\b/.test(line) && line.includes("$SETTINGS"));
+  assert.ok(checks.length >= 3);
+  for (const check of checks) assert.match(check, /<<<\s*"\$SETTINGS"/);
+  const symbolCheck = preflight.match(/awk '([\s\S]+?)'\s*<<< "\$SETTINGS"/);
+  assert.ok(symbolCheck, "missing resolved release symbol check");
+  const format = "DEBUG_INFORMATION_FORMAT = dwarf-with-dsym";
+  const layout = "DWARF_DSYM_FILE_SHOULD_ACCOMPANY_PRODUCT = NO";
+  for (const targets of [1, 2, 9]) {
+    const lines = Array.from({ length: targets }, () => [format, layout]).flat();
+    for (const invalid of [null, 0, lines.length - 1]) {
+      const entries = [...lines];
+      if (invalid !== null) entries[invalid] = entries[invalid].replace(/= .+$/, "= invalid");
+      const input = entries.join("\n") + "\n" + "UNRELATED_SETTING = value\n".repeat(8192);
+      const result = spawnSync("awk", [symbolCheck[1]], { input, encoding: "utf8" });
+      assert.equal(result.status, invalid === null ? 0 : 1, result.stderr);
+    }
+  }
+});
+
 // 12e. Zero hardcoded static feed/writer/author directories (Rule 72 — AGENTS.md D9)
 runCase("gate-c:no-static-feed-or-writer-directory", "Hardcoded feed-directory-v1.json, DiscoverWritersCatalog, curatedSeeds, & items in feed-directory-config.json fail non-zero; pure structural route_builders config passes", () => {
   withFixture((root) => {
