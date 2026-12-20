@@ -2571,3 +2571,68 @@ test("enqueueAuthorEnrichJob: retry after partial downstream does not duplicate 
   assert.equal(queue.sent.length, 1, "exactly one downstream message may be sent");
   assert.ok(queue.sent[0].idempotencyKey.startsWith("author-enrich:example.com:"));
 });
+
+test("exactly one delivery owns a cold start across retries, crashes and completed runs", async () => {
+  for (const size of [1, 2, 7, 32]) {
+    for (const initial of ["missing", "queued", "failed", "stale", "running", "completed"]) {
+      const runId = "race-" + initial + "-" + size;
+      const bucket = createMemoryR2();
+      const key = "authors/cold-start/v1/runs/" + runId + ".status.json";
+      const requestedAt = new Date().toISOString();
+      if (initial !== "missing") {
+        await bucket.put(key, JSON.stringify({
+          run_id: runId, state: initial === "stale" ? "running" : initial, requested_at: requestedAt,
+          started_at: initial === "stale" ? "2000-01-01T00:00:00Z" : requestedAt,
+        }));
+      }
+      const outcomes = await Promise.all(Array.from({ length: size }, () => claimColdStartRun(bucket, runId, requestedAt)));
+      const winners = ["completed", "running"].includes(initial) ? 0 : 1;
+      assert.equal(outcomes.filter(outcome => outcome === "claimed").length, winners);
+      const others = initial === "completed" ? "already_completed" : "owned_by_other";
+      assert.equal(outcomes.filter(outcome => outcome === others).length, size - winners);
+      assert.equal(await claimColdStartRun(bucket, runId, requestedAt), others);
+      assert.equal((await (await bucket.get(key)).json()).state, initial === "completed" ? "completed" : "running");
+    }
+  }
+});
+
+test("candidate order and duplicate receipts preserve the selected writers and independent publications", () => {
+  const names = ["Ada Grove", "Sofia Lee", "Kim Bell", "Iris Green", "Max Oliver", "Tom Wood"];
+  const candidates = names.map((name, rank) => {
+    const domain = "reporting-" + rank + ".example";
+    const feed = "https://" + domain + "/feed";
+    return {
+      seed_key: "writer-" + rank, author_name: name, primary_domain: domain, original_rank: rank + 1,
+      primary_category: "traditional_media", discovery_channel: "test", feed_url: feed,
+      input_priority: rank + 1, evidence: [{ kind: "author_feed", url: feed }],
+    };
+  });
+  for (const cap of [1, 2, 4, candidates.length]) {
+    for (let offset = 0; offset < candidates.length; offset++) {
+      const order = [...candidates.slice(offset), ...candidates.slice(0, offset)];
+      const selected = selectColdStartCandidates([...order, ...order.toReversed()], {
+        traditional_media: cap, independent_blog: 0, substack: 0, medium: 0, x_articles: 0,
+      }, cap).selected;
+      assert.deepEqual(selected.map(row => row.author_name), names.slice(0, cap));
+      assert.deepEqual(selected.map(row => row.feed_url), candidates.slice(0, cap).map(row => row.feed_url));
+    }
+  }
+});
+
+test("shared owner consolidation keeps all distinct publication feeds under input permutations", async () => {
+  for (const size of [2, 3, 5]) {
+    const group = Array.from({ length: size }, (_, i) =>
+      ({ name: "Publication " + i, baseUrl: "https://column" + i + ".substack.com", ownerId: 42 }));
+    for (const ordered of [group, group.toReversed()]) {
+      const { fetch } = sharedPublicationMockFetch(ordered);
+      const result = await fetchSubstackLeaderboardCandidates({
+        maxCategories: 1, maxPagesPerCategory: 1, minIntervalMs: 0, fetchImpl: fetch,
+        nowIso: "2026-12-10T00:00:00.000Z",
+      });
+      assert.equal(result.candidates.length, 1);
+      assert.equal(result.candidates[0].author_name, "Shared Writer");
+      const feeds = result.candidates[0].evidence.filter(row => row.kind === "author_feed");
+      assert.deepEqual(feeds.map(row => row.url).sort(), group.map(item => item.baseUrl + "/feed").sort());
+    }
+  }
+});

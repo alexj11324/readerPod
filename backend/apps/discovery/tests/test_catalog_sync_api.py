@@ -1935,6 +1935,40 @@ def test_manual_metadata_sync_requires_exact_current_feed_and_never_creates_a_so
     assert CatalogItem.objects.count() == 1
 
 
+@pytest.mark.parametrize("size", [1, 4, 10])
+def test_manual_receipts_account_for_each_allowed_and_excluded_row(catalog_sync_client, size):
+    from apps.discovery.models import DiscoverySource
+
+    host = "news.example.org"
+    source = DiscoverySource.objects.create(
+        name="Receipt fixture", site_domain=host, feed_url=f"https://{host}/rss",
+        display_scope=DiscoverySource.DisplayScope.METADATA_ONLY,
+    )
+    for allowed in sorted({0, 1, size // 2, size}):
+        data = _unassessed_catalog_payload(f"https://{host}/reports/{allowed}")
+        data.update(sync_key=f"free-refresh:manual:fixture:receipt:{size}:{allowed}", sources=[])
+        data["items"] = [
+            dict(
+                data["items"][0], canonical_url=f"https://{host}/reports/{allowed}/{i}",
+                manual_feed_url=source.feed_url if i < allowed else "https://other.example.org/rss",
+                external_guid=None,
+            )
+            for i in range(size)
+        ]
+        for _ in range(2):
+            response = catalog_sync_client.post(_BATCH, headers=_AUTH, json=data)
+            assert response.status_code == 200
+            receipt = response.json()
+            assert receipt["ok"] is True
+            assert receipt["run_date"] == data["run_date"]
+            assert receipt["sync_key"] == data["sync_key"]
+            assert receipt["items_upserted"] == allowed
+            assert receipt["blocked_items"] == size - allowed
+            assert receipt["skipped_items"] == 0
+            assert CatalogItem.objects.filter(canonical_url__startswith=f"https://{host}/reports/{allowed}/").count() == allowed
+            data["items"].reverse()
+
+
 def test_manual_index_chunks_use_exact_active_catalog_source_without_ten_row_ceiling(catalog_sync_client):
     from apps.discovery.models import DiscoverySource
 

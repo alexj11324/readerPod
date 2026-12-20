@@ -34,8 +34,10 @@ import {
 
 function createInMemoryR2Bucket() {
   const store = new Map();
+  const deletedKeys = [];
   return {
     store,
+    deletedKeys,
     async get(key) {
       const entry = store.get(key);
       if (!entry) return null;
@@ -73,6 +75,7 @@ function createInMemoryR2Bucket() {
     },
     async delete(keys) {
       for (const k of Array.isArray(keys) ? keys : [keys]) {
+        deletedKeys.push(k);
         store.delete(k);
       }
     },
@@ -188,6 +191,309 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
       ),
       true
     );
+  });
+
+  it("isTranslationQualityValid rejects mid-word CJK truncation, dangling openers, and unbalanced CJK brackets/parens with zero false positives", () => {
+    const longPoliticoSrc =
+      "Over the course of the primary campaign, he argued repeatedly that the party's televised debate thresholds and early-state calendar were fundamentally unfair to independent-minded candidates like him. Politico reported last month that several prominent donors privately echoed that exact concern during an off-the-record summit in Washington, warning that the nomination rules risked alienating younger voters.";
+
+    // Exact production truncation report (`...对像他这样的参选人有失公允。《政`) has high Han count & ratio >= 0.12 yet MUST fail
+    const truncatedPolitico =
+      "在整个初选竞选期间，他反复主张政党设定的电视辩论门槛和早期州日程安排对像他这样的参选人有失公允。《政";
+    assert.equal(isTranslationQualityValid(longPoliticoSrc, truncatedPolitico, "zh-Hans"), false);
+
+    // Full balanced translation with 《政客》 MUST pass
+    const fullPolitico =
+      "在整个初选竞选期间，他反复主张政党设定的电视辩论门槛和早期州日程安排对像他这样的参选人有失公允。《政客》上个月报道称，多位知名捐助者在华盛顿的一次闭门峰会上私下表达了同样的担忧，警告提名规则可能会疏远年轻选民。";
+    assert.equal(isTranslationQualityValid(longPoliticoSrc, fullPolitico, "zh-Hans"), true);
+
+    const normalSrc = "The editorial board released its quarterly policy review on Tuesday morning.";
+    // Dangling openers at end of translation when source ends normally
+    for (const opener of ["《", "【", "「", "『", "（", "“", "["]) {
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会在周二上午发布了季度政策评估。${opener}`, "zh-Hans"),
+        false,
+        `Dangling trailing opener ${opener} must be rejected`
+      );
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会在周二上午发布了季度政策评估。${opener}   `, "zh-Hans"),
+        false,
+        `Dangling trailing opener ${opener} followed by spaces must be rejected`
+      );
+    }
+
+    // Matching trailing opener present in source is allowed
+    assert.equal(isTranslationQualityValid("Section header [", "章节标题 [", "zh-Hans"), true);
+
+    // Unbalanced strict CJK bracket pairs (`《》`, `【】`, `「」`, `『』`): missing closer, missing opener, reversed
+    for (const [open, close] of [
+      ["《", "》"],
+      ["【", "】"],
+      ["「", "」"],
+      ["『", "』"],
+    ]) {
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会发布了季度评估。${open}政客`, "zh-Hans"),
+        false,
+        `Unclosed ${open}${close} must be rejected`
+      );
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会发布了季度评估。政客${close}`, "zh-Hans"),
+        false,
+        `Stray closing ${close} must be rejected`
+      );
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会发布了${close}政客${open}评估。`, "zh-Hans"),
+        false,
+        `Reversed ${close}...${open} must be rejected`
+      );
+      assert.equal(
+        isTranslationQualityValid(normalSrc, `编辑委员会发布了${open}政客${close}与${open}纽约`, "zh-Hans"),
+        false,
+        `Second unclosed ${open} after balanced pair must be rejected`
+      );
+    }
+
+    // Unclosed full-width parenthesis `（` without `）` (both standalone and after numbered `1）`)
+    assert.equal(
+      isTranslationQualityValid(normalSrc, "编辑委员会在周二上午发布了季度政策评估（详见附录", "zh-Hans"),
+      false
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "1) First policy item (see appendix for full methodology).",
+        "1）第一项政策评估（详见附录中的完整方法",
+        "zh-Hans"
+      ),
+      false
+    );
+
+    // Source already unbalanced for the same bracket or unclosed paren MUST pass (including NO_TRANSLATION_NEEDED)
+    assert.equal(isTranslationQualityValid("原文片段《未闭合书名", "原文片段《未闭合书名", "zh-Hans"), true);
+    assert.equal(
+      isTranslationQualityValid("Draft excerpt (still open in source", "草稿摘录（原文中尚未闭合", "zh-Hans"),
+      true
+    );
+
+    // Zero false positives: balanced brackets, nested quotes, inline/fenced code, URLs, intervals, numbered lists, multi-paragraph quotes
+    assert.equal(
+      isTranslationQualityValid(
+        "Politico noted in its special report, \"He said, 'We cannot ignore the evidence.'\"",
+        "《政客》在特别报道中指出：“他说：‘我们不能忽视证据。’”",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "The critic reviewed Commentary on Dream of the Red Chamber and wrote 'He said \"yes\"'.",
+        "评论家评述了《《红楼梦》评注》，并写道「他说『没问题』」。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "Index into `arr[0]` and guard against `arr[` or `《raw` inside inline code spans.",
+        "通过 `arr[0]` 索引元素，并在行内代码中防范 `arr[` 或 `《raw`。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "See the code example:\n```ts\nconst broken = \"《unclosed\";\nconst x = arr[\n```\nThen continue reading.",
+        "查看示例代码：\n```ts\nconst broken = \"《unclosed\";\nconst x = arr[\n```\n随后继续阅读。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "See [Politico](https://politico.com/story_(1)) and details (https://example.com/docs) for reference.",
+        "参见 [《政客》](https://politico.com/story_(1)) 与详情（https://example.com/docs）作为参考。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "Probability mass lies on half-open intervals [0, 1) and (0, 1] across real domains.",
+        "概率质量分布在实数域上的半开区间 [0, 1) 与 (0, 1] 内。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "1) Verify cache isolation. 2) Keep retries bounded.",
+        "1) 验证缓存隔离。2) 保持重试次数受控。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "1) Verify cache isolation. 2) Keep retries bounded (with full logs).",
+        "1）验证缓存隔离。2）保持重试次数受控（附完整日志）。",
+        "zh-Hans"
+      ),
+      true
+    );
+    // Multi-paragraph quoted speech: opening `“` without closing `”` matching source
+    assert.equal(
+      isTranslationQualityValid(
+        "“We knew from the very first week that this investigation would take years to finish.",
+        "“从第一周起我们就知道，这项调查需要数年时间才能完成。",
+        "zh-Hans"
+      ),
+      true
+    );
+    assert.equal(
+      isTranslationQualityValid(
+        "“We knew from the very first week that this investigation would take years to finish.",
+        "「最初の週から、この調査を終えるには何年もかかると分かっていた。",
+        "ja"
+      ),
+      true
+    );
+    // German closing quote `„...“` ends in U+201C (`“`) and must NOT false-positive
+    assert.equal(
+      isTranslationQualityValid(
+        'He said, "We are ready."',
+        "Er sagte: „Wir sind bereit.“",
+        "de"
+      ),
+      true
+    );
+  });
+
+  it("evicts poisoned truncated R2 cache entries (`...《政`) and routes live truncated outputs to strict single-block retry on both JSON and SSE endpoints", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const targetLang = "zh-Hans";
+    const articleTitle = "Primary Rules Under Scrutiny";
+    const srcText =
+      "Over the course of the primary campaign, he argued repeatedly that the party's televised debate thresholds and early-state calendar were fundamentally unfair to independent-minded candidates like him. Politico reported last month that several prominent donors privately echoed that concern during a summit in Washington.";
+    const poisonedTruncated =
+      "在整个初选竞选期间，他反复主张政党设定的电视辩论门槛和早期州日程安排对像他这样的参选人有失公允。《政";
+    const fullTranslation =
+      "在整个初选竞选期间，他反复主张政党设定的电视辩论门槛和早期州日程安排对像他这样的参选人有失公允。《政客》上个月报道称，多位知名捐助者在华盛顿的一次峰会上私下表达了这一担忧。";
+
+    const keys = await computeTranslationCacheKeys({
+      targetLang,
+      text: srcText,
+      contentFormat: "plain",
+      articleTitle,
+    });
+
+    // 1. JSON endpoint: pre-seed poisoned v2 & v1 entries, plus return truncated text on first batch attempt
+    await bucket.put(keys.v2Key, JSON.stringify({ translated_text: poisonedTruncated, target_lang: targetLang }));
+    await bucket.put(keys.v1Key, JSON.stringify({ translated_text: poisonedTruncated, target_lang: targetLang }));
+
+    let jsonFetchCalls = 0;
+    globalThis.fetch = async () => {
+      jsonFetchCalls += 1;
+      if (jsonFetchCalls === 1) {
+        return makeOpenAICompatibleJsonResponse({
+          elements: [{ locator_id: "p_politico", translated_text: poisonedTruncated }],
+        });
+      }
+      return makeOpenAICompatibleJsonResponse({
+        elements: [{ locator_id: "p_politico", translated_text: fullTranslation }],
+      });
+    };
+
+    try {
+      const makeJsonReq = () =>
+        new Request("https://api.readerpod.app/v1/translations/blocks", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_lang: targetLang,
+            article_title: articleTitle,
+            blocks: [{ locator_id: "p_politico", text: srcText }],
+          }),
+        });
+
+      const resp = await handleLiveBlockTranslation(makeJsonReq(), {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(resp.status, 200);
+      assert.equal(resp.headers.get("X-ReaderPod-Cache"), "MISS");
+      const data = await resp.json();
+      assert.ok(bucket.deletedKeys.includes(keys.v2Key), "Poisoned v2 R2 cache entry must be evicted");
+      assert.ok(bucket.deletedKeys.includes(keys.v1Key), "Poisoned v1 R2 cache entry must be evicted");
+      assert.equal(data.cache_hits, 0);
+      assert.equal(data.cache_misses, 1);
+      assert.equal(data.retried_count, 1, "Truncated live batch output must route to strict single-block retry");
+      assert.equal(jsonFetchCalls, 2);
+      assert.equal(data.blocks.length, 1);
+      assert.equal(data.blocks[0].translated_text, fullTranslation);
+
+      // Healed full translation is persisted cleanly to R2 and served as HIT on repeat
+      const storedAfterJson = await (await bucket.get(keys.v2Key)).json();
+      assert.equal(storedAfterJson.translated_text, fullTranslation);
+      const hitResp = await handleLiveBlockTranslation(makeJsonReq(), {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(hitResp.headers.get("X-ReaderPod-Cache"), "HIT");
+      assert.equal(jsonFetchCalls, 2);
+
+      // 2. SSE stream endpoint: re-poison v2, emit truncated chunk in stream, verify eviction + single-block retry
+      const streamBucket = createInMemoryR2Bucket();
+      await streamBucket.put(
+        keys.v2Key,
+        JSON.stringify({ translated_text: poisonedTruncated, target_lang: targetLang })
+      );
+
+      let streamCalls = 0;
+      let retryCalls = 0;
+      globalThis.fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.stream === true) {
+          streamCalls += 1;
+          const payload = JSON.stringify({
+            elements: [{ locator_id: "p_politico", translated_text: poisonedTruncated }],
+          });
+          return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 4));
+        }
+        retryCalls += 1;
+        return makeOpenAICompatibleJsonResponse({
+          elements: [{ locator_id: "p_politico", translated_text: fullTranslation }],
+        });
+      };
+
+      const streamReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: targetLang,
+          article_title: articleTitle,
+          blocks: [{ locator_id: "p_politico", text: srcText }],
+        }),
+      });
+      const streamResp = await handleLiveBlockTranslationStream(streamReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: streamBucket,
+      });
+      assert.equal(streamResp.status, 200);
+      assert.equal(streamResp.headers.get("X-ReaderPod-Cache"), "MISS");
+      const events = await parseSseEvents(streamResp);
+      const blockEvents = events.filter((e) => e.type === "block");
+      assert.ok(streamBucket.deletedKeys.includes(keys.v2Key), "Stream lookup must evict poisoned v2 cache entry");
+      assert.equal(streamCalls, 1);
+      assert.equal(retryCalls, 1, "Stream truncated block must trigger strict single-block retry");
+      assert.equal(blockEvents.length, 1, "Truncated chunk must never be emitted to SSE client");
+      assert.equal(blockEvents[0].translated_text, fullTranslation);
+      assert.equal(blockEvents[0].cached, false);
+      const storedAfterStream = await (await streamBucket.get(keys.v2Key)).json();
+      assert.equal(storedAfterStream.translated_text, fullTranslation);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it("handleLiveBlockTranslation translates blocks with structured output and retries failed blocks individually", async () => {
