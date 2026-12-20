@@ -15,6 +15,7 @@ struct FeedDirectoryRow: View {
     let onTapRow: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     init(
         item: FeedDirectoryItemDTO,
@@ -58,49 +59,79 @@ struct FeedDirectoryRow: View {
         item.cleanDisplayDomain(rsshubEnabled: rsshubEnabled)
     }
 
-    var body: some View {
-        HStack(spacing: DesignTokens.Spacing.sm) {
-            if let onTapRow {
-                Button(action: onTapRow) {
-                    rowLabelContent
-                }
-                .buttonStyle(.plain)
-            } else {
-                rowLabelContent
-            }
+    private var rowAccessibilityLabel: String {
+        var parts = [item.title, cleanSubtitleDomain]
+        if let provenance = item.provenanceMetadataLine {
+            parts.append(provenance)
+        }
+        return parts.joined(separator: ", ")
+    }
 
-            Button(action: onToggleFollow) {
-                Group {
-                    if isResolving {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Text(isFollowing ? "Following" : "Follow")
-                            .font(DesignTokens.Typography.footnote.weight(.semibold))
-                            .fixedSize()
-                    }
+    var body: some View {
+        Group {
+            if dynamicTypeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+                    rowTapSurface
+                    followToggleButton
                 }
-                .foregroundStyle(
-                    isFollowing
-                        ? DesignTokens.Colors.textPrimary
-                        : DesignTokens.Colors.readableLink(for: colorScheme)
-                )
-                .padding(.horizontal, DesignTokens.Spacing.md)
-                .frame(minWidth: 74, minHeight: 32)
-                .background(
-                    isFollowing
-                        ? Color(.tertiarySystemFill)
-                        : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
-                    in: Capsule()
-                )
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
+            } else {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    rowTapSurface
+                    followToggleButton
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(isResolving)
-            .accessibilityLabel(isFollowing ? "Unfollow \(item.title)" : "Follow \(item.title)")
-            .accessibilityIdentifier("feedDirectory.followButton.\(item.id)")
         }
         .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+
+    @ViewBuilder
+    private var rowTapSurface: some View {
+        if let onTapRow {
+            Button(action: onTapRow) {
+                rowLabelContent
+            }
+            .buttonStyle(.plain)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(rowAccessibilityLabel)
+            .accessibilityAddTraits(.isButton)
+        } else {
+            rowLabelContent
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(rowAccessibilityLabel)
+        }
+    }
+
+    private var followToggleButton: some View {
+        Button(action: onToggleFollow) {
+            Group {
+                if isResolving {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(isFollowing ? "Following" : "Follow")
+                        .font(DesignTokens.Typography.footnote.weight(.semibold))
+                        .fixedSize()
+                }
+            }
+            .foregroundStyle(
+                isFollowing
+                    ? DesignTokens.Colors.textPrimary
+                    : DesignTokens.Colors.readableLink(for: colorScheme)
+            )
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .frame(minWidth: 74, minHeight: 32)
+            .background(
+                isFollowing
+                    ? Color(.tertiarySystemFill)
+                    : DesignTokens.Colors.accent.opacity(colorScheme == .dark ? 0.24 : 0.12),
+                in: Capsule()
+            )
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(isResolving)
+        .accessibilityLabel(isFollowing ? "Unfollow \(item.title)" : "Follow \(item.title)")
+        .accessibilityIdentifier("feedDirectory.followButton.\(item.id)")
     }
 
     private var rowLabelContent: some View {

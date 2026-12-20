@@ -473,7 +473,9 @@ public struct AddSourcesView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                // Plain VStack here avoids nesting FeedDirectoryListSection's LazyVStack inside another LazyVStack
+                // (nested same-axis LazyVStacks break iOS 26 Dynamic Type height recomputation and scroll layout).
+                VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
                     if trimmedQuery.isEmpty {
                         if feedDirectory.isShowingOfflineCache && feedDirectory.hasAnyLoadedContent {
                             FeedDirectoryOfflineCacheNotice(accessibilityPrefix: "addSources") {
