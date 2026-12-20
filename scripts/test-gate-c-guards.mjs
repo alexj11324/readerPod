@@ -991,6 +991,51 @@ runCase("gate-c:share-metadata", "Safari exports one link and title without insp
   }
 });
 
+runCase("gate-c:share-configuration", "Share and app resolve the same link scheme and container in each XcodeGen configuration", () => {
+  const ios = path.join(REPO_ROOT, "ios");
+  const project = spawnSync("ruby", [
+    "-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true))", "project.yml",
+  ], { cwd: ios, encoding: "utf8" });
+  assert.equal(project.status, 0, project.error?.message ?? project.stderr);
+  const { configs, settings, targets } = JSON.parse(project.stdout);
+  const names = ["ReaderPodApp", "ShareExtension"];
+  const plist = spawnSync("python3", ["-c",
+    "import json, pathlib, plistlib, sys; print(json.dumps([plistlib.loads(pathlib.Path(p).read_bytes()) for p in sys.argv[1:]]))",
+    ...names.map(name => targets[name].info.path)], { cwd: ios, encoding: "utf8" });
+  assert.equal(plist.status, 0, plist.error?.message ?? plist.stderr);
+  const checkedIn = JSON.parse(plist.stdout);
+  const scheme = "READERPOD_APP_SCHEME";
+  const group = "READERPOD_APP_GROUP";
+  for (const [index, name] of names.entries()) {
+    for (const doc of [checkedIn[index], targets[name].info.properties]) {
+      for (const key of [scheme, group]) {
+        assert.equal(doc[key], "$(" + key + ")", name + " must inherit " + key);
+      }
+      if (name === "ReaderPodApp") {
+        const schemes = doc.CFBundleURLTypes.flatMap(entry => entry.CFBundleURLSchemes);
+        assert.ok(schemes.includes(doc[scheme]), "the app must register its configured scheme");
+      }
+    }
+  }
+  const routes = new Map();
+  for (const config of Object.keys(configs)) {
+    const [app, share] = names.map(name => {
+      const target = targets[name].settings;
+      return { ...settings.base, ...settings.configs?.[config], ...target.base, ...target.configs?.[config] };
+    });
+    assert.match(app[scheme], /^[a-z][a-z0-9+.-]*$/, config);
+    assert.match(app[group], /^group\..+/);
+    for (const key of [scheme, group]) {
+      assert.equal(share[key], app[key], config + " must agree on " + key);
+    }
+    routes.set(config, app);
+  }
+  assert.ok(routes.has("Development") && routes.has("Release"));
+  for (const key of [scheme, group]) {
+    assert.notEqual(routes.get("Development")[key], routes.get("Release")[key], key + " must isolate ReaderPod Dev");
+  }
+});
+
 runCase("gate-c:handoff-and-playback", "Share handoff waits for writes and playback respects mute and dismissal", () => {
   const read = file => fs.readFileSync(path.join(REPO_ROOT, "ios/Apps", file), "utf8");
   const share = read("ShareExtension/ShareViewController.swift");

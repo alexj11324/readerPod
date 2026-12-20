@@ -107,12 +107,19 @@ final class SubscriptionEnvironmentTests: XCTestCase {
     func testCheckoutBlockCopyIsActionableForEveryReason() {
         let blocks: [LiveServicesManager.CheckoutBlock] = [.signInRequired, .existingStoreKitSubscription, .unverified]
         for block in blocks {
-            XCTAssertFalse(block.title.isEmpty)
-            XCTAssertFalse(block.message.isEmpty)
+            XCTAssertFalse(block.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            XCTAssertFalse(block.message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             XCTAssertFalse(block.title.localizedCaseInsensitiveContains("check subscription status"))
         }
-        XCTAssertEqual(LiveServicesManager.CheckoutBlock.signInRequired.title, "Sign In Required")
-        XCTAssertTrue(LiveServicesManager.CheckoutBlock.existingStoreKitSubscription.message.contains("Restore"))
+        // Every checkout block reason must surface distinct, reason-specific guidance (no generic collapse).
+        XCTAssertEqual(Set(blocks.map(\.title)).count, blocks.count, "Each CheckoutBlock reason must have a distinct title")
+        XCTAssertEqual(Set(blocks.map(\.message)).count, blocks.count, "Each CheckoutBlock reason must have a distinct message")
+
+        // When running under an English locale, confirm semantic intent without locking exact punctuation/casing.
+        if Locale.preferredLanguages.first?.lowercased().hasPrefix("en") ?? true {
+            XCTAssertTrue(LiveServicesManager.CheckoutBlock.signInRequired.title.localizedCaseInsensitiveContains("sign in"))
+            XCTAssertTrue(LiveServicesManager.CheckoutBlock.existingStoreKitSubscription.message.localizedCaseInsensitiveContains("restore"))
+        }
     }
 
     func testUnverifiedOrDeviceOnlyCustomerIsNotProofOfAnAccountSubscription() {

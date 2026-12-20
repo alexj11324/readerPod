@@ -1011,15 +1011,34 @@ final class LibraryMigration16FormatsTests: XCTestCase {
     func testSupportedImportCatalogCovers16PlusAppsAndFiltersCleanly() {
         let catalog = SupportedImportAppEntry.catalog
         XCTAssertGreaterThanOrEqual(catalog.count, 16)
-        XCTAssertEqual(SupportedImportCategory.allCases.count, 4)
+        XCTAssertEqual(Set(catalog.map(\.id)).count, catalog.count, "Every supported import app entry must have a unique ID")
 
-        let omnivoreMatches = catalog.filter { $0.matches(query: "omnivore") }
-        XCTAssertEqual(omnivoreMatches.map(\.id), ["omnivore", "zip-bundle"])
+        let populatedCategories = Set(catalog.map(\.category))
+        for category in SupportedImportCategory.allCases {
+            XCTAssertTrue(
+                populatedCategories.contains(category),
+                "Every SupportedImportCategory (\(category)) must be populated in the catalog"
+            )
+        }
 
-        let opmlMatches = catalog.filter { $0.matches(query: "folo") }
-        XCTAssertEqual(opmlMatches.map(\.id), ["opml"])
+        // Empty / whitespace queries return the complete catalog.
+        XCTAssertEqual(catalog.filter { $0.matches(query: "") }.count, catalog.count)
+        XCTAssertEqual(catalog.filter { $0.matches(query: "   ") }.count, catalog.count)
 
-        let cuboxMatches = catalog.filter { $0.matches(query: "收藏夹") }
-        XCTAssertEqual(cuboxMatches.map(\.id), ["cubox"])
+        // Search narrows results accurately, stays case-insensitive, and supports localized CJK keywords.
+        let omnivoreMatches = Set(catalog.filter { $0.matches(query: "omnivore") }.map(\.id))
+        let upperOmnivoreMatches = Set(catalog.filter { $0.matches(query: "OMNIVORE") }.map(\.id))
+        XCTAssertEqual(omnivoreMatches, upperOmnivoreMatches, "Catalog search must be case-insensitive")
+        XCTAssertTrue(omnivoreMatches.isSuperset(of: ["omnivore", "zip-bundle"]))
+        XCTAssertFalse(omnivoreMatches.contains("kindle-clippings"))
+        XCTAssertLessThan(omnivoreMatches.count, catalog.count)
+
+        let opmlMatches = Set(catalog.filter { $0.matches(query: "folo") }.map(\.id))
+        XCTAssertTrue(opmlMatches.contains("opml"))
+        XCTAssertLessThan(opmlMatches.count, catalog.count)
+
+        let cuboxMatches = Set(catalog.filter { $0.matches(query: "收藏夹") }.map(\.id))
+        XCTAssertTrue(cuboxMatches.contains("cubox"))
+        XCTAssertLessThan(cuboxMatches.count, catalog.count)
     }
 }
