@@ -441,13 +441,47 @@ describe("Worker Anti-Hardcoding & SSOT Architecture Guards (AGENTS.md D9)", () 
       "rss-ingestion.ts must import sha256Hex from ../workers/rsshub-route instead of duplicating it"
     );
 
-    // 4. feed-directory.ts must never fabricate https://${...}.com/ domains for unknown RSSHub namespaces
+    // 4. feed-directory.ts & directory-sync.ts must serve strictly live dynamic snapshots (ZERO static feed-directory-v1.json serving, ZERO fabricated domains, ZERO dead /api/routes, ZERO artificial rank penalties)
     const feedDirSrc = readText("infra/workers/feed-directory.ts");
+    const dirSyncSrc = readText("infra/workers/directory-sync.ts");
     assert.equal(
       /`https:\/\/\$\{[^}]+\}\.com\/`/.test(feedDirSrc),
       false,
       "feed-directory.ts must fail closed with empty site_url rather than fabricating https://${ns}.com/"
     );
+    assert.equal(
+      feedDirSrc.includes("feed-directory-v1.json"),
+      false,
+      "feed-directory.ts must NOT import or serve static shared/feed-directory-v1.json"
+    );
+    assert.equal(
+      dirSyncSrc.includes("feed-directory-v1.json"),
+      false,
+      "directory-sync.ts must NOT import or serve static shared/feed-directory-v1.json"
+    );
+    assert.equal(
+      dirSyncSrc.includes('"/api/routes"'),
+      false,
+      "directory-sync.ts must use real RSSHub endpoints (/api/category/popular, /api/namespace), never dead /api/routes"
+    );
+    assert.equal(
+      /6\s*\+\s*chartRank|20\s*\+\s*items\.length/.test(feedDirSrc) || /6\s*\+\s*chartRank|20\s*\+\s*items\.length/.test(dirSyncSrc),
+      false,
+      "Dynamic directory scoring must not apply artificial 6 + chartRank or 20 + i penalties"
+    );
+
+    // 4b. shared/feed-directory-config.json must remain strictly pure-structural (ZERO items, ZERO item_ids, ZERO sparkles, compliant licenses only)
+    const dirConfigRaw = readText("shared/feed-directory-config.json");
+    assert.equal(dirConfigRaw.includes("sparkles"), false, "shared/feed-directory-config.json must not contain sparkles");
+    assert.equal(dirConfigRaw.includes('"item_ids"'), false, "shared/feed-directory-config.json must contain ZERO hardcoded item_ids");
+    const dirConfig = JSON.parse(dirConfigRaw);
+    assert.equal("items" in dirConfig, false, "shared/feed-directory-config.json must contain ZERO hardcoded publication items");
+    assert.equal(dirConfig.route_builders.length, 8);
+    assert.equal(dirConfig.starter_pack_recipes.length, 6);
+    const allowedLicenses = new Set(["official_api", "MIT", "CC0-1.0"]);
+    for (const src of dirConfig.authoritative_sources_manifest) {
+      assert.ok(allowedLicenses.has(src.license), `Non-compliant license '${src.license}' on ${src.id}`);
+    }
 
     // 5. iOS anti-hardcoding & dead interactive glass cleanup guards
     const fixedImgSrc = readText("ios/Apps/ReaderPodApp/DesignSystem/FixedAspectImage.swift");
