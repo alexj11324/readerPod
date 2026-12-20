@@ -107,6 +107,10 @@ final class AppLocalizationTests: XCTestCase {
         let shareURL = pluginsURL.appendingPathComponent("ShareExtension.appex")
         let shareBundle = try XCTUnwrap(Bundle(url: shareURL), "ShareExtension.appex not embedded in ReaderPod.app")
 
+        let enLproj = try lprojBundle(for: "en", in: shareBundle)
+        let enDisplayName = enLproj.localizedString(forKey: "CFBundleDisplayName", value: "", table: "InfoPlist")
+        XCTAssertFalse(enDisplayName.isEmpty, "ShareExtension missing CFBundleDisplayName in en")
+
         for locale in Self.requiredLocales {
             let lproj = try lprojBundle(for: locale, in: shareBundle)
             let displayName = lproj.localizedString(forKey: "CFBundleDisplayName", value: "", table: "InfoPlist")
@@ -114,8 +118,8 @@ final class AppLocalizationTests: XCTestCase {
             if locale != "en" {
                 XCTAssertNotEqual(
                     displayName,
-                    "Save to ReaderPod",
-                    "ShareExtension CFBundleDisplayName should be localized in \(locale)"
+                    enDisplayName,
+                    "ShareExtension CFBundleDisplayName should be localized in \(locale) (matched English '\(enDisplayName)')"
                 )
             }
         }

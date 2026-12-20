@@ -163,9 +163,10 @@ final class StarterPackTests: XCTestCase {
         XCTAssertEqual(onlineService.generatedAt, "2026-12-20T00:00:00Z")
         XCTAssertTrue(liveItem.provenanceMetadataLine?.contains("HN Top") == true)
 
-        // Wait briefly for detached atomic write to finish before cold-reopening offline
-        for _ in 0..<40 where !FileManager.default.fileExists(atPath: cacheURL.path) {
-            try? await Task.sleep(for: .milliseconds(25))
+        // Wait for detached atomic write using a wall-clock deadline instead of fixed iteration count
+        let writeDeadline = ContinuousClock.now + .seconds(5)
+        while !FileManager.default.fileExists(atPath: cacheURL.path) && ContinuousClock.now < writeDeadline {
+            try? await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: cacheURL.path), "Last-refresh JSON cache must persist in Application Support path")
 
@@ -352,26 +353,102 @@ final class StarterPackTests: XCTestCase {
             isAlreadyFollowed: { _ in false }
         )
 
-        let concurrencyTracker = OSAllocatedUnfairLock<(active: Int, peak: Int, completed: [String])>(
-            initialState: (active: 0, peak: 0, completed: [])
-        )
-
-        let result = await coordinator.followSelected(maxConcurrency: 3) { item in
-            concurrencyTracker.withLock { state in
-                state.active += 1
-                state.peak = max(state.peak, state.active)
-            }
-            try? await Task.sleep(for: .milliseconds(25))
-            concurrencyTracker.withLock { state in
-                state.active -= 1
-                state.completed.append(item.id)
-            }
-            return .success(())
+        struct GateState: Sendable {
+            var active: Int = 0
+            var peak: Int = 0
+            var completed: [String] = []
+            var gateReleased: Bool = false
+            var waiters: [CheckedContinuation<Void, Never>] = []
+            var waveReachedContinuation: CheckedContinuation<Bool, Never>?
         }
 
-        let metrics = concurrencyTracker.withLock { $0 }
-        XCTAssertLessThanOrEqual(metrics.peak, 3, "Batch subscribe concurrency must stay bounded to <= 3")
-        XCTAssertGreaterThanOrEqual(metrics.peak, 2, "Batch subscribe should execute concurrently up to bound")
+        let targetConcurrency = 3
+        let gate = OSAllocatedUnfairLock(initialState: GateState())
+
+        func releaseAllWaiters() {
+            let pending: [CheckedContinuation<Void, Never>] = gate.withLock { s in
+                s.gateReleased = true
+                let list = s.waiters
+                s.waiters.removeAll()
+                return list
+            }
+            for continuation in pending {
+                continuation.resume()
+            }
+        }
+
+        let batchTask = Task {
+            await coordinator.followSelected(maxConcurrency: targetConcurrency) { item in
+                let waveObserver: CheckedContinuation<Bool, Never>? = gate.withLock { s in
+                    s.active += 1
+                    s.peak = max(s.peak, s.active)
+                    if s.peak >= targetConcurrency, let observer = s.waveReachedContinuation {
+                        s.waveReachedContinuation = nil
+                        return observer
+                    }
+                    return nil
+                }
+                waveObserver?.resume(returning: true)
+
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    let shouldResume = gate.withLock { s -> Bool in
+                        if s.gateReleased { return true }
+                        s.waiters.append(continuation)
+                        return false
+                    }
+                    if shouldResume {
+                        continuation.resume()
+                    }
+                }
+
+                gate.withLock { s in
+                    s.active -= 1
+                    s.completed.append(item.id)
+                }
+                return .success(())
+            }
+        }
+        defer { releaseAllWaiters() }
+
+        // Deterministically wait until all 3 concurrent slots are occupied (with safety timeout against serial regressions)
+        let reachedFullConcurrency = await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                await withCheckedContinuation { continuation in
+                    let alreadyReached = gate.withLock { s -> Bool in
+                        if s.peak >= targetConcurrency { return true }
+                        s.waveReachedContinuation = continuation
+                        return false
+                    }
+                    if alreadyReached {
+                        continuation.resume(returning: true)
+                    }
+                }
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(5))
+                let pending = gate.withLock { s -> CheckedContinuation<Bool, Never>? in
+                    let waiter = s.waveReachedContinuation
+                    s.waveReachedContinuation = nil
+                    return waiter
+                }
+                pending?.resume(returning: false)
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
+
+        XCTAssertTrue(reachedFullConcurrency, "Batch subscribe should execute concurrently up to maxConcurrency (\(targetConcurrency))")
+        let midFlight = gate.withLock { $0 }
+        XCTAssertEqual(midFlight.active, targetConcurrency, "Expected exactly \(targetConcurrency) active tasks while gated")
+        XCTAssertLessThanOrEqual(midFlight.peak, targetConcurrency, "Batch subscribe concurrency must never exceed \(targetConcurrency)")
+
+        releaseAllWaiters()
+        let result = await batchTask.value
+
+        let metrics = gate.withLock { $0 }
+        XCTAssertEqual(metrics.peak, targetConcurrency, "Batch subscribe concurrency should reach and remain bounded at \(targetConcurrency)")
         XCTAssertEqual(metrics.completed.count, 7)
 
         XCTAssertEqual(result, StarterPackBatchResult(attemptedCount: 7, succeededCount: 7, failedCount: 0))
@@ -427,7 +504,9 @@ final class StarterPackTests: XCTestCase {
         XCTAssertEqual(coordinator.state(for: gamma.id), .followed)
         XCTAssertTrue(coordinator.state(for: beta.id).isFailed)
         XCTAssertTrue(coordinator.state(for: beta.id).isSelected)
-        XCTAssertNotNil(coordinator.state(for: beta.id).errorMessage)
+        let betaError = coordinator.state(for: beta.id).errorMessage ?? ""
+        XCTAssertFalse(betaError.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Failed row must surface a non-empty error message")
+        XCTAssertFalse(betaError.localizedCaseInsensitiveContains("offline"), "HTTP 503 failure must never falsely claim offline")
         XCTAssertTrue(coordinator.hasOnlyFailedSelected)
         XCTAssertEqual(coordinator.selectedItemsToFollow.map(\.id), [beta.id])
 
