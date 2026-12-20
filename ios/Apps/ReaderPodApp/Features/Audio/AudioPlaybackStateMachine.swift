@@ -36,9 +36,20 @@ public enum AudioSeekPlanner {
         currentBlockDecodedDuration: Double,
         currentBlockPlaybackTime: Double
     ) -> BlockSeekPlan? {
-        guard !blockDurations.isEmpty, totalSeconds > 1 else { return nil }
+        guard !blockDurations.isEmpty,
+              totalSeconds.isFinite,
+              totalSeconds > 1,
+              currentElapsed.isFinite,
+              !delta.isNaN else {
+            return nil
+        }
+
+        let safeBlocks = blockDurations.map { $0.isFinite ? max(0, $0) : 0 }
+        let safeDecoded = currentBlockDecodedDuration.isFinite ? max(0, currentBlockDecodedDuration) : 0
+        let safePlayback = currentBlockPlaybackTime.isFinite ? max(0, currentBlockPlaybackTime) : 0
         let safeCurrent = min(max(currentElapsed, 0), totalSeconds)
         let upperBound = max(totalSeconds - 0.5, 0)
+
         var targetTime = min(max(safeCurrent + delta, 0), upperBound)
         if delta > 0 {
             targetTime = max(targetTime, safeCurrent)
@@ -46,45 +57,48 @@ public enum AudioSeekPlanner {
             targetTime = min(targetTime, safeCurrent)
         }
 
-        let located = locateBlock(for: targetTime, in: blockDurations)
+        let located = locateBlock(for: targetTime, in: safeBlocks)
 
         // Forward skip landing inside the same block:
-        // - If buffered audio is ready and has room ahead, seek to the exact second inside this block.
+        // - If buffered audio is ready and has room ahead without moving backward, seek inside this block.
         // - Otherwise, if another paragraph follows, jump forward to the next paragraph instead of
         //   restarting the current paragraph from 0:00!
         if delta > 0, located.blockIndex == currentBlockIndex {
-            let activeDur = max(
-                currentBlockDecodedDuration,
-                blockDurations.indices.contains(currentBlockIndex) ? blockDurations[currentBlockIndex] : 0
-            )
-            if isCurrentBlockBufferedSeekable, currentBlockPlaybackTime + delta < activeDur - 0.5 {
-                let offset = max(0, min(targetTime - located.blockStart, max(currentBlockDecodedDuration - 0.05, 0)))
+            let desiredOffset = max(0, targetTime - located.blockStart)
+            let maxBufferedOffset = max(safeDecoded - 0.05, 0)
+            if isCurrentBlockBufferedSeekable,
+               safeDecoded > 0.5,
+               safePlayback + delta < safeDecoded - 0.5,
+               desiredOffset <= maxBufferedOffset,
+               located.blockStart + desiredOffset >= safeCurrent {
                 return BlockSeekPlan(
                     targetBlockIndex: currentBlockIndex,
-                    targetElapsedSeconds: located.blockStart + offset,
-                    offsetWithinTargetBlock: offset,
+                    targetElapsedSeconds: min(totalSeconds, located.blockStart + desiredOffset),
+                    offsetWithinTargetBlock: desiredOffset,
                     canSeekWithinCurrentBufferedBlock: true
                 )
             }
-            if currentBlockIndex + 1 < blockDurations.count {
+            if currentBlockIndex >= 0, currentBlockIndex + 1 < safeBlocks.count {
                 let nextIndex = currentBlockIndex + 1
-                let nextStart = blockDurations.prefix(nextIndex).reduce(0, +)
+                let nextStart = safeBlocks.prefix(nextIndex).reduce(0, +)
                 return BlockSeekPlan(
                     targetBlockIndex: nextIndex,
-                    targetElapsedSeconds: max(safeCurrent, nextStart),
+                    targetElapsedSeconds: min(totalSeconds, max(safeCurrent, nextStart)),
                     offsetWithinTargetBlock: 0,
                     canSeekWithinCurrentBufferedBlock: false
                 )
             }
         }
 
-        return planSeek(
+        return planSeekInternal(
             targetSeconds: targetTime,
             totalSeconds: totalSeconds,
-            blockDurations: blockDurations,
+            safeBlocks: safeBlocks,
             currentBlockIndex: currentBlockIndex,
             isCurrentBlockBufferedSeekable: isCurrentBlockBufferedSeekable,
-            currentBlockDecodedDuration: currentBlockDecodedDuration
+            safeDecoded: safeDecoded,
+            minimumElapsed: delta > 0 ? safeCurrent : 0,
+            allowUpToTotal: delta > 0 && targetTime > upperBound
         )
     }
 
@@ -96,20 +110,53 @@ public enum AudioSeekPlanner {
         isCurrentBlockBufferedSeekable: Bool,
         currentBlockDecodedDuration: Double
     ) -> BlockSeekPlan? {
-        guard !blockDurations.isEmpty, totalSeconds > 1 else { return nil }
-        let clamped = min(max(targetSeconds, 0), max(totalSeconds - 0.5, 0))
-        let located = locateBlock(for: clamped, in: blockDurations)
+        guard !blockDurations.isEmpty,
+              totalSeconds.isFinite,
+              totalSeconds > 1,
+              !targetSeconds.isNaN else {
+            return nil
+        }
+        let safeBlocks = blockDurations.map { $0.isFinite ? max(0, $0) : 0 }
+        let safeDecoded = currentBlockDecodedDuration.isFinite ? max(0, currentBlockDecodedDuration) : 0
+        return planSeekInternal(
+            targetSeconds: targetSeconds,
+            totalSeconds: totalSeconds,
+            safeBlocks: safeBlocks,
+            currentBlockIndex: currentBlockIndex,
+            isCurrentBlockBufferedSeekable: isCurrentBlockBufferedSeekable,
+            safeDecoded: safeDecoded,
+            minimumElapsed: 0,
+            allowUpToTotal: false
+        )
+    }
+
+    private static func planSeekInternal(
+        targetSeconds: Double,
+        totalSeconds: Double,
+        safeBlocks: [Double],
+        currentBlockIndex: Int,
+        isCurrentBlockBufferedSeekable: Bool,
+        safeDecoded: Double,
+        minimumElapsed: Double,
+        allowUpToTotal: Bool
+    ) -> BlockSeekPlan {
+        let upperLimit = allowUpToTotal ? totalSeconds : max(totalSeconds - 0.5, 0)
+        let clamped = min(max(targetSeconds, minimumElapsed), upperLimit)
+        let located = locateBlock(for: clamped, in: safeBlocks)
         let rawOffset = max(0, clamped - located.blockStart)
+        let maxBufferedOffset = max(safeDecoded - 0.05, 0)
         let canIntraBlock = (located.blockIndex == currentBlockIndex)
             && isCurrentBlockBufferedSeekable
-            && currentBlockDecodedDuration > 0.5
+            && safeDecoded > 0.5
+            && (located.blockStart + min(rawOffset, maxBufferedOffset) >= minimumElapsed)
         let effectiveOffset = canIntraBlock
-            ? min(rawOffset, max(currentBlockDecodedDuration - 0.05, 0))
+            ? min(rawOffset, maxBufferedOffset)
             : rawOffset
+        let finalElapsed = min(totalSeconds, max(minimumElapsed, located.blockStart + effectiveOffset))
         return BlockSeekPlan(
             targetBlockIndex: located.blockIndex,
-            targetElapsedSeconds: located.blockStart + effectiveOffset,
-            offsetWithinTargetBlock: effectiveOffset,
+            targetElapsedSeconds: finalElapsed,
+            offsetWithinTargetBlock: max(0, effectiveOffset),
             canSeekWithinCurrentBufferedBlock: canIntraBlock
         )
     }
