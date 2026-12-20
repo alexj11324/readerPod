@@ -1695,7 +1695,9 @@ export function feedUrlMatchesProfilePrefix(feedUrl: string, profileUrl: string)
     if (fHost !== pHost) return false;
     const pPath = p.pathname.toLowerCase().replace(/\/+$/, "");
     const fPath = f.pathname.toLowerCase();
-    return pPath.length > 1 && fPath.startsWith(pPath);
+    if (pPath.length <= 1 || !fPath.startsWith(pPath)) return false;
+    const suffix = fPath.slice(pPath.length);
+    return !suffix || suffix.startsWith("/") || /^\.(?:rss|xml|atom|json|rss\.xml|atom\.xml)\/?$/.test(suffix);
   } catch {
     return false;
   }
