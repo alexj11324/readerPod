@@ -631,23 +631,36 @@ else:
     if "swift test --sanitize=thread" not in raw_ios_ci:
         ci_ok = False
         errors.append("[ci_wiring] .github/workflows/ios-ci.yml must run swift test --sanitize=thread")
-    if "-testPlan RuntimeAPI" not in raw_ios_ci:
+    ios_jobs = ios_ci_doc.get("jobs") or {}
+    unit_job = ios_jobs.get("ios-app-unit-tests") or {}
+    ui_job = ios_jobs.get("ios-ui-tests") or {}
+    unit_run_joined = "\n".join(str((st or {}).get("run", "")) for st in (unit_job.get("steps") or []))
+    ui_run_joined = "\n".join(str((st or {}).get("run", "")) for st in (ui_job.get("steps") or []))
+    if not unit_job:
         ci_ok = False
-        errors.append("[ci_wiring] .github/workflows/ios-ci.yml ios-ui-tests must run with -testPlan RuntimeAPI")
-    if "-only-testing:ReaderPodAppTests" not in raw_ios_ci:
+        errors.append("[ci_wiring] .github/workflows/ios-ci.yml missing dedicated fast-fail job 'ios-app-unit-tests'")
+    if "-testPlan RuntimeAPI" not in unit_run_joined or "-only-testing:ReaderPodAppTests" not in unit_run_joined:
         ci_ok = False
-        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodAppTests under RuntimeAPI with zero retries")
-    if "-only-testing:ReaderPodUITests" not in raw_ios_ci:
+        errors.append("[ci_wiring] ios-app-unit-tests must execute -only-testing:ReaderPodAppTests under -testPlan RuntimeAPI with zero retries")
+    if "--require-clean-runtime-log" not in unit_run_joined:
         ci_ok = False
-        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodUITests under RuntimeAPI")
-    # Ensure ReaderPodAppTests step NEVER uses -retry-tests-on-failure
-    ui_job = (ios_ci_doc.get("jobs") or {}).get("ios-ui-tests") or {}
-    for st in (ui_job.get("steps") or []):
-        run_cmd = str((st or {}).get("run", ""))
-        if "-only-testing:ReaderPodAppTests" in run_cmd and "-retry-tests-on-failure" in run_cmd:
-            ci_ok = False
-            errors.append("[ci_wiring] ReaderPodAppTests RuntimeAPI step must NEVER enable -retry-tests-on-failure")
-    gate_job = (ios_ci_doc.get("jobs") or {}).get("ios-ci-gate") or {}
+        errors.append("[ci_wiring] ios-app-unit-tests must audit ReaderPodAppTests runtime log with --require-clean-runtime-log")
+    if "-testPlan RuntimeAPI" not in ui_run_joined or "-only-testing:ReaderPodUITests" not in ui_run_joined:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ui-tests must execute -only-testing:ReaderPodUITests under -testPlan RuntimeAPI")
+    if "--require-clean-runtime-log" not in ui_run_joined:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ui-tests must audit ReaderPodUITests runtime log with --require-clean-runtime-log so MTC/TPC/sanitizer faults can never be masked across retries")
+    # Ensure ReaderPodAppTests step NEVER uses -retry-tests-on-failure in any job
+    for jid, jcfg in ios_jobs.items():
+        if not isinstance(jcfg, dict):
+            continue
+        for st in (jcfg.get("steps") or []):
+            run_cmd = str((st or {}).get("run", ""))
+            if "-only-testing:ReaderPodAppTests" in run_cmd and "-retry-tests-on-failure" in run_cmd:
+                ci_ok = False
+                errors.append(f"[ci_wiring] Job '{jid}' ReaderPodAppTests RuntimeAPI step must NEVER enable -retry-tests-on-failure")
+    gate_job = ios_jobs.get("ios-ci-gate") or {}
     gate_name = gate_job.get("name")
     if gate_name != "iOS Core & Build Gate":
         ci_ok = False
@@ -655,15 +668,21 @@ else:
     gate_needs = gate_job.get("needs") or []
     if isinstance(gate_needs, str):
         gate_needs = [gate_needs]
+    if "ios-app-unit-tests" not in gate_needs:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ci-gate ('iOS Core & Build Gate') must depend on 'ios-app-unit-tests' so fast-fail RuntimeAPI unit/snapshot tests gate merge")
+    if "needs.ios-app-unit-tests.result" not in raw_ios_ci:
+        ci_ok = False
+        errors.append("[ci_wiring] ios-ci-gate must enforce needs.ios-app-unit-tests.result == 'success'")
     if "ios-ui-tests" not in gate_needs:
         ci_ok = False
-        errors.append("[ci_wiring] ios-ci-gate ('iOS Core & Build Gate') must depend on 'ios-ui-tests' so RuntimeAPI tests gate merge")
+        errors.append("[ci_wiring] ios-ci-gate ('iOS Core & Build Gate') must depend on 'ios-ui-tests' so RuntimeAPI UI tests gate merge")
     if "needs.ios-ui-tests.result" not in raw_ios_ci:
         ci_ok = False
         errors.append("[ci_wiring] ios-ci-gate must enforce needs.ios-ui-tests.result == 'success'")
     if raw_ios_ci.count("--require-clean-runtime-log") < 2:
         ci_ok = False
-        errors.append("[ci_wiring] ios-ui-tests must audit BOTH ReaderPodAppTests and ReaderPodUITests logs with --require-clean-runtime-log so MTC/TPC/sanitizer faults can never be masked across retries")
+        errors.append("[ci_wiring] ios-ci.yml must audit BOTH ReaderPodAppTests and ReaderPodUITests logs with --require-clean-runtime-log so MTC/TPC/sanitizer faults can never be masked across retries")
 
 nightly_doc, nightly_err = load_yaml_via_ruby(nightly_ci_path)
 if nightly_err:
@@ -937,19 +956,51 @@ json.dump(d, open(p, "w"), indent=2)
 PY
   expect_fail "12/14 missing MTC_CRASH_ON_REPORT=1 in RuntimeAPI.xctestplan" "$s12" "0"
 
-  # 13. Dropped ios-ui-tests from ios-ci-gate.needs in ios-ci.yml
+  # 13. Dropped ios-ui-tests / ios-app-unit-tests from ios-ci-gate.needs or enabled retries on ReaderPodAppTests
   local s13="$sandbox/case13"
   copy_sandbox "$s13"
   python3 - "$s13/.github/workflows/ios-ci.yml" <<'PY'
 import sys
 p = sys.argv[1]
-txt = open(p, encoding="utf-8").read().replace(
-    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-ui-tests]",
-    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build]",
+txt = open(p, encoding="utf-8").read()
+updated = txt.replace(
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-app-unit-tests, ios-ui-tests]",
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-app-unit-tests]",
 )
-open(p, "w", encoding="utf-8").write(txt)
+assert updated != txt, "Expected ios-ci-gate needs line to match for self-test mutation"
+open(p, "w", encoding="utf-8").write(updated)
 PY
-  expect_fail "13/14 dropped ios-ui-tests from ios-ci-gate.needs" "$s13" "0"
+  expect_fail "13a/14 dropped ios-ui-tests from ios-ci-gate.needs" "$s13" "0"
+
+  local s13b="$sandbox/case13b"
+  copy_sandbox "$s13b"
+  python3 - "$s13b/.github/workflows/ios-ci.yml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read()
+updated = txt.replace(
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-app-unit-tests, ios-ui-tests]",
+    "needs: [changes, architecture-guard, swift-package-tests, ios-app-build, ios-ui-tests]",
+)
+assert updated != txt, "Expected ios-ci-gate needs line to match for self-test mutation"
+open(p, "w", encoding="utf-8").write(updated)
+PY
+  expect_fail "13b/14 dropped ios-app-unit-tests from ios-ci-gate.needs" "$s13b" "0"
+
+  local s13c="$sandbox/case13c"
+  copy_sandbox "$s13c"
+  python3 - "$s13c/.github/workflows/ios-ci.yml" <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p, encoding="utf-8").read()
+updated = txt.replace(
+    "-only-testing:ReaderPodAppTests \\",
+    "-only-testing:ReaderPodAppTests \\\n            -retry-tests-on-failure \\",
+)
+assert updated != txt, "Expected ReaderPodAppTests invocation to match for self-test mutation"
+open(p, "w", encoding="utf-8").write(updated)
+PY
+  expect_fail "13c/14 enabled -retry-tests-on-failure on ReaderPodAppTests" "$s13c" "0"
 
   # 14. Clean DYLD_INSERT_LIBRARIES=.../libMainThreadChecker.dylib passes, while Main Thread Checker violation fails closed
   local s14="$sandbox/case14"
