@@ -51,6 +51,18 @@ export function sanitizeArticleUrlForPersistence(rawUrl: string): string | null 
   }
 }
 
+/** Audit-only rows and Substack section indexes never occupy bibliography slots. */
+export function isExcludedAuthorWork(kind?: string | null, url?: string | null): boolean {
+  if (kind?.trim().toLowerCase() === "excluded_non_article") return true;
+  if (!url || !/\.substack\.com/i.test(url)) return false;
+  try {
+    const parsed = new URL(url);
+    return /\.substack\.com\.?$/i.test(parsed.hostname) && /^\/s\//i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 // Author history only. Direct reader imports and RSS remain available.
 export function isRetiredSubstackArchive(raw: string): boolean {
   try {
