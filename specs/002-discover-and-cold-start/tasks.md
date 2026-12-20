@@ -206,3 +206,8 @@ The live cutover follows the production checks in [verification-plan.md](verific
 
 - [ ] Record failing exact published/response concentration and canonical alias cases, then enforce the shared strict maximum on daily and final Home/section output without truncating eligible history.
 - [ ] Prove positive limits, sparse/empty, cross-day old unread, same-day independent repeat/concurrency, and unchanged authority/catalog/publisher access in isolated tests before protected review.
+
+### Mixed author collections (#12)
+
+- [x] Preserve bylines, scan past the first thousand rows, and carry incomplete status to Django.
+- [x] Filter individual credits, keep coauthors and prior pages, and exercise corrections and retries.

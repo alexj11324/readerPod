@@ -771,7 +771,7 @@ export function normalizeRegistryArticle(article: RegistryAuthorArticle): Regist
     audio_url: cleanAudioUrl,
     ...(article.kind_authoritative === true ? { kind_authoritative: true } : {}),
     ...(Array.isArray(article.byline_authors) && article.byline_authors.length > 0
-      ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean).slice(0, 10) }
+      ? { byline_authors: article.byline_authors.map((name) => String(name).trim()).filter(Boolean) }
       : {}),
     ...(typeof article.author_name === "string" && article.author_name.trim()
       ? { author_name: article.author_name.trim() }
@@ -3517,6 +3517,10 @@ async function postDjangoAuthorSync(
     next_archive_urls: nextArchiveUrls,
     enrichment_layer: healedRecord.enrichment_layer,
     enrichment_status: healedRecord.enrichment_status,
+    // A rolling or capped list cannot establish that an older article disappeared.
+    bibliography_incomplete: healedRecord.enrichment_status !== "completed" ||
+      healedRecord.bibliography_exhausted === false || nextArchiveUrls.length > 0 ||
+      normalizedArticles.length >= MAX_PERSISTED_AUTHOR_ARTICLES,
     identity_conflict: healedRecord.identity_conflict,
     cached_at: healedRecord.cached_at,
   };

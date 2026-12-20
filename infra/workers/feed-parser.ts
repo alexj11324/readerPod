@@ -635,9 +635,11 @@ export function parseCanonicalFeed(
   return parseFeedDocument(rawText, feedUrl, options);
 }
 
-export function parseCompleteCanonicalFeed(text: string, feedUrl: string, onRawEntryCount?: (count: number) => void) {
+export function parseCompleteCanonicalFeed(
+  text: string, feedUrl: string, onRawEntryCount?: (count: number) => void, contentType?: string
+) {
   const entries: CanonicalFeedEntry[] = [];
-  const document = parseFeedDocument(text, feedUrl, { includeGenerator: true, onRawEntryCount }, entry => entries.push(entry));
+  const document = parseFeedDocument(text, feedUrl, { includeGenerator: true, onRawEntryCount, contentType }, entry => entries.push(entry));
   return document ? { ...document, entries } : null;
 }
 

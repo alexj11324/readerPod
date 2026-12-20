@@ -246,6 +246,7 @@ class AuthorUpsertRequestSchema(Schema):
     next_archive_urls: list[str] = Field(default_factory=list)
     enrichment_layer: str = "edge_sync"
     enrichment_status: str = "ready"
+    bibliography_incomplete: bool = False
     verified_at: datetime | None = None
     last_enriched_at: datetime | None = None
 
@@ -874,7 +875,8 @@ def _apply_author_snapshot(payload: AuthorUpsertRequestSchema):
         author,
         [a.model_dump() for a in payload.articles],
         acquisition_layer=payload.enrichment_layer.strip() or "edge_sync",
-        reconcile_snapshot=True,
+        # A filtered or still-paginating bibliography cannot disprove older credits.
+        reconcile_snapshot=not payload.bibliography_incomplete,
         snapshot_at=payload.cached_at,
     )
 
