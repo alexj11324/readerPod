@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { replayDjangoAuthorSync, scheduleDjangoAuthorSync } from "../author-registry.ts";
+import { MAX_PERSISTED_AUTHOR_ARTICLES, replayDjangoAuthorSync, scheduleDjangoAuthorSync } from "../author-registry.ts";
+import { fetchIncrementalArchivePage } from "../authors.ts";
 
 test("sync failures queue only the id and retry uses the latest complete record", async () => {
   const id = "f9733496-892f-48e4-986a-7f6c153efcac";
@@ -29,7 +30,7 @@ test("sync failures queue only the id and retry uses the latest complete record"
   assert.equal(receipts.length,1);
 });
 
-function syncFixture() {
+function syncFixture({ accept = false } = {}) {
   const record = {
     author_id: "abcc84c3-2938-403e-8e2f-3a305c28c736",
     schema_version: 2, display_name: "A Writer", normalized_name: "a writer",
@@ -57,6 +58,7 @@ function syncFixture() {
     IMPORT_QUEUE: { send: async job => jobs.push(job) },
     DJANGO_BACKEND: { async __fetch(req) {
       posts.push(await req.json());
+      if (accept) return Response.json({ article_count: record.article_count });
       return Response.json({code:"author_identity_unverified", message:"untrusted upstream detail"}, {status:409});
     } },
   };
@@ -143,5 +145,67 @@ test("Replays mark every unfinished bibliography as non-destructive", async () =
       await deliver();
       assert.equal(posts[0].bibliography_incomplete, status !== "completed" || !exhausted);
     }
+  }
+});
+
+test("completed replays flag a partial bibliography at the storage limit or with unconsumed pages", async () => {
+  const read = "https://periodical.example/archive?page=2";
+  const next = "https://periodical.example/archive?page=3";
+  for (const [count, queued, remaining, incomplete] of [
+    [1, [read], [], false],
+    [1, [read, next], [next], true],
+    [MAX_PERSISTED_AUTHOR_ARTICLES - 1, [], [], false],
+    [MAX_PERSISTED_AUTHOR_ARTICLES, [], [], true],
+  ]) {
+    const { env, record, posts } = syncFixture({ accept: true });
+    record.enrichment_status = "completed";
+    record.bibliography_exhausted = true;
+    record.fetched_page_urls = [read];
+    record.next_archive_urls = queued;
+    record.article_count = count;
+    record.articles = Array.from({ length: count }, (_, i) => ({
+      title: "Notes on the coastline, part " + i, url: "https://periodical.example/essays/coast-" + i,
+    }));
+    assert.equal(await replayDjangoAuthorSync(env, record.author_id), "synced");
+    assert.equal(posts[0].articles.length, count);
+    assert.deepEqual(posts[0].next_archive_urls, remaining);
+    assert.equal(posts[0].bibliography_incomplete, incomplete, JSON.stringify({ count, queued }));
+  }
+});
+
+test("mixed archive replays send the original first author and every explicit coauthor", async t => {
+  const page = "https://periodical.example/by/a-writer/feed?page=2";
+  let items;
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    version: "https://jsonfeed.org/version/1.1", title: "Periodical", authors: [{ name: "A Writer" }], items,
+  }));
+  const item = (id, names) => ({
+    id, title: "A survey of the northern coast " + id, url: "https://periodical.example/essays/" + id,
+    authors: names.map(name => ({ name })),
+  });
+  for (const [rank, position] of [[0, 0], [1, 2], [10, 1], [12, 0]]) {
+    const { env, record, posts } = syncFixture({ accept: true });
+    const credits = Array.from({ length: 12 }, (_, i) => "Contributor " + i);
+    credits.splice(rank, 0, record.display_name);
+    const joint = item("joint", credits);
+    const unsigned = item("unsigned", []);
+    items = [item("guest", ["Guest Writer"]), unsigned];
+    items.splice(position, 0, joint);
+    const result = await fetchIncrementalArchivePage(page, {
+      authorName: record.display_name, authorId: record.author_id, domain: record.domain, isPersonalSite: false,
+    });
+    record.articles = result.articles;
+    record.article_count = result.articles.length;
+    assert.equal(await replayDjangoAuthorSync(env, record.author_id), "synced");
+    const sent = posts[0].articles;
+    assert.deepEqual(sent.map(row => row.url).sort(), [joint.url, unsigned.url]);
+    const credited = sent.find(row => row.url === joint.url);
+    assert.equal(credited.author_name, credits[0]);
+    assert.deepEqual(credited.byline_authors, credits);
+    assert.equal(credited.evidence_url, page);
+    const uncredited = sent.find(row => row.url === unsigned.url);
+    assert.equal(uncredited.evidence_url, page);
+    assert.equal(uncredited.author_name, undefined);
+    assert.equal(uncredited.byline_authors, undefined);
   }
 });
