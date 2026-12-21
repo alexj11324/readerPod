@@ -852,10 +852,12 @@ def exact_ci_receipt_trial():
     def accepts(records):
         result = subprocess.run(command, input=json.dumps({"workflow_runs": records}),
                                 text=True, capture_output=True, check=False)
-        return result.returncode == 0 and result.stdout.strip() == "true"
+        assert (result.returncode, result.stdout.strip()) in ((0, "true"), (1, "false")), result.stderr
+        return result.returncode == 0
 
     assert accepts([run])
     assert not accepts([])
+    partial = []
     for changed in [
         {"head_sha": "b" * 40}, {"path": ".github/workflows/backend-ci.yml"},
         {"head_branch": "release"}, {"event": "pull_request"},
@@ -864,6 +866,12 @@ def exact_ci_receipt_trial():
         rejected = dict(run, **changed)
         assert not accepts([rejected])
         assert accepts([rejected, run])
+        partial.extend((rejected, {k: v for k, v in run.items() if k not in changed}))
+
+    # A successful run for another revision cannot complete a pending run for this one.
+    assert not accepts(partial)
+    for index in range(len(partial) + 1):
+        assert accepts([*partial[:index], run, *partial[index:]]), index
 
 
 exact_ci_receipt_trial()
