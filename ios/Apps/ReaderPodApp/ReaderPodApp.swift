@@ -77,6 +77,10 @@ struct ReaderPodApp: App {
         let initialStore: ReaderPodAppStore
         if acceptanceScreen == "queue_share_setup" {
             initialStore = ReaderPodAppStore.previewStore()
+        } else if acceptanceScreen == "inbox", launchArguments.contains("--empty-inbox") {
+            initialStore = ReaderPodAppStore(
+                database: try? ReaderPodDatabase.inMemory(), apiBaseURL: nil, overrideOnboardingCompleted: true
+            )
         } else if acceptanceScreen == "discover",
                   let feed = ProcessInfo.processInfo.environment["READERPOD_UI_DISCOVER_FEED"] {
             initialStore = DiscoverAcceptanceTransport(feed: Data(feed.utf8)).makeIsolatedDiscoverStore()

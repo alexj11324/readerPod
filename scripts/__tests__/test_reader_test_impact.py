@@ -438,7 +438,11 @@ func paragraph() {
             review(source.replace("// XCTAssertTrue(available)", "XCTAssertTrue(true)")),
             ["DiscoverUITests/testMenu"],
         )
-        self.assertEqual(review(source.replace("// XCTAssertTrue(available)", "XCTAssertTrue(available)")), [])
+        branch = source.replace("menu.tap()", "menu.tap(); XCTAssertTrue(result.exists)")
+        self.assertEqual(review(branch), ["DiscoverUITests/testMenu"])
+        self.assertEqual(
+            review(branch.replace("// XCTAssertTrue(available)", "XCTAssertTrue(available)")), []
+        )
 
     def test_updated_cases_run_even_when_no_product_symbol_changed(self):
         self.write(TESTS, APP_TESTS % BEHAVIOR)

@@ -208,32 +208,31 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         try app.performAccessibilityAudit(for: .textClipped)
     }
 
-    // MARK: - Page 3: Inbox -> Connect Gmail Honest Alert
+    // MARK: - Page 3: Feeds -> Newsletters without a verified forwarding address
 
     @MainActor
-    func testPage03_Inbox_ConnectGmail_HonestAlert() throws {
-        app.launchArguments = ["--acceptance-screen", "inbox"]
+    func testPage03_Inbox_NewslettersRequiresAnAddressBeforeCopying() throws {
+        let directory = try FeedDirectoryTestHTTPStub()
+        defer { directory.stop() }
+        directory.configure(app: app)
+        app.launchArguments = ["--acceptance-screen", "inbox", "--empty-inbox"]
         app.launch()
-        waitForForegroundReady(timeout: 6)
+        XCTAssertEqual(waitForForegroundReady(), .completed)
 
-        let connectBtn = app.buttons["Connect Gmail"].firstMatch
-        let hasConnectButton = connectBtn.waitForExistence(timeout: 5)
+        let newsletters = app.buttons["inbox.emptyState.connectNewslettersButton"].firstMatch
+        XCTAssertTrue(newsletters.waitForExistence(timeout: 8))
+        XCTAssertTrue(newsletters.wait(for: \.isHittable, toEqual: true, timeout: 5))
         snap("p03_inbox")
+        newsletters.tap()
 
-        if hasConnectButton {
-            connectBtn.tap()
-            let alert = app.alerts["Gmail Sync Coming Soon"]
-            if !alert.waitForExistence(timeout: 4) {
-                let innerConnect = app.buttons["Connect Gmail"].firstMatch
-                if innerConnect.waitForExistence(timeout: 3) {
-                    innerConnect.tap()
-                }
-            }
-            XCTAssertTrue(alert.waitForExistence(timeout: 5), "Connect Gmail must show honest alert instead of fake progress")
-            snap("p03_gmail_honest_alert")
-            alert.buttons.firstMatch.tap()
-            waitForElementToDisappear(alert, timeout: 4)
-        }
+        // The signed-out reader can see how to receive mail but cannot copy an invented address.
+        let copy = app.buttons["addSources.newsletters.copyForwardingButton"].firstMatch
+        XCTAssertTrue(copy.waitForExistence(timeout: 6))
+        let signIn = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Sign in to get your personal"))
+        XCTAssertTrue(signIn.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertFalse(copy.isEnabled)
+        XCTAssertFalse(app.alerts["Gmail Sync Coming Soon"].exists)
+        snap("p03_newsletters_sign_in")
     }
 
     // MARK: - Page 4: Discover -> Article menu -> Recommend More Like This

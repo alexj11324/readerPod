@@ -127,12 +127,18 @@ def expectation(name, args):
     return name + "(" + ",".join(args) + ")"
 
 
-def checks(method):
+def checks(method, *, direct_only=False):
     # Keep strings in comparisons. Ignore parentheses in them and comments, so
     # a multiline comparison moved to a new line is still the same assertion.
     stripped = IGNORED.sub(lambda m: " " * len(m[0]) if m[0].startswith("/") else "s" * len(m[0]), method)
     result = collections.Counter()
     for start in CHECK.finditer(stripped):
+        if direct_only:
+            # A conditional branch or loop can execute zero times. Checks in
+            # its body still count for replacement review, just not this hint.
+            prefix = stripped[:start.start()]
+            if prefix.count("{") - prefix.count("}") != 1:
+                continue
         level = 1
         boundaries = [start.end() - 1]
         for i in range(start.end(), len(stripped)):
@@ -315,9 +321,14 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
             assertions = checks(method)
             # A failed wait returns false. Optional taps can then silently pass.
             # A helper might own the assertion, so ask for review without blocking it.
-            if edited and path.startswith(UI) and on_ui_wait and not assertions:
-                if re.search(r"\.\s*waitForExistence\s*\(", IGNORED.sub("", method)):
-                    on_ui_wait(case)
+            if (
+                edited
+                and path.startswith(UI)
+                and on_ui_wait
+                and re.search(r"\.\s*waitForExistence\s*\(", IGNORED.sub("", method))
+                and not checks(method, direct_only=True)
+            ):
+                on_ui_wait(case)
             if path in changed:
                 new_checks[case] = assertions
             if any(retired_spacing_condition(expr) for expr in assertions):
@@ -443,7 +454,7 @@ def main():
     prefix = "::warning::" if args.pr else "Review: "
     if ui_waits:
         print(
-            prefix + "These edited UI tests wait for an element without a direct assertion. "
+            prefix + "These edited UI tests wait for an element without an assertion at method level. "
             "Check that a missing control or skipped action fails the test. " + ", ".join(sorted(ui_waits))
         )
     if structural:
