@@ -39,6 +39,17 @@ async function refreshed() {
   return { env, key };
 }
 
+function revealOwnerAfterWrite(bucket, key) {
+  const owner = bucket.data.get(key);
+  assert.equal(owner.author_id, first);
+  bucket.data.delete(key);
+  const put = bucket.put;
+  bucket.put = async (k, body) => {
+    await put(k, body);
+    if (k === key) bucket.data.set(k, owner);
+  };
+}
+
 test("same_as lookup skips a retired link and still follows a retained normalized link", async () => {
   const { env } = await refreshed();
   assert.equal((await lookupAuthorRegistry(env, { sameAs: [oldLink] })).hit, false);
@@ -51,14 +62,7 @@ for (const phase of ["pre-write", "post-write"]) {
   test(phase + " stale pointer cannot transfer works or alias the legitimate owner", async () => {
     const { env, key } = await refreshed();
     const bucket = env.CONTENT_BUCKET;
-    if (phase === "post-write") {
-      bucket.data.delete(key);
-      const put = bucket.put;
-      bucket.put = async (k, body) => {
-        await put(k, body);
-        if (k === key) bucket.data.set(k, { author_id: first });
-      };
-    }
+    if (phase === "post-write") revealOwnerAfterWrite(bucket, key);
     await saveAuthorRegistryRecord(env, record(second, oldLink));
     for (const id of [first, second]) {
       const saved = bucket.data.get(authorRegistryByIdKey(id));
@@ -66,6 +70,38 @@ for (const phase of ["pre-write", "post-write"]) {
       assert.deepEqual(saved.articles.map((a) => a.url), record(id, oldLink).articles.map((a) => a.url));
     }
     if (phase === "pre-write") assert.equal(bucket.data.get(key).author_id, second);
+  });
+
+  test(phase + " same_as merge compares the final catalog with the original owner's works", async () => {
+    for (const corrected of [false, true]) {
+      const bucket = memory();
+      const env = { CONTENT_BUCKET: bucket };
+      const owner = record(first, newLink);
+      const incoming = record(second, newLink);
+      const shared = { ...owner.articles[0], url: "https://legacy.example/essays/unique-post-3", title: "An essay about software number 3" };
+      const latest = corrected ? { ...shared, content_kind: "newsletter", kind_authoritative: true } : shared;
+      const expected = [...owner.articles, ...incoming.articles, latest];
+      const direct = await saveAuthorRegistryRecord({ CONTENT_BUCKET: memory() }, {
+        ...owner, articles: expected, article_count: 3,
+      });
+      await saveAuthorRegistryRecord(env, {
+        ...owner, articles: [shared, ...owner.articles], article_count: 2, works_reconcile_revision: 7,
+      });
+      if (phase === "post-write") {
+        const key = [...bucket.data.keys()].find(k => k.startsWith("authors/by-same-as/"));
+        revealOwnerAfterWrite(bucket, key);
+      }
+      await saveAuthorRegistryRecord(env, {
+        ...incoming, articles: [latest, ...incoming.articles], article_count: 2, works_reconcile_revision: 2,
+      });
+      assert.equal(bucket.data.get(authorRegistryByIdKey(second)).alias_of, first);
+      const saved = bucket.data.get(authorRegistryByIdKey(first));
+      const works = articles => articles.map(a => [a.url, a.content_kind]).sort();
+      assert.deepEqual(works(saved.articles), works(expected));
+      assert.ok(direct.works_snapshot_hash);
+      assert.equal(saved.works_snapshot_hash, direct.works_snapshot_hash);
+      assert.equal(saved.works_reconcile_revision, corrected ? 8 : 7);
+    }
   });
 }
 
