@@ -236,29 +236,38 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         }
     }
 
-    // MARK: - Page 4: Discover -> Love It / Save Action
+    // MARK: - Page 4: Discover -> Article menu -> Recommend More Like This
 
     @MainActor
-    func testPage04_Discover_LoveAndSave() throws {
+    func testPage04_Discover_RecommendFromArticleMenu() throws {
         app.launchArguments = ["--acceptance-screen", "discover"]
+        app.launchEnvironment["READERPOD_UI_DISCOVER_FEED"] = """
+        {"sections":[{"section_key":"top_picks","cards":[{
+          "catalog_item_id":"garden","article_id":"garden-article","title":"The Garden Almanac",
+          "canonical_url":"https://reading.invalid/garden","source_domain":"reading.invalid",
+          "source_name":"Reading","authors":["Anne Green"],"reading_time_minutes":4
+        }]}]}
+        """
         app.launch()
-        waitForForegroundReady(timeout: 6)
+        XCTAssertEqual(waitForForegroundReady(), .completed)
 
-        let ellipsis = app.buttons.matching(identifier: "discover.card.moreOptions").firstMatch
-        let hasEllipsis = ellipsis.waitForExistence(timeout: 5)
+        // Loading placeholders can also have a menu. Wait for the specific article.
+        let menu = app.buttons.matching(identifier: "discover.card.moreOptions")
+            .matching(NSPredicate(format: "label == %@", "More options for The Garden Almanac")).firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        XCTAssertTrue(menu.wait(for: \.isHittable, toEqual: true, timeout: 5))
         snap("p04_discover")
+        menu.tap()
 
-        if hasEllipsis {
-            ellipsis.tap()
-            let loveBtn = app.buttons["Recommend More Like This"].firstMatch
-            let hasLove = loveBtn.waitForExistence(timeout: 4)
-            snap("p04_discover_menu")
-            if hasLove {
-                loveBtn.tap()
-                waitForElementToDisappear(loveBtn, timeout: 4)
-                snap("p04_discover_after_love")
-            }
-        }
+        let recommend = app.buttons["Recommend More Like This"].firstMatch
+        XCTAssertTrue(recommend.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Save to Queue"].firstMatch.exists)
+        snap("p04_discover_menu")
+        recommend.tap()
+
+        XCTAssertTrue(app.staticTexts["We'll show more like this"].firstMatch.waitForExistence(timeout: 4))
+        snap("p04_discover_after_love")
+        XCTAssertEqual(waitForElementToDisappear(recommend), .completed)
     }
 
     // MARK: - Page 5: Search -> Real Query

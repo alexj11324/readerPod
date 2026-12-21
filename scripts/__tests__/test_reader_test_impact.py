@@ -409,6 +409,37 @@ func paragraph() {
         inspect("HEAD", root=self.root, on_source_check=notices.append)
         self.assertEqual(notices, [])
 
+    def test_optional_ui_actions_without_a_check_prompt_review_only_on_edit(self):
+        path = "ios/UITests/DiscoverUITests.swift"
+        source = """final class DiscoverUITests: XCTestCase {
+    func testMenu() {
+        let available = menu.waitForExistence(timeout: 5)
+        if available { menu.tap() }
+        // XCTAssertTrue(available)
+    }
+
+    func testOther() {
+        print(".waitForExistence(timeout: 5)")
+    }
+}
+"""
+
+        def review(text):
+            self.write(path, text)
+            notices = []
+            *_, errors = inspect("HEAD", root=self.root, on_ui_wait=notices.append)
+            self.assertFalse(errors)
+            return notices
+
+        self.assertEqual(review(source), ["DiscoverUITests/testMenu"])
+        self.commit()
+        self.assertEqual(review(source.replace("print(", "debugPrint(")), [])
+        self.assertEqual(
+            review(source.replace("// XCTAssertTrue(available)", "XCTAssertTrue(true)")),
+            ["DiscoverUITests/testMenu"],
+        )
+        self.assertEqual(review(source.replace("// XCTAssertTrue(available)", "XCTAssertTrue(available)")), [])
+
     def test_updated_cases_run_even_when_no_product_symbol_changed(self):
         self.write(TESTS, APP_TESTS % BEHAVIOR)
         self.write(CORE, (self.root / CORE).read_text().replace(" > 0", " >= 1"))
