@@ -294,6 +294,19 @@ struct ReaderTranslationContinuityTests {
         #expect((originalFirst["img2"] ?? 0) == min(460, width * 0.75) + 22)
         #expect(originalFirst["vid3"] == 220)
         #expect(originalFirst["div4"] == 13)
+        #if canImport(UIKit)
+        // Pre-measured prose height must be byte-identical to the canonical live TextKit 2 measurement.
+        let styleContext = ReaderParagraphStyleContext(appearance: appearance, systemColorScheme: .light)
+        let canonicalP0 = TextKit2ParagraphView.measureHeight(
+            text: blocks[0].plainText,
+            font: styleContext.bodyFont,
+            lineSpacing: CGFloat(appearance.lineSpacing),
+            primaryColor: styleContext.primaryUIColor,
+            paragraphRole: .prose,
+            width: width
+        )
+        #expect(originalFirst["p0"] == canonicalP0)
+        #endif
 
         let bilingual = engine.premeasurePrefix(
             articleID: "art-det",

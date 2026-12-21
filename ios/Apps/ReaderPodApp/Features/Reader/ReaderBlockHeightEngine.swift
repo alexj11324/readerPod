@@ -10,8 +10,8 @@ import UIKit
 /// Eliminates the #1 SwiftUI `LazyVStack` reopen-scroll bug ("Exit -> Reopen -> First Swipe Jumps"):
 /// when reopening an article mid-way (`savedLocator` at `savedIdx`), `LazyVStack` normally leaves
 /// `blocks[0 ..< savedIdx]` unrealized with coarse estimates. By pre-measuring the above-viewport
-/// prefix synchronously through a single reusable offscreen TextKit 2 stack (sharing
-/// `TextKit2LayoutCache.shared`) + `ImageAspectRatioCache`, every block row reserves its exact
+/// prefix synchronously through the canonical `TextKit2ParagraphView.measureHeight` offscreen
+/// TextKit 2 entrypoint (sharing `TextKit2LayoutCache.shared`) + `ImageAspectRatioCache`, every block row reserves its exact
 /// deterministic height on Frame 0 and warms `TextKit2LayoutCache` in O(1) for subsequent layout.
 @MainActor
 final class ReaderBlockHeightEngine {
@@ -34,26 +34,7 @@ final class ReaderBlockHeightEngine {
     private static let maxCachedSnapshots = 32
     private var snapshots: [SnapshotKey: CachedSnapshot] = [:]
 
-    #if canImport(UIKit)
-    private let contentStorage: NSTextContentStorage
-    private let layoutManager: NSTextLayoutManager
-    private let textContainer: NSTextContainer
-    #endif
-
-    init() {
-        #if canImport(UIKit)
-        let storage = NSTextContentStorage()
-        let manager = NSTextLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: 350, height: CGFloat.greatestFiniteMagnitude))
-        container.lineFragmentPadding = 0
-        container.widthTracksTextView = false
-        manager.textContainer = container
-        storage.addTextLayoutManager(manager)
-        self.contentStorage = storage
-        self.layoutManager = manager
-        self.textContainer = container
-        #endif
-    }
+    init() {}
 
     static func activeContentSizeCategory() -> String {
         #if canImport(UIKit)
@@ -123,34 +104,6 @@ final class ReaderBlockHeightEngine {
     func clearAll() {
         snapshots.removeAll()
     }
-
-    #if canImport(UIKit)
-    /// Measures an `NSAttributedString` using pure TextKit 2 (`NSTextLayoutManager` +
-    /// `usageBoundsForTextContainer` + last fragment `typographicBounds` + 2pt safety margin)
-    /// without ever touching legacy TextKit 1 `NSLayoutManager` or CoreText `CTFramesetter`.
-    func measureAttributedString(_ attributed: NSAttributedString, width: CGFloat) -> CGFloat {
-        guard width.isFinite, width > 0, width <= 16_384, attributed.length > 0 else { return 0 }
-        textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
-        contentStorage.attributedString = attributed
-        let docRange = layoutManager.documentRange
-        layoutManager.ensureLayout(for: docRange)
-
-        var measuredHeight = layoutManager.usageBoundsForTextContainer.height
-        layoutManager.enumerateTextLayoutFragments(
-            from: docRange.endLocation,
-            options: [.reverse, .ensuresLayout]
-        ) { fragment in
-            let frameMaxY = fragment.layoutFragmentFrame.origin.y
-                + max(fragment.layoutFragmentFrame.height, fragment.renderingSurfaceBounds.maxY)
-            if frameMaxY.isFinite {
-                measuredHeight = max(measuredHeight, frameMaxY)
-            }
-            return false
-        }
-        guard measuredHeight.isFinite, measuredHeight > 0 else { return 0 }
-        return ceil(measuredHeight + 2.0)
-    }
-    #endif
 
     /// Pre-measures `blocks[0 ..< min(blocks.count, prefixEndExclusive)]`, populates both the
     /// engine's per-article height cache and `TextKit2LayoutCache.shared`, and returns the
@@ -410,6 +363,9 @@ final class ReaderBlockHeightEngine {
         }
     }
 
+    /// Delegates to the canonical `TextKit2ParagraphView.measureHeight(...)` entrypoint so the
+    /// pre-measured height is byte-for-byte the same metrics key, attributed string, and pure
+    /// TextKit 2 measurement the live `UITextView` uses in `sizeThatFits` (single source of truth).
     private func measureProseTrack(
         text: String,
         width: CGFloat,
@@ -428,113 +384,16 @@ final class ReaderBlockHeightEngine {
             guard appearance.fontFamily.isLatinScript && hasCJK else { return nil }
             return isTranslationScale ? styleContext.cjkTranslationFont : styleContext.cjkBodyFont
         }()
-        let isCJKDominant = ReaderTypographyMetrics.isCJKDominant(text)
-        let intrinsicLineHeight = Double(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
-        let lineMetrics = ReaderTypographyMetrics.lineMetrics(
-            fontSize: Double(font.pointSize),
-            userLineSpacing: Double(userLineSpacing),
-            isCJKDominant: isCJKDominant,
-            intrinsicLineHeight: intrinsicLineHeight
-        )
-        let preferredAlignment = ReaderTypographyMetrics.preferredAlignment(for: text, blockRole: role)
-        let resolvedAlignment: NSTextAlignment = preferredAlignment == .justified ? .justified : .natural
-        let resolvedLineBreakStrategy: NSParagraphStyle.LineBreakStrategy = [.standard, .pushOut]
-        let cjkPunctuationCompressed = cjkFont.map { ReaderFontCache.shared.isCJKPunctuationCompressed(for: $0) }
-            ?? ReaderFontCache.shared.isCJKPunctuationCompressed(for: font)
-
-        let metricsKey = TextKit2LayoutMetricsKey(
+        return TextKit2ParagraphView.measureHeight(
             text: text,
-            fontName: font.fontName,
-            fontSizeTenths: Self.safeMetricInt(font.pointSize, scale: 10),
-            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font),
-            cjkFontName: cjkFont?.fontName,
-            cjkFontSizeTenths: cjkFont.map { Self.safeMetricInt($0.pointSize, scale: 10) } ?? 0,
-            lineSpacingTenths: Self.safeMetricInt(CGFloat(lineMetrics.effectiveLineSpacing), scale: 10),
-            targetLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.targetLineHeight), scale: 10),
-            minimumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.minimumLineHeight), scale: 10),
-            maximumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.maximumLineHeight), scale: 10),
-            alignmentRawValue: resolvedAlignment.rawValue,
-            lineBreakStrategyRawValue: resolvedLineBreakStrategy.rawValue,
-            cjkPunctuationCompression: cjkPunctuationCompressed,
-            richSpans: richSpans
+            font: font,
+            cjkFont: cjkFont,
+            lineSpacing: userLineSpacing,
+            primaryColor: styleContext.primaryUIColor,
+            paragraphRole: role,
+            richSpans: richSpans,
+            width: width
         )
-
-        if let cached = TextKit2LayoutCache.shared.cachedHeight(for: metricsKey, width: width) {
-            return cached
-        }
-
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.minimumLineHeight = CGFloat(lineMetrics.minimumLineHeight)
-        paragraphStyle.maximumLineHeight = CGFloat(lineMetrics.maximumLineHeight)
-        paragraphStyle.lineSpacing = CGFloat(lineMetrics.effectiveLineSpacing)
-        paragraphStyle.lineBreakMode = .byWordWrapping
-        paragraphStyle.lineBreakStrategy = resolvedLineBreakStrategy
-        paragraphStyle.alignment = resolvedAlignment
-        paragraphStyle.hyphenationFactor = 0.0
-
-        let attributed = NSMutableAttributedString(
-            string: text,
-            attributes: [
-                .font: font,
-                .foregroundColor: styleContext.primaryUIColor,
-                .paragraphStyle: paragraphStyle
-            ]
-        )
-        if let cjkFont {
-            for range in ScriptFontRunDetector.cjkCharacterRanges(in: text) {
-                attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
-            }
-        }
-        if !richSpans.isEmpty {
-            Self.applySpanFontTraits(to: attributed, baseFont: font, richSpans: richSpans)
-        }
-
-        let measured = measureAttributedString(attributed, width: width)
-        if measured > 0 {
-            TextKit2LayoutCache.shared.storeHeight(measured, for: metricsKey, width: width)
-        }
-        return measured
-    }
-
-    private static func applySpanFontTraits(
-        to attributed: NSMutableAttributedString,
-        baseFont: UIFont,
-        richSpans: [RichSpan]
-    ) {
-        let totalLength = attributed.length
-        guard totalLength > 0 else { return }
-        for span in richSpans {
-            let start = max(0, min(span.start, totalLength))
-            let end = max(start, min(span.end, totalLength))
-            guard end > start else { continue }
-            let range = NSRange(location: start, length: end - start)
-            switch span.kind {
-            case .bold:
-                if let desc = baseFont.fontDescriptor.withSymbolicTraits(
-                    baseFont.fontDescriptor.symbolicTraits.union(.traitBold)
-                ) {
-                    attributed.addAttribute(.font, value: UIFont(descriptor: desc, size: baseFont.pointSize), range: range)
-                }
-            case .italic:
-                if let desc = baseFont.fontDescriptor.withSymbolicTraits(
-                    baseFont.fontDescriptor.symbolicTraits.union(.traitItalic)
-                ) {
-                    attributed.addAttribute(.font, value: UIFont(descriptor: desc, size: baseFont.pointSize), range: range)
-                }
-            case .code:
-                let mono = UIFont.monospacedSystemFont(ofSize: max(12, baseFont.pointSize * 0.9), weight: .regular)
-                attributed.addAttribute(.font, value: mono, range: range)
-            case .link, .strikethrough:
-                break
-            }
-        }
-    }
-
-    private static func safeMetricInt(_ value: CGFloat, scale: CGFloat) -> Int {
-        let scaled = value * scale
-        guard scaled.isFinite else { return 0 }
-        let clamped = min(max(scaled.rounded(), -1_000_000), 1_000_000)
-        return Int(clamped)
     }
     #endif
 

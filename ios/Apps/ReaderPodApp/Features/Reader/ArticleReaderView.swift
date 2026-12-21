@@ -942,6 +942,29 @@ public struct ArticleReaderView: View {
             }
     }
 
+    // MARK: - Top-Right Listen Button (Speaker Iconography Contract)
+
+    @ViewBuilder
+    private func readerPlayButton(currentItem: LibraryItemViewModel, blocks: [ContentBlock]) -> some View {
+        let isActiveOnArticle = isAudioActiveOnThisArticle
+        let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: currentItem)
+        ReaderListenToolbarButton(
+            isPlaying: isActiveOnArticle && store.audioPlayer.isPlaying,
+            isBuffering: isActiveOnArticle && store.audioPlayer.isBuffering,
+            isSessionActiveOnArticle: isActiveOnArticle,
+            isDarkSurface: isOverDarkMasthead || effectiveThemeColorScheme == .dark
+        ) {
+            if isActiveOnArticle {
+                store.audioPlayer.togglePlayPause()
+            } else {
+                let startLocator = currentItem.progressRatio >= 0.95
+                    ? blocks.first?.locatorID
+                    : (scrollMetrics.activeLocatorID ?? scrollMetrics.centeredLocatorID)
+                startAudio(startingAt: startLocator, expandPlayer: false, blocks: blocks)
+            }
+        }
+    }
+
     // MARK: - Top-Right Translate Button (Visible-Only Spinner Contract)
 
     private func readerTranslateButton(currentItem: LibraryItemViewModel, blocks: [ContentBlock]) -> some View {
@@ -1095,10 +1118,13 @@ public struct ArticleReaderView: View {
         // and not at the end of a short article, never flush synthetic `blk_2` from `blockFrames` as progress.
         if scrollMetrics.scrollOffsetY < 48 && !scrollMetrics.isNearArticleEnd {
             scrollMetrics.pendingProgressBlock = nil
-            if hasRestoredSavedPosition && scrollMetrics.lastPersistedProgressRatio > 0 {
+            // User deliberately scrolled back to the top after a mid-article restore: anchor the persisted
+            // position on the first block (never restorable) while keeping overall completion ratio intact.
+            if hasRestoredSavedPosition && scrollMetrics.lastPersistedProgressRatio > 0, let firstBlock = blocks.first {
                 scrollMetrics.lastPersistedProgressRatio = 0
-                store.updateReadingProgress(itemID: currentItem.id, locatorID: nil, ratio: 0)
-                store.saveArticleReadingProgress(for: currentItem, locatorID: nil, ratio: 0)
+                let retainedRatio = currentItem.progressRatio
+                store.updateReadingProgress(itemID: currentItem.id, locatorID: firstBlock.locatorID, ratio: retainedRatio)
+                store.saveArticleReadingProgress(for: currentItem, locatorID: firstBlock.locatorID, ratio: retainedRatio)
             }
             return
         }

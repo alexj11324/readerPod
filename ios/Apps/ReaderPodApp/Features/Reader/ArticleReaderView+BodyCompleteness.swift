@@ -289,27 +289,6 @@ extension ArticleReaderView {
 
     // MARK: - Top-Right Liquid Glass Toolbar Group & Article Actions
 
-    @ViewBuilder
-    func readerPlayButton(currentItem: LibraryItemViewModel, blocks: [ContentBlock]) -> some View {
-        let isActiveOnArticle = isAudioActiveOnThisArticle
-        let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: currentItem)
-        ReaderListenToolbarButton(
-            isPlaying: isActiveOnArticle && store.audioPlayer.isPlaying,
-            isBuffering: isActiveOnArticle && store.audioPlayer.isBuffering,
-            isSessionActiveOnArticle: isActiveOnArticle,
-            isDarkSurface: isOverDarkMasthead || effectiveThemeColorScheme == .dark
-        ) {
-            if isActiveOnArticle {
-                store.audioPlayer.togglePlayPause()
-            } else {
-                let startLocator = currentItem.progressRatio >= 0.95
-                    ? blocks.first?.locatorID
-                    : (scrollMetrics.activeLocatorID ?? scrollMetrics.centeredLocatorID)
-                startAudio(startingAt: startLocator, expandPlayer: false, blocks: blocks)
-            }
-        }
-    }
-
     var isActivelyTranslatingThisArticle: Bool {
         languageMode != .original
             && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
