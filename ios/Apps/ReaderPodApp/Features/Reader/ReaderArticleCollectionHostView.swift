@@ -199,6 +199,14 @@ struct ReaderArticleCollectionSnapshot {
         "\(appearanceLayoutKey)|\(languageMode.rawValue)|\(targetLanguage.rawValue)|\(ReaderBlockHeightEngine.activeContentSizeCategory())"
     }
 
+    var canRunHeaderActions: Bool {
+        !isPaywallHandoff && ArticleReaderView.canRunFullArticleFeatures(for: item, blocks: blocks)
+    }
+
+    var accessBannerStateSignature: String {
+        "\(item.accessState.rawValue)|\(item.importStatus)|\(item.fallbackReason ?? "")"
+    }
+
     var visualStyleSignature: String {
         "\(layoutMetricsSignature)|\(appearance.theme.rawValue)|\(systemColorScheme == .dark ? "d" : "l")"
     }
@@ -392,7 +400,7 @@ extension ReaderArticleCollectionCoordinator {
         case .loadingSkeleton:
             return "loading|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|\(snapshot.showBrandMasthead)"
         case .header:
-            return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
+            return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|pw:\(snapshot.isPaywallHandoff)|ha:\(snapshot.canRunHeaderActions)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
         case .summary:
             return "summary|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)"
         case .hero:
@@ -400,7 +408,7 @@ extension ReaderArticleCollectionCoordinator {
         case .translationBanner:
             return "trbanner|\(snapshot.articleKey)|\(snapshot.targetLanguage.rawValue)|\(snapshot.isDeviceOffline)|\(snapshot.visualStyleSignature)"
         case .accessBanner:
-            return "access|\(snapshot.item.accessState.rawValue)|\(snapshot.item.fallbackReason ?? "")|\(snapshot.visualStyleSignature)"
+            return "access|\(snapshot.item.accessState.rawValue)|\(snapshot.item.importStatus)|\(snapshot.item.fallbackReason ?? "")|\(snapshot.visualStyleSignature)"
         case .unavailableFallback:
             return "unavail|\(snapshot.visualStyleSignature)"
         case .paywallHandoff:
@@ -458,6 +466,7 @@ extension ReaderArticleCollectionCoordinator {
             }
 
         case .header:
+            let canRunHeaderActions = snap.canRunHeaderActions
             ArticleReaderHeaderView(
                 item: snap.item,
                 languageMode: snap.languageMode,
@@ -468,15 +477,15 @@ extension ReaderArticleCollectionCoordinator {
                 authorID: snap.resolvedAuthorID,
                 preResolvedAvatarURL: snap.resolvedAuthorAvatarURL,
                 formattedPublishDate: snap.formattedPublishDate,
-                showReadingTime: !snap.isPaywallHandoff && snap.item.shouldDisplayReadingTime,
+                showReadingTime: canRunHeaderActions && snap.item.shouldDisplayReadingTime,
                 showsPublicationMasthead: snap.showBrandMasthead,
                 mastheadPublicationTitle: snap.mastheadTitle,
                 isSummaryExpanded: snap.isSummaryExpanded,
                 isTranslating: snap.isActivelyTranslating,
                 isLoading: false,
                 onTapAuthor: cbs.onTapAuthor,
-                onTapSummary: snap.isPaywallHandoff ? nil : cbs.onToggleSummary,
-                onToggleTranslate: snap.isPaywallHandoff ? nil : cbs.onToggleTranslate
+                onTapSummary: canRunHeaderActions ? cbs.onToggleSummary : nil,
+                onToggleTranslate: canRunHeaderActions ? cbs.onToggleTranslate : nil
             )
 
         case .summary:
@@ -512,6 +521,7 @@ extension ReaderArticleCollectionCoordinator {
         case .accessBanner:
             AccessStateBannerView(
                 accessState: snap.item.accessState,
+                importStatus: snap.item.importStatus,
                 fallbackReason: snap.item.fallbackReason,
                 surfaceColor: snap.appearance.theme.secondarySurfaceColor(for: snap.systemColorScheme),
                 onOpenOriginal: cbs.onOpenOriginal,
@@ -587,6 +597,44 @@ extension ReaderArticleCollectionCoordinator {
             )
         }
     }
+    func handleAccessOrHeaderMetadataTransition(
+        previous: ReaderArticleCollectionSnapshot,
+        next: ReaderArticleCollectionSnapshot,
+        in collectionView: UICollectionView?
+    ) -> Bool {
+        let accessChanged = previous.accessBannerStateSignature != next.accessBannerStateSignature
+        let headerActionsChanged = previous.canRunHeaderActions != next.canRunHeaderActions
+        guard accessChanged || headerActionsChanged else { return false }
+        var invalidated: Set<String> = []
+        if accessChanged { invalidated.insert(ReaderCollectionItem.accessBanner.id) }
+        if headerActionsChanged { invalidated.insert(ReaderCollectionItem.header.id) }
+        ReaderChromeHeightCache.shared.invalidate(articleID: next.articleKey, itemIDs: invalidated)
+        if let cv = collectionView {
+            for itemID in invalidated {
+                guard let idx = items.firstIndex(where: { $0.id == itemID }),
+                      let cell = cv.cellForItem(at: IndexPath(item: idx, section: 0)) as? ReaderHostedSwiftUICell else {
+                    continue
+                }
+                configureHostedCell(cell, for: items[idx], force: true)
+                cell.setNeedsLayout()
+                cell.layoutIfNeeded()
+                let width = layout.columnWidth(for: cv.bounds.width)
+                if width > 0 {
+                    let measured = cell.contentView.systemLayoutSizeFitting(
+                        CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+                        withHorizontalFittingPriority: .required,
+                        verticalFittingPriority: .fittingSizeLevel
+                    )
+                    if measured.height.isFinite, measured.height > 0 {
+                        _ = layout.applyMeasuredHeight(ceil(measured.height), forItemAt: idx, in: cv)
+                    }
+                }
+            }
+            cv.setNeedsLayout()
+        }
+        return true
+    }
+
     func defaultEstimatedChromeHeight(for item: ReaderCollectionItem, columnWidth: CGFloat) -> CGFloat {
         switch item {
         case .masthead: return 68

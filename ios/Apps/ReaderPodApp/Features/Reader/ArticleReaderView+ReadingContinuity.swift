@@ -20,7 +20,10 @@ extension ArticleReaderView {
 
     static func computeDisplayBlocks(for item: LibraryItemViewModel) -> [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: item)
-            .filter { !$0.plainText.hasPrefix("Queued for extraction") }
+            .filter {
+                !$0.plainText.hasPrefix("Queued for extraction")
+                    && !$0.plainText.hasPrefix("Extraction failed")
+            }
         if let first = enriched.first,
            first.blockType == "heading",
            first.plainText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -54,7 +57,8 @@ extension ArticleReaderView {
     ) -> Bool {
         guard item.accessState != .paywallPreview,
               item.accessState != .fetchFailed,
-              item.accessState != .unsupportedFormat else {
+              item.accessState != .unsupportedFormat,
+              !isPlaceholderOnlyBlocks(for: item, blocks: blocks) else {
             return false
         }
         return blocks.contains {

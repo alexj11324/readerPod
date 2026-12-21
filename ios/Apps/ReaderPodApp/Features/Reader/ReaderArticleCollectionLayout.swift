@@ -82,6 +82,12 @@ final class ReaderChromeHeightCache {
         }
     }
 
+    func invalidate(articleID: String, itemIDs: Set<String>) {
+        guard !itemIDs.isEmpty else { return }
+        entries = entries.filter { !($0.key.articleID == articleID && itemIDs.contains($0.key.itemID)) }
+        accessOrder.removeAll { $0.articleID == articleID && itemIDs.contains($0.itemID) }
+    }
+
     func clearAll() {
         entries.removeAll()
         accessOrder.removeAll()

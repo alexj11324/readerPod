@@ -319,4 +319,36 @@ struct ReaderScrollPerformanceContractTests {
         }
         #expect(source.components(separatedBy: .newlines).count <= 1200, "AuthorDetailView.swift must remain <= 1200 lines")
     }
+
+    @Test func readerRelatedNotesNeverMountsTopOverlayAndAccessBannerNeverShowsGreenShield() throws {
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let relatedSource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+RelatedNotes.swift")
+        let supportSource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ReaderSupportViews.swift")
+        let appStoreSource = try loadAppSource(relativePath: Self.appStorePath)
+
+        // 1. Related Notes pill MUST live in the bottom overlay stack, NEVER colliding with top Masthead/Author/Title.
+        let topOverlayBlock = try extractBlock(containing: ".overlay(alignment: .top)", in: readerSource)
+        #expect(!topOverlayBlock.contains("relatedNotes"), "Top overlay must host only HN switcher — never Related Notes pill")
+        #expect(readerSource.contains("relatedNotesBottomOverlay("))
+        #expect(relatedSource.contains("enum RelatedNotesOverlayPolicy"))
+        #expect(relatedSource.contains("struct ReaderRelatedNotesBottomOverlay"))
+        #expect(!relatedSource.contains("showBrandMasthead ? 74"), "Hardcoded topPadding 74pt collided with Author row and must stay removed")
+
+        // 2. AccessStateBannerView MUST NEVER render a green checkmark.shield / Full Text Available state.
+        let accessBannerBlock = try extractBlock(containing: "public struct AccessStateBannerView: View", in: supportSource)
+        #expect(!accessBannerBlock.contains("checkmark.shield"), "AccessStateBannerView must never render green checkmark.shield")
+        #expect(!accessBannerBlock.contains("Full Text Available"), "AccessStateBannerView must never claim Full Text Available on error/incomplete banners")
+        #expect(accessBannerBlock.contains("resolvedBannerKind("))
+
+        // 3. markExtractionFailed MUST set accessState = .fetchFailed and NEVER inject mixed-language English error prose.
+        let markFailedBlock = try extractBlock(containing: "func markExtractionFailed(", in: appStoreSource)
+        #expect(markFailedBlock.contains("updated.accessState = .fetchFailed"))
+        #expect(markFailedBlock.contains("Self.hasReadableArticleBody(updated)"))
+        #expect(!markFailedBlock.contains("Open the original link in Safari or retry later."), "Never dump unlocalized mixed-language error prose into article blocks")
+
+        // 4. Production fetchAndExtractResult MUST delegate directly to runAdmittedExtractionPipeline (zero shadow test copy).
+        let extractorSource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift")
+        let fetchEntrypointBlock = try extractBlock(containing: "public static func fetchAndExtractResult(", in: extractorSource)
+        #expect(fetchEntrypointBlock.contains("runAdmittedExtractionPipeline("))
+    }
 }

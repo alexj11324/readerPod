@@ -26,6 +26,8 @@ extension IntegrationsError: CoreErrorCategorizable {
 extension ExtractionError: CoreErrorCategorizable {
     public func toAppNetworkErrorCategory(isDeviceOffline: Bool) -> AppNetworkErrorCategory {
         switch self {
+        case .signInRequired:
+            return .unauthorized
         case .httpStatus(let code):
             return .fromHTTPStatus(code)
         case .emptyResponse, .unreadableContent:
