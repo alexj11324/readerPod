@@ -293,9 +293,14 @@ struct ReaderCollectionEngineTests {
     }
 
     private func makeRestoredReader(
-        db: ReaderPodDatabase, index: Int, width: CGFloat, onFlush: @escaping (String?) -> Void = { _ in }
+        db: ReaderPodDatabase, index: Int, width: CGFloat,
+        seed: LibraryItemViewModel = ReaderContinuityAcceptanceSeed.makeSeedItem(),
+        languageMode: ReaderLanguageMode = .bilingual,
+        heroURL: URL? = nil,
+        audioTick: AudioPlaybackTickState? = nil,
+        onOpenNextArticle: @escaping () -> Void = {},
+        onFlush: @escaping (String?) -> Void = { _ in }
     ) -> (ReaderArticleCollectionViewController, ReaderArticleCollectionCoordinator) {
-        let seed = ReaderContinuityAcceptanceSeed.makeSeedItem()
         let store = ReaderPodAppStore(
             database: db,
             seedItems: [seed],
@@ -322,8 +327,8 @@ struct ReaderCollectionEngineTests {
             blocks: seed.blocks.map { ($0.locatorID, $0.blockType) },
             fontSize: appearance.fontSize,
             userLineSpacing: appearance.lineSpacing,
-            isCJKDominant: true,
-            isBilingual: true,
+            isCJKDominant: languageMode != .original,
+            isBilingual: languageMode == .bilingual,
             stackBaseSpacing: Double(stackBase)
         )
 
@@ -332,7 +337,7 @@ struct ReaderCollectionEngineTests {
             store: store,
             blocks: seed.blocks,
             previewTextBlocks: seed.blocks,
-            languageMode: .bilingual,
+            languageMode: languageMode,
             targetLanguage: .zhHans,
             detectedArticleLanguage: "en",
             articleContentVersion: 1,
@@ -345,21 +350,21 @@ struct ReaderCollectionEngineTests {
             effectiveThemeColorScheme: .light,
             mastheadDomain: "readerpod.app",
             mastheadTitle: "ReaderPod",
-            showBrandMasthead: false,
+            showBrandMasthead: heroURL != nil,
             isAwaitingExtraction: false,
             isPaywallHandoff: false,
             isSummaryExpanded: false,
             heroVideo: nil,
-            heroBannerURL: nil,
+            heroBannerURL: heroURL,
             articleRefererURL: nil,
             heroLoadFailed: false,
             showsTranslationBanner: false,
             showsAccessBanner: false,
             isActivelyTranslating: false,
-            isAudioActiveOnThisArticle: false,
-            isPlayingAudio: false,
-            resolvedAudioLocator: nil,
-            audioTickState: nil,
+            isAudioActiveOnThisArticle: audioTick != nil,
+            isPlayingAudio: audioTick != nil,
+            resolvedAudioLocator: audioTick == nil ? nil : targetLocator,
+            audioTickState: audioTick,
             followsAudioPlayback: false,
             findController: ReaderDocumentFindController(),
             findHighlightSignature: "hidden",
@@ -410,7 +415,7 @@ struct ReaderCollectionEngineTests {
             onUserStartedScrollingDuringAudio: {},
             onPrefetchImages: {},
             onFlushReadingProgress: { _ in onFlush(scrollMetrics.pendingProgressBlock?.locatorID) },
-            onOpenNextArticle: {}
+            onOpenNextArticle: onOpenNextArticle
         )
 
         let coordinator = ReaderArticleCollectionCoordinator(
@@ -433,6 +438,302 @@ struct ReaderCollectionEngineTests {
         vc.updateSafeAreaInsets(EdgeInsets(top: 108, leading: 0, bottom: 34, trailing: 0))
         vc.collectionView.layoutIfNeeded()
         return (vc, coordinator)
+    }
+
+    private final class ReaderTestHost: UIViewController {
+        var onAppear: (() -> Void)?
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            onAppear?()
+            onAppear = nil
+        }
+    }
+
+    @Test("Pulling past the top clips the hero at the window edge without resizing it or moving the header")
+    func hostedHeroKeepsItsWidthAndPositionDuringTopBounce() async throws {
+        try await checkHostedBounce(viewport: CGSize(width: 402, height: 874))
+        try await checkHostedBounce(viewport: CGSize(width: 834, height: 1194))
+    }
+
+    private func paintedPixelsPerRow(
+        in view: UIView, region: CGRect, matching: (UInt8, UInt8, UInt8) -> Bool
+    ) throws -> [Int] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(bounds: region, format: format).image { _ in
+            _ = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+        }
+        let raster = try #require(image.cgImage)
+        let strideBytes = raster.width * 4
+        var pixels = [UInt8](repeating: 0, count: strideBytes * raster.height)
+        try pixels.withUnsafeMutableBytes { buffer in
+            let context = try #require(CGContext(
+                data: buffer.baseAddress, width: raster.width, height: raster.height,
+                bitsPerComponent: 8, bytesPerRow: strideBytes, space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            context.draw(raster, in: CGRect(x: 0, y: 0, width: raster.width, height: raster.height))
+        }
+        return (0..<raster.height).map { row in
+            stride(from: row * strideBytes, to: (row + 1) * strideBytes, by: 4).count { i in
+                pixels[i + 3] > 128 && matching(pixels[i], pixels[i + 1], pixels[i + 2])
+            }
+        }
+    }
+
+    private func checkHostedBounce(viewport: CGSize) async throws {
+        let url = try #require(URL(string: "https://cdn.readerpod.test/reader-bounce.png"))
+        let size = CGSize(width: 300, height: 200)
+        let image = UIGraphicsImageRenderer(size: size).image { context in
+            UIColor.magenta.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+        RemoteImageCache.shared.seedMemoryCache(image, for: url)
+        var seed = ReaderContinuityAcceptanceSeed.makeSeedItem()
+        seed.sourceType = .xArticle
+        seed.authorAvatarURL = url.absoluteString
+        seed.title = "What a Long Voyage Can Teach Us About Returning Home"
+        seed.blocks[0] = ContentBlock(
+            locatorID: "heading-after-hero", position: 0, blockType: "heading", level: 2,
+            plainText: "In the last light before we turned for home, the tall ships disappeared behind the harbor wall and the last ferry left the pier."
+        )
+        let (vc, coordinator) = makeRestoredReader(
+            db: try .inMemory(), index: 0, width: viewport.width, seed: seed, languageMode: .original, heroURL: url
+        )
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try #require(scenes.first { $0.keyWindow != nil })
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(origin: .zero, size: viewport)
+        let parent = ReaderTestHost()
+        window.rootViewController = parent
+        await withCheckedContinuation { continuation in
+            parent.onAppear = { continuation.resume() }
+            window.isHidden = false
+        }
+        defer { window.isHidden = true }
+        #expect(!window.isKeyWindow)
+        parent.addChild(vc)
+        vc.view.frame = CGRect(origin: .zero, size: viewport)
+        parent.view.addSubview(vc.view)
+        vc.didMove(toParent: parent)
+        defer {
+            vc.willMove(toParent: nil)
+            vc.view.removeFromSuperview()
+            vc.removeFromParent()
+        }
+        let cv = vc.collectionView
+        vc.updateSafeAreaInsets(EdgeInsets(top: 116, leading: 0, bottom: 34, trailing: 0))
+        vc.additionalSafeAreaInsets = UIEdgeInsets(
+            top: max(0, cv.contentInset.top - vc.view.safeAreaInsets.top), left: 0,
+            bottom: max(0, cv.contentInset.bottom - vc.view.safeAreaInsets.bottom), right: 0
+        )
+        let item = try #require(coordinator.layout.index(forItemID: ReaderCollectionItem.hero.id))
+        let path = IndexPath(item: item, section: 0)
+        let headingPath = IndexPath(item: item + 1, section: 0)
+        coordinator.scrollViewWillBeginDragging(cv)
+        let top = -cv.adjustedContentInset.top
+        cv.setContentOffset(CGPoint(x: 0, y: top), animated: false)
+        vc.view.layoutIfNeeded()
+        try #require(abs(cv.bounds.width - viewport.width) < 0.5)
+        try #require(cv.safeAreaInsets.bottom > 0)
+        let hero = try #require(cv.cellForItem(at: path) as? ReaderHostedSwiftUICell)
+        let start = hero.convert(hero.bounds, to: vc.view)
+        let heading = try #require(cv.cellForItem(at: headingPath) as? ReaderHostedSwiftUICell)
+        let headingStart = heading.convert(heading.bounds, to: vc.view)
+        try #require(headingStart.minY >= start.maxY && headingStart.height > 44)
+
+        func headingInk(_ cell: UIView) throws -> ClosedRange<Int> {
+            let rows = try paintedPixelsPerRow(in: cell, region: cell.bounds) { max($0, $1, $2) < 128 }
+            let first = try #require(rows.firstIndex { $0 > 1 })
+            let last = try #require(rows.lastIndex { $0 > 1 })
+            return first...last
+        }
+        func checkedCell(at path: IndexPath, from original: CGRect, pull: CGFloat) throws -> ReaderHostedSwiftUICell {
+            let cell = try #require(cv.cellForItem(at: path) as? ReaderHostedSwiftUICell)
+            let frame = cell.convert(cell.bounds, to: vc.view)
+            let attrs = try #require(coordinator.layout.layoutAttributesForItem(at: path))
+            let fit = cell.preferredLayoutAttributesFitting(attrs)
+            #expect(abs(fit.size.height - original.height) < 0.5)
+            #expect(abs(frame.minY - original.minY - pull) < 0.5)
+            #expect(abs(frame.height - original.height) < 0.5)
+            #expect(abs(frame.width - original.width) < 0.5)
+            return cell
+        }
+
+        let originalInk = try headingInk(heading)
+        let safeBottom = viewport.height - cv.safeAreaInsets.bottom
+        func crossesBottomEdge(_ cell: UIView) -> Bool {
+            let frame = cell.convert(cell.bounds, to: vc.view)
+            return frame.minY < safeBottom && frame.maxY > safeBottom
+        }
+        let headingPull = max(0, round(safeBottom - headingStart.maxY + 18))
+        let heroPull = max(0, round(safeBottom - start.maxY + 18))
+        let deepPull = round(viewport.height - start.maxY + start.height * 0.4)
+        try #require(deepPull > 0)
+        var crossedHero = false
+        var crossedHeading = false
+        for pull in [0, headingPull, heroPull, deepPull, heroPull, headingPull, 0] {
+            cv.setContentOffset(CGPoint(x: 0, y: top - pull), animated: false)
+            vc.view.layoutIfNeeded()
+            #expect(abs(cv.contentOffset.y - (top - pull)) < 0.5)
+            let live = try checkedCell(at: path, from: start, pull: pull)
+            crossedHero = crossedHero || crossesBottomEdge(live)
+            if headingStart.minY + pull < viewport.height - 1 {
+                let subtitle = try checkedCell(at: headingPath, from: headingStart, pull: pull)
+                #expect(subtitle.frame.minY >= live.frame.maxY)
+                if headingStart.maxY + pull <= viewport.height {
+                    crossedHeading = crossedHeading || crossesBottomEdge(subtitle)
+                    let ink = try headingInk(subtitle)
+                    // Allow one raster row of antialiasing, never a lost line or a shifted heading.
+                    #expect(abs(ink.lowerBound - originalInk.lowerBound) <= 1)
+                    #expect(abs(ink.upperBound - originalInk.upperBound) <= 1)
+                }
+            }
+
+            // A full-width cell can still contain a shrunken aspect-fit image.
+            let strip = CGRect(x: 0, y: 32, width: live.bounds.width, height: 1)
+            let painted = try paintedPixelsPerRow(in: live, region: strip) {
+                $0 > 200 && $1 < 50 && $2 > 200
+            }
+            let width = try #require(painted.first)
+            #expect(CGFloat(width) >= start.width - 4, "Only the hairline border may cover the cached image")
+        }
+        #expect(crossedHero && crossedHeading, "Both hosted rows must pass through the bottom safe area")
+    }
+
+    @Test("Reversing onto a prepared paragraph restores live translation, spoken ink and measured height")
+    func preparedParagraphResumesLiveUpdatesAfterScrollReversal() async throws {
+        var seed = ReaderContinuityAcceptanceSeed.makeSeedItem()
+        let index = 20
+        let block = ContentBlock(
+            locatorID: "reversal-paragraph", position: index, blockType: "paragraph",
+            plainText: "Careful readers often return to the sentence they just passed."
+        )
+        seed.blocks[index] = block
+        let tick = AudioPlaybackTickState()
+        tick.spokenText = block.plainText
+        let (vc, coordinator) = makeRestoredReader(
+            db: try .inMemory(), index: index, width: 393, seed: seed, audioTick: tick
+        )
+        let cv = vc.collectionView
+        let item = try #require(coordinator.layout.index(forItemID: block.locatorID))
+        let path = IndexPath(item: item, section: 0)
+        let cell = try #require(cv.cellForItem(at: path) as? ReaderParagraphCollectionCell)
+        let translation = try #require(cell.secondaryTextViewForTesting)
+        let original = cell.primaryTextViewForTesting
+        let top = cell.convert(cell.bounds, to: vc.view).minY
+
+        // UIKit can return a prepared cell to display without a dequeue or prepareForReuse.
+        cv.delegate?.collectionView?(cv, didEndDisplaying: cell, forItemAt: path)
+        for (step, count) in [6, 1, 4].enumerated() {
+            let text = String(repeating: "读者常会回到刚刚读过的句子。", count: count)
+            LiveTranslationCache.shared.commitTranslationForTesting(
+                locatorID: block.locatorID, text: text, targetLanguage: .zhHans, articleID: seed.articleID
+            )
+            if step == 0 {
+                cv.delegate?.collectionView?(cv, willDisplay: cell, forItemAt: path)
+                #expect(translation.text == text, "The first frame back must include the translation received offscreen")
+            }
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+            cv.layoutIfNeeded()
+            #expect(translation.text == text)
+            #expect(abs(cell.bounds.height - translation.frame.maxY) < 1)
+            #expect(abs(cell.convert(cell.bounds, to: vc.view).minY - top) < 0.5)
+        }
+
+        tick.activeSpokenRange = NSRange(location: 0, length: 7)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        let ink = try #require(original.attributedText)
+        #expect(ink.string == block.plainText)
+        let spoken = try #require(ink.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? UIColor)
+        let upcoming = try #require(ink.attribute(.foregroundColor, at: ink.length - 1, effectiveRange: nil) as? UIColor)
+        #expect(spoken != upcoming)
+    }
+
+    @Test("A delayed fitting pass cannot replace measured prose with its old estimate")
+    func staleFittingPreservesMeasuredParagraphAndFollowingText() throws {
+        let (vc, coordinator) = makeRestoredReader(db: try .inMemory(), index: 3, width: 393)
+        let cv = vc.collectionView
+        let layout = coordinator.layout
+        let blocks = coordinator.snapshot.blocks
+        let item = try #require(layout.index(forItemID: blocks[30].locatorID))
+        let path = IndexPath(item: item, section: 0)
+        let estimate = try #require(layout.layoutAttributesForItem(at: path))
+        cv.setContentOffset(CGPoint(x: 0, y: estimate.frame.minY - cv.adjustedContentInset.top - 48), animated: false)
+        cv.layoutIfNeeded()
+        let cell = try #require(cv.cellForItem(at: path) as? ReaderParagraphCollectionCell)
+        let translation = try #require(cell.secondaryTextViewForTesting)
+        let textHeight = translation.frame.maxY
+        try #require(abs(estimate.size.height - textHeight) > 1, "The paragraph needs a real height correction")
+        let fitted = cell.preferredLayoutAttributesFitting(estimate)
+        if layout.shouldInvalidateLayout(forPreferredLayoutAttributes: fitted, withOriginalAttributes: estimate) {
+            _ = layout.invalidationContext(forPreferredLayoutAttributes: fitted, withOriginalAttributes: estimate)
+        }
+        let paragraph = try #require(layout.frame(forItemID: blocks[30].locatorID))
+        let following = try #require(layout.frame(forItemID: blocks[31].locatorID))
+        #expect(abs(paragraph.height - textHeight) < 1, "The cell must contain the final line without extra blank space")
+        #expect(following.minY >= paragraph.minY + textHeight)
+    }
+
+    @Test("Elastic pulls keep the reading viewport stable and open the next article only on armed release")
+    func elasticEdgesPreserveReadingPositionAndNextArticleGesture() throws {
+        for (width, count) in [(393, 40), (834, 1)] {
+            var seed = ReaderContinuityAcceptanceSeed.makeSeedItem()
+            seed.blocks = Array(seed.blocks.prefix(count))
+            var opened = 0
+            let (vc, coordinator) = makeRestoredReader(
+                db: try .inMemory(), index: count - 1, width: CGFloat(width), seed: seed,
+                onOpenNextArticle: { opened += 1 }
+            )
+            let cv = vc.collectionView
+            let metrics = coordinator.scrollMetrics
+            let pill = coordinator.bottomPillState
+            func drag(to y: CGFloat) {
+                cv.setContentOffset(CGPoint(x: 0, y: y), animated: false)
+                cv.layoutIfNeeded()
+                coordinator.scrollViewDidScroll(cv)
+            }
+
+            for atEnd in [false, true] {
+                coordinator.scrollViewWillBeginDragging(cv)
+                let top = -cv.adjustedContentInset.top
+                let end = max(top, cv.contentSize.height + cv.adjustedContentInset.bottom - cv.bounds.height)
+                let limit = atEnd ? end : top
+                drag(to: limit)
+                let readingFrames = metrics.blockFrames
+                try #require(!readingFrames.isEmpty)
+                let anchor = metrics.firstVisibleLocatorID
+                let progress = metrics.pendingProgressBlock?.locatorID
+                for distance in [32, 84, 144, 60, 0] {
+                    let offset = limit + CGFloat(atEnd ? distance : -distance)
+                    drag(to: offset)
+                    #expect(abs(cv.contentOffset.y - offset) < 0.5, "UIKit must remain free to bounce")
+                    #expect(metrics.blockFrames.keys == readingFrames.keys)
+                    for (id, frame) in readingFrames {
+                        let current = try #require(metrics.blockFrames[id])
+                        #expect(abs(current.minY - frame.minY) < 0.5)
+                        #expect(abs(current.maxY - frame.maxY) < 0.5)
+                    }
+                    #expect(metrics.firstVisibleLocatorID == anchor)
+                    #expect(metrics.pendingProgressBlock?.locatorID == progress)
+                    #expect(pill.isArmedForNextArticle == (atEnd && distance >= 84))
+                }
+                coordinator.scrollViewDidEndDragging(cv, willDecelerate: false)
+                #expect(opened == 0)
+            }
+
+            coordinator.scrollViewWillBeginDragging(cv)
+            drag(to: cv.contentOffset.y + 100)
+            coordinator.scrollViewDidEndDragging(cv, willDecelerate: true)
+            coordinator.scrollViewDidEndDecelerating(cv)
+            #expect(opened == 1)
+            #expect(!pill.isArmedForNextArticle)
+        }
     }
 
     @Test("ReaderArticleCollectionCoordinator restores mid-article on Frame 0 and compensates above-viewport height shifts at 0.0pt visual delta")
@@ -470,9 +771,9 @@ struct ReaderCollectionEngineTests {
     func restoredParagraphAndSettledProgressFollowRealCollectionCells() throws {
         for (initial, width) in [(8, 320), (20, 393), (26, 834)] {
             var flushed: [String?] = []
-            let (vc, coordinator) = makeRestoredReader(db: try .inMemory(), index: initial, width: CGFloat(width)) {
-                flushed.append($0)
-            }
+            let (vc, coordinator) = makeRestoredReader(
+                db: try .inMemory(), index: initial, width: CGFloat(width), onFlush: { flushed.append($0) }
+            )
             let cv = vc.collectionView
             let layout = coordinator.layout
             let blocks = coordinator.snapshot.blocks

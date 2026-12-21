@@ -21,6 +21,7 @@ struct ReaderPixelAnchor: Equatable {
 struct ReaderCollectionLayoutItem: Equatable {
     let id: String
     let isFullBleed: Bool
+    let usesHostedSizing: Bool
     let extraTopSpacing: CGFloat
     let extraBottomSpacing: CGFloat
     var zIndex: Int
@@ -28,12 +29,14 @@ struct ReaderCollectionLayoutItem: Equatable {
     init(
         id: String,
         isFullBleed: Bool = false,
+        usesHostedSizing: Bool = true,
         extraTopSpacing: CGFloat = 0,
         extraBottomSpacing: CGFloat = 0,
         zIndex: Int = 0
     ) {
         self.id = id
         self.isFullBleed = isFullBleed
+        self.usesHostedSizing = usesHostedSizing
         self.extraTopSpacing = extraTopSpacing
         self.extraBottomSpacing = extraBottomSpacing
         self.zIndex = zIndex
@@ -176,6 +179,37 @@ final class ReaderArticleCollectionLayout: UICollectionViewLayout {
             return nil
         }
         return cachedAttributes[index].frame
+    }
+
+    func visibleBlocks(in viewport: CGRect, content: [ReaderCollectionItem]) -> (
+        ids: Set<String>, frames: [String: ReaderBlockVerticalFrame], firstTranslatableID: String?
+    ) {
+        var allFrames: [String: ReaderBlockVerticalFrame] = [:]
+        var textFrames: [String: ReaderBlockVerticalFrame] = [:]
+        var firstTranslatableID: String?
+        // Layout attributes are in article order, including any chrome before the first block.
+        for attrs in layoutAttributesForElements(in: viewport) ?? [] {
+            let index = attrs.indexPath.item
+            guard content.indices.contains(index), case .block(let block) = content[index],
+                  attrs.frame.maxY > viewport.minY, attrs.frame.minY < viewport.maxY else { continue }
+            let frame = ReaderBlockVerticalFrame(
+                locatorID: block.locatorID,
+                minY: Double(attrs.frame.minY - viewport.minY),
+                maxY: Double(attrs.frame.maxY - viewport.minY)
+            )
+            allFrames[block.locatorID] = frame
+            if LiveTranslationCache.isTranslatableBlock(block) {
+                if firstTranslatableID == nil,
+                   TranslationViewportPlanner.isFrameVisible(frame, viewportHeight: Double(viewport.height)) {
+                    firstTranslatableID = block.locatorID
+                }
+            } else if block.blockType == "image" || block.blockType == "video" || block.blockType == "cover"
+                        || block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                continue
+            }
+            textFrames[block.locatorID] = frame
+        }
+        return (Set(allFrames.keys), textFrames.isEmpty ? allFrames : textFrames, firstTranslatableID)
     }
 
     func updateZIndex(_ zIndex: Int, forItemID itemID: String) {
@@ -478,6 +512,7 @@ final class ReaderArticleCollectionLayout: UICollectionViewLayout {
         let index = preferredAttributes.indexPath.item
         guard preferredAttributes.indexPath.section == 0,
               itemHeights.indices.contains(index),
+              items[index].usesHostedSizing,
               preferredAttributes.size.height.isFinite else {
             return false
         }
@@ -505,6 +540,7 @@ final class ReaderArticleCollectionLayout: UICollectionViewLayout {
         let index = preferredAttributes.indexPath.item
         guard preferredAttributes.indexPath.section == 0,
               itemHeights.indices.contains(index),
+              items[index].usesHostedSizing,
               preferredAttributes.size.height.isFinite else {
             return context
         }

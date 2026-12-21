@@ -10,6 +10,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class ReaderBottomPillState {
+    static let nextArticleThreshold: CGFloat = 84
     var isNearArticleEnd: Bool = false
     var bottomOverscroll: CGFloat = 0
     var isArmedForNextArticle: Bool = false
@@ -21,6 +22,30 @@ final class ReaderBottomPillState {
     }
 }
 
+/// Move the pill's anchor and its position together so a label change stays centered in one layout pass.
+private struct ReaderPullPillLayout: Layout {
+    var progress: CGFloat
+
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let size = subviews.first?.sizeThatFits(proposal) ?? .zero
+        return CGSize(width: proposal.width ?? size.width, height: size.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        let fraction = progress / 2
+        subviews.first?.place(
+            at: CGPoint(x: bounds.minX + bounds.width * fraction, y: bounds.midY),
+            anchor: UnitPoint(x: fraction, y: 0.5),
+            proposal: ProposedViewSize(bounds.size)
+        )
+    }
+}
+
 /// Bottom floating reader controls (`More like this` + continuous spring `Next` pill).
 /// Note: Custom `ReaderFindBarView` was retired in ADR-0047 in favor of Apple's native
 /// `UIFindInteraction` + custom `ReaderFindSession` (`ReaderNativeFindHost.swift`).
@@ -29,8 +54,7 @@ struct ReaderBottomFloatingPills: View {
     let onMoreLikeThis: () -> Void
     let onNextArticle: () -> Void
 
-    @State private var containerWidth: CGFloat = 0
-    @State private var pillWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Group {
@@ -53,13 +77,11 @@ struct ReaderBottomFloatingPills: View {
         let isArmedForNextArticle = state.isArmedForNextArticle
 
         // Continuous 1:1 rubber-band progress (0 = bottom-left "More like this", 1 = dead center "Release for next")
-        let linearProgress = min(max(bottomOverscroll / 84.0, 0), 1.0)
+        let linearProgress = reduceMotion ? 0 : bottomOverscroll / ReaderBottomPillState.nextArticleThreshold
         let easedProgress = 1.0 - pow(1.0 - linearProgress, 2.0)
-        let maxCenterOffset = max(0, (containerWidth - pillWidth) / 2.0 - 16.0)
-        let horizontalOffset = isArmedForNextArticle ? maxCenterOffset : (maxCenterOffset * easedProgress)
         let liftScale = 1.0 + (0.04 * easedProgress)
 
-        return HStack(spacing: 0) {
+        return ReaderPullPillLayout(progress: easedProgress) {
             if isNearArticleEnd || bottomOverscroll > 0 || isArmedForNextArticle {
                 Button {
                     if isArmedForNextArticle {
@@ -71,36 +93,23 @@ struct ReaderBottomFloatingPills: View {
                     HStack(spacing: 7) {
                         Image(systemName: isArmedForNextArticle ? "arrow.down" : "square.stack")
                             .font(.subheadline.weight(.semibold))
-                            .contentTransition(.symbolEffect(.replace))
                         Text(isArmedForNextArticle ? "Release for next" : "More like this")
                             .font(.subheadline.weight(.medium))
                     }
+                    .contentTransition(.identity)
+                    .transaction { $0.animation = nil }
                     .foregroundStyle(.primary)
                     .padding(.horizontal, isArmedForNextArticle ? 20 : 16)
                     .frame(minHeight: 44)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.readerPodGlassCapsule)
-                .onGeometryChange(for: CGFloat.self) { geo in
-                    geo.size.width
-                } action: { newWidth in
-                    pillWidth = newWidth
-                }
                 .scaleEffect(liftScale)
-                .offset(x: horizontalOffset)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .transition(reduceMotion ? AnyTransition.identity : .move(edge: .bottom).combined(with: .opacity))
                 .accessibilityLabel(isArmedForNextArticle ? "Release for next article" : "More like this")
             }
-
-            Spacer(minLength: 0)
         }
         .padding(.horizontal, 16)
-        .onGeometryChange(for: CGFloat.self) { geo in
-            geo.size.width
-        } action: { newWidth in
-            containerWidth = newWidth
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.82), value: isArmedForNextArticle)
-        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: isNearArticleEnd)
+        .animation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.86), value: isNearArticleEnd)
     }
 }

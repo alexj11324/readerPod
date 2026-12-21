@@ -42,6 +42,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
     private var representableUpdateDepth: Int = 0
     private var exactMeasuredItemIDs: Set<String> = []
     private var lastReportedScrolledPastMasthead: Bool?
+    private var openingTranslationLocatorID: String?
 
     func performRepresentableUpdate(_ body: () -> Void) {
         representableUpdateDepth += 1
@@ -199,6 +200,8 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         }
 
         items = nextItems
+        openingTranslationLocatorID = snapshot.blocks.first(where: { LiveTranslationCache.isTranslatableBlock($0) })?.locatorID
+            ?? snapshot.blocks.first?.locatorID
         lastItemStructureSignature = nextStructureSignature
         exactMeasuredItemIDs.removeAll()
 
@@ -563,6 +566,23 @@ final class ReaderArticleCollectionCoordinator: NSObject,
 
     func collectionView(
         _ collectionView: UICollectionView,
+        willDisplay cell: UICollectionViewCell,
+        forItemAt indexPath: IndexPath
+    ) {
+        // A quick reversal can redisplay a prepared cell without a new dequeue.
+        guard let paragraph = cell as? ReaderParagraphCollectionCell,
+              paragraph.needsDisplayConfiguration,
+              items.indices.contains(indexPath.item),
+              case .block(let block) = items[indexPath.item] else { return }
+        let width = layout.columnWidth(for: resolvedViewportWidth(in: collectionView))
+        paragraph.configure(
+            with: makeParagraphConfiguration(for: block, columnWidth: width),
+            notifyHeightChangeIfNeeded: true
+        )
+    }
+
+    func collectionView(
+        _ collectionView: UICollectionView,
         didEndDisplaying cell: UICollectionViewCell,
         forItemAt indexPath: IndexPath
     ) {
@@ -672,50 +692,26 @@ final class ReaderArticleCollectionCoordinator: NSObject,
         guard snapshot.isReaderForegroundVisible else { return }
         let topInset = collectionView.adjustedContentInset.top
         let bottomInset = collectionView.adjustedContentInset.bottom
-        let visibleTopY = collectionView.contentOffset.y + topInset
         let viewportH = max(1, collectionView.bounds.height - topInset - bottomInset)
+        // Keep reading anchors inside the article throughout UIKit's elastic bounce.
+        let visibleTopY = max(0, min(collectionView.contentOffset.y + topInset, layout.collectionViewContentSize.height - viewportH))
+        let viewport = CGRect(x: 0, y: visibleTopY, width: collectionView.bounds.width, height: viewportH)
         scrollMetrics.viewportHeight = viewportH
-
-        var visibleIDs: Set<String> = []
-        var proseFrames: [String: ReaderBlockVerticalFrame] = [:]
-        var allBlockFrames: [String: ReaderBlockVerticalFrame] = [:]
-
-        for indexPath in collectionView.indexPathsForVisibleItems {
-            guard items.indices.contains(indexPath.item),
-                  case .block(let block) = items[indexPath.item],
-                  let attrs = layout.layoutAttributesForItem(at: indexPath),
-                  attrs.frame.height > 0 else {
-                continue
-            }
-            let localMinY = attrs.frame.minY - visibleTopY
-            let localMaxY = attrs.frame.maxY - visibleTopY
-            guard localMaxY > 0 && localMinY < viewportH else { continue }
-            visibleIDs.insert(block.locatorID)
-            let frame = ReaderBlockVerticalFrame(
-                locatorID: block.locatorID,
-                minY: Double(localMinY),
-                maxY: Double(localMaxY)
-            )
-            allBlockFrames[block.locatorID] = frame
-            if block.blockType != "image" && block.blockType != "video" && block.blockType != "cover"
-                && !block.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                proseFrames[block.locatorID] = frame
-            }
-        }
-
-        let visibilityChanged = visibleIDs != scrollMetrics.visibleLocatorIDs
+        let visible = layout.visibleBlocks(in: viewport, content: items)
+        let visibilityChanged = visible.ids != scrollMetrics.visibleLocatorIDs
         scrollMetrics.hasReportedVisibility = true
-        scrollMetrics.visibleLocatorIDs = visibleIDs
-        scrollMetrics.blockFrames = proseFrames.isEmpty ? allBlockFrames : proseFrames
+        scrollMetrics.visibleLocatorIDs = visible.ids
+        scrollMetrics.blockFrames = visible.frames
 
         let now = ProcessInfo.processInfo.systemUptime
         let isLocked = scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift(now: now)
-        if !isLocked && !snapshot.blocks.isEmpty && !visibleIDs.isEmpty {
-            let topIdx = scrollMetrics.translationAnchorIndex(
-                blocks: snapshot.blocks,
-                fallbackLocatorID: scrollMetrics.centeredLocatorID ?? scrollMetrics.activeLocatorID
-            )
-            let nextFirstVisible = snapshot.blocks[topIdx].locatorID
+        if !isLocked, !visible.ids.isEmpty, let openingTranslationLocatorID {
+            let fallback = (scrollMetrics.centeredLocatorID ?? scrollMetrics.activeLocatorID).flatMap {
+                layout.index(forItemID: $0) == nil ? nil : $0
+            }
+            let nextFirstVisible = visibleTopY < 48
+                ? openingTranslationLocatorID
+                : visible.firstTranslatableID ?? fallback ?? openingTranslationLocatorID
             let topChanged = nextFirstVisible != scrollMetrics.firstVisibleLocatorID
             if topChanged {
                 scrollMetrics.firstVisibleLocatorID = nextFirstVisible
@@ -726,7 +722,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             if let bestID = scrollMetrics.computeCenteredLocatorID(), bestID != scrollMetrics.centeredLocatorID {
                 scrollMetrics.centeredLocatorID = bestID
                 scrollMetrics.activeLocatorID = bestID
-                if let block = snapshot.blocks.first(where: { $0.locatorID == bestID }) {
+                if let index = layout.index(forItemID: bestID), case .block(let block) = items[index] {
                     scrollMetrics.pendingProgressBlock = block
                 }
             }
@@ -782,31 +778,21 @@ final class ReaderArticleCollectionCoordinator: NSObject,
             }
             let flushHandler = callbacks.onFlushReadingProgress
             emitSwiftUIStateUpdate {
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                    pillState.isNearArticleEnd = isNearEnd
-                }
+                pillState.isNearArticleEnd = isNearEnd
                 if shouldFlushShort {
                     flushHandler(false)
                 }
             }
         }
 
-        let nextOverscroll = scrollMetrics.isDraggingScroll ? roundedOverscroll : 0
-        if bottomPillState.bottomOverscroll != nextOverscroll {
+        let threshold = ReaderBottomPillState.nextArticleThreshold
+        let nextOverscroll = scrollMetrics.isDraggingScroll ? min(roundedOverscroll, threshold) : 0
+        let shouldArm = nextOverscroll >= threshold && !snapshot.store.audioPlayer.hasActiveSession
+        if bottomPillState.bottomOverscroll != nextOverscroll || bottomPillState.isArmedForNextArticle != shouldArm {
             let pillState = bottomPillState
             emitSwiftUIStateUpdate {
                 pillState.bottomOverscroll = nextOverscroll
-            }
-        }
-        let shouldArm = scrollMetrics.isDraggingScroll
-            && roundedOverscroll >= 84
-            && !snapshot.store.audioPlayer.hasActiveSession
-        if shouldArm != bottomPillState.isArmedForNextArticle {
-            let pillState = bottomPillState
-            emitSwiftUIStateUpdate {
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                    pillState.isArmedForNextArticle = shouldArm
-                }
+                pillState.isArmedForNextArticle = shouldArm
             }
         }
     }
@@ -1055,6 +1041,7 @@ final class ReaderArticleCollectionCoordinator: NSObject,
                     ReaderCollectionLayoutItem(
                         id: block.locatorID,
                         isFullBleed: false,
+                        usesHostedSizing: !item.isProseTextKitCell,
                         extraTopSpacing: CGFloat(spacing.top),
                         extraBottomSpacing: CGFloat(spacing.bottom),
                         zIndex: zIndex
