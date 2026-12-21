@@ -125,12 +125,6 @@ ruby -ryaml -rjson -e '
   if File.exist?(".mergify.yml")
     mergify_raw = File.read(".mergify.yml")
     mergify_doc = YAML.safe_load(mergify_raw, aliases: true)
-    required_contexts.each do |ctx|
-      unless mergify_raw.include?("check-success = #{ctx}")
-        errors << ".mergify.yml missing required check-success condition: `#{ctx}`"
-      end
-    end
-
     # 9. Modern Mergify Exclusive Mode guard (zero sunset pull_request_rules / delete_head_branch)
     if mergify_doc.is_a?(Hash)
       if mergify_doc.key?("pull_request_rules")
@@ -145,10 +139,27 @@ ruby -ryaml -rjson -e '
       end
       unless mergify_doc["merge_protections"].is_a?(Array) && !mergify_doc["merge_protections"].empty?
         errors << ".mergify.yml must define at least one rule in `merge_protections`"
+      else
+        # Queue routes, comments and rule descriptions do not require a
+        # successful check. Count active requirements covering all main PRs.
+        enforced = mergify_doc["merge_protections"].flat_map do |rule|
+          next [] unless rule.is_a?(Hash) && Array(rule["if"]).all? { |c| c.to_s.strip.match?(/\Abase\s*=\s*main\z/) }
+          Array(rule["success_conditions"]).filter_map do |condition|
+            condition.to_s.strip[/\Acheck-success\s*=\s*(.+)\z/, 1]
+          end
+        end
+        (required_contexts - enforced).each do |ctx|
+          errors << ".mergify.yml main merge protection is missing check-success = #{ctx}"
+        end
       end
       unless mergify_doc["queue_rules"].is_a?(Array) && !mergify_doc["queue_rules"].empty?
         errors << ".mergify.yml must define at least one queue in `queue_rules`"
       else
+        mergify_doc["queue_rules"].each do |rule|
+          if rule.is_a?(Hash) && rule.key?("speculative_checks")
+            errors << ".mergify.yml queue `#{rule["name"]}` uses retired speculative_checks. Set merge_queue.max_parallel_checks instead."
+          end
+        end
         default_q = mergify_doc["queue_rules"].find { |q| q.is_a?(Hash) && q["name"] == "default" }
         if default_q
           bs = default_q["batch_size"]
@@ -460,7 +471,7 @@ ruby -ryaml -rjson -e '
   end
 
   # Required baseline enterprise config files
-  %w[.github/dependabot.yml .github/CODEOWNERS .github/workflows/security-ci.yml .github/workflows/cancel-closed-pr-runs.yml].each do |req|
+  %w[.mergify.yml .github/dependabot.yml .github/CODEOWNERS .github/workflows/security-ci.yml .github/workflows/cancel-closed-pr-runs.yml].each do |req|
     errors << "Missing required enterprise CI file: #{req}" unless File.exist?(req)
   end
 
