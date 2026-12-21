@@ -115,6 +115,102 @@ final class CoreSpotlightIndexServiceTests: XCTestCase {
         )
     }
 
+    func testPrivateSpotlightOptInRequiresBothStoredChoices() throws {
+        // A legacy or interrupted update can leave a private flag with no active master switch.
+        let suite = "ReaderPodTests.spotlight.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let persistence = UserDefaultsSpotlightSettingsStore(suiteName: suite)
+        let choices: [Bool?] = [nil, false, true]
+        for enabled in choices {
+            for includePrivate in choices {
+                defaults.set(enabled, forKey: SpotlightPrivacySettings.enabledDefaultsKey)
+                defaults.set(includePrivate, forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey)
+                let expected = SpotlightPrivacySettings(
+                    isSpotlightIndexingEnabled: enabled == true,
+                    includePrivateNewslettersAndDocs: enabled == true && includePrivate == true
+                )
+                let context = "index=\(String(describing: enabled)), private=\(String(describing: includePrivate))"
+                XCTAssertEqual(persistence.loadSettings(), expected, context)
+                persistence.saveSettings(
+                    SpotlightPrivacySettings(
+                        isSpotlightIndexingEnabled: enabled == true,
+                        includePrivateNewslettersAndDocs: includePrivate == true
+                    )
+                )
+                let reopened = UserDefaultsSpotlightSettingsStore(suiteName: suite)
+                XCTAssertEqual(reopened.loadSettings(), expected, context)
+                XCTAssertEqual(
+                    defaults.bool(forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey),
+                    expected.includePrivateNewslettersAndDocs, context
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testReopeningSpotlightCannotRestorePrivateSearchAfterOptOut() async throws {
+        for available in [true, false] {
+            for enabled in [true, false] {
+                for includePrivate in [true, false] {
+                    let initial = SpotlightPrivacySettings(
+                        isSpotlightIndexingEnabled: enabled, includePrivateNewslettersAndDocs: includePrivate
+                    )
+                    let persistence = InMemorySpotlightSettingsStore(settings: initial)
+                    let service = CoreSpotlightIndexService(
+                        client: MockSpotlightIndexClient(isIndexingAvailable: available), settingsStore: persistence
+                    )
+                    let store = ReaderPodAppStore(
+                        database: try ReaderPodDatabase.inMemory(), seedItems: [], apiBaseURL: nil,
+                        overrideOnboardingCompleted: true, spotlightIndexService: service,
+                        spotlightAccountIDProvider: { "spotlight-test" }
+                    )
+                    store.isAuthenticated = true
+                    let context = "available=\(available), index=\(enabled), private=\(includePrivate)"
+                    await store.syncSpotlightPreferencesFromService()
+                    XCTAssertEqual(store.isSpotlightIndexingEnabled, enabled, context)
+                    XCTAssertEqual(store.includePrivateSpotlightContent, enabled && includePrivate, context)
+
+                    if !enabled {
+                        await store.setSpotlightPrivacySettings(
+                            enabled: true, includePrivateContent: store.includePrivateSpotlightContent
+                        )
+                        XCTAssertFalse(persistence.loadSettings().includePrivateNewslettersAndDocs, context)
+                    }
+
+                    // An explicit private choice survives reopening. Switching off clears it.
+                    await store.setSpotlightPrivacySettings(enabled: true, includePrivateContent: true)
+                    await store.syncSpotlightPreferencesFromService()
+                    XCTAssertTrue(store.includePrivateSpotlightContent, context)
+                    await store.setSpotlightPrivacySettings(enabled: false, includePrivateContent: true)
+                    await store.syncSpotlightPreferencesFromService()
+                    XCTAssertFalse(store.includePrivateSpotlightContent, context)
+                    XCTAssertEqual(persistence.loadSettings(), SpotlightPrivacySettings(), context)
+
+                    // Turning only general search back on cannot count as a new private opt-in.
+                    await store.setSpotlightPrivacySettings(
+                        enabled: true, includePrivateContent: store.includePrivateSpotlightContent
+                    )
+                    await store.syncSpotlightPreferencesFromService()
+                    XCTAssertTrue(store.isSpotlightIndexingEnabled, context)
+                    XCTAssertFalse(store.includePrivateSpotlightContent, context)
+                    XCTAssertEqual(
+                        persistence.loadSettings(), SpotlightPrivacySettings(isSpotlightIndexingEnabled: true), context
+                    )
+
+                    // Direct updates to the index must honor the same opt-out as the app.
+                    await service.updateSettings(
+                        initial, activeAccountID: "spotlight-test", isAuthorized: true, currentCandidates: []
+                    )
+                    let saved = await service.currentSettings()
+                    XCTAssertEqual(saved.isSpotlightIndexingEnabled, enabled, context)
+                    XCTAssertEqual(saved.includePrivateNewslettersAndDocs, enabled && includePrivate, context)
+                    XCTAssertEqual(persistence.loadSettings(), saved, context)
+                }
+            }
+        }
+    }
+
     // MARK: - 1. Availability Graceful No-Op
 
     func testUnavailableSpotlightIndexDegradesGracefullyAsNoOp() async {
