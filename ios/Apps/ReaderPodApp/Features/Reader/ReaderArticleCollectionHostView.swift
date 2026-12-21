@@ -12,6 +12,14 @@ final class ReaderHostedSwiftUICell: UICollectionViewCell {
 
     var lastConfigSignature: String?
 
+    // The collection owns vertical safe-area padding, even while a row crosses the viewport edge.
+    override var safeAreaInsets: UIEdgeInsets {
+        var insets = super.safeAreaInsets
+        insets.top = 0
+        insets.bottom = 0
+        return insets
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
