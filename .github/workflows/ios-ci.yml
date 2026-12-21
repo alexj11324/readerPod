@@ -340,40 +340,57 @@ jobs:
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
-      - name: Extract Shared RuntimeAPI Test Products
+      # Shared by the app checks and all UI shards. The simulator already
+      # started before download. Wait for it while unpacking on this runner.
+      - &prepare-runtime
+        name: Unpack shared tests and check simulator readiness
         id: extract-inputs
-        run: |
-          set -euo pipefail
-          zstd -d --long=29 --rm -f build/ReaderPod-RuntimeAPI.{inputs,xctestproducts}.tar.zst
-          inputs=build/ReaderPod-RuntimeAPI.inputs.tar
-          if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
-            echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
-            exit 1
-          fi
-          test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
-          tar -xf "$inputs"
-          rm -f "$inputs"
-          tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
-          rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
-          test -d build/ReaderPod-RuntimeAPI.xctestproducts
-      - name: Wait for iPhone Simulator Boot Completion
         env:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
         run: |
           set -euo pipefail
-          # Both app invocations use the same Xcode. Read its supported
-          # options once while the simulator finishes booting.
           TMP_HELP="$(mktemp)"
           trap 'rm -f "$TMP_HELP"' EXIT
+          (
+            zstd -d --long=29 --rm -f build/ReaderPod-RuntimeAPI.{inputs,xctestproducts}.tar.zst
+            inputs=build/ReaderPod-RuntimeAPI.inputs.tar
+            if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
+              echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
+              exit 1
+            fi
+            test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+            tar -xf "$inputs"
+            rm -f "$inputs"
+            tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
+            rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
+            test -d build/ReaderPod-RuntimeAPI.xctestproducts
+          ) &
+          unpack_pid=$!
+          xcrun simctl bootstatus "$SIM_UDID" -b &
+          boot_pid=$!
           xcodebuild -help > "$TMP_HELP" 2>&1 &
           help_pid=$!
-          xcrun simctl bootstatus "${SIM_UDID}" -b
-          wait "$help_pid" || grep -Fq -- "-testPlan" "$TMP_HELP"
-          test -s "$TMP_HELP"
+
+          # Reap every process. A successful last wait cannot mask an earlier failure.
+          unpack=0
+          boot=0
+          help_status=0
+          wait "$unpack_pid" || unpack=$?
+          wait "$boot_pid" || boot=$?
+          wait "$help_pid" || help_status=$?
+          if (( unpack || boot )); then
+            echo "::error::Simulator preparation failed (unpack=$unpack, boot=$boot)."
+            exit 1
+          fi
+          # Some Xcode versions return nonzero with usable help.
+          if [[ ! -s "$TMP_HELP" ]] || { (( help_status != 0 )) && ! grep -Fq -- "-testPlan" "$TMP_HELP"; }; then
+            echo "::error::Could not determine Xcode test options (exit $help_status)."
+            exit 1
+          fi
           if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
-            echo "APP_XCODE_TPC=yes" >> "$GITHUB_ENV"
+            echo "RUNTIME_XCODE_TPC=yes" >> "$GITHUB_ENV"
           else
-            echo "APP_XCODE_TPC=no" >> "$GITHUB_ENV"
+            echo "RUNTIME_XCODE_TPC=no" >> "$GITHUB_ENV"
           fi
       - name: Run directly affected app tests
         id: focused-tests
@@ -384,7 +401,7 @@ jobs:
         run: |
           set -euo pipefail
           TPC_ARGS=()
-          if [[ "$APP_XCODE_TPC" == yes ]]; then
+          if [[ "$RUNTIME_XCODE_TPC" == yes ]]; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           read -r -a tests <<< "$FOCUSED"
@@ -424,7 +441,7 @@ jobs:
           rm -rf build/ReaderPodAppTests-RuntimeAPI.xcresult build/ReaderPodAppTests-RuntimeAPI.log
           mkdir -p build
           TPC_ARGS=()
-          if [[ "$APP_XCODE_TPC" == yes ]]; then
+          if [[ "$RUNTIME_XCODE_TPC" == yes ]]; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           xcodebuild test-without-building \
@@ -508,28 +525,7 @@ jobs:
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: build
-      - name: Extract Shared RuntimeAPI Test Products
-        id: extract-inputs
-        run: |
-          set -euo pipefail
-          zstd -d --long=29 --rm -f build/ReaderPod-RuntimeAPI.{inputs,xctestproducts}.tar.zst
-          inputs=build/ReaderPod-RuntimeAPI.inputs.tar
-          if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
-            echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
-            exit 1
-          fi
-          test -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
-          tar -xf "$inputs"
-          rm -f "$inputs"
-          tar -xf build/ReaderPod-RuntimeAPI.xctestproducts.tar -C build
-          rm -f build/ReaderPod-RuntimeAPI.xctestproducts.tar
-          test -d build/ReaderPod-RuntimeAPI.xctestproducts
-      - name: Wait for iPhone Simulator Boot Completion
-        env:
-          SIM_UDID: ${{ steps.sim.outputs.udid }}
-        run: |
-          set -euo pipefail
-          xcrun simctl bootstatus "${SIM_UDID}" -b
+      - *prepare-runtime
       - name: Run Functional ReaderPodUITests Shard (${{ matrix.shard }}) under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
         id: run-ui-tests
         env:
@@ -542,11 +538,8 @@ jobs:
           LOG_PATH="build/ReaderPodUITests-RuntimeAPI-${SHARD_NAME}.log"
           rm -rf "$RESULT_PATH" "$LOG_PATH"
           mkdir -p build
-          TMP_HELP="$(mktemp)"
-          trap 'rm -f "$TMP_HELP"' EXIT
-          xcodebuild -help > "$TMP_HELP" 2>&1 || true
           TPC_ARGS=()
-          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+          if [[ "$RUNTIME_XCODE_TPC" == yes ]]; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           case "$UI_MODE" in
