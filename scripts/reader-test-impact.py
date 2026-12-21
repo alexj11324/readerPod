@@ -135,6 +135,35 @@ def test_bodies(source):
         offset += len(line)
 
 
+def tests_reading_files(source, inputs):
+    """Match file arguments used by structural checks, ignoring incidental text."""
+    if not inputs or ("loadAppSource" not in source and "appendingPathComponent" not in source):
+        return set()
+
+    # Keep only string literals naming an input in this diff. Examples in
+    # comments, strings containing code and files with the same basename
+    # in another folder must not select a test.
+    def path_or_mask(match):
+        literal = match[0]
+        if literal.startswith('"') and literal[1:-1].removeprefix("ios/") in inputs:
+            return literal
+        return " " if literal.startswith("/") else '""'
+
+    masked = IGNORED.sub(path_or_mask, source)
+    binding = r'\blet\s+(\w+)(?:\s*:\s*String)?\s*=\s*"[^"]+"'
+    constants = set(re.findall(r"\bstatic\s+" + binding, masked))
+    reader = re.compile(
+        r"\b(?:loadAppSource\s*\(\s*relativePath\s*:|appendingPathComponent\s*\()"
+        r'\s*(?:"([^"]+)"|(?:Self\.)?(\w+))\s*[,)]'
+    )
+    selected = set()
+    for case, method in test_bodies(masked):
+        names = constants.union(re.findall(binding, method))
+        if any(literal or name in names for literal, name in reader.findall(method)):
+            selected.add(case)
+    return selected
+
+
 def changed_symbols(before, after):
     old, new = declarations(before), declarations(after)
     return {name for name in old.keys() | new.keys() if old.get(name) != new.get(name)}
@@ -159,7 +188,7 @@ def skip_count(code):
     return len(re.findall(pattern, IGNORED.sub("", code)))
 
 
-def inspect_changes(base, head="", root=ROOT):
+def inspect_changes(base, head="", root=ROOT, *, on_source_check=None):
     previous, current = file_list(base, root), file_list(head, root)
     changed = (
         set(
@@ -195,42 +224,59 @@ def inspect_changes(base, head="", root=ROOT):
             for name in names:
                 owners[name].update(types)
 
+    inputs = {p.removeprefix("ios/") for p in changed if not p.startswith((APP, CORE, UI))}
+    swift_inputs = {
+        p.removeprefix("ios/") for p in current if p.endswith(".swift") and not p.startswith((APP, CORE, UI))
+    }
     focused, package, errors = {}, set(), []
     old_checks, new_checks = {}, {}
     for path in sorted(previous | current):
         if not (path.startswith((APP, CORE, UI)) and path.endswith(".swift")):
             continue
-        if not symbols and path not in changed:
+        if not inputs and path not in changed:
             continue
         before = source_at(path, base, root) if path in previous and path in changed else ""
-        for case, method in test_bodies(before):
+        previous_methods = dict(test_bodies(before))
+        for case, method in previous_methods.items():
             old_checks[case] = checks(method)
         if path not in current:
             continue
         source = source_at(path, head, root)
         if path in changed and skip_count(source) > skip_count(before):
             errors.append(f"{path} introduces a skipped check. Keep the regression executable.")
+        readers = tests_reading_files(source, inputs)
+        if not (symbols or readers or path in changed):
+            continue
+        structural = (
+            tests_reading_files(source, swift_inputs) if on_source_check and path in changed else set()
+        )
         for case, method in test_bodies(source):
             references = set(re.findall(r"\b\w+\b", IGNORED.sub("", method)))
             # Single words like .zero and .body are shared by many unrelated
             # framework types. Require type context for such references.
             hits = {s for s in symbols & references if not s.islower() or references & owners[s]}
+            matches = len(hits) + int(case in readers)
+            edited = path in changed and previous_methods.get(case) != method
+            if edited and case in structural:
+                on_source_check(case)
+            if not matches and path not in changed:
+                continue
+            assertions = checks(method)
             if path in changed:
-                new_checks[case] = checks(method)
-            if (hits or path in changed) and any(retired_spacing_condition(expr) for expr in checks(method)):
+                new_checks[case] = assertions
+            if any(retired_spacing_condition(expr) for expr in assertions):
                 errors.append(
                     f"{case} compares the slider directly with optical spacing. "
                     "Check rendered line height, clipping or how the setting responds instead."
                 )
-            # The preview run is for plain XCTest methods with stable selectors.
-            if (
-                hits
-                and path.startswith(APP)
-                and re.search(r"func test\w+\(\)", method)
-                and "XCTSkip" not in method
-            ):
-                focused[case] = len(hits)
-            if hits and path.startswith(CORE):
+            if not (matches or edited):
+                continue
+            # Existing dependencies get the first simulator slots. A large
+            # batch of new cases must not push an old regression out of view.
+            if path.startswith(APP) and re.search(r"func test\w+\(\)", method) and "XCTSkip" not in method:
+                new = edited and case not in previous_methods
+                focused[case] = (new, -matches, case)
+            if path.startswith(CORE):
                 package.add(case)
     removed = {case for case, old in old_checks.items() if case not in new_checks or old - new_checks[case]}
     added = {case for case, new in new_checks.items() if new - old_checks.get(case, collections.Counter())}
@@ -240,7 +286,7 @@ def inspect_changes(base, head="", root=ROOT):
             "Existing checks were removed without a replacement assertion. Restore coverage for "
             + ", ".join(sorted(removed))
         )
-    ranked = sorted(focused, key=lambda name: (-focused[name], name))
+    ranked = sorted(focused, key=focused.__getitem__)
     return ranked, sorted(package), removed, added, images, errors
 
 
@@ -308,7 +354,16 @@ def main():
     if args.destination and args.head:
         parser.error("--destination runs the checked-out tree only")
     base = git("merge-base", args.base, args.head or "HEAD").strip()
-    app, core, removed, added, images, errors = inspect_changes(base, args.head)
+    structural = set()
+    app, core, removed, added, images, errors = inspect_changes(
+        base, args.head, on_source_check=structural.add
+    )
+    if structural:
+        prefix = "::warning::" if args.pr else "Review: "
+        print(
+            prefix + "These edited tests read Swift source. Review whether they enforce an architecture rule "
+            "and check reader-visible behavior separately. " + ", ".join(sorted(structural))
+        )
     for category, selectors in [
         ("App", app),
         ("Package", core),

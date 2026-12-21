@@ -243,6 +243,110 @@ func paragraph() {
         self.write(CORE, (self.root / CORE).read_text().replace("@Test(", "@Test(.disabled(), "))
         self.assertTrue(any("skipped" in message for message in inspect("HEAD", root=self.root)[-1]))
 
+    def test_file_readers_follow_only_their_input_even_without_a_symbol_change(self):
+        path = "Apps/ReaderPodApp/Features/Reader/Paragraph.swift"
+        self.write("ios/" + path, "import UIKit\n")
+        self.write(
+            CORE,
+            r"""struct PerformanceTests {
+    private static let paragraphPath: String = "Apps/ReaderPodApp/Features/Reader/Paragraph.swift"
+    private static let otherPath = "Apps/ReaderPodApp/Elsewhere/Paragraph.swift"
+
+    @Test func fileConstant() throws {
+        let source = try loadAppSource(relativePath: Self.paragraphPath)
+        #expect(!source.isEmpty)
+    }
+    @Test func inline() throws {
+        let source = try loadAppSource(
+            relativePath: "Apps/ReaderPodApp/Features/Reader/Paragraph.swift"
+        )
+        #expect(!source.isEmpty)
+    }
+    @Test func url() throws {
+        let file = ios.appendingPathComponent("Apps/ReaderPodApp/Features/Reader/Paragraph.swift")
+        #expect(try !String(contentsOf: file).isEmpty)
+    }
+    @Test func local() throws {
+        let path = "Apps/ReaderPodApp/Features/Reader/Paragraph.swift"
+        let source = try loadAppSource(relativePath: path)
+        #expect(!source.isEmpty)
+    }
+    @Test func otherLocal() throws {
+        let path = "Apps/ReaderPodApp/Elsewhere/Paragraph.swift"
+        let source = try loadAppSource(relativePath: path)
+        #expect(!source.isEmpty)
+    }
+    @Test func unrelated() throws {
+        // try loadAppSource(relativePath: Self.paragraphPath)
+        let text = "Apps/ReaderPodApp/Features/Reader/Paragraph.swift"
+        let source = try loadAppSource(relativePath: Self.otherPath)
+        #expect(source != text)
+    }
+}""",
+        )
+        self.commit()
+        expected = ["PerformanceTests/" + name for name in ("fileConstant", "inline", "local", "url")]
+        self.assertEqual(inspect("HEAD", root=self.root)[1], [])
+        for edit in ("\n", "// Unrelated formatting\n", "import Foundation\n"):
+            self.write("ios/" + path, "import UIKit\n" + edit)
+            self.assertEqual(inspect("HEAD", root=self.root)[1], expected)
+        self.git("mv", "ios/" + path, "ios/Apps/ReaderPodApp/NewParagraph.swift")
+        self.commit()
+        self.assertEqual(inspect("HEAD^", "HEAD", self.root)[1], expected)
+
+    def test_direct_existing_case_stays_ahead_of_a_large_batch_of_new_cases(self):
+        self.write(
+            TESTS,
+            APP_TESTS % BEHAVIOR.replace("metrics.targetLineHeight", "settings.opticalChineseLineSpacing"),
+        )
+        self.commit()
+        self.write(VIEW, VIEW_SOURCE.replace("+ 2", "+ 3"))
+        for count in (1, 8, 12):
+            additions = "".join(
+                f"    func testAdded{i}() {{ XCTAssertGreaterThan(settings.opticalChineseLineSpacing, 0) }}\n"
+                for i in range(count)
+            )
+            self.write(
+                "ios/Tests/AddedTests.swift", "final class AddedTests: XCTestCase {\n" + additions + "}\n"
+            )
+            app, _, removed, *_ = inspect("HEAD", root=self.root)
+            self.assertEqual(app[0], TARGET)
+            self.assertEqual(len(app), count + 1)
+            self.assertFalse(removed)
+
+    def test_review_reports_only_edited_source_readers_without_blocking_structural_rules(self):
+        source = """struct ContractTests {
+    @Test func architecture() throws {
+        let input = try loadAppSource(relativePath: "Apps/ReaderPodApp/ReaderModels.swift")
+        #expect(!input.isEmpty)
+    }
+    @Test func example() {
+        let path = "Apps/ReaderPodApp/ReaderModels.swift"
+        #expect(path.hasSuffix(".swift"))
+    }
+}"""
+        path = "ios/Packages/ReaderPodCore/Tests/ReaderPodCoreTests/ContractTests.swift"
+        self.write(path, source)
+        notices = []
+        *_, errors = inspect("HEAD", root=self.root, on_source_check=notices.append)
+        self.assertEqual(notices, ["ContractTests/architecture"])
+        self.assertFalse(errors)
+        self.commit()
+        self.write(path, source.replace("path.hasSuffix", "path.contains"))
+        notices.clear()
+        inspect("HEAD", root=self.root, on_source_check=notices.append)
+        self.assertEqual(notices, [])
+
+    def test_updated_cases_run_even_when_no_product_symbol_changed(self):
+        self.write(TESTS, APP_TESTS % BEHAVIOR)
+        self.write(CORE, (self.root / CORE).read_text().replace(" > 0", " >= 1"))
+        app, package, removed, added, _, errors = inspect("HEAD", root=self.root)
+        self.assertEqual(app, [TARGET])
+        self.assertEqual(package, ["TypesettingTests/sliderChange"])
+        self.assertEqual(removed, set(app + package))
+        self.assertEqual(added, removed)
+        self.assertFalse(errors)
+
     def test_screenshots_require_distinct_before_and_after_evidence(self):
         self.write("ios/Tests/__Snapshots__/Reader.png", "fixture")
         *_, images, errors = inspect("HEAD", root=self.root)
