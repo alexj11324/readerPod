@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { CURATED_DISCOVER_SOURCES, parseApplePodcastsTopEpisodesJson, parseRssOrAtomFeed, assessCatalogBatch, buildSectionItems, handleDiscoverFeed, handleDiscoverSectionPage, allocateDiscoverSourceCandidateBudgets, refreshDiscoverCatalog } from "../discover.ts";
 import { runDailyReading, scheduleDailyReading, supplementalLimits } from "../daily-reading.ts";
-import { DISCOVER_CATALOG_R2_KEY } from "../discover-metadata.ts";
+import { DISCOVER_CATALOG_R2_KEY, discoverCatalogWitnessKey } from "../discover-metadata.ts";
 import { PUBLISHED_READING_KEY, READING_TTL, readingKey, readingFilter, firstPartyArticle, readingDigest } from "../public-reading.ts";
 import { handleWebExtract } from "../extract.ts";
 import { canReadLink } from "../reading-catalog.ts";
@@ -1297,7 +1297,7 @@ test("D-A01 same evidence for fresh and history; withdrawal, text, spelling, exp
   await check("evidence", { assessment: undefined });
   await check("evidence", { proof: undefined });
   await check("expired", { assessment: { ...evidence.assessment, jev_assessed_at: aged(8) } });
-  for (const delta of [1, -26 * 3600_000]) {
+  for (const delta of [1, -READING_TTL]) {
     await check("expired", { proof: { ...evidence.proof, uploadedAt: at + delta } });
   }
   for (const change of [
@@ -1305,7 +1305,7 @@ test("D-A01 same evidence for fresh and history; withdrawal, text, spelling, exp
     { quality_signals: { word_count: 199 } }, { markdown_body: "" }, { blocks: [] },
   ]) await check("unreadable", { proof: { ...evidence.proof, article: { ...evidence.proof.article, ...change } } });
   const nearExpiry = await reviewReading({}, old, scope, {
-    ...evidence, proof: { ...evidence.proof, uploadedAt: at - 26 * 3600_000 + 1 },
+    ...evidence, proof: { ...evidence.proof, uploadedAt: at - READING_TTL + 1 },
   }, at);
   assert.equal(nearExpiry.until, at + 1);
   assert.equal(f.assessments.length, count);
@@ -2873,6 +2873,11 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const previousDay=f.snapshot.daily_run_date;
   f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
   await f.save();
+  // With the immutable per-day catalog witness present, 05:00 UTC catalog_v1.json rollover
+  // does NOT break servingAuthority for yesterday's published daily row!
+  await display([daily,imported]);
+  // Without a witness for previousDay, a rolled-over raw catalog still fails closed for the older daily row.
+  await f.bucket.delete(discoverCatalogWitnessKey(previousDay));
   await display([imported],null);
   await signed([],[imported]);
   await signed([imported],null);
@@ -3815,7 +3820,7 @@ for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection
     const f=await nextPool(t,from,0);
     const old=from.f.items[0];
     const key=readingKey(old.canonical_url);
-    f.bucket.store.get(key).uploaded=new Date(Date.now()-(kind==="expired"?27:3)*3600_000);
+    f.bucket.store.get(key).uploaded=new Date(Date.now()-(kind==="expired"?READING_TTL+3600_000:3*3600_000));
     const item={...old};
     if(kind==="changed-approved-tuple") {
       item.title="A different assessment needs a current body";
@@ -3899,7 +3904,7 @@ test("the one publication snapshot cannot outlive its lease during a slow direct
   let mockNow=started;
   t.mock.method(Date,"now",()=>mockNow);
   // Valid when read, stale by the time the current source directory returns.
-  f.snapshot.run_completed_at=new Date(started-26*3600_000+1).toISOString();
+  f.snapshot.run_completed_at=new Date(started-READING_TTL+1).toISOString();
   await f.save();
   const existing=await f.bucket.get(PUBLISHED_READING_KEY);
   const fetch1=globalThis.fetch;
@@ -4309,20 +4314,20 @@ test("#299 actual Daily starts from all qualified rows, serializes admission, an
     assert.ok(pgOther.includes(historic.canonical_url));
     assert.ok(omitted && (await readingFilter(f.env))(omitted));
 
-    // Same signed reader after midnight, before and after today's real slate.
-    // Yesterday's different two independent works remain qualified in the
-    // body inventory and are explicitly offered by the projection.
+    // Same signed reader after the active publication cycle has expired (> 30h old),
+    // before and after today's real slate. Yesterday's different two independent works
+    // remain qualified in the body inventory and are explicitly offered by the projection.
     const raw=await f.read(DISCOVER_CATALOG_R2_KEY);
-    const yesterday=aged(1);
-    const previousDay=yesterday.slice(0,10);
+    const expiredCycle=new Date(Date.now()-32*3600_000).toISOString();
+    const previousDay=new Date(Date.now()-2*86400_000).toISOString().slice(0,10);
     const previousKeys=previousIndependent.map(row=>row.canonical_url);
     const oldIndependent=release.recommendations.independent["independent-writer.example.org"];
     assert.ok(oldIndependent.every(key=>!previousKeys.includes(key)));
     await f.bucket.put(DISCOVER_CATALOG_R2_KEY,JSON.stringify({
-      ...raw,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+      ...raw,daily_run_date:previousDay,generated_at:expiredCycle,run_completed_at:expiredCycle,
     }));
     await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
-      ...release,daily_run_date:previousDay,generated_at:yesterday,run_completed_at:yesterday,
+      ...release,daily_run_date:previousDay,generated_at:expiredCycle,run_completed_at:expiredCycle,
       recommendations:{
         day:previousDay,
         keys:release.recommendations.keys.filter(key=>!oldIndependent.includes(key)).concat(previousKeys),
@@ -5041,3 +5046,54 @@ for (const legacyHasResult of [true, false]) {
     assert.equal(resumed.feed_review_pending, 0);
   });
 }
+
+test("P0-1: 24h-old proof (>= PROOF_REUSE_MAX_AGE) is freshly re-verified on daily run and discardExpiredWork never deletes active current.json proofs", async t => {
+  const from = await priorPool(t, 2);
+  const f = await nextPool(t, from, 0);
+  const [aged24h, activeProtected] = from.f.items;
+  const agedKey = readingKey(aged24h.canonical_url);
+  const protectedKey = readingKey(activeProtected.canonical_url);
+
+  // Set aged24h proof to 24h old (>= 18h PROOF_REUSE_MAX_AGE, < 48h READING_TTL) so daily run refreshes it!
+  f.bucket.store.get(agedKey).uploaded = new Date(Date.now() - 24 * 3600_000);
+  const oldUploaded = f.bucket.store.get(agedKey).uploaded.getTime();
+  // Set an unrelated orphan proof to >48h old (should be cleaned up by discardExpiredWork)
+  const orphanDigest = "a".repeat(64);
+  const orphanKey = "cache/discover-public/v1/" + orphanDigest;
+  f.bucket.store.set(orphanKey, {
+    body: "{}",
+    etag: "orphan-etag",
+    uploaded: new Date(Date.now() - READING_TTL - 3600_000),
+    customMetadata: {},
+  });
+
+  f.items.push(aged24h);
+  f.snapshot.item_count = f.items.length;
+  await f.save();
+
+  const jobs = await startFree(f);
+  assert.equal(jobs.length, 1);
+  await f.execute(jobs[0].body);
+  await f.drain();
+  // Hook bucket.put so right after publish() writes current.json (containing activeProtected),
+  // we age activeProtected's proof past READING_TTL before finish()'s discardExpiredWork() runs!
+  const origPut = f.bucket.put.bind(f.bucket);
+  f.bucket.put = async (key, body, ...rest) => {
+    const res = await origPut(key, body, ...rest);
+    if (key === PUBLISHED_READING_KEY) {
+      f.bucket.store.get(protectedKey).uploaded = new Date(Date.now() - READING_TTL - 7200_000);
+    }
+    return res;
+  };
+  await f.execute(cycle);
+
+  // 1. aged24h proof was refreshed (not left on a 2h expiry cliff!)
+  const refreshedProof = await f.bucket.get(agedKey);
+  assert.ok(refreshedProof.uploaded.getTime() > oldUploaded, "24h proof must be refreshed with a newer uploaded timestamp");
+  assert.ok(refreshedProof.customMetadata?.verified_at, "refreshed proof must carry verified_at metadata");
+  assert.equal(f.calls.length, 1, "24h proof must trigger origin re-verification");
+  // 2. Orphan expired proof WAS deleted, while active current.json proof was PROTECTED!
+  assert.equal(await f.bucket.get(orphanKey), null, "expired orphan proof must still be cleaned up");
+  assert.ok(await f.bucket.get(protectedKey), "discardExpiredWork must NEVER delete proofs referenced by active current.json");
+});
+

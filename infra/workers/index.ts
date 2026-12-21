@@ -300,6 +300,7 @@ export interface Env
   DISCOVER_ALLOW_PAID_SEARCH?: string;
   DISCOVER_PUBLIC_READING?: string;
   DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_READ_ONLY_PUBLICATION?: string;
   DISCOVER_DAILY_AUTHOR_RSS?: string;
   FIRECRAWL_DAILY_ENABLED?: string;
   FIRECRAWL_RECOVERY_ALIASES?: string;
@@ -5747,17 +5748,40 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
               && (!continuation || offset(next) > offset(continuation)));
             if (validNext && (Array.isArray(raw.cards) || Array.isArray(raw.items))) {
               const selection = await sectionProjectionFilter(env, raw, verifiedDiscoverUserId);
-              if (!selection) return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              if (!selection) {
+                console.error("discover_degradation", JSON.stringify({
+                  route: "section",
+                  section_slug: slug,
+                  stage: "section_projection_filter_unavailable",
+                  status: 503,
+                  outcome: "error",
+                  served_count: 0,
+                }));
+                return Response.json({ code: "section_unavailable" }, { status: 503, headers });
+              }
               // [] with a null cursor is authoritative exhaustion, not a provider failure.
               const payload = normalizeBackendDiscoverSectionPayload(raw, selection.filter);
               const recommendationKeys = liveRecommendationKeys(selection.recommendationGate);
               if (recommendationKeys && Array.isArray(payload.cards)) {
-                payload.cards = finalDiscoverRecommendations(
+                const beforeCeilingCount = payload.cards.length;
+                const filteredCards = finalDiscoverRecommendations(
                   payload.cards as ExposureCard[],
                   recommendationKeys,
                   selection.operatingPolicy,
                 );
-                payload.items = payload.cards;
+                payload.cards = filteredCards;
+                payload.items = filteredCards;
+                if (beforeCeilingCount > 0 && filteredCards.length === 0) {
+                  console.error("discover_degradation", JSON.stringify({
+                    route: "section",
+                    section_slug: slug,
+                    stage: "section_exposure_ceiling_empty",
+                    status: 200,
+                    outcome: "empty",
+                    served_count: 0,
+                    candidate_window: beforeCeilingCount,
+                  }));
+                }
               }
               // A backend continuation promises another candidate window, not
               // another public, undisputed article. Never turn a short page
@@ -5784,6 +5808,15 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
             { status: backendResp.status, headers }
           );
         }
+        console.error("discover_degradation", JSON.stringify({
+          route: "section",
+          section_slug: slug,
+          stage: "backend_section_unavailable",
+          status: 503,
+          outcome: "error",
+          served_count: 0,
+          backend_status: backendResp?.status ?? null,
+        }));
         return Response.json({ code: "section_unavailable" }, { status: 503, headers });
       }
       const completion = checkEdgeReads ? (canUseBackend ? loadProjection : async () => null) : undefined;

@@ -133,6 +133,11 @@ test("wrangler.staging.jsonc enforces zero scraping crons, sandbox billing, and 
   );
   assert.equal(cfg.vars.DISCOVER_PUBLIC_READING, "true");
   assert.equal(
+    cfg.vars.DISCOVER_READ_ONLY_PUBLICATION,
+    "true",
+    "Staging must enable DISCOVER_READ_ONLY_PUBLICATION=true to serve Prod's audited current.json without falling back to the 19-domain legacy whitelist"
+  );
+  assert.equal(
     cfg.vars.DISCOVER_AUTOMATIC_READING,
     "false",
     "Staging must keep DISCOVER_AUTOMATIC_READING=false so it reads Prod's audited Zone A R2 read-only instead of 503ing against empty staging Postgres"

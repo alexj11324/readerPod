@@ -1,5 +1,5 @@
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
-import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading } from "./public-reading";
+import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading, usesPublishedReadingCatalog } from "./public-reading";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
@@ -92,6 +92,7 @@ export type ExtractorProvider =
 export interface ExtractEnv extends PostHogEnv, ApifyEnv, ClassifyEnv, CostGuardEnv, FirecrawlEnv {
   DISCOVER_PUBLIC_READING?: string;
   DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_READ_ONLY_PUBLICATION?: string;
   IMPORT_QUEUE?: Queue<unknown>;
   PUBLIC_API_ORIGIN?: string;
   PUBLISHER_BRAND_FIRECRAWL_ENABLED?: string;
@@ -5886,7 +5887,7 @@ export async function handleWebExtract(
     }
 
     if (env?.DISCOVER_PUBLIC_READING === "true" && !isPrivate) {
-      const automatic = env.DISCOVER_AUTOMATIC_READING === "true";
+      const automatic = usesPublishedReadingCatalog(env);
       if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
           (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
         let stored: R2ObjectBody | null | undefined;
