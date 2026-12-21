@@ -386,4 +386,51 @@ struct PromotionalOfferPolicyTests {
         #expect(built.headline == "Unlock \(promoAnnual.displayName) for less")
         #expect(built.renewalDisclosureText.contains("$39.99/yr"))
     }
+
+    @Test("A discount needs one unambiguous standard price, regardless of package order (#656)")
+    func discountedOfferingRequiresOneComparablePrice() throws {
+        func product(
+            _ id: String, _ price: Int, period: PromoBillingPeriod = .init(value: 1, unit: .month)
+        ) -> PromoStoreProductSnapshot {
+            PromoStoreProductSnapshot(
+                productID: id, displayName: "ReaderPod Pro", localizedPriceString: "$\(price)",
+                price: Decimal(price), period: period, currencyCode: "USD", subscriptionGroupID: "reader", serviceLevel: 1
+            )
+        }
+        let promo = product("promo", 30)
+        let standard = product("standard", 90)
+        let config = PromoPopupRemoteConfig(offeringID: "monthly-sale")
+        func presentation(_ products: [PromoStoreProductSnapshot]) -> PromoOfferPresentationModel? {
+            PromoPopupPolicyEngine.buildDiscountedOfferingPresentation(
+                promoProduct: promo, standardProducts: products, config: config, now: baseNow
+            )
+        }
+
+        let offer = try #require(presentation([standard]))
+        #expect(offer.productID == promo.productID)
+        #expect(offer.offerIdentifier == config.offeringID)
+        #expect(offer.primaryPriceDisplay == promo.localizedPriceString)
+        #expect(offer.struckThroughRegularPrice == "\(standard.localizedPriceString)\(standard.period.shortSuffix)")
+        #expect(presentation([standard, standard]) == offer)
+
+        for period in [
+            PromoBillingPeriod(value: 1, unit: .week),
+            PromoBillingPeriod(value: 2, unit: .month),
+            PromoBillingPeriod(value: 30, unit: .day)
+        ] {
+            let other = product("other", 90, period: period)
+            #expect(presentation([other]) == nil)
+            #expect(presentation([other, standard]) == offer)
+            #expect(presentation([standard, other]) == offer)
+            #expect(presentation([standard, other, standard]) == offer)
+        }
+
+        let sameSKU = product(promo.productID, 90)
+        #expect(presentation([sameSKU]) == nil)
+        for conflict in [sameSKU, product("alternative", 90), product(standard.productID, 120)] {
+            #expect(presentation([standard, conflict]) == nil)
+            #expect(presentation([conflict, standard]) == nil)
+            #expect(presentation([standard, conflict, standard]) == nil)
+        }
+    }
 }
