@@ -21,6 +21,7 @@ const PUBLIC_ZONE_A_EXACT_KEYS = new Set<string>([
 
 const PUBLIC_ZONE_A_PREFIXES: readonly string[] = [
   "discover/publication/v1/",
+  "discover/catalog-witness/v1/",
   "cache/discover-public/v1/",
   "cache/extract/v6/",
   "cache/url-resolve/v1/",
@@ -34,8 +35,14 @@ const PUBLIC_ZONE_A_PREFIXES: readonly string[] = [
   "publishers/assets/",
 ];
 
+const PROD_AUTHORITATIVE_ZONE_A_EXACT_KEYS = new Set<string>([
+  "discover/catalog_v1.json",
+  "discover/policy/v1/operating-policy.json",
+]);
+
 const PROD_AUTHORITATIVE_ZONE_A_PREFIXES: readonly string[] = [
   "discover/publication/v1/",
+  "discover/catalog-witness/v1/",
   "cache/discover-public/v1/",
   "feeds/directory-live/",
 ];
@@ -72,7 +79,20 @@ export function isProdAuthoritativeZoneAKey(rawKey: string): boolean {
   if (!isPublicZoneAReadThroughKey(rawKey)) {
     return false;
   }
+  if (PROD_AUTHORITATIVE_ZONE_A_EXACT_KEYS.has(rawKey)) {
+    return true;
+  }
   return PROD_AUTHORITATIVE_ZONE_A_PREFIXES.some((prefix) => rawKey.startsWith(prefix));
+}
+
+function isPublicZoneAListPrefix(rawPrefix: string | undefined): boolean {
+  if (!rawPrefix || rawPrefix.startsWith("/") || rawPrefix.includes("\\") || rawPrefix.includes("\0")) {
+    return false;
+  }
+  if (rawPrefix.split("/").some((seg) => seg === "..")) {
+    return false;
+  }
+  return PUBLIC_ZONE_A_PREFIXES.some((prefix) => rawPrefix.startsWith(prefix));
 }
 
 /**
@@ -152,8 +172,28 @@ export function createStagingReadOnlyOverlayBucket(
     delete(keys: string | string[]): Promise<void> {
       return stagingBucket.delete(keys);
     },
-    list(options?: R2ListOptions): Promise<R2Objects> {
-      return stagingBucket.list(options);
+    async list(options?: R2ListOptions): Promise<R2Objects> {
+      if (!isPublicZoneAListPrefix(options?.prefix)) {
+        return stagingBucket.list(options);
+      }
+      const [prodResult, stagingResult] = await Promise.all([
+        prodReadOnlyBucket.list(options),
+        stagingBucket.list(options),
+      ]);
+      const merged = new Map<string, R2Object>();
+      for (const obj of stagingResult.objects) {
+        if (isPublicZoneAReadThroughKey(obj.key)) merged.set(obj.key, obj);
+      }
+      for (const obj of prodResult.objects) {
+        if (isPublicZoneAReadThroughKey(obj.key)) merged.set(obj.key, obj);
+      }
+      const objects = [...merged.values()].sort((a, b) => a.key.localeCompare(b.key));
+      const truncated = Boolean(prodResult.truncated);
+      return {
+        objects,
+        truncated,
+        ...(truncated && prodResult.cursor ? { cursor: prodResult.cursor } : {}),
+      };
     },
   };
 }

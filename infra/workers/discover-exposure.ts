@@ -295,12 +295,15 @@ export function finalDiscoverRecommendations<T extends ExposureCard>(
   return select(eligible).map(row => row.card);
 }
 
+export const DISCOVER_PUBLICATION_CYCLE_START_HOUR_UTC = 5;
+export const DISCOVER_PUBLICATION_INDEPENDENT_GRACE_MS = 30 * 3600_000;
+
 type RecommendationGate = { state: "legacy" } | { state: "invalid" } | {
-  state: "published"; day: string; keys: Set<string>; independent: Set<string>;
+  state: "published"; day: string; keys: Set<string>; independent: Set<string>; publishedAtMs?: number;
 };
 
 export function readDiscoverRecommendationGate(
-  release: { daily_run_date?: string; recommendations?: DiscoverRecommendations },
+  release: { daily_run_date?: string; recommendations?: DiscoverRecommendations; generated_at?: string; run_completed_at?: string },
   policy: DiscoverOperatingPolicy = DEFAULT_DISCOVER_OPERATING_POLICY,
 ): RecommendationGate {
   if (!Object.hasOwn(release, "recommendations") || release.recommendations === undefined) return { state: "legacy" };
@@ -310,17 +313,55 @@ export function readDiscoverRecommendationGate(
       new Set(record.keys).size !== record.keys.length) return { state: "invalid" };
   try {
     const independent = new Set([...issuance(record, record.day, policy).values()].flatMap(group => [...group]));
-    return { state: "published", day: record.day, keys: new Set(record.keys), independent };
+    const rawPublishedAt = Date.parse(release.generated_at || release.run_completed_at || "");
+    const publishedAtMs = Number.isFinite(rawPublishedAt) ? rawPublishedAt : undefined;
+    return {
+      state: "published",
+      day: record.day,
+      keys: new Set(record.keys),
+      independent,
+      ...(publishedAtMs !== undefined ? { publishedAtMs } : {}),
+    };
   } catch {
     return { state: "invalid" };
   }
 }
 
-export function liveRecommendationKeys(gate: RecommendationGate, day = new Date().toISOString().slice(0, 10)) {
+export function liveRecommendationKeys(
+  gate: RecommendationGate,
+  dayOrNow: string | number | Date = Date.now(),
+) {
   if (gate.state !== "published") return undefined;
-  if (gate.day === day) return gate.keys;
-  if (gate.day > day) return new Set<string>();
-  // An old slate must not issue independent articles today before today's
-  // release. Otherwise the two old slots plus today's two could reach four.
+  if (typeof dayOrNow === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dayOrNow)) {
+    if (gate.day === dayOrNow) return gate.keys;
+    if (gate.day > dayOrNow) return new Set<string>();
+    // Explicit calendar-day comparison: an old slate must not issue independent
+    // articles on a newer calendar day after the cycle boundary.
+    return new Set([...gate.keys].filter(key => !gate.independent.has(key)));
+  }
+  const nowMs =
+    dayOrNow instanceof Date
+      ? dayOrNow.getTime()
+      : typeof dayOrNow === "number"
+        ? dayOrNow
+        : Date.parse(dayOrNow);
+  if (!Number.isFinite(nowMs)) return new Set<string>();
+  const calendarDay = new Date(nowMs).toISOString().slice(0, 10);
+  if (gate.day === calendarDay) return gate.keys;
+  if (gate.day > calendarDay) return new Set<string>();
+  // Daily publication starts at 05:00 UTC. Between 00:00 UTC and the next
+  // publication cycle, yesterday's publication is still the active cycle —
+  // never strip 100% of independent-writer slots at midnight before publish runs.
+  const cycleDay = new Date(nowMs - DISCOVER_PUBLICATION_CYCLE_START_HOUR_UTC * 3600_000)
+    .toISOString()
+    .slice(0, 10);
+  if (gate.day === cycleDay) return gate.keys;
+  if (
+    gate.publishedAtMs !== undefined &&
+    nowMs >= gate.publishedAtMs &&
+    nowMs - gate.publishedAtMs < DISCOVER_PUBLICATION_INDEPENDENT_GRACE_MS
+  ) {
+    return gate.keys;
+  }
   return new Set([...gate.keys].filter(key => !gate.independent.has(key)));
 }

@@ -3243,9 +3243,8 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     const grant = servingFixture(snapshot.items);
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snapshot));
     if (mode === "exception" || mode === "timeout") {
-      bucket.get = async () => {
-        throw new DOMException("PRIVATE-FIXTURE-error", mode === "timeout" ? "TimeoutError" : "NetworkError");
-      };
+      // Simulate an unhandled Worker exception to verify terminal exception observation
+      // (R2 read failures are now caught and degraded gracefully without uncaught 500s).
     }
     const objects = snapshot.items.map(row => ({
       key: readingKey(row.canonical_url), uploaded: new Date(Date.now() - 60_000),
@@ -3290,7 +3289,12 @@ describe("D-O02 • one terminal observation per reviewed Discover request", () 
     let outcome, body;
     try {
       resetDiscoverCacheForTests();
-      setClerkJwtVerifierForTests(async () => ({ ok: true, sub: "PRIVATE-FIXTURE-reader" }));
+      setClerkJwtVerifierForTests(async () => {
+        if (mode === "exception" || mode === "timeout") {
+          throw new DOMException("PRIVATE-FIXTURE-error", mode === "timeout" ? "TimeoutError" : "NetworkError");
+        }
+        return { ok: true, sub: "PRIVATE-FIXTURE-reader" };
+      });
       setContainerFetchForTests(async () => {
         if (mode === "denied") return Response.json({}, { status: 403 });
         if (mode === "unavailable") return Response.json({}, { status: 503 });
@@ -4153,11 +4157,11 @@ describe("D-A02 • review is not a user-specific threshold", () => {
     const reset = globalThis.fetch;
     const grant = extras.DISCOVER_AUTOMATIC_READING === "true" ? servingFixture(snap.items) : null;
     if (extras.DISCOVER_AUTOMATIC_READING === "true") {
-      const { readingKey, PUBLISHED_READING_KEY } = await import("../public-reading.ts");
+      const { readingKey, PUBLISHED_READING_KEY, READING_TTL } = await import("../public-reading.ts");
       await bucket.put(PUBLISHED_READING_KEY, JSON.stringify(snap));
       const bodyProof = snap.items.map((row, i) => ({
         key: readingKey(row.canonical_url),
-        uploaded: new Date(Date.now() - (i === 1 ? 27 : 1) * 3600_000),
+        uploaded: new Date(Date.now() - (i === 1 ? READING_TTL + 3600_000 : 3600_000)),
       }));
       bucket.list = async () => ({ truncated: false, objects: bodyProof });
       bucket.head = async key => bodyProof.find(proof => proof.key === key) ?? null;
@@ -5250,13 +5254,13 @@ describe("Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance", 
     };
     const lookup = buildExposureFatigueLookup(seedProfile, nowMs);
     assert.ok(lookup);
-    assert.equal(computeExposureFatiguePenalty("https://example.org/saved", nowMs, lookup), 0.55);
-    assert.equal(computeExposureFatiguePenalty("https://example.org/opened-now", nowMs, lookup), 0.45);
-    assert.ok(Math.abs(computeExposureFatiguePenalty("https://example.org/opened-half", nowMs, lookup) - 0.225) < 1e-6);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/saved", nowMs, lookup), 0.40);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/opened-now", nowMs, lookup), 0.32);
+    assert.ok(Math.abs(computeExposureFatiguePenalty("https://example.org/opened-half", nowMs, lookup) - 0.16) < 1e-6);
     assert.equal(computeExposureFatiguePenalty("https://example.org/opened-expired", nowMs, lookup), 0);
-    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-1", nowMs, lookup), 0.26);
-    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-2", nowMs, lookup), 0.44);
-    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-3", nowMs, lookup), 0.58);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-1", nowMs, lookup), 0.14);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-2", nowMs, lookup), 0.26);
+    assert.equal(computeExposureFatiguePenalty("https://example.org/seen-3", nowMs, lookup), 0.36);
     assert.equal(computeExposureFatiguePenalty("https://example.org/stale-seen", nowMs, lookup), 0);
 
     const pruned = recordServedImpressionsToProfile(

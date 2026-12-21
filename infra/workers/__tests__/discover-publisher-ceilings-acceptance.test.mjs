@@ -727,20 +727,21 @@ test("#299 acceptance E2E: Home refresh, Home Scan cohorts, Django pagination, r
   assertStrictCeilings([...pg1.data.cards, ...pg2.data.cards], "pg-for_you-union");
   trackIndie(pg2.data.cards);
 
-  // 5. Cross-midnight UTC rollover: yesterday's snapshot served BEFORE today's slate publishes.
+  // 5. Overdue past-cycle slate (> 30h old, earlier than current publication cycle):
+  // ordinary/Reuters stay live under 5%/10%, stale independent works are suppressed!
   const currentSnapshot = f.getSnapshot();
-  const yesterdayIso = new Date(f.nowMs - 86400_000).toISOString();
-  const yesterdayDay = yesterdayIso.slice(0, 10);
+  const staleIso = new Date(f.nowMs - 32 * 3600_000).toISOString();
+  const staleDay = new Date(f.nowMs - 2 * 86400_000).toISOString().slice(0, 10);
   const priorIndieItems = f.indieItems.filter(it => !emittedIndie.includes(discoverExposureKey(it))).slice(0, 2);
   assert.equal(priorIndieItems.length, 2);
   const priorIndieKeys = priorIndieItems.map(it => discoverExposureKey(it));
   const yesterdaySnapshot = {
     ...currentSnapshot,
-    daily_run_date: yesterdayDay,
-    generated_at: yesterdayIso,
-    run_completed_at: yesterdayIso,
+    daily_run_date: staleDay,
+    generated_at: staleIso,
+    run_completed_at: staleIso,
     recommendations: {
-      day: yesterdayDay,
+      day: staleDay,
       keys: currentSnapshot.recommendations.keys.filter(k => !emittedIndie.includes(k)).concat(priorIndieKeys),
       independent: {
         ...currentSnapshot.recommendations.independent,
