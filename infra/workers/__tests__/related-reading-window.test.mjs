@@ -47,6 +47,31 @@ test("Related scopes publication membership before reviewing the body proof wind
   assert.equal(removed.eligible(episode), true);
 });
 
+test("Related windows allow at most six concurrent R2 HEADs", async () => {
+  const now = new Date();
+  const items = await Promise.all(Array.from({ length: 20 }, (_, index) => article(index, now)));
+  const snapshot = { automated: true, run_completed_at: now.toISOString(), items };
+  for (let size = 1; size <= items.length; size++) {
+    const offered = new Set(items.slice(0, size).map(item => item.canonical_url));
+    let active = 0;
+    let peak = 0;
+    const env = { DISCOVER_PUBLIC_READING: "true", DISCOVER_AUTOMATIC_READING: "true", CONTENT_BUCKET: {
+      async head(key) {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise(resolve => setImmediate(resolve));
+        active--;
+        return { key, uploaded: now };
+      },
+    } };
+    const proof = await prepareReadingFilter(env, snapshot, undefined, offered);
+    assert.equal(proof.ready, true);
+    assert.ok(peak > 0 && peak <= 6, `window of ${size} reached ${peak} concurrent HEADs`);
+    assert.equal(active, 0);
+    assert.deepEqual(items.filter(proof.eligible).map(item => item.canonical_url), [...offered]);
+  }
+});
+
 test("Related rejects an oversized offered window before catalog or R2 work", async () => {
   let reads = 0;
   const snapshot = { automated: true, get items() { reads++; return []; } };

@@ -71,17 +71,70 @@ function fixtures(mode) {
   };
 }
 
-function check(t, mode) {
+function check(t, mode, install = fixtures, sources = domains) {
   const dir = mkdtempSync(join(tmpdir(), "matrix-counts-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const output = join(dir, "result.json");
-  const setup = "(" + fixtures.toString() + ")(" + JSON.stringify(mode) + ")";
+  const setup = "(" + install.toString() + ")(" + JSON.stringify(mode) + ")";
   execFileSync(process.execPath, ["--import", "data:text/javascript," + encodeURIComponent(setup), comparator], {
     stdio: "pipe", timeout: 15000,
     env: { PATH: process.env.PATH, BASELINE_OUTPUT_PATH: output,
-      BASELINE_SEEDS: domains.map(domain => "Taylor Reed" + (domain === "x.com" ? " (@writer)" : "") + "@" + domain).join("\n") },
+      BASELINE_SEEDS: sources.map(domain => "Taylor Reed" + (domain === "x.com" ? " (@writer)" : "") + "@" + domain).join("\n") },
   });
   return JSON.parse(readFileSync(output, "utf8")).rows;
+}
+
+function substackRetries({ status, retryAfter, failures, delays }) {
+  const cursors = [];
+  const waits = [];
+  let elapsed = 0;
+  globalThis.setTimeout = (fn, ms) => queueMicrotask(() => {
+    elapsed += ms;
+    fn();
+  });
+  globalThis.fetch = async input => {
+    const cursor = new URL(input).searchParams.get("cursor");
+    if (cursors.at(-1) === cursor) waits.push(elapsed);
+    elapsed = 0;
+    cursors.push(cursor);
+    // Fail once on the first page, then exercise a fresh retry budget on the next.
+    const n = cursors.length;
+    if (n === 1 || (n > 2 && n <= 2 + failures)) {
+      return new Response(null, { status, headers: retryAfter ? { "Retry-After": retryAfter } : {} });
+    }
+    const canonical_url = "https://writer.substack.com/p/" + (cursor ? "second" : "first");
+    const post = { publishedBylines: [{ name: "Taylor Reed" }], canonical_url, type: "post" };
+    return Response.json({ posts: [post], nextCursor: cursor ? null : "page+2" });
+  };
+  process.once("exit", () => {
+    const assert = process.getBuiltinModule("node:assert/strict");
+    assert.deepEqual(cursors, [null, null, ...Array(Math.min(failures + 1, 5)).fill("page+2")]);
+    assert.deepEqual(waits, [delays[0], ...delays.slice(0, failures)]);
+    assert.equal(elapsed, 0);
+  });
+}
+
+for (const [status, retryAfter, delays] of [
+  [429, "3", [3000, 3000, 3000, 3000]],
+  [429, null, [2000, 4000, 8000, 16000]],
+  [500, "invalid", [2000, 4000, 8000, 16000]],
+  [503, "120", [60000, 60000, 60000, 60000]],
+]) {
+  test(`Substack baseline bounds retries per cursor for ${status} with Retry-After ${retryAfter}`, t => {
+    for (const failures of [1, 4, 5]) {
+      const [{ baseline }] = check(t, { status, retryAfter, failures, delays }, substackRetries, ["writer.substack.com"]);
+      const complete = failures < 5;
+      const pages = complete ? 2 : 1;
+      assert.equal(baseline.walk_telemetry.pages_requested, 2 + Math.min(failures + 1, 5));
+      assert.equal(baseline.walk_telemetry.pages_succeeded, pages);
+      assert.equal(baseline.walk_failure, complete ? null : "http_" + status);
+      assert.equal(baseline.exhaustive, complete);
+      assert.equal(baseline.expected_count, complete ? 2 : null);
+      assert.equal(baseline.collected_count, pages);
+      assert.deepEqual(baseline.expected_urls, ["first", "second"].slice(0, pages)
+        .map(slug => "https://writer.substack.com/p/" + slug));
+    }
+  });
 }
 
 for (const mode of ["complete", "interrupted", "missing", "offline", "loop"]) {
