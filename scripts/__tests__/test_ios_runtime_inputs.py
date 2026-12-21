@@ -129,6 +129,67 @@ class RuntimeInputTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "build" / PRODUCT).exists())
 
+    def test_focused_results_survive_interleaved_logs_but_require_each_exact_pass(self):
+        root, result = self.extract("ios-app-unit-tests")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        step = next(s for s in self.steps["ios-app-unit-tests"] if s.get("id") == "focused-tests")
+        # Reproduce the split XCTest summary in #816. A runtime message arrived
+        # between two parts of the method name after all three tests passed.
+        tools = root / "bin"
+        tools.mkdir()
+        for name, script in {
+            "xcodebuild": """
+                if [[ "$1" == -help ]]; then exit 0; fi
+                mkdir -p build/ReaderPodFocused.xcresult/Data
+                cat console.log
+            """,
+            "xcrun": """
+                [[ "$*" == "xcresulttool get test-results tests --path build/ReaderPodFocused.xcresult" ]] || exit 1
+                cat results.json
+            """,
+        }.items():
+            tool = tools / name
+            tool.write_text("#!/usr/bin/env bash\nset -eu\n" + script)
+            tool.chmod(0o755)
+
+        def case(suite, name="testOpen", outcome="Passed", target="ReaderPodAppTests"):
+            return {
+                "nodeType": "Test Case", "name": name + "()", "result": outcome,
+                "nodeIdentifier": f"{suite}/{name}()",
+                "nodeIdentifierURL": f"test://com.apple.xcode/ReaderPod/{target}/{suite}/{name}",
+            }
+
+        def verify(results, console, succeeds):
+            (root / "console.log").write_text(console)
+            payload = {"testNodes": [{"nodeType": "Test Plan", "children": [
+                {"nodeType": "Unit test bundle", "name": "ReaderPodAppTests", "children": results}
+            ]}]}
+            (root / "results.json").write_text(json.dumps(payload) if results is not None else "{")
+            check = run(
+                "env", f"PATH={tools}:{os.environ['PATH']}", "SIM_UDID=simulator",
+                "FOCUSED=OneTests/testOpen TwoTests/testOpen",
+                "bash", "-c", step["run"], root=root, sha=self.sha, check=False
+            )
+            self.assertEqual(check.returncode == 0, succeeds, (console, results, check.stderr))
+
+        first, second = case("OneTests"), case("TwoTests")
+        for offset in range(1, len("testOpen")):
+            broken = "testOpen"[:offset] + " [another app message]\n" + "testOpen"[offset:]
+            verify([second, first], f"Test Case '-[ReaderPodAppTests.OneTests {broken}]' passed (0.2 seconds).", True)
+        # Even a complete, plausible console line cannot supply a missing result.
+        passed = "Test Case '-[ReaderPodAppTests.TwoTests testOpen]' passed (0.2 seconds)."
+        attempts = [{"nodeType": "Repetition", "result": value} for value in ("Failed", "Passed")]
+        for invalid in (
+            [first, dict(second, children=attempts)], [first, dict(second, nodeIdentifierURL="")],
+            [], None, [first], [first, first], [first, case("TwoTests", "testOpenLater")],
+            [first, case("TwoTests", target="ReaderPodUITests")], [first, second, second],
+            *([first, case("TwoTests", outcome=status)] for status in ("Skipped", "Failed", "Unknown")),
+            [first, case("TwoTests", outcome="Failed"), second],
+        ):
+            with self.subTest(invalid=invalid):
+                verify(invalid, passed, False)
+        verify([first, second], passed + "\nMain Thread Checker: issue", False)
+
     def test_ui_retries_in_the_archived_verifier(self):
         root, result = self.extract("ios-ui-tests")
         self.assertEqual(result.returncode, 0, result.stderr)

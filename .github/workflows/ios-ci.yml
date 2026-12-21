@@ -8,6 +8,7 @@ on:
       - "ios/**"
       - "scripts/ios-architecture-guard.sh"
       - "scripts/reader-test-impact.py"
+      - "scripts/verify-focused-tests.py"
       - "scripts/__tests__/test_reader_test_impact.py"
       - "scripts/__tests__/test_ios_runtime_inputs.py"
       - "scripts/test-gate-c-guards.mjs"
@@ -55,7 +56,7 @@ jobs:
           if grep -qE '^(ios/Packages/ReaderPodCore/|\.github/workflows/ios-ci\.yml$)' <<< "$CHANGED"; then
             echo "benchmark=true" >> "$GITHUB_OUTPUT"
           fi
-          if echo "$CHANGED" | grep -qE '^(ios/|scripts/reader-test-impact\.py|scripts/__tests__/test_reader_test_impact\.py|scripts/__tests__/test_ios_runtime_inputs\.py|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
+          if echo "$CHANGED" | grep -qE '^(ios/|scripts/reader-test-impact\.py|scripts/verify-focused-tests\.py|scripts/__tests__/test_reader_test_impact\.py|scripts/__tests__/test_ios_runtime_inputs\.py|scripts/ios-architecture-guard\.sh|scripts/test-gate-c-guards\.mjs|scripts/verify-apple-gates\.sh|docs/governance/apple-diagnostics-gate-registry\.json|docs/governance/code-architecture-rule-registry\.json|\.github/workflows/ios-ci\.yml|\.github/workflows/ios-diagnostics-nightly\.yml)'; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -271,7 +272,7 @@ jobs:
           set -euo pipefail
           git archive --format=tar --output=build/ReaderPod-RuntimeAPI.inputs.tar HEAD -- \
             ios ':!ios/Apps/ReaderPodApp/Resources/Fonts/*.ttf' ':!ios/Apps/ReaderPodApp/Resources/Fonts/*.otf' \
-            scripts/verify-apple-gates.sh docs/governance/apple-diagnostics-gate-registry.json \
+            scripts/verify-apple-gates.sh scripts/verify-focused-tests.py docs/governance/apple-diagnostics-gate-registry.json \
             docs/governance/apple-diagnostics-matrix.md .github/workflows/ios-ci.yml \
             .github/workflows/ios-diagnostics-nightly.yml
           # Repeated frameworks can be hundreds of MiB apart in Xcode's tar.
@@ -385,14 +386,12 @@ jobs:
             -destination "platform=iOS Simulator,id=${SIM_UDID}" \
             ${TPC_ARGS[@]+"${TPC_ARGS[@]}"} \
             -resultBundlePath "$focus_result" 2>&1 | tee "$focus_log"
-          for test_id in "${tests[@]}"; do
-            if ! awk -v method="${test_id#*/}" 'index($0, method) && /passed/ { ok=1 } END { exit !ok }' "$focus_log"; then
-              echo "::error::Expected a passing result for $test_id in the early test run."
-              exit 1
-            fi
-          done
           bash scripts/verify-apple-gates.sh --ci-mode --require-tool xcodebuild \
             --require-xcresult "$focus_result" --require-clean-runtime-log "$focus_log"
+          # Application diagnostics can split an XCTest line in the console.
+          # Check individual outcomes in the result bundle, retaining the full log audit.
+          xcrun xcresulttool get test-results tests --path "$focus_result" | \
+            python3 scripts/verify-focused-tests.py "${tests[@]}"
       - name: Upload directly affected app test results
         if: always() && (steps.focused-tests.outcome == 'success' || steps.focused-tests.outcome == 'failure')
         uses: actions/upload-artifact@v7
