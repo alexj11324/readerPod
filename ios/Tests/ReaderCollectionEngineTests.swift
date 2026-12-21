@@ -330,7 +330,6 @@ struct ReaderCollectionEngineTests {
             isBilingual: true,
             stackBaseSpacing: Double(stackBase)
         )
-        @Namespace var zoomNS
 
         let snapshot = ReaderArticleCollectionSnapshot(
             item: seed,
@@ -373,7 +372,7 @@ struct ReaderCollectionEngineTests {
             safeAreaInsets: EdgeInsets(top: 108, leading: 0, bottom: 34, trailing: 0),
             hideTopScrollEdge: false,
             isReaderForegroundVisible: true,
-            mediaZoomNamespace: zoomNS,
+            mediaZoomNamespace: nil,
             resolvedAuthorProfile: nil,
             resolvedAuthorID: nil,
             resolvedAuthorAvatarURL: nil,

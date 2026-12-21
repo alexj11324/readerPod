@@ -169,7 +169,7 @@ struct ReaderArticleCollectionSnapshot {
     let safeAreaInsets: EdgeInsets
     let hideTopScrollEdge: Bool
     let isReaderForegroundVisible: Bool
-    let mediaZoomNamespace: Namespace.ID
+    let mediaZoomNamespace: Namespace.ID?
     let resolvedAuthorProfile: AuthorEntityProfile?
     let resolvedAuthorID: String?
     let resolvedAuthorAvatarURL: URL?
