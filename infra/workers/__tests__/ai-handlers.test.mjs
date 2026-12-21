@@ -2827,6 +2827,48 @@ ${normalizeCacheText(cachedSrc)}`);
     "zh-Hans": ["18%的记录有变动。", "2025年雨量偏少。", "3.5万棵树成活。", "五月开始恢复降雨。"],
     ja: ["18%の記録が変更された。", "2025年は雨が少なかった。", "3.5万本の木が残った。", "五月に雨が戻った。"],
   };
+  for (const format of ["markdown_body", "blocks"]) {
+    it(`Folio summaries keep the first 30 text blocks in order despite empty entries (${format})`, async t => {
+      const auth = useProductFixture(t);
+      const prompts = [];
+      t.mock.method(globalThis, "fetch", async (_url, init) => {
+        prompts.push(JSON.parse(init.body).messages.find(message => message.role === "user").content);
+        return makeOpenAICompatibleJsonResponse({ bullets: summaryExamples.en });
+      });
+      const noise = [
+        { plain_text: "", md_fragment: "---" },
+        { text: " \t", md_fragment: "~~~\n \t\n~~~" },
+        { md_fragment: "![](https://example.org/empty.png)" },
+      ];
+      for (const length of [29, 30, 31, 41]) {
+        const paragraphs = Array.from({ length }, (_, i) => `Field observation ${i + 1}.`);
+        const text = paragraphs.map(plain_text => ({ plain_text }));
+        for (const [layout, blocks] of Object.entries({
+          clean: text,
+          leading: [...noise, ...text],
+          crowded: [...Array(10).fill(noise).flat(), ...text],
+          interleaved: text.flatMap((block, i) => [noise[i % noise.length], block]),
+        })) {
+          const body = format === "markdown_body"
+            ? { markdown_body: blocks.map(b => b.md_fragment ?? b.plain_text).join("\n\n") }
+            : { blocks: blocks.map((block, i) => ({ locator_id: `p${i}`, ...block })) };
+          const request = new Request("https://api.readerpod.app/v1/ai/coreader/summary", {
+            method: "POST",
+            headers: { ...auth, "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          const response = await worker.fetch(request, { CF_AIG_TOKEN: "test-token" }, {});
+          const scenario = `${length} paragraphs, ${layout}`;
+          assert.equal(response.status, 200, scenario);
+          assert.equal(prompts.length, 1, scenario);
+          const article = prompts.shift().match(/<article_blocks>\n([\s\S]*?)\n<\/article_blocks>/)?.[1];
+          const delivered = article?.split("\n").map(line => line.replace(/^\[[^\]]+\] /, ""));
+          assert.deepEqual(delivered, paragraphs.slice(0, 30), scenario);
+        }
+      }
+    });
+  }
+
   for (const [language, bullets] of Object.entries(summaryExamples)) {
     it("summary delivery preserves the same claims and provider request across chunk sizes in " + language, async t => {
       const calls = [];
