@@ -292,13 +292,9 @@ struct ReaderCollectionEngineTests {
         }
     }
 
-    @Test("ReaderArticleCollectionCoordinator restores mid-article on Frame 0 and compensates above-viewport height shifts at 0.0pt visual delta")
-    func coordinatorFrameZeroRestoreAndAboveViewportZeroShift() throws {
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("readerpod-cv-engine-\(UUID().uuidString).sqlite")
-        defer { try? FileManager.default.removeItem(at: tempURL) }
-
-        let db = try ReaderPodDatabase.atPath(tempURL.path)
+    private func makeRestoredReader(
+        db: ReaderPodDatabase, index: Int, width: CGFloat, onFlush: @escaping (String?) -> Void = { _ in }
+    ) -> (ReaderArticleCollectionViewController, ReaderArticleCollectionCoordinator) {
         let seed = ReaderContinuityAcceptanceSeed.makeSeedItem()
         let store = ReaderPodAppStore(
             database: db,
@@ -315,7 +311,7 @@ struct ReaderCollectionEngineTests {
             )
         }
 
-        let targetLocator = seed.blocks[20].locatorID
+        let targetLocator = seed.blocks[index].locatorID
         let layout = ReaderArticleCollectionLayout()
         let scrollMetrics = ReaderScrollMetrics()
         let bottomPillState = ReaderBottomPillState()
@@ -413,7 +409,7 @@ struct ReaderCollectionEngineTests {
             onSyncAudioFollowOverlay: {},
             onUserStartedScrollingDuringAudio: {},
             onPrefetchImages: {},
-            onFlushReadingProgress: { _ in },
+            onFlushReadingProgress: { _ in onFlush(scrollMetrics.pendingProgressBlock?.locatorID) },
             onOpenNextArticle: {}
         )
 
@@ -427,7 +423,7 @@ struct ReaderCollectionEngineTests {
         )
         let vc = ReaderArticleCollectionViewController(layout: layout)
         vc.coordinator = coordinator
-        vc.view.frame = CGRect(x: 0, y: 0, width: 393, height: 852)
+        vc.view.frame = CGRect(x: 0, y: 0, width: width, height: 852)
         vc.loadViewIfNeeded()
         vc.view.layoutIfNeeded()
         // Mirror UIKit representable lifecycle: attach runs with non-zero view bounds before
@@ -436,6 +432,19 @@ struct ReaderCollectionEngineTests {
         vc.viewDidLayoutSubviews()
         vc.updateSafeAreaInsets(EdgeInsets(top: 108, leading: 0, bottom: 34, trailing: 0))
         vc.collectionView.layoutIfNeeded()
+        return (vc, coordinator)
+    }
+
+    @Test("ReaderArticleCollectionCoordinator restores mid-article on Frame 0 and compensates above-viewport height shifts at 0.0pt visual delta")
+    func coordinatorFrameZeroRestoreAndAboveViewportZeroShift() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-cv-engine-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        let (vc, coordinator) = makeRestoredReader(db: db, index: 20, width: 393)
+        let layout = coordinator.layout
+        let targetLocator = coordinator.snapshot.blocks[20].locatorID
 
         // Frame-0 restore must position blk_cont_20 at the visible viewport center directly.
         let targetFrameBefore = try #require(layout.frame(forItemID: targetLocator))
@@ -455,6 +464,73 @@ struct ReaderCollectionEngineTests {
 
         #expect(abs(appliedDelta - 125) < 0.5)
         #expect(abs(screenYAfter - screenYBefore) < 0.5, "Above-viewport height growth must keep visible paragraph locked at 0.0pt visual shift")
+    }
+
+    @Test("Above-screen changes preserve visible text and progress follows each settled swipe")
+    func restoredParagraphAndSettledProgressFollowRealCollectionCells() throws {
+        for (initial, width) in [(8, 320), (20, 393), (26, 834)] {
+            var flushed: [String?] = []
+            let (vc, coordinator) = makeRestoredReader(db: try .inMemory(), index: initial, width: CGFloat(width)) {
+                flushed.append($0)
+            }
+            let cv = vc.collectionView
+            let layout = coordinator.layout
+            let blocks = coordinator.snapshot.blocks
+            let path = try #require(layout.index(forItemID: blocks[initial].locatorID))
+            var firstLocator: [UITextView: String] = [:]
+            var reusedTextView = false
+            func visibleParagraph(_ index: Int) throws -> ReaderParagraphCollectionCell {
+                let item = try #require(layout.index(forItemID: blocks[index].locatorID))
+                let indexPath = IndexPath(item: item, section: 0)
+                try #require(cv.indexPathsForVisibleItems.contains(indexPath))
+                let cell = try #require(cv.cellForItem(at: indexPath) as? ReaderParagraphCollectionCell)
+                let original = cell.primaryTextViewForTesting
+                #expect(original.text == blocks[index].plainText)
+                if let previous = firstLocator[original] {
+                    if previous != blocks[index].locatorID { reusedTextView = true }
+                } else {
+                    firstLocator[original] = blocks[index].locatorID
+                }
+                let translation = try #require(cell.secondaryTextViewForTesting)
+                #expect(!translation.isHidden)
+                #expect(translation.text.hasPrefix(String(format: "[Z%02d]", index)))
+                return cell
+            }
+
+            let restored = try visibleParagraph(initial)
+            let originalTop = restored.convert(restored.bounds, to: vc.view).minY
+            for (relativeIndex, delta) in [(-5, 125), (5, 82), (-5, -71), (-5, -54)] {
+                let item = path + relativeIndex
+                let oldHeight = try #require(layout.height(at: item))
+                layout.applyMeasuredHeight(oldHeight + CGFloat(delta), forItemAt: item, in: cv)
+                cv.layoutIfNeeded()
+                let visible = try visibleParagraph(initial)
+                #expect(abs(visible.convert(visible.bounds, to: vc.view).minY - originalTop) < 0.5)
+            }
+
+            let center = (cv.bounds.height + cv.adjustedContentInset.top - cv.adjustedContentInset.bottom) / 2
+            for decelerates in [true, false] {
+                coordinator.scrollViewWillBeginDragging(cv)
+                for step in 1...8 {
+                    let index = initial + (decelerates ? step : 8 - step)
+                    let frame = try #require(layout.frame(forItemID: blocks[index].locatorID))
+                    cv.setContentOffset(CGPoint(x: 0, y: frame.midY - center), animated: false)
+                    cv.layoutIfNeeded()
+                    coordinator.scrollViewDidScroll(cv)
+                    _ = try visibleParagraph(index)
+                    #expect(flushed.isEmpty)
+                }
+                coordinator.scrollViewDidEndDragging(cv, willDecelerate: decelerates)
+                if decelerates {
+                    #expect(flushed.isEmpty)
+                    coordinator.scrollViewDidEndDecelerating(cv)
+                }
+                let destination = blocks[initial + (decelerates ? 8 : 0)].locatorID
+                #expect(flushed == [destination])
+                flushed.removeAll()
+            }
+            #expect(reusedTextView, "Scrolling past multiple screens must reuse text views for different paragraphs")
+        }
     }
 
     @Test("ReaderArticleCollectionLayout breaks oscillating preferredLayoutAttributes bursts and returns isolated attribute copies")
