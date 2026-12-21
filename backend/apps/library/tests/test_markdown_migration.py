@@ -662,7 +662,11 @@ def test_edge_markdown_import_infers_detected_language_before_writing_v1_json(
 
 
 @pytest.mark.django_db
-def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monkeypatch):
+@pytest.mark.parametrize("article_hashed", [False, True])
+@pytest.mark.parametrize("translation_hashed", [False, True])
+def test_migrate_content_markdown_full_drill_and_outbound_http_guard(
+    users, monkeypatch, article_hashed, translation_hashed,
+):
     alice = users["alice"]
 
     # 1) Zone A v1 article stored in R2 JSON
@@ -691,12 +695,13 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     pub_r2_key = build_r2_content_key(
         article_id=art_pub.id, content_version=1, visibility_zone="public"
     )
-    content_store.put_json(
+    pub_json_hash = content_store.put_json(
         pub_r2_key,
         {"schema_version": 1, "content_version": 1, "detected_language": "en", "blocks": pub_blocks},
     )
     art_pub.r2_content_key = pub_r2_key
-    art_pub.save(update_fields=["r2_content_key"])
+    art_pub.content_sha256 = pub_json_hash if article_hashed else ""
+    art_pub.save(update_fields=["r2_content_key", "content_sha256"])
 
     # 2) Zone A PG-only content_json article (simulates ingest_discover_articles.py missing position)
     art_pg = CanonicalArticle.objects.create(
@@ -786,7 +791,7 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
             "translated_rich_spans": [],
         },
     ]
-    content_store.put_json(
+    tr_json_hash = content_store.put_json(
         tr_key,
         {
             "schema_version": 1,
@@ -809,7 +814,9 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
         total_segments=1,
         completed_segments=1,
         r2_translation_key=tr_key,
+        translation_sha256=tr_json_hash if translation_hashed else "",
     )
+    original_hashes = (art_pub.content_sha256, tr_artifact.translation_sha256)
     TranslationSegment.objects.create(
         artifact=tr_artifact,
         segment_index=0,
@@ -865,8 +872,16 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     assert canary["articles_migrated"] == 1
     assert canary["translations_migrated"] == 1
     art_pub.refresh_from_db()
+    tr_artifact.refresh_from_db()
     art_priv.refresh_from_db()
     assert art_pub.content_format == CONTENT_FORMAT_MARKDOWN_V1
+    assert tr_artifact.content_format == CONTENT_FORMAT_MARKDOWN_V1
+    for key, digest, old in [
+        (art_pub.r2_markdown_key, art_pub.content_sha256, original_hashes[0]),
+        (tr_artifact.r2_markdown_key, tr_artifact.translation_sha256, original_hashes[1]),
+    ]:
+        body = content_store.get_text(key)
+        assert body and digest == sha256_text(body) and digest != old
     assert art_priv.content_format == CONTENT_FORMAT_JSON_V1  # Untouched by canary
 
     # Step 4: Full --apply (idempotently skips canary, migrates remaining)
@@ -946,6 +961,7 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     tr_artifact.refresh_from_db()
     assert art_pub.content_format == CONTENT_FORMAT_JSON_V1
     assert tr_artifact.content_format == CONTENT_FORMAT_JSON_V1
+    assert (art_pub.content_sha256, tr_artifact.translation_sha256) == original_hashes
     # Rollback assets (.json AND .md/.sidecar.json) remain untouched
     assert content_store.get_json(pub_r2_key) is not None
     assert content_store.get_text(art_pub.r2_markdown_key) is not None
@@ -985,6 +1001,48 @@ def test_migrate_content_markdown_full_drill_and_outbound_http_guard(users, monk
     assert failed_row.status == ContentMigrationLedger.Status.FAILED
     assert failed_row.locator_parity_ok is False
     assert failed_row.loss_report_json["mismatches"][0]["kind"] == "simulated_locator_drift"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source", ["missing", "metadata", "database"])
+def test_missing_article_object_is_reported_only_without_a_database_backup(source):
+    article_id = uuid.uuid4()
+    key = build_r2_content_key(article_id=article_id, content_version=1, visibility_zone="public")
+    blocks = build_content_blocks([{"block_type": "paragraph", "plain_text": "Preserved prose."}])
+    article = CanonicalArticle.objects.create(
+        id=article_id, canonical_url="https://example.org/legacy", url_hash=uuid.uuid4().hex,
+        title="Legacy essay", source_domain="example.org",
+        r2_content_key=None if source == "metadata" else key,
+        content_json={"blocks": [b.to_dict() for b in blocks]} if source == "database" else None,
+    )
+    assert content_store.get_json(key) is None
+    for mode in ("--inventory-only", "--dry-run", "--apply"):
+        out = io.StringIO()
+        call_command("migrate_content_markdown", mode, "--allow-local-r2", stdout=out)
+        exceptions = json.loads(out.getvalue())["exceptions"]
+        if source == "missing":
+            assert [(e["entity_id"], e["source_r2_key"], e["reason"]) for e in exceptions] == [
+                (str(article_id), key, "missing_v1_article_source")
+            ]
+        else:
+            assert exceptions == []
+        if mode != "--apply":
+            assert not ContentMigrationLedger.objects.exists()
+
+    article.refresh_from_db()
+    ledger = ContentMigrationLedger.objects.get(entity_id=article_id)
+    if source == "database":
+        assert ledger.status == ContentMigrationLedger.Status.VERIFIED
+        assert article.content_format == CONTENT_FORMAT_MARKDOWN_V1
+        restored = article_content_repo.read_article_content(article)
+        assert restored and restored["blocks"][0]["plain_text"] == "Preserved prose."
+    else:
+        assert article.content_format == CONTENT_FORMAT_JSON_V1
+        assert ledger.status == ContentMigrationLedger.Status.SKIPPED_METADATA_ONLY
+        assert ledger.locator_parity_ok is (source == "metadata")
+        assert ledger.error_code == ("missing_v1_article_source" if source == "missing" else "")
+        assert ledger.loss_report_json.get("reason", "") == ledger.error_code
+        assert ledger.source_r2_key == (key if source == "missing" else "")
 
 
 @pytest.mark.django_db
@@ -1105,7 +1163,8 @@ def test_orphaned_translation_artifact_emits_explicit_exception_and_ledger_audit
 
 
 @pytest.mark.django_db
-def test_native_markdown_v1_entities_never_overwritten_or_misclassified_by_migrate():
+@pytest.mark.parametrize("write_v1_fallback", [True, False])
+def test_native_markdown_v1_entities_never_overwritten_or_misclassified_by_migrate(write_v1_fallback):
     """Issue #34 P0 guard: natively-imported markdown_v1 rows without ledger rows must never be overwritten."""
     # Case A: Native markdown_v1 WITH v1.json fallback + custom sidecar locator_aliases
     art_with_v1 = CanonicalArticle.objects.create(
@@ -1150,6 +1209,27 @@ def test_native_markdown_v1_entities_never_overwritten_or_misclassified_by_migra
         write_v1_fallback=False,
     )
 
+    article = art_with_v1 if write_v1_fallback else art_md_only
+    source = article_content_repo.read_article_content(article)
+    assert source
+    locator = source["blocks"][0]["locator_id"]
+    artifact = TranslationArtifact.objects.create(
+        article=article, target_lang="zh-Hans", status=TranslationArtifact.Status.COMPLETED,
+        r2_translation_key=build_r2_translation_key(
+            article_id=article.id, content_version=1, target_lang="zh-Hans",
+            prompt_version="v1", visibility_zone="public",
+        ),
+    )
+    native = article_content_repo.write_translation_content(
+        artifact, source_blocks=source["blocks"], write_v1_fallback=write_v1_fallback,
+        translated_blocks=[{"locator_id": locator, "translated_text": "原生译文标题"}],
+    )
+    assert (content_store.get_json(artifact.r2_translation_key) is not None) is write_v1_fallback
+    native["sidecar"]["locator_aliases"] = {"blk_v1_0000_abcd1234": locator}
+    content_store.put_json(artifact.r2_sidecar_key, native["sidecar"])
+    before = TranslationArtifact.objects.values().get(pk=artifact.pk)
+    assert not ContentMigrationLedger.objects.exists()
+
     out = io.StringIO()
     call_command(
         "migrate_content_markdown",
@@ -1160,6 +1240,13 @@ def test_native_markdown_v1_entities_never_overwritten_or_misclassified_by_migra
         stdout=out,
     )
     res = json.loads(out.getvalue())
+    assert content_store.get_text(artifact.r2_markdown_key) == native["markdown_body"]
+    assert content_store.get_json(artifact.r2_sidecar_key) == native["sidecar"]
+    assert TranslationArtifact.objects.values().get(pk=artifact.pk) == before
+    assert not ContentMigrationLedger.objects.exists()
+    assert res["translations_already_verified"] == 1
+    assert res["translations_migrated"] == 0
+    assert res["translations_skipped_metadata_only"] == 0
     assert res["articles_already_verified"] == 2
     assert res["articles_migrated"] == 0
     assert res["articles_skipped_metadata_only"] == 0
