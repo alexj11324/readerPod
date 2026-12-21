@@ -40,6 +40,9 @@ final class ReaderPodSpotlightSettingsUITests: XCTestCase {
         _ element: XCUIElement, to desiredOn: Bool, file: StaticString = #filePath, line: UInt = #line
     ) {
         let expected = desiredOn ? "1" : "0"
+        guard element.wait(for: \.isHittable, toEqual: true, timeout: 5) else {
+            return XCTFail("Spotlight switch was not ready for a tap", file: file, line: line)
+        }
         guard element.value as? String != expected else { return }
 
         // A switch tap is reversible: a delayed accessibility update is not a reason to tap again.

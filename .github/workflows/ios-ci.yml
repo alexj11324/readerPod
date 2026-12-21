@@ -516,6 +516,7 @@ jobs:
           set -euo pipefail
           xcrun simctl bootstatus "${SIM_UDID}" -b
       - name: Run Functional ReaderPodUITests Shard (${{ matrix.shard }}) under RuntimeAPI (Simulator Hiccup Recovery; Non-Masking Full-Log Audit)
+        id: run-ui-tests
         env:
           UI_MODE: ${{ matrix.ui_mode }}
           SHARD_NAME: ${{ matrix.shard }}
@@ -571,6 +572,8 @@ jobs:
             -resultBundlePath "$RESULT_PATH" \
             2>&1 | tee "$LOG_PATH"
       - name: Verify Fail-Closed .xcresult Artifact, Executed Coverage & Clean Runtime Diagnostic Log (Attempt 1 + 2)
+        # A later failure must not hide an earlier retry in this shard's summary.
+        if: ${{ !cancelled() && (steps.run-ui-tests.outcome == 'success' || steps.run-ui-tests.outcome == 'failure') }}
         env:
           SHARD_NAME: ${{ matrix.shard }}
         run: |

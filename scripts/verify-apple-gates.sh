@@ -12,7 +12,7 @@ set -euo pipefail
 #   --ci-mode                     Runs --validate-only PLUS fail-closed checks
 #                                 for every --require-tool and --require-xcresult.
 #   --self-test                   Proves the live repository passes (exit 0),
-#                                 then runs 10 isolated synthetic negative
+#                                 then runs 14 isolated synthetic negative
 #                                 mutations in a temp sandbox proving every
 #                                 gate fails closed (non-zero exit).
 #   --require-tool <cmd>          (Repeatable) Fail closed if <cmd> missing on PATH.
@@ -43,7 +43,7 @@ Options:
   --self-test                      Run live validation + 14 isolated negative-mutation failure proofs
   --require-tool <name>            Fail closed if tool is missing from PATH (repeatable; enforced in --ci-mode)
   --require-xcresult <path>        Fail closed if .xcresult bundle is missing/empty (repeatable; enforced in --ci-mode)
-  --require-clean-runtime-log <p>  Fail closed if captured xcodebuild log is missing or contains MTC/TPC/sanitizer faults (repeatable; enforced in --ci-mode)
+  --require-clean-runtime-log <p>  Report UI retries and fail on missing logs, unresolved UI failures or runtime faults (repeatable; enforced in --ci-mode)
   --repo-root <path>               Override repo root directory
   --json-report <path>             Write structured JSON verification report to <path>
   -h, --help                       Show this help message
@@ -711,6 +711,7 @@ record_check("ci_workflow_wiring", ci_ok, "ios-ci.yml and ios-diagnostics-nightl
 # ----------------------------------------------------------------------------
 # 6. CI-Mode Fail-Closed Tool, .xcresult & Runtime Diagnostic Log Enforcement
 # ----------------------------------------------------------------------------
+ui_retries = set()
 if ci_mode:
     tools_ok = True
     for tool in required_tools:
@@ -742,20 +743,51 @@ if ci_mode:
         ("UNDEFINED_BEHAVIOR_SANITIZER", re.compile(r"runtime error:.*undefined behavior|UndefinedBehaviorSanitizer", re.I)),
         ("ZOMBIE_OR_MEMORY_CRASH", re.compile(r"message sent to deallocated instance|EXC_BAD_ACCESS|SIGABRT", re.I)),
     ]
+    # Only use XCTest result lines. Never publish arbitrary log text in warnings or Markdown.
+    ui_result = re.compile(
+        r"Test Case '-\[ReaderPodUITests\.([A-Za-z_]\w*) (test\w*)\]' (failed|passed) \(\d+(?:\.\d+)? seconds?\)\.",
+        re.ASCII,
+    )
     for log_rel in required_runtime_logs:
         log_full = log_rel if os.path.isabs(log_rel) else os.path.join(repo_root, log_rel)
         if not os.path.isfile(log_full):
             runtime_log_ok = False
             errors.append(f"[ci_missing_runtime_log] Required runtime diagnostic log not found: '{log_rel}' (fail-closed)")
             continue
+        # A pass in a different run or shard cannot resolve a failure in this one.
+        failed, recovered = set(), set()
         log_text = open(log_full, encoding="utf-8", errors="replace").read()
         for lno, line in enumerate(log_text.splitlines(), 1):
+            result = ui_result.fullmatch(line)
+            if result:
+                suite, method, outcome = result.groups()
+                case = f"{suite}/{method}"
+                if outcome == "failed":
+                    failed.add(case)
+                    recovered.discard(case)
+                elif case in failed:
+                    failed.remove(case)
+                    recovered.add(case)
             for fault_kind, rx in runtime_fault_patterns:
                 if rx.search(line):
                     runtime_log_ok = False
                     errors.append(f"[ci_runtime_fault:{fault_kind}] {log_rel}:{lno}: {line.strip()[:200]}")
                     break
+        ui_retries.update(recovered)
+        for case in sorted(failed):
+            runtime_log_ok = False
+            errors.append(f"[ci_ui_failure] {log_rel}: {case} failed without a subsequent pass")
     record_check("ci_clean_runtime_logs", runtime_log_ok, f"Audited {len(required_runtime_logs)} runtime diagnostic log(s)")
+    if ui_retries:
+        for case in sorted(ui_retries):
+            print(f"::warning::{case} passed only on retry. Inspect the first attempt in the UI test artifact.")
+        summary = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary:
+            with open(summary, "a", encoding="utf-8") as output:
+                print("### UI tests that passed only on retry\n", file=output)
+                for case in sorted(ui_retries):
+                    print(f"- `{case}`", file=output)
+                print("\nInspect the first attempt in the UI test artifact.", file=output)
 
 # Optional JSON report
 # Simulator jobs verify the build's archive revision without a .git directory.
@@ -774,6 +806,7 @@ report_obj = {
     "host_arch": platform.machine(),
     "ci_mode": ci_mode,
     "status": "PASS" if not errors else "FAIL",
+    "ui_tests_passed_on_retry": sorted(ui_retries),
     "checks": checks,
     "errors": errors,
 }
