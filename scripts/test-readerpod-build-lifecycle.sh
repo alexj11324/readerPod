@@ -57,9 +57,9 @@ test_ui_entrypoint
 if [[ "${1-}" == "--ui-entrypoint-only" ]]; then exit 0; fi
 mkdir -p "$qa"/{a,b}/{scripts,ios} "$qa"/{bin,home}
 for w in a b; do
-  sed -e 's|/usr/bin/xcodebuild|xcodebuild|g' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' "$homebase/scripts/readerpod-xcodebuild.sh" > "$qa/$w/scripts/readerpod-xcodebuild.sh"
+  sed -e 's|/usr/bin/xcodebuild|mock-rp-build|g' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' "$homebase/scripts/readerpod-xcodebuild.sh" > "$qa/$w/scripts/readerpod-xcodebuild.sh"
   sed -e "s|'/bin/df'|'df'|g" -e "s|'/bin/ps'|'ps'|g" -e "s|'/usr/bin/xcrun'|'xcrun'|g" \
-      -e "s|'/usr/sbin/lsof'|'lsof'|g" -e "s|'/usr/bin/xcodebuild'|'xcodebuild'|g" \
+      -e "s|'/usr/sbin/lsof'|'lsof'|g" -e "s|'/usr/bin/xcodebuild'|'mock-rp-build'|g" \
       -e 's|+ 180;|+ 4;|' -e 's|(getpwuid($>))\[7\]|$ENV{HOME}|' \
       "$homebase/scripts/readerpod-build-lifecycle.pl" > "$qa/$w/scripts/readerpod-build-lifecycle.pl"
 done
@@ -86,6 +86,10 @@ peer="${PEER:-}"
 if [[ -n "${RACE:-}" && -e "$RACE" ]]; then peer="${RACE_PEER:-unknown}"; fi
 if [[ "$1" == -axo ]]; then
   if [[ "${HANG_PROBE:-no}" == yes ]]; then sleep 15; fi
+  if [[ -n "${EXIT_GATE:-}" && -s "$RECORD_TMP" ]]; then
+    printf ready > "$EXIT_GATE.ready"
+    while [[ ! -e "$EXIT_GATE.release" ]]; do sleep .04; done
+  fi
   printf '0 -1 kernel\n1 0 launchd\n%s 1 perl\n' "$PPID"
   if [[ -n "$peer" ]]; then printf '999999 1 /Applications/Xcode.app/Contents/Developer/usr/bin/xcodebuild\n'; fi
 elif [[ "$1" == -ww ]]; then
@@ -130,21 +134,22 @@ case "$peer" in
 esac
 printf 'p999999\nf7\naw\nn%s/%s/DerivedData/Build/Products/proof\n' "$QA" "$path"
 EOF
-cat > "$qa/bin/xcodebuild" <<'EOF'
+cat > "$qa/bin/mock-rp-build" <<'EOF'
 #!/bin/bash
 printf '%s\n' "$@" >> "$OUT"
-if [[ -n "${RACE:-}" ]]; then
-  trap 'exit 85' INT TERM
-  : > "$RACE"
-fi
-if [[ -n "${HOLD:-}" ]]; then
-  while [[ ! -e "$HOLD" ]]; do sleep .04; done
-fi
-if [[ -n "${RECORD_TMP:-}" ]]; then printf '%s' "$TMPDIR" > "$RECORD_TMP"; fi
 if [[ "${KEEP_SCRATCH:-0}" == 1 ]]; then
   mkdir -p "${TMPDIR}nested"
   printf owned > "${TMPDIR}nested/fixture"
 fi
+if [[ -n "${HOLD:-}" ]]; then
+  trap 'printf "%s" "${XCODE_EXIT:-85}" > "$OUT.stopped"; exit "${XCODE_EXIT:-85}"' INT TERM
+fi
+if [[ -n "${RECORD_TMP:-}" ]]; then printf '%s' "$TMPDIR" > "$RECORD_TMP"; fi
+if [[ -n "${RACE:-}" ]]; then : > "$RACE"; fi
+if [[ -n "${HOLD:-}" ]]; then
+  while [[ ! -e "$HOLD" ]]; do sleep .04; done
+fi
+if [[ -n "${EXIT_GATE:-}" ]]; then exec > "$EXIT_GATE"; fi
 if [[ "${SCRATCH_CANARY:-}" == symlink ]]; then
   ln -s "$QA/user-bytes" "${TMPDIR}link"
 elif [[ "${SCRATCH_CANARY:-}" == hardlink ]]; then
@@ -361,10 +366,54 @@ touch "$qa/finish-compatible"
 wait "$compatible_job"
 [[ -f "$qa/compatible-started" ]]
 
-status=0
-RACE="$qa/foreign-started" HOLD="$qa/not-released" OUT="$qa/race" run a "$ONE" >"$qa/race.log" 2>&1 || status=$?
-[[ "$status" == 75 && -f "$qa/foreign-started" ]]
-grep -Fq 'protected stop (owned Xcode only): unknown active iOS destination' "$qa/race.log"
+test_interrupted_builds() {
+  local mode child_exit out race hold gate supervisor status dir
+  for mode in conflict caller finishing; do
+    for child_exit in 0 85; do
+      out="$qa/$mode-$child_exit"
+      race="" hold="$out.hold" gate="" status=0
+      if [[ "$mode" == conflict ]]; then race="$out.started"; fi
+      if [[ "$mode" == finishing ]]; then
+        hold="" gate="$out.gate"
+        mkfifo "$gate"
+      fi
+      OUT="$out" RACE="$race" HOLD="$hold" EXIT_GATE="$gate" XCODE_EXIT="$child_exit" \
+        KEEP_SCRATCH=1 RECORD_TMP="$out.dir" bash "$qa/a/scripts/readerpod-xcodebuild.sh" \
+        test -destination "platform=iOS Simulator,id=$ONE" >"$out.log" 2>&1 &
+      supervisor=$!
+      wait_for_write "$out.dir"
+      dir="$(cat "$out.dir")"
+      [[ "$dir" == "$scratch"/run-*/ && "$(cat "${dir}nested/fixture")" == owned ]]
+      if [[ "$mode" == finishing ]]; then
+        # EOF lets the child finish while the supervisor is still probing peers.
+        wait_for_write "$gate.ready"
+        cat "$gate"
+        kill -TERM "$supervisor"
+        touch "$gate.release"
+      elif [[ "$mode" == caller ]]; then
+        kill -TERM "$supervisor"
+      fi
+      wait "$supervisor" || status=$?
+      if [[ "$mode" == finishing ]]; then
+        [[ "$status" == "$child_exit" ]]
+      else
+        [[ "$status" == 75 && "$(cat "$out.stopped")" == "$child_exit" ]]
+      fi
+      if [[ "$mode" == conflict ]]; then
+        [[ -f "$race" ]]
+        grep -Fq 'protected stop (owned Xcode only): unknown active iOS destination' "$out.log"
+      fi
+      [[ -f "${dir}.readerpod-managed-v1" && ! -e "${dir}.readerpod-completed-v1" && ! -e "${dir}.readerpod-drained-v1" ]] || {
+        printf 'Unexpected scratch receipts after %s with child exit %s\n' "$mode" "$child_exit" >&2
+        return 1
+      }
+      /usr/bin/perl -e 'utime(time-3700, time-3700, @ARGV) == @ARGV or die $!' "$dir" "${dir}.readerpod-managed-v1"
+      [[ "$(fallback)" == *'reclaimed 0 completed runs' && "$(cat "${dir}nested/fixture")" == owned ]]
+    done
+  done
+  printf 'PASS: interrupted builds retain scratch across child exits and delayed cleanup (mock only)\n'
+}
+test_interrupted_builds
 
 test_host_local_xcconfig_hydration() {
   local repo="$qa/hydrate" xdg="$qa/xdg" non_git="$qa/hydrate-nongit"
