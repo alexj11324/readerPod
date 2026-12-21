@@ -176,24 +176,51 @@ struct AuthorBatchAndIATests {
         )
     }
 
-    @Test("AuthorAvatarCacheStore v2 upgrade purges legacy poisoned positive avatar cache")
-    func avatarCacheUpgradePurgesLegacyPoisonedStore() {
+    @Test("Reopening the avatar cache discards only v1 entries and preserves verified v2 hits and misses")
+    func avatarCacheUpgradePurgesLegacyPoisonedStore() throws {
+        // Only the default store migrates. Keep all variants in one synchronous test that restores both keys.
+        let defaults = UserDefaults.standard
         let legacyKey = "readerpod.author_avatar_cache.v1"
-        let poisonedID = AuthorIdentityMatcher.deterministicAuthorID(domain: "theguardian.com", authorName: "Cache Repair Writer")
-        UserDefaults.standard.set(
-            ["author_id:\(poisonedID)": "__ts__@1700000000|https://cdn.example/publisher-logo.png"],
-            forKey: legacyKey
-        )
+        let currentKey = AuthorAvatarCacheStore.defaultStorageKey
+        let previousLegacy = defaults.object(forKey: legacyKey)
+        let previousCurrent = defaults.object(forKey: currentKey)
         defer {
-            UserDefaults.standard.removeObject(forKey: legacyKey)
-            UserDefaults.standard.removeObject(forKey: AuthorAvatarCacheStore.defaultStorageKey)
+            defaults.set(previousLegacy, forKey: legacyKey)
+            defaults.set(previousCurrent, forKey: currentKey)
         }
 
-        let store = AuthorAvatarCacheStore()
-        #expect(UserDefaults.standard.object(forKey: legacyKey) == nil)
-        #expect(
-            store.status(authorID: poisonedID, authorName: "Cache Repair Writer", domain: "theguardian.com") == .miss
-        )
+        let timestamp = 1_700_000_000
+        let storedAt = Date(timeIntervalSince1970: TimeInterval(timestamp))
+        let poisonedID = AuthorIdentityMatcher.deterministicAuthorID(domain: "theguardian.com", authorName: "Cache Repair Writer")
+        let logo = try #require(URL(string: "https://cdn.example/publisher-logo.png"))
+        let portrait = try #require(URL(string: "https://cdn.example/writer.jpg"))
+        let missing = "__missing__@\(timestamp)"
+        defaults.set([
+            "author_id:verified": "__ts__@\(timestamp)|\(portrait.absoluteString)",
+            "author_id:missing": missing
+        ], forKey: currentKey)
+
+        for poisoned in [logo.absoluteString, "__ts__@\(timestamp)|\(logo.absoluteString)"] {
+            defaults.set([
+                "author_id:\(poisonedID)": poisoned, "author_id:old-missing": missing,
+                "author_id:verified": missing, "author_id:missing": poisoned
+            ], forKey: legacyKey)
+            let legacy = AuthorAvatarCacheStore(storageKey: legacyKey)
+            try #require(legacy.status(authorID: poisonedID, now: storedAt) == .hit(logo))
+            try #require(legacy.status(authorID: "old-missing", now: storedAt) == .negativeCacheHit)
+
+            for age in [0.0, 300.0] {
+                let now = storedAt.addingTimeInterval(age)
+                let store = AuthorAvatarCacheStore()
+                #expect(defaults.object(forKey: legacyKey) == nil)
+                #expect(store.status(
+                    authorID: poisonedID, authorName: "Cache Repair Writer", domain: "theguardian.com", now: now
+                ) == .miss)
+                #expect(store.status(authorID: "old-missing", now: now) == .miss)
+                #expect(store.status(authorID: "verified", now: now) == .hit(portrait))
+                #expect(store.status(authorID: "missing", now: now) == .negativeCacheHit)
+            }
+        }
     }
 
     @Test("AuthorBatchHydrationCoordinator deduplicates in-flight requests, honors negative cache, and bounds batch size")
