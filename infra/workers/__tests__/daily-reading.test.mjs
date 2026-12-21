@@ -2553,6 +2553,69 @@ test("FR-020b pending review survives a legacy progress overwrite and does not r
   assert.equal(f.assessments.length,before+1);
 });
 
+test("FR-020b legacy progress replay publishes exactly the reviewed IDs and retains every unresolved ID", async t => {
+  for (const count of [2, 12]) {
+    for (const mode of ["complete", "lookup timeout", "partial answers", "lost selection"]) {
+      await t.test(count + " IDs, " + mode, async sub => {
+        const f = await setup(sub, ["free"]);
+        const held = Array.from({ length: count }, (_, i) =>
+          article(i ? "held-" + i : "render-held", { published_at: aged(320 + i) }));
+        // These rows have left the ranked page. Verification returns each current row once, in a different order.
+        f.history.held = held;
+        const ids = held.map(item => item.id).reverse();
+        await f.bucket.put(dayRoot + "qualification.json", JSON.stringify({
+          day: aged(2).slice(0, 10), qualification: { status: "pending", pending: [ids[0], ...ids, ids[1]] },
+        }));
+        await f.bucket.put(progressKey, JSON.stringify({
+          day: aged().slice(0, 10), cursors: { priority: "", archive: "" }, deferred: [],
+        }));
+
+        let unresolved = mode === "complete" ? [] : held;
+        if (mode === "partial answers") {
+          unresolved = held.filter((_, i) => i % 2 === 1);
+          const classify = f.env.AI.run;
+          f.env.AI.run = async (model, input) => {
+            const reply = await classify(model, input);
+            for (const [key, { title }] of Object.entries(input.state.articles)) {
+              if (unresolved.some(item => item.title === title)) delete reply.answers[key + "_content_format"];
+            }
+            return reply;
+          };
+        }
+        if (mode === "lost selection") {
+          const put = f.bucket.put.bind(f.bucket);
+          f.bucket.put = async (key, ...args) => {
+            if (key === base + "selection.json") throw Error("lost selection after review");
+            return put(key, ...args);
+          };
+          await assert.rejects(f.execute(cycle), /lost selection after review/);
+          f.bucket.put = put;
+          f.bucket.store.get(base + "claims/select").uploaded = new Date(aged());
+        }
+        f.verifyTimeout = mode === "lookup timeout";
+        await f.execute(cycle);
+        f.verifyTimeout = false;
+        await f.drain();
+        await f.execute(cycle);
+        assert.equal(f.tasks.length, 0);
+
+        const released = [...f.items, ...held.filter(item => !unresolved.includes(item))];
+        const published = await f.read(PUBLISHED_READING_KEY);
+        assert.deepEqual(published.items.map(item => item.id).sort(), released.map(item => item.id).sort());
+        for (const key of [dayRoot + "qualification.json", progressKey]) {
+          const { qualification } = await f.read(key);
+          assert.equal(qualification.status, unresolved.length ? "pending" : "complete");
+          assert.deepEqual(qualification.pending.sort(), unresolved.map(item => item.id).sort());
+        }
+        const assessed = f.assessments.flatMap(state => Object.values(state.articles).map(item => item.title));
+        const expected = mode === "lookup timeout" ? f.items : [...f.items, ...held];
+        assert.deepEqual(assessed.sort(), expected.map(item => item.title).sort());
+        assert.deepEqual(f.posts, released.includes(held[0]) ? [held[0].canonical_url] : []);
+      });
+    }
+  }
+});
+
 test("FR-020b stop-only sentinel precedes selector exposure, lost ACK resumes immutable staged work",async t=>{
   const f=await setup(t,["free"]);
   const old=article("offline",{published_at:aged(320)});

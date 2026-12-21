@@ -483,6 +483,51 @@ test("a plain-text 429 stops balance checks and preserves the real status withou
   assert.doesNotMatch(report.value,/provider private diagnostic/);
 });
 
+test("unreadable Gateway replies preserve HTTP status, stop balance scans only on 429 and never authorize another scrape", async t => {
+  const diagnostic = "private-provider-diagnostic";
+  const failures = [
+    [0, "transport before headers", () => { throw Error(diagnostic); }],
+    [503, "transport after headers", () => new Response(new ReadableStream({
+      start(controller) { controller.error(Error(diagnostic)); },
+    }), { status: 503 })],
+  ];
+  for (const status of [200, 402, 429, 503]) {
+    failures.push(
+      [status, "plain text", () => new Response(diagnostic, { status })],
+      [status, "truncated JSON", () => new Response(
+        `{"success":false,"code":"insufficient_credits","error":"${diagnostic}"`, { status })],
+      [status, "empty", () => new Response(null, { status })],
+    );
+  }
+  for (const [status, kind, failure] of failures) await t.test(status + " " + kind, async sub => {
+    const f = setup(sub);
+    f.env.FIRECRAWL_RECOVERY_ALIASES = "default,70,90";
+    f.balance = alias => alias === "70" ? failure() : usage(10);
+    await f.run({ kind: "firecrawl_credit_check" });
+    const balance = slot => ({ slot, status: 200, remaining: 10, plan: 1000 });
+    const expected = [balance(0), { slot: 1, status, remaining: null, plan: null }];
+    if (status !== 429) expected.push(balance(2));
+    assert.deepEqual((await f.store.get(prefix + "balances.json").json()).results, expected);
+    const requests = () => f.calls.splice(0).map(c => c.init.method + " " + c.alias);
+    assert.deepEqual(requests(), status === 429 ? ["GET default", "GET 70"] : ["GET default", "GET 70", "GET 90"]);
+
+    f.balance = failure;
+    await f.run();
+    assert.deepEqual(requests(), ["GET default"]);
+    assert.equal(f.store.has(prefix + day + "/reservations.json"), false);
+    f.balance = () => usage(10);
+    f.scrape = failure;
+    await f.run();
+    await f.run();
+    assert.deepEqual(requests(), ["GET default", "POST default"]);
+    const receipt = await f.store.get(prefix + day + "/" + digest + "-0.json").json();
+    assert.equal(receipt.status, status);
+    assert.equal(receipt.exhausted, false);
+    assert.equal(f.store.has(readingKey(url)), false);
+    for (const [key, object] of f.store) assert.equal((key + object.value).includes(diagnostic), false);
+  });
+});
+
 for(const stage of ["legacy", "cached", "conditional", "changed"])
 test("operator recovery reuses the same enrollment gate, not a prior approval: "+stage,async t=>{
   const f=setup(t);
