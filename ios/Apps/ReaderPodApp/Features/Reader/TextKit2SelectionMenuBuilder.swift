@@ -733,5 +733,210 @@ extension TextKit2ParagraphView {
         let finalDescriptor = extraAttributes.isEmpty ? styled : styled.addingAttributes(extraAttributes)
         return UIFont(descriptor: finalDescriptor, size: existingFont.pointSize)
     }
+
+    /// Applies this `TextKit2ParagraphView` value configuration directly onto a reusable `UITextView`,
+    /// sharing `TextKit2LayoutCache.shared`, native highlights, yellow tight-backdrop highlights,
+    /// in-place 10Hz spoken-word coloring, and `NarrationLineFollow`.
+    @MainActor
+    func applyToTextView(
+        _ textView: UITextView,
+        coordinator: Coordinator,
+        onOpenLink: @escaping (URL) -> Void
+    ) {
+        coordinator.onHighlightSelection = onHighlightSelection
+        coordinator.onNoteSelection = onNoteSelection
+        coordinator.onAskFolioSelection = onAskFolioSelection
+        coordinator.onCopyHighlight = onCopyHighlight
+        coordinator.onRemoveHighlight = onRemoveHighlight
+        coordinator.onChangeHighlightColor = onChangeHighlightColor
+        coordinator.onChangeHighlightStyle = onChangeHighlightStyle
+        coordinator.onRemoveSpecificHighlight = onRemoveSpecificHighlight
+        coordinator.onListenFromHere = onListenFromHere
+        coordinator.onTap = onTap
+        coordinator.onOpenLink = onOpenLink
+        coordinator.lastLocatorID = locatorID
+        coordinator.lastTrack = track
+        coordinator.lastViewLanguage = viewLanguage
+        coordinator.lastArticleDetectedLanguage = articleDetectedLanguage
+        coordinator.lastContentVersion = contentVersion
+        coordinator.lastSearchMatchRanges = searchMatchRanges
+        coordinator.lastActiveSearchMatchRange = activeSearchMatchRange
+
+        let sortedAnnotations = paragraphAnnotations.count > 1
+            ? paragraphAnnotations.sorted { $0.createdAt < $1.createdAt }
+            : paragraphAnnotations
+        let effectiveSpokenRange: NSRange? = isNarrationTrack ? spokenRange : nil
+        let effectiveWordRange: NSRange? = (isNarrationTrack && !isNarrationCaption) ? activeWordRange : nil
+        defer {
+            coordinator.speechFollow.revealSpeechLine(
+                in: textView,
+                range: followsSpokenLine ? effectiveSpokenRange : nil
+            )
+        }
+
+        let (metricsKey, paragraphStyle) = Self.buildMetricsKeyAndParagraphStyle(
+            text: text,
+            font: font,
+            cjkFont: cjkFont,
+            lineSpacing: lineSpacing,
+            paragraphRole: paragraphRole,
+            isNarrationCaption: isNarrationCaption,
+            richSpans: richSpans
+        )
+        let primaryRGBA = Self.colorKey(primaryColor)
+        let dimmedRGBA = Self.colorKey(dimmedColor)
+        let annotationKeys: [TextKit2AnnotationKey] = sortedAnnotations.isEmpty ? [] : sortedAnnotations.map {
+            TextKit2AnnotationKey(
+                id: $0.id,
+                utf16Start: $0.utf16Start,
+                utf16Length: $0.utf16Length,
+                quotedText: $0.quotedText,
+                noteBody: $0.noteBody,
+                color: $0.color,
+                presentationStyle: $0.presentationStyle,
+                track: $0.track
+            )
+        }
+        let baseKey = TextKit2BaseKey(
+            metrics: metricsKey,
+            primaryColorRGBA: primaryRGBA,
+            dimmedColorRGBA: dimmedRGBA,
+            locatorID: locatorID,
+            track: track,
+            viewLanguage: viewLanguage,
+            isDarkSurface: isDarkSurface,
+            isAudioPlayingBlock: isNarrationTrack,
+            searchMatchRanges: searchMatchRanges,
+            activeSearchMatchRange: activeSearchMatchRange,
+            annotations: annotationKeys
+        )
+
+        if coordinator.lastBaseKey != baseKey {
+            let savedSelection: NSRange? = (textView.text == text && textView.selectedRange.location != NSNotFound)
+                ? textView.selectedRange : nil
+            let isCleanCacheable = !isNarrationTrack && searchMatchRanges.isEmpty && sortedAnnotations.isEmpty
+            let attributedKey = TextKit2AttributedKey(metrics: metricsKey, primaryColorRGBA: primaryRGBA)
+            let resolvedHighlights: [ResolvedHighlight]
+            let finalAttributed: NSAttributedString
+
+            if isCleanCacheable, let cached = TextKit2LayoutCache.shared.cachedAttributedString(for: attributedKey) {
+                resolvedHighlights = []
+                finalAttributed = cached
+            } else {
+                let attributed = buildBaseMutableAttributedString(
+                    paragraphStyle: paragraphStyle,
+                    foregroundColor: isNarrationTrack ? dimmedColor : primaryColor
+                )
+                if isCleanCacheable {
+                    resolvedHighlights = []
+                    let immutable = NSAttributedString(attributedString: attributed)
+                    TextKit2LayoutCache.shared.storeAttributedString(immutable, for: attributedKey)
+                    finalAttributed = immutable
+                } else {
+                    resolvedHighlights = resolveHighlights(in: attributed.string, annotations: sortedAnnotations)
+                    applyNativeHighlights(to: attributed, highlights: resolvedHighlights)
+                    if isNarrationTrack {
+                        applySpokenColors(
+                            to: attributed,
+                            spokenRange: effectiveSpokenRange,
+                            primaryColor: primaryColor,
+                            dimmedColor: dimmedColor
+                        )
+                    }
+                    TextKit2HighlightPresentation.applyFindMatchHighlights(
+                        to: attributed,
+                        matchRanges: searchMatchRanges,
+                        activeMatchRange: activeSearchMatchRange
+                    )
+                    finalAttributed = attributed
+                }
+            }
+            textView.attributedText = finalAttributed
+            if let savedSelection {
+                let maxLength = finalAttributed.length
+                let clampedLoc = min(savedSelection.location, maxLength)
+                textView.selectedRange = NSRange(
+                    location: clampedLoc,
+                    length: min(savedSelection.length, max(0, maxLength - clampedLoc))
+                )
+            }
+            coordinator.lastBaseKey = baseKey
+            coordinator.lastLayoutMetricsKey = metricsKey
+            coordinator.lastMeasuredBaseKey = nil
+            coordinator.lastMeasuredWidth = nil
+            coordinator.lastMeasuredSize = nil
+            coordinator.lastSpokenRange = effectiveSpokenRange
+            coordinator.lastActiveWordRange = effectiveWordRange
+            coordinator.lastResolvedHighlights = resolvedHighlights
+            coordinator.lastIsDarkSurface = isDarkSurface
+            if !resolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil {
+                if textView.bounds.width > 0 {
+                    syncContainerWidthToBounds(on: textView)
+                    updateMinimalYellowBackdropLayer(
+                        on: textView,
+                        coordinator: coordinator,
+                        highlights: resolvedHighlights,
+                        isDarkSurface: isDarkSurface
+                    )
+                } else {
+                    coordinator.scheduleBackdropRefresh()
+                }
+            }
+            if effectiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
+                if textView.bounds.width > 0 {
+                    syncContainerWidthToBounds(on: textView)
+                    TextKit2SpokenWordBackdrop.update(
+                        on: textView,
+                        layerSlot: &coordinator.spokenWordBackdropLayer,
+                        activeWordRange: effectiveWordRange,
+                        isDarkSurface: isDarkSurface
+                    )
+                } else {
+                    coordinator.scheduleBackdropRefresh()
+                }
+            }
+            return
+        }
+
+        // Fast path: in-place spoken-word foregroundColor update (zero layout reflow).
+        let spokenChanged = coordinator.lastSpokenRange != effectiveSpokenRange
+        let wordChanged = coordinator.lastActiveWordRange != effectiveWordRange
+        if isNarrationTrack && (spokenChanged || wordChanged) && textView.selectedRange.length == 0 {
+            if spokenChanged {
+                let storage = textView.textStorage
+                storage.beginEditing()
+                applySpokenColors(
+                    to: storage,
+                    spokenRange: effectiveSpokenRange,
+                    primaryColor: primaryColor,
+                    dimmedColor: dimmedColor
+                )
+                TextKit2HighlightPresentation.applyFindMatchHighlights(
+                    to: storage,
+                    matchRanges: searchMatchRanges,
+                    activeMatchRange: activeSearchMatchRange
+                )
+                storage.endEditing()
+            }
+            if wordChanged || coordinator.spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &coordinator.spokenWordBackdropLayer,
+                    activeWordRange: effectiveWordRange,
+                    isDarkSurface: isDarkSurface
+                )
+            }
+            coordinator.lastSpokenRange = effectiveSpokenRange
+            coordinator.lastActiveWordRange = effectiveWordRange
+        } else if !isNarrationTrack && coordinator.spokenWordBackdropLayer != nil {
+            TextKit2SpokenWordBackdrop.update(
+                on: textView,
+                layerSlot: &coordinator.spokenWordBackdropLayer,
+                activeWordRange: nil,
+                isDarkSurface: isDarkSurface
+            )
+            coordinator.lastActiveWordRange = nil
+        }
+    }
 }
 #endif
