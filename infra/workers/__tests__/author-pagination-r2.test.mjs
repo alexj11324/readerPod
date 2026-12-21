@@ -1914,6 +1914,118 @@ describe("Author Registry V2 — Pagination, Deduplication Ledger & Free iTunes 
 });
 
 
+function numericXArchive(t, domain, id) {
+  const env = { CONTENT_BUCKET: createMemoryR2() };
+  const primary = domain === "x.com";
+  const user = { id, name: "Taylor Reed", screen_name: "taylorreed" };
+  const profileUrl = "https://x.com/" + user.screen_name;
+  const request = new URL("https://api.readerpod.app/v1/authors/resolve");
+  request.search = new URLSearchParams({ domain, author: user.name, refresh: "1" });
+  if (primary) request.searchParams.set("handle", user.screen_name);
+  const archive = { total: 2 };
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = new URL(input);
+    if (url.href === "https://taylorreed.example/") {
+      const person = { "@type": "Person", name: user.name, sameAs: [profileUrl] };
+      return new Response(`<title>Taylor Reed</title><script type="application/ld+json">${JSON.stringify(person)}</script>`,
+        { headers: { "Content-Type": "text/html" } });
+    }
+    if (url.href === "https://api.fxtwitter.com/" + user.screen_name) return Response.json({ code: 200, user });
+    if (url.href === profileUrl && (!primary || archive.total !== null)) {
+      // The profile embeds an escaped JSON string. On a missing profile, only the user lookup supplies the UID.
+      return Response.json(JSON.stringify({ screen_name: user.screen_name, rest_id: String(id), user_seed_tweet_count: archive.total }));
+    }
+    if (url.pathname === `/2/profile/id:${id}/articles`) {
+      return archive.page(url.searchParams.get("cursor"));
+    }
+    return new Response(null, { status: 404 });
+  });
+  const row = n => ({
+    id: "190000000000000010" + n, author: user, created_at: `2025-05-0${n}T00:00:00.000Z`,
+    article: { id: "180000000000000010" + n, title: "Field report number " + n, created_at: "1970-01-01T00:00:00Z" },
+  });
+  return { env, request, row, archive, primary, user };
+}
+
+for (const [domain, id] of [["x.com", 42], ["x.com", "1800570811974912006"], ["taylorreed.example", 42]]) {
+  it(`numeric X archives recover missing totals and dates from ${domain} for UID ${id}`, async t => {
+    const { env, request, row, archive, primary, user } = numericXArchive(t, domain, id);
+    const first = row(1), second = row(2), outsider = { ...row(3), author: { ...user, id: "99" } };
+    let authorId;
+    for (const [reported, rows, failure] of [
+      [null, [outsider, first], "official_total_unavailable"],
+      [2, [{ ...second, created_at: null }, first], "hydration_incomplete"],
+      [2, [first, second, outsider], "none"],
+      [2, [second, first, first], "none"],
+    ]) {
+      archive.total = reported;
+      let resumed;
+      archive.page = cursor => {
+        resumed = cursor;
+        return Response.json({ results: rows });
+      };
+      const response = await handleAuthorResolve(new Request(request), undefined, env);
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      authorId ??= payload.author_id;
+      assert.equal(payload.author_id, authorId);
+      const { record } = await lookupAuthorRegistry(env, { authorId });
+      const edge = record.cross_platform_evidence.find(e => e.publisher_domain === "x.com");
+      const complete = failure === "none";
+      assert.equal(edge.x_user_id, String(id));
+      assert.equal(edge.recall_official_total ?? null, reported);
+      assert.equal(edge.recall_failure, failure);
+      assert.equal(edge.recall_exhausted, complete);
+      if (primary) assert.equal(record.x_articles_enumeration_complete, complete);
+      assert.equal(record.bibliography_exhausted, primary && complete);
+      assert.equal(record.enrichment_status, primary && complete ? "completed" : "partial");
+      const expected = complete ? [first, second] : [first];
+      assert.equal(edge.recall_work_count, expected.length);
+      assert.deepEqual(record.articles.map(a => [a.x_article_id, a.x_source_post_id, a.published_at, a.x_article_verified]).sort(),
+        expected.map(r => [r.article.id, r.id, r.created_at, true]));
+      if (primary && failure === "hydration_incomplete") {
+        // The end of a resumed walk still cannot close an archive with an undated work.
+        const token = `x-articles://id:${id}/articles?cursor=tail%2B%3D`;
+        await saveAuthorRegistryRecord(env, { ...record, next_archive_urls: [token] });
+        const page = new Request(`https://api.readerpod.app/v1/authors/${authorId}/articles?cursor=1`);
+        assert.equal((await handleAuthorArticlesPage(page, authorId, undefined, env)).status, 200);
+        assert.equal(resumed, "tail+=");
+        const after = (await lookupAuthorRegistry(env, { authorId })).record;
+        assert.equal(after.x_articles_enumeration_complete, false);
+        assert.deepEqual(after.articles.map(a => a.x_article_id), [first.article.id]);
+      }
+    }
+  });
+}
+
+for (const [id, tail] of [[42, "tail+="], ["1800570811974912006", "next/页"]]) {
+  it(`numeric X refresh resumes the failed page and closes on the union for UID ${id}`, async t => {
+    const { env, request, row, archive } = numericXArchive(t, "x.com", id);
+    let authorId;
+    for (const retry of [false, true]) {
+      const cursors = [];
+      archive.page = cursor => {
+        cursors.push(cursor);
+        if (!retry && cursor === null) return Response.json({ results: [row(1)], cursor: { bottom: tail } });
+        if (retry && cursor === tail) return Response.json({ results: [row(2)] });
+        return new Response(null, { status: 503 });
+      };
+      const response = await handleAuthorResolve(new Request(request), undefined, env);
+      assert.equal(response.status, 200);
+      const payload = await response.json();
+      authorId ??= payload.author_id;
+      assert.equal(payload.author_id, authorId);
+      assert.deepEqual(cursors, retry ? [tail] : [null, tail]);
+      const { record } = await lookupAuthorRegistry(env, { authorId });
+      const token = `x-articles://id:${id}/articles?cursor=${encodeURIComponent(tail)}`;
+      assert.deepEqual(record.next_archive_urls, retry ? [] : [token]);
+      assert.deepEqual(record.articles.map(a => a.x_article_id).sort(), (retry ? [1, 2] : [1]).map(n => row(n).article.id));
+      assert.equal(record.x_articles_enumeration_complete, retry);
+      assert.equal(record.bibliography_exhausted, retry);
+    }
+  });
+}
+
 describe("structured x-articles continuation token — bottom-scroll inline consumption", () => {
   it("seeded 12/17 + valid cursor token resumes inline: rows merge, token drains, never same-cursor empty page", async () => {
     const bucket = createMemoryR2();
