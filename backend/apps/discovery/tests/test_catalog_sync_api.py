@@ -424,7 +424,12 @@ def test_catalog_sync_rejects_incomplete_edge_jev_answer_envelopes(catalog_sync_
     assert ArticleDecision.objects.filter(catalog_item__canonical_url=url).count() == 0
 
 
-def test_catalog_sync_repairs_incomplete_decision_with_complete_same_evidence_replay(catalog_sync_client):
+@pytest.mark.parametrize("reviewed", [False, True], ids=["automatic", "review-after-read"])
+def test_catalog_sync_repairs_incomplete_decision_with_complete_same_evidence_replay(
+    catalog_sync_client, reviewed,
+):
+    from django.db.models.signals import post_init
+
     url = "https://www.bbc.com/news/articles/jev-decision-repair"
     headers = {"X-Worker-Secret": "test-catalog-worker-secret"}
     payload = _payload(url)
@@ -442,13 +447,34 @@ def test_catalog_sync_repairs_incomplete_decision_with_complete_same_evidence_re
     incomplete = dict(complete)
     incomplete.pop("timeliness_type")
     decision.answers_json = incomplete
-    decision.save(update_fields=["answers_json"])
+    decision.composite_score = 0.45
+    decision.request_correlation_id = "earlier-incomplete"
+    decision.save(update_fields=["answers_json", "composite_score", "request_correlation_id"])
 
-    replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
-    assert replay.status_code == 200, replay.content
-    decision.refresh_from_db()
-    assert decision.answers_json == complete
-    assert decision.request_correlation_id == "edge-batch-correlation-repair"
+    manual = {**incomplete, "is_standalone_reading": {"type": "noul", "noul": 0.02}}
+
+    def review_after_read(sender, instance, **kwargs):
+        # Keep the loaded instance stale while the reviewer saves the same row.
+        if reviewed and instance.pk == decision.pk and instance.answers_json == incomplete:
+            ArticleDecision.objects.filter(pk=instance.pk).update(
+                manually_overridden=True, composite_score=0.12,
+                request_correlation_id="manual-review", answers_json=manual,
+            )
+
+    post_init.connect(review_after_read, sender=ArticleDecision)
+    try:
+        for _ in range(2):
+            replay = catalog_sync_client.post("/discover/catalog/upsert-batch", headers=headers, json=payload)
+            assert replay.status_code == 200, replay.content
+            assert replay.json()["skipped_items"] == 0
+            saved = ArticleDecision.objects.values().get()
+            assert saved["id"] == decision.id and saved["catalog_item_id"] == decision.catalog_item_id
+            assert saved["manually_overridden"] is reviewed
+            assert saved["answers_json"] == (manual if reviewed else complete)
+            assert saved["composite_score"] == pytest.approx(0.12 if reviewed else 0.86)
+            assert saved["request_correlation_id"] == ("manual-review" if reviewed else "edge-batch-correlation-repair")
+    finally:
+        post_init.disconnect(review_after_read, sender=ArticleDecision)
 
 
 def test_catalog_sync_requires_worker_secret_and_enforces_batch_bound(catalog_sync_client, monkeypatch):
@@ -2675,3 +2701,36 @@ def test_decision_requires_all_answers_then_replays_exactly_once(catalog_sync_cl
         if decision_id is not None:
             assert decision.pk == decision_id
         decision_id = decision.pk
+
+
+@pytest.mark.parametrize("invalid", [
+    {}, {"jev_evidence_hash": None}, {"jev_evidence_hash": "  "},
+    {"jev_evidence_hash": "a" * 63}, {"jev_evidence_hash": "a" * 65},
+    {"jev_evidence_hash": "a" * 63 + "g"},
+], ids=["missing", "null", "blank", "short", "long", "nonhex"])
+def test_complete_answers_need_valid_evidence_before_recording_a_decision(catalog_sync_client, invalid):
+    url = "https://www.bbc.com/news/articles/assessment-evidence"
+    payload = _payload(url)
+    item = payload["items"][0]
+    answers = _complete_jev_answers()
+    digest = "0123456789abcdef" * 4
+
+    def send(evidence, score, correlation):
+        row = {**item, **evidence, "jev_answers": answers, "jev_composite_score": score,
+               "jev_request_correlation_id": correlation}
+        response = catalog_sync_client.post(_BATCH, headers=_AUTH, json={**payload, "items": [row]})
+        assert response.status_code == 200, response.content
+        assert response.json()["items_upserted"] == 1 and response.json()["skipped_items"] == 0
+
+    send(invalid, 0.1, "missing-proof")
+    assert not ArticleDecision.objects.exists()
+    send({"jev_evidence_hash": digest.upper()}, 0.86, "complete-proof")
+    original = ArticleDecision.objects.values().get()
+    assert original["catalog_item_id"] == CatalogItem.objects.get(canonical_url=url).pk
+    assert original["evidence_hash"] == digest and original["answers_json"] == answers
+    assert original["request_correlation_id"] == "complete-proof"
+    assert original["composite_score"] == pytest.approx(0.86)
+    answers["is_standalone_reading"]["noul"] = 0.02
+    for evidence in (invalid, {"jev_evidence_hash": digest}, invalid):
+        send(evidence, 0.01, "late-replay")
+        assert ArticleDecision.objects.values().get() == original
