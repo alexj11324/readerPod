@@ -103,6 +103,7 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
 
         let scrollView = app.scrollViews.firstMatch
         XCTAssertTrue(scrollView.waitForExistence(timeout: 6), "Reader ScrollView must exist.")
+        try app.assertSummaryStartsCollapsed()
 
         // 1. Tab Bar must NEVER leak into ArticleReaderView
         let tabBar = app.tabBars.firstMatch
@@ -348,5 +349,24 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
             }
         }
         return best.map { ($0.index, $0.tag, $0.minY) }
+    }
+}
+
+extension XCUIApplication {
+    @MainActor
+    func assertSummaryStartsCollapsed(file: StaticString = #filePath, line: UInt = #line) throws {
+        // A missing header must not count as a closed summary. Also check the card
+        // itself in case it was rendered independently of the header's state.
+        XCTAssertTrue(
+            buttons["reader.summary.show"].firstMatch.waitForExistence(timeout: 5),
+            "Opening an article must offer to show its summary.",
+            file: file, line: line
+        )
+        XCTAssertFalse(
+            buttons["reader.summary.collapse"].firstMatch.exists,
+            "Opening an article must leave its summary card closed.",
+            file: file, line: line
+        )
+        try performAccessibilityAudit(for: .sufficientElementDescription)
     }
 }
