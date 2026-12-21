@@ -44,6 +44,70 @@ class FixGuardTests(unittest.TestCase):
     def problem(self, title="fix(ios): last line", body="", base="HEAD^"):
         return check(self.root, base, "HEAD", title, body)
 
+    def test_new_service_source_reads_prompt_review_without_rejecting_structural_checks(self):
+        api = "backend/apps/discovery/tests/test_feed.py"
+        worker = "infra/workers/__tests__/feed.test.mjs"
+        self.write(
+            api,
+            'EDGE = Path(__file__).parents[4] / "infra" / "workers" / "discover.ts"\n'
+            'def test_parity():\n    assert "floor" in EDGE.read_text(encoding="utf-8")\n',
+        )
+        self.write(
+            worker, 'const text = readFileSync(\n  new URL("../discover.ts", import.meta.url), "utf8");'
+        )
+        self.write(APP, "different")
+        self.commit()
+        for title in ("fix: scoring", "test: ranking", "feat: improve Discover"):
+            seen = []
+            self.assertIsNone(check(self.root, "HEAD^", "HEAD", title, "", on_source_read=seen.append))
+            self.assertCountEqual(seen, [api, worker])
+
+        # Edits elsewhere, including reads of fixtures in the same test, do not repeat the warning.
+        self.write(api, (self.root / api).read_text() + 'data = Path("discover.json").read_text()\n')
+        self.write(worker, (self.root / worker).read_text() + '\nconst fixture = readFileSync("data.json");')
+        self.commit()
+        seen = []
+        self.assertIsNone(check(self.root, "HEAD^", "HEAD", "test: edits", "", on_source_read=seen.append))
+        self.assertEqual(seen, [])
+
+    def test_source_read_review_uses_committed_tests_and_ignores_data_and_comments(self):
+        api = "backend/tests/test_author.py"
+        worker = "infra/workers/__tests__/author.test.mjs"
+        self.write(api, '# Path("fake.ts").read_text()\nfixture = Path("credits.json").read_text()\n')
+        self.write(worker, '// readFileSync("fake.ts")\nconst x = readFileSync("works.html");')
+        self.write("backend/apps/author.py", 'text = Path("product.ts").read_text()\n')
+        self.commit()
+        self.write(api, 'src = (root / "authors.py").read_text()\n')
+        self.write(worker, 'const src = fs.readFileSync(path.join(ROOT, "apps/author.py"), "utf8");')
+        seen = []
+        check(self.root, "HEAD^", "HEAD", "fix: bylines", "", on_source_read=seen.append)
+        self.assertEqual(seen, [])
+        self.commit()
+        check(self.root, "HEAD^", "HEAD", "test: bylines", "", on_source_read=seen.append)
+        self.assertCountEqual(seen, [api, worker])
+        (self.root / worker).unlink()
+        self.write(
+            api, 'src = (root / "authors.py").read_text()\nanother = (root / "authors.py").read_text()\n'
+        )
+        self.commit()
+        seen.clear()
+        check(self.root, "HEAD^", "HEAD", "test: reuse", "", on_source_read=seen.append)
+        self.assertEqual(seen, [api])
+
+    def test_only_source_reads_in_regular_files_trigger_the_review_hint(self):
+        api = "backend/tests/test_paths.py"
+        self.write(api, 'open("rendered.py", mode="w")\nopen("other.py", "wb")\n')
+        self.write("backend/scripts/fixture.py", 'Path("code.ts").read_text()')
+        (self.root / "backend/tests/test_link.py").symlink_to("../scripts/fixture.py")
+        self.commit()
+        seen = []
+        check(self.root, "HEAD^", "HEAD", "test: files", "", on_source_read=seen.append)
+        self.assertEqual(seen, [])
+        self.write(api, 'with open("rendered.py", "rb") as stream:\n    data = stream.read()\n')
+        self.commit()
+        check(self.root, "HEAD^", "HEAD", "test: files", "", on_source_read=seen.append)
+        self.assertEqual(seen, [api])
+
     def test_fix_on_each_surface_needs_a_check_but_other_changes_keep_their_existing_rules(self):
         for change in (
             APP,

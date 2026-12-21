@@ -47,6 +47,8 @@ To check a committed branch locally, set `PR_BODY` to the proposed description a
 
 The check finds evidence to review. It cannot tell whether the example would have failed, the variations cover the risk or an unrelated test was edited. Review those points for every fix, including fixes within larger features. [Replacing Swift expectations and screenshots](reader-regressions.md) has additional requirements.
 
+The same command gives a non-blocking reminder when Django or Worker tests introduce common reads of source files. Reading source can protect an architecture boundary. For product behavior, exercise the code too. A test that searched for a ranking constant in [#814](https://github.com/alexj11324/readerPod/pull/814) failed on a rename and missed a change to how the value was used. The shared ranking examples in [#820](https://github.com/alexj11324/readerPod/pull/820) compare what both services return for the same articles. Dynamic paths and helper functions still need human review.
+
 ## Reproduce
 
 With the full Git history, run `python3 scripts/verify-regression-history.py --strict-labels` to check the original commit inventory, the numbered notes, the follow-up PRs and their local test references. The [governance workflow](../../.github/workflows/sdd-governance-check.yml) checks for omitted or duplicated history, incorrect category totals, missing or empty test files and rows without evidence. Link to the test, verification script or workflow that exercises a case. A pointer to prose or a product source file alone does not establish coverage. It warns when a search phrase changed so a wording edit alone does not block a PR. Follow a moved test to its replacement and update the table. This check cannot judge the behavior a test covers.
