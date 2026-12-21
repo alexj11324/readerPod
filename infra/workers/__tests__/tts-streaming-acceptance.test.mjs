@@ -264,46 +264,42 @@ describe("Issue #5 Streaming TTS Acceptance: TTFB, Long-Doc, Cancellation, Concu
     }
   });
 
-  it("Pre-TTFB request cancellation aborts both Fish native and Vercel hedge without leaking slots or R2 writes", async () => {
-    const originalFetch = globalThis.fetch;
+  it("Pre-TTFB request cancellation aborts both Fish native and Vercel hedge without leaking slots or R2 writes", async t => {
     const bucket = createInMemoryR2Bucket();
-    let nativeAborted = false;
-    let vercelAborted = false;
-
-    globalThis.fetch = async (url, init) => {
-      const target = String(url);
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener("abort", () => {
-          if (target.endsWith("/custom-fish-audio/v1/tts")) nativeAborted = true;
-          if (target.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model")) vercelAborted = true;
-          reject(new DOMException("Aborted", "AbortError"));
+    const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FISH_TTS_HEDGE_DELAY_MS: "15" };
+    for (const [id, voice, text] of [
+      ["fish_en_aria", "933563129e564b19a115bedd57b7406a", "Cancel before first audio byte arrives."],
+      ["fish_yutong", "cf71d823861b4e0eadff1672d646da36", "声音开始之前取消朗读。"],
+    ]) {
+      for (const stopAfter of [1, 2]) {
+        const request = new AbortController();
+        const started = [], aborted = [];
+        const transport = t.mock.method(globalThis, "fetch", async (url, { body, signal }) => {
+          const payload = JSON.parse(body);
+          const path = new URL(url).pathname;
+          const route = path.endsWith("/custom-fish-audio/v1/tts") ? "native"
+            : path.endsWith("/custom-vercel-ai-gateway/v4/ai/speech-model") ? "hedge" : path;
+          started.push([route, payload.reference_id ?? payload.voice, payload.text]);
+          return new Promise((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              aborted.push(route);
+              reject(new DOMException("Aborted", "AbortError"));
+            });
+            if (started.length === stopAfter) queueMicrotask(() => request.abort());
+          });
         });
-      });
-    };
-
-    try {
-      const reqAbort = new AbortController();
-      const promise = handleCachedTtsSynthesize(
-        makeTtsRequest(
-          { text: "Cancel before first audio byte arrives.", provider: "fish_audio", voice_id: "933563129e564b19a115bedd57b7406a" },
-          reqAbort.signal
-        ),
-        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket, FISH_TTS_HEDGE_DELAY_MS: "15" }
-      );
-      // Let both native and hedged Vercel start, then abort the incoming request
-      await new Promise((r) => setTimeout(r, 40));
-      reqAbort.abort();
-      const resp = await promise;
-
-      assert.equal(resp.status, 499);
-      const body = await resp.json();
-      assert.equal(body.code, "TTS_REQUEST_CANCELLED");
-      assert.equal(nativeAborted, true);
-      assert.equal(vercelAborted, true);
-      assert.equal(getActiveFishNativeConcurrencyForTests(), 0);
-      assert.equal(bucket.store.size, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
+        const resp = await handleCachedTtsSynthesize(
+          makeTtsRequest({ text, provider: "fish_audio", voice_id: stopAfter === 1 ? voice : id }, request.signal), env
+        );
+        transport.mock.restore();
+        assert.equal(resp.status, 499);
+        assert.equal((await resp.json()).code, "TTS_REQUEST_CANCELLED");
+        const expected = ["native", "hedge"].slice(0, stopAfter);
+        assert.deepEqual(started, expected.map(route => [route, voice, text]));
+        assert.deepEqual(aborted.sort(), expected.toSorted());
+        assert.equal(getActiveFishNativeConcurrencyForTests(), 0);
+        assert.equal(bucket.store.size, 0);
+      }
     }
   });
 

@@ -182,42 +182,52 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
     }
   });
 
-  it("handleWebExtract resolves an open-access Apple News link to the publisher and extracts full article for free", async () => {
-    const openAppleUrl = "https://apple.news/AopenAccessTestArticle123";
-    const openPublisherUrl = "https://open-journal.example.org/2026/12/open-weights";
-    const appleInterstitial = `<!doctype html><html><head>
-      <title>Open Weights Milestone — Open Journal</title>
-      <meta name="Author" content="Open Journal" />
-    </head><body>
-      <div class="inner-content has-icon">
-        <h1>Opening story…</h1>
-        <p><a href="${openPublisherUrl}"><span class="click-here">Click here</span><span class="tap-here">Tap here</span></a> if the story doesn't open.</p>
-      </div>
-    </body></html>`;
-    const openArticleHtml = `<!doctype html><html><head>
-      <title>Open Weights Milestone</title>
-      <meta name="author" content="Grace Hopper" />
-      <meta property="og:site_name" content="Open Journal" />
-    </head><body><article>
-      <h1>Open Weights Milestone</h1>
-      <p>Developers around the world are increasingly deploying open-weight language models on commodity hardware with dramatically lower inference costs.</p>
-      <p>Benchmarks across coding, reasoning, and multilingual translation show that smaller specialized models now rival frontier proprietary endpoints for many production tasks.</p>
-      <p>Enterprise engineering teams report that predictable latency, local privacy guarantees, and transparent cost structures are driving the migration.</p>
-    </article></body></html>`;
+  for (const [kind, link] of [
+    ["anchor", url => `<a href="${url}"><span class="click-here">Click here</span><span class="tap-here">Tap here</span></a>`],
+    ["redirect", url => `<script>redirectToUrlAfterTimeout("${url}", 500)</script>`],
+    ["refresh", url => `<meta http-equiv="refresh" content="0;url=${url}">`],
+    ["canonical", url => `<link rel="canonical" href="${url}">`],
+    ["metadata", url => `<meta property="og:url" content="${url}">`],
+  ]) {
+    it("handleWebExtract resolves an open-access Apple News link to the publisher and extracts full article for free: " + kind, async t => {
+      const openAppleUrl = "https://apple.news/AopenAccessTestArticle123" + kind;
+      const openPublisherUrl = "https://open-journal.example.org/2026/12/open-weights/" + kind;
+      const signal = link(openPublisherUrl);
+      const appleInterstitial = `<!doctype html><html><head>
+        <title>Open Weights Milestone — Open Journal</title>
+        <meta name="Author" content="Open Journal" />
+        ${kind === "anchor" ? "" : signal}
+      </head><body>
+        <div class="inner-content has-icon">
+          <h1>Opening story…</h1>
+          <a class="more" href="https://www.apple.com/news/">Learn more about Apple News</a>
+          <p>${kind === "anchor" ? signal : ""} if the story doesn't open.</p>
+        </div>
+      </body></html>`;
+      const openArticleHtml = `<!doctype html><html><head>
+        <title>Open Weights Milestone</title>
+        <meta name="author" content="Grace Hopper" />
+        <meta property="og:site_name" content="Open Journal" />
+      </head><body><article>
+        <h1>Open Weights Milestone</h1>
+        <p>Developers around the world are increasingly deploying open-weight language models on commodity hardware with dramatically lower inference costs.</p>
+        <p>Benchmarks across coding, reasoning, and multilingual translation show that smaller specialized models now rival frontier proprietary endpoints for many production tasks.</p>
+        <p>Enterprise engineering teams report that predictable latency, local privacy guarantees, and transparent cost structures are driving the migration.</p>
+      </article></body></html>`;
 
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async (input) => {
-      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (target === openAppleUrl) {
-        return new Response(appleInterstitial, { status: 200, headers: { "Content-Type": "text/html" } });
-      }
-      if (target === openPublisherUrl) {
-        return new Response(openArticleHtml, { status: 200, headers: { "Content-Type": "text/html" } });
-      }
-      throw new Error(`Unexpected fetch URL: ${target}`);
-    };
+      const requests = [];
+      t.mock.method(globalThis, "fetch", async (input) => {
+        const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        requests.push(target);
+        if (target === openAppleUrl) {
+          return new Response(appleInterstitial, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        if (target === openPublisherUrl) {
+          return new Response(openArticleHtml, { status: 200, headers: { "Content-Type": "text/html" } });
+        }
+        throw new Error(`Unexpected fetch URL: ${target}`);
+      });
 
-    try {
       const req = new Request("https://api.getreaderpod.app/v1/extract", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -232,11 +242,14 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       assert.equal(data.title, "Open Weights Milestone");
       assert.deepEqual(data.authors, ["Grace Hopper"]);
       assert.ok(data.blocks.length >= 3);
+      const prose = data.blocks.map(block => block.plain_text).join(" ");
+      assert.match(prose, /open-weight language models/);
+      assert.match(prose, /predictable latency/);
+      assert.doesNotMatch(prose, /Opening story|Learn more about Apple News|Click here/);
+      assert.deepEqual(requests, [openAppleUrl, openPublisherUrl]);
       assert.equal(data.url_resolution?.credits_used, 0);
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
-  });
+    });
+  }
 
   async function checkLateImport(response) {
     const originalFetch = globalThis.fetch;

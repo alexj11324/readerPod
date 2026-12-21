@@ -1972,7 +1972,7 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
-  it("calls Firecrawl Local /v2/scrape (with Bearer token) on thin Stage 1 SPA pages and rejects cloud hosts", async () => {
+  it("calls Firecrawl Local /v2/scrape with optional authorization on thin SPA pages and rejects cloud hosts", async t => {
     assert.equal(resolveFirecrawlLocalScrapeUrl("https://api.firecrawl.dev"), null);
     assert.equal(resolveFirecrawlLocalScrapeUrl("https://eu.firecrawl.dev/v2/scrape"), null);
     assert.equal(
@@ -1992,9 +1992,8 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       "http://firecrawl-local.internal:3002/v2/scrape"
     );
 
-    const originalFetch = globalThis.fetch;
     const calls = [];
-    globalThis.fetch = async (input, init) => {
+    t.mock.method(globalThis, "fetch", async (input, init) => {
       const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       calls.push({ url: target, method: init?.method || "GET", headers: init?.headers || {}, body: init?.body });
       if (target === "https://spa-target.example.org/essay") {
@@ -2022,34 +2021,38 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
         });
       }
       return new Response("Not Found", { status: 404 });
-    };
+    });
 
-    try {
-      const resp = await handleWebExtract(
-        new Request("https://api.readerpod.app/v1/extract", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: "https://spa-target.example.org/essay", context: "discover" }),
-        }),
-        {
-          FIRECRAWL_LOCAL_URL: "http://firecrawl-local.internal:3002",
-          FIRECRAWL_LOCAL_TOKEN: "local-container-token",
-        }
-      );
-      assert.equal(resp.status, 200);
-      const data = await resp.json();
-      assert.equal(data.extractor_provider, "firecrawl_local");
-      assert.equal(data.title, "Firecrawl Local V2 Rendered Essay");
-      const localCall = calls.find((c) => c.url.startsWith("http://firecrawl-local.internal:3002"));
-      assert.ok(localCall, "Expected Stage 2a Firecrawl Local v2 request");
-      assert.equal(localCall.url, "http://firecrawl-local.internal:3002/v2/scrape");
-      assert.equal(localCall.headers.Authorization, "Bearer local-container-token");
-      const parsedBody = JSON.parse(String(localCall.body));
-      assert.equal(parsedBody.url, "https://spa-target.example.org/essay");
-      assert.deepEqual(parsedBody.formats, ["html", "markdown"]);
-      assert.equal(parsedBody.onlyMainContent, true);
-    } finally {
-      globalThis.fetch = originalFetch;
+    for (const suffix of ["", "/v2/", "/v2/scrape", "/v1/scrape"]) {
+      for (const token of ["local-container-token", undefined]) {
+        calls.length = 0;
+        const resp = await handleWebExtract(
+          new Request("https://api.readerpod.app/v1/extract", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: "https://spa-target.example.org/essay", context: "discover" }),
+          }),
+          {
+            FIRECRAWL_LOCAL_URL: "http://firecrawl-local.internal:3002" + suffix,
+            FIRECRAWL_LOCAL_TOKEN: token,
+          }
+        );
+        assert.equal(resp.status, 200);
+        const data = await resp.json();
+        assert.equal(data.extractor_provider, "firecrawl_local");
+        assert.equal(data.title, "Firecrawl Local V2 Rendered Essay");
+        assert.match(data.blocks.map(block => block.plain_text).join(" "), /full body recovery/);
+        const [origin, localCall] = calls;
+        assert.equal(calls.length, 2, suffix);
+        assert.equal(origin.url, "https://spa-target.example.org/essay");
+        assert.equal(new Headers(origin.headers).has("Authorization"), false);
+        assert.equal(localCall.url, "http://firecrawl-local.internal:3002/v2/scrape");
+        assert.equal(new Headers(localCall.headers).get("Authorization"), token ? "Bearer " + token : null);
+        const parsedBody = JSON.parse(String(localCall.body));
+        assert.equal(parsedBody.url, "https://spa-target.example.org/essay");
+        assert.deepEqual(parsedBody.formats, ["html", "markdown"]);
+        assert.equal(parsedBody.onlyMainContent, true);
+      }
     }
   });
 
@@ -2140,6 +2143,37 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     }
   });
 
+  it("overlapping refreshes serve their own saved edition regardless of read completion order", async t => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => assert.fail("refresh cannot collect"));
+    for (const order of [[0, 1, 2], [2, 0, 1], [1, 2, 0]]) {
+      const reads = order.map(() => Promise.withResolvers());
+      const completed = [];
+      const pending = reads.map(async (gate, edition) => {
+        const snapshot = buildVariedSnapshot(edition + 2);
+        for (const item of snapshot.items) item.title += " edition " + edition;
+        const expected = snapshot.items.map(item => item.title).sort();
+        const bucket = makeMemoryR2Bucket();
+        const get = bucket.get;
+        bucket.get = async key => {
+          if (key !== "discover/catalog_v1.json") return get(key);
+          await gate.promise;
+          completed.push(edition);
+          return { json: async () => snapshot };
+        };
+        const response = await editorialOnly(new Request("https://api.example/v1/discover/feed?refresh=1"),
+          { CONTENT_BUCKET: bucket });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get("Cache-Control"), "no-store");
+        const titles = (await response.json()).sections.flatMap(section => section.cards.map(card => card.title));
+        assert.deepEqual(titles.sort(), expected, "completion order " + order);
+      });
+      setImmediate(() => { for (const i of order) reads[i].resolve(); });
+      await Promise.all(pending);
+      assert.deepEqual(completed, order);
+    }
+    assert.equal(fetch.mock.callCount(), 0);
+  });
+
   it("guards against module-scope Promise state in Discover/Jev Workers (Cloudflare Error 1101 prevention)", () => {
     for (const relPath of ["../discover.ts", "../jev.ts"]) {
       const src = readFileSync(fileURLToPath(new URL(relPath, import.meta.url)), "utf8");
@@ -2181,6 +2215,22 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
     // Tiny Techmeme 124x83 preview thumbnails must be rejected so high-res og:image enrichment runs instead
     assert.equal(items[0].cover_image_url, null);
     assert.ok(items[0].summary.startsWith("The British government is launching"));
+
+    for (const domain of ["journal.example.org", "reporter.example.net"]) {
+      const original = "https://" + domain + "/articles/weekly-notes";
+      for (const tracking of ["?utm_source=feed", "#overview", "?utm_campaign=morning"]) {
+        const item = (id, link) => `<item><title>Weekly notes on the public archives (Alice Reed/Journal)</title>
+          <link>https://www.techmeme.com/261209/p${id}</link>
+          <description><![CDATA[<a href="https://${domain}/">Journal</a>
+          <span><b><a href="${link}">Weekly notes</a></b></span>]]></description></item>`;
+        const rows = [item(1, original), item(2, original + tracking)];
+        for (const order of [rows, rows.toReversed()]) {
+          const result = parseRssOrAtomFeed('<rss version="2.0"><channel>' + order.join("") + "</channel></rss>", techmemeSource);
+          assert.deepEqual(result.map(row => [row.canonical_url, row.source_domain, row.author_name]),
+            [[original, domain, "Alice Reed"]], tracking);
+        }
+      }
+    }
 
     // Verify ALDaily assigns the underlying essay's domain, not aldaily.com
     const aldailySource = CURATED_DISCOVER_SOURCES.find((s) => s.slug === "arts-and-letters-daily");

@@ -1031,35 +1031,41 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     assert.equal(unauthCanary.status, 401);
   });
 
-  it("handleLiveBlockTranslation sends low reasoning effort through the OpenAI-compatible AI Gateway payload", async () => {
-    const originalFetch = globalThis.fetch;
-    const seenReasoningEfforts = [];
-
-    globalThis.fetch = async (_input, init) => {
-      const payload = JSON.parse(String(init?.body ?? "{}"));
-      seenReasoningEfforts.push(payload?.reasoning_effort);
-      return makeOpenAICompatibleJsonResponse({
-        elements: [
-          { locator_id: "b1", translated_text: "清晰的系统思考能够显著降低长期工程风险。" },
-        ],
-      });
-    };
-
-    try {
+  it("handleLiveBlockTranslation sends low reasoning effort through the OpenAI-compatible AI Gateway payload", async t => {
+    const blocks = [
+      { locator_id: "b1", text: "Clear systems thinking significantly reduces long-term engineering risk." },
+      { locator_id: "b2", text: "The first experiments lasted several months." },
+      { locator_id: "b3", text: "Independent laboratories reproduced the results." },
+    ];
+    const translations = [
+      { locator_id: "b1", translated_text: "清晰的系统思考能够显著降低长期工程风险。" },
+      { locator_id: "b2", translated_text: "最初的实验持续了几个月。" },
+      { locator_id: "b3", translated_text: "独立实验室复现了实验结果。" },
+    ];
+    let replies;
+    const requests = [];
+    t.mock.method(globalThis, "fetch", async (_input, init) => {
+      requests.push(JSON.parse(init.body));
+      return makeOpenAICompatibleJsonResponse({ elements: replies.shift() });
+    });
+    for (const missing of [null, 0, 1, 2]) {
+      requests.length = 0;
+      const batch = translations.filter((_, index) => index !== missing).reverse();
+      replies = missing === null ? [batch] : [batch, [translations[missing]]];
       const req = new Request("https://api.readerpod.app/v1/translations/blocks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          target_lang: "zh-Hans",
-          article_title: "Systems Thinking",
-          blocks: [{ locator_id: "b1", text: "Clear systems thinking significantly reduces long-term engineering risk." }],
-        }),
+        body: JSON.stringify({ target_lang: "zh-Hans", article_title: "Systems Thinking", blocks }),
       });
       const resp = await handleLiveBlockTranslation(req, { CF_AIG_TOKEN: "test-token" });
       assert.equal(resp.status, 200);
-      assert.deepEqual(seenReasoningEfforts, ["low"]);
-    } finally {
-      globalThis.fetch = originalFetch;
+      const body = await resp.json();
+      assert.deepEqual(body.blocks, translations, "missing index " + missing);
+      assert.deepEqual(requests.map(r => r.reasoning_effort), missing === null ? ["low"] : ["low", "low"]);
+      if (missing !== null) {
+        const retry = JSON.stringify(requests[1].messages);
+        assert.deepEqual(blocks.filter(block => retry.includes(block.text)), [blocks[missing]]);
+      }
     }
   });
 

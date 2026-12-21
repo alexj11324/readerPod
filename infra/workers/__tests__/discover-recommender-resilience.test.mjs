@@ -775,6 +775,37 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     );
   });
 
+  it("racing saves and dismissals retain each decision once on both new and existing profiles", async () => {
+    const user = "racing-reader", key = "discover/signals/" + user + ".json";
+    const events = ["save", "dismiss", "save"].map((signal, i) => ({
+      user_id: user, signal, item_url: "https://journal.example.org/essay-" + i, topics: ["science", "SCIENCE"],
+    }));
+    for (const offset of [0, 1, 2]) {
+      const ordered = [...events.slice(offset), ...events.slice(0, offset)];
+      for (const warm of [false, true]) {
+        const bucket = makeCasMemoryR2Bucket();
+        const record = event => handleDiscoverSignals(new Request("https://api.example/v1/discover/signals", {
+          method: "POST", body: JSON.stringify(event),
+        }), { CONTENT_BUCKET: bucket });
+        if (warm) assert.equal((await record(ordered[0])).status, 202);
+        const put = bucket.put.bind(bucket);
+        let conflicts = 0;
+        bucket.put = async (...args) => {
+          const result = await put(...args);
+          if (!result) conflicts++;
+          return result;
+        };
+        const responses = await Promise.all(ordered.slice(warm ? 1 : 0).map(record));
+        for (const response of responses) assert.equal(response.status, 202);
+        assert.ok(conflicts > 0, "exercise a real write conflict");
+        const saved = await (await bucket.get(key)).json();
+        assert.deepEqual(saved.dismissed_urls, [events[1].item_url]);
+        assert.deepEqual(saved.saved_urls.sort(), [events[0].item_url, events[2].item_url]);
+        assert.deepEqual(saved.recent_signals.map(s => s.item_url).sort(), events.map(e => e.item_url));
+      }
+    }
+  });
+
   it("P0-6: R2 read errors degrade gracefully (zero uncaught HTTP 500s) and single-URL transient HEAD errors only drop that URL", async () => {
     const failingBucket = {
       async get() {
@@ -801,29 +832,39 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     const pub = await publishedReading({ CONTENT_BUCKET: failingBucket, DISCOVER_AUTOMATIC_READING: "true" });
     assert.equal(pub, null);
 
-    // Isolated 1-of-10 transient R2 HEAD failure drops ONLY that 1 URL instead of aborting the batch!
+    // Move the missing proof through the batch and distinguish transient from persistent failures.
     const nowMs = Date.now();
     const snapshot = makePublishedCatalog({ count: 10, publisherCount: 10, nowMs, independentCount: 0 });
     const bucket = makeCasMemoryR2Bucket({
       [PUBLISHED_READING_KEY]: JSON.stringify(snapshot),
     });
     seedProofs(bucket, snapshot.items);
-    const flakyKey = readingKey(snapshot.items[3].canonical_url);
     const origHead = bucket.head.bind(bucket);
-    bucket.head = async (key) => {
-      if (key === flakyKey) throw new Error("single_key_flaky_head");
-      return origHead(key);
-    };
-    const proof = await prepareBoundedReadingFilter(
-      { CONTENT_BUCKET: bucket, DISCOVER_PUBLIC_READING: "true", DISCOVER_READ_ONLY_PUBLICATION: "true" },
-      snapshot,
-      { urls: new Set(snapshot.items.map((i) => i.canonical_url)) },
-    );
-    assert.equal(proof.ready, true, "1/10 flaky R2 HEAD must not abort the entire batch");
-    assert.equal(proof.eligible(snapshot.items[3]), false, "flaky URL must fail closed");
-    assert.equal(proof.eligible(snapshot.items[0]), true, "other 9 fresh URLs must stay eligible");
-    assert.equal(proof.stats.failedCount, 1);
-    assert.equal(proof.stats.freshCount, 9);
+    for (const index of [0, 3, 9]) {
+      const flaky = snapshot.items[index];
+      const flakyKey = readingKey(flaky.canonical_url);
+      for (const persistent of [false, true]) {
+        let failures = 0;
+        bucket.head = async key => {
+          if (key === flakyKey && (persistent || !failures)) {
+            failures++;
+            throw new Error("single_key_flaky_head");
+          }
+          return origHead(key);
+        };
+        const proof = await prepareBoundedReadingFilter(
+          { CONTENT_BUCKET: bucket, DISCOVER_PUBLIC_READING: "true", DISCOVER_READ_ONLY_PUBLICATION: "true" },
+          snapshot,
+          { urls: new Set(snapshot.items.map(i => i.canonical_url)) },
+        );
+        assert.ok(failures > 0);
+        assert.equal(proof.ready, true, "one failed URL must not abort the entire batch");
+        const expected = snapshot.items.filter(item => !persistent || item !== flaky);
+        assert.deepEqual(snapshot.items.filter(proof.eligible), expected, "proof at " + index);
+        assert.equal(proof.stats.failedCount, persistent ? 1 : 0);
+        assert.equal(proof.stats.freshCount, expected.length);
+      }
+    }
   });
 
   it("P0-6: Edge enforces Django dismissed_authors/dismissed_sources/dismissed_topics and hydrates merged Django cards with publisher brand logos", async () => {

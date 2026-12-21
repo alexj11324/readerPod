@@ -139,28 +139,41 @@ it("imports a corroborated secondary Substack feed during the first enrichment",
   assert.deepEqual(record.articles.map((a) => a.url), [origin + "/p/linked-essay"]);
 });
 
-it("keeps prior RSS works on a feed outage without falling back to archive discovery", async (t) => {
-  const env = registry();
-  const origin = "https://outage.substack.com";
-  const requests = [];
-  let available = true;
-  t.mock.method(globalThis, "fetch", async (input) => {
-    const url = new URL(input);
-    requests.push(url.href);
-    if (available && url.href === origin + "/feed") return feed(origin, [["previous-essay", writer]]);
-    return new Response(null, { status: 429, headers: { "Retry-After": "60" } });
+for (const [status, count] of [[429, 1], [503, 4], [404, 7]]) {
+  it("keeps prior RSS works on a feed outage without falling back to archive discovery: " + status, async (t) => {
+    const env = registry();
+    const origin = "https://outage-" + status + ".substack.com";
+    t.mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 21) });
+    const requests = [];
+    const saved = Array.from({ length: count }, (_, i) => ["previous-essay-" + i, writer]);
+    let rows = saved;
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = new URL(input);
+      requests.push(url.href);
+      if (rows && url.href === origin + "/feed") return feed(origin, rows);
+      return new Response(null, { status, headers: { "Retry-After": "60" } });
+    });
+    const job = { domain: new URL(origin).hostname, authorName: writer };
+    const first = await enrichAuthorAndPersist(job, env);
+    const read = async () => (await lookupAuthorRegistry(env, { authorId: first.author_id })).record;
+    const savedAt = (await read()).cached_at;
+    const recovered = [["new-essay", writer], saved.at(-1)];
+    for (const window of [null, recovered, recovered.toReversed()]) {
+      t.mock.timers.tick(60 * 60_000);
+      rows = window;
+      requests.length = 0;
+      await enrichAuthorAndPersist({ ...job, existingAuthorId: first.author_id }, env);
+      const record = await read();
+      if (!rows) assert.equal(record.cached_at, savedAt);
+      assert.deepEqual(requests, [origin + "/feed"]);
+      const expected = rows ? [...saved, recovered[0]] : saved;
+      assert.deepEqual(record.articles.map(a => a.url).sort(), expected.map(([slug]) => origin + "/p/" + slug).sort());
+      assert.equal(record.article_count, expected.length);
+      assert.equal(record.bibliography_exhausted, false);
+      assert.deepEqual(record.next_archive_urls, []);
+    }
   });
-  const job = { domain: "outage.substack.com", authorName: writer };
-  const first = await enrichAuthorAndPersist(job, env);
-  available = false;
-  requests.length = 0;
-  await enrichAuthorAndPersist({ ...job, existingAuthorId: first.author_id }, env);
-  const { record } = await lookupAuthorRegistry(env, { authorId: first.author_id });
-  assert.deepEqual(requests, [origin + "/feed"]);
-  assert.deepEqual(record.articles.map((a) => a.url), [origin + "/p/previous-essay"]);
-  assert.equal(record.bibliography_exhausted, false);
-  assert.deepEqual(record.next_archive_urls, []);
-});
+}
 
 it("keeps Subscriber Writing while rejecting a Subscribe prompt in a signed RSS entry", async t => {
   const origin = "https://freddiedeboer.substack.com";

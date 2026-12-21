@@ -160,53 +160,65 @@ test("an admitted run past six hours is not resumed, and a live lease prevents a
   assert.equal((await (await bucket.get(root+"active.json")).json()).run_id,old.run_id);
 });
 
-test("a sealed operator run retains only its original scope after the assertion expires", async t=>{
-  const {env,queued,bucket}=fixture();
-  const now=Date.parse(issued);
-  t.mock.timers.enable({apis:["Date"],now:new Date(now)});
-  const job=request("2012"), admission=authorized(job);
-  const root="discover/manual-collection/v1/";
-  const prefix=root+job.day+"/"+job.run_id+"/";
-  const feed="https://publisher.example.org/fresh.xml";
-  const source={slug:"fresh-source",name:"Fixture fresh journal",domain:"publisher.example.org",feed_url:feed,
-    is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
-  let withdrawn=false;
-  const fetched=[];
-  t.mock.method(globalThis,"fetch",async input=>{
-    const url=String(input.url||input);
-    const jwks=signingKeys(url);
-    if(jwks) { assert.equal(withdrawn,false,"no new identity check after admission");return jwks; }
-    if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources:[source,
-      {...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second",is_withdrawn:withdrawn},
-      {...source,slug:"failed-source",name:"Failed fixture journal",feed_url:feed+"?edition=failed"},
-    ]});
-    fetched.push(url);
-    if(url===feed+"?edition=failed") return new Response(null,{status:503});
-    assert.equal(url,feed,"withdrawn source cannot be fetched");
-    return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+for (const [change, minutes] of [["withdrawn", 16], ["paused", 60], ["removed", 180], ["moved", 359]]) {
+  test("a sealed operator run retains only its original scope after the assertion expires: " + change, async t=>{
+    const {env,queued,bucket}=fixture();
+    const now=Date.parse(issued);
+    t.mock.timers.enable({apis:["Date"],now:new Date(now)});
+    const job=request("2012"), admission=authorized(job);
+    const root="discover/manual-collection/v1/";
+    const prefix=root+job.day+"/"+job.run_id+"/";
+    const feed="https://publisher.example.org/fresh.xml";
+    const source={slug:"fresh-source",name:"Fixture fresh journal",domain:"publisher.example.org",feed_url:feed,
+      is_active:true,is_withdrawn:false,kind:"publisher",adapter:"rss"};
+    const second={...source,slug:"second-source",name:"Second fixture journal",feed_url:feed+"?edition=second"};
+    const failed={...source,slug:"failed-source",name:"Failed fixture journal",feed_url:feed+"?edition=failed"};
+    let sources=[source,second,failed];
+    const fetched=[];
+    t.mock.method(globalThis,"fetch",async input=>{
+      const url=String(input.url||input);
+      const jwks=signingKeys(url);
+      if(jwks) { assert.equal(Date.now(),now,"no new identity check after admission");return jwks; }
+      if(url.startsWith(env.BACKEND_ORIGIN))return Response.json({sources});
+      fetched.push(url);
+      if(url===feed+"?edition=failed") return new Response(null,{status:503});
+      assert.equal(url,feed,"only the original, still-active sources may be fetched");
+      return new Response("<rss><channel><title>Fixture</title></channel></rss>",{headers:{"content-type":"application/rss+xml"}});
+    });
+    assert.equal(await runManualDiscoverCollection(env,admission),"advanced");
+    assert.deepEqual(await (await bucket.get(prefix+"request.json")).json(),job);
+    assert.deepEqual(await (await bucket.get(root+"active.json")).json(),job);
+    assert.ok(queued.every(x=>!x.proof));
+    assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,3);
+    const firstOutcome=await (await bucket.get(prefix+"position.json")).json();
+    t.mock.timers.setTime(now+minutes*60_000);
+    sources=[failed,{...source,slug:"new-source",feed_url:feed+"?edition=new"},source];
+    if(change==="withdrawn") sources.push({...second,is_withdrawn:true});
+    if(change==="paused") sources.push({...second,is_active:false});
+    if(change==="moved") sources.push({...second,feed_url:feed+"?edition=replacement"});
+    queued.length=0;
+    await resumeManualDiscoverCollection(env);
+    assert.deepEqual(queued,[job]);
+    assert.equal(await runManualDiscoverCollection(env,{...job,head_sha:"b".repeat(40)}),"denied");
+    assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+    assert.equal(await runManualDiscoverCollection(env,job),"advanced");
+    assert.equal(await runManualDiscoverCollection(env,job),"complete");
+    assert.equal(await runManualDiscoverCollection(env,job),"complete");
+    queued.length=0;
+    await resumeManualDiscoverCollection(env);
+    assert.deepEqual(queued,[]);
+    assert.deepEqual(fetched,[feed,feed+"?edition=failed"]);
+    const complete=await (await bucket.get(prefix+"complete.json")).json();
+    assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+2);
+    assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
+      [["zero","capture"],["not_attempted","admission"],["failed","capture"]]);
+    const { inspectManualReceipt } = await import("../../../scripts/readerpod-manual-verify-receipt.mjs");
+    const proof=await inspectManualReceipt({day:job.day, run:job.run_id, read:async key=>(await bucket.get(key))?.json()});
+    assert.deepEqual(proof.settlements,complete.settlements);
+    assert.equal(complete.paid_dispatches,0);
+    assert.equal(complete.published_by_this_run,false);
   });
-  assert.equal(await runManualDiscoverCollection(env,admission),"advanced");
-  assert.deepEqual(await (await bucket.get(prefix+"request.json")).json(),job);
-  assert.deepEqual(await (await bucket.get(root+"active.json")).json(),job);
-  assert.ok(queued.every(x=>!x.proof));
-  assert.equal((await (await bucket.get(prefix+"plan.json")).json()).entries.length,3);
-  const firstOutcome=await (await bucket.get(prefix+"position.json")).json();
-  t.mock.timers.setTime(now+16*60_000);
-  withdrawn=true;
-  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
-  assert.equal(await runManualDiscoverCollection(env,job),"advanced");
-  assert.equal(await runManualDiscoverCollection(env,job),"complete");
-  assert.deepEqual(fetched,[feed,feed+"?edition=failed"]);
-  const complete=await (await bucket.get(prefix+"complete.json")).json();
-  assert.equal(complete.unsuccessful,firstOutcome.unsuccessful+2);
-  assert.deepEqual(complete.settlements.map(({outcome,stage})=>[outcome,stage]),
-    [["zero","capture"],["not_attempted","admission"],["failed","capture"]]);
-  const { inspectManualReceipt } = await import("../../../scripts/readerpod-manual-verify-receipt.mjs");
-  const proof=await inspectManualReceipt({day:job.day, run:job.run_id, read:async key=>(await bucket.get(key))?.json()});
-  assert.deepEqual(proof.settlements,complete.settlements);
-  assert.equal(complete.paid_dispatches,0);
-  assert.equal(complete.published_by_this_run,false);
-});
+}
 
 for(const mode of ["ordinary","empty","unusable-entry","continued","continued-items"]) test("a planned author stays scoped across midnight: "+mode, async t=>{
   const {env,bucket,queued}=fixture();
