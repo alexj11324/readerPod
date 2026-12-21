@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { createFileBackedR2Bucket } from "../../scripts/coldstart-validation.mjs";
+import { enrichAuthorAndPersist } from "../authors.ts";
+import { lookupAuthorRegistry } from "../author-registry.ts";
 import {
   extractEmployerClaims,
   resolvePublisherCandidates,
@@ -138,3 +141,113 @@ describe("publisher archive identity boundaries", () => {
     }
   });
 });
+
+const writer = "Example Writer";
+
+async function discover(t, { links = [], description, page }) {
+  const env = { CONTENT_BUCKET: createFileBackedR2Bucket(new Map()) };
+  t.mock.method(globalThis, "fetch", async input => {
+    const url = new URL(input);
+    if (url.pathname.endsWith("app.bsky.actor.getProfile")) {
+      return Response.json({ handle: "examplewriter.bsky.social", displayName: writer, description });
+    }
+    if (url.pathname.endsWith("app.bsky.feed.getAuthorFeed")) {
+      return Response.json({ feed: links.map(link => ({ post: { record: { text: "My story " + link } } })) });
+    }
+    return page(url) ?? new Response(null, { status: 404 });
+  });
+  const result = await enrichAuthorAndPersist({ domain: "examplewriter.example", authorName: writer }, env);
+  return (await lookupAuthorRegistry(env, { authorId: result.author_id })).record;
+}
+
+it("parsed coauthors prevent a false exclusion while empty or malformed bylines prove nothing", async t => {
+  const person = name => ({ "@type": "Person", name });
+  const owner = person(writer);
+  const guest = person("Guest Author");
+  const other = person("Other Contributor");
+  const cases = [
+    [[owner, guest], false], [[guest, owner], false], [[guest, other, owner], false],
+    [[guest, other], true], [[other, guest], true],
+    [[], false], [[{ "@id": "#missing" }], false], [null, false],
+  ];
+  const links = cases.map((_, i) => "https://journal-" + i + ".example/story/winter-in-a-meadow");
+  const record = await discover(t, { links, page(url) {
+    const index = links.indexOf(url.href);
+    if (index < 0) return;
+    const [author] = cases[index];
+    const json = JSON.stringify({ "@type": "Article", author: author ?? [guest] });
+    return new Response('<meta name="author" content="Guest Author"><script type="application/ld+json">' +
+      (author ? json : json.slice(0, -1)) + '</script>');
+  } });
+  for (const [i, [people, negative]] of cases.entries()) {
+    const edge = record.cross_platform_evidence.find(e => e.claim_text === links[i]);
+    assert.ok(edge, links[i]);
+    assert.equal(edge.disposition === "negative_verified", negative, JSON.stringify(people));
+    if (!people?.includes(owner)) {
+      assert.equal(edge.corroborated, false);
+      assert.ok(!record.articles.some(a => a.url === links[i]));
+    }
+  }
+  assert.ok(record.articles.some(a => a.url === links[0]));
+});
+
+for (const [path, bio] of [
+  ["/about", "Over three years at Vox covering oceans."],
+  ["/about/", "She spent 11 years at Vox covering oceans."],
+  ["/bio", "She worked as a Vox opinion writer from 2000 to 2024."],
+  [null, null],
+]) {
+  it("looks beyond a tagline for verified employment on " + (path ?? "unavailable About pages"), async t => {
+    const archive = "https://www.vox.com/authors/example-writer";
+    const tagline = "Example Writer covers the climate and the people facing a changing world.";
+    const record = await discover(t, { page(url) {
+      if (url.href === "https://examplewriter.example/") {
+        return new Response('<meta name="description" content="' + tagline + '">', { headers: { "content-type": "text/html" } });
+      }
+      if (url.hostname === "examplewriter.example" && url.pathname === path) {
+        return new Response("<script>writer at Wired</script><p>" + bio + "</p>");
+      }
+      if (url.href === archive) return new Response("<h1>Articles by Example Writer</h1>");
+    } });
+    assert.equal(record.bio, tagline);
+    assert.deepEqual((record.cross_platform_evidence ?? []).map(e => [e.publisher_domain, e.corroboration_url]),
+      bio ? [["vox.com", archive]] : []);
+  });
+}
+
+for (const status of [401, 403]) {
+  for (const kind of ["cross_platform_employer", "social_bio", "social_post_link"]) {
+    it("leaves denied bodies unread and records publisher-specific reasons for " + kind + " " + status, async t => {
+      const bio = "I was a columnist at New York Times, then a reporter at Vox in 2015.";
+      const publishers = [["nytimes.com", "credential_missing"], ["vox.com", "bot_blocked"]];
+      const links = kind === "social_post_link" ? publishers.map(([host]) => "https://www." + host + "/story/report") : [];
+      const denied = [];
+      const record = await discover(t, {
+        links, description: kind === "social_bio" ? bio : null,
+        page(url) {
+          if (kind === "cross_platform_employer" && url.href === "https://examplewriter.example/about") return new Response(bio);
+          if (!publishers.some(([host]) => url.hostname.replace(/^www\./, "") === host)) return;
+          const response = new Response('<meta name="author" content="Example Writer"><h1>Articles by Example Writer</h1>', { status });
+          denied.push({ url: url.href, response });
+          return response;
+        },
+      });
+      for (const [domain, cause] of publishers) {
+        const edge = record.cross_platform_evidence.find(e => e.publisher_domain === domain);
+        assert.ok(edge, domain);
+        assert.equal(edge.kind, kind);
+        assert.equal(edge.corroboration_failure_status, status);
+        assert.equal(edge.incomplete_cause, cause);
+        assert.equal(edge.corroborated, false);
+        assert.equal(edge.corroboration_url, null);
+        assert.notEqual(edge.disposition, "negative_verified");
+      }
+      assert.ok(denied.every(({ response }) => !response.bodyUsed));
+      const requests = denied.map(d => d.url);
+      assert.equal(new Set(requests).size, requests.length);
+      if (links.length) assert.deepEqual(requests.toSorted(), links.toSorted());
+      assert.deepEqual(record.articles, []);
+      assert.deepEqual(record.source_feeds, []);
+    });
+  }
+}

@@ -276,3 +276,63 @@ test("does not replace an exact author match through shared-publisher work domai
     globalThis.fetch = originalFetch;
   }
 });
+
+test("Wikidata search order never lends an organization's or namesake's links to a writer", async t => {
+  const name = "Ava Reed";
+  const writer = wikidataEntity({ id: "Q101", label: "Ava J. Reed", aliases: [name], medium: "ava.reed" });
+  const org = wikidataEntity({ id: "Q102", label: name, human: false, medium: "company" });
+  org.claims.P31 = [{ mainsnak: { datavalue: { value: { id: "Q43229" } } } }];
+  const other = wikidataEntity({ id: "Q103", label: name, medium: "namesake" });
+  let candidates;
+  t.mock.method(globalThis, "fetch", async input => {
+    if (new URL(input).searchParams.get("action") === "wbsearchentities") {
+      return Response.json({ search: candidates.map(({ id }) => ({ id })) });
+    }
+    return Response.json({ entities: Object.fromEntries(candidates.map(e => [e.id, e])) });
+  });
+  for (const group of [[org], [org, writer], [org, writer, other]]) {
+    for (const order of [group, group.toReversed()]) {
+      candidates = order;
+      const match = await lookupWikidataAuthorIdentity(name);
+      const ids = order.map(e => e.id).join("/");
+      if (!order.includes(writer)) {
+        assert.equal(match, null, ids);
+        continue;
+      }
+      assert.ok(match, ids);
+      const ambiguous = order.includes(other);
+      assert.equal(match.ambiguous, ambiguous, ids);
+      assert.equal(match.qid, ambiguous ? "" : writer.id, ids);
+      assert.deepEqual(match.mediumUsernames, ambiguous ? [] : ["ava.reed"], ids);
+      assert.deepEqual(match.sameAs, ambiguous ? [] : [
+        "https://www.wikidata.org/wiki/Q101", "https://medium.com/@ava.reed",
+      ], ids);
+    }
+  }
+});
+
+test("deprecated Substack handles cannot contribute a qualified or standalone user ID", async t => {
+  const writer = wikidataEntity({ id: "Q111", label: "Ava Reed" });
+  const handle = (name, id, rank) => ({
+    rank, mainsnak: { datavalue: { value: name } },
+    qualifiers: { P12007: [{ datavalue: { value: id } }] },
+  });
+  const retired = handle("former", "10101", "deprecated");
+  writer.claims.P12007 = [{ rank: "deprecated", mainsnak: { datavalue: { value: "30303" } } }];
+  t.mock.method(globalThis, "fetch", async input =>
+    Response.json(new URL(input).searchParams.get("action") === "wbsearchentities"
+      ? { search: [{ id: writer.id }] } : { entities: { [writer.id]: writer } }));
+  for (const rank of ["normal", "preferred"]) {
+    const active = handle("current", "20202", rank);
+    for (const claims of [[retired], [retired, active], [active, retired]]) {
+      writer.claims.P13568 = claims;
+      const match = await lookupWikidataAuthorIdentity("Ava Reed");
+      const hasActive = claims.includes(active);
+      const label = claims.map(c => c.rank).join("/");
+      assert.deepEqual(match.substackHandles, hasActive ? ["current"] : [], label);
+      assert.deepEqual(match.substackUserIds, hasActive ? ["20202"] : [], label);
+      assert.deepEqual(match.sameAs, ["https://www.wikidata.org/wiki/Q111", ...(hasActive
+        ? ["https://substack.com/@current", "https://substack.com/profile/20202"] : [])], label);
+    }
+  }
+});
