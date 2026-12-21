@@ -274,14 +274,17 @@ jobs:
             scripts/verify-apple-gates.sh docs/governance/apple-diagnostics-gate-registry.json \
             docs/governance/apple-diagnostics-matrix.md .github/workflows/ios-ci.yml \
             .github/workflows/ios-diagnostics-nightly.yml
+          # Repeated frameworks can be hundreds of MiB apart in Xcode's tar.
+          # Compress the complete archives once, keeping all symbols and fonts.
+          zstd -6 -T2 --long=29 --check -f build/ReaderPod-RuntimeAPI.{xctestproducts,inputs}.tar
       - name: Upload Shared RuntimeAPI Test Products
         uses: actions/upload-artifact@v7
         with:
           name: ReaderPod-RuntimeAPI-xctestproducts
           path: |
-            build/ReaderPod-RuntimeAPI.xctestproducts.tar
-            build/ReaderPod-RuntimeAPI.inputs.tar
-          compression-level: 1
+            build/ReaderPod-RuntimeAPI.xctestproducts.tar.zst
+            build/ReaderPod-RuntimeAPI.inputs.tar.zst
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
       - name: Save Xcode Compilation Cache (LLVM CAS)
@@ -336,6 +339,7 @@ jobs:
         id: extract-inputs
         run: |
           set -euo pipefail
+          zstd -d --long=29 --rm -f build/ReaderPod-RuntimeAPI.{inputs,xctestproducts}.tar.zst
           inputs=build/ReaderPod-RuntimeAPI.inputs.tar
           if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
             echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
@@ -498,6 +502,7 @@ jobs:
         id: extract-inputs
         run: |
           set -euo pipefail
+          zstd -d --long=29 --rm -f build/ReaderPod-RuntimeAPI.{inputs,xctestproducts}.tar.zst
           inputs=build/ReaderPod-RuntimeAPI.inputs.tar
           if [[ "$(git get-tar-commit-id < "$inputs")" != "$GITHUB_SHA" ]]; then
             echo "::error::Missing RuntimeAPI inputs or revision differs from this run."
