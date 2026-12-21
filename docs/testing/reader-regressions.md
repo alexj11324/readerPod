@@ -30,6 +30,7 @@ Common single-word names need a type reference to reduce false matches. A source
 ## At review
 
 - A direct comparison of optical Chinese spacing with the raw control, an introduced skip, or removing an expectation without adding any replacement check fails preflight.
+- Rewording a literal failure message still selects the edited test for execution. It cannot replace a deleted check. The comparison keeps the expected text, including spaces, and any numerical tolerance. If the argument roles are ambiguous, review the full expression. Adding a message to an unconditional pass does not make it evidence.
 - When changing an existing Swift expectation, describe what a reader would have noticed before and after. Include a line beginning with **Reader impact —**. Use one `Regression check — Suite/testMethod` line per affected test. For a move or rename use `Regression check — OldSuite/testOld -> NewSuite/testNew`. Standalone tests use just their function name. Copy these names from the comparison report. Explain why each replacement protects the previous behavior or the deliberately revised requirement.
 - An edited test that reads Swift source prompts review. Reserve structural checks for architecture boundaries. For a visual requirement, exercise the view with varied inputs and verify the result. The warning by itself does not block a change.
 - A reviewer must verify that the new assertion covers the same risk. A script can check that a named assertion exists and changed. It cannot prove that it is sufficient.

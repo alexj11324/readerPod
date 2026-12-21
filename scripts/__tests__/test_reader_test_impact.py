@@ -231,6 +231,62 @@ func paragraph() {
                 self.write(TESTS, APP_TESTS % expected.replace("两 个字", value))
                 self.assertEqual(inspect("HEAD", root=self.root)[2:4], ({TARGET}, {TARGET}))
 
+    def test_failure_messages_cannot_supply_or_remove_a_reader_expectation(self):
+        cases = [
+            "#expect(page.fits(width: 22, height: 40))",
+            "#require(items.first)",
+            "XCTAssertTrue(lines.allSatisfy { line in line.height > 0 })",
+            'XCTAssertEqual(words, ["a, b", "文"])',
+            'XCTAssertEqual(content.text, "两 个字")',
+            "XCTAssertEqual(size, 12, accuracy: 0.1)",
+            "XCTAssertGreaterThanOrEqual(metrics.height, minimum)",
+            'XCTUnwrap(view.find(id: "a,b", index: 2))',
+        ]
+        checks = policy["checks"]
+        for original in cases:
+            for message in ['"last line, clipped)"', '#"检查 (换行)"#', '"width: \\(width)"']:
+                with self.subTest(original=original, message=message):
+                    self.assertTrue(checks(original))
+                    self.assertEqual(checks(original), checks(original[:-1] + ", " + message + ")"))
+
+        before = 'XCTAssertEqual(content.text, "两 个字", "old hint")'
+        self.write(TESTS, APP_TESTS % before)
+        self.commit()
+        after = before.replace("old hint", "new hint")
+        self.write(TESTS, APP_TESTS % after)
+        app, _, removed, added, _, errors = inspect("HEAD", root=self.root)
+        self.assertEqual((app, removed, added, errors), ([TARGET], set(), set(), []))
+        self.write(TESTS, APP_TESTS.replace("XCTAssertEqual(value, .zero)", "") % after)
+        self.assertTrue(inspect("HEAD", root=self.root)[-1])
+
+    def test_expected_content_and_precision_remain_part_of_the_check(self):
+        checks = policy["checks"]
+        for template in (
+            'XCTAssertEqual(content.text, "%s", "same hint")',
+            'XCTAssertEqual(Pair<String, Int>.label, "%s")',
+            'XCTAssertEqual(render(a, b), "%s")',
+            '#expect(text == "%s", "hint")',
+            'XCTAssertEqual(view.text, #"%s"#)',
+        ):
+            self.assertNotEqual(checks(template % "a b"), checks(template % "ab"), template)
+        for value in ("accuracy: 1", "accuracy: 0.01"):
+            original = 'XCTAssertEqual(size, 12, accuracy: 0.1, "hint")'
+            self.assertNotEqual(checks(original), checks(original.replace("accuracy: 0.1", value)))
+
+    def test_an_unconditional_pass_with_a_message_is_still_not_a_replacement(self):
+        for call in [
+            "XCTAssert(true",
+            "XCTAssertTrue(true",
+            "XCTAssertFalse(false",
+            "#expect(true",
+            "#require(true",
+        ]:
+            location = "sourceLocation: location" if call.startswith("#") else "file: file, line: line"
+            for message in ['"passed"', "note", '/* detail */ "hint", ' + location]:
+                self.assertFalse(policy["checks"](call + ", " + message + ")"), call)
+        self.write(TESTS, APP_TESTS % 'XCTAssertTrue(true, "last line visible")')
+        self.assertTrue(inspect("HEAD", root=self.root)[-1])
+
     def test_whitespace_casts_and_swift_testing(self):
         for expr in [
             "XCTAssertLessThan(\n    settings.lineSpacing,\n    Double(settings.opticalChineseLineSpacing))",
