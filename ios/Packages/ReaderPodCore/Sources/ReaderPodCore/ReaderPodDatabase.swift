@@ -808,6 +808,21 @@ public final class ReaderPodDatabase: Sendable {
                 FROM local_highlights
                 """)
         }
+        migrator.registerMigration("v9_article_reading_state") { db in
+            try db.create(table: "local_article_reading_state") { t in
+                t.primaryKey("articleKey", .text)
+                t.column("languageMode", .text)
+                t.column("targetLanguage", .text)
+                t.column("progressLocatorID", .text)
+                t.column("progressRatio", .double).notNull().defaults(to: 0)
+                t.column("updatedAt", .datetime).notNull()
+            }
+            try db.create(
+                index: "idx_local_article_reading_state_updated_at",
+                on: "local_article_reading_state",
+                columns: ["updatedAt"]
+            )
+        }
         return migrator
     }
 
@@ -1241,6 +1256,57 @@ public final class ReaderPodDatabase: Sendable {
         }
     }
 
+    // MARK: - Per-Article Reading Continuity State (Bounded LRU in GRDB)
+
+    public func saveArticleReadingState(
+        _ record: ArticleReadingStateRecord,
+        maxEntries: Int = 1000
+    ) throws {
+        guard !record.articleKey.isEmpty else { return }
+        try dbWriter.write { db in
+            try record.save(db)
+            let cap = max(50, maxEntries)
+            let count = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM local_article_reading_state") ?? 0
+            if count > cap + 100 {
+                try db.execute(
+                    sql: """
+                    DELETE FROM local_article_reading_state
+                    WHERE articleKey NOT IN (
+                        SELECT articleKey FROM local_article_reading_state
+                        ORDER BY updatedAt DESC
+                        LIMIT ?
+                    )
+                    """,
+                    arguments: [cap]
+                )
+            }
+        }
+    }
+
+    public func fetchArticleReadingState(articleKey: String) throws -> ArticleReadingStateRecord? {
+        guard !articleKey.isEmpty else { return nil }
+        return try dbWriter.read { db in
+            try ArticleReadingStateRecord.fetchOne(db, key: articleKey)
+        }
+    }
+
+    public func fetchAllArticleReadingStates(limit: Int = 1000) throws -> [ArticleReadingStateRecord] {
+        try dbWriter.read { db in
+            try ArticleReadingStateRecord.fetchAll(
+                db,
+                sql: "SELECT * FROM local_article_reading_state ORDER BY updatedAt DESC LIMIT ?",
+                arguments: [max(1, limit)]
+            )
+        }
+    }
+
+    public func deleteArticleReadingState(articleKey: String) throws {
+        guard !articleKey.isEmpty else { return }
+        try dbWriter.write { db in
+            _ = try ArticleReadingStateRecord.deleteOne(db, key: articleKey)
+        }
+    }
+
     /// Atomically deletes all rows across every local SQLite table inside a single write transaction.
     public func wipeAllTables() throws {
         try dbWriter.write { db in
@@ -1252,6 +1318,7 @@ public final class ReaderPodDatabase: Sendable {
                 "local_highlights",
                 "highlights",
                 "local_translations",
+                "local_article_reading_state",
                 "local_sync_cursor",
                 "pending_import_queue"
             ]

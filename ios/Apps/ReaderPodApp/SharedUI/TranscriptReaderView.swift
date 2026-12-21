@@ -10,7 +10,11 @@ public struct TranscriptReaderView: View {
     @Bindable var store: ReaderPodAppStore
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
 
+    @State private var depthLease = ReaderDepthLease()
+    @State private var progressBuffer = TranscriptScrollProgressBuffer()
+    @State private var isPlaybackFollowSuspended: Bool = false
     @State private var activeLocatorID: String?
     @State private var activeSheet: TranscriptActiveSheet? = nil
     @State private var activeAlert: TranscriptActiveAlert? = nil
@@ -194,7 +198,11 @@ public struct TranscriptReaderView: View {
                             )
                             .id(segment.locatorID)
                             .onAppear {
-                                recordScrollProgress(for: segment)
+                                // Buffer only (no GRDB write); flushed on scroll idle / disappear / background.
+                                progressBuffer.noteVisible(segment.locatorID)
+                            }
+                            .onDisappear {
+                                progressBuffer.noteHidden(segment.locatorID)
                             }
                         }
                     }
@@ -205,15 +213,32 @@ public struct TranscriptReaderView: View {
                 .frame(maxWidth: .infinity)
             }
             .onAppear {
-                store.activeReaderDepth += 1
+                depthLease.acquire(store: store)
                 if let savedLocator = liveItem.progressLocatorID {
                     activeLocatorID = savedLocator
                     proxy.scrollTo(savedLocator, anchor: .top)
                 }
             }
             .onDisappear {
-                store.activeReaderDepth = max(0, store.activeReaderDepth - 1)
+                flushScrollProgress()
+                depthLease.release(isShowingAuthorDetail: false, hasPushedSimilar: false)
                 cancelTranscription()
+            }
+            .onScrollPhaseChange { _, newPhase in
+                switch newPhase {
+                case .interacting:
+                    // The reader grabbed the list: stop playback-follow from fighting the finger.
+                    if isPlayingThisAudioItem, !isPlaybackFollowSuspended {
+                        isPlaybackFollowSuspended = true
+                    }
+                case .idle:
+                    flushScrollProgress()
+                default:
+                    break
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { flushScrollProgress() }
             }
             .task(id: liveItem.id) {
                 isSourceUntranscribable = false
@@ -223,10 +248,39 @@ public struct TranscriptReaderView: View {
             .onChange(of: store.audioPlayer.activeLocatorID) { _, newLocator in
                 guard store.audioPlayer.activeItem?.id == liveItem.id, let newLocator else { return }
                 activeLocatorID = newLocator
-                if store.audioPlayer.isPlaying {
+                // Resume follow automatically once the spoken segment is back on screen.
+                if isPlaybackFollowSuspended, progressBuffer.isVisible(newLocator) {
+                    isPlaybackFollowSuspended = false
+                }
+                if store.audioPlayer.isPlaying, !isPlaybackFollowSuspended {
                     withAnimation(.easeInOut(duration: 0.25)) {
                         proxy.scrollTo(newLocator, anchor: .center)
                     }
+                }
+            }
+            .onChange(of: isPlayingThisAudioItem) { _, isPlaying in
+                if !isPlaying { isPlaybackFollowSuspended = false }
+            }
+            .overlay(alignment: .bottom) {
+                if isPlaybackFollowSuspended, isPlayingThisAudioItem, let locator = store.audioPlayer.activeLocatorID {
+                    Button {
+                        isPlaybackFollowSuspended = false
+                        withAnimation(.easeInOut(duration: 0.3)) {
+                            proxy.scrollTo(locator, anchor: .center)
+                        }
+                    } label: {
+                        contentCapsuleStyle(prominent: true) {
+                            Label("Follow Audio", systemImage: "arrow.down.to.line")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 16)
+                                .frame(minHeight: 44)
+                        }
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
+                    .accessibilityIdentifier("transcript.followAudio")
                 }
             }
             .sheet(item: $activeSheet) { sheet in
@@ -987,14 +1041,43 @@ public struct TranscriptReaderView: View {
         }
     }
 
-    private func recordScrollProgress(for segment: TranscriptSegment) {
-        guard !isPlayingThisAudioItem else { return }
-        if let index = displayedSegments.firstIndex(where: { $0.locatorID == segment.locatorID }) {
-            let ratio = Double(index + 1) / Double(max(displayedSegments.count, 1))
-            if ratio > liveItem.progressRatio {
-                store.updateReadingProgress(itemID: liveItem.id, locatorID: segment.locatorID, ratio: ratio)
-            }
+    /// Persists the furthest visible segment at most once per scroll-idle / disappear /
+    /// background transition instead of writing GRDB from every row's `onAppear`.
+    private func flushScrollProgress() {
+        let visible = progressBuffer.drainVisible()
+        guard !isPlayingThisAudioItem, !visible.isEmpty else { return }
+        let segments = displayedSegments
+        guard let index = segments.lastIndex(where: { visible.contains($0.locatorID) }) else { return }
+        let ratio = Double(index + 1) / Double(max(segments.count, 1))
+        if ratio > liveItem.progressRatio {
+            store.updateReadingProgress(itemID: liveItem.id, locatorID: segments[index].locatorID, ratio: ratio)
         }
+    }
+}
+
+/// Non-observable visible-row ledger so row `onAppear` never invalidates the view or touches GRDB.
+@MainActor
+final class TranscriptScrollProgressBuffer {
+    private var visibleLocatorIDs: Set<String> = []
+    private var hasPendingChange = false
+
+    func noteVisible(_ locatorID: String) {
+        if visibleLocatorIDs.insert(locatorID).inserted { hasPendingChange = true }
+    }
+
+    func noteHidden(_ locatorID: String) {
+        visibleLocatorIDs.remove(locatorID)
+    }
+
+    func isVisible(_ locatorID: String) -> Bool {
+        visibleLocatorIDs.contains(locatorID)
+    }
+
+    /// Returns the currently visible locators when new rows appeared since the last flush.
+    func drainVisible() -> Set<String> {
+        guard hasPendingChange else { return [] }
+        hasPendingChange = false
+        return visibleLocatorIDs
     }
 }
 
