@@ -860,7 +860,6 @@ struct ReaderToastState: Equatable {
 final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
-    var lastKnownContentHeight: CGFloat = 0
     var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
     var visibleLocatorIDs: Set<String> = []
     var hasReportedVisibility: Bool = false
@@ -883,7 +882,6 @@ final class ReaderScrollMetrics {
         visibleLocatorIDs.removeAll()
         hasReportedVisibility = false
         scrollOffsetY = 0
-        lastKnownContentHeight = 0
         isDraggingScroll = false
         isScrolling = false
         isNearArticleEnd = false
@@ -896,9 +894,9 @@ final class ReaderScrollMetrics {
 
     func currentReadingAnchorLocatorID(now: TimeInterval) -> String? {
         ReaderScrollAnchorCoordinator.resolveReadingAnchor(
-            firstVisibleLocatorID: firstVisibleLocatorID,
             centeredLocatorID: centeredLocatorID,
             activeLocatorID: activeLocatorID,
+            firstVisibleLocatorID: firstVisibleLocatorID,
             lockedAnchorLocatorID: anchorCoordinator.lockedAnchorLocatorID,
             isLockActive: anchorCoordinator.isLocked(now: now)
         )

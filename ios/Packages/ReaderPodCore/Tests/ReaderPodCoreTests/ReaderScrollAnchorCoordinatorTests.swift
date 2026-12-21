@@ -31,168 +31,83 @@ private struct AnchorTestRNG {
 
 @Suite("Reader scroll anchor & per-article continuity state")
 struct ReaderScrollAnchorCoordinatorTests {
-    @Test("Anchor lock suppresses layout reflow drift and yields immediately on user touch")
+    @Test("Anchor lock suppresses transient reflow drift, yields immediately on user touch, and expires automatically")
     func anchorLockSuppressesDriftAndYieldsToTouch() {
         var coordinator = ReaderScrollAnchorCoordinator()
-        let didLock = coordinator.beginLock(anchorLocatorID: "blk_14", reason: .languageModeSwitch, currentContentHeight: 3200, now: 100.0)
+        let didLock = coordinator.beginLock(anchorLocatorID: "blk_14", reason: .languageModeSwitch, now: 100.0)
         #expect(didLock)
         #expect(coordinator.isLocked(now: 100.1))
         let ignoredWhileLocked = coordinator.shouldIgnoreVisibilityDrift(now: 100.2)
         #expect(ignoredWhileLocked)
 
-        // LazyVStack doubling block heights from 3200 -> 5800 triggers a non-animated re-pin to blk_14
-        let repin1 = coordinator.repinTargetOnContentHeightChange(newContentHeight: 5800, isDragging: false, now: 100.25)
-        #expect(repin1 == "blk_14")
-        #expect(coordinator.repinCount == 1)
-
-        // Sub-threshold noise (< 4pt) does NOT trigger redundant re-pin
-        let repinNoise = coordinator.repinTargetOnContentHeightChange(newContentHeight: 5802, isDragging: false, now: 100.30)
-        #expect(repinNoise == nil)
-
-        // User touches screen -> lock cancels IMMEDIATELY; never fights the finger
+        // User touches/scrolls screen -> lock cancels IMMEDIATELY; never fights the finger
         coordinator.handleUserInteractionStarted()
-        #expect(!coordinator.isLocked(now: 100.35))
-        let ignoredAfterTouch = coordinator.shouldIgnoreVisibilityDrift(now: 100.35)
+        #expect(!coordinator.isLocked(now: 100.25))
+        let ignoredAfterTouch = coordinator.shouldIgnoreVisibilityDrift(now: 100.25)
         #expect(!ignoredAfterTouch)
-        let repinAfterTouch = coordinator.repinTargetOnContentHeightChange(newContentHeight: 6200, isDragging: false, now: 100.40)
-        #expect(repinAfterTouch == nil)
-    }
 
-    @Test("Anchor lock expires automatically and enforces bounded maxRepinCount")
-    func anchorLockBoundedByTimeAndCount() {
-        var coordinator = ReaderScrollAnchorCoordinator()
-        coordinator.beginLock(anchorLocatorID: "blk_20", reason: .languageModeSwitch, currentContentHeight: 1000, now: 10.0)
-
-        var repins = 0
-        for step in 1...20 {
-            if coordinator.repinTargetOnContentHeightChange(
-                newContentHeight: 1000 + Double(step * 100),
-                isDragging: false,
-                now: 10.0 + Double(step) * 0.02
-            ) != nil {
-                repins += 1
-            }
-        }
-        #expect(repins == ReaderAnchorLockReason.languageModeSwitch.maxRepinCount)
-
-        // After expiry window, drift suppression automatically releases
-        let expiredNow = 10.0 + ReaderAnchorLockReason.languageModeSwitch.defaultDurationSeconds + 0.05
+        // Short bounded lock expires automatically without user touch
+        let didRelock = coordinator.beginLock(anchorLocatorID: "blk_20", reason: .initialRestore, now: 200.0)
+        #expect(didRelock)
+        let expiredNow = 200.0 + ReaderAnchorLockReason.initialRestore.defaultDurationSeconds + 0.05
         let ignoredAfterExpiry = coordinator.shouldIgnoreVisibilityDrift(now: expiredNow)
         #expect(!ignoredAfterExpiry)
         #expect(coordinator.lockedAnchorLocatorID == nil)
     }
 
-    @Test("Streaming translation compensates ONLY when newly translated blocks are strictly above top anchor")
-    func streamingCompensationOnlyTriggersForBlocksAboveAnchor() {
-        let blocks = (0..<20).map { "blk_\($0)" }
-        var coordinator = ReaderScrollAnchorCoordinator()
-
-        // Block AT or BELOW top anchor (blk_10) -> must NOT jump scroll position
-        let belowResult = coordinator.streamingCompensationTarget(
-            newlyTranslatedLocatorIDs: ["blk_10", "blk_11", "blk_15"],
-            orderedBlockLocatorIDs: blocks,
-            currentTopAnchorID: "blk_10",
-            isScrolledPastTop: true,
-            isDragging: false,
-            isScrolling: false,
-            currentContentHeight: 4000,
-            now: 50.0
+    @Test("resolveReadingAnchor prioritizes centeredLocatorID fixed point to prevent top-bar overlap crawl")
+    func resolveReadingAnchorPrioritizesCenteredBlock() {
+        let centered = ReaderScrollAnchorCoordinator.resolveReadingAnchor(
+            centeredLocatorID: "blk_12",
+            activeLocatorID: "blk_11",
+            firstVisibleLocatorID: "blk_10",
+            lockedAnchorLocatorID: nil,
+            isLockActive: false
         )
-        #expect(belowResult == nil)
-        #expect(!coordinator.isLocked(now: 50.0))
+        #expect(centered == "blk_12")
 
-        // Block strictly ABOVE top anchor (blk_3) while user is idle -> pins blk_10
-        let aboveResult = coordinator.streamingCompensationTarget(
-            newlyTranslatedLocatorIDs: ["blk_3", "blk_12"],
-            orderedBlockLocatorIDs: blocks,
-            currentTopAnchorID: "blk_10",
-            isScrolledPastTop: true,
-            isDragging: false,
-            isScrolling: false,
-            currentContentHeight: 4000,
-            now: 50.5
+        // When locked during a mode toggle, locked anchor takes priority over any reflow drift
+        let locked = ReaderScrollAnchorCoordinator.resolveReadingAnchor(
+            centeredLocatorID: "blk_05",
+            activeLocatorID: "blk_05",
+            firstVisibleLocatorID: "blk_04",
+            lockedAnchorLocatorID: "blk_12",
+            isLockActive: true
         )
-        #expect(aboveResult == "blk_10")
-        #expect(coordinator.lockReason == .streamingGrowth)
-
-        // While user is dragging -> NEVER compensates
-        coordinator.handleUserInteractionStarted()
-        let draggingResult = coordinator.streamingCompensationTarget(
-            newlyTranslatedLocatorIDs: ["blk_1"],
-            orderedBlockLocatorIDs: blocks,
-            currentTopAnchorID: "blk_10",
-            isScrolledPastTop: true,
-            isDragging: true,
-            isScrolling: true,
-            currentContentHeight: 4200,
-            now: 51.0
-        )
-        #expect(draggingResult == nil)
+        #expect(locked == "blk_12")
     }
 
-    @Test("Property test (300 trials): anchor lock invariants hold across random reflow, streaming, and gesture sequences")
+    @Test("Property test (300 trials): anchor lock invariants hold across random lock, expiry, and gesture sequences")
     func propertyTestAnchorCoordinatorInvariants() {
-        var rng = AnchorTestRNG(seed: 0x2026_1220_0001)
+        var rng = AnchorTestRNG(seed: 0x2026_1220_0002)
         let blocks = (0..<40).map { "blk_\($0)" }
 
         for _ in 0..<300 {
             var coordinator = ReaderScrollAnchorCoordinator()
             var now = 100.0
-            var height = 2000.0
 
             for _ in 0..<18 {
-                now += Double(rng.nextInt(in: 1...35)) * 0.02
-                let event = rng.nextInt(in: 0...4)
+                now += Double(rng.nextInt(in: 1...30)) * 0.02
+                let event = rng.nextInt(in: 0...3)
                 switch event {
                 case 0:
                     let idx = rng.nextInt(in: 0...(blocks.count - 1))
                     let reasons: [ReaderAnchorLockReason] = [.initialRestore, .languageModeSwitch, .appearanceChange]
                     let reason = reasons[rng.nextInt(in: 0...(reasons.count - 1))]
-                    coordinator.beginLock(anchorLocatorID: blocks[idx], reason: reason, currentContentHeight: height, now: now)
+                    coordinator.beginLock(anchorLocatorID: blocks[idx], reason: reason, now: now)
                     #expect(coordinator.isLocked(now: now))
-                    #expect(coordinator.repinCount == 0)
+                    #expect(coordinator.lockedAnchorLocatorID == blocks[idx])
                 case 1:
-                    height += Double(rng.nextInt(in: -300...600))
-                    height = max(400, height)
-                    let isDragging = rng.nextBool()
-                    let target = coordinator.repinTargetOnContentHeightChange(newContentHeight: height, isDragging: isDragging, now: now)
-                    if isDragging {
-                        #expect(target == nil)
-                        #expect(!coordinator.isLocked(now: now))
-                    }
-                    if let reason = coordinator.lockReason {
-                        #expect(coordinator.repinCount <= reason.maxRepinCount)
-                    }
-                case 2:
                     coordinator.handleUserInteractionStarted()
                     #expect(!coordinator.isLocked(now: now))
                     #expect(coordinator.lockedAnchorLocatorID == nil)
-                case 3:
-                    let topIdx = rng.nextInt(in: 0...(blocks.count - 1))
-                    let translatedIdx = rng.nextInt(in: 0...(blocks.count - 1))
-                    let wasLocked = coordinator.isLocked(now: now)
-                    let isDragging = rng.nextBool()
-                    let isScrolling = isDragging || rng.nextBool()
-                    let isPastTop = rng.nextBool()
-                    let result = coordinator.streamingCompensationTarget(
-                        newlyTranslatedLocatorIDs: [blocks[translatedIdx]],
-                        orderedBlockLocatorIDs: blocks,
-                        currentTopAnchorID: blocks[topIdx],
-                        isScrolledPastTop: isPastTop,
-                        isDragging: isDragging,
-                        isScrolling: isScrolling,
-                        currentContentHeight: height,
-                        now: now
-                    )
-                    if !isPastTop || isDragging || isScrolling || translatedIdx >= topIdx {
-                        #expect(result == nil)
-                    } else if !wasLocked {
-                        #expect(result == blocks[topIdx])
-                    }
                 default:
-                    _ = coordinator.shouldIgnoreVisibilityDrift(now: now)
-                    if !coordinator.isLocked(now: now) {
+                    let ignored = coordinator.shouldIgnoreVisibilityDrift(now: now)
+                    if !ignored {
+                        #expect(!coordinator.isLocked(now: now))
                         #expect(coordinator.lockedAnchorLocatorID == nil)
+                    } else {
+                        #expect(coordinator.lockedAnchorLocatorID != nil)
                     }
                 }
             }
@@ -214,7 +129,6 @@ struct ReaderScrollAnchorCoordinatorTests {
             .appendingPathComponent("readerpod-v9-migration-\(UUID().uuidString).sqlite")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        // Seed a realistic v1 database before opening via ReaderPodDatabase (exercises full v1 -> v9 migration)
         do {
             let legacyQueue = try DatabaseQueue(path: tempURL.path)
             var v1Migrator = DatabaseMigrator()
@@ -286,7 +200,6 @@ struct ReaderScrollAnchorCoordinatorTests {
         #expect(fetched?.progressLocatorID == "blk_14")
         #expect(fetched?.progressRatio == 0.42)
 
-        // Wipe clears local_article_reading_state alongside all other local tables
         try db.wipeAllTables()
         #expect(try db.fetchArticleReadingState(articleKey: key) == nil)
     }

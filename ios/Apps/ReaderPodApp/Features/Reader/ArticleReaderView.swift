@@ -147,8 +147,8 @@ public struct ArticleReaderView: View {
               let preserved = scrollMetrics.currentReadingAnchorLocatorID(now: now) else { return }
         var tx = Transaction()
         tx.disablesAnimations = true
-        withTransaction(tx) { proxy.scrollTo(preserved, anchor: .top) }
-        scheduleAnchorRepin(proxy: proxy, anchorID: preserved, reason: reason)
+        withTransaction(tx) { proxy.scrollTo(preserved, anchor: .center) }
+        scheduleAnchorSettle(proxy: proxy, anchorID: preserved, reason: reason)
     }
 
     private func recomputeViewportAnchors(blocks precomputedBlocks: [ContentBlock]? = nil) {
@@ -156,8 +156,8 @@ public struct ArticleReaderView: View {
         let blocks = precomputedBlocks ?? displayBlocks
         guard !blocks.isEmpty else { return }
 
-        // Always track the top-visible prose block in ALL reading modes (Original, Bilingual, Full Translation)
-        // so switching modes or reopening restores the exact paragraph under the reader's eyes.
+        // Track top-visible prose block in all modes (for viewport-first translation priority),
+        // while anchoring scroll restoration & mode-toggle continuity on the fixed-point centered block.
         let topIdx = scrollMetrics.translationAnchorIndex(
             blocks: blocks,
             fallbackLocatorID: scrollMetrics.centeredLocatorID ?? scrollMetrics.activeLocatorID
@@ -173,18 +173,13 @@ public struct ArticleReaderView: View {
 
         if let bestID = scrollMetrics.computeCenteredLocatorID(), bestID != scrollMetrics.centeredLocatorID {
             scrollMetrics.centeredLocatorID = bestID
-            let progressAnchorID = scrollMetrics.firstVisibleLocatorID ?? bestID
-            scrollMetrics.activeLocatorID = progressAnchorID
-            if let block = blocks.first(where: { $0.locatorID == progressAnchorID }) {
+            scrollMetrics.activeLocatorID = bestID
+            if let block = blocks.first(where: { $0.locatorID == bestID }) {
                 scrollMetrics.pendingProgressBlock = block
             }
             if isAudioActiveOnThisArticle {
                 withAnimation(.snappy(duration: 0.18)) { centeredBlockLocatorID = bestID }
             }
-        } else if topVisibleChanged,
-                  let block = blocks.first(where: { $0.locatorID == nextFirstVisible }) {
-            scrollMetrics.activeLocatorID = nextFirstVisible
-            scrollMetrics.pendingProgressBlock = block
         } else if isAudioActiveOnThisArticle,
                   let currentCentered = scrollMetrics.centeredLocatorID,
                   centeredBlockLocatorID != currentCentered {
@@ -517,17 +512,13 @@ public struct ArticleReaderView: View {
                         isNearEnd: isNearEnd,
                         overscroll: (overscroll * 2).rounded() / 2,
                         isScrolledPastTop: (geo.contentOffset.y - minOffsetY) >= 48,
-                        viewportHeight: (geo.containerSize.height / 10).rounded() * 10,
-                        contentHeight: (geo.contentSize.height / 4).rounded() * 4
+                        viewportHeight: (geo.containerSize.height / 10).rounded() * 10
                     )
                 } action: { _, snapshot in
                     if snapshot.viewportHeight > 0 && abs(scrollMetrics.viewportHeight - snapshot.viewportHeight) >= 10 {
                         scrollMetrics.viewportHeight = snapshot.viewportHeight
                     }
                     guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
-                    if snapshot.contentHeight > 0 && snapshot.contentHeight != scrollMetrics.lastKnownContentHeight {
-                        handleContentHeightChangeForAnchor(contentHeight: snapshot.contentHeight, proxy: proxy)
-                    }
                     let newScrollOffsetY: CGFloat = snapshot.isScrolledPastTop ? 64 : 0
                     let scrollTopChanged = newScrollOffsetY != scrollMetrics.scrollOffsetY
                     scrollMetrics.scrollOffsetY = newScrollOffsetY
@@ -554,7 +545,7 @@ public struct ArticleReaderView: View {
                     scrollMetrics.isDraggingScroll = (newPhase == .interacting)
                     scrollMetrics.isScrolling = (newPhase != .idle)
                     if newPhase == .idle { flushPendingReadingProgress() }
-                    if newPhase == .interacting {
+                    if newPhase == .interacting || newPhase == .decelerating {
                         scrollMetrics.anchorSettleTask?.cancel()
                         scrollMetrics.anchorSettleTask = nil
                         scrollMetrics.anchorCoordinator.handleUserInteractionStarted()
@@ -742,7 +733,6 @@ public struct ArticleReaderView: View {
                 handleTargetLanguageChange(oldLang: oldLang, newLang: newLang, proxy: proxy)
             }
             .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy, reason: .appearanceChange) }
-            .onReceive(NotificationCenter.default.publisher(for: .readerPodTranslationBlocksUpdated)) { handleTranslationBlocksUpdated($0, proxy: proxy) }
             .onChange(of: isAudioActiveOnThisArticle) { _, isActive in
                 if isActive { followsAudioPlayback = true }
                 syncAudioFollowOverlayState()

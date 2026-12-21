@@ -231,11 +231,13 @@ struct ReaderScrollPerformanceContractTests {
             #expect(firstVisibleRange.lowerBound < guardOriginalRange.lowerBound, "firstVisibleLocatorID must update in Original mode before translation-only guard")
         }
 
-        // Reflow drift suppression, touch cancellation, non-animated mode flip, and streaming compensation
+        // Reflow drift suppression, touch cancellation, non-animated mode flip, and anti-feedback-loop invariants
         #expect(updateVisibleBody.contains("scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift("))
         #expect(readerSource.contains("scrollMetrics.anchorCoordinator.handleUserInteractionStarted()"))
-        #expect(readerSource.contains("handleContentHeightChangeForAnchor("))
-        #expect(readerSource.contains(".readerPodTranslationBlocksUpdated"))
+        #expect(!readerSource.contains("handleContentHeightChangeForAnchor"), "Must never re-trigger proxy.scrollTo from LazyVStack contentHeight changes (feedback loop)")
+        #expect(!readerSource.contains("handleTranslationBlocksUpdated"), "Must never re-trigger proxy.scrollTo from streaming translation chunks (fights scrolling)")
+        #expect(!continuitySource.contains("anchor: .top"), "Reading continuity settle must use fixed-point anchor: .center to avoid top-bar overlap upward crawl")
+        #expect(continuitySource.contains("anchor: .center"))
         #expect(continuitySource.contains("tx.disablesAnimations = true"))
         #expect(!continuitySource.contains("withAnimation(.snappy(duration: 0.2)) { languageMode"), "Mode toggle must not run a competing height animation against scroll anchoring")
     }

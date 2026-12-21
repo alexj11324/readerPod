@@ -2,7 +2,7 @@ import Foundation
 import ReaderPodCore
 import SwiftUI
 
-// MARK: - Per-Article Translation Continuity & Content-Relative Scroll Anchoring
+// MARK: - Per-Article Translation Continuity & Fixed-Point Centered Scroll Anchoring
 
 extension ArticleReaderView {
     struct FrameZeroLanguageState {
@@ -73,7 +73,7 @@ extension ArticleReaderView {
     }
 
     /// Switches `languageMode` without a competing height animation while locking the reader's
-    /// top-visible semantic paragraph anchor and persisting the user's choice for this article.
+    /// centered paragraph anchor and persisting the user's choice for this article.
     func applyUserLanguageModeSelection(
         _ nextMode: ReaderLanguageMode,
         targetLanguageOverride: SupportedLanguage? = nil,
@@ -86,7 +86,6 @@ extension ArticleReaderView {
             scrollMetrics.anchorCoordinator.beginLock(
                 anchorLocatorID: anchor,
                 reason: .languageModeSwitch,
-                currentContentHeight: Double(scrollMetrics.lastKnownContentHeight),
                 now: now
             )
         }
@@ -114,9 +113,9 @@ extension ArticleReaderView {
         }
     }
 
-    /// Pins `anchorID` to the top of the reading viewport without animation and schedules bounded
-    /// convergence passes so `LazyVStack` + TextKit 2 height reflows settle on the exact paragraph.
-    func scheduleAnchorRepin(
+    /// Performs a single deterministic non-animated scroll settle to the centered anchor (`anchor: .center`),
+    /// cancelling immediately if the user touches or scrolls the screen.
+    func scheduleAnchorSettle(
         proxy: ScrollViewProxy,
         anchorID: String,
         reason: ReaderAnchorLockReason
@@ -127,101 +126,39 @@ extension ArticleReaderView {
             scrollMetrics.anchorCoordinator.beginLock(
                 anchorLocatorID: anchorID,
                 reason: reason,
-                currentContentHeight: Double(scrollMetrics.lastKnownContentHeight),
                 now: now
             )
         }
 
+        scrollMetrics.centeredLocatorID = anchorID
         scrollMetrics.activeLocatorID = anchorID
-        scrollMetrics.firstVisibleLocatorID = anchorID
 
         scrollMetrics.anchorSettleTask?.cancel()
         scrollMetrics.anchorSettleTask = Task { @MainActor in
-            let delaysMs: [UInt64] = reason == .initialRestore ? [0, 50, 160, 320] : [0, 60, 180]
-            for delay in delaysMs {
-                if delay == 0 {
-                    await Task.yield()
-                } else {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                }
-                guard !Task.isCancelled else { return }
-                let tickNow = ProcessInfo.processInfo.systemUptime
-                guard !scrollMetrics.isDraggingScroll,
-                      scrollMetrics.anchorCoordinator.isLocked(now: tickNow),
-                      let lockedID = scrollMetrics.anchorCoordinator.lockedAnchorLocatorID else {
-                    return
-                }
+            // Single yield for immediate SwiftUI layout commit, plus one short post-measurement settle
+            // so LazyVStack dynamic height calculation lands cleanly without any reactive loop.
+            await Task.yield()
+            guard !Task.isCancelled, !scrollMetrics.isDraggingScroll, !scrollMetrics.isScrolling else { return }
+            if let lockedID = scrollMetrics.anchorCoordinator.lockedAnchorLocatorID,
+               scrollMetrics.anchorCoordinator.isLocked(now: ProcessInfo.processInfo.systemUptime) {
                 var tx = Transaction()
                 tx.disablesAnimations = true
-                withTransaction(tx) {
-                    proxy.scrollTo(lockedID, anchor: .top)
-                }
+                withTransaction(tx) { proxy.scrollTo(lockedID, anchor: .center) }
+            }
+
+            try? await Task.sleep(for: .milliseconds(reason == .initialRestore ? 90 : 60))
+            guard !Task.isCancelled, !scrollMetrics.isDraggingScroll, !scrollMetrics.isScrolling else { return }
+            if let lockedID = scrollMetrics.anchorCoordinator.lockedAnchorLocatorID,
+               scrollMetrics.anchorCoordinator.isLocked(now: ProcessInfo.processInfo.systemUptime) {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) { proxy.scrollTo(lockedID, anchor: .center) }
             }
         }
     }
 
-    /// Re-pins the locked reading anchor immediately when `LazyVStack` reports a `contentSize.height`
-    /// change during an active reflow lock.
-    func handleContentHeightChangeForAnchor(
-        contentHeight: CGFloat,
-        proxy: ScrollViewProxy
-    ) {
-        scrollMetrics.lastKnownContentHeight = contentHeight
-        let now = ProcessInfo.processInfo.systemUptime
-        guard let repinID = scrollMetrics.anchorCoordinator.repinTargetOnContentHeightChange(
-            newContentHeight: Double(contentHeight),
-            isDragging: scrollMetrics.isDraggingScroll,
-            now: now
-        ) else {
-            return
-        }
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            proxy.scrollTo(repinID, anchor: .top)
-        }
-    }
-
-    /// Compensates scroll offset ONLY when live streaming translations expand blocks strictly ABOVE
-    /// the user's current top-visible paragraph while the user is not touching the screen.
-    func handleTranslationBlocksUpdated(
-        _ notification: Notification,
-        proxy: ScrollViewProxy
-    ) {
-        guard languageMode != .original,
-              !isShowingAuthorDetail,
-              pushedReaderArticle == nil,
-              let userInfo = notification.userInfo,
-              let articleID = userInfo["articleID"] as? String,
-              articleID == liveItem.articleID,
-              let langRaw = userInfo["targetLanguage"] as? String,
-              langRaw == targetLanguage.rawValue,
-              let locatorIDs = userInfo["locatorIDs"] as? [String],
-              !locatorIDs.isEmpty else {
-            return
-        }
-        let blocks = displayBlocks
-        guard !blocks.isEmpty else { return }
-        let now = ProcessInfo.processInfo.systemUptime
-        let topAnchor = scrollMetrics.currentReadingAnchorLocatorID(now: now)
-        guard let anchorToPin = scrollMetrics.anchorCoordinator.streamingCompensationTarget(
-            newlyTranslatedLocatorIDs: locatorIDs,
-            orderedBlockLocatorIDs: blocks.map(\.locatorID),
-            currentTopAnchorID: topAnchor,
-            isScrolledPastTop: scrollMetrics.scrollOffsetY >= 48,
-            isDragging: scrollMetrics.isDraggingScroll,
-            isScrolling: scrollMetrics.isScrolling,
-            currentContentHeight: Double(scrollMetrics.lastKnownContentHeight),
-            now: now
-        ) else {
-            return
-        }
-        scheduleAnchorRepin(proxy: proxy, anchorID: anchorToPin, reason: .streamingGrowth)
-    }
-
     /// Restores persisted semantic reading position (`progressLocatorID` from library item or GRDB
-    /// per-article reading state) using an `.initialRestore` anchor lock so `LazyVStack` layout
-    /// settling never drops the reader back to the top or jumps to a wrong paragraph.
+    /// per-article reading state) once when opening an article.
     func restoreSavedReadingPositionIfNeeded(proxy: ScrollViewProxy) {
         guard !hasRestoredSavedPosition, store.pendingJumpLocatorID == nil else { return }
         if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
@@ -249,7 +186,7 @@ extension ArticleReaderView {
         scrollMetrics.firstVisibleLocatorID = savedLocator
         scrollMetrics.centeredLocatorID = savedLocator
         scrollMetrics.scrollOffsetY = 64
-        scheduleAnchorRepin(proxy: proxy, anchorID: savedLocator, reason: .initialRestore)
+        scheduleAnchorSettle(proxy: proxy, anchorID: savedLocator, reason: .initialRestore)
     }
 
     func toggleOrStopTranslation() {

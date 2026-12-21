@@ -8,16 +8,11 @@ import SwiftUI
 // MARK: - 002 Discover Models
 
 
-extension Notification.Name {
-    static let readerPodTranslationBlocksUpdated = Notification.Name("readerpod.translation.blocksUpdated")
-}
-
 struct ReaderEndScrollSnapshot: Equatable {
     let isNearEnd: Bool
     let overscroll: CGFloat
     let isScrolledPastTop: Bool
     let viewportHeight: CGFloat
-    let contentHeight: CGFloat
 }
 
 public enum DiscoverSectionKey: String, CaseIterable, Identifiable, Sendable {
@@ -1840,12 +1835,8 @@ public final class LiveTranslationCache {
         guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
         let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
         guard translations[key] == nil else { return }
-        let wasAbsent = streamingTranslations[key] == nil
         streamingTranslations[key] = rawText
         streamingKeysByFlightKey[flightKey, default: []].insert(key)
-        if wasAbsent {
-            postTranslationBlocksUpdated(articleID: articleIDFromFlightKey(flightKey), targetLanguage: targetLanguage, locatorIDs: [locatorID])
-        }
     }
 
     private func clearStreamingKeys(
@@ -1885,7 +1876,6 @@ public final class LiveTranslationCache {
         var updated = translations
         var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
         var didAdd = false
-        var newlyAddedLocatorIDs: [String] = []
         var keysToClearFromStreaming: [String] = []
         for (locatorID, rawText) in pairs {
             let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
@@ -1895,7 +1885,6 @@ public final class LiveTranslationCache {
             if updated[key] != rawText {
                 updated[key] = rawText
                 didAdd = true
-                newlyAddedLocatorIDs.append(locatorID)
             }
             bucket.blocks[key] = rawText
         }
@@ -1907,11 +1896,6 @@ public final class LiveTranslationCache {
             if persistNow {
                 Self.persistBuckets(articleBuckets)
             }
-            postTranslationBlocksUpdated(
-                articleID: articleIDFromFlightKey(flightKey),
-                targetLanguage: targetLanguage,
-                locatorIDs: newlyAddedLocatorIDs
-            )
         }
         if !keysToClearFromStreaming.isEmpty {
             var nextStreaming = streamingTranslations
@@ -1922,30 +1906,6 @@ public final class LiveTranslationCache {
             streamingTranslations = nextStreaming
         }
         return didAdd
-    }
-
-    private func articleIDFromFlightKey(_ flightKey: String) -> String {
-        guard let separator = flightKey.range(of: "::", options: .backwards) else {
-            return flightKey
-        }
-        return String(flightKey[..<separator.lowerBound])
-    }
-
-    private func postTranslationBlocksUpdated(
-        articleID: String,
-        targetLanguage: SupportedLanguage,
-        locatorIDs: [String]
-    ) {
-        guard !articleID.isEmpty, !locatorIDs.isEmpty else { return }
-        NotificationCenter.default.post(
-            name: .readerPodTranslationBlocksUpdated,
-            object: self,
-            userInfo: [
-                "articleID": articleID,
-                "targetLanguage": targetLanguage.rawValue,
-                "locatorIDs": locatorIDs
-            ]
-        )
     }
 
     private func buildArticleContext(articleID: String, blocks: [ContentBlock]) -> String {
