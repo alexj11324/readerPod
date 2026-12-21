@@ -684,4 +684,60 @@ struct ResilientHTTPClientTests {
         #expect((retriedExtractResp as? HTTPURLResponse)?.statusCode == 502)
         #expect(extractAttempts.withLock { $0 } == 4)
     }
+
+    @Test("Discover sub-routes have isolated circuit breakers so /v1/discover/signals 5xx cannot trip /v1/discover/feed")
+    func discoverSubRoutesIsolateCircuitBreakers() async throws {
+        let host = "discover-cb-test-\(UUID().uuidString.lowercased()).readerpod.invalid"
+        let feedURL = try #require(URL(string: "https://\(host)/v1/discover/feed"))
+        let signalsURL = try #require(URL(string: "https://\(host)/v1/discover/signals"))
+        let relatedURL = try #require(URL(string: "https://\(host)/v1/discover/related"))
+        let prefsURL = try #require(URL(string: "https://\(host)/v1/discover/preferences/reset"))
+
+        #expect(ResilientHTTPClient.circuitBreakerScope(for: feedURL) == "\(host)/v1/discover/feed")
+        #expect(ResilientHTTPClient.circuitBreakerScope(for: signalsURL) == "\(host)/v1/discover/signals")
+        #expect(ResilientHTTPClient.circuitBreakerScope(for: relatedURL) == "\(host)/v1/discover/related")
+        #expect(ResilientHTTPClient.circuitBreakerScope(for: prefsURL) == "\(host)/v1/discover/preferences")
+
+        StubURLProtocol.register(host: host) { request in
+            let url = request.url!
+            if url.path.contains("/discover/signals") {
+                return (makeHTTPResponse(url: url, statusCode: 503), Data())
+            }
+            return (makeHTTPResponse(url: url, statusCode: 200), Data("{\"sections\":[]}".utf8))
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                maxRetries: 0,
+                circuitBreakerFailureThreshold: 2,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: makeStubSession(),
+            sleeper: { _ in }
+        )
+
+        // Trip /v1/discover/signals breaker with consecutive 503s.
+        _ = try await client.data(for: URLRequest(url: signalsURL))
+        _ = try await client.data(for: URLRequest(url: signalsURL))
+
+        do {
+            _ = try await client.data(for: URLRequest(url: signalsURL))
+            Issue.record("Expected /v1/discover/signals circuit breaker to be open")
+        } catch let error as ResilientHTTPClientError {
+            if case .circuitBreakerOpen = error {
+                // Expected
+            } else {
+                Issue.record("Unexpected ResilientHTTPClientError: \(error)")
+            }
+        }
+
+        // /v1/discover/feed, /related, and /preferences MUST remain unaffected and succeed.
+        let (_, feedResp) = try await client.data(for: URLRequest(url: feedURL))
+        let (_, relatedResp) = try await client.data(for: URLRequest(url: relatedURL))
+        let (_, prefsResp) = try await client.data(for: URLRequest(url: prefsURL))
+        #expect((feedResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect((relatedResp as? HTTPURLResponse)?.statusCode == 200)
+        #expect((prefsResp as? HTTPURLResponse)?.statusCode == 200)
+    }
 }
