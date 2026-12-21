@@ -25,6 +25,8 @@ public final class ReaderPodAppStore {
     private static let queueSortDefaultsKey = "readerpod.library.queueSort"
     private static let personalizationEnabledDefaultsKey = "readerpod.discover.personalizationEnabled"
     private static let dismissedDiscoverTargetsDefaultsKey = "readerpod.discover.dismissedTargets.v1"
+    public static let preferredDiscoverTopicsDefaultsKey = "readerpod.discover.preferredTopics"
+    private static let legacyDiscoverFeedbackKeyPrefix = "readerpod.discover.feedback."
     private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
@@ -264,6 +266,10 @@ public final class ReaderPodAppStore {
         didSet {
             guard !isHydratingPersistedState else { return }
             UserDefaults.standard.set(personalizationEnabled, forKey: Self.personalizationEnabledDefaultsKey)
+            if visibleLiveDiscoverSections.isEmpty {
+                discoverErrorMessage = nil
+                discoverErrorCategory = nil
+            }
         }
     }
     public var dismissedDiscoverTargets: [NotInterestedTarget] = [] {
@@ -274,6 +280,7 @@ public final class ReaderPodAppStore {
     }
     public var lastDismissedTarget: NotInterestedTarget? = nil
     public var lastDismissedItemURL: String? = nil
+    @ObservationIgnored internal var lastDismissedSourceDomain: String? = nil
     public var discoverTabReselectionRevision: Int = 0
     @ObservationIgnored internal var lastDismissedFeedBackup: (
         liveSections: [LiveDiscoverSectionModel],
@@ -288,6 +295,7 @@ public final class ReaderPodAppStore {
     @ObservationIgnored private var isFetchingDiscoverFromCloud: Bool = false
     @ObservationIgnored private var discoverFetchRequestID: UInt64 = 0
     @ObservationIgnored private var pendingDiscoverSignalTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastReconciledDiscoverLease: LiveServicesManager.ProductReadLease? = nil
 
     public var appearance = ReaderAppearanceSettings() {
         didSet {
@@ -586,6 +594,14 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
             newsletterForwardingAddress = ""
         }
+        let previousLease = lastReconciledDiscoverLease
+        lastReconciledDiscoverLease = lease
+        if signedIn, let lease, lease != previousLease || discoverErrorCategory == .unauthorized {
+            discoverService.markFeedCacheStaleImmediately()
+            Task { [weak self] in
+                await self?.refreshDiscoverIfStale()
+            }
+        }
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil
         lastReconciledSpotlightAccountID = currentAccountID
         scheduleSpotlightAccountReconciliation(
@@ -710,10 +726,16 @@ public final class ReaderPodAppStore {
         dismissedDiscoverTargets = []
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
+        lastReconciledDiscoverLease = nil
         openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
+        discoverErrorMessage = nil
+        discoverErrorCategory = nil
+        personalizationEnabled = true
+        discoverService.clearCachedFeed()
         selectedArticleID = nil
         userKindleEmail = ""
 
@@ -739,6 +761,9 @@ public final class ReaderPodAppStore {
         defaults.removeObject(forKey: Self.annotationsDefaultsKey)
         defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
         defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
+        defaults.removeObject(forKey: Self.preferredDiscoverTopicsDefaultsKey)
+        defaults.removeObject(forKey: Self.personalizationEnabledDefaultsKey)
+        Self.clearLegacyDiscoverFeedbackDefaults(in: defaults)
         defaults.removeObject(forKey: "readerpod.gmail.followedSendersJSON")
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
@@ -772,10 +797,18 @@ public final class ReaderPodAppStore {
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
+        lastReconciledDiscoverLease = nil
         openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
+        discoverErrorMessage = nil
+        discoverErrorCategory = nil
+        discoverService.clearCachedFeed()
+        UserDefaults.standard.removeObject(forKey: Self.preferredDiscoverTopicsDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.personalizationEnabledDefaultsKey)
+        Self.clearLegacyDiscoverFeedbackDefaults(in: UserDefaults.standard)
         lastReadTimestamps.removeAll()
         selectedArticleID = nil
         appearance = ReaderAppearanceSettings()
@@ -1410,7 +1443,7 @@ public final class ReaderPodAppStore {
             guard category.shouldPresentToUser else { return }
             discoverErrorCategory = category
             let presentation = category.presentation(context: .discover)
-            if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+            if visibleLiveDiscoverSections.isEmpty {
                 discoverErrorMessage = presentation.message
             } else if forceRefresh {
                 discoverErrorMessage = presentation.cachedNotice
@@ -1442,20 +1475,26 @@ public final class ReaderPodAppStore {
         itemURL: String,
         section: String? = nil,
         topics: [String] = [],
-        sourceDomain: String? = nil
+        sourceDomain: String? = nil,
+        skipImmediateCacheMutation: Bool = false,
+        expectedCacheGeneration: UInt64? = nil
     ) {
         let trimmed = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if signal.removesItemFromFeedCache {
-            let normalizedTarget = LiveDiscoverService.normalizedCanonicalURLKey(trimmed)
-            _ = discoverService.pruneCachedFeedImmediately { card in
-                !normalizedTarget.isEmpty
-                    && LiveDiscoverService.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTarget
+        if !skipImmediateCacheMutation {
+            if signal.removesItemFromFeedCache {
+                let normalizedTarget = LiveDiscoverService.normalizedCanonicalURLKey(trimmed)
+                _ = discoverService.pruneCachedFeedImmediately { card in
+                    !normalizedTarget.isEmpty
+                        && LiveDiscoverService.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTarget
+                }
+            } else if signal.invalidatesFeedFreshness {
+                discoverService.markFeedCacheStaleImmediately()
             }
-        } else if signal.invalidatesFeedFreshness {
-            discoverService.markFeedCacheStaleImmediately()
         }
+
+        let capturedGeneration = expectedCacheGeneration ?? discoverService.currentCacheGeneration()
 
         LiveServicesManager.track(
             "discover_signal_sent",
@@ -1471,7 +1510,8 @@ public final class ReaderPodAppStore {
                 itemURL: trimmed,
                 section: section,
                 topics: topics,
-                sourceDomain: sourceDomain
+                sourceDomain: sourceDomain,
+                expectedCacheGeneration: capturedGeneration
             )
         }
     }
@@ -1557,7 +1597,11 @@ public final class ReaderPodAppStore {
 
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
-        guard !mapped.liveSections.isEmpty else { return }
+        guard !mapped.liveSections.isEmpty else {
+            discoverErrorMessage = nil
+            discoverErrorCategory = nil
+            return
+        }
         let filteredLiveSections = mapped.liveSections.compactMap { section -> LiveDiscoverSectionModel? in
             let remaining = section.items.filter { !isCardDismissed($0) }
             guard !remaining.isEmpty else { return nil }
@@ -1566,6 +1610,7 @@ public final class ReaderPodAppStore {
                 title: section.title,
                 subtitle: section.subtitle,
                 isPersonalized: section.isPersonalized,
+                hasMore: section.hasMore,
                 items: remaining
             )
         }
@@ -1624,7 +1669,16 @@ public final class ReaderPodAppStore {
         #endif
     }
 
-    private func preferredDiscoverTopics() -> [String] {
+    internal func preferredDiscoverTopics() -> [String] {
+        if let onboardingTopics = UserDefaults.standard.stringArray(forKey: Self.preferredDiscoverTopicsDefaultsKey) {
+            var seen: Set<String> = []
+            let normalizedOnboarding = onboardingTopics
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            if !normalizedOnboarding.isEmpty {
+                return Array(normalizedOnboarding.prefix(8))
+            }
+        }
         var counts: [String: Int] = [:]
         for item in items.prefix(30) {
             for tag in item.tags {
@@ -1640,6 +1694,12 @@ public final class ReaderPodAppStore {
             }
             .prefix(8)
             .map(\.key)
+    }
+
+    private static func clearLegacyDiscoverFeedbackDefaults(in defaults: UserDefaults) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(legacyDiscoverFeedbackKeyPrefix) {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     public func replayOnboarding() {

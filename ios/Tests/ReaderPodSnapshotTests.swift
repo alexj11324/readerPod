@@ -1859,8 +1859,11 @@ extension DiscoverPublicationTimeTests {
         let ratios = [0.5, 0.91, 1.0, 1.4, 1.74, 1.75, 2.5, 4.0]
         let cards = try (0..<32).map { index -> DiscoverCardItem in
             let record: [String: Any] = [
-                "id": "story-\(index)", "url": "https://journal.example/story-\(index)",
-                "title": "Editorial story \(index)", "cover_image_aspect_ratio": ratios[index % ratios.count]
+                "id": "story-\(index)",
+                "url": "https://journal.example/story-\(index)",
+                "title": "Editorial story \(index)",
+                "cover_image_url": "https://cdn.journal.example/covers/\(index).jpg",
+                "cover_image_aspect_ratio": ratios[index % ratios.count]
             ]
             let data = try JSONSerialization.data(withJSONObject: record)
             return try JSONDecoder().decode(LiveDiscoverCard.self, from: data).toDiscoverCardItem(index: index)
@@ -1895,6 +1898,9 @@ extension DiscoverPublicationTimeTests {
                             ids += group.map(\.id)
                             XCTAssertFalse(group.contains(where: \.isWideBannerArtwork))
                             XCTAssertTrue((0.85...1.28).contains(aspect))
+                        case .editorialText(let card):
+                            ids.append(card.id)
+                            XCTAssertFalse(card.hasValidCoverImageURL)
                         }
                     }
                     XCTAssertEqual(heroes, section == "top_picks" && count > 0 ? 1 : 0)
