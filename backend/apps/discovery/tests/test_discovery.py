@@ -552,6 +552,98 @@ def test_trending_dedup_time_decay_threshold_and_bot_burst_filter(discover_clien
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(("kind", "value", "key"), [
+    ("author", "Ben Thompson", "ben-thompson"),
+    ("source", "Stratechery.COM", "stratechery.com"),
+    ("topic", "Writing", "writing"),
+])
+def test_dismissals_still_filter_cards_during_snapshot_failures_and_recovery(
+    discover_client, users, monkeypatch, kind, value, key,
+):
+    """#814. Best-effort writes must not change the list a reader sees or the Edge receives."""
+    from django.db import DatabaseError
+    from django.utils import timezone
+
+    from apps.discovery.models import DiscoverRecommendationSnapshot
+    from apps.discovery.service import submit_feedback
+
+    target, other = _seed_two_ranked_for_you_candidates()
+    CatalogItem.objects.filter(pk=target.pk).update(topics=["ai", "writing"])
+    alice = users["alice"]
+    when = timezone.now()
+    feedback = dict(user=alice, target_type=kind, target_value=value, event_at=when)
+    submit_feedback(**feedback, action="not_interested")
+
+    def read(reader, hidden):
+        response = discover_client.get(
+            "/discover/feed?topics=ai", headers={"Authorization": f"Bearer tok-{reader}"}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body[f"dismissed_{kind}s"] == ([key] if hidden else [])
+        shown = {c["canonical_url"] for section in body["sections"] for c in section["cards"]}
+        assert shown == ({other.canonical_url} if hidden else {target.canonical_url, other.canonical_url})
+
+    def outage(*args, **kwargs):
+        raise DatabaseError("snapshot unavailable")
+
+    snapshots = DiscoverRecommendationSnapshot.objects.filter(user=alice, is_invalidated=False)
+    with monkeypatch.context() as patch:
+        patch.setattr(DiscoverRecommendationSnapshot.objects, "bulk_create", outage)
+        read("alice", hidden=True)
+        read("bob", hidden=False)
+        assert not snapshots.exists()
+    read("alice", hidden=True)
+    assert snapshots.exists()
+    submit_feedback(**feedback, action="undo_not_interested")
+    submit_feedback(**feedback, action="not_interested")  # A replay loses the tie to the undo.
+    read("alice", hidden=False)
+
+
+@pytest.mark.django_db
+def test_retired_license_and_vector_values_cannot_select_or_hide_current_cards(discover_client, users):
+    """#79. Old containers can still write the physical columns during the expand phase."""
+    import json
+
+    from django.db import connection
+
+    if connection.vendor != "postgresql":
+        pytest.skip("The legacy vector column exists only on PostgreSQL")
+    first, second = _seed_two_ranked_for_you_candidates()
+
+    def ranked_urls():
+        response = discover_client.get(
+            "/discover/sections/for_you?topics=ai", headers={"Authorization": "Bearer tok-alice"}
+        )
+        assert response.status_code == 200
+        return [card["canonical_url"] for card in response.json()["cards"]]
+
+    expected = [first.canonical_url, second.canonical_url]
+    assert ranked_urls() == expected
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "UPDATE discovery_user_preference SET interest_embedding = %s::jsonb WHERE user_id = %s",
+            [json.dumps([1] + [0] * 767), users["alice"].id],
+        )
+        assert cursor.rowcount == 1
+        for status, sign in [("restricted", -1), ("unverified", 1), ("verified_commercial", -1)]:
+            cursor.execute("UPDATE discovery_source SET license_status = %s WHERE id = %s",
+                           [status, first.source_id])
+            assert cursor.rowcount == 1
+            for item, direction in [(first, sign), (second, -sign)]:
+                vector = json.dumps([direction] + [0] * 767)
+                cursor.execute(
+                    "UPDATE discovery_catalog_item SET embedding_vec = %s::vector, "
+                    "embedding = %s::jsonb, embedding_model = 'legacy' WHERE id = %s",
+                    [vector, vector, item.id],
+                )
+                assert cursor.rowcount == 1
+            assert ranked_urls() == expected
+    CatalogItem.objects.filter(pk=first.id).update(rights_state=CatalogItem.RightsState.WITHDRAWN)
+    assert ranked_urls() == [second.canonical_url]
+
+
+@pytest.mark.django_db
 def test_section_detail_pagination_and_404(discover_client):
     _seed_two_ranked_for_you_candidates()
     path = "/discover/sections/for_you?limit=1&topics=ai"

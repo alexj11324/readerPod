@@ -63,14 +63,18 @@ def test_postgres_options_survive_query_order():
         assert parsed["OPTIONS"]["application_name"] == "tests"
 
 
-def test_request_correlation_round_trip_at_every_length():
+def test_request_correlation_round_trip_at_every_length(client):
     """#422. Only opaque IDs are echoed at the Worker/Django boundary."""
     from readerpod.middleware import extract_safe_request_id
 
     rng = Random(422)
     for length in range(1, 80):
         value = "r" + "".join(rng.choices("abcXYZ_012-", k=length - 1))
-        assert extract_safe_request_id(value) == (value if 8 <= length <= 64 else "")
+        expected = value if 8 <= length <= 64 else ""
+        assert extract_safe_request_id(value) == expected
+        response = client.get("/v1/health", HTTP_X_REQUEST_ID=value)
+        assert response.status_code == 200 and response.json()["status"] == "ok"
+        assert response.get("X-Request-Id", "") == expected
         for invalid in ["eyJ" + value, value + "@example.com", value + "/path", value + "?id"]:
             assert not extract_safe_request_id(invalid)
 

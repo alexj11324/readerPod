@@ -2293,6 +2293,43 @@ def test_legacy_publisher_book_rows_filter_by_normalized_book_kind(author_api_cl
 
 
 
+@pytest.mark.parametrize("limit", [1, 2, 4, 20])
+def test_legacy_work_kind_filters_partition_the_same_bibliography_on_every_page(author_api_client, limit):
+    """#140. Before classification, all three kinds were saved as articles."""
+    author = AuthorProfile.objects.create(display_name="Ada Writer", normalized_name="ada writer")
+    now = timezone.now()
+    works = []
+    for number in range(3):
+        for kind, path in [
+            ("book", f"books/1234{number}/field-notes"),
+            ("article", f"book/1234{number}/chapter/{number}"),
+            ("podcast", f"recordings/{number}"),
+        ]:
+            url = f"https://press.example/{path}"
+            AuthorArticle.objects.create(
+                author=author, title=f"Field notes {number}", canonical_url=url,
+                source_domain="press.example", url_hash=hash_identity_url(url),
+                published_at=now - timedelta(days=len(works)), content_kind="article",
+                audio_url=f"https://media.example/{number}.mp3" if kind == "podcast" else "",
+            )
+            works.append((url, kind))
+
+    for kind in ("all", "article", "book", "podcast"):
+        expected = [work for work in works if kind == "all" or work[1] == kind]
+        cursor = "0"
+        for start in range(0, len(expected), limit):
+            page = author_api_client.get(
+                f"/authors/{author.id}/articles?kind={kind}&cursor={cursor}&limit={limit}"
+            ).json()
+            assert [(row["url"], row["content_kind"]) for row in page["articles"]] == expected[start:start + limit]
+            assert page["article_count"] == len(works)
+            assert set(page["content_kinds"]) == {"article", "book", "podcast"}
+            cursor = page["next_cursor"]
+            more = start + limit < len(expected)
+            assert page["has_more"] is more
+            assert (cursor is not None) is more
+
+
 def test_author_pagination_first_page_20_content_kinds_and_dedup_ledger(author_api_client):
     deterministic_id = uuid.uuid4()
     base_time = timezone.now()

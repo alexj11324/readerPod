@@ -154,6 +154,67 @@ def test_official_voice_preview_caches_in_store_with_zero_repeat_tts_calls(
     assert len(calls) == 1
 
 
+def test_every_listed_voice_plays_its_own_preview_and_synthesis_by_either_id(client, monkeypatch, settings):
+    """#362. Follow the catalog's URLs and echo the chosen voice from each offline provider."""
+    settings.CLOUDFLARE_R2_ENDPOINT = ""
+    owner = UserProfile(clerk_user_id="catalog-owner")
+    monkeypatch.setattr(ClerkBearerAuth, "authenticate", lambda self, request, token: owner)
+    client.defaults["HTTP_AUTHORIZATION"] = "Bearer catalog-owner"
+    root = "/v1/reader-audio/audio"
+    calls = []
+
+    def audio(provider, selected):
+        calls.append((provider, selected))
+        return [b"ID3", provider.encode(), selected.encode()]
+
+    monkeypatch.setattr(UnifiedTTSService, "stream_fish_audio",
+                        lambda self, text, reference_id, language: audio("fish_audio", reference_id))
+    monkeypatch.setattr(UnifiedTTSService, "stream_mimo_tts",
+                        lambda self, text, voice_id: audio("xiaomi_mimo", voice_id))
+    monkeypatch.setattr(UnifiedTTSService, "stream_edge_tts",
+                        lambda self, text, voice_id: audio("edge_tts", voice_id))
+    voices = client.get(f"{root}/voices").json()["voices"]
+    assert {v["provider"] for v in voices} == {"fish_audio", "xiaomi_mimo", "edge_tts"}
+    assert len(voices) == len({v["id"] for v in voices}) == len(OFFICIAL_TTS_VOICES)
+    for voice in voices:
+        calls.clear()
+        provider, selected = voice["provider"], voice["provider_voice_id"]
+        expected = b"ID3" + provider.encode() + selected.encode()
+        for name, path in [(voice["id"], voice["preview_url"]), (selected, f"{root}/voices/{selected}/preview")]:
+            preview = client.get(path)
+            assert preview.status_code == 200 and preview.content == expected
+            assert preview["X-ReaderPod-Voice-Id"] == voice["id"]
+            speech = client.post(
+                f"{root}/synthesize", {"provider": provider, "voice_id": name, "text": "Read this."},
+                content_type="application/json",
+            )
+            assert speech.status_code == 200 and b"".join(speech.streaming_content) == expected
+        assert calls == [(provider, selected)] * 3  # One preview, two independent speech requests.
+
+
+@pytest.mark.parametrize("prefix", [0, 1, 4])
+def test_incomplete_voice_preview_is_never_reused_under_an_alias(monkeypatch, settings, prefix):
+    settings.CLOUDFLARE_R2_ENDPOINT = ""
+    request = RequestFactory().get("/v1/reader-audio/audio/voices/edge_zh_xiaoxiao/preview")
+    attempts = []
+
+    def stream(self, text, voice_id):
+        attempts.append((text, voice_id))
+        if len(attempts) == 1:
+            for _ in range(prefix):
+                yield b"partial"
+            raise TimeoutError
+        yield b"complete"
+
+    monkeypatch.setattr(UnifiedTTSService, "stream_edge_tts", stream)
+    failure = get_official_voice_preview(request, voice_id="edge_zh_xiaoxiao", lang="zh-TW")
+    assert failure.status_code == 502 and failure["Cache-Control"] == "no-store"
+    for name in ("zh-CN-XiaoxiaoNeural", "edge_zh_xiaoxiao"):
+        preview = get_official_voice_preview(request, voice_id=name, language="zh-Hans")
+        assert preview.status_code == 200 and preview.content == b"complete"
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+
+
 def test_preview_and_synthesis_fail_closed_on_cantonese_retired_and_unapproved_voices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
