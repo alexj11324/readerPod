@@ -1,5 +1,6 @@
 # Exercise the actual CI guard against copies of the current merge policy.
 require "fileutils"
+require "json"
 require "open3"
 require "tmpdir"
 require "yaml"
@@ -72,3 +73,55 @@ Dir.mktmpdir do |dir|
 end
 abort failures.join("\n") unless failures.empty?
 puts "Verified #{checks} merge policy variations against the live CI guard."
+
+# Replay the closed PR cancellation step (#108) with only jq on PATH and no inherited credentials.
+workflow = YAML.safe_load_file(File.join(root, ".github/workflows/cancel-closed-pr-runs.yml"))
+step = workflow.dig("jobs", "cancel-orphaned-runs", "steps", 0).fetch("run")
+fake_gh = <<~'BASH'
+  gh() {
+    if [[ "$*" == "api -X GET repos/$REPO/actions/runs "* &&
+          " $* " == *" branch=$HEAD_REF "* && " $* " == *" event=pull_request "* ]]; then
+      printf '%s\n' "$RUNS"
+    else
+      printf '%s\n' "$*" >> calls
+    fi
+  }
+BASH
+
+Dir.mktmpdir do |dir|
+  File.symlink(`command -v jq`.strip, File.join(dir, "jq"))
+  calls = File.join(dir, "calls")
+  { "fix/mergify/merge-queue/108" => false, "mergify/merge-queue/main/108" => true }.each do |branch, queue|
+    runs = []
+    expected = []
+    %w[queued in_progress waiting requested pending completed].each do |status|
+      # A queue branch owns even runs with stale metadata. Ordinary branches need a SHA or PR match.
+      [
+        ["old", nil, queue], ["old", [], queue], ["old", [1080], queue],
+        ["head", nil, true], ["head", [1080], true], ["head", [108], true],
+        ["old", [108], true], ["old", [1080, 108], true]
+      ].each do |sha, numbers, related|
+        id = runs.size + 1
+        runs << { id: id, status: status, name: "Job #{id}", head_branch: branch,
+                  head_sha: sha, pull_requests: numbers&.map { |n| { number: n } } }
+        expected << "api -X POST repos/test/repo/actions/runs/#{id}/cancel" if related && status != "completed"
+      end
+    end
+    runs << runs.first.merge(id: 999, head_sha: "head", status: "in_progress")
+
+    [[runs, expected], [[], []]].each do |listed, wanted|
+      File.write(calls, "")
+      env = { "PATH" => dir, "HOME" => dir, "REPO" => "test/repo", "HEAD_REF" => branch,
+              "HEAD_SHA" => "head", "PR_NUMBER" => "108", "CURRENT_RUN_ID" => "999",
+              "RUNS" => JSON.generate(workflow_runs: listed) }
+      output, status = Open3.capture2e(env, "/bin/bash", "-c", fake_gh + step, chdir: dir, unsetenv_others: true)
+      actual = File.readlines(calls, chomp: true)
+      abort "#{branch}: #{output}" unless status.success?
+      next if actual.sort == wanted.sort
+
+      abort "Wrong cancellations for #{branch} (#{listed.size} runs): missing #{wanted - actual}, " \
+            "unexpected #{actual - wanted}, duplicates #{actual.tally.select { |_, n| n > 1 }}"
+    end
+  end
+end
+puts "Verified closed PR cancellation on ordinary and merge queue branches."
