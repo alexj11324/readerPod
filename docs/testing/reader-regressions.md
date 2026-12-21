@@ -25,16 +25,28 @@ python3 scripts/reader-test-impact.py --service-tests
 
 This scan covers literal paths in Worker test files. The full Worker suite still covers indirect references. Keep behavior checks in the app. For example, opening an original or bilingual article must show the option to expand a summary and leave the card closed, regardless of how Swift declares the initial state.
 
-For local execution, use an installed iPhone or iPad simulator with the ReaderPod project configured according to the [worktree guide](../architecture/xcode-worktree-cache.md).
+## Run the affected tests on a Mac
+
+Use the same [worktree and build cache](../architecture/xcode-worktree-cache.md) while iterating. Open an iPhone or iPad simulator, then run
+
+```sh
+python3 scripts/reader-test-impact.py --local
+```
+
+Package-only changes need no simulator. For app or UI checks, `--local` requires exactly one available, booted iOS simulator. If several are running, choose one by its ID from `xcrun simctl list devices booted`.
 
 ```sh
 python3 scripts/reader-test-impact.py --base origin/main \
-  --destination 'platform=iOS Simulator,name=iPhone 17'
+  --destination "platform=iOS Simulator,id=$SIM_UDID"
 ```
 
-The comparison includes uncommitted Swift files by default. Use `--head <revision>` to review committed history. A destination runs the selected package tests with Thread Sanitizer and app tests through the repository Xcode wrapper. Without a destination this command only reports affected tests and checks the edits. Report actual platform results separately.
+Both commands compare the working tree, including uncommitted Swift files, to the common ancestor with `origin/main`. Set `--base` to compare with another revision. Omit both execution options for a preview. Only a preview accepts `--head <revision>`.
 
-The selector finds methods that changed and older cases that refer to the edited Swift declarations. It also includes tests that read a changed file via `loadAppSource(relativePath:)` or `appendingPathComponent`. A path may be a literal, a local constant or a static constant. For example, the paragraph sizing change in [#780](https://github.com/alexj11324/readerPod/pull/780) affects both the scroll performance and audio follow checks through the same file.
+The local run uses the locked package versions and checks the Swift test reports under Thread Sanitizer. App and functional UI tests share one Debug build and one simulator through the repository wrapper. Open the printed `.xcresult` in `DerivedData/TestResults/` for details. A local run fails if nothing matches or a requested test is missing or skipped. An interrupted build also fails. If the wrapper cannot establish which simulator or build directory another process uses, wait until the competing build finishes.
+
+Xcode can silently omit Swift Testing methods when a filter lacks `()` or a label such as `(signal:)`. The selector includes those signatures for app tests. The verifier requires a passing result for each selected method and checks the reported argument rows. When changing the input set, compare the expected cases with those rows. The separate performance plan and full CI suites still apply.
+
+The selector finds edited methods, changes to Swift Testing arguments and older cases that reference edited declarations. For UI tests, it also looks for accessibility identifiers from both versions of edited files, including fixed prefixes and references in directly called helpers. It includes tests that read a changed file via `loadAppSource(relativePath:)` or `appendingPathComponent`. A path may be a literal, a local constant or a static constant. For example, the paragraph sizing change in [#780](https://github.com/alexj11324/readerPod/pull/780) affects both the scroll performance and audio follow checks through the same file.
 
 Common single-word names need a type reference to reduce false matches. A source scan can miss indirect calls, dynamically assembled paths, generated cases, unusual declarations or wrappers. Check those separately and keep the complete suite. For example, a change to a typography helper used through an appearance setting can affect views that never name the helper.
 

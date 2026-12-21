@@ -1,8 +1,10 @@
 """Exercise the same Git comparisons that run before the macOS jobs."""
 
+import json
 import os
 import runpy
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -479,6 +481,194 @@ func paragraph() {
         self.assertEqual(removed, set(app + package))
         self.assertEqual(added, removed)
         self.assertFalse(errors)
+
+    def test_ui_selection_tracks_edited_actions_and_accessibility_identifiers(self):
+        path = "ios/UITests/ReaderActionsTests.swift"
+        actions = '''final class ReaderActionsTests: XCTestCase {
+    func testFolio() throws { XCTAssertTrue(app.buttons["reader.folio"].exists) }
+    func testTranslate() { XCTAssertTrue(app.buttons["reader.translate"].exists) }
+}
+'''
+        self.write(path, actions)
+        self.write("ios/UITests/ReaderPodPerformanceUITests.swift", actions.replace(
+            "ReaderActionsTests", "ReaderPodPerformanceUITests"))
+        self.write("ios/Apps/ReaderPodApp/Header.swift", 'let action = button.accessibilityIdentifier("reader.folio")\n')
+        self.commit()
+
+        def select():
+            seen = set()
+            *_, errors = inspect("HEAD", root=self.root, on_ui_test=seen.add)
+            self.assertFalse(errors)
+            return seen
+
+        self.write(path, actions.replace("func testTranslate()", "func testTranslate() throws"))
+        self.assertEqual(select(), {"ReaderActionsTests/testTranslate"})
+        # Removing a control must still select a check that refers to its old identifier.
+        self.write("ios/Apps/ReaderPodApp/Header.swift", 'let action = button.accessibilityIdentifier("reader.ask")\n')
+        self.assertEqual(select(), {"ReaderActionsTests/testFolio", "ReaderActionsTests/testTranslate"})
+
+    def test_changes_to_swift_testing_arguments_select_app_and_package_methods(self):
+        source = '''struct SignalTests {
+    @Test(
+        "Cache stays readable",
+        arguments: [Signal.open, .save]
+    )
+    @MainActor
+    func preservesOfflineCopy(signal: Signal) { #expect(cache.contains(article)) }
+    @Test func unrelated() { #expect(cache.isReady) }
+}
+'''
+        self.write(TESTS, source)
+        self.write(CORE, source.replace("SignalTests", "CacheTests"))
+        self.commit()
+        for values in (".save, .recommend", ".dismiss", ".save, .dismiss, .open"):
+            edited = source.replace(".save", values)
+            self.write(TESTS, edited)
+            self.write(CORE, edited.replace("SignalTests", "CacheTests"))
+            app, core, removed, added, _, errors = inspect("HEAD", root=self.root)
+            self.assertEqual(app, ["SignalTests/preservesOfflineCopy(signal:)"])
+            self.assertEqual(core, ["CacheTests/preservesOfflineCopy"])
+            self.assertFalse(removed or added or errors)
+
+    def test_ui_controls_referenced_by_a_shared_assertion_or_a_dynamic_pin(self):
+        path = "ios/UITests/ReaderActionsTests.swift"
+        self.write(path, '''final class ReaderActionsTests: XCTestCase {
+    func testSummary() throws { try app.assertCollapsed() }
+    func testAnnotation() { XCTAssertTrue(app.buttons["note_pin_42"].exists) }
+    func testOther() { XCTAssertTrue(app.buttons["note"].exists) }
+}
+''')
+        helper = '''extension XCUIApplication {
+    func assertCollapsed() throws { XCTAssertFalse(buttons["reader.collapse"].exists) }
+}
+'''
+        self.write("ios/UITests/Support.swift", helper)
+        controls = r'''let pin = button.accessibilityIdentifier("note_pin_\(block.id)")
+let summary = button.accessibilityIdentifier("reader.collapse")
+'''
+        self.write(VIEW, controls)
+        self.commit()
+        self.write(VIEW, "")
+        seen = set()
+        inspect("HEAD", root=self.root, on_ui_test=seen.add)
+        self.assertEqual(seen, {"ReaderActionsTests/testSummary", "ReaderActionsTests/testAnnotation"})
+        self.write(VIEW, controls)
+        self.write("ios/UITests/Support.swift", helper.replace("exists", "isHittable"))
+        seen.clear()
+        inspect("HEAD", root=self.root, on_ui_test=seen.add)
+        self.assertEqual(seen, {"ReaderActionsTests/testSummary"})
+        self.write("ios/UITests/Support.swift", helper)
+        self.write(VIEW, 'let summary = button.accessibilityIdentifier(open ? "reader.hide" : "reader.collapse")')
+        self.commit()
+        self.write(VIEW, 'let summary = button.accessibilityIdentifier(open ? "reader.hide" : "reader.show")')
+        seen.clear()
+        inspect("HEAD", root=self.root, on_ui_test=seen.add)
+        self.assertEqual(seen, {"ReaderActionsTests/testSummary"})
+
+    def test_local_uses_one_booted_simulator_one_build_and_each_recorded_outcome(self):
+        # Exercise argument passing and the real result verifier in a disposable worktree.
+        for script in ("reader-test-impact.py", "verify-focused-tests.py"):
+            self.write("scripts/" + script, (Path(__file__).resolve().parents[1] / script).read_text())
+        self.write(TESTS, APP_TESTS % BEHAVIOR)
+        self.commit()
+        self.write("ios/UITests/ReaderActionsTests.swift", '''final class ReaderActionsTests: XCTestCase {
+    func testFolio() throws { XCTAssertTrue(app.buttons["Ask"].exists) }
+}
+''')
+        self.write("scripts/readerpod-xcodebuild.sh", '#!/bin/sh\nprintf "%s\\n" "$@" >> calls\nexit "$BUILD_STATUS"\n')
+        self.write("bin/xcrun", '''#!/bin/sh
+case "$*" in
+  "simctl list devices booted -j") cat devices.json ;;
+  "xcresulttool get test-results tests --path $PWD/DerivedData/TestResults/"*.xcresult) cat results.json ;;
+  *) exit 78 ;;
+esac
+''')
+        for file in ("scripts/readerpod-xcodebuild.sh", "bin/xcrun"):
+            (self.root / file).chmod(0o755)
+        device = {"udid": "phone", "isAvailable": True, "state": "Booted"}
+
+        def run(devices, results, *args, status=0):
+            (self.root / "calls").unlink(missing_ok=True)
+            self.write("devices.json", json.dumps({"devices": {
+                "com.apple.CoreSimulator.SimRuntime.iOS-26-1": devices,
+                "com.apple.CoreSimulator.SimRuntime.watchOS-26-1": [device],
+            }}))
+            self.write("results.json", json.dumps({"testNodes": results}))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            env.update(PATH=str(self.root / "bin") + os.pathsep + env["PATH"], BUILD_STATUS=str(status))
+            return subprocess.run(
+                [sys.executable, "scripts/reader-test-impact.py", "--base", "HEAD", *(args or ["--local"])],
+                cwd=self.root, text=True, capture_output=True, env=env
+            )
+
+        def case(name, target):
+            return {"nodeType": "Test Case", "nodeIdentifier": name + "()", "result": "Passed",
+                    "nodeIdentifierURL": "test://com.apple.xcode/ReaderPod/" + target + "/" + name}
+
+        ui = case("ReaderActionsTests/testFolio", "ReaderPodUITests")
+        app = case(TARGET, "ReaderPodAppTests")
+        calls = self.root / "calls"
+        for inventory in ([], [dict(device, state="Shutdown")], [device, dict(device, udid="tablet")]):
+            self.assertNotEqual(run(inventory, [ui]).returncode, 0)
+            self.assertFalse(calls.exists())
+        # A UI-only change is not an empty success.
+        proc = run([device], [ui])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("-only-testing:ReaderPodUITests/ReaderActionsTests/testFolio", calls.read_text())
+        self.assertNotIn("ReaderPodAppTests", calls.read_text())
+        self.write(TESTS, APP_TESTS % BEHAVIOR.replace("intrinsic", "naturalHeight"))
+        proc = run([], [ui, app], "--destination", "platform=iOS Simulator,id=tablet")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = calls.read_text().splitlines()
+        self.assertEqual(argv.count("test"), 1)
+        self.assertIn("platform=iOS Simulator,id=tablet", argv)
+        self.assertIn("-only-testing:ReaderPodAppTests/" + TARGET, argv)
+        self.assertIn("-only-testing:ReaderPodUITests/ReaderActionsTests/testFolio", argv)
+        for invalid in ([], [app], [ui], [app, ui, ui], [app, dict(ui, result="Skipped")],
+                        [app, case("ReaderActionsTests/testFolio", "ReaderPodAppTests")]):
+            self.assertNotEqual(run([device], invalid).returncode, 0, invalid)
+        self.assertNotEqual(run([device], [app, ui], status=65).returncode, 0)
+        self.assertNotEqual(run([device], [app, ui], "--local", "--head", "HEAD").returncode, 0)
+        self.assertFalse(calls.exists())
+        self.write("ios/Tests/SignalTests.swift", '''struct SignalTests {
+    @Test func coldStart() { #expect(cache.isReady) }
+    @Test(arguments: [.save, .open])
+    func refresh(signal: Signal) { #expect(cache.contains(article)) }
+}
+''')
+        cold = case("SignalTests/coldStart", "ReaderPodAppTests")
+        cold["nodeIdentifierURL"] += "()"
+        refresh = case("SignalTests/refresh", "ReaderPodAppTests")
+        refresh["nodeIdentifier"] = "SignalTests/refresh(signal:)"
+        refresh["nodeIdentifierURL"] += "(signal:)"
+        argument = {"nodeType": "Arguments", "result": "Passed"}
+        for args in ([], [argument, dict(argument, result="Skipped")]):
+            proc = run([device], [app, ui, cold, dict(refresh, children=args)])
+            self.assertNotEqual(proc.returncode, 0)
+        proc = run([device], [app, ui, cold, dict(refresh, children=[argument, argument])])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("-only-testing:ReaderPodAppTests/SignalTests/coldStart()", calls.read_text())
+        self.assertIn("-only-testing:ReaderPodAppTests/SignalTests/refresh(signal:)", calls.read_text())
+        self.commit()
+        self.assertNotEqual(run([device], [app, ui]).returncode, 0)
+        self.assertFalse(calls.exists())
+
+    def test_local_swift_results_must_include_every_requested_function(self):
+        report = self.root / "results-swift-testing.xml"
+        report.write_text('''<testsuites><testsuite>
+            <testcase classname="ReaderPodCoreTests.FindTests" name="wraps(_:)" />
+            <testcase classname="ReaderPodCoreTests" name="oneWord()" />
+            <testcase classname="ReaderPodCoreTests.FindTests" name="old()"><skipped /></testcase>
+            <testcase classname="OtherTests.FindTests" name="new()" />
+        </testsuite></testsuites>''')
+        verify = policy["verify_package_results"]
+        verify(self.root, ["FindTests/wraps", "oneWord"])
+        for missing in ("FindTests/old", "OtherTests/wraps", "wraps", "one", "FindTests/new"):
+            with self.assertRaises(ValueError):
+                verify(self.root, ["FindTests/wraps", missing])
+        report.unlink()
+        with self.assertRaises(ValueError):
+            verify(self.root, ["FindTests/wraps"])
 
     def test_screenshots_require_distinct_before_and_after_evidence(self):
         self.write("ios/Tests/__Snapshots__/Reader.png", "fixture")

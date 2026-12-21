@@ -28,9 +28,11 @@ Tests MUST lock **user-facing behavioral contracts**, not accidental internal fo
 
 ---
 
-## 2. Local Affected Tests Runner (`scripts/ios-affected-tests.sh`)
+## 2. Local affected tests
 
-Before pushing iOS changes, run the Bazel/Buck-style affected test selector to discover and execute every `ReaderPodCore` and `ReaderPodAppTests` test referencing symbols or files touched in your git diff. This prevents cross-file surprises (such as editing a property in `ReaderModels.swift` and discovering 20 minutes later in cloud CI that `ReaderPodSnapshotTests.swift` referenced it).
+While editing, run `python3 scripts/reader-test-impact.py --local` with one iOS simulator open. It selects individual package, app and functional UI checks and verifies the recorded results. See [local reader checks](../testing/reader-regressions.md) for choosing a simulator and reviewing indirect dependencies.
+
+Use `scripts/ios-affected-tests.sh` for a wider package and app suite search, including file overrides and JSON output.
 
 ### Common Commands
 
@@ -134,8 +136,8 @@ bash scripts/ios-architecture-guard.sh
 # 2. Core package tests with Thread Sanitizer
 swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread
 
-# 3. Run every unit/snapshot test affected by your diff
-bash scripts/ios-affected-tests.sh --run
+# 3. Check affected package, app and functional UI methods on the booted simulator
+python3 scripts/reader-test-impact.py --local
 
 # 4. If UI/snapshot tests changed, record & visually review golden diffs
 bash scripts/ios-update-snapshots.sh --filter ReaderPodSnapshotTests/<TestMethod>

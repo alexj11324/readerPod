@@ -3,10 +3,14 @@
 
 import argparse
 import collections
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
+import uuid
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,8 +18,7 @@ APP = "ios/Tests/"
 CORE = "ios/Packages/ReaderPodCore/Tests/"
 UI = "ios/UITests/"
 BASELINES = APP + "__Snapshots__/"
-# Swift package suites use @Test and app tests use XCTest. Keep selector syntax
-# deliberately narrow. Unrecognized declarations still run in the full suite.
+# Both Swift Testing and XCTest appear in the app target.
 SUITE = re.compile(r"^(?:[\w@()]+[ \t]+)*(?:class|struct|extension)\s+(\w+Tests)\b", re.MULTILINE | re.ASCII)
 METHOD = re.compile(r"^(    |)(?:@\w+[^\n]*?\s+)?func\s+([A-Za-z_]\w*)\s*\(", re.ASCII)
 DECL = re.compile(
@@ -190,26 +193,28 @@ def test_bodies(source):
     masked = IGNORED.sub(lambda match: re.sub(r"[^\n]", " ", match[0]), source)
     current = None
     offset = 0
-    marked = False
+    attribute = None
     for line in masked.splitlines(keepends=True):
         if match := SUITE.match(line):
             current = match[1]
         elif line.startswith("}"):
             current = None
         if re.match(r"^ {0,4}(?:@\w+\s+)*@Test\b", line):
-            marked = True
+            attribute = offset
         if method := METHOD.match(line):
             indent, name = method.groups()
             suite = current if indent else None
-            if marked or (suite and name.startswith("test")):
+            if attribute is not None or (suite and name.startswith("test")):
                 selector = f"{suite}/{name}" if suite else name
                 level = 0
                 for brace in BRACES.finditer(masked, offset + method.end()):
                     level += 1 if brace[0] == "{" else -1
                     if level == 0:
-                        yield selector, source[offset : brace.end()]
+                        # A new @Test argument exercises new behavior even with an unchanged body.
+                        start = offset if attribute is None else attribute
+                        yield selector, source[start : brace.end()]
                         break
-            marked = False
+            attribute = None
         offset += len(line)
 
 
@@ -266,7 +271,7 @@ def skip_count(code):
     return len(re.findall(pattern, IGNORED.sub("", code)))
 
 
-def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wait=None):
+def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wait=None, on_ui_test=None):
     previous, current = file_list(base, root), file_list(head, root)
     changed = (
         set(
@@ -285,11 +290,21 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
         | (current - previous)
     ) - {""}
     symbols = set()
+    ui_ids = set()
     owners = collections.defaultdict(set)
     for path in sorted(changed):
         if path.endswith(".swift") and not path.startswith((APP, CORE, UI)):
             old = source_at(path, base, root) if path in previous else ""
             new = source_at(path, head, root) if path in current else ""
+            if on_ui_test:
+                # UI tests usually reference accessibility identifiers, not Swift declarations.
+                # Include the old spelling too so deleting or renaming a button selects its test.
+                for value in re.findall(r"\.accessibilityIdentifier\s*(?:\(|=)\s*(.+)", old + "\n" + new):
+                    # Both branches of a conditional can name controls. Keep the prefix of an interpolated ID.
+                    for literal in re.findall(r'"[^"\n]+"', value):
+                        key = literal.partition(r"\(")[0]
+                        if key != '"':
+                            ui_ids.add(key)
             names = changed_symbols(old, new)
             symbols.update(names)
             types = set(
@@ -302,6 +317,21 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
             for name in names:
                 owners[name].update(types)
 
+    # Shared UI assertions can live in a different file from their callers.
+    ui_helpers = set()
+    if on_ui_test:
+        for path in current | previous:
+            if not (path.startswith(UI) and path.endswith(".swift") and (ui_ids or path in changed)):
+                continue
+            source = source_at(path, head, root) if path in current else ""
+            if path in changed:
+                before = source_at(path, base, root) if path in previous else ""
+                ui_helpers.update(name for name in changed_symbols(before, source) if not name.startswith("test"))
+            if ui_ids:
+                for name, bodies in declarations(source).items():
+                    if any(key in body for body in bodies for key in ui_ids):
+                        ui_helpers.add(name)
+
     inputs = {p.removeprefix("ios/") for p in changed if not p.startswith((APP, CORE, UI))}
     swift_inputs = {
         p.removeprefix("ios/") for p in current if p.endswith(".swift") and not p.startswith((APP, CORE, UI))
@@ -311,7 +341,8 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
     for path in sorted(previous | current):
         if not (path.startswith((APP, CORE, UI)) and path.endswith(".swift")):
             continue
-        if not inputs and path not in changed:
+        helpers = ui_helpers if path.startswith(UI) else set()
+        if not inputs and not helpers and path not in changed:
             continue
         before = source_at(path, base, root) if path in previous and path in changed else ""
         previous_methods = dict(test_bodies(before))
@@ -323,17 +354,18 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
         if path in changed and skip_count(source) > skip_count(before):
             errors.append(f"{path} introduces a skipped check. Keep the regression executable.")
         readers = tests_reading_files(source, inputs)
-        if not (symbols or readers or path in changed):
+        if not (symbols or readers or helpers or path in changed):
             continue
         structural = (
             tests_reading_files(source, swift_inputs) if on_source_check and path in changed else set()
         )
         for case, method in test_bodies(source):
-            references = set(re.findall(r"\b\w+\b", IGNORED.sub("", method)))
+            code = IGNORED.sub(" ", method)
+            references = set(re.findall(r"\b\w+\b", code))
             # Single words like .zero and .body are shared by many unrelated
             # framework types. Require type context for such references.
             hits = {s for s in symbols & references if not s.islower() or references & owners[s]}
-            matches = len(hits) + int(case in readers)
+            matches = len(hits) + int(case in readers) + int(not helpers.isdisjoint(references))
             edited = path in changed and previous_methods.get(case) != method
             if edited and case in structural:
                 on_source_check(case)
@@ -353,9 +385,21 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
                 continue
             # Existing dependencies get the first simulator slots. A large
             # batch of new cases must not push an old regression out of view.
-            if path.startswith(APP) and re.search(r"func test\w+\(\)", method) and "XCTSkip" not in method:
+            if path.startswith(APP) and "XCTSkip" not in code:
                 new = edited and case not in previous_methods
-                focused[case] = (new, -matches, case)
+                selector = case
+                if re.search(r"@Test\b", code):
+                    # Xcode silently ignores Swift Testing filters without the argument labels, even ().
+                    params = re.search(r"\bfunc\s+\w+\s*\(([^)]*)", code)[1]
+                    labels = re.findall(r"(?:^|,)\s*(\w+)(?:\s+\w+)?\s*:", params)
+                    selector += "(" + "".join(label + ":" for label in labels) + ")"
+                elif not re.search(r"func test\w+\(\)", code):
+                    continue
+                focused[selector] = (new, -matches, case)
+            if path.startswith(UI) and on_ui_test and re.search(r"func test\w+\(\)", method):
+                # RuntimeAPI.xctestplan excludes the separate performance suite.
+                if not case.startswith("ReaderPodPerformanceUITests/"):
+                    on_ui_test(case)
             if path.startswith(CORE):
                 package.add(case)
     removed = {case for case, old in old_checks.items() if case not in new_checks or old - new_checks[case]}
@@ -420,6 +464,83 @@ def ios_service_tests(root=ROOT):
     )
 
 
+def booted_destination():
+    inventory = json.loads(subprocess.check_output(["xcrun", "simctl", "list", "devices", "booted", "-j"]))
+    candidates = [
+        device["udid"]
+        for runtime, devices in inventory["devices"].items()
+        if runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
+        for device in devices
+        if device.get("isAvailable") and device.get("state") == "Booted" and device.get("udid")
+    ]
+    if len(candidates) != 1:
+        raise ValueError("Open one iOS simulator or select the intended one with --destination.")
+    return "platform=iOS Simulator,id=" + candidates[0]
+
+
+def verify_package_results(directory, expected):
+    # SwiftPM can return success when a filter matches nothing. Swift Testing
+    # and XCTest may write separate reports next to the requested path.
+    passed = set()
+    for report in directory.glob("*.xml"):
+        for case in ET.parse(report).iter("testcase"):
+            if any(case.find(tag) is not None for tag in ("failure", "error", "skipped")):
+                continue
+            module, _, suite = case.get("classname", "").partition(".")
+            if module != "ReaderPodCoreTests":
+                continue
+            name = case.get("name", "").partition("(")[0]
+            passed.add(f"{suite}/{name}" if suite else name)
+    missing = sorted(set(expected) - passed)
+    if missing:
+        raise ValueError("Missing passing Swift package results for " + ", ".join(missing))
+
+
+def run_local(app, core, ui, destination):
+    if not (app or core or ui):
+        raise ValueError("No direct test matched. No tests ran. Check indirect dependencies and use the full suite.")
+    if (app or ui) and not destination:
+        destination = booted_destination()
+    if core:
+        with tempfile.TemporaryDirectory() as directory:
+            report = Path(directory) / "tests.xml"
+            subprocess.run(
+                [
+                    "swift", "test", "--package-path", "ios/Packages/ReaderPodCore",
+                    "--sanitize=thread", "--force-resolved-versions",
+                    "--filter", "|".join(map(re.escape, core)), "--xunit-output", str(report),
+                ],
+                cwd=ROOT, check=True,
+            )
+            verify_package_results(report.parent, core)
+            print("Verified Swift package tests:", *core, sep="\n  ", flush=True)
+    if not (app or ui):
+        return
+
+    # One build and one destination for both targets. The wrapper reserves the
+    # simulator and keeps DerivedData in this worktree, including failed results.
+    result = ROOT / "DerivedData" / "TestResults" / f"ReaderImpact-{uuid.uuid4().hex}.xcresult"
+    print(f"Local Xcode results: {result}", flush=True)
+    subprocess.run(
+        [
+            "scripts/readerpod-xcodebuild.sh", "-scheme", "ReaderPodApp", "-configuration", "Debug",
+            "-destination", destination, "-testPlan", "RuntimeAPI", "-resultBundlePath", str(result), "test",
+            *["-only-testing:ReaderPodAppTests/" + name for name in app],
+            *["-only-testing:ReaderPodUITests/" + name for name in ui],
+        ],
+        cwd=ROOT, check=True,
+    )
+    outcomes = subprocess.check_output(
+        ["xcrun", "xcresulttool", "get", "test-results", "tests", "--path", str(result)]
+    )
+    for tests, flags in ((app, []), (ui, ["--ui"])):
+        if tests:
+            subprocess.run(
+                [sys.executable, "scripts/verify-focused-tests.py", *flags, *tests],
+                cwd=ROOT, input=outcomes, check=True,
+            )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -429,14 +550,14 @@ def main():
     parser.add_argument(
         "--pr", action="store_true", help="Check reader impact and replacement evidence in PR_BODY."
     )
-    parser.add_argument(
-        "--destination", help="Run affected tests locally with this Xcode simulator destination."
-    )
-    parser.add_argument("--github-output", type=Path)
-    parser.add_argument(
+    runner = parser.add_mutually_exclusive_group()
+    runner.add_argument("--local", action="store_true", help="Use the only booted iOS simulator for app and UI tests.")
+    runner.add_argument("--destination", help="Run affected tests on a specific Xcode destination.")
+    runner.add_argument("--github-output", type=Path)
+    runner.add_argument(
         "--pr-base-for", metavar="HEAD_SHA", help="Print the base of this GitHub PR checkout."
     )
-    parser.add_argument(
+    runner.add_argument(
         "--service-tests", action="store_true", help="Run Worker tests referencing iOS files in this checkout."
     )
     args = parser.parse_args()
@@ -456,13 +577,15 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
         return 0
-    if args.destination and args.head:
-        parser.error("--destination runs the checked-out tree only")
+    local = args.local or args.destination is not None
+    if local and args.head:
+        parser.error("--local and --destination run the checked-out tree only")
     base = git("merge-base", args.base, args.head or "HEAD").strip()
     structural = set()
     ui_waits = set()
+    ui = set()
     app, core, removed, added, images, errors = inspect_changes(
-        base, args.head, on_source_check=structural.add, on_ui_wait=ui_waits.add
+        base, args.head, on_source_check=structural.add, on_ui_wait=ui_waits.add, on_ui_test=ui.add
     )
     prefix = "::warning::" if args.pr else "Review: "
     if ui_waits:
@@ -478,18 +601,21 @@ def main():
     for category, selectors in [
         ("App", app),
         ("Package", core),
+        ("UI", sorted(ui)),
         ("Changed expectations", sorted(removed)),
         ("New expectations", sorted(added)),
         ("Snapshots", images),
     ]:
         if selectors:
-            print(category, *selectors, sep="\n  ")
+            print(category, *selectors, sep="\n  ", flush=True)
     if args.pr and not os.getenv("GITHUB_HEAD_REF", "").startswith("mergify/merge-queue/"):
         errors.extend(review_evidence(os.getenv("PR_BODY", ""), removed, added, images))
     if errors:
         print("\n".join(errors), file=sys.stderr)
         return 1
     if args.github_output:
+        # The early hosted check runs XCTest only. The full app job runs both frameworks.
+        app = [case for case in app if re.fullmatch(r"\w+/test\w+", case)]
         if (
             not app
             and git(
@@ -508,40 +634,13 @@ def main():
         # Bound the extra simulator work. The required complete suite still runs.
         with args.github_output.open("a") as output:
             print("focused=" + " ".join(app[:8]), file=output)
-    if args.destination:
-        if core:
-            subprocess.run(
-                [
-                    "swift",
-                    "test",
-                    "--package-path",
-                    "ios/Packages/ReaderPodCore",
-                    "--sanitize=thread",
-                    "--filter",
-                    "|".join(core),
-                ],
-                cwd=ROOT,
-                check=True,
-            )
-        if app:
-            subprocess.run(
-                [
-                    "scripts/readerpod-xcodebuild.sh",
-                    "-scheme",
-                    "ReaderPodApp",
-                    "-configuration",
-                    "Debug",
-                    "-destination",
-                    args.destination,
-                    "-testPlan",
-                    "RuntimeAPI",
-                    "test",
-                    *["-only-testing:ReaderPodAppTests/" + name for name in app],
-                ],
-                cwd=ROOT,
-                check=True,
-            )
-    if not (app or core):
+    if local:
+        try:
+            run_local(app, core, sorted(ui), args.destination)
+        except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as error:
+            print(f"Local checks failed: {error}", file=sys.stderr)
+            return 1
+    if not (app or core or ui):
         print("No direct Swift test reference found. Full suites still apply.")
     return 0
 
