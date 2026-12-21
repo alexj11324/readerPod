@@ -14,7 +14,7 @@ Covers mock RevenueCat StoreKit 2 webhooks with zero real charges:
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from django.utils import timezone
@@ -514,7 +514,7 @@ def test_only_latest_production_pro_event_can_change_access_across_replays(sync_
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("paid_days", [-1, 2])
+@pytest.mark.parametrize("paid_days", [None, -1, 2])
 @pytest.mark.parametrize("grace_days", [None, -1, 1, 7])
 def test_grace_and_paid_periods_survive_delayed_delivery_without_affecting_saved_work(
     sync_client, sync_users, paid_days, grace_days
@@ -523,7 +523,7 @@ def test_grace_and_paid_periods_survive_delayed_delivery_without_affecting_saved
     peer = sync_users["bob"]
     item, highlight, note = _seed_user_data(reader)
     initial_peer_state = peer.pro_entitlement_active
-    now = timezone.now()
+    now = timezone.now().replace(microsecond=125_000)
 
     def deadline(days):
         return None if days is None else int((now + timedelta(days=days)).timestamp() * 1000)
@@ -554,17 +554,31 @@ def test_grace_and_paid_periods_survive_delayed_delivery_without_affecting_saved
     assert submit("INITIAL_PURCHASE", 1, 1) == "applied"
     assert submit("BILLING_ISSUE", 3, paid_days, grace_days) == "applied"
     in_grace = grace_days is not None and grace_days > 0
+    paid = paid_days is not None and paid_days > 0
     status = UserEntitlement.Status
     if in_grace:
         expected = status.GRACE_PERIOD
     else:
-        expected = status.ACTIVE if paid_days > 0 else status.BILLING_RETRY
-    check_access(in_grace or paid_days > 0, expected)
+        expected = status.ACTIVE if paid else status.BILLING_RETRY
 
+    def check_billing_issue():
+        check_access(in_grace or paid, expected)
+        response = sync_client.get("/entitlements/me", headers=_auth("tok-alice"))
+        assert response.status_code == 200
+        membership = response.json()
+        # #609. A paid term and a grace period can end independently or be absent.
+        for field, days in (("expires_at", paid_days), ("grace_period_expires_at", grace_days)):
+            value = membership[field]
+            actual = None if value is None else datetime.fromisoformat(value)
+            assert actual == (None if days is None else now + timedelta(days=days)), field
+
+    check_billing_issue()
     assert submit("EXPIRATION", 2, -1) == "ignored_stale"
+    check_billing_issue()
     assert submit("BILLING_ISSUE", 3, paid_days, grace_days) == "ignored_duplicate"
+    check_billing_issue()
     assert submit("REFUND", 4, -1, environment="SANDBOX") == "ignored_environment"
-    check_access(in_grace or paid_days > 0, expected)
+    check_billing_issue()
     assert submit("RENEWAL", 4, 30) == "applied"
     check_access(True, status.ACTIVE)
     assert UserEntitlement.objects.get(user=reader).grace_period_expires_at is None

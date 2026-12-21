@@ -113,6 +113,15 @@ test("Django pay-gated requests use RevenueCat for the admitted owner and purcha
   assert.equal((await (await request(self)).json()).tier, "plus");
   provider = () => page([subscription({ status: "in_grace_period" })]);
   assert.equal((await (await request(self)).json()).status, "grace_period");
+  // #681. An explicit subscription end can fall on either side of the billing period end.
+  const earlier = later - 86_400_000;
+  const extended = later + 86_400_000;
+  for (const [end, expected] of [[undefined, later], [null, later], [earlier, earlier], [extended, extended]]) {
+    provider = () => page([{ ...subscription(), ends_at: end }]);
+    const response = await request(self);
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).expires_at, new Date(expected).toISOString());
+  }
   provider = target => target.searchParams.has("starting_after")
     ? page([subscription({ store: "promotional" })])
     : page([subscription({ tier: "plus" })], "?starting_after=cursor");
