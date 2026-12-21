@@ -821,14 +821,17 @@ describe("Property Suite 2: Staging R2 Overlay & Sandbox RevenueCat Isolation (#
     ];
     const prodAuthoritativePrefixes = [
       "discover/publication/v1/",
+      "discover/catalog-witness/v1/",
       "cache/discover-public/v1/",
       "feeds/directory-live/",
     ];
-    const stagingFirstZoneAExact = [
+    const prodAuthoritativeExact = [
       "discover/catalog_v1.json",
+      "discover/policy/v1/operating-policy.json",
+    ];
+    const stagingFirstZoneAExact = [
       "discover/source-state/v1.json",
       "discover/rss-only/v1.json",
-      "discover/policy/v1/operating-policy.json",
       "feeds/rsshub-routes-popular/v1.json",
     ];
     const stagingFirstZoneAPrefixes = [
@@ -873,7 +876,9 @@ describe("Property Suite 2: Staging R2 Overlay & Sandbox RevenueCat Isolation (#
             key = `${rng.pick(prodAuthoritativePrefixes)}${rng.alnum(4)}\0secret`;
           }
         } else if (category === "prod_authoritative") {
-          key = `${rng.pick(prodAuthoritativePrefixes)}${suffix}`;
+          key = rng.bool(0.3)
+            ? rng.pick(prodAuthoritativeExact)
+            : `${rng.pick(prodAuthoritativePrefixes)}${suffix}`;
         } else if (category === "zone_a_staging_first") {
           key = rng.bool(0.3)
             ? rng.pick(stagingFirstZoneAExact)

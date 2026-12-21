@@ -20,9 +20,10 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, PROOF_REUSE_MAX_AGE, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
+import { discoverCatalogWitnessKey } from "./discover-metadata";
 import {
   acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
@@ -466,13 +467,26 @@ async function freeReading(
   const bucket = env.CONTENT_BUCKET;
   const key = readingKey(url);
   const existing = await bucket.get(key);
-  // Never refresh an unchanged successful approval solely because the short
-  // acquisition window elapsed. Do not extend its existing proof expiry.
-  const publishedProof = existing && item.approval_proof_cutoff_at &&
+  const existingCutoffMs = item.approval_proof_cutoff_at ? Date.parse(item.approval_proof_cutoff_at) : Number.NaN;
+  const existingWithinCutoff = Boolean(
+    existing &&
+    Number.isFinite(existingCutoffMs) &&
     isFreshProof(existing.uploaded) &&
-    existing.uploaded.getTime() <= Date.parse(item.approval_proof_cutoff_at);
+    existing.uploaded.getTime() <= existingCutoffMs
+  );
+  // Reuse an unchanged approval only while it still has ample remaining TTL
+  // (< PROOF_REUSE_MAX_AGE) so daily 24h runs refresh yesterday's proofs instead
+  // of leaving them on a 2-hour expiry cliff.
+  const publishedProof = Boolean(
+    existingWithinCutoff &&
+    existing &&
+    Date.now() - existing.uploaded.getTime() < PROOF_REUSE_MAX_AGE
+  );
+  let cachedBody: WebExtractResponse | null | undefined;
+  const readCachedBody = async () =>
+    cachedBody !== undefined ? cachedBody : (cachedBody = await existing?.json<WebExtractResponse>().catch(() => null) ?? null);
   if (existing && (publishedProof || recentlyVerified(existing.uploaded)) &&
-      validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return publishedProof ? "reused" : "cached";
+      validPublicText(await readCachedBody(), url)) return publishedProof ? "reused" : "cached";
   // Selection is not an enduring permission. The existing origin cache does
   // not call a third party. Authorize network-bound work at its point of use.
   if (!await stillEligible()) return "eligibility_changed";
@@ -486,7 +500,10 @@ async function freeReading(
     if (existing && !existing.etag) throw new Error("missing_proof_etag");
     const saved = await bucket.put(key, JSON.stringify(origin.article), {
       ...objectOptions, onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
-      customMetadata: { words: String(origin.article.quality_signals?.word_count ?? 0) },
+      customMetadata: {
+        words: String(origin.article.quality_signals?.word_count ?? 0),
+        verified_at: stamp(),
+      },
     });
     if (!saved) throw new Error("proof_changed");
     return "saved";
@@ -496,6 +513,9 @@ async function freeReading(
   if (existing && (detail === "marked" || detail === "access_denied" || /^http_(401|402|403|404|410|451)$/.test(detail))) {
     const current = await bucket.get(key);
     if (existing.etag && current?.etag === existing.etag) await bucket.delete(key);
+  } else if (existingWithinCutoff && /^(?:transient|http_5\d\d)$/.test(detail) && validPublicText(await readCachedBody(), url)) {
+    // Origin had a transient blip while an existing fresh proof is still valid inside serving grace.
+    return "reused";
   }
   return detail;
 }
@@ -612,22 +632,29 @@ async function publish(
   }
   const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
   const candidates: Item[] = [];
+  const reusedCandidates: Item[] = [];
   for (const item of items) {
     const digest = digestOf(item);
     const status = outcome(paid.get(digest) || free.get(digest));
     const proof = proofs.get(digest);
-    if (!proof || !isFreshProof(proof.uploaded) || !["saved", "cached"].includes(status) ||
+    if (!proof || !isFreshProof(proof.uploaded) || !["saved", "cached", "reused"].includes(status) ||
         !await qualifiesForPublication(item)) continue;
     const words = Number(proof.customMetadata?.words || 0);
     const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
     // Answers remain private to the ingestion ledger. No text or paid provider
     // response is copied into the serving index.
-    candidates.push({ ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined });
+    const prepared = { ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined };
+    if (status === "reused") {
+      reusedCandidates.push(prepared);
+    } else {
+      candidates.push(prepared);
+    }
   }
   // An admission is not a daily shortlist. Carry forward ONLY existing
   // approvals, never raw catalog rows, receipts alone or inferred source IDs.
   // A pending new attempt cannot evict an independently current approval.
   const retained: Item[] = [];
+  const retainedUrls = new Set<string>();
   const unproved = new Map(Object.entries(previous?.unproved_prior_approvals ?? {}));
   const newlyUnproved = new Set<string>();
   for (const item of previous?.items ?? []) {
@@ -647,7 +674,15 @@ async function publish(
       newlyUnproved.add(digest);
       continue;
     }
+    retainedUrls.add(item.canonical_url);
     retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at, approval_proof_cutoff_at: cutoff });
+  }
+  // Include any reused proof that was not already carried via `retained` so
+  // reused items are never silently dropped during publication.
+  for (const reusedItem of reusedCandidates) {
+    if (!retainedUrls.has(reusedItem.canonical_url)) {
+      candidates.push(reusedItem);
+    }
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
@@ -737,6 +772,11 @@ async function publish(
     ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
   });
   if (!written) throw new Error("publication_changed");
+  // Ensure the immutable per-day catalog witness exists for this published day so
+  // tomorrow's 05:00 UTC catalog rollover cannot cause servingAuthority date skew.
+  if (catalog.daily_run_date === day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    await env.CONTENT_BUCKET.put(discoverCatalogWitnessKey(day), JSON.stringify(catalog), createOnce).catch(() => {});
+  }
   if (!supplemental) throw new Error("catalog_verification_unavailable");
   return {
     articles: articles.length, podcasts: podcasts.length,
@@ -786,15 +826,33 @@ async function retractInactive(env: DailyEnv) {
 // report, long-lived progress and all spending records separate from cleanup.
 async function discardExpiredWork(env: DailyEnv, day: string) {
   const bucket = env.CONTENT_BUCKET;
-  const proofEntries = await objects(bucket, READING_PREFIX);
+  const [proofEntries, activePublication] = await Promise.all([
+    objects(bucket, READING_PREFIX),
+    read<DiscoverCatalogSnapshot>(env, PUBLISHED_READING_KEY).catch(() => null),
+  ]);
+  // Never delete R2 proof objects still referenced by the active publication!
+  const protectedProofKeys = new Set<string>();
+  if (activePublication && Array.isArray(activePublication.items)) {
+    for (const item of activePublication.items) {
+      if (typeof item.canonical_url === "string" && item.canonical_url) {
+        protectedProofKeys.add(readingKey(item.canonical_url));
+      }
+    }
+  }
   const expires = Date.now() - READING_TTL;
-  const stale = [...proofEntries.values()].filter(o => o.uploaded.getTime() <= expires &&
-    /^[0-9a-f]{64}$/.test(o.key.slice(READING_PREFIX.length))).map(o => o.key);
+  const stale = [...proofEntries.values()].filter(o =>
+    o.uploaded.getTime() <= expires &&
+    !protectedProofKeys.has(o.key) &&
+    /^[0-9a-f]{64}$/.test(o.key.slice(READING_PREFIX.length))
+  ).map(o => o.key);
   const cutoff = new Date(Date.parse(day) - 8 * 86400_000).toISOString().slice(0, 10);
   const dir = prefix(cutoff);
   const old = await objects(bucket, dir);
   for (const [suffix, obj] of old) {
     if (suffix !== "complete.json" && suffix !== "released.json" && suffix !== "author-summary.json") stale.push(obj.key);
+  }
+  if (/^\d{4}-\d{2}-\d{2}$/.test(cutoff)) {
+    stale.push(discoverCatalogWitnessKey(cutoff));
   }
   for (let i = 0; i < stale.length; i += 500) await bucket.delete(stale.slice(i, i + 500));
 }

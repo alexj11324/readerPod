@@ -347,6 +347,12 @@ def evaluate_related_pair(answers: dict[str, Any]) -> RelatedEvaluation:
     )
 
 
+# Must match Edge `JEV_TIMELINESS_HALF_LIFE_DAYS.evergreen_deep` / `evergreenFloor`
+# in infra/workers/discover.ts (Django/Edge ranking parity).
+EVERGREEN_DEEP_HALF_LIFE_DAYS = 45.0
+EVERGREEN_DEEP_FRESHNESS_FLOOR = 0.35
+
+
 def compute_discover_rank_score(
     *,
     published_at: datetime | None,
@@ -369,10 +375,12 @@ def compute_discover_rank_score(
         half_life_hours = 48.0
         freshness_floor = 0.0
     elif timeliness_type == "evergreen_deep":
-        # Long-term essays must remain recallable across years; use a three-year half-life
-        # with a floor instead of the prior seven-day decay that effectively erased classics.
-        half_life_hours = 24.0 * 1095.0
-        freshness_floor = 0.65
+        # Parity with Edge `scoreArticleHybrid` (infra/workers/discover.ts):
+        # JEV_TIMELINESS_HALF_LIFE_DAYS.evergreen_deep = 45 and evergreenFloor = 0.35, so
+        # long-term essays stay recallable across years via the floor without Django and
+        # Edge ranking the same item differently.
+        half_life_hours = 24.0 * EVERGREEN_DEEP_HALF_LIFE_DAYS
+        freshness_floor = EVERGREEN_DEEP_FRESHNESS_FLOOR
     else:
         half_life_hours = 24.0 * 21.0
         freshness_floor = 0.0

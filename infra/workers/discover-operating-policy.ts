@@ -439,6 +439,15 @@ export async function loadDiscoverOperatingPolicy(
   try {
     obj = await bucket.get(DISCOVER_OPERATING_POLICY_R2_KEY);
   } catch (error) {
+    if (!options.fresh) {
+      const staleCached = r2PolicyCache.get(bucket);
+      console.warn(
+        "discover_operating_policy_read_fallback",
+        error instanceof Error ? error.message : String(error),
+      );
+      if (staleCached) return staleCached.policy;
+      return DEFAULT_DISCOVER_OPERATING_POLICY;
+    }
     r2PolicyCache.delete(bucket);
     throw error;
   }

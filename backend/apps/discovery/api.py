@@ -126,6 +126,11 @@ class DiscoverFeedResponseSchema(Schema):
     generated_at: datetime
     sections: list[DiscoverSectionSchema]
     dismissed_article_urls: list[str] = Field(default_factory=list)
+    # Additive, backward-compatible entity-level dismissals (author slugs, lowercase source
+    # domains, topic slugs) from the reader's active "Not interested" feedback.
+    dismissed_authors: list[str] = Field(default_factory=list)
+    dismissed_sources: list[str] = Field(default_factory=list)
+    dismissed_topics: list[str] = Field(default_factory=list)
 
 
 class DiscoverSectionPageResponseSchema(Schema):
