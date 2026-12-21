@@ -64,18 +64,22 @@ extension ArticleReaderView {
             orderedLocatorIDs: blocks.map(\.locatorID),
             visibleLocatorIDs: scrollMetrics.visibleLocatorIDs,
             hasReportedVisibility: scrollMetrics.hasReportedVisibility,
-            centeredLocatorID: centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID,
+            centeredLocatorID: scrollMetrics.centeredLocatorID,
             followsAudioPlayback: followsAudioPlayback
         )
         audioFollowOverlayState.apply(snapshot)
     }
 
-    func jumpToPlayingBlock(_ activeID: String, proxy: ScrollViewProxy) {
+    func jumpToPlayingBlock(_ activeID: String) {
         followsAudioPlayback = true
         let isLongBlock = (displayBlocks.first(where: { $0.locatorID == activeID })?.plainText.count ?? 0) > 600
-        withAnimation(.easeInOut(duration: 0.3)) {
-            proxy.scrollTo(activeID, anchor: isLongBlock ? .top : .center)
-        }
+        #if canImport(UIKit)
+        scrollController.scrollTo(
+            itemID: activeID,
+            alignment: isLongBlock ? .top : .center,
+            animated: true
+        )
+        #endif
         syncAudioFollowOverlayState()
     }
 
@@ -195,7 +199,7 @@ extension ArticleReaderView {
     }
 
     @ViewBuilder
-    func readerSheetContent(for sheet: ReaderActiveSheet, proxy: ScrollViewProxy) -> some View {
+    func readerSheetContent(for sheet: ReaderActiveSheet) -> some View {
         switch sheet {
         case .folio(let selectedBlock, let selectedQuote, let initialPrompt):
             let effectiveFolioBlock = selectedBlock.map { block in
@@ -203,11 +207,11 @@ extension ArticleReaderView {
                     ? ContentBlock(locatorID: block.locatorID, position: block.position, blockType: block.blockType, plainText: selectedQuote!, mediaRef: block.mediaRef)
                     : block
             }
-            FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
+            FolioSheetView(item: liveItem, store: store, selectedBlock: effectiveFolioBlock, initialPrompt: initialPrompt, onJumpToLocator: { jumpAndFlash(locatorID: $0) })
         case .audioPlayer:
-            audioPlayerSheet(in: proxy)
+            audioPlayerSheet()
         case .notebook:
-            ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0, proxy: proxy) })
+            ArticleNotebookSheetView(item: liveItem, store: store, onJumpToLocator: { jumpAndFlash(locatorID: $0) })
         case .similar:
             SimilarArticlesSheet(
                 seedTitle: liveItem.title,
@@ -472,16 +476,10 @@ extension ArticleReaderView {
         }
     }
 
-    func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
+    func jumpAndFlash(locatorID: String) {
         let blocks = displayBlocks
-        if let targetIdx = blocks.firstIndex(where: { $0.locatorID == locatorID }) {
-            if targetIdx >= 4 {
-                scrollMetrics.scrollOffsetY = 64
-            }
-            premeasurePrefixForAnchor(blocks: blocks, anchorIndex: targetIdx)
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) { materializedWindowCenter = targetIdx }
+        if let targetIdx = blocks.firstIndex(where: { $0.locatorID == locatorID }), targetIdx >= 4 {
+            scrollMetrics.scrollOffsetY = 64
         }
         scrollMetrics.activeLocatorID = locatorID
         scrollMetrics.firstVisibleLocatorID = locatorID
@@ -490,7 +488,9 @@ extension ArticleReaderView {
             Task { await requestLiveTranslationsIfNeeded(blocks: blocks) }
         }
         citationFlashLocatorID = locatorID
-        withAnimation(.easeInOut(duration: 0.3)) { proxy.scrollTo(locatorID, anchor: .center) }
+        #if canImport(UIKit)
+        scrollController.scrollTo(itemID: locatorID, alignment: .center, animated: true)
+        #endif
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2000))
             if citationFlashLocatorID == locatorID { citationFlashLocatorID = nil }

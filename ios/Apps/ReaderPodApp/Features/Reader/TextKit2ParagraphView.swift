@@ -346,7 +346,7 @@ final class TextKit2LayoutCache {
 }
 
 @MainActor
-private final class TextKit2BackdropLayoutHookView: UIView {
+final class TextKit2BackdropLayoutHookView: UIView {
     var onLayout: (() -> Void)?
 
     override func layoutSubviews() {
@@ -439,7 +439,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         /// (Apple's iOS 18 `TextHighlightColorScheme` omits yellow; `.blue`/`.green`/`.pink`
         /// render 100% natively with zero `CAShapeLayer`s).
         var yellowBackdropLayer: CAShapeLayer?
-        fileprivate var backdropLayoutHook: TextKit2BackdropLayoutHookView?
+        var backdropLayoutHook: TextKit2BackdropLayoutHookView?
         var boundsObservation: NSKeyValueObservation?
         var needsBackdropRefresh: Bool = false
         var activeTappedAnnotation: ReaderAnnotation?
@@ -983,13 +983,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
     // MARK: - Pure TextKit 2 Offscreen Pre-Measurement Engine Entrypoints
 
-    private func syncContainerWidthToBounds(on textView: UITextView) {
+    func syncContainerWidthToBounds(on textView: UITextView) {
         if textView.textContainer.size.width != textView.bounds.width || textView.textContainer.size.height < 10_000_000 {
             textView.textContainer.size = CGSize(width: textView.bounds.width, height: .greatestFiniteMagnitude)
         }
     }
 
-    private func buildBaseMutableAttributedString(
+    func buildBaseMutableAttributedString(
         paragraphStyle: NSParagraphStyle,
         foregroundColor: UIColor
     ) -> NSMutableAttributedString {
@@ -1007,7 +1007,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
     }
 
     @MainActor
-    private static func buildMetricsKeyAndParagraphStyle(
+    static func buildMetricsKeyAndParagraphStyle(
         text: String, font: UIFont, cjkFont: UIFont?, lineSpacing: CGFloat,
         paragraphRole: ReaderParagraphRole, isNarrationCaption: Bool, richSpans: [RichSpan]
     ) -> (TextKit2LayoutMetricsKey, NSMutableParagraphStyle) {
@@ -1159,7 +1159,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         return Int(clamped)
     }
 
-    private static func colorKey(_ color: UIColor) -> UInt32 {
+    static func colorKey(_ color: UIColor) -> UInt32 {
         var r: CGFloat = 0
         var g: CGFloat = 0
         var b: CGFloat = 0

@@ -86,6 +86,11 @@ private func extractBlock(containing anchor: String, in source: String) throws -
 
 struct ReaderScrollPerformanceContractTests {
     private static let articleReaderPath = "Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift"
+    private static let continuityPath = "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift"
+    private static let collectionHostPath = "Apps/ReaderPodApp/Features/Reader/ReaderArticleCollectionHostView.swift"
+    private static let collectionCoordinatorPath = "Apps/ReaderPodApp/Features/Reader/ReaderArticleCollectionCoordinator.swift"
+    private static let collectionLayoutPath = "Apps/ReaderPodApp/Features/Reader/ReaderArticleCollectionLayout.swift"
+    private static let paragraphCellPath = "Apps/ReaderPodApp/Features/Reader/ReaderParagraphCollectionCell.swift"
     private static let contentBlockPath = "Apps/ReaderPodApp/Features/Reader/ReaderContentBlockView.swift"
     private static let textKit2Path = "Apps/ReaderPodApp/Features/Reader/TextKit2ParagraphView.swift"
     private static let findBarPath = "Apps/ReaderPodApp/Features/Reader/ReaderFindBarView.swift"
@@ -93,6 +98,10 @@ struct ReaderScrollPerformanceContractTests {
 
     @Test func articleReaderViewEliminatesPerFrameScrollStateInvalidations() throws {
         let source = try loadAppSource(relativePath: Self.articleReaderPath)
+        let hostSource = try loadAppSource(relativePath: Self.collectionHostPath)
+        let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
+        let layoutSource = try loadAppSource(relativePath: Self.collectionLayoutPath)
+        let cellSource = try loadAppSource(relativePath: Self.paragraphCellPath)
 
         #expect(!source.contains("@State private var isDraggingScroll"), "isDraggingScroll must live on non-observable ReaderScrollMetrics, never @State")
         #expect(!source.contains("@State private var bottomOverscroll"), "bottomOverscroll must live in isolated ReaderBottomPillState, never @State on ArticleReaderView")
@@ -100,28 +109,39 @@ struct ReaderScrollPerformanceContractTests {
         #expect(!source.contains("@State private var isArmedForNextArticle"), "isArmedForNextArticle must live in isolated ReaderBottomPillState, never @State on ArticleReaderView")
         #expect(!source.contains("@State private var activeLocatorID"), "activeLocatorID must live on non-observable ReaderScrollMetrics, never @State")
         #expect(!source.contains("@State private var lastPersistedProgressRatio"), "lastPersistedProgressRatio must live on non-observable ReaderScrollMetrics, never @State")
+        #expect(!source.contains("@State var materializedWindowCenter"), "ArticleReaderView must never use hand-rolled SwiftUI VStack sliding windows (causes periodic scroll stutter)")
         #expect(source.contains("@State private var bottomPillState = ReaderBottomPillState()"))
         #expect(!source.contains("withAnimation(.easeInOut(duration: 0.2)) { isScrolledPastMasthead"), "Masthead threshold flip must not wrap ArticleReaderView in an implicit animation")
         #expect(!source.contains(".sensoryFeedback(.impact(weight: .medium), trigger: isArmedForNextArticle)"), "Sensory feedback must observe bottomPillState inside leaf ReaderBottomFloatingPills")
+
+        // All reader engine source files must stay clean and <= 1200 lines.
         #expect(source.components(separatedBy: .newlines).count <= 1200, "ArticleReaderView.swift must remain <= 1200 lines")
+        #expect(hostSource.components(separatedBy: .newlines).count <= 1200, "ReaderArticleCollectionHostView.swift must remain <= 1200 lines")
+        #expect(coordinatorSource.components(separatedBy: .newlines).count <= 1200, "ReaderArticleCollectionCoordinator.swift must remain <= 1200 lines")
+        #expect(layoutSource.components(separatedBy: .newlines).count <= 1200, "ReaderArticleCollectionLayout.swift must remain <= 1200 lines")
+        #expect(cellSource.components(separatedBy: .newlines).count <= 1200, "ReaderParagraphCollectionCell.swift must remain <= 1200 lines")
     }
 
     @Test func articleReaderViewDefersProgressPersistenceUntilScrollIdleOrDisappear() throws {
-        let source = try loadAppSource(relativePath: Self.articleReaderPath)
-        let updateVisibleBody = try extractBlock(containing: "private func updateVisibleBlocks(", in: source)
-        let recomputeBody = try extractBlock(containing: "private func recomputeViewportAnchors(", in: source)
-        let phaseChangeBody = try extractBlock(containing: ".onScrollPhaseChange {", in: source)
-        let disappearBody = try extractBlock(containing: ".onDisappear {", in: source)
-        let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: source)
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
+        let didScrollBody = try extractBlock(containing: "func scrollViewDidScroll(", in: coordinatorSource)
+        let syncVisibleBody = try extractBlock(containing: "private func syncVisibleGeometry(", in: coordinatorSource)
+        let beginDragBody = try extractBlock(containing: "func scrollViewWillBeginDragging(", in: coordinatorSource)
+        let endDragBody = try extractBlock(containing: "func scrollViewDidEndDragging(", in: coordinatorSource)
+        let endDecelBody = try extractBlock(containing: "func scrollViewDidEndDecelerating(", in: coordinatorSource)
+        let disappearBody = try extractBlock(containing: ".onDisappear {", in: readerSource)
+        let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: readerSource)
 
-        #expect(!source.contains(".onChange(of: centeredBlockLocatorID)"), "Ordinary scroll progress must not fire through @State centeredBlockLocatorID.onChange")
-        #expect(!updateVisibleBody.contains("store.updateReadingProgress"), "updateVisibleBlocks must never write progress mid-scroll")
-        #expect(!recomputeBody.contains("store.updateReadingProgress"), "recomputeViewportAnchors must never write progress mid-scroll")
-        #expect(recomputeBody.contains("scrollMetrics.pendingProgressBlock = block"))
-        #expect(recomputeBody.contains("if isAudioActiveOnThisArticle"))
-        #expect(phaseChangeBody.contains("scrollMetrics.isDraggingScroll = (newPhase == .interacting)"))
-        #expect(phaseChangeBody.contains("scrollMetrics.isScrolling = (newPhase != .idle)"))
-        #expect(phaseChangeBody.contains("if newPhase == .idle { flushPendingReadingProgress() }"))
+        #expect(!readerSource.contains(".onChange(of: centeredBlockLocatorID)"), "Ordinary scroll progress must not fire through @State centeredBlockLocatorID.onChange")
+        #expect(!didScrollBody.contains("store.updateReadingProgress"), "scrollViewDidScroll must never write progress mid-scroll")
+        #expect(!syncVisibleBody.contains("store.updateReadingProgress"), "syncVisibleGeometry must never write progress mid-scroll")
+        #expect(syncVisibleBody.contains("scrollMetrics.pendingProgressBlock = block"))
+        #expect(beginDragBody.contains("scrollMetrics.isDraggingScroll = true"))
+        #expect(beginDragBody.contains("scrollMetrics.isScrolling = true"))
+        #expect(beginDragBody.contains("scrollMetrics.anchorCoordinator.handleUserInteractionStarted()"))
+        #expect(endDragBody.contains("callbacks.onFlushReadingProgress(false)"))
+        #expect(endDecelBody.contains("callbacks.onFlushReadingProgress(false)"))
         #expect(disappearBody.contains("flushPendingReadingProgress(force: true)"))
         #expect(disappearBody.contains("if !isShowingAuthorDetail && pushedReaderArticle == nil"))
         #expect(flushBody.contains("store.updateReadingProgress("))
@@ -197,13 +217,12 @@ struct ReaderScrollPerformanceContractTests {
     }
 
     @Test func readerPrecomputesParagraphStyleContextAndNonObservableScrollMetrics() throws {
-        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
         let blockSource = try loadAppSource(relativePath: Self.contentBlockPath)
         let metricsBody = try extractBlock(containing: "final class ReaderScrollMetrics", in: blockSource)
 
         #expect(blockSource.contains("struct ReaderParagraphStyleContext"))
-        #expect(readerSource.contains("let paragraphStyleContext = ReaderParagraphStyleContext("))
-        #expect(readerSource.contains("paragraphStyleContext: paragraphStyleContext"))
+        #expect(coordinatorSource.contains("ReaderParagraphStyleContext("))
         #expect(metricsBody.contains("var isDraggingScroll: Bool"))
         #expect(metricsBody.contains("var isScrolling: Bool"))
         #expect(metricsBody.contains("var centeredLocatorID: String?"))
@@ -214,9 +233,9 @@ struct ReaderScrollPerformanceContractTests {
 
     @Test func articleReaderPersistsPerArticleTranslationAndPinsAnchorAcrossReflows() throws {
         let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
-        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
-        let updateVisibleBody = try extractBlock(containing: "private func updateVisibleBlocks(", in: readerSource)
-        let recomputeBody = try extractBlock(containing: "private func recomputeViewportAnchors(", in: readerSource)
+        let continuitySource = try loadAppSource(relativePath: Self.continuityPath)
+        let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
+        let syncVisibleBody = try extractBlock(containing: "private func syncVisibleGeometry(", in: coordinatorSource)
 
         // Frame-0 per-article hydration + GRDB persistence on language mode changes & exit
         #expect(readerSource.contains("resolveFrameZeroLanguageState("))
@@ -224,44 +243,58 @@ struct ReaderScrollPerformanceContractTests {
         #expect(readerSource.contains("store.saveArticleReadingProgress("))
 
         // Top-visible locator tracking must NEVER be skipped in Original mode
-        let guardOriginalRange = recomputeBody.range(of: "guard languageMode != .original else { return }")
-        let firstVisibleRange = recomputeBody.range(of: "scrollMetrics.firstVisibleLocatorID = nextFirstVisible")
-        #expect(firstVisibleRange != nil)
-        if let guardOriginalRange, let firstVisibleRange {
-            #expect(firstVisibleRange.lowerBound < guardOriginalRange.lowerBound, "firstVisibleLocatorID must update in Original mode before translation-only guard")
-        }
+        #expect(syncVisibleBody.contains("scrollMetrics.firstVisibleLocatorID = nextFirstVisible"))
+        #expect(syncVisibleBody.contains("scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift("))
 
-        // Reflow drift suppression, touch cancellation, non-animated mode flip, and anti-feedback-loop invariants
-        #expect(updateVisibleBody.contains("scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift("))
-        #expect(readerSource.contains("scrollMetrics.anchorCoordinator.handleUserInteractionStarted()"))
-        #expect(!readerSource.contains("handleContentHeightChangeForAnchor"), "Must never re-trigger proxy.scrollTo from LazyVStack contentHeight changes (feedback loop)")
+        // Non-animated mode flip, pixel anchor capture, and anti-feedback-loop invariants
+        #expect(readerSource.contains("scrollController.capturePixelAnchorForUpcomingReflow("))
+        #expect(!readerSource.contains("handleContentHeightChangeForAnchor"), "Must never re-trigger proxy.scrollTo from contentHeight changes (feedback loop)")
         #expect(!readerSource.contains("handleTranslationBlocksUpdated"), "Must never re-trigger proxy.scrollTo from streaming translation chunks (fights scrolling)")
-        #expect(!continuitySource.contains("anchor: .top"), "Reading continuity settle must use fixed-point anchor: .center to avoid top-bar overlap upward crawl")
-        #expect(continuitySource.contains("anchor: .center"))
         #expect(continuitySource.contains("tx.disablesAnimations = true"))
         #expect(!continuitySource.contains("withAnimation(.snappy(duration: 0.2)) { languageMode"), "Mode toggle must not run a competing height animation against scroll anchoring")
     }
 
     @Test func articleReaderEnforcesZeroJumpReopenAndChromeIsolationContracts() throws {
         let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
-        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
-        let settleBody = try extractBlock(containing: "func scheduleAnchorSettle(", in: continuitySource)
+        let continuitySource = try loadAppSource(relativePath: Self.continuityPath)
+        let hostSource = try loadAppSource(relativePath: Self.collectionHostPath)
+        let coordinatorSource = try loadAppSource(relativePath: Self.collectionCoordinatorPath)
+        let layoutSource = try loadAppSource(relativePath: Self.collectionLayoutPath)
+        let cellSource = try loadAppSource(relativePath: Self.paragraphCellPath)
         let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: readerSource)
 
-        // Zero-jump Frame-0 restoration & exact-height virtualized VStack (prevents LazyVStack 260pt first-swipe lurch)
-        #expect(readerSource.contains("ReaderBlockHeightEngine.shared.reservedHeights("))
-        #expect(readerSource.contains(".scrollPosition(scrollPositionBinding, anchor: .center)"))
-        #expect(readerSource.contains(".frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)"))
-        #expect(readerSource.contains("materializedWindowCenter"))
-        #expect(!readerSource.contains("LazyVStack(alignment: .leading, spacing: stackBaseSpacing)"), "ArticleReaderView body must use exact-height virtualized VStack so above-viewport blocks never lurch on first swipe")
-        #expect(!settleBody.contains("Task.sleep"), "scheduleAnchorSettle must not run a delayed Task.sleep second hop that races user swipes")
+        // Permanent UIKit UICollectionView + dequeueReusableCell + UIHostingConfiguration architecture:
+        // NEVER regress back to SwiftUI LazyVStack or hand-rolled VStack sliding windows!
+        #expect(readerSource.contains("ReaderArticleCollectionHostView("), "ArticleReaderView must render through UIKit ReaderArticleCollectionHostView")
+        #expect(!readerSource.contains("LazyVStack("), "ArticleReaderView must never regress to SwiftUI LazyVStack")
+        #expect(!readerSource.contains("materializedWindowCenter"), "ArticleReaderView must never regress to hand-rolled VStack sliding windows")
+        #expect(!readerSource.contains("updateMaterializedWindowIfNeeded"), "ArticleReaderView must never regress to hand-rolled VStack sliding windows")
+        #expect(!readerSource.contains("ScrollViewReader"), "ArticleReaderView must use imperative ReaderCollectionScrollController instead of SwiftUI ScrollViewReader")
+        #expect(!continuitySource.contains("scheduleAnchorSettle"), "Must never reintroduce Task.yield/Task.sleep SwiftUI scroll settle hacks")
+
+        // True UIKit cell reuse & zero TextKit 1 fallback
+        #expect(hostSource.contains("UICollectionView("))
+        #expect(coordinatorSource.contains("dequeueReusableCell("))
+        #expect(hostSource.contains("UIHostingConfiguration"))
+        #expect(coordinatorSource.contains("UICollectionViewDataSourcePrefetching"))
+        #expect(cellSource.contains("final class ReaderParagraphCollectionCell: UICollectionViewCell"))
+        #expect(cellSource.contains("UITextView(usingTextLayoutManager: true)"))
+        #expect(cellSource.contains("withObservationTracking"))
+        #expect(cellSource.contains("LiveTranslationCache.shared.slot("))
+        #expect(!cellSource.contains("textView.layoutManager"), "ReaderParagraphCollectionCell must never fall back to TextKit 1 layoutManager")
+
+        // Deterministic exact-height layout with atomic above-viewport contentOffsetAdjustment
+        #expect(layoutSource.contains("final class ReaderArticleCollectionLayout: UICollectionViewLayout"))
+        #expect(layoutSource.contains("contentOffsetAdjustment"))
+        #expect(layoutSource.contains("aboveViewportContentOffsetDelta("))
+        #expect(layoutSource.contains("targetContentOffsetY("))
 
         // Protect scrollOffsetY during anchor lock & top-of-article exit guard
-        #expect(readerSource.contains("isAnchorLocked && !snapshot.isScrolledPastTop && scrollMetrics.scrollOffsetY >= 48"))
+        #expect(coordinatorSource.contains("isAnchorLocked && !isScrolledPastTop && scrollMetrics.scrollOffsetY >= 48"))
         #expect(flushBody.contains("scrollMetrics.scrollOffsetY < 48 && !scrollMetrics.isNearArticleEnd"))
         #expect(readerSource.contains("@Environment(\\.scenePhase)"))
 
-        // No async +48pt safeAreaInset HN pushdown; keep ScrollView mounted across HN toggle
+        // No async +48pt safeAreaInset HN pushdown; keep CollectionView mounted across HN toggle
         #expect(!readerSource.contains(".safeAreaInset(edge: .top, spacing: 0) { hnDualCoreHeaderSwitcher }"))
         #expect(readerSource.contains(".opacity(isArticleMode ? 1 : 0)"))
 

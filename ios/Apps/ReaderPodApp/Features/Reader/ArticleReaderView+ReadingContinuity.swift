@@ -265,8 +265,13 @@ extension ArticleReaderView {
     }
 
     func activeContentColumnWidth() -> CGFloat {
-        ReaderBlockHeightEngine.columnWidth(
-            forContainerWidth: scrollPositionBox.containerWidth,
+        #if canImport(UIKit)
+        let width = scrollController.containerWidth
+        #else
+        let width: CGFloat = 0
+        #endif
+        return ReaderBlockHeightEngine.columnWidth(
+            forContainerWidth: width,
             marginWidth: store.appearance.marginWidth
         )
     }
@@ -282,42 +287,8 @@ extension ArticleReaderView {
         )
     }
 
-    func premeasurePrefixForAnchor(
-        blocks: [ContentBlock],
-        anchorIndex: Int,
-        currentItem: LibraryItemViewModel? = nil
-    ) {
-        let item = currentItem ?? liveItem
-        let prefixEnd = min(blocks.count, max(anchorIndex + 10, 0))
-        Self.premeasureFrameZeroPrefix(
-            item: item,
-            blocks: blocks,
-            prefixEndExclusive: prefixEnd,
-            appearance: store.appearance,
-            languageMode: languageMode,
-            targetLanguage: targetLanguage,
-            detectedLanguage: detectedArticleLanguage,
-            containerWidth: scrollPositionBox.containerWidth
-        )
-    }
-
-    func updateMaterializedWindowIfNeeded(blocks: [ContentBlock]) {
-        guard blocks.count > 13,
-              let anchorID = scrollMetrics.centeredLocatorID ?? scrollMetrics.firstVisibleLocatorID,
-              let idx = blocks.firstIndex(where: { $0.locatorID == anchorID }),
-              abs(idx - materializedWindowCenter) >= 3 else {
-            return
-        }
-        premeasurePrefixForAnchor(blocks: blocks, anchorIndex: idx)
-        var tx = Transaction()
-        tx.disablesAnimations = true
-        withTransaction(tx) {
-            materializedWindowCenter = idx
-        }
-    }
-
-    /// Switches `languageMode` without a competing height animation while locking the reader's
-    /// centered paragraph anchor and persisting the user's choice for this article.
+    /// Switches `languageMode` without a competing height animation while capturing the reader's
+    /// exact pixel paragraph anchor and persisting the user's choice for this article.
     func applyUserLanguageModeSelection(
         _ nextMode: ReaderLanguageMode,
         targetLanguageOverride: SupportedLanguage? = nil,
@@ -325,36 +296,15 @@ extension ArticleReaderView {
     ) {
         let effectiveTarget = targetLanguageOverride ?? targetLanguage
         let now = ProcessInfo.processInfo.systemUptime
-        let blocks = displayBlocks
+        #if canImport(UIKit)
+        scrollController.capturePixelAnchorForUpcomingReflow(reason: .languageModeSwitch)
+        #endif
         if scrollMetrics.scrollOffsetY >= 48,
            let anchor = scrollMetrics.currentReadingAnchorLocatorID(now: now) {
             scrollMetrics.anchorCoordinator.beginLock(
                 anchorLocatorID: anchor,
                 reason: .languageModeSwitch,
                 now: now
-            )
-            if let anchorIdx = blocks.firstIndex(where: { $0.locatorID == anchor }) {
-                Self.premeasureFrameZeroPrefix(
-                    item: liveItem,
-                    blocks: blocks,
-                    prefixEndExclusive: min(blocks.count, anchorIdx + 10),
-                    appearance: store.appearance,
-                    languageMode: nextMode,
-                    targetLanguage: effectiveTarget,
-                    detectedLanguage: detectedArticleLanguage,
-                    containerWidth: scrollPositionBox.containerWidth
-                )
-            }
-        } else {
-            Self.premeasureFrameZeroPrefix(
-                item: liveItem,
-                blocks: blocks,
-                prefixEndExclusive: min(blocks.count, materializedWindowCenter + 10),
-                appearance: store.appearance,
-                languageMode: nextMode,
-                targetLanguage: effectiveTarget,
-                detectedLanguage: detectedArticleLanguage,
-                containerWidth: scrollPositionBox.containerWidth
             )
         }
 
@@ -381,45 +331,10 @@ extension ArticleReaderView {
         }
     }
 
-    /// Performs a single deterministic non-animated scroll settle to the centered anchor (`anchor: .center`),
-    /// cancelling immediately if the user touches or scrolls the screen (zero `90ms` sleep race).
-    func scheduleAnchorSettle(
-        proxy: ScrollViewProxy,
-        anchorID: String,
-        reason: ReaderAnchorLockReason
-    ) {
-        let now = ProcessInfo.processInfo.systemUptime
-        if scrollMetrics.anchorCoordinator.lockedAnchorLocatorID != anchorID
-            || !scrollMetrics.anchorCoordinator.isLocked(now: now) {
-            scrollMetrics.anchorCoordinator.beginLock(
-                anchorLocatorID: anchorID,
-                reason: reason,
-                now: now
-            )
-        }
-
-        scrollMetrics.centeredLocatorID = anchorID
-        scrollMetrics.activeLocatorID = anchorID
-
-        scrollMetrics.anchorSettleTask?.cancel()
-        scrollMetrics.anchorSettleTask = Task { @MainActor in
-            // Single yield for immediate SwiftUI layout commit — no delayed sleep second-hop
-            // that could ever race a user's first swipe.
-            await Task.yield()
-            guard !Task.isCancelled, !scrollMetrics.isDraggingScroll, !scrollMetrics.isScrolling else { return }
-            if let lockedID = scrollMetrics.anchorCoordinator.lockedAnchorLocatorID,
-               scrollMetrics.anchorCoordinator.isLocked(now: ProcessInfo.processInfo.systemUptime) {
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) { proxy.scrollTo(lockedID, anchor: .center) }
-            }
-        }
-    }
-
     /// Restores persisted semantic reading position (`progressLocatorID` from library item or GRDB
-    /// per-article reading state) once when opening an article or after async extraction completes.
+    /// per-article reading state) directly via `ReaderCollectionScrollController` with zero jump
+    /// when opening an article or after async extraction completes.
     func restoreSavedReadingPositionIfNeeded(
-        proxy: ScrollViewProxy,
         blocks precomputedBlocks: [ContentBlock]? = nil,
         isAwaitingExtraction: Bool = false
     ) {
@@ -427,9 +342,9 @@ extension ArticleReaderView {
         if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
             hasRestoredSavedPosition = true
             scrollMetrics.activeLocatorID = activeID
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) { proxy.scrollTo(activeID, anchor: .center) }
+            #if canImport(UIKit)
+            scrollController.restoreSavedLocator(activeID)
+            #endif
             return
         }
         let currentItem = liveItem
@@ -442,27 +357,24 @@ extension ArticleReaderView {
             blocks: blocks,
             isAwaitingExtraction: false
         )
-        guard let savedLocator = restore.savedLocatorID, let savedIdx = restore.savedIndex else {
+        guard let savedLocator = restore.savedLocatorID else {
             return
         }
-        premeasurePrefixForAnchor(blocks: blocks, anchorIndex: savedIdx, currentItem: currentItem)
+        initialRestoreLocatorID = savedLocator
         scrollMetrics.activeLocatorID = savedLocator
         scrollMetrics.firstVisibleLocatorID = savedLocator
         scrollMetrics.centeredLocatorID = savedLocator
         scrollMetrics.scrollOffsetY = 64
         scrollMetrics.lastPersistedProgressRatio = restore.savedRatio
+        scrollMetrics.anchorCoordinator.beginLock(
+            anchorLocatorID: savedLocator,
+            reason: .initialRestore,
+            now: ProcessInfo.processInfo.systemUptime
+        )
         isScrolledPastMasthead = true
-        var windowTx = Transaction()
-        windowTx.disablesAnimations = true
-        withTransaction(windowTx) {
-            materializedWindowCenter = savedIdx
-        }
-        scrollPositionBox.position.scrollTo(id: savedLocator, anchor: .center)
-        scrollPositionSyncToken &+= 1
-        var immediateTx = Transaction()
-        immediateTx.disablesAnimations = true
-        withTransaction(immediateTx) { proxy.scrollTo(savedLocator, anchor: .center) }
-        scheduleAnchorSettle(proxy: proxy, anchorID: savedLocator, reason: .initialRestore)
+        #if canImport(UIKit)
+        scrollController.restoreSavedLocator(savedLocator)
+        #endif
     }
 
     func toggleOrStopTranslation() {
@@ -476,8 +388,11 @@ extension ArticleReaderView {
         }
     }
 
-    func handleTargetLanguageChange(oldLang: SupportedLanguage, newLang: SupportedLanguage, proxy: ScrollViewProxy) {
+    func handleTargetLanguageChange(oldLang: SupportedLanguage, newLang: SupportedLanguage) {
         LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: oldLang)
+        #if canImport(UIKit)
+        scrollController.capturePixelAnchorForUpcomingReflow(reason: .appearanceChange)
+        #endif
         if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
             translationGenerationApprovedTargetLanguage = nil
             var tx = Transaction()
@@ -505,7 +420,7 @@ extension ArticleReaderView {
         if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
             store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
         }
-        preserveReadingAnchor(proxy: proxy, reason: .appearanceChange)
+        preserveReadingAnchor(reason: .appearanceChange)
     }
 
     func applyInitialTranslationMode(blocks precomputedBlocks: [ContentBlock]? = nil) {
