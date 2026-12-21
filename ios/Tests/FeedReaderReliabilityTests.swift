@@ -104,6 +104,31 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertTrue(metadataLine.contains("\(longFull.readingTimeMinutes)"), "Expected reading time count in metadata line: \(metadataLine)")
     }
 
+    func testQuickReadsMatchTheServiceAfterCacheReloadInEitherOrder() throws {
+        struct Examples: Decodable {
+            let cards: [LiveDiscoverCard]
+            let quick: [String]
+        }
+        let url = try XCTUnwrap(Bundle(for: FeedReaderReliabilityTests.self)
+            .url(forResource: "DiscoverReadingTime", withExtension: "json"))
+        let decoder = JSONDecoder()
+        let examples = try decoder.decode(Examples.self, from: Data(contentsOf: url))
+        for cards in [examples.cards, Array(examples.cards.reversed())] {
+            let data = try JSONEncoder().encode(cards)
+            let cached = try decoder.decode([LiveDiscoverCard].self, from: data)
+            let response = LiveDiscoverFeedResponse(sections: [
+                LiveDiscoverSection(sectionKey: "for_you", title: "For You", cards: cached),
+                LiveDiscoverSection(sectionKey: "five_min_reads", title: "5-Min Reads", cards: cached)
+            ])
+            let sections = LiveDiscoverService.mapSections(from: response).liveSections
+            let general = try XCTUnwrap(sections.first { $0.slug == "for_you" })
+            let quick = try XCTUnwrap(sections.first { $0.slug == "five_min_reads" })
+            let allIDs = cards.map(\.id)
+            XCTAssertEqual(general.items.map(\.id), allIDs)
+            XCTAssertEqual(quick.items.map(\.id), allIDs.filter(examples.quick.contains))
+        }
+    }
+
     func testFeedImportKeepsSourceDateSeparateFromSavedTime() throws {
         let subscription = FeedSubscriptionItem(
             feedURL: "https://writer.example/feed", title: "Fixture", siteDomain: "writer.example"

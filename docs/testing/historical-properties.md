@@ -33,6 +33,22 @@ The three companion tables cover all 686 notes inside those 83 commits. To repro
 
 An automated check can verify that a control remains usable or a final line fits. It cannot decide whether a visual change reads better on a device. Keep that distinction when recording evidence. See [checking reader changes before review](reader-regressions.md) for the Swift preflight, replacement checks and screenshot review. Use the [local affected suites](../../scripts/ios-affected-tests.sh) for a wider check and the [screenshot comparison tool](../../scripts/ios-update-snapshots.sh) for intentional visual changes.
 
+## Future fixes
+
+Give the example that previously failed, vary the relevant inputs and check the result a reader would notice. If the old test already catches the fault, demonstrate it on the old and corrected code. Leave the test unchanged and identify it in the PR, for example
+
+```text
+Existing guard — ios/Tests/ReaderPodSnapshotTests.swift#testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes
+```
+
+For PR titles beginning with `fix:`, `fix(scope):`, `bugfix:`, `hotfix:` or the equivalent Chinese fix prefixes, the governance job checks changes to app and package sources, Django code and Workers. It looks for changes to a test, a checked fixture, a saved reference image or an automated guard. Without one of those changes, it looks for the named check in the submitted tree. Deleting a test or supplying a placeholder in the PR template does not count. If you omitted the reference, edit the description and rerun the failed job.
+
+To check a committed branch locally, set `PR_BODY` to the proposed description and run `python3 scripts/verify-fix-guard.py --base origin/main --title 'fix(reader): preserve the last line'`. The check compares the branch with its common ancestor. In CI it uses the base tested by GitHub, so a test added by a different PR cannot accidentally count as a change in this one.
+
+The check finds evidence to review. It cannot tell whether the example would have failed, the variations cover the risk or an unrelated test was edited. Review those points for every fix, including fixes within larger features. [Replacing Swift expectations and screenshots](reader-regressions.md) has additional requirements.
+
+The same command gives a non-blocking reminder when Django or Worker tests introduce common reads of source files. Reading source can protect an architecture boundary. For product behavior, exercise the code too. A test that searched for a ranking constant in [#814](https://github.com/alexj11324/readerPod/pull/814) failed on a rename and missed a change to how the value was used. The shared ranking examples in [#820](https://github.com/alexj11324/readerPod/pull/820) compare what both services return for the same articles. Dynamic paths and helper functions still need human review.
+
 ## Reproduce
 
 With the full Git history, run `python3 scripts/verify-regression-history.py --strict-labels` to check the original commit inventory, the numbered notes, the follow-up PRs and their local test references. The [governance workflow](../../.github/workflows/sdd-governance-check.yml) checks for omitted or duplicated history, incorrect category totals, missing or empty test files and rows without evidence. Link to the test, verification script or workflow that exercises a case. A pointer to prose or a product source file alone does not establish coverage. It warns when a search phrase changed so a wording edit alone does not block a PR. Follow a moved test to its replacement and update the table. This check cannot judge the behavior a test covers.

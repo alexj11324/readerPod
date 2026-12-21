@@ -7,7 +7,7 @@ import {
 } from "./discover";
 import { fetchDiscoverCatalogSourceDirectoryWithPolicy, itemPayload } from "./discover-catalog-sync";
 import type { DiscoverOperatingPolicy } from "./discover-operating-policy";
-import { DISCOVER_CATALOG_R2_KEY } from "./discover-metadata";
+import { DISCOVER_CATALOG_R2_KEY, discoverCatalogWitnessKey } from "./discover-metadata";
 import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
 import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
@@ -243,10 +243,10 @@ type CatalogPin = { prior?: {
 
 // R2's range metadata can describe a full read even when no range was requested.
 // Only accept an explicit range if it covers precisely the entire object.
-function coversCatalog(value: R2Object) {
+function coversCatalog(value: R2Object, expectedKey: string = DISCOVER_CATALOG_R2_KEY) {
   const range = value.range;
   return range === undefined || (typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0 &&
-    value.key === DISCOVER_CATALOG_R2_KEY && typeof range === "object" &&
+    value.key === expectedKey && typeof range === "object" &&
     // Native workerd defines the optional suffix field even on an absolute
     // range. Only undefined means omitted; null, zero and every value fail.
     range !== null && !Array.isArray(range) && (!("suffix" in range) || range.suffix === undefined) &&
@@ -254,8 +254,11 @@ function coversCatalog(value: R2Object) {
     "length" in range && range.length === value.size);
 }
 
-function strongCatalogObject(value: R2Object): value is R2Object & { version: string; etag: string; size: number } {
-  return value.key === DISCOVER_CATALOG_R2_KEY && coversCatalog(value) &&
+function strongCatalogObject(
+  value: R2Object,
+  expectedKey: string = DISCOVER_CATALOG_R2_KEY,
+): value is R2Object & { version: string; etag: string; size: number } {
+  return value.key === expectedKey && coversCatalog(value, expectedKey) &&
     typeof value.version === "string" && !!value.version.trim() &&
     typeof value.etag === "string" && /^[a-f0-9]{32}(?:-[1-9][0-9]{0,4})?$/i.test(value.etag) &&
     value.httpEtag === '"' + value.etag + '"' && typeof value.size === "number" && Number.isSafeInteger(value.size) && value.size > 0;
@@ -271,36 +274,62 @@ export async function readDailyCatalog(env: DiscoverEnv, day: string) {
   return readCatalogEvidence(env, day);
 }
 
-async function readCatalogEvidence(env: DiscoverEnv, day: string, pin?: CatalogPin) {
+async function parseCatalogObject(
+  object: R2ObjectBody | R2Object | null | undefined,
+  expectedKey: string,
+  prior?: CatalogPin["prior"],
+): Promise<DiscoverCatalogSnapshot | undefined> {
+  if (object && "json" in object && typeof object.json === "function") {
+    if ((object.range !== undefined || object.key) && object.key !== expectedKey) {
+      throw new Error("invalid_catalog_object", { cause: "key" });
+    }
+    if (!coversCatalog(object, expectedKey)) throw new Error("invalid_catalog_object", { cause: "range" });
+    if (object.range !== undefined) {
+      // Check the received length independently of the reported coverage.
+      const bytes = await object.arrayBuffer();
+      if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object", { cause: "bytes" });
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
+    }
+    return await object.json<DiscoverCatalogSnapshot>();
+  }
+  if (prior && object && !("body" in object && object.body != null) &&
+      strongCatalogObject(object, expectedKey) && prior.version === object.version &&
+      prior.etag === object.etag && prior.size === object.size) {
+    return prior.snapshot;
+  }
+  return undefined;
+}
+
+async function readCatalogEvidence(
+  env: DiscoverEnv,
+  day: string,
+  pin?: CatalogPin,
+  options?: { preferWitness?: boolean },
+) {
   const prior = pin?.prior;
   if (pin) pin.prior = undefined;
   const bucket = env.CONTENT_BUCKET;
+
+  // On serving paths (no ETag pin), prefer the immutable per-day catalog witness
+  // so 05:00 UTC rollover of `discover/catalog_v1.json` never causes date-skew 503s.
+  if (options?.preferWitness && !pin && bucket && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    const witnessKey = discoverCatalogWitnessKey(day);
+    const witnessObj = await bucket.get(witnessKey).catch(() => null);
+    if (witnessObj) {
+      const witnessSnapshot = await parseCatalogObject(witnessObj, witnessKey);
+      assertCurrentCatalog(witnessSnapshot, day);
+      return witnessSnapshot;
+    }
+  }
+
   const object = prior
     ? await bucket?.get(DISCOVER_CATALOG_R2_KEY, { onlyIf: { etagDoesNotMatch: prior.etag } })
     : await bucket?.get(DISCOVER_CATALOG_R2_KEY);
   // R2 returns metadata, not an HTTP 304 response, when a precondition fails.
   // The raw ETag alone is insufficient: require the very same upload.
-  let snapshot: DiscoverCatalogSnapshot | undefined;
-  if (object && "json" in object && typeof object.json === "function") {
-    if ((object.range !== undefined || object.key) && object.key !== DISCOVER_CATALOG_R2_KEY) {
-      throw new Error("invalid_catalog_object", { cause: "key" });
-    }
-    if (!coversCatalog(object)) throw new Error("invalid_catalog_object", { cause: "range" });
-    if (object.range !== undefined) {
-      // Check the received length independently of the reported coverage.
-      const bytes = await object.arrayBuffer();
-      if (bytes.byteLength !== object.size) throw new Error("invalid_catalog_object", { cause: "bytes" });
-      snapshot = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as DiscoverCatalogSnapshot;
-    } else {
-      snapshot = await object.json<DiscoverCatalogSnapshot>();
-    }
-  } else if (prior && object && !("body" in object && object.body != null) &&
-      strongCatalogObject(object) && prior.version === object.version &&
-      prior.etag === object.etag && prior.size === object.size) {
-    snapshot = prior.snapshot;
-  }
+  const snapshot = await parseCatalogObject(object, DISCOVER_CATALOG_R2_KEY, prior);
   assertCurrentCatalog(snapshot, day);
-  if (pin && object && strongCatalogObject(object)) {
+  if (pin && object && strongCatalogObject(object, DISCOVER_CATALOG_R2_KEY)) {
     pin.prior = { version: object.version, etag: object.etag, size: object.size, snapshot };
   }
   return snapshot;
@@ -374,10 +403,11 @@ function cachedRssOnlyFacts(env: DiscoverEnv, requestCache?: DiscoverRequestProo
 }
 
 function cachedDailyCatalogEvidence(env: DiscoverEnv, day: string, requestCache?: DiscoverRequestProofCache, pin?: CatalogPin) {
-  if (!requestCache || pin) return readCatalogEvidence(env, day, pin);
+  if (pin) return readCatalogEvidence(env, day, pin);
+  if (!requestCache) return readCatalogEvidence(env, day, undefined, { preferWitness: true });
   const existing = requestCache.dailyCatalog.get(day);
   if (existing) return existing;
-  const pending = readCatalogEvidence(env, day).catch(error => {
+  const pending = readCatalogEvidence(env, day, undefined, { preferWitness: true }).catch(error => {
     if (requestCache.dailyCatalog.get(day) === pending) requestCache.dailyCatalog.delete(day);
     throw error;
   });

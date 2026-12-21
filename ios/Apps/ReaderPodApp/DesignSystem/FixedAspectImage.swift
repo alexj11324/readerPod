@@ -10,6 +10,257 @@ import UIKit
 #endif
 
 #if canImport(UIKit)
+/// Lightweight disk-persisted `URL -> CGSize` pixel-dimension cache with bounded LRU eviction
+/// (`~2,000` entries), synchronous lock-backed in-memory lookup for Frame-0 layout and pre-measurement,
+/// and debounced off-MainActor atomic JSON persistence.
+public final class ImageAspectRatioCache: Sendable {
+    public static let shared = ImageAspectRatioCache()
+    public static let defaultMaxEntries = 2_000
+
+    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "ImageAspectRatioCache")
+
+    fileprivate struct Entry: Codable, Sendable, Equatable {
+        var width: Double
+        var height: Double
+        var lastAccessTick: UInt64
+    }
+
+    fileprivate struct DiskEnvelope: Codable, Sendable {
+        var schemaVersion: Int
+        var nextTick: UInt64
+        var entries: [String: Entry]
+    }
+
+    private struct State: Sendable {
+        var entries: [String: Entry]
+        var nextTick: UInt64
+        var dirtyGeneration: UInt64
+    }
+
+    private actor PersistenceActor {
+        private let fileURL: URL
+        private let debounceDuration: Duration
+        private var pendingEnvelope: DiskEnvelope?
+        private var latestScheduledGeneration: UInt64 = 0
+        private var writtenGeneration: UInt64 = 0
+        private var debounceTask: Task<Void, Never>?
+        private(set) var writeCount: Int = 0
+        private(set) var lastWriteWasOffMainThread: Bool = false
+
+        init(fileURL: URL, debounceDuration: Duration) {
+            self.fileURL = fileURL
+            self.debounceDuration = debounceDuration
+        }
+
+        func scheduleWrite(_ envelope: DiskEnvelope, generation: UInt64) {
+            guard generation > writtenGeneration, generation >= latestScheduledGeneration else { return }
+            latestScheduledGeneration = generation
+            pendingEnvelope = envelope
+            debounceTask?.cancel()
+            let delay = debounceDuration
+            debounceTask = Task {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                self.writePendingNow()
+            }
+        }
+
+        func flushNow(_ latestEnvelope: DiskEnvelope?, generation: UInt64) {
+            if let latestEnvelope, generation >= latestScheduledGeneration {
+                latestScheduledGeneration = generation
+                pendingEnvelope = latestEnvelope
+            }
+            debounceTask?.cancel()
+            debounceTask = nil
+            writePendingNow()
+        }
+
+        func clearDiskFile(generation: UInt64) {
+            latestScheduledGeneration = generation
+            writtenGeneration = generation
+            pendingEnvelope = nil
+            debounceTask?.cancel()
+            debounceTask = nil
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+
+        func testingMetrics() -> (writes: Int, lastWriteOffMain: Bool) {
+            (writeCount, lastWriteWasOffMainThread)
+        }
+
+        private func writePendingNow() {
+            guard let envelope = pendingEnvelope else { return }
+            pendingEnvelope = nil
+            writtenGeneration = max(writtenGeneration, latestScheduledGeneration)
+            lastWriteWasOffMainThread = (pthread_main_np() == 0)
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let data = try JSONEncoder().encode(envelope)
+                try data.write(to: fileURL, options: .atomic)
+                writeCount += 1
+            } catch {
+                ImageAspectRatioCache.logger.error(
+                    "Failed to persist ImageAspectRatioCache: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
+    private static var defaultFileURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return caches
+            .appendingPathComponent("ReaderPod", isDirectory: true)
+            .appendingPathComponent("image_aspect_ratios_v1.json", isDirectory: false)
+    }
+
+    private let maxEntries: Int
+    private let stateLock: OSAllocatedUnfairLock<State>
+    private let persistenceActor: PersistenceActor
+
+    public init(
+        fileURL: URL? = nil,
+        maxEntries: Int = ImageAspectRatioCache.defaultMaxEntries,
+        debounceInterval: Duration = .milliseconds(750)
+    ) {
+        let resolvedURL = fileURL ?? Self.defaultFileURL
+        let cap = max(1, maxEntries)
+        self.maxEntries = cap
+        self.persistenceActor = PersistenceActor(fileURL: resolvedURL, debounceDuration: debounceInterval)
+
+        var initialEntries: [String: Entry] = [:]
+        var initialTick: UInt64 = 0
+        if let data = try? Data(contentsOf: resolvedURL),
+           let decoded = try? JSONDecoder().decode(DiskEnvelope.self, from: data) {
+            var valid = decoded.entries.filter {
+                $0.value.width.isFinite && $0.value.height.isFinite && $0.value.width > 0 && $0.value.height > 0
+            }
+            if valid.count > cap {
+                let kept = valid.sorted { $0.value.lastAccessTick > $1.value.lastAccessTick }.prefix(cap)
+                valid = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+            }
+            initialEntries = valid
+            initialTick = max(decoded.nextTick, valid.values.map(\.lastAccessTick).max() ?? 0)
+        }
+        self.stateLock = OSAllocatedUnfairLock(
+            initialState: State(entries: initialEntries, nextTick: initialTick, dirtyGeneration: 0)
+        )
+    }
+
+    /// Synchronous O(1) in-memory lookup safe for `@MainActor` Frame-0 `View.body` and pre-measurement.
+    public func pixelSize(for url: URL) -> CGSize? {
+        let key = url.absoluteString
+        guard !key.isEmpty else { return nil }
+        return stateLock.withLock { state in
+            guard var entry = state.entries[key], entry.width > 0, entry.height > 0 else {
+                return nil
+            }
+            state.nextTick &+= 1
+            entry.lastAccessTick = state.nextTick
+            state.entries[key] = entry
+            return CGSize(width: entry.width, height: entry.height)
+        }
+    }
+
+    /// Returns cached `width / height` aspect ratio if dimensions are known.
+    public func aspectRatio(for url: URL) -> CGFloat? {
+        guard let size = pixelSize(for: url), size.height > 0 else { return nil }
+        let ratio = size.width / size.height
+        return (ratio.isFinite && ratio > 0) ? ratio : nil
+    }
+
+    /// Exact Frame-0 natural-fit height `min(maxHeight, contentWidth * h / w)` matching
+    /// `NaturalFitRemoteImage`'s `.resizable().scaledToFit().frame(maxWidth: .infinity, maxHeight:)`.
+    public func fittedHeight(for url: URL, contentWidth: CGFloat, maxHeight: CGFloat) -> CGFloat? {
+        guard contentWidth.isFinite, contentWidth > 0,
+              maxHeight.isFinite, maxHeight > 0,
+              let size = pixelSize(for: url),
+              size.width > 0, size.height > 0 else {
+            return nil
+        }
+        let naturalHeight = contentWidth * (size.height / size.width)
+        guard naturalHeight.isFinite, naturalHeight > 0 else { return nil }
+        return min(maxHeight, naturalHeight)
+    }
+
+    /// Records decoded pixel dimensions in memory immediately and schedules a debounced background disk write.
+    public func record(pixelSize: CGSize, for url: URL) {
+        let width = Double(pixelSize.width)
+        let height = Double(pixelSize.height)
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return }
+        let key = url.absoluteString
+        guard !key.isEmpty else { return }
+
+        let scheduled: (envelope: DiskEnvelope, generation: UInt64)? = stateLock.withLock { state in
+            state.nextTick &+= 1
+            let tick = state.nextTick
+
+            if var existing = state.entries[key], existing.width > 0, existing.height > 0 {
+                let sameDimensions = abs(existing.width - width) < 0.5 && abs(existing.height - height) < 0.5
+                let existingArea = existing.width * existing.height
+                let incomingArea = width * height
+                let existingRatio = existing.width / existing.height
+                let incomingRatio = width / height
+                let sameAspectWithinRounding = abs(existingRatio - incomingRatio) / max(existingRatio, 0.0001) < 0.02
+                if sameDimensions || (existingArea >= incomingArea && sameAspectWithinRounding) {
+                    existing.lastAccessTick = tick
+                    state.entries[key] = existing
+                    return nil
+                }
+            }
+
+            state.entries[key] = Entry(width: width, height: height, lastAccessTick: tick)
+            while state.entries.count > maxEntries {
+                guard let oldest = state.entries.min(by: { $0.value.lastAccessTick < $1.value.lastAccessTick }) else {
+                    break
+                }
+                state.entries.removeValue(forKey: oldest.key)
+            }
+            state.dirtyGeneration &+= 1
+            return (
+                DiskEnvelope(schemaVersion: 1, nextTick: state.nextTick, entries: state.entries),
+                state.dirtyGeneration
+            )
+        }
+
+        if let scheduled {
+            let actor = persistenceActor
+            Task {
+                await actor.scheduleWrite(scheduled.envelope, generation: scheduled.generation)
+            }
+        }
+    }
+
+    /// Flushes any pending debounced disk write immediately off-MainActor.
+    public func flushPendingPersistence() async {
+        let snapshot: (envelope: DiskEnvelope?, generation: UInt64) = stateLock.withLock { state in
+            guard state.dirtyGeneration > 0 else { return (nil, 0) }
+            state.dirtyGeneration &+= 1
+            return (
+                DiskEnvelope(schemaVersion: 1, nextTick: state.nextTick, entries: state.entries),
+                state.dirtyGeneration
+            )
+        }
+        await persistenceActor.flushNow(snapshot.envelope, generation: snapshot.generation)
+    }
+
+    public func clearAll() async {
+        let clearGen: UInt64 = stateLock.withLock { state in
+            state.entries.removeAll()
+            state.dirtyGeneration &+= 1
+            return state.dirtyGeneration
+        }
+        await persistenceActor.clearDiskFile(generation: clearGen)
+    }
+
+    func persistedWriteMetricsForTesting() async -> (writes: Int, lastWriteOffMain: Bool) {
+        await persistenceActor.testingMetrics()
+    }
+}
+
 /// Descriptor for a single background image lookahead prefetch request.
 public struct RemoteImagePrefetchRequest: Hashable, Sendable {
     public let url: URL
@@ -145,6 +396,20 @@ public final class RemoteImageCache: @unchecked Sendable {
         maxPixelSize: Int = RemoteImageCache.defaultMaxPixelSize
     ) {
         storeInMemory(image, forKey: memoryCacheKey(for: url, maxPixelSize: maxPixelSize))
+        ImageAspectRatioCache.shared.record(pixelSize: Self.pixelDimensions(of: image), for: url)
+    }
+
+    static func pixelDimensions(of image: UIImage) -> CGSize {
+        let scale = image.scale > 0 ? image.scale : 1
+        let width = image.size.width * scale
+        let height = image.size.height * scale
+        if width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        }
+        if let cgImage = image.cgImage, cgImage.width > 0, cgImage.height > 0 {
+            return CGSize(width: CGFloat(cgImage.width), height: CGFloat(cgImage.height))
+        }
+        return .zero
     }
 
     /// Synchronous Tier-1 memory-only (`NSCache`) lookup for instant Frame-0 rendering.
@@ -292,9 +557,14 @@ public final class RemoteImageCache: @unchecked Sendable {
         bypassCache: Bool = false
     ) async -> ImageLoadOutcome {
         if LiveServicesManager.isFirstPartyAPILocation(url) {
-            return await loadSignedArtwork(url: url, maxPixelSize: maxPixelSize)
+            let signedOutcome = await loadSignedArtwork(url: url, maxPixelSize: maxPixelSize)
+            if let img = signedOutcome.image {
+                ImageAspectRatioCache.shared.record(pixelSize: Self.pixelDimensions(of: img), for: url)
+            }
+            return signedOutcome
         }
         if !bypassCache, let mem = memoryImage(for: url, maxPixelSize: maxPixelSize) {
+            ImageAspectRatioCache.shared.record(pixelSize: Self.pixelDimensions(of: mem), for: url)
             return ImageLoadOutcome(image: mem, cacheSource: .memory, errorCategory: nil)
         }
 
@@ -451,6 +721,7 @@ public final class RemoteImageCache: @unchecked Sendable {
         }
 
         if !bypassCache, let image = loadDiskImage(diskKey: diskKey, memoryKey: memoryKey, maxPixelSize: maxPixelSize) {
+            ImageAspectRatioCache.shared.record(pixelSize: Self.pixelDimensions(of: image), for: url)
             return ImageLoadOutcome(image: image, cacheSource: .disk, errorCategory: nil)
         }
 
@@ -588,6 +859,11 @@ public final class RemoteImageCache: @unchecked Sendable {
             }
 
             store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+            let decodedPixels = Self.pixelDimensions(of: image)
+            ImageAspectRatioCache.shared.record(pixelSize: decodedPixels, for: url)
+            if fetchURL != url {
+                ImageAspectRatioCache.shared.record(pixelSize: decodedPixels, for: fetchURL)
+            }
             return ImageLoadOutcome(
                 image: image,
                 cacheSource: .network,
@@ -611,6 +887,13 @@ public final class RemoteImageCache: @unchecked Sendable {
                maxPixelSize: maxPixelSize,
                usedArticleReferer: usedArticleReferer
            ) {
+            if let img = rescued.image {
+                let decodedPixels = Self.pixelDimensions(of: img)
+                ImageAspectRatioCache.shared.record(pixelSize: decodedPixels, for: url)
+                if fetchURL != url {
+                    ImageAspectRatioCache.shared.record(pixelSize: decodedPixels, for: fetchURL)
+                }
+            }
             return rescued
         }
 
@@ -667,6 +950,10 @@ public final class RemoteImageCache: @unchecked Sendable {
                 return nil
             }
             store(data, image: image, diskKey: diskKey, memoryKey: memoryKey)
+            ImageAspectRatioCache.shared.record(
+                pixelSize: Self.pixelDimensions(of: image),
+                for: imageURL
+            )
             return ImageLoadOutcome(
                 image: image,
                 cacheSource: .network,
@@ -943,6 +1230,10 @@ public struct CachedRemoteImage<Content: View, Placeholder: View, Failure: View>
             let elapsedMS = timer.elapsedMilliseconds()
             let statusBucket = ReliabilityErrorCategory.httpStatusBucket(for: outcome.httpStatus)
             if let fetched = outcome.image {
+                ImageAspectRatioCache.shared.record(
+                    pixelSize: RemoteImageCache.pixelDimensions(of: fetched),
+                    for: url
+                )
                 loadedImage = fetched
                 loadedURL = url
                 didFail = false

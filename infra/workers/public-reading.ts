@@ -41,7 +41,8 @@ export function reviewedArticle(url: string): boolean {
 }
 
 export const READING_PREFIX = "cache/discover-public/v1/";
-export const READING_TTL = 26 * 3600_000;
+export const READING_TTL = 48 * 3600_000;
+export const PROOF_REUSE_MAX_AGE = 18 * 3600_000;
 export const readingKey = (url: string) => READING_PREFIX + sha256HexSync(url);
 
 export const PUBLISHED_READING_KEY = "discover/publication/v1/current.json";
@@ -111,9 +112,22 @@ export function isFreshProof(uploaded: Date, now = Date.now()) {
 
 interface ReadingEnv {
   DISCOVER_AUTOMATIC_READING?: string;
+  DISCOVER_READ_ONLY_PUBLICATION?: string;
   CONTENT_BUCKET?: R2Bucket;
   DISCOVER_PUBLIC_READING?: string;
 }
+
+export function usesPublishedReadingCatalog(
+  env: Pick<ReadingEnv, "DISCOVER_AUTOMATIC_READING" | "DISCOVER_READ_ONLY_PUBLICATION">,
+): boolean {
+  return env.DISCOVER_AUTOMATIC_READING === "true" || env.DISCOVER_READ_ONLY_PUBLICATION === "true";
+}
+
+const PUBLISHED_READING_FALLBACK_TTL_MS = 5 * 60_000;
+const publishedReadingFallbackByBucket = new WeakMap<
+  R2Bucket,
+  { snapshot: DiscoverCatalogSnapshot; storedAt: number }
+>();
 
 export type ReadingFilter = (card: {canonical_url?: unknown; url?: unknown; content_kind?: unknown; source_domain?: unknown}) => boolean;
 
@@ -166,12 +180,35 @@ export function getSnapshotByUrl(
 }
 
 export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
-  if (env.DISCOVER_AUTOMATIC_READING !== "true" || !env.CONTENT_BUCKET) return null;
-  const [obj, facts] = await Promise.all([env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY), rssOnlyOrigins(env.CONTENT_BUCKET)]);
+  if (!usesPublishedReadingCatalog(env) || !env.CONTENT_BUCKET) return null;
+  const bucket = env.CONTENT_BUCKET;
+  let obj: R2ObjectBody | null;
+  let facts: ReadonlySet<string>;
+  try {
+    [obj, facts] = await Promise.all([
+      bucket.get(PUBLISHED_READING_KEY),
+      rssOnlyOrigins(bucket),
+    ]);
+  } catch (error) {
+    console.warn("discover_published_reading_read_fallback", error instanceof Error ? error.message : String(error));
+    const cached = publishedReadingFallbackByBucket.get(bucket);
+    if (cached && Date.now() - cached.storedAt < PUBLISHED_READING_FALLBACK_TTL_MS) {
+      const fallbackFacts = await rssOnlyOrigins(bucket).catch(() => new Set<string>());
+      const result = cached.snapshot;
+      const recent = currentEdition(result);
+      const items = result.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
+        !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
+        ? recent && chartEpisode(i) : !rssOnlyItem(i, fallbackFacts)));
+      return { ...result, items, item_count: items.length,
+        podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
+    }
+    return null;
+  }
   // Without an official edition the product must not fall back to unselected collection metadata.
   if (!obj) return null;
   const result = await obj.json<DiscoverCatalogSnapshot>();
   if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
+  publishedReadingFallbackByBucket.set(bucket, { snapshot: result, storedAt: Date.now() });
   const recent = currentEdition(result);
   const items = result.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
     !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
@@ -216,11 +253,19 @@ async function headReadingProof(
 export interface BoundedReadingProofOptions {
   urls: ReadonlySet<string>;
   maxWindowSize?: number;
+  maxConcurrency?: number;
   requestCache?: DiscoverRequestProofCache;
   observation?: {
     proofAvailable?(): void;
     proofFailed(error?: unknown): void;
   };
+}
+
+export interface BoundedReadingProofStats {
+  freshCount: number;
+  staleCount: number;
+  missingCount: number;
+  failedCount: number;
 }
 
 /**
@@ -231,21 +276,28 @@ export async function prepareBoundedReadingFilter(
   env: ReadingEnv,
   snapshot: DiscoverCatalogSnapshot | undefined,
   options: BoundedReadingProofOptions,
-): Promise<{ ready: boolean; eligible: ReadingFilter; freshAt: (card: Parameters<ReadingFilter>[0], at: number) => boolean }> {
+): Promise<{
+  ready: boolean;
+  eligible: ReadingFilter;
+  freshAt: (card: Parameters<ReadingFilter>[0], at: number) => boolean;
+  stats: BoundedReadingProofStats;
+}> {
   const ownerPermits: ReadingFilter = card =>
     !(typeof card.source_domain === "string" && discoverOwnerPaywallHeld(card.source_domain)) &&
     !(typeof (card.canonical_url || card.url) === "string" && discoverOwnerPaywallUrl(String(card.canonical_url || card.url)));
+  const stats: BoundedReadingProofStats = { freshCount: 0, staleCount: 0, missingCount: 0, failedCount: 0 };
   if (env.DISCOVER_PUBLIC_READING !== "true") {
-    return { ready: true, eligible: ownerPermits, freshAt: () => true };
+    return { ready: true, eligible: ownerPermits, freshAt: () => true, stats };
   }
   const maxWindowSize = options.maxWindowSize ?? 200;
   let ready = false;
   const keys = new Set<string>();
   const uploads = new Map<string, Date>();
   let episodeEdition: Date | undefined;
-  const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
+  const usePublished = usesPublishedReadingCatalog(env);
+  const episodes = usePublished ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
-  let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
+  let approved: Set<string> | undefined = usePublished ? new Set() : undefined;
   if (bucket && typeof bucket.head === "function") {
     try {
       if (options.urls.size > maxWindowSize) throw new Error("related_proof_window_too_large");
@@ -276,14 +328,54 @@ export async function prepareBoundedReadingFilter(
       const exact = [...options.urls].filter(url =>
         approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url));
       const uniqueKeys = [...new Set(exact.map(readingKey))];
-      for (let i = 0; i < uniqueKeys.length; i += 6) {
-        await Promise.all(uniqueKeys.slice(i, i + 6).map(async key => {
-          const uploaded = await headReadingProof(bucket, key, options.requestCache);
+      let lastTransientError: unknown;
+      let transientFailures = 0;
+      const headConcurrency = options.maxConcurrency ?? (maxWindowSize <= 20 ? 6 : 16);
+      const retryIsolatedHead = uniqueKeys.length > 2;
+      for (let i = 0; i < uniqueKeys.length; i += headConcurrency) {
+        await Promise.all(uniqueKeys.slice(i, i + headConcurrency).map(async key => {
+          let uploaded: Date | null;
+          try {
+            uploaded = await headReadingProof(bucket, key, options.requestCache);
+          } catch (error) {
+            if (error instanceof Error && error.message === "invalid_related_r2_proof") {
+              throw error;
+            }
+            if (!retryIsolatedHead) {
+              transientFailures += 1;
+              lastTransientError = error;
+              return;
+            }
+            // Retry once for isolated transient R2 HEAD errors before dropping only this URL.
+            try {
+              uploaded = await headReadingProof(bucket, key, options.requestCache);
+            } catch (retryError) {
+              if (retryError instanceof Error && retryError.message === "invalid_related_r2_proof") {
+                throw retryError;
+              }
+              transientFailures += 1;
+              lastTransientError = retryError;
+              return;
+            }
+          }
           if (uploaded) uploads.set(key, uploaded);
+          else stats.missingCount += 1;
         }));
       }
+      stats.failedCount = transientFailures;
+      const outageThreshold = uniqueKeys.length <= 2 ? 1 : Math.max(2, Math.floor(uniqueKeys.length * 0.25));
+      if (uniqueKeys.length > 0 && transientFailures >= outageThreshold) {
+        throw lastTransientError ?? new Error("discover_proof_head_outage");
+      }
       const now = Date.now();
-      for (const [key, uploaded] of uploads) if (isFreshProof(uploaded, now)) keys.add(key);
+      for (const [key, uploaded] of uploads) {
+        if (isFreshProof(uploaded, now)) {
+          keys.add(key);
+          stats.freshCount += 1;
+        } else {
+          stats.staleCount += 1;
+        }
+      }
       options.observation?.proofAvailable?.();
       ready = true;
     } catch (error) {
@@ -312,7 +404,7 @@ export async function prepareBoundedReadingFilter(
     const uploaded = typeof url === "string" ? uploads.get(readingKey(url)) : undefined;
     return !!uploaded && isFreshProof(uploaded, at);
   };
-  return { ready, eligible, freshAt };
+  return { ready, eligible, freshAt, stats };
 }
 
 // Only a completed authoritative check can establish that a selection is empty.
@@ -337,9 +429,10 @@ export async function prepareReadingFilter(
   if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: ownerPermits };
   let ready = false;
   const keys = new Set<string>();
-  const episodes = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set<string>() : undefined;
+  const usePublished = usesPublishedReadingCatalog(env);
+  const episodes = usePublished ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
-  let approved: Set<string> | undefined = env.DISCOVER_AUTOMATIC_READING === "true" ? new Set() : undefined;
+  let approved: Set<string> | undefined = usePublished ? new Set() : undefined;
   if (bucket) {
     try {
       const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);

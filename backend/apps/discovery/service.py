@@ -2103,6 +2103,12 @@ def build_discover_feed(
             user,
             dismissed_article_ids=suppression.articles,
         ),
+        # Additive (backward-compatible) projection of the reader's active entity-level
+        # "Not interested" dismissals so hybrid Edge serving can suppress stale R2 cards by
+        # author slug, lowercase source domain, or topic slug. Sorted for deterministic output.
+        "dismissed_authors": sorted(suppression.authors),
+        "dismissed_sources": sorted(suppression.sources),
+        "dismissed_topics": sorted(suppression.topics),
     }
 
     # Persist snapshot for active users / cold-start (invalidated immediately on feedback/preferences/reset).
@@ -2158,12 +2164,29 @@ def build_discover_feed(
             "generated_at": ts,
             "expires_at": expires_at,
         }
-        DiscoverRecommendationSnapshot.objects.bulk_create(
-            [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
-            update_conflicts=True,
-            unique_fields=["snapshot_scope_key"],
-            update_fields=[*snapshot_values, "updated_at"],
-        )
+        try:
+            # Savepoint when nested in an outer atomic block so a failed best-effort snapshot
+            # write cannot poison the caller's transaction; the GET must still return 200.
+            with transaction.atomic():
+                DiscoverRecommendationSnapshot.objects.bulk_create(
+                    [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
+                    update_conflicts=True,
+                    unique_fields=["snapshot_scope_key"],
+                    update_fields=[*snapshot_values, "updated_at"],
+                )
+        except DatabaseError as exc:
+            logger.warning(
+                "discover_snapshot_persist_failed",
+                extra={
+                    "event": "discover_snapshot_persist_failed",
+                    "snapshot_scope_key": scope_key,
+                    "user_id": str(user.id) if user is not None else None,
+                    "ranking_engine": ranking_engine,
+                    "personalization_state": personalization_state,
+                    "error_class": type(exc).__name__,
+                },
+            )
+            return result
         with _recent_snapshots_lock:
             if (
                 snapshot_cache_key not in _recent_snapshots

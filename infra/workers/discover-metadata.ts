@@ -11,6 +11,10 @@ import {
 } from "./discover-media";
 
 export const DISCOVER_CATALOG_R2_KEY = "discover/catalog_v1.json";
+export const DISCOVER_CATALOG_WITNESS_PREFIX = "discover/catalog-witness/v1/";
+export function discoverCatalogWitnessKey(day: string): string {
+  return `${DISCOVER_CATALOG_WITNESS_PREFIX}${day}.json`;
+}
 const DISCOVER_METADATA_TASK_PREFIX = "discover/metadata-tasks/v1/";
 const DISCOVER_METADATA_LEASE_MS = 90_000;
 const DISCOVER_METADATA_STALE_QUEUE_MS = 2 * 60 * 60 * 1000;

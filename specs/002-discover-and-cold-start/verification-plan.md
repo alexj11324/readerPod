@@ -1,5 +1,7 @@
 # Issue #12 verification plan for Substack RSS
 
+**FR-008 evergreen recommendations.** Run the same dated stories from `evals/discover-evergreen.json` through the Django scorer and the Worker shelves. Hold quality and interests constant. Compare the fraction of initial freshness retained, since the two rankers use different scales. Vary input order and age, including articles several years old. Check that old essays stay eligible and fresh essays win on otherwise equal evidence.
+
 **FR-019 refresh.** Run Django discovery tests and Worker typecheck/tests. Compare a seeded full feed to the authenticated projection; assert identical consumed cards, dismissals, saved flags and disabled preferences. Inspect captured queries for discarded rails and article bodies. Count by-key writes on warm canonical hits, verify the live author and test stale and aliased keys. Benchmark the same isolated 303-card fixture before/after (report query counts and synthetic timing separately from production). Confirm the normal signed-in merge still checks readable URLs and retains its malformed/unavailable backend fallback.
 
 **#405 retired publication path.** With synthetic raw-only state and no official object, verify typed unavailable and no raw read by the serving path. Run an ordinary acquisition tick and verify no write to the official key before the canonical publisher; then complete the queued cycle and verify the official edition, while retaining eligible older content and existing withdrawal/CAS behavior. Confirm the exact automatically deployed versions with passive readback only.
@@ -7,6 +9,8 @@
 [FR-014 and acceptance criteria](spec.md#issue-12-acceptance-for-substack-rss) apply to acquisition of author bibliographies. Reader-initiated article imports, access controls and other publishers' acquisition rules remain unchanged.
 
 ## Regression checks
+
+For 5-Min Reads, replay the same article IDs from `ios/Tests/DiscoverReadingTime.json` through the Worker and iOS feed decoder. Vary card order and section page size. Verify that every quick read survives the round trip, six-minute and untimed articles stay eligible for general recommendations, and no longer item fills an empty short-read slot. Check the first feed, continuation pages and the dedicated section.
 
 Run `npm run typecheck` and `npm test` in `infra/`. Exercise these cases for both a hosted publication and a verified custom domain. Record the request destinations and emitted queue messages as well as the resulting works.
 

@@ -49,6 +49,7 @@ public extension ReaderPodAppStore {
                 title: section.title,
                 subtitle: section.subtitle,
                 isPersonalized: section.isPersonalized,
+                hasMore: section.hasMore,
                 items: filteredItems
             )
         }
@@ -142,7 +143,11 @@ public extension ReaderPodAppStore {
                     return true
                 }
             case .source(let domain):
-                if card.sourceDomain.caseInsensitiveCompare(domain) == .orderedSame {
+                let lhs = AuthorIdentityMatcher.normalizedDomain(from: card.sourceDomain)
+                let rhs = AuthorIdentityMatcher.normalizedDomain(from: domain)
+                if !lhs.isEmpty && !rhs.isEmpty {
+                    if lhs == rhs { return true }
+                } else if card.sourceDomain.caseInsensitiveCompare(domain) == .orderedSame {
                     return true
                 }
             case .topic(let topic):
@@ -465,11 +470,26 @@ public extension ReaderPodAppStore {
             if existing.state != .queue {
                 moveItem(existing.id, to: .queue)
             }
+            if let existingIdx = items.firstIndex(where: { $0.id == existing.id }) {
+                var mergedExisting = items[existingIdx]
+                syncReadingStateAndProgress(from: item, into: &mergedExisting)
+                items[existingIdx] = mergedExisting
+                rekeyAnnotations(
+                    fromItemID: item.id,
+                    oldArticleID: item.articleID,
+                    toItemID: mergedExisting.id,
+                    newArticleID: mergedExisting.articleID,
+                    title: mergedExisting.title,
+                    sourceDomain: mergedExisting.sourceDomain
+                )
+                persist(mergedExisting, includeContent: false)
+                return mergedExisting
+            }
             return self.item(for: existing.id) ?? existing
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let newItem = LibraryItemViewModel(
+        var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: item.articleID,
             sourceType: item.sourceType,
@@ -501,6 +521,7 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             contentVersion: item.contentVersion
         )
+        syncReadingStateAndProgress(from: item, into: &newItem)
         items.insert(newItem, at: 0)
         rekeyAnnotations(
             fromItemID: item.id,
@@ -825,6 +846,15 @@ public extension ReaderPodAppStore {
         }
         lastDismissedTarget = target
         lastDismissedItemURL = resolvedURL?.isEmpty == false ? resolvedURL : nil
+        if let cardDomain = card?.sourceDomain.trimmingCharacters(in: .whitespacesAndNewlines), !cardDomain.isEmpty {
+            lastDismissedSourceDomain = cardDomain
+        } else if case .source(let domain) = target {
+            lastDismissedSourceDomain = domain
+        } else {
+            lastDismissedSourceDomain = nil
+        }
+
+        let postPruneGeneration = discoverService.currentCacheGeneration()
 
         liveDiscoverSections = liveDiscoverSections.compactMap { liveSection in
             let remaining = liveSection.items.filter { item in
@@ -845,6 +875,7 @@ public extension ReaderPodAppStore {
                 title: liveSection.title,
                 subtitle: liveSection.subtitle,
                 isPersonalized: liveSection.isPersonalized,
+                hasMore: liveSection.hasMore,
                 items: remaining
             )
         }
@@ -864,6 +895,10 @@ public extension ReaderPodAppStore {
             guard !remaining.isEmpty else { return nil }
             return DiscoverSectionModel(key: sectionModel.key, items: remaining)
         }
+        if visibleLiveDiscoverSections.isEmpty {
+            discoverErrorMessage = nil
+            discoverErrorCategory = nil
+        }
 
         if let resolvedURL, !resolvedURL.isEmpty {
             let signal: DiscoverSignalKind = if case .article = target { .thumbsDown } else { .dismiss }
@@ -872,49 +907,95 @@ public extension ReaderPodAppStore {
                 itemURL: resolvedURL,
                 section: section,
                 topics: card?.topics ?? [],
-                sourceDomain: card?.sourceDomain
+                sourceDomain: card?.sourceDomain ?? lastDismissedSourceDomain,
+                skipImmediateCacheMutation: true,
+                expectedCacheGeneration: postPruneGeneration
             )
         } else {
             let service = discoverService
             trackPendingDiscoverSignal {
-                await service.persistCurrentCacheEnvelope()
+                await service.persistCurrentCacheEnvelope(expectedGeneration: postPruneGeneration)
             }
         }
     }
 
     func undoLastNotInterested() {
         guard let last = lastDismissedTarget else { return }
+        let savedItemURL = lastDismissedItemURL
+        let savedDomain = lastDismissedSourceDomain
         dismissedDiscoverTargets.removeAll { $0 == last }
         if let backup = lastDismissedFeedBackup {
             liveDiscoverSections = backup.liveSections
             discoverCatalog = backup.catalog
             if let restoredCache = backup.cachedResponse {
                 discoverService.restoreCachedFeedImmediately(restoredCache)
+                let restoredGeneration = discoverService.currentCacheGeneration()
                 let service = discoverService
                 trackPendingDiscoverSignal {
-                    await service.persistCurrentCacheEnvelope()
+                    await service.persistCurrentCacheEnvelope(expectedGeneration: restoredGeneration)
                 }
             }
         }
-        if case .article = last, let itemURL = lastDismissedItemURL, !itemURL.isEmpty {
-            recordDiscoverSignal(.undoNotInterested, itemURL: itemURL)
+
+        let undoURL: String? = {
+            if let savedItemURL, !savedItemURL.isEmpty { return savedItemURL }
+            if case .source(let domain) = last {
+                let normalized = AuthorIdentityMatcher.normalizedDomain(from: domain)
+                return normalized.isEmpty ? nil : "https://\(normalized)"
+            }
+            return nil
+        }()
+        let undoTopics: [String] = if case .topic(let topic) = last { [topic] } else { [] }
+        let undoDomain: String? = {
+            if case .source(let domain) = last { return domain }
+            return savedDomain
+        }()
+        if let undoURL, !undoURL.isEmpty {
+            let restoredGeneration = discoverService.currentCacheGeneration()
+            recordDiscoverSignal(
+                .undoNotInterested,
+                itemURL: undoURL,
+                topics: undoTopics,
+                sourceDomain: undoDomain,
+                skipImmediateCacheMutation: true,
+                expectedCacheGeneration: restoredGeneration
+            )
         }
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
     }
 
     func dismissNotInterestedToast() {
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
     }
 
+    func removeDismissedTarget(_ target: NotInterestedTarget) {
+        dismissedDiscoverTargets.removeAll { $0 == target }
+        if lastDismissedTarget == target {
+            dismissNotInterestedToast()
+        }
+        discoverService.markFeedCacheStaleImmediately()
+        if !isOfflineMode {
+            Task { [weak self] in
+                await self?.fetchDiscoverFromCloud(forceRefresh: true)
+            }
+        }
+    }
+
     func resetPersonalization() {
+        personalizationEnabled = true
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
+        discoverErrorMessage = nil
+        discoverErrorCategory = nil
         discoverService.markFeedCacheStaleImmediately()
         bannerMessage = String(localized: "Personalization history and dismissals reset.")
     }

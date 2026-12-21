@@ -24,6 +24,7 @@
     "CF_AI_GATEWAY_ID": "readerpod-ai-gateway",
     "AI_GATEWAY_MODEL": "google-vertex-ai/google/gemini-3.8-flash",
     "DISCOVER_PUBLIC_READING": "true",
+    "DISCOVER_READ_ONLY_PUBLICATION": "true",
     "DISCOVER_JEV_PERSONALIZED_RERANK": "false",
     "DISCOVER_AUTOMATIC_READING": "false",
     "DISCOVER_DAILY_AUTHOR_RSS": "false",

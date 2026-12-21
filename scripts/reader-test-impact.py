@@ -31,6 +31,28 @@ IGNORED = re.compile(
 )
 CHECK_PARTS = re.compile(IGNORED.pattern + r"|\s+", IGNORED.flags)
 BRACES = re.compile(r"[{}]")
+UNARY = {
+    "XCTAssert",
+    "XCTAssertTrue",
+    "XCTAssertFalse",
+    "XCTAssertNil",
+    "XCTAssertNotNil",
+    "XCTAssertNoThrow",
+    "XCTAssertThrowsError",
+    "XCTUnwrap",
+    "#expect",
+    "#require",
+}
+BINARY = {
+    "XCTAssertEqual",
+    "XCTAssertNotEqual",
+    "XCTAssertIdentical",
+    "XCTAssertNotIdentical",
+    "XCTAssertGreaterThan",
+    "XCTAssertGreaterThanOrEqual",
+    "XCTAssertLessThan",
+    "XCTAssertLessThanOrEqual",
+}
 
 
 def git(*args, root=ROOT):
@@ -79,6 +101,32 @@ def declarations(source):
     return members
 
 
+def expectation(name, args):
+    if (name in {"XCTAssert", "XCTAssertTrue", "#expect", "#require"} and args[0] == "true") or (
+        name == "XCTAssertFalse" and args[0] == "false"
+    ):
+        return None
+    # Only a literal in a known diagnostic position is safe to discard. For
+    # example, in XCTAssertEqual(text, "a b", "hint") only "hint" is optional.
+    if name in UNARY or name in BINARY:
+        message = 1 if name in UNARY else 2
+        if name in BINARY and len(args) > 2 and args[2].startswith("accuracy:"):
+            message += 1
+        # Pair<A, B>.label can look like two arguments. In ambiguous
+        # cases keep the entire expression, especially an expected string.
+        if (
+            message < len(args)
+            and args[message].startswith(('"', "#"))
+            and IGNORED.fullmatch(args[message])
+            and not any(
+                "<" in value and ">" in "".join(args[i + 1 : message])
+                for i, value in enumerate(args[:message])
+            )
+        ):
+            del args[message]
+    return name + "(" + ",".join(args) + ")"
+
+
 def checks(method):
     # Keep strings in comparisons. Ignore parentheses in them and comments, so
     # a multiline comparison moved to a new line is still the same assertion.
@@ -86,21 +134,24 @@ def checks(method):
     result = collections.Counter()
     for start in CHECK.finditer(stripped):
         level = 1
+        boundaries = [start.end() - 1]
         for i in range(start.end(), len(stripped)):
-            level += (stripped[i] == "(") - (stripped[i] == ")")
+            level += (stripped[i] in "([{") - (stripped[i] in ")]}")
+            if level == 1 and stripped[i] == ",":
+                boundaries.append(i)
             if level == 0:
                 # Whitespace in an expected article is reader content. Only drop
                 # comments and spacing outside Swift literals.
-                expr = CHECK_PARTS.sub(
-                    lambda part: "" if part[0].isspace() or part[0].startswith("/") else part[0],
-                    method[start.start() : i + 1],
-                )
-                if expr not in {
-                    "#expect(true)",
-                    "XCTAssert(true)",
-                    "XCTAssertTrue(true)",
-                    "XCTAssertFalse(false)",
-                }:
+                boundaries.append(i)
+                args = [
+                    CHECK_PARTS.sub(
+                        lambda part: "" if part[0].isspace() or part[0].startswith("/") else part[0],
+                        method[boundaries[index] + 1 : right],
+                    )
+                    for index, right in enumerate(boundaries[1:])
+                ]
+                expr = expectation(start[0][:-1].rstrip(), args)
+                if expr:
                     result[expr] += 1
                 break
     return result
@@ -388,6 +439,7 @@ def main():
                 args.head or "HEAD",
                 "--",
                 "scripts/reader-test-impact.py",
+                "scripts/verify-focused-tests.py",
                 ".github/workflows/ios-ci.yml",
             ).strip()
         ):

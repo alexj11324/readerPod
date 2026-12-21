@@ -25,6 +25,8 @@ public final class ReaderPodAppStore {
     private static let queueSortDefaultsKey = "readerpod.library.queueSort"
     private static let personalizationEnabledDefaultsKey = "readerpod.discover.personalizationEnabled"
     private static let dismissedDiscoverTargetsDefaultsKey = "readerpod.discover.dismissedTargets.v1"
+    public static let preferredDiscoverTopicsDefaultsKey = "readerpod.discover.preferredTopics"
+    private static let legacyDiscoverFeedbackKeyPrefix = "readerpod.discover.feedback."
     private static let readingActivityTimestampsDefaultsKey = "readerpod.readingActivity.lastReadAt.v1"
     private static let getStartedDismissedDefaultsKey = "readerpod.getStartedDismissed"
     private static let saveFromPhoneDefaultsKey = "readerpod.hasEnabledSaveFromPhone"
@@ -264,6 +266,10 @@ public final class ReaderPodAppStore {
         didSet {
             guard !isHydratingPersistedState else { return }
             UserDefaults.standard.set(personalizationEnabled, forKey: Self.personalizationEnabledDefaultsKey)
+            if visibleLiveDiscoverSections.isEmpty {
+                discoverErrorMessage = nil
+                discoverErrorCategory = nil
+            }
         }
     }
     public var dismissedDiscoverTargets: [NotInterestedTarget] = [] {
@@ -274,6 +280,7 @@ public final class ReaderPodAppStore {
     }
     public var lastDismissedTarget: NotInterestedTarget? = nil
     public var lastDismissedItemURL: String? = nil
+    @ObservationIgnored internal var lastDismissedSourceDomain: String? = nil
     public var discoverTabReselectionRevision: Int = 0
     @ObservationIgnored internal var lastDismissedFeedBackup: (
         liveSections: [LiveDiscoverSectionModel],
@@ -288,6 +295,7 @@ public final class ReaderPodAppStore {
     @ObservationIgnored private var isFetchingDiscoverFromCloud: Bool = false
     @ObservationIgnored private var discoverFetchRequestID: UInt64 = 0
     @ObservationIgnored private var pendingDiscoverSignalTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var lastReconciledDiscoverLease: LiveServicesManager.ProductReadLease? = nil
 
     public var appearance = ReaderAppearanceSettings() {
         didSet {
@@ -378,6 +386,7 @@ public final class ReaderPodAppStore {
     private let interactiveAPIClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
     @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var articleReadingStatesByKey: [String: ArticleReadingStateRecord] = [:]
     internal let spotlightIndexService: CoreSpotlightIndexService
     internal let discoverService: LiveDiscoverService
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
@@ -412,12 +421,9 @@ public final class ReaderPodAppStore {
         self.discoverService = discoverService
         self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
         if spotlightIndexService === CoreSpotlightIndexService.shared {
-            self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
-                forKey: SpotlightPrivacySettings.enabledDefaultsKey
-            )
-            self.includePrivateSpotlightContent = UserDefaults.standard.bool(
-                forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey
-            )
+            let settings = UserDefaultsSpotlightSettingsStore().loadSettings()
+            self.isSpotlightIndexingEnabled = settings.isSpotlightIndexingEnabled
+            self.includePrivateSpotlightContent = settings.includePrivateNewslettersAndDocs
         }
         if let apiBaseURL {
             let resolvedTokenProvider = authTokenProvider ?? StaticAuthTokenProvider(token: nil)
@@ -478,6 +484,7 @@ public final class ReaderPodAppStore {
         self.lastReadTimestamps = Self.loadPersistedReadingActivityTimestamps()
 
         loadOrSeedFromDatabase(seedItems: seedItems)
+        loadPersistedArticleReadingStates()
         purgePoisonedGmailItems()
         normalizePersistedAuthors()
         deduplicateLibraryItems()
@@ -585,6 +592,14 @@ public final class ReaderPodAppStore {
         } else {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
             newsletterForwardingAddress = ""
+        }
+        let previousLease = lastReconciledDiscoverLease
+        lastReconciledDiscoverLease = lease
+        if signedIn, let lease, lease != previousLease || discoverErrorCategory == .unauthorized {
+            discoverService.markFeedCacheStaleImmediately()
+            Task { [weak self] in
+                await self?.refreshDiscoverIfStale()
+            }
         }
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil
         lastReconciledSpotlightAccountID = currentAccountID
@@ -707,13 +722,20 @@ public final class ReaderPodAppStore {
         annotations = []
         folioThreads = [:]
         lastReadTimestamps = [:]
+        articleReadingStatesByKey = [:]
         dismissedDiscoverTargets = []
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
+        lastReconciledDiscoverLease = nil
         openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
+        discoverErrorMessage = nil
+        discoverErrorCategory = nil
+        personalizationEnabled = true
+        discoverService.clearCachedFeed()
         selectedArticleID = nil
         userKindleEmail = ""
 
@@ -739,6 +761,9 @@ public final class ReaderPodAppStore {
         defaults.removeObject(forKey: Self.annotationsDefaultsKey)
         defaults.removeObject(forKey: Self.readingActivityTimestampsDefaultsKey)
         defaults.removeObject(forKey: Self.dismissedDiscoverTargetsDefaultsKey)
+        defaults.removeObject(forKey: Self.preferredDiscoverTopicsDefaultsKey)
+        defaults.removeObject(forKey: Self.personalizationEnabledDefaultsKey)
+        Self.clearLegacyDiscoverFeedbackDefaults(in: defaults)
         defaults.removeObject(forKey: "readerpod.gmail.followedSendersJSON")
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncTimestamp")
         defaults.removeObject(forKey: "readerpod.gmail.lastSyncCount")
@@ -769,13 +794,22 @@ public final class ReaderPodAppStore {
         annotations.removeAll()
         folioThreads.removeAll()
         subscriptions.removeAll()
+        articleReadingStatesByKey.removeAll()
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
+        lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
+        lastReconciledDiscoverLease = nil
         openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
+        discoverErrorMessage = nil
+        discoverErrorCategory = nil
+        discoverService.clearCachedFeed()
+        UserDefaults.standard.removeObject(forKey: Self.preferredDiscoverTopicsDefaultsKey)
+        UserDefaults.standard.removeObject(forKey: Self.personalizationEnabledDefaultsKey)
+        Self.clearLegacyDiscoverFeedbackDefaults(in: UserDefaults.standard)
         lastReadTimestamps.removeAll()
         selectedArticleID = nil
         appearance = ReaderAppearanceSettings()
@@ -1410,7 +1444,7 @@ public final class ReaderPodAppStore {
             guard category.shouldPresentToUser else { return }
             discoverErrorCategory = category
             let presentation = category.presentation(context: .discover)
-            if liveDiscoverSections.isEmpty && discoverCatalog.isEmpty {
+            if visibleLiveDiscoverSections.isEmpty {
                 discoverErrorMessage = presentation.message
             } else if forceRefresh {
                 discoverErrorMessage = presentation.cachedNotice
@@ -1442,20 +1476,26 @@ public final class ReaderPodAppStore {
         itemURL: String,
         section: String? = nil,
         topics: [String] = [],
-        sourceDomain: String? = nil
+        sourceDomain: String? = nil,
+        skipImmediateCacheMutation: Bool = false,
+        expectedCacheGeneration: UInt64? = nil
     ) {
         let trimmed = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if signal.removesItemFromFeedCache {
-            let normalizedTarget = LiveDiscoverService.normalizedCanonicalURLKey(trimmed)
-            _ = discoverService.pruneCachedFeedImmediately { card in
-                !normalizedTarget.isEmpty
-                    && LiveDiscoverService.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTarget
+        if !skipImmediateCacheMutation {
+            if signal.removesItemFromFeedCache {
+                let normalizedTarget = LiveDiscoverService.normalizedCanonicalURLKey(trimmed)
+                _ = discoverService.pruneCachedFeedImmediately { card in
+                    !normalizedTarget.isEmpty
+                        && LiveDiscoverService.normalizedCanonicalURLKey(card.canonicalURL) == normalizedTarget
+                }
+            } else if signal.invalidatesFeedFreshness {
+                discoverService.markFeedCacheStaleImmediately()
             }
-        } else if signal.invalidatesFeedFreshness {
-            discoverService.markFeedCacheStaleImmediately()
         }
+
+        let capturedGeneration = expectedCacheGeneration ?? discoverService.currentCacheGeneration()
 
         LiveServicesManager.track(
             "discover_signal_sent",
@@ -1471,7 +1511,8 @@ public final class ReaderPodAppStore {
                 itemURL: trimmed,
                 section: section,
                 topics: topics,
-                sourceDomain: sourceDomain
+                sourceDomain: sourceDomain,
+                expectedCacheGeneration: capturedGeneration
             )
         }
     }
@@ -1557,7 +1598,11 @@ public final class ReaderPodAppStore {
 
     private func applyLiveDiscoverResponse(_ response: LiveDiscoverFeedResponse) {
         let mapped = LiveDiscoverService.mapSections(from: response)
-        guard !mapped.liveSections.isEmpty else { return }
+        guard !mapped.liveSections.isEmpty else {
+            discoverErrorMessage = nil
+            discoverErrorCategory = nil
+            return
+        }
         let filteredLiveSections = mapped.liveSections.compactMap { section -> LiveDiscoverSectionModel? in
             let remaining = section.items.filter { !isCardDismissed($0) }
             guard !remaining.isEmpty else { return nil }
@@ -1566,6 +1611,7 @@ public final class ReaderPodAppStore {
                 title: section.title,
                 subtitle: section.subtitle,
                 isPersonalized: section.isPersonalized,
+                hasMore: section.hasMore,
                 items: remaining
             )
         }
@@ -1624,7 +1670,16 @@ public final class ReaderPodAppStore {
         #endif
     }
 
-    private func preferredDiscoverTopics() -> [String] {
+    internal func preferredDiscoverTopics() -> [String] {
+        if let onboardingTopics = UserDefaults.standard.stringArray(forKey: Self.preferredDiscoverTopicsDefaultsKey) {
+            var seen: Set<String> = []
+            let normalizedOnboarding = onboardingTopics
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                .filter { !$0.isEmpty && seen.insert($0).inserted }
+            if !normalizedOnboarding.isEmpty {
+                return Array(normalizedOnboarding.prefix(8))
+            }
+        }
         var counts: [String: Int] = [:]
         for item in items.prefix(30) {
             for tag in item.tags {
@@ -1640,6 +1695,12 @@ public final class ReaderPodAppStore {
             }
             .prefix(8)
             .map(\.key)
+    }
+
+    private static func clearLegacyDiscoverFeedbackDefaults(in defaults: UserDefaults) {
+        for key in defaults.dictionaryRepresentation().keys where key.hasPrefix(legacyDiscoverFeedbackKeyPrefix) {
+            defaults.removeObject(forKey: key)
+        }
     }
 
     public func replayOnboarding() {
@@ -2191,6 +2252,7 @@ public final class ReaderPodAppStore {
                 if selectedArticleID == loser.id {
                     selectedArticleID = merged.id
                 }
+                syncReadingStateAndProgress(from: loser, into: &merged)
                 rekeyAnnotations(
                     fromItemID: loser.id,
                     oldArticleID: loser.articleID,
@@ -3226,6 +3288,7 @@ public final class ReaderPodAppStore {
             growthCoordinator.recordArticleCompleted(itemID: itemID)
         }
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
+        saveArticleReadingProgress(for: items[index], locatorID: locatorID, ratio: clamped)
         scheduleProgressCloudSync(
             itemID: itemID,
             locatorID: locatorID,
@@ -3234,31 +3297,242 @@ public final class ReaderPodAppStore {
         )
     }
 
+    // MARK: - Per-Article Reading Continuity (Language Mode + Semantic Position)
+
+    private func loadPersistedArticleReadingStates() {
+        guard let records = try? database?.fetchAllArticleReadingStates() else { return }
+        var map: [String: ArticleReadingStateRecord] = Dictionary(minimumCapacity: records.count)
+        for record in records {
+            map[record.articleKey] = record
+        }
+        articleReadingStatesByKey = map
+    }
+
+    public static func canonicalReadingStateKey(for item: LibraryItemViewModel) -> String {
+        ArticleReadingStateRecord.canonicalKey(
+            articleID: item.articleID,
+            canonicalURL: item.canonicalURL,
+            itemID: item.id
+        )
+    }
+
+    internal static func readingStateCandidateKeys(for item: LibraryItemViewModel) -> [String] {
+        var keys: [String] = []
+        var seen = Set<String>()
+        func appendKey(_ candidate: String) {
+            guard !candidate.isEmpty, seen.insert(candidate).inserted else { return }
+            keys.append(candidate)
+        }
+
+        appendKey(canonicalReadingStateKey(for: item))
+        appendKey(
+            ArticleReadingStateRecord.canonicalKey(
+                articleID: "",
+                canonicalURL: item.canonicalURL,
+                itemID: ""
+            )
+        )
+
+        let trimmedArticleID = item.articleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedArticleID.isEmpty {
+            appendKey("art:\(trimmedArticleID)")
+            appendKey("item:\(trimmedArticleID)")
+        }
+
+        let trimmedItemID = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedItemID.isEmpty {
+            appendKey("item:\(trimmedItemID)")
+            appendKey("art:\(trimmedItemID)")
+        }
+        return keys
+    }
+
+    private func persistReadingState(_ record: ArticleReadingStateRecord, mirroringFor item: LibraryItemViewModel) {
+        let primaryKey = record.articleKey
+        guard !primaryKey.isEmpty else { return }
+        articleReadingStatesByKey[primaryKey] = record
+        try? database?.saveArticleReadingState(record)
+
+        let urlKey = ArticleReadingStateRecord.canonicalKey(
+            articleID: "",
+            canonicalURL: item.canonicalURL,
+            itemID: ""
+        )
+        if !urlKey.isEmpty, urlKey != primaryKey {
+            var mirrored = record
+            mirrored.articleKey = urlKey
+            articleReadingStatesByKey[urlKey] = mirrored
+            try? database?.saveArticleReadingState(mirrored)
+        }
+    }
+
+    public func savedReadingState(for item: LibraryItemViewModel) -> ArticleReadingStateRecord? {
+        let candidates = Self.readingStateCandidateKeys(for: item)
+        var best: ArticleReadingStateRecord?
+        for key in candidates {
+            guard let hit = articleReadingStatesByKey[key] else { continue }
+            if var currentBest = best {
+                if currentBest.languageMode == nil, let mode = hit.languageMode {
+                    currentBest.languageMode = mode
+                    currentBest.targetLanguage = currentBest.targetLanguage ?? hit.targetLanguage
+                }
+                if hit.progressRatio > currentBest.progressRatio {
+                    currentBest.progressRatio = hit.progressRatio
+                    if let loc = hit.progressLocatorID, !loc.isEmpty {
+                        currentBest.progressLocatorID = loc
+                    }
+                } else if currentBest.progressLocatorID == nil, let loc = hit.progressLocatorID, !loc.isEmpty {
+                    currentBest.progressLocatorID = loc
+                }
+                best = currentBest
+            } else {
+                best = hit
+            }
+        }
+        return best
+    }
+
+    internal func syncReadingStateAndProgress(
+        from source: LibraryItemViewModel,
+        into target: inout LibraryItemViewModel
+    ) {
+        let sourceState = savedReadingState(for: source)
+        let targetState = savedReadingState(for: target)
+
+        let effectiveSourceRatio = max(source.progressRatio, sourceState?.progressRatio ?? 0)
+        let effectiveSourceLocator = source.progressLocatorID ?? sourceState?.progressLocatorID
+
+        if effectiveSourceRatio > target.progressRatio {
+            target.progressRatio = effectiveSourceRatio
+            if let loc = effectiveSourceLocator, !loc.isEmpty {
+                target.progressLocatorID = loc
+            }
+        } else if target.progressLocatorID == nil, let loc = effectiveSourceLocator, !loc.isEmpty {
+            target.progressLocatorID = loc
+        }
+
+        let targetKey = Self.canonicalReadingStateKey(for: target)
+        guard !targetKey.isEmpty else { return }
+
+        let (preferredLangState, fallbackLangState): (ArticleReadingStateRecord?, ArticleReadingStateRecord?) = {
+            if let s = sourceState, let t = targetState {
+                return s.updatedAt >= t.updatedAt ? (s, t) : (t, s)
+            }
+            return (sourceState ?? targetState, nil)
+        }()
+
+        let mergedLanguageMode = preferredLangState?.languageMode ?? fallbackLangState?.languageMode
+        let mergedTargetLanguage = preferredLangState?.targetLanguage ?? fallbackLangState?.targetLanguage
+        let mergedRatio = max(
+            target.progressRatio,
+            max(sourceState?.progressRatio ?? 0, targetState?.progressRatio ?? 0)
+        )
+        let mergedLocator: String? = {
+            if let loc = target.progressLocatorID, !loc.isEmpty { return loc }
+            if (sourceState?.progressRatio ?? 0) >= (targetState?.progressRatio ?? 0),
+               let loc = sourceState?.progressLocatorID, !loc.isEmpty {
+                return loc
+            }
+            if let loc = targetState?.progressLocatorID, !loc.isEmpty { return loc }
+            return sourceState?.progressLocatorID
+        }()
+
+        guard mergedLanguageMode != nil
+            || mergedTargetLanguage != nil
+            || mergedLocator != nil
+            || mergedRatio > 0 else {
+            return
+        }
+
+        let unified = ArticleReadingStateRecord(
+            articleKey: targetKey,
+            languageMode: mergedLanguageMode,
+            targetLanguage: mergedTargetLanguage,
+            progressLocatorID: mergedLocator,
+            progressRatio: mergedRatio,
+            updatedAt: max(sourceState?.updatedAt ?? .distantPast, targetState?.updatedAt ?? Date())
+        )
+        persistReadingState(unified, mirroringFor: target)
+    }
+
+    public func saveArticleLanguageMode(
+        _ mode: ReaderLanguageMode,
+        targetLanguage: SupportedLanguage,
+        for item: LibraryItemViewModel
+    ) {
+        let key = Self.canonicalReadingStateKey(for: item)
+        guard !key.isEmpty else { return }
+        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
+        record.articleKey = key
+        record.languageMode = ReaderTranslationPolicy.persistedModeRawValue(for: mode)
+        record.targetLanguage = targetLanguage.rawValue
+        record.updatedAt = Date()
+        persistReadingState(record, mirroringFor: item)
+    }
+
+    public func saveArticleReadingProgress(
+        for item: LibraryItemViewModel,
+        locatorID: String,
+        ratio: Double
+    ) {
+        let trimmedLocator = locatorID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.canonicalReadingStateKey(for: item)
+        guard !key.isEmpty, !trimmedLocator.isEmpty else { return }
+        let clamped = min(max(ratio, 0), 1)
+        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
+        if record.articleKey == key,
+           articleReadingStatesByKey[key]?.progressLocatorID == trimmedLocator,
+           abs((articleReadingStatesByKey[key]?.progressRatio ?? -1) - clamped) < 0.001 {
+            return
+        }
+        record.articleKey = key
+        record.progressLocatorID = trimmedLocator
+        record.progressRatio = clamped
+        record.updatedAt = Date()
+        persistReadingState(record, mirroringFor: item)
+    }
+
     public func setReadStatus(itemID: String, isRead: Bool) {
-        guard let index = items.firstIndex(where: { $0.id == itemID }) else { return }
+        guard let index = items.firstIndex(where: {
+            $0.id == itemID || (!$0.articleID.isEmpty && $0.articleID == itemID)
+        }) else { return }
+        let canonicalItemID = items[index].id
         let wasAlreadyRead = items[index].progressRatio >= 0.90
         recordUndo(actionLabel: isRead ? String(localized: "Marked as read") : String(localized: "Marked as unread"))
         let newRatio = isRead ? 1.0 : 0.0
         let newLocator = isRead ? items[index].blocks.last?.locatorID : nil
         items[index].progressRatio = newRatio
         items[index].progressLocatorID = newLocator
+        let now = Date()
         if isRead {
-            lastReadTimestamps[itemID] = Date().timeIntervalSince1970
+            lastReadTimestamps[canonicalItemID] = now.timeIntervalSince1970
             if !wasAlreadyRead {
-                growthCoordinator.recordArticleCompleted(itemID: itemID)
+                growthCoordinator.recordArticleCompleted(itemID: canonicalItemID)
             }
         } else {
-            lastReadTimestamps.removeValue(forKey: itemID)
+            lastReadTimestamps.removeValue(forKey: canonicalItemID)
             lastReadTimestamps.removeValue(forKey: items[index].articleID)
+            for candidateKey in Self.readingStateCandidateKeys(for: items[index]) {
+                guard var existingState = articleReadingStatesByKey[candidateKey]
+                    ?? (try? database?.fetchArticleReadingState(articleKey: candidateKey)) else {
+                    continue
+                }
+                existingState.articleKey = candidateKey
+                existingState.progressLocatorID = nil
+                existingState.progressRatio = 0
+                existingState.updatedAt = now
+                articleReadingStatesByKey[candidateKey] = existingState
+                try? database?.saveArticleReadingState(existingState)
+            }
         }
         _ = try? libraryStore?.updateProgress(
-            itemID: itemID,
+            itemID: canonicalItemID,
             locatorID: newLocator ?? "",
             ratio: newRatio
         )
         persist(items[index], includeContent: false)
         scheduleProgressCloudSync(
-            itemID: itemID,
+            itemID: canonicalItemID,
             locatorID: newLocator,
             clearProgressLocator: !isRead,
             ratio: newRatio,
