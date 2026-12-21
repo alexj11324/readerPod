@@ -439,6 +439,7 @@ def main():
                 args.head or "HEAD",
                 "--",
                 "scripts/reader-test-impact.py",
+                "scripts/verify-focused-tests.py",
                 ".github/workflows/ios-ci.yml",
             ).strip()
         ):
