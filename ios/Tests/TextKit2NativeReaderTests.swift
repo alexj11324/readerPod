@@ -438,6 +438,92 @@ final class TextKit2NativeReaderTests: XCTestCase {
         )
     }
 
+    func testNativeLookupAndNoteKeepTheSelectedOccurrenceAcrossReusedTextAndTracks() throws {
+        let quotes = ["river", "月光", "e\u{301}cho", "🧑🏽‍💻"]
+        let prefix = "📚 "
+        var item = ReaderNativeAcceptanceSeed.makeSeedItem()
+        item.blocks = quotes.enumerated().map { index, quote in
+            ContentBlock(locatorID: "selection-\(index)", position: index, blockType: "paragraph",
+                         plainText: prefix + String(repeating: " \(quote) ", count: 3))
+        }
+        // The app persists annotations and review milestones even with an in-memory library.
+        let defaults = UserDefaults.standard
+        let savedDefaults = ["readerpod.persisted.annotations.v1", "readerpod.growth.reviewSnapshot.v1"].map {
+            ($0, defaults.object(forKey: $0))
+        }
+        defer { for (key, value) in savedDefaults { defaults.set(value, forKey: key) } }
+        let store = ReaderPodAppStore(database: try .inMemory(), seedItems: [item], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        store.annotations = []
+        let coordinator = TextKit2ParagraphView.Coordinator()
+        let view = TextKit2ParagraphView.makeConfiguredTextView(coordinator: coordinator, isNarrationCaption: false)
+        let edit = UIMenu(title: "", identifier: .standardEdit, children: [UIAction(title: "System copy") { _ in }])
+        let lookup = UIMenu(title: "", identifier: .lookup, children: [UIAction(title: "查词") { _ in }])
+        let share = UIMenu(title: "", identifier: .share, children: [UIAction(title: "Share…") { _ in }])
+
+        for (index, quote) in quotes.enumerated() {
+            let locator = item.blocks[index].locatorID
+            let phrase = " \(quote) "
+            let text = item.blocks[index].plainText
+            for track in HighlightTrack.allCases {
+                var selectedAnchor: HighlightAnchor?
+                let language = track == .original ? "en" : "zh-Hans"
+                let paragraph = TextKit2ParagraphView(
+                    text: text, font: .preferredFont(forTextStyle: .body), lineSpacing: 4,
+                    primaryColor: .label, dimmedColor: .secondaryLabel, locatorID: locator,
+                    track: track, viewLanguage: language, contentVersion: index + 1, isNarrationTrack: false,
+                    onNoteSelection: { anchor, selected in
+                        XCTAssertEqual(selected, quote)
+                        selectedAnchor = anchor
+                    }
+                )
+                paragraph.applyToTextView(view, coordinator: coordinator, onOpenLink: { _ in })
+                XCTAssertTrue(view.isSelectable)
+                for (occurrence, suggested) in [[edit, lookup, share], [share, lookup, edit], [share, edit]].enumerated() {
+                    let start = prefix.utf16.count + occurrence * phrase.utf16.count
+                    view.selectedRange = NSRange(location: start, length: phrase.utf16.count)
+                    let menu = try XCTUnwrap(view.delegate?.textView?(
+                        view, editMenuForTextIn: view.selectedRange, suggestedActions: suggested
+                    ))
+                    let supplied = menu.children.compactMap { $0 as? UIMenu }
+                    let systemIDs = supplied.map(\.identifier).filter { [.lookup, .share, .standardEdit].contains($0) }
+                    XCTAssertEqual(systemIDs, suggested.map(\.identifier).filter { $0 != .standardEdit })
+                    let titles = collectActionTitles(in: menu)
+                    XCTAssertEqual(titles.filter { $0 == "查词" }.count, occurrence == 2 ? 0 : 1)
+                    XCTAssertFalse(titles.contains("System copy"))
+                    XCTAssertEqual(titles.filter { $0 == String(localized: "Copy") }.count, 1)
+                    let note = try XCTUnwrap(supplied.flatMap(\.children).compactMap { $0 as? UIAction }.first {
+                        $0.title == String(localized: "Note")
+                    })
+                    selectedAnchor = nil
+                    UIControl().sendAction(note)
+                    let anchor = try XCTUnwrap(selectedAnchor)
+                    XCTAssertEqual(anchor.locatorID, locator)
+                    XCTAssertEqual(anchor.track, track)
+                    XCTAssertEqual(anchor.viewLanguage, language)
+                    XCTAssertEqual(anchor.contentVersion, index + 1)
+                    XCTAssertEqual(anchor.utf16Start, start + 1)
+                    XCTAssertEqual(anchor.utf16Length, quote.utf16.count)
+                    XCTAssertEqual(anchor.quotedText, quote)
+                    let saved = store.upsertAnchoredAnnotation(
+                        item: item, anchor: anchor, noteBody: "\(language)-\(occurrence)", color: .blue
+                    )
+                    var marked = paragraph
+                    marked.paragraphAnnotations = [saved]
+                    marked.applyToTextView(view, coordinator: coordinator, onOpenLink: { _ in })
+                    var highlights: [NSRange] = []
+                    let rendered = try XCTUnwrap(view.attributedText)
+                    rendered.enumerateAttribute(.textHighlightStyle, in: NSRange(location: 0, length: rendered.length)) { value, range, _ in
+                        if value != nil { highlights.append(range) }
+                    }
+                    XCTAssertEqual(highlights, [NSRange(location: start + 1, length: quote.utf16.count)])
+                }
+            }
+            let notes = store.annotations(for: item.id, locatorID: locator)
+            XCTAssertEqual(notes.count, 6)
+            XCTAssertEqual(Set(notes.map(\.noteBody)), ["en-0", "en-1", "en-2", "zh-Hans-0", "zh-Hans-1", "zh-Hans-2"])
+        }
+    }
+
     // MARK: - 3. UIFindSession (3 + 2 = 5 Exact Occurrence Stepping) & Per-Occurrence Highlighting
 
     func testReaderFindSessionExactOccurrenceSteppingAndHighlightIsolation() {
@@ -515,6 +601,66 @@ final class TextKit2NativeReaderTests: XCTestCase {
         session.invalidateFoundResults()
         XCTAssertEqual(session.resultCount, 0)
         XCTAssertEqual(session.highlightedResultIndex, NSNotFound)
+    }
+
+    func testFindKeepsTheSameDuplicateWhenTranslationsArriveAndClearsEveryTrackOnDismissal() {
+        for track in HighlightTrack.allCases {
+            let controller = ReaderDocumentFindController()
+            let session = ReaderFindSession(controller: controller)
+            controller.setNavigatorVisible(true)
+            for (revision, count) in [0, 3, 1, 5, 0].enumerated() {
+                let prefix = String(repeating: "前言📚 ", count: count)
+                let segments = [
+                    FindSearchableSegment(locatorID: "intro", track: .translation, text: String(repeating: "river ", count: count)),
+                    FindSearchableSegment(locatorID: "body", track: .original, text: prefix + "river and river"),
+                    FindSearchableSegment(locatorID: "body", track: .translation, text: prefix + "river 和 river")
+                ]
+                controller.updateSnapshot(ReaderDocumentFindSnapshot(documentSignature: "\(revision)", segments: segments))
+                if revision == 0 {
+                    session.performSearch(query: "river", options: nil)
+                    session.highlightNextResult(in: track == .original ? .forward : .backward)
+                }
+
+                let lead = prefix + (track == .original ? "river and " : "river 和 ")
+                let expected = NSRange(location: lead.utf16.count, length: "river".utf16.count)
+                XCTAssertEqual(session.resultCount, count + 4)
+                XCTAssertEqual(session.highlightedResultIndex, count + (track == .original ? 1 : 3))
+                XCTAssertEqual(controller.activeMatchRange(for: "body", track: track), expected)
+                XCTAssertNil(controller.activeMatchRange(for: "body", track: track == .original ? .translation : .original))
+                XCTAssertNil(controller.activeMatchRange(for: "intro", track: .translation))
+            }
+            controller.setNavigatorVisible(false)
+            XCTAssertEqual(session.resultCount, 0)
+            XCTAssertEqual(session.highlightedResultIndex, NSNotFound)
+            for visibleTrack in HighlightTrack.allCases {
+                XCTAssertTrue(controller.matchRanges(for: "body", track: visibleTrack).isEmpty)
+                XCTAssertNil(controller.activeMatchRange(for: "body", track: visibleTrack))
+            }
+        }
+    }
+
+    func testFindHostTakesKeyboardFocusWhileTouchesReachTheArticle() throws {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let window = try XCTUnwrap(scenes.flatMap(\.windows).first(where: \.isKeyWindow))
+        let surface = UIView(frame: window.bounds)
+        window.addSubview(surface)
+        defer { surface.removeFromSuperview() }
+        let article = UIButton(frame: surface.bounds)
+        let host = ReaderFindHostView()
+        surface.addSubview(article)
+        surface.addSubview(host)
+        for size in [CGSize(width: 1, height: 1), CGSize(width: 320, height: 44), article.bounds.size] {
+            host.frame = CGRect(origin: .zero, size: size)
+            XCTAssertTrue(host.becomeFirstResponder())
+            XCTAssertTrue(host.isFirstResponder)
+            let point = CGPoint(x: host.frame.midX, y: host.frame.midY)
+            XCTAssertTrue(surface.hitTest(point, with: nil) === article)
+            let commands = try XCTUnwrap(host.keyCommands)
+            XCTAssertTrue(commands.contains { $0.input == "f" && $0.modifierFlags == .command })
+            XCTAssertTrue(commands.contains { $0.input == "g" && $0.modifierFlags == .command })
+            XCTAssertTrue(commands.contains { $0.input == "g" && $0.modifierFlags == [.command, .shift] })
+            XCTAssertTrue(host.resignFirstResponder())
+        }
     }
 
     func testReaderFindHostProvidesIPadKeyboardShortcuts() {
