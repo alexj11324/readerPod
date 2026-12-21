@@ -268,6 +268,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         // Populate the QA library explicitly; offline, empty installs must not invent results.
         app.launchArguments = ["--marketing-mode", "--acceptance-screen", "search"]
         app.launch()
+        XCTAssertEqual(waitForForegroundReady(), .completed)
 
         let field = app.searchFields.firstMatch
         XCTAssertTrue(field.waitForExistence(timeout: 8), "Native search must appear without a reveal gesture")
@@ -298,12 +299,25 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
             )
             snap("p05_native_search_directory")
         }
+        XCTAssertTrue(field.wait(for: \.isHittable, toEqual: true, timeout: 5))
         field.tap()
         field.typeText("Why Books")
 
         let match = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Why Books Don't Work")).firstMatch
         XCTAssertTrue(match.waitForExistence(timeout: 6), "A saved article should match its actual title")
         snap("p05_search_results")
+
+        // A fixed list or a title left on screen by the player cannot prove that search works.
+        field.typeText("9")
+        XCTAssertEqual(field.value as? String, "Why Books9")
+        let empty = app.staticTexts["No Results"].firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 6), "Nothing in the fixture matches the extra digit")
+        XCTAssertEqual(waitForElementToDisappear(match), .completed)
+
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
+        XCTAssertEqual(field.value as? String, "Why Books")
+        XCTAssertTrue(match.waitForExistence(timeout: 6), "Correcting the query should restore the article")
+        XCTAssertEqual(waitForElementToDisappear(empty), .completed)
     }
 
     // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Folio

@@ -53,6 +53,34 @@ final class LibraryRestorationPropertyTests: XCTestCase {
         }
     }
 
+    func testEditingAQueryRemovesStaleResultsAndRestoresOnlyTheMatchingArticle() throws {
+        let key = "readerpod.seedVersion"
+        let prior = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(prior, forKey: key) }
+
+        // Each phrase occurs on one article only. Appending 9 matches nothing in this library.
+        let items = (10...13).map { index in
+            var item = article(index)
+            item.title = "River atlas \(index)"
+            return item
+        }
+        for batch in [items, Array(items.reversed())] {
+            let database = try ReaderPodDatabase.inMemory()
+            for seed in [batch, []] {
+                let store = ReaderPodAppStore(database: database, seedItems: seed, apiBaseURL: nil)
+                for item in items {
+                    let tag = try XCTUnwrap(item.tags.last)
+                    for query in [item.title.uppercased(), item.note, tag] {
+                        let context = "\(query), reopened=\(seed.isEmpty), first=\(batch.first?.id ?? "")"
+                        XCTAssertEqual(store.searchResults(for: query).map(\.id), [item.id], context)
+                        XCTAssertTrue(store.searchResults(for: query + "9").isEmpty, context)
+                        XCTAssertEqual(store.searchResults(for: query).map(\.id), [item.id], context)
+                    }
+                }
+            }
+        }
+    }
+
     func testLibraryArtworkUsesOnlyAvailableArticleImagesAcrossSourceCombinations() throws {
         let cover = try XCTUnwrap(URL(string: "https://restoration.example/cover.jpg"))
         let inline = try XCTUnwrap(URL(string: "https://restoration.example/figure.jpg"))
