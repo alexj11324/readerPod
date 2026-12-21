@@ -740,6 +740,84 @@ def test_longform_markdown_links_tables_bounded_concurrency_and_r2_cache_roundtr
     assert "[Markdown v1 规范](https://example.org/specs/markdown-v1)" in (resp2["translated_markdown"] or "")
 
 
+@pytest.mark.parametrize("table_first", [False, True], ids=["prose-first", "table-first"])
+def test_translation_preserves_same_label_links_in_provider_input_and_reopened_markdown(
+    trans_client, monkeypatch, table_first
+):
+    from apps.extraction.markdown_content import parse_markdown_to_canonical_document
+    from apps.library.storage import article_content_repo
+    from apps.translation import service
+
+    left, right = "https://docs.example/east", "https://docs.example/west"
+    source = {
+        "paragraph": f"Read [Docs🙂]({right}) and [Docs🙂]({left}).",
+        "table": f"| East | West |\n| --- | --- |\n| **See** [Docs🙂]({left}) | [Docs🙂]({right}) |",
+    }
+    translated = {
+        "paragraph": f"阅读 [资料🙂]({right}) 和 [资料🙂]({left})。",
+        "table": f"| 东方 | 西方 |\n| --- | --- |\n| [资料🙂]({left}) **参阅** | [资料🙂]({right}) |",
+    }
+    order = ["table", "paragraph"] if table_first else ["paragraph", "table"]
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url="https://docs.example/essay",
+        url_hash="f" * 64,
+        source_domain="docs.example",
+        title="Local reports",
+        detected_language="en",
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        access_state=CanonicalArticle.AccessState.PUBLIC_FULL,
+    )
+    doc = article_content_repo.write_article_content(
+        article, markdown_body="\n\n".join(source[k] for k in order)
+    )
+    locators = [b["locator_id"] for b in doc["blocks"]]
+    sent = []
+
+    def respond(*, user_prompt, **kwargs):
+        sent.append(json.loads(user_prompt.rsplit("\nInput: ", 1)[1]))
+        replies = [
+            {"locator_id": locator, "translated_text": translated[k]}
+            for locator, k in zip(locators, order, strict=True)
+        ]
+        metadata = SimpleNamespace(model="fixture/mock", prompt_tokens=4, completion_tokens=3)
+        return {"blocks": replies[::-1]}, metadata
+
+    client = OpenAIGatewayTranslationClient()
+    monkeypatch.setattr(client, "_request_json_translation", respond)
+    monkeypatch.setattr(service, "get_default_translation_client", lambda: client)
+    path = f"/translations/articles/{article.id}"
+    auth = {"Authorization": "Bearer tok-alice"}
+    first = trans_client.post(
+        path, json={"target_lang": "zh-Hans"}, headers={**auth, "Idempotency-Key": "article-links"}
+    )
+    assert first.status_code == 202
+    reopened = trans_client.get(path + "?target_lang=zh-Hans", headers=auth)
+    assert reopened.status_code == 200
+    expected_input = [
+        {"locator_id": locator, "text": source[k]} for locator, k in zip(locators, order, strict=True)
+    ]
+    assert sent == [expected_input]
+    for response in [first, reopened]:
+        result = response.json()
+        assert result["status"] == "completed"
+        assert [b["locator_id"] for b in result["blocks"]] == locators
+        parsed = parse_markdown_to_canonical_document(result["translated_markdown"])
+        paragraph = parsed["blocks"][order.index("paragraph")]
+        spans = [s for s in paragraph["rich_spans"] if s["kind"] == "link"]
+        assert [s["href"] for s in spans] == [right, left]
+        delivered = result["blocks"][order.index("paragraph")]
+        assert delivered["translated_rich_spans"] == spans
+        text = delivered["translated_text"].encode("utf-16-le")
+        for span in spans:
+            assert text[span["start"] * 2 : span["end"] * 2].decode("utf-16-le") == "资料🙂"
+        table = parsed["sidecar"]["blocks"][order.index("table")]
+        cells = table["media_meta"]["cell_links_v1"]
+        assert [(c["row"], c["column"], link["href"]) for c in cells for link in c["links"]] == [
+            (1, 0, left), (1, 1, right)
+        ]
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("readers", [2, 3, 5])
 def test_concurrent_duplicate_translation_requests_coalesce_zero_extra_llm_calls(

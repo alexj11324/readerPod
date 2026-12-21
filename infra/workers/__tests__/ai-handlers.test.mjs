@@ -3260,6 +3260,87 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
+  for (const [leader, follower] of [["JSON", "JSON"], ["JSON", "SSE"], ["SSE", "JSON"], ["SSE", "SSE"]]) {
+    const name = leader + " and overlapping " + follower + " batches translate each source once under the caller's own locators";
+    it(name, { timeout: 10000 }, async t => {
+      useProductFixture(t);
+      const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: createInMemoryR2Bucket() };
+      const source = [
+        "| East | West |\n| --- | --- |\n| [Docs](https://docs.example/a) | [Docs](https://docs.example/b) |",
+        "The report covers both regions.",
+        "The survey ran for three months.",
+      ];
+      const translated = [
+        "| 东方 | 西方 |\n| --- | --- |\n| [资料](https://docs.example/a) | [资料](https://docs.example/b) |",
+        "报告涵盖两个地区。",
+        "调查持续了三个月。",
+      ];
+      const started = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const sent = [];
+      t.mock.method(globalThis, "fetch", async (_, init) => {
+        const body = JSON.parse(init.body);
+        const prompt = body.messages.find(m => m.role === "user").content;
+        const blocks = JSON.parse(prompt.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, ""));
+        sent.push(...blocks.map(b => b.text));
+        started.resolve();
+        await release.promise;
+        const elements = blocks.reverse().map(b => ({
+          locator_id: b.locator_id, translated_text: translated[source.indexOf(b.text)],
+        }));
+        return body.stream
+          ? makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(JSON.stringify({ elements })))
+          : makeOpenAICompatibleJsonResponse({ elements });
+      });
+
+      function post(protocol, order, prefix) {
+        const path = "/v1/translations/blocks" + (protocol === "SSE" ? "/stream" : "");
+        const blocks = order.map((index, i) => ({ locator_id: prefix + i, text: source[index] }));
+        const request = new Request("https://api.readerpod.app" + path, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_lang: "zh-Hans", content_format: "markdown_v1", blocks }),
+        });
+        const response = worker.fetch(productFixtureRequest(request), env, {});
+        const expected = order.map((index, i) => ({ locator_id: prefix + i, translated_text: translated[index] }));
+        return { response, protocol, expected };
+      }
+
+      async function check(batch) {
+        const response = await batch.response;
+        assert.equal(response.status, 200);
+        if (batch.protocol === "JSON") {
+          assert.deepEqual((await response.json()).blocks, batch.expected);
+          return;
+        }
+        const events = await parseSseEvents(response);
+        assert.equal(events.at(-1).type, "done");
+        assert.equal(events.at(-1).validated_count, batch.expected.length);
+        const delivered = events.filter(e => e.type === "block")
+          .map(({ locator_id, translated_text }) => ({ locator_id, translated_text }));
+        assert.deepEqual(delivered.sort((a, b) => a.locator_id.localeCompare(b.locator_id)), batch.expected);
+      }
+
+      const first = post(leader, [0, 1], "a");
+      await started.promise;
+      // JSON cannot return headers until completion. Let the follower finish all cold lookups first.
+      const pending = new Set(await Promise.all(source.map(async text => {
+        const keys = await computeTranslationCacheKeys({ text, targetLang: "zh-Hans", contentFormat: "markdown_v1" });
+        return keys.v2Key;
+      })));
+      const read = env.CONTENT_BUCKET.get;
+      t.mock.method(env.CONTENT_BUCKET, "get", async key => {
+        const entry = await read(key);
+        if (pending.delete(key) && pending.size === 0) setImmediate(release.resolve);
+        return entry;
+      });
+      const second = post(follower, [1, 2, 0], "b");
+      await check(first);
+      await check(second);
+      await check(post("JSON", [2, 0, 1], "c"));
+      assert.deepEqual(sent.toSorted(), source.toSorted());
+    });
+  }
+
   it("handleLiveBlockTranslationStream chunks >12 blocks with fast first chunk, bounded concurrency, 45s timeout, and no silent truncation", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
