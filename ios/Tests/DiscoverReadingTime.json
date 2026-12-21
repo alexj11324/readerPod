@@ -1,0 +1,17 @@
+{
+  "cards": [
+    { "id": "untimed" },
+    { "id": "unknown", "reading_time_minutes": 0 },
+    { "id": "negative", "reading_time_minutes": -1 },
+    { "id": "fraction", "reading_time_minutes": 1.5 },
+    { "id": "one", "reading_time_minutes": 1 },
+    { "id": "two", "reading_time_minutes": 2 },
+    { "id": "three", "reading_time_minutes": 3 },
+    { "id": "four", "reading_time_minutes": 4 },
+    { "id": "five", "reading_time_minutes": 5 },
+    { "id": "six", "reading_time_minutes": 6 },
+    { "id": "seven", "reading_time_minutes": 7 },
+    { "id": "long", "reading_time_minutes": 12 }
+  ],
+  "quick": ["one", "two", "three", "four", "five"]
+}
