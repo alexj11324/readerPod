@@ -106,6 +106,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
     var playFromHereButtonForTesting: UIButton? { playFromHereButton }
 
     private var currentConfig: Configuration?
+    var needsDisplayConfiguration: Bool { currentConfig == nil }
     private var currentPrimaryHeight: CGFloat = 0
     private var currentSecondaryHeight: CGFloat = 0
     private var showsSecondaryTrack: Bool = false
@@ -161,7 +162,6 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         stopObservations()
-        currentConfig = nil
         lastReportedTotalHeight = 0
         showsSecondaryTrack = false
         primaryTextView.selectedTextRange = nil
@@ -189,6 +189,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
     }
 
     func stopObservations() {
+        currentConfig = nil
         translationObservationGeneration &+= 1
         audioObservationGeneration &+= 1
     }
@@ -240,7 +241,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
 
     // MARK: - Configuration & Rendering
 
-    func configure(with config: Configuration) {
+    func configure(with config: Configuration, notifyHeightChangeIfNeeded: Bool = false) {
         let previousLocatorID = currentConfig?.block.locatorID
         let previousLangMode = currentConfig?.languageMode
         let previousTargetLang = currentConfig?.targetLanguage
@@ -249,7 +250,7 @@ final class ReaderParagraphCollectionCell: UICollectionViewCell {
         let nextTickIdentity = config.audioTickState.map(ObjectIdentifier.init)
 
         currentConfig = config
-        applyContent(config: config, notifyHeightChangeIfNeeded: false)
+        applyContent(config: config, notifyHeightChangeIfNeeded: notifyHeightChangeIfNeeded)
 
         let translationSubChanged = previousLocatorID != config.block.locatorID
             || previousLangMode != config.languageMode
