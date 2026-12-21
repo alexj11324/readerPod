@@ -41,12 +41,16 @@ class ReleaseCrashGateTests(unittest.TestCase):
         )
 
     def test_missing_or_broken_telemetry_never_certifies_a_release(self):
-        for row in ([], [0, 0], [0, 3], [None, 0], [75, None], [-1, 0], [70, -1], [3.5, 0], [True, 0]):
+        for row in (
+            [], [500, 0], [0, 0, 0], [0, 3, 0], [None, 0, 0], [75, None, 0],
+            [-1, 0, 0], [70, -1, 0], [3.5, 0, 0], [True, 0, 0], [500, 0, None],
+            [500, 0, -1], [500, 0, True], [500, 0, 1],
+        ):
             with self.subTest(row=row):
                 result = self.gate("--allow-unconfigured", response=json.dumps({"results": [row]}))
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("PASS", result.stdout)
-        for bad in ("", "{}", "invalid", '{"results":[]}', '{"results":[[500,0]],"error":"timeout"}'):
+        for bad in ("", "{}", "invalid", '{"results":[]}', '{"results":[[500,0,0]],"error":"timeout"}'):
             with self.subTest(response=bad):
                 self.assertNotEqual(self.gate(response=bad).returncode, 0)
 
@@ -56,7 +60,7 @@ class ReleaseCrashGateTests(unittest.TestCase):
         for factor in (1, 2, 11, 20000):
             for difference in (-1, 0, 1):
                 with self.subTest(scale=factor, difference=difference):
-                    payload = {"results": [[500 * factor, factor + difference]]}
+                    payload = {"results": [[500 * factor, factor + difference, 0]]}
                     result = self.gate(response=json.dumps(payload))
                     self.assertEqual(result.returncode, int(difference > 0), result.stderr)
 
@@ -77,7 +81,7 @@ class ReleaseCrashGateTests(unittest.TestCase):
 
     def test_invalid_lookback_is_rejected_before_querying(self):
         for hours in ("0", "-3", "unknown"):
-            result = self.gate("--lookback-hours", hours, response='{"results":[[500,0]]}')
+            result = self.gate("--lookback-hours", hours, response='{"results":[[500,0,0]]}')
             self.assertEqual(result.returncode, 2, hours)
             self.assertFalse((self.work / "query.json").exists())
 
@@ -106,10 +110,11 @@ class ReleaseCrashGateTests(unittest.TestCase):
             ("workflow_dispatch", "heads/main", "", None, True),
             ("workflow_dispatch", "tags/v1.0.1", "", None, False),
             ("push", "tags/v1.0.1", "", None, False),
-            ("push", "tags/v1.0.1", "", [0, 0], False),
-            ("push", "tags/v1.0.1", "", [500, 2], False),
-            ("push", "tags/v1.0.1", "", [500, 1], True),
-            ("workflow_dispatch", "heads/main", "", [500, 2], False),
+            ("push", "tags/v1.0.1", "", [0, 0, 0], False),
+            ("push", "tags/v1.0.1", "", [500, 2, 0], False),
+            ("push", "tags/v1.0.1", "", [500, 1, 0], True),
+            ("push", "tags/v1.0.1", "", [500, 0, 1], False),
+            ("workflow_dispatch", "heads/main", "", [500, 2, 0], False),
             ("workflow_dispatch", "heads/main", "99.7", None, False),
             ("workflow_dispatch", "heads/main", "99.8", None, True),
         ):
@@ -142,13 +147,28 @@ class ReleaseCrashGateTests(unittest.TestCase):
                     self.assertIn("NOT_MEASURED", result.stdout)
                     self.assertTrue(summary.read_text().strip())
 
-    def test_current_and_legacy_diagnostics_in_the_requested_window(self):
-        # Run the emitted aggregate on synthetic events. Only time units,
-        # the property namespace and the countIf function need local bindings.
+    def release_query(self, hours=24):
+        result = self.gate("--lookback-hours", str(hours), response='{"results":[[500,0,0]]}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        query = json.loads((self.work / "query.json").read_text())["query"]["query"]
+        # Bind PostHog syntax to the equivalent local columns and aggregates.
+        query = re.sub(r"INTERVAL\s+(\d+)\s+HOUR", r"\1", query, flags=re.IGNORECASE)
+        query = re.sub(r"\bcountIf\s*\(", "sum(", query, flags=re.IGNORECASE)
+        return query.replace("properties.$", "").replace("properties.", "")
+
+    def telemetry(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.create_function("now", 0, lambda: 100)
-        db.execute("CREATE TABLE events(timestamp, event, diagnostic_kind, sample_count)")
+        db.create_function("toString", 1, lambda value: value if value is None else str(value))
+        db.execute(
+            "CREATE TABLE events(timestamp, event, diagnostic_kind, sample_count, "
+            "app_namespace DEFAULT 'app.readerpod.ios', is_emulator DEFAULT 'false')"
+        )
+        return db
+
+    def test_current_and_legacy_diagnostics_in_the_requested_window(self):
+        db = self.telemetry()
         rows = [
             (99, "Application Opened", None, None),
             (98, "$session_start", None, None),
@@ -163,16 +183,49 @@ class ReleaseCrashGateTests(unittest.TestCase):
             (10, "ios_metrickit_diagnostic", "crash", 1),
             (103, "ios_metrickit_diagnostic", "crash", 1),
         ]
-        db.executemany("INSERT INTO events VALUES (?, ?, ?, ?)", rows)
-        for hours, expected in ((1, (1, 0)), (3, (2, 2)), (10, (2, 3)), (24, (2, 4))):
+        db.executemany("INSERT INTO events(timestamp, event, diagnostic_kind, sample_count) VALUES (?, ?, ?, ?)", rows)
+        for hours, expected in ((1, (1, 0, 0)), (3, (2, 2, 0)), (10, (2, 3, 0)), (24, (2, 4, 0))):
             with self.subTest(hours=hours):
-                result = self.gate("--lookback-hours", str(hours), response='{"results":[[500,0]]}')
-                self.assertEqual(result.returncode, 0, result.stderr)
-                query = json.loads((self.work / "query.json").read_text())["query"]["query"]
-                query = re.sub(r"INTERVAL\s+(\d+)\s+HOUR", r"\1", query, flags=re.IGNORECASE)
-                query = re.sub(r"\bcountIf\s*\(", "sum(", query, flags=re.IGNORECASE)
-                query = query.replace("properties.", "")
-                self.assertEqual(db.execute(query).fetchone(), expected)
+                self.assertEqual(db.execute(self.release_query(hours)).fetchone(), expected)
+
+    def test_simulator_traffic_cannot_turn_a_failing_release_green(self):
+        query = self.release_query()
+        for starts in (0, 30, 499, 500):
+            db = self.telemetry()
+            db.executemany("INSERT INTO events(timestamp, event) VALUES (99, 'Application Opened')", [()] * starts)
+            db.execute("INSERT INTO events(timestamp, event, diagnostic_kind) VALUES (98, 'ios_metrickit_diagnostic', 'crash')")
+            for extra in (0, 1, 500, 6000):
+                with self.subTest(starts=starts, extra=extra):
+                    db.executemany(
+                        "INSERT INTO events(timestamp, event, is_emulator) VALUES (97, '$session_start', 'true')",
+                        [()] * extra,
+                    )
+                    counts = db.execute(query).fetchone()
+                    self.assertEqual(counts, (starts, 1, 0))
+                    result = self.gate(response=json.dumps({"results": [counts]}))
+                    self.assertEqual(result.returncode, 2 if starts == 0 else int(starts < 500), result.stderr)
+                    db.execute("DELETE FROM events WHERE is_emulator = 'true'")
+
+    def test_unidentified_launches_cannot_supply_evidence_or_hide_unclassified_crashes(self):
+        query = self.release_query()
+        app = "app.readerpod.ios"
+        insert = "INSERT INTO events(timestamp, event, app_namespace, is_emulator) VALUES (99, ?, ?, ?)"
+        for namespace, simulated, unknown in (
+            (app, "true", 0), (app + ".dev", "false", 0), (None, "true", 0),
+            (app, None, 1), (app, "", 1), (app, "unknown", 1), (None, "false", 1), ("", "false", 1),
+        ):
+            with self.subTest(app=namespace, simulated=simulated):
+                db = self.telemetry()
+                db.execute(insert, ("Application Opened", app, "false"))
+                db.execute(insert, ("Application Opened", namespace, simulated))
+                self.assertEqual(db.execute(query).fetchone(), (1, 0, 0))
+                db.execute(insert, ("$exception", namespace, simulated))
+                counts = db.execute(query).fetchone()
+                self.assertEqual(counts, (1, 0, unknown))
+                result = self.gate(response=json.dumps({"results": [counts]}))
+                if unknown:
+                    self.assertIn("NOT_MEASURED", result.stderr)
+                self.assertEqual(result.returncode, 2 * unknown, result.stderr)
 
 
 if __name__ == "__main__":

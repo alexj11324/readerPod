@@ -89,12 +89,23 @@ if not sys.argv[1].isdecimal() or int(sys.argv[1]) < 1:
 hours = int(sys.argv[1])
 # MetricKitDiagnosticsMonitor sends one event per diagnostic. sample_count
 # describes the entire batch on each row. Summing it would multiply crashes.
+# The simulator may use the same bundle ID as a production iPhone. Count
+# launches only with an explicit device flag. Keep possible crashes without
+# that evidence separate so missing metadata can never improve the result.
+app = "coalesce(properties.$app_namespace, '')"
+sim = "coalesce(toString(properties.$is_emulator), '')"
+device = f"({app} = 'app.readerpod.ios' AND {sim} = 'false')"
+crash = (
+    "((event = 'ios_metrickit_diagnostic' AND properties.diagnostic_kind = 'crash') "
+    "OR event = 'metrickit_crash_diagnostic' OR event = '$exception')"
+)
 hogql = (
     "SELECT "
-    "countIf(event = '$session_start' OR event = 'Application Opened') AS sessions, "
-    "countIf((event = 'ios_metrickit_diagnostic' AND properties.diagnostic_kind = 'crash') "
-    "OR event = 'metrickit_crash_diagnostic' OR event = '$exception') AS crashes "
-    f"FROM events WHERE timestamp >= now() - INTERVAL {hours} HOUR AND timestamp < now()"
+    f"countIf((event = '$session_start' OR event = 'Application Opened') AND {device}) AS sessions, "
+    f"countIf({crash} AND {device}) AS crashes, "
+    f"countIf({crash} AND NOT {device}) AS unclassified_crashes "
+    f"FROM events WHERE timestamp >= now() - INTERVAL {hours} HOUR AND timestamp < now() "
+    f"AND {app} IN ('', 'app.readerpod.ios') AND {sim} != 'true'"
 )
 print(json.dumps({"query": {"kind": "HogQLQuery", "query": hogql}}))
 PY
@@ -114,18 +125,21 @@ try:
     if payload.get("error"):
         raise ValueError
     (row,) = payload["results"]
-    sessions, crashes = row
-    if type(sessions) is not int or type(crashes) is not int or sessions < 0 or crashes < 0:
+    sessions, crashes, unclassified_crashes = row
+    if any(type(value) is not int or value < 0 for value in row):
         raise ValueError
 except (AttributeError, KeyError, TypeError, ValueError):
     print("ERROR: expected valid session and crash counts from PostHog.", file=sys.stderr)
     sys.exit(2)
+if unclassified_crashes:
+    print("NOT_MEASURED: a crash report lacks a verified app or device flag.", file=sys.stderr)
+    sys.exit(2)
 if sessions == 0:
-    print("NOT_MEASURED: no session starts in this window. Cannot verify release stability.", file=sys.stderr)
+    print("NOT_MEASURED: no verified ReaderPod device starts in this window.", file=sys.stderr)
     sys.exit(2)
 # The aggregate is an estimate. Reports may arrive later than the app opens.
 # Keep full precision for the comparison, including values just below the floor.
-print(f"Estimated from {sessions} starts and {crashes} crash reports.", file=sys.stderr)
+print(f"Estimated from {sessions} ReaderPod device starts and {crashes} crash reports.", file=sys.stderr)
 print(Decimal(100 * max(0, sessions - crashes)) / sessions)
 PY
 )
