@@ -1,4 +1,5 @@
 import Foundation
+import ReaderPodCore
 @testable import ReaderPod
 import XCTest
 
@@ -218,6 +219,130 @@ final class RemoteVoiceCatalogTests: XCTestCase {
 }
 
 extension RemoteVoiceCatalogTests {
+    func testRetiredDeviceVoicesCannotReplaceCloudNarrators() throws {
+        let suite = "voice-history-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        for language in ["en", "zh-Hans"] {
+            for retired in ["Cellos", "Good News", "Organ", "com.apple.eloquence.en-US.Eddy"] {
+                let catalog = RemoteVoiceCatalog()
+                let rows = [(retired, "apple"), ("standard", "edge_tts"), ("pro", "fish_audio")]
+                try catalog.acceptCatalog(
+                    response(language: language, state: "complete", defaultID: retired, voices: rows),
+                    forLanguageCode: language
+                )
+                XCTAssertEqual(Set(catalog.voices(forLanguageCode: language).map(\.id)), ["standard", "pro"])
+                let preferences = try JSONEncoder().encode(["listener": [language: retired]])
+                for pro in [false, true] {
+                    let selected = TTSVoiceCatalog.playbackVoice(
+                        forLanguageCode: language, accountID: "listener", frontierAllowed: pro,
+                        prefersFrontierByDefault: pro, explicitPreferences: preferences, defaults: defaults, catalog: catalog
+                    )
+                    guard case .failure(.unavailable) = selected else {
+                        return XCTFail("Substituted \(selected) for \(retired) in \(language), pro=\(pro)")
+                    }
+                    let automatic = TTSVoiceCatalog.playbackVoice(
+                        forLanguageCode: language, accountID: "other", frontierAllowed: pro,
+                        prefersFrontierByDefault: pro, explicitPreferences: preferences, defaults: defaults, catalog: catalog
+                    )
+                    XCTAssertEqual(try automatic.get().id, pro ? "pro" : "standard")
+                }
+            }
+        }
+    }
+
+    func testPausedTranscriptKeepsTheSelectedPassageWhenChangingLanguage() throws {
+        let original = "Readers increasingly prefer quiet vertical queues over algorithmic feeds."
+        let translation = "读者越来越偏爱安静的纵向阅读队列，而非喧嚣的算法信息流。"
+        let controller = AudioPlayerController()
+        defer { controller.stop() }
+        for translatedIndex in 0..<3 {
+            var item = ReaderNativeAcceptanceSeed.makeSeedItem()
+            item.blocks = (0..<3).map { index in
+                ContentBlock(
+                    locatorID: "spoken-\(translatedIndex)-\(index)", position: index, blockType: "paragraph",
+                    plainText: index == translatedIndex ? original : "Untranslated passage \(index) · café 🎧."
+                )
+            }
+            controller.activeItem = item
+            for index in [0, 2, 1, 0] {
+                let block = item.blocks[index]
+                controller.seekToLocator(block.locatorID)
+                for translated in [true, false, true] {
+                    controller.syncReadingLanguage(isTranslated: translated, targetLanguage: .zhHans)
+                    let useTranslation = translated && index == translatedIndex
+                    let expected = useTranslation ? translation : block.plainText
+                    let active = try XCTUnwrap(controller.spokenBlocks.first { $0.locatorID == controller.activeLocatorID })
+                    XCTAssertEqual(controller.playbackState, .paused)
+                    XCTAssertEqual(active.locatorID, block.locatorID)
+                    XCTAssertEqual(controller.currentBlockIndex, index)
+                    XCTAssertEqual(controller.textToSpeak(for: active), expected)
+                    let speech = controller.speechInput(for: active)
+                    XCTAssertEqual(speech.text, expected)
+                    XCTAssertEqual(speech.mode, useTranslation ? .translated : .original)
+                    if index == 0 {
+                        XCTAssertEqual(controller.elapsedSeconds, 0)
+                    } else {
+                        XCTAssertGreaterThan(controller.elapsedSeconds, 0)
+                    }
+                }
+            }
+        }
+    }
+
+    func testOpeningMediaPrefersSavedCuesOverConflictingTimestampedProse() async throws {
+        let key = "readerpod.seedVersion"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        for source in [SourceType.podcast, .youtube] {
+            for count in [1, 4, 11] {
+                var item = ReaderNativeAcceptanceSeed.makeSeedItem()
+                item.sourceType = source
+                item.canonicalURL = "fixture://media/\(count)"
+                item.blocks = [ContentBlock(locatorID: "old", position: 0, blockType: "paragraph",
+                                            plainText: "[00:42] Obsolete caption")]
+                item.transcriptSegments = (0..<count).map { index in
+                    TranscriptSegment(locatorID: "saved-\(index)", startMS: 1234 * index, endMS: 1234 * index + 957,
+                                      speaker: index.isMultiple(of: 2) ? "Host" : "嘉宾", text: "Saved passage \(index)")
+                }
+                item.transcriptMetadata = TranscriptMetadata(
+                    audioLanguage: "zh", transcriptLanguage: "en", sourceKind: .manualCaption, isTranslatedTrack: true
+                )
+                store.items = [item]
+                var preview = item
+                preview.transcriptSegments = []
+                preview.transcriptMetadata = nil
+                let opened = await store.extractPreviewItem(preview)
+                XCTAssertEqual(opened.transcriptSegments, item.transcriptSegments)
+                XCTAssertEqual(opened.transcriptMetadata, item.transcriptMetadata)
+                XCTAssertEqual(store.items.first?.transcriptSegments, item.transcriptSegments)
+            }
+        }
+    }
+
+    func testTranscriptScrollFlushesOnlyVisibleCuesOncePerChange() {
+        let cues = (0..<5).map { "cue-\($0)" }
+        for mask in 0..<(1 << cues.count) {
+            let visible = Set(cues.indices.filter { mask & (1 << $0) != 0 }.map { cues[$0] })
+            let buffer = TranscriptScrollProgressBuffer()
+            for cue in cues { buffer.noteVisible(cue) }
+            for cue in cues where !visible.contains(cue) { buffer.noteHidden(cue) }
+            XCTAssertEqual(buffer.drainVisible(), visible, "mask \(mask)")
+
+            // Repeated layout notifications must not create another progress write.
+            for cue in cues.reversed() {
+                XCTAssertEqual(buffer.isVisible(cue), visible.contains(cue))
+                if visible.contains(cue) { buffer.noteVisible(cue) }
+            }
+            XCTAssertTrue(buffer.drainVisible().isEmpty, "mask \(mask)")
+            for cue in cues { buffer.noteHidden(cue) }
+            buffer.noteVisible(cues[2])
+            XCTAssertEqual(buffer.drainVisible(), [cues[2]], "mask \(mask)")
+            XCTAssertTrue(buffer.drainVisible().isEmpty)
+        }
+    }
+
     func testVoiceChoiceUsesCurrentAccessAndOnlyTheListeningAccountsPreference() throws {
         let suite = UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

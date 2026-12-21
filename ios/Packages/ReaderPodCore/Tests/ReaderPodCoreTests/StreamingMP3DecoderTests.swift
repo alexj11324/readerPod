@@ -92,6 +92,51 @@ struct StreamingMP3DecoderTests {
         return data
     }
 
+    @Test("Network cuts preserve every decoded sample and the final paragraph duration",
+          arguments: [31, 48], [24_000, 44_100])
+    func fragmentedParagraphPlayback(frameCount: Int, sampleRate: Int) throws {
+        let mp3 = sampleRate == 24_000
+            ? Self.makeValid24kHzEdgeMP3(frameCount: frameCount)
+            : Self.makeValidCBRMP3(frameCount: frameCount)
+        let frameBytes = mp3.count / frameCount
+        let expected = frameCount * (sampleRate == 24_000 ? 576 : 1152)
+
+        // The player batches network bytes before decoding, but the last batch can be a single byte.
+        for width in [frameBytes - 1, frameBytes + 1, 1024, 4096, mp3.count - 1, mp3.count] {
+            let decoder = try StreamingMP3Decoder()
+            var samples = 0
+            for start in stride(from: 0, to: mp3.count, by: width) {
+                let end = min(start + width, mp3.count)
+                if end == mp3.count && start > 0 {
+                    #expect(samples > 0, "No audio before the last fragment at width \(width)")
+                }
+                let buffers = try decoder.feed(mp3.subdata(in: start..<end))
+                samples += buffers.reduce(0) { $0 + Int($1.frameLength) }
+            }
+            samples += try decoder.finish().reduce(0) { $0 + Int($1.frameLength) }
+            #expect(samples == expected, "Fragment width \(width)")
+            #expect(decoder.decodedDurationSeconds == Double(expected) / Double(sampleRate), "Fragment width \(width)")
+        }
+    }
+
+    @Test("A warm audio clock starts each paragraph at its own seek offset", arguments: [24_000, 44_100, 48_000])
+    func warmParagraphClock(sampleRate: Int64) {
+        let checkpoints: [(offset: Double, frames: Int64, elapsed: Double)] = [
+            (0, -1, 0), (0, 0, 0), (0, sampleRate / 2, 0.5),
+            (1.25, 0, 1.25), (1.25, sampleRate / 2, 1.75), (1.25, sampleRate, 2)
+        ]
+        // A drained paragraph leaves the player's sample clock running (f42a525).
+        for origin in [0, 1, 12_053, 3600 * sampleRate + 117] {
+            for point in checkpoints {
+                let elapsed = StreamingMP3AudioPlayer.resolvedAudioTimelinePosition(
+                    baseOffsetSeconds: point.offset, sampleTime: origin + point.frames,
+                    timelineZeroSampleTime: origin, sampleRate: Double(sampleRate), decodedDuration: 2
+                )
+                #expect(elapsed == point.elapsed, "Clock origin \(origin), offset \(point.offset), frames \(point.frames)")
+            }
+        }
+    }
+
     @Test("Decodes 24 kHz MPEG-2 Layer III (Edge Neural format) with accurate PCM duration")
     func decodes24kHzEdgeNeuralMP3Accurately() throws {
         let frameCount = 50 // 50 * 576 = 28,800 samples = 1.20s at 24 kHz
