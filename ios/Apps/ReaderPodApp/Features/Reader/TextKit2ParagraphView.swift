@@ -1,4 +1,3 @@
-import CoreText
 import ReaderPodCore
 import SwiftUI
 #if canImport(UIKit)
@@ -103,34 +102,18 @@ extension ReaderFontFamily {
     /// rather than falling back to mismatched system PingFang SC.
     @MainActor
     public func bodyUIFont(
-        size: CGFloat,
-        italic: Bool = false,
-        chineseFont: ReaderChineseFontFamily = .notoSerifSC,
-        cjkOpticalScale: CGFloat = 0.92
+        size: CGFloat, italic: Bool = false,
+        chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.92
     ) -> UIFont {
         ReaderFontCache.shared.pairedFont(
-            family: self,
-            chineseFont: chineseFont,
-            size: size,
-            italic: italic,
-            bold: false,
-            isTitle: false,
-            cjkOpticalScale: cjkOpticalScale
+            family: self, chineseFont: chineseFont, size: size,
+            italic: italic, bold: false, isTitle: false, cjkOpticalScale: cjkOpticalScale
         ) {
             let base = resolvedBaseUIFont(size: size, bold: false)
-            let styled: UIFont
-            if italic, let italicDesc = base.fontDescriptor.withSymbolicTraits(.traitItalic) {
-                styled = UIFont(descriptor: italicDesc, size: size)
-            } else {
-                styled = base
-            }
-            let cascaded = applyCJKCascade(
-                to: styled,
-                latinSize: size,
-                bold: false,
-                chineseFont: chineseFont,
-                cjkOpticalScale: cjkOpticalScale
-            )
+            let styled: UIFont = if italic, let italicDesc = base.fontDescriptor.withSymbolicTraits(.traitItalic) {
+                UIFont(descriptor: italicDesc, size: size)
+            } else { base }
+            let cascaded = applyCJKCascade(to: styled, latinSize: size, bold: false, chineseFont: chineseFont, cjkOpticalScale: cjkOpticalScale)
             let scaled = UIFontMetrics(forTextStyle: .body).scaledFont(for: cascaded)
             if !self.isLatinScript {
                 let (featured, compressed) = ReaderCJKTypographySupport.applyOpticalPunctuationCompression(to: scaled)
@@ -144,27 +127,14 @@ extension ReaderFontFamily {
     /// Returns a paired bold title/heading `UIFont` cascading Latin -> Chinese script font.
     @MainActor
     public func titleUIFont(
-        size: CGFloat,
-        chineseFont: ReaderChineseFontFamily = .notoSerifSC,
-        cjkOpticalScale: CGFloat = 0.94
+        size: CGFloat, chineseFont: ReaderChineseFontFamily = .notoSerifSC, cjkOpticalScale: CGFloat = 0.94
     ) -> UIFont {
         ReaderFontCache.shared.pairedFont(
-            family: self,
-            chineseFont: chineseFont,
-            size: size,
-            italic: false,
-            bold: true,
-            isTitle: true,
-            cjkOpticalScale: cjkOpticalScale
+            family: self, chineseFont: chineseFont, size: size,
+            italic: false, bold: true, isTitle: true, cjkOpticalScale: cjkOpticalScale
         ) {
             let base = resolvedBaseUIFont(size: size, bold: true)
-            let cascaded = applyCJKCascade(
-                to: base,
-                latinSize: size,
-                bold: true,
-                chineseFont: chineseFont,
-                cjkOpticalScale: cjkOpticalScale
-            )
+            let cascaded = applyCJKCascade(to: base, latinSize: size, bold: true, chineseFont: chineseFont, cjkOpticalScale: cjkOpticalScale)
             return UIFontMetrics(forTextStyle: .title2).scaledFont(for: cascaded)
         }
     }
@@ -198,18 +168,14 @@ extension ReaderFontFamily {
 
     @MainActor
     private func applyCJKCascade(
-        to baseFont: UIFont,
-        latinSize: CGFloat,
-        bold: Bool,
-        chineseFont: ReaderChineseFontFamily,
-        cjkOpticalScale: CGFloat
+        to baseFont: UIFont, latinSize: CGFloat, bold: Bool,
+        chineseFont: ReaderChineseFontFamily, cjkOpticalScale: CGFloat
     ) -> UIFont {
         guard isLatinScript else { return baseFont }
         let cjkSize = max(12, (latinSize * cjkOpticalScale * 2).rounded() / 2)
         let zhName = bold ? chineseFont.boldPostScriptName : chineseFont.regularPostScriptName
         let zhDescriptor = ReaderCJKTypographySupport.applyOpticalPunctuationDescriptor(
-            to: UIFontDescriptor(name: zhName, size: cjkSize),
-            size: cjkSize
+            to: UIFontDescriptor(name: zhName, size: cjkSize), size: cjkSize
         )
         var cascadeDescriptors: [UIFontDescriptor] = [
             zhDescriptor,
@@ -219,39 +185,21 @@ extension ReaderFontFamily {
         if let existing = baseFont.fontDescriptor.object(forKey: .cascadeList) as? [UIFontDescriptor] {
             cascadeDescriptors.append(contentsOf: existing)
         }
-        let descriptor = baseFont.fontDescriptor.addingAttributes([
-            .cascadeList: cascadeDescriptors
-        ])
-        return UIFont(descriptor: descriptor, size: latinSize)
+        return UIFont(descriptor: baseFont.fontDescriptor.addingAttributes([.cascadeList: cascadeDescriptors]), size: latinSize)
     }
 }
 
 extension ReaderAppearanceSettings {
     @MainActor
     public func pairedBodyUIFont(size: CGFloat? = nil, italic: Bool = false) -> UIFont {
-        let resolvedSize = size ?? CGFloat(fontSize)
-        return fontFamily.bodyUIFont(
-            size: resolvedSize,
-            italic: italic,
-            chineseFont: chineseFontFamily,
-            cjkOpticalScale: 0.92
-        )
+        fontFamily.bodyUIFont(size: size ?? CGFloat(fontSize), italic: italic, chineseFont: chineseFontFamily, cjkOpticalScale: 0.92)
     }
 
-    /// Explicit Chinese `UIFont` scaled for Dynamic Type & optical CJK balance so TextKit 2
-    /// renders CJK runs in the exact bundled typeface (`NotoSerifSC-Regular`, `LXGWWenKaiTC-Regular`, etc.).
     @MainActor
-    public func chineseBodyUIFont(
-        size: CGFloat? = nil,
-        bold: Bool = false,
-        opticalScale: CGFloat = 0.92
-    ) -> UIFont {
+    public func chineseBodyUIFont(size: CGFloat? = nil, bold: Bool = false, opticalScale: CGFloat = 0.92) -> UIFont {
         let baseSize = size ?? CGFloat(fontSize)
         return ReaderFontCache.shared.chineseBodyFont(
-            chineseFont: chineseFontFamily,
-            size: baseSize,
-            bold: bold,
-            opticalScale: opticalScale
+            chineseFont: chineseFontFamily, size: baseSize, bold: bold, opticalScale: opticalScale
         ) {
             let cjkSize = max(12.5, (baseSize * opticalScale * 2).rounded() / 2)
             let psName = bold ? chineseFontFamily.boldPostScriptName : chineseFontFamily.regularPostScriptName
@@ -265,44 +213,23 @@ extension ReaderAppearanceSettings {
         }
     }
 
-    /// Optically balanced mixed Latin+Chinese font for bilingual translation blocks
-    /// (Latin nouns stay in the chosen Latin font; Chinese prose & punctuation render in `chineseFontFamily`).
     @MainActor
     public func pairedTranslationUIFont(size: CGFloat? = nil) -> UIFont {
-        let baseSize = size ?? CGFloat(fontSize)
-        let latinTranslationSize = max(14, baseSize - 0.5)
+        let latinTranslationSize = max(14, (size ?? CGFloat(fontSize)) - 0.5)
         let cjkRatio = opticalChineseBodySize / max(1, latinTranslationSize)
         return fontFamily.bodyUIFont(
-            size: latinTranslationSize,
-            italic: false,
-            chineseFont: chineseFontFamily,
-            cjkOpticalScale: min(0.95, max(0.84, cjkRatio))
+            size: latinTranslationSize, italic: false,
+            chineseFont: chineseFontFamily, cjkOpticalScale: min(0.95, max(0.84, cjkRatio))
         )
     }
 
-    @MainActor
-    public func pairedBodyFont(size: CGFloat? = nil) -> Font {
-        Font(pairedBodyUIFont(size: size))
-    }
-
-    @MainActor
-    public func pairedTranslationFont(size: CGFloat? = nil) -> Font {
-        Font(pairedTranslationUIFont(size: size))
-    }
-
-    @MainActor
-    public func pairedTitleFont(size: CGFloat) -> Font {
-        Font(fontFamily.titleUIFont(size: size, chineseFont: chineseFontFamily))
-    }
+    @MainActor public func pairedBodyFont(size: CGFloat? = nil) -> Font { Font(pairedBodyUIFont(size: size)) }
+    @MainActor public func pairedTranslationFont(size: CGFloat? = nil) -> Font { Font(pairedTranslationUIFont(size: size)) }
+    @MainActor public func pairedTitleFont(size: CGFloat) -> Font { Font(fontFamily.titleUIFont(size: size, chineseFont: chineseFontFamily)) }
 
     @MainActor
     public func pairedHeadingFont(level: Int, baseSize: CGFloat) -> Font {
-        let multiplier: CGFloat
-        switch level {
-        case 1: multiplier = 1.42
-        case 2: multiplier = 1.22
-        default: multiplier = 1.10
-        }
+        let multiplier: CGFloat = switch level { case 1: 1.42; case 2: 1.22; default: 1.10 }
         return pairedTitleFont(size: baseSize * multiplier)
     }
 }
@@ -351,10 +278,27 @@ final class TextKit2LayoutCache {
     // the height for the same container width that TextKit actually measured.
     private struct SizedLayoutKey: Hashable { let metrics: TextKit2LayoutMetricsKey; let width: CGFloat }
 
+    private final class OffscreenTextKit2Measurer {
+        let contentStorage = NSTextContentStorage()
+        let layoutManager = NSTextLayoutManager()
+        let textContainer: NSTextContainer
+
+        init() {
+            let container = NSTextContainer(size: CGSize(width: 350, height: CGFloat.greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            container.widthTracksTextView = false
+            container.heightTracksTextView = false
+            self.textContainer = container
+            layoutManager.textContainer = container
+            contentStorage.addTextLayoutManager(layoutManager)
+        }
+    }
+
     private let heightCache = NSCache<KeyBox<SizedLayoutKey>, HeightBox>()
     private let attributedCache = NSCache<KeyBox<TextKit2AttributedKey>, NSAttributedString>()
+    private lazy var offscreenMeasurer = OffscreenTextKit2Measurer()
 
-    private init() { heightCache.countLimit = 400; attributedCache.countLimit = 250 }
+    private init() { heightCache.countLimit = 1200; attributedCache.countLimit = 600 }
 
     func cachedHeight(for metrics: TextKit2LayoutMetricsKey, width: CGFloat) -> CGFloat? {
         guard width.isFinite, width > 0, width <= 16_384 else { return nil }
@@ -366,6 +310,49 @@ final class TextKit2LayoutCache {
     }
     func cachedAttributedString(for key: TextKit2AttributedKey) -> NSAttributedString? { attributedCache.object(forKey: KeyBox(key)) }
     func storeAttributedString(_ attributed: NSAttributedString, for key: TextKit2AttributedKey) { attributedCache.setObject(attributed, forKey: KeyBox(key)) }
+
+    /// Measures `attributedString` at `width` using one reusable offscreen TextKit 2 stack
+    /// (`NSTextContentStorage` + `NSTextLayoutManager` + `NSTextContainer`) with the exact same
+    /// layout rules and safety margin as live `TextKit2ParagraphView.sizeThatFits`, caching the result.
+    func measureHeight(
+        attributedString: NSAttributedString,
+        width: CGFloat,
+        metricsKey: TextKit2LayoutMetricsKey? = nil,
+        minLineHeight: CGFloat? = nil
+    ) -> CGFloat {
+        guard width.isFinite, width > 0, width <= 16_384 else {
+            return ceil(max(minLineHeight ?? 1, 1))
+        }
+        let resolvedKey = metricsKey ?? TextKit2ParagraphView.fallbackMetricsKey(for: attributedString)
+        if let cached = cachedHeight(for: resolvedKey, width: width) {
+            return cached
+        }
+        let floorHeight = TextKit2ParagraphView.resolvedLineHeightFloor(
+            explicit: minLineHeight,
+            attributedString: attributedString
+        )
+        let measurer = offscreenMeasurer
+        measurer.textContainer.size = CGSize(width: width, height: .greatestFiniteMagnitude)
+        measurer.contentStorage.attributedString = attributedString
+        defer { measurer.contentStorage.attributedString = NSAttributedString() }
+        measurer.layoutManager.invalidateLayout(for: measurer.layoutManager.documentRange)
+        let height = TextKit2ParagraphView.measureTextLayoutManagerHeight(
+            measurer.layoutManager,
+            minLineHeightFloor: floorHeight
+        )
+        storeHeight(height, for: resolvedKey, width: width)
+        return height
+    }
+}
+
+@MainActor
+private final class TextKit2BackdropLayoutHookView: UIView {
+    var onLayout: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayout?()
+    }
 }
 
 /// Pure TextKit 2 (`UITextView(usingTextLayoutManager: true)`) prose paragraph renderer.
@@ -452,6 +439,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         /// (Apple's iOS 18 `TextHighlightColorScheme` omits yellow; `.blue`/`.green`/`.pink`
         /// render 100% natively with zero `CAShapeLayer`s).
         var yellowBackdropLayer: CAShapeLayer?
+        fileprivate var backdropLayoutHook: TextKit2BackdropLayoutHookView?
+        var boundsObservation: NSKeyValueObservation?
+        var needsBackdropRefresh: Bool = false
         var activeTappedAnnotation: ReaderAnnotation?
         var activeTappedQuote: String?
         var activeTappedHighlight: ResolvedHighlight?
@@ -466,68 +456,110 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         var onRemoveSpecificHighlight: ((ReaderAnnotation) -> Void)?
         var onListenFromHere: (() -> Void)?
         var onTap: (() -> Void)?
+        var onOpenLink: ((URL) -> Void)?
+        private var lastOpenedLinkURL: URL?
+        private var lastOpenedLinkUptime: TimeInterval = -.infinity
 
-        /// Zero-allocation on-demand TextKit 2 hit-test (no persistent `CGPath` arrays during scroll).
-        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
-            guard recognizer.state == .ended,
-                  let textView = recognizer.view as? UITextView,
-                  textView.selectedRange.length == 0 else {
-                return
+        var hasActiveBackdrops: Bool {
+            !lastResolvedHighlights.isEmpty || yellowBackdropLayer != nil
+                || lastActiveWordRange != nil || spokenWordBackdropLayer != nil
+        }
+
+        func scheduleBackdropRefresh() {
+            needsBackdropRefresh = true
+            backdropLayoutHook?.setNeedsLayout()
+        }
+
+        func flushDeferredBackdropsIfNeeded(on textView: UITextView) {
+            guard needsBackdropRefresh, textView.bounds.width > 0 else { return }
+            needsBackdropRefresh = false
+            let targetWidth = textView.bounds.width
+            if textView.textContainer.size.width != targetWidth || textView.textContainer.size.height < 10_000_000 {
+                textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
             }
-            if !lastResolvedHighlights.isEmpty,
-               let interaction = editMenuInteraction {
-                let point = recognizer.location(in: textView)
-                if let hit = hitTestHighlight(at: point, in: textView) {
-                    activeTappedAnnotation = hit.annotation
-                    activeTappedQuote = hit.quote
-                    activeTappedHighlight = hit
-                    let config = UIEditMenuConfiguration(identifier: "readerpod.highlightMenu", sourcePoint: point)
-                    interaction.presentEditMenu(with: config)
-                    return
-                }
+            if !lastResolvedHighlights.isEmpty || yellowBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.updateYellowHighlights(
+                    on: textView,
+                    layerSlot: &yellowBackdropLayer,
+                    ranges: lastResolvedHighlights.compactMap {
+                        $0.backend == .minimalTightBackdrop && $0.range.length > 0 ? $0.range : nil
+                    },
+                    isDarkSurface: lastIsDarkSurface
+                )
+            }
+            if lastActiveWordRange != nil || spokenWordBackdropLayer != nil {
+                TextKit2SpokenWordBackdrop.update(
+                    on: textView,
+                    layerSlot: &spokenWordBackdropLayer,
+                    activeWordRange: lastActiveWordRange,
+                    isDarkSurface: lastIsDarkSurface
+                )
+            }
+        }
+
+        func openLink(_ url: URL) {
+            let now = ProcessInfo.processInfo.systemUptime
+            guard lastOpenedLinkURL != url || now - lastOpenedLinkUptime >= 0.35 else { return }
+            lastOpenedLinkURL = url; lastOpenedLinkUptime = now
+            if let onOpenLink { onOpenLink(url) } else { UIApplication.shared.open(url) }
+        }
+
+        /// Zero-allocation on-demand TextKit 2 hit-test; active `.link` spans take precedence over highlight menus.
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard recognizer.state == .ended, let textView = recognizer.view as? UITextView, textView.selectedRange.length == 0 else { return }
+            let point = recognizer.location(in: textView)
+            if let linkURL = hitTestLink(at: point, in: textView) { openLink(linkURL); return }
+            if !lastResolvedHighlights.isEmpty, let interaction = editMenuInteraction, let hit = hitTestHighlight(at: point, in: textView) {
+                activeTappedAnnotation = hit.annotation; activeTappedQuote = hit.quote; activeTappedHighlight = hit
+                interaction.presentEditMenu(with: UIEditMenuConfiguration(identifier: "readerpod.highlightMenu", sourcePoint: point))
+                return
             }
             onTap?()
         }
 
+        func hitTestLink(at point: CGPoint, in textView: UITextView) -> URL? {
+            guard let attributed = textView.attributedText, attributed.length > 0,
+                  let textLayoutManager = textView.textLayoutManager, let contentManager = textLayoutManager.textContentManager else { return nil }
+            let containerPoint = CGPoint(x: point.x - textView.textContainerInset.left, y: point.y - textView.textContainerInset.top)
+            let docStart = contentManager.documentRange.location
+            var matchedURL: URL?
+            attributed.enumerateAttribute(.link, in: NSRange(location: 0, length: attributed.length), options: []) { value, range, stop in
+                guard range.length > 0, let url = (value as? URL) ?? (value as? String).flatMap(URL.init(string:)),
+                      let startLoc = contentManager.location(docStart, offsetBy: range.location),
+                      let endLoc = contentManager.location(startLoc, offsetBy: range.length),
+                      let textRange = NSTextRange(location: startLoc, end: endLoc) else { return }
+                textLayoutManager.ensureLayout(for: textRange)
+                textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
+                    guard segmentFrame.insetBy(dx: -4, dy: -4).contains(containerPoint) else { return true }
+                    matchedURL = url
+                    return false
+                }
+                if matchedURL != nil { stop.pointee = true }
+            }
+            return matchedURL
+        }
+
         private func hitTestHighlight(at point: CGPoint, in textView: UITextView) -> ResolvedHighlight? {
             guard let textLayoutManager = textView.textLayoutManager,
-                  let contentManager = textLayoutManager.textContentManager else {
-                return nil
-            }
+                  let contentManager = textLayoutManager.textContentManager else { return nil }
             let docStart = contentManager.documentRange.location
-            let hitPadding: CGFloat = 4.0
             var matched: [ResolvedHighlight] = []
-
             for item in lastResolvedHighlights {
-                guard item.range.location != NSNotFound,
-                      item.range.length > 0,
+                guard item.range.location != NSNotFound, item.range.length > 0,
                       let startLoc = contentManager.location(docStart, offsetBy: item.range.location),
                       let endLoc = contentManager.location(startLoc, offsetBy: item.range.length),
-                      let textRange = NSTextRange(location: startLoc, end: endLoc) else {
-                    continue
-                }
+                      let textRange = NSTextRange(location: startLoc, end: endLoc) else { continue }
                 textLayoutManager.ensureLayout(for: textRange)
                 var didHit = false
                 textLayoutManager.enumerateTextSegments(in: textRange, type: .highlight, options: []) { _, segmentFrame, _, _ in
-                    if segmentFrame.insetBy(dx: -hitPadding, dy: -hitPadding).contains(point) {
-                        didHit = true
-                        return false
-                    }
-                    return true
+                    guard segmentFrame.insetBy(dx: -4, dy: -4).contains(point) else { return true }
+                    didHit = true; return false
                 }
-                if didHit {
-                    matched.append(item)
-                }
+                if didHit { matched.append(item) }
             }
-
-            // For overlapping highlights, pick the narrowest range (or most recently created on tie).
             return matched.min { lhs, rhs in
-                if lhs.range.length != rhs.range.length {
-                    return lhs.range.length < rhs.range.length
-                }
-                let lhsDate = lhs.annotation?.createdAt ?? .distantPast
-                let rhsDate = rhs.annotation?.createdAt ?? .distantPast
-                return lhsDate > rhsDate
+                if lhs.range.length != rhs.range.length { return lhs.range.length < rhs.range.length }
+                return (lhs.annotation?.createdAt ?? .distantPast) > (rhs.annotation?.createdAt ?? .distantPast)
             }
         }
 
@@ -575,16 +607,11 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                         self.onChangeHighlightStyle?(tappedAnnotation, nextStyle)
                     } : nil,
                     onCopy: (onCopyHighlight != nil || !quote.isEmpty) ? { [weak self] in
-                        if !quote.isEmpty {
-                            UIPasteboard.general.string = quote
-                            ClipboardLinkPromptModifier.markInternalCopyHandled()
-                        } else {
-                            self?.onCopyHighlight?()
-                        }
+                        self?.onCopyHighlight?()
+                        if !quote.isEmpty { UIPasteboard.general.string = quote }
+                        ClipboardLinkPromptModifier.markInternalCopyHandled()
                     } : nil,
-                    onAskFolio: onAskFolioSelection.map { callback in
-                        { callback(quote) }
-                    },
+                    onAskFolio: onAskFolioSelection.map { callback in { callback(quote) } },
                     onRemove: (onRemoveSpecificHighlight != nil || onRemoveHighlight != nil) ? { [weak self] in
                         guard let self else { return }
                         if let tappedAnnotation, let onRemoveSpecific = self.onRemoveSpecificHighlight {
@@ -600,12 +627,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             }
         }
 
-        func gestureRecognizer(
-            _ gestureRecognizer: UIGestureRecognizer,
-            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
-        ) -> Bool {
-            true
-        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
 
         func textView(
             _ textView: UITextView,
@@ -630,46 +652,29 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             let handlers = TextKit2SelectionMenuBuilder.SelectionMenuHandlers(
                 onHighlight: onHighlightSelection.map { callback in
                     { [weak textView] color, style in
-                        HighlightColorPreference.lastSelected = color
-                        callback(anchor, color, style)
-                        textView?.selectedTextRange = nil
+                        HighlightColorPreference.lastSelected = color; callback(anchor, color, style); textView?.selectedTextRange = nil
                     }
                 },
-                onNote: onNoteSelection.map { callback in
-                    { [weak textView] in
-                        callback(anchor, selected)
-                        textView?.selectedTextRange = nil
-                    }
-                },
-                onAskFolio: onAskFolioSelection.map { callback in
-                    { [weak textView] in
-                        callback(selected)
-                        textView?.selectedTextRange = nil
-                    }
-                },
-                onListenFromHere: onListenFromHere.map { callback in
-                    { [weak textView] in
-                        callback()
-                        textView?.selectedTextRange = nil
-                    }
-                },
-                onCopy: { [weak textView] in
+                onNote: onNoteSelection.map { callback in { [weak textView] in callback(anchor, selected); textView?.selectedTextRange = nil } },
+                onAskFolio: onAskFolioSelection.map { callback in { [weak textView] in callback(selected); textView?.selectedTextRange = nil } },
+                onListenFromHere: onListenFromHere.map { callback in { [weak textView] in callback(); textView?.selectedTextRange = nil } },
+                onCopy: { [weak self, weak textView] in
+                    self?.onCopyHighlight?()
                     UIPasteboard.general.string = selected
                     ClipboardLinkPromptModifier.markInternalCopyHandled()
                     textView?.selectedTextRange = nil
                 }
             )
-            return TextKit2SelectionMenuBuilder.buildSelectionMenu(
-                defaultColor: defaultColor,
-                suggestedActions: suggestedActions,
-                handlers: handlers
-            )
+            return TextKit2SelectionMenuBuilder.buildSelectionMenu(defaultColor: defaultColor, suggestedActions: suggestedActions, handlers: handlers)
+        }
+
+        func textView(_ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction) -> UIAction? {
+            if case .link(let url) = textItem.content { return UIAction { [weak self] _ in self?.openLink(url) } }
+            return defaultAction
         }
     }
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UITextView {
         // Explicit TextKit 2 opt-in — never touch `.layoutManager` to prevent TextKit 1 fallback.
@@ -682,6 +687,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         textView.backgroundColor = .clear
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
+        textView.textContainer.widthTracksTextView = false
         textView.adjustsFontForContentSizeCategory = true
         textView.linkTextAttributes = [
             .foregroundColor: UIColor.tintColor,
@@ -689,6 +695,23 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         ]
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.setContentHuggingPriority(.required, for: .vertical)
+        let layoutHook = TextKit2BackdropLayoutHookView(frame: .zero)
+        layoutHook.isUserInteractionEnabled = false
+        layoutHook.isAccessibilityElement = false
+        layoutHook.backgroundColor = .clear
+        layoutHook.onLayout = { [weak coordinator = context.coordinator, weak textView] in
+            guard let coordinator, let textView else { return }
+            coordinator.flushDeferredBackdropsIfNeeded(on: textView)
+        }
+        textView.addSubview(layoutHook)
+        context.coordinator.backdropLayoutHook = layoutHook
+        context.coordinator.boundsObservation = textView.observe(\.bounds, options: [.old, .new]) { [weak coordinator = context.coordinator] observedTextView, change in
+            MainActor.assumeIsolated {
+                guard let coordinator, change.oldValue?.size != change.newValue?.size, coordinator.hasActiveBackdrops else { return }
+                coordinator.needsBackdropRefresh = true
+                coordinator.flushDeferredBackdropsIfNeeded(on: observedTextView)
+            }
+        }
         if !isNarrationCaption {
             let editInteraction = UIEditMenuInteraction(delegate: context.coordinator)
             textView.addInteraction(editInteraction)
@@ -715,6 +738,8 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         context.coordinator.onRemoveSpecificHighlight = onRemoveSpecificHighlight
         context.coordinator.onListenFromHere = onListenFromHere
         context.coordinator.onTap = onTap
+        let openURLAction = context.environment.openURL
+        context.coordinator.onOpenLink = { url in openURLAction(url) }
         context.coordinator.lastLocatorID = locatorID
         context.coordinator.lastTrack = track
         context.coordinator.lastViewLanguage = viewLanguage
@@ -731,69 +756,28 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         defer {
             context.coordinator.speechFollow.revealSpeechLine(in: textView, range: followsSpokenLine ? effectiveSpokenRange : nil)
         }
-        let effectiveRole: ReaderParagraphRole = isNarrationCaption ? .narrationCaption : paragraphRole
-        let isCJKDominant = ReaderTypographyMetrics.isCJKDominant(text)
-        let intrinsicLineHeight = Double(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
-        let lineMetrics = ReaderTypographyMetrics.lineMetrics(
-            fontSize: Double(font.pointSize),
-            userLineSpacing: Double(lineSpacing),
-            isCJKDominant: isCJKDominant,
-            intrinsicLineHeight: intrinsicLineHeight
-        )
-        let preferredAlignment = ReaderTypographyMetrics.preferredAlignment(for: text, blockRole: effectiveRole)
-        let resolvedAlignment: NSTextAlignment = preferredAlignment == .justified ? .justified : .natural
-        let resolvedLineBreakStrategy: NSParagraphStyle.LineBreakStrategy = [.standard, .pushOut]
-        let cjkPunctuationCompressed = cjkFont.map { ReaderFontCache.shared.isCJKPunctuationCompressed(for: $0) }
-            ?? ReaderFontCache.shared.isCJKPunctuationCompressed(for: font)
-
-        let metricsKey = TextKit2LayoutMetricsKey(
-            text: text,
-            fontName: font.fontName,
-            fontSizeTenths: Self.safeMetricInt(font.pointSize, scale: 10),
-            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font),
-            cjkFontName: cjkFont?.fontName,
-            cjkFontSizeTenths: cjkFont.map { Self.safeMetricInt($0.pointSize, scale: 10) } ?? 0,
-            lineSpacingTenths: Self.safeMetricInt(CGFloat(lineMetrics.effectiveLineSpacing), scale: 10),
-            targetLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.targetLineHeight), scale: 10),
-            minimumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.minimumLineHeight), scale: 10),
-            maximumLineHeightTenths: Self.safeMetricInt(CGFloat(lineMetrics.maximumLineHeight), scale: 10),
-            alignmentRawValue: resolvedAlignment.rawValue,
-            lineBreakStrategyRawValue: resolvedLineBreakStrategy.rawValue,
-            cjkPunctuationCompression: cjkPunctuationCompressed,
-            richSpans: richSpans
+        let (metricsKey, paragraphStyle) = Self.buildMetricsKeyAndParagraphStyle(
+            text: text, font: font, cjkFont: cjkFont, lineSpacing: lineSpacing,
+            paragraphRole: paragraphRole, isNarrationCaption: isNarrationCaption, richSpans: richSpans
         )
         let primaryRGBA = Self.colorKey(primaryColor)
         let dimmedRGBA = Self.colorKey(dimmedColor)
         let annotationKeys: [TextKit2AnnotationKey] = sortedAnnotations.isEmpty ? [] : sortedAnnotations.map {
             TextKit2AnnotationKey(
-                id: $0.id,
-                utf16Start: $0.utf16Start,
-                utf16Length: $0.utf16Length,
-                quotedText: $0.quotedText,
-                noteBody: $0.noteBody,
-                color: $0.color,
-                presentationStyle: $0.presentationStyle,
-                track: $0.track
+                id: $0.id, utf16Start: $0.utf16Start, utf16Length: $0.utf16Length, quotedText: $0.quotedText,
+                noteBody: $0.noteBody, color: $0.color, presentationStyle: $0.presentationStyle, track: $0.track
             )
         }
         let baseKey = TextKit2BaseKey(
-            metrics: metricsKey,
-            primaryColorRGBA: primaryRGBA,
-            dimmedColorRGBA: dimmedRGBA,
-            locatorID: locatorID,
-            track: track,
-            viewLanguage: viewLanguage,
-            isDarkSurface: isDarkSurface,
-            isAudioPlayingBlock: isNarrationTrack,
-            searchMatchRanges: searchMatchRanges,
-            activeSearchMatchRange: activeSearchMatchRange,
-            annotations: annotationKeys
+            metrics: metricsKey, primaryColorRGBA: primaryRGBA, dimmedColorRGBA: dimmedRGBA,
+            locatorID: locatorID, track: track, viewLanguage: viewLanguage, isDarkSurface: isDarkSurface,
+            isAudioPlayingBlock: isNarrationTrack, searchMatchRanges: searchMatchRanges,
+            activeSearchMatchRange: activeSearchMatchRange, annotations: annotationKeys
         )
 
         if context.coordinator.lastBaseKey != baseKey {
             let savedSelection: NSRange? = (textView.text == text && textView.selectedRange.location != NSNotFound)
-                ? textView.selectedRange
-                : nil
+                ? textView.selectedRange : nil
             let isCleanCacheable = !isNarrationTrack && searchMatchRanges.isEmpty && sortedAnnotations.isEmpty
             let attributedKey = TextKit2AttributedKey(metrics: metricsKey, primaryColorRGBA: primaryRGBA)
             let resolvedHighlights: [ResolvedHighlight]
@@ -803,30 +787,9 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                 resolvedHighlights = []
                 finalAttributed = cached
             } else {
-                let paragraphStyle = NSMutableParagraphStyle()
-                paragraphStyle.minimumLineHeight = CGFloat(lineMetrics.minimumLineHeight)
-                paragraphStyle.maximumLineHeight = CGFloat(lineMetrics.maximumLineHeight)
-                paragraphStyle.lineSpacing = CGFloat(lineMetrics.effectiveLineSpacing)
-                paragraphStyle.lineBreakMode = .byWordWrapping
-                paragraphStyle.lineBreakStrategy = resolvedLineBreakStrategy
-                paragraphStyle.alignment = resolvedAlignment
-                paragraphStyle.hyphenationFactor = 0.0
-
-                let attributes: [NSAttributedString.Key: Any] = [
-                    .font: font,
-                    .foregroundColor: isNarrationTrack ? dimmedColor : primaryColor,
-                    .paragraphStyle: paragraphStyle
-                ]
-
-                let attributed = NSMutableAttributedString(string: text, attributes: attributes)
-                if let cjkFont {
-                    for range in ScriptFontRunDetector.cjkCharacterRanges(in: text) {
-                        attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
-                    }
-                }
-                if !richSpans.isEmpty {
-                    applyRichSpans(to: attributed, baseFont: font)
-                }
+                let attributed = buildBaseMutableAttributedString(
+                    paragraphStyle: paragraphStyle, foregroundColor: isNarrationTrack ? dimmedColor : primaryColor
+                )
                 if isCleanCacheable {
                     resolvedHighlights = []
                     let immutable = NSAttributedString(attributedString: attributed)
@@ -836,17 +799,10 @@ struct TextKit2ParagraphView: UIViewRepresentable {
                     resolvedHighlights = resolveHighlights(in: attributed.string, annotations: sortedAnnotations)
                     applyNativeHighlights(to: attributed, highlights: resolvedHighlights)
                     if isNarrationTrack {
-                        applySpokenColors(
-                            to: attributed,
-                            spokenRange: effectiveSpokenRange,
-                            primaryColor: primaryColor,
-                            dimmedColor: dimmedColor
-                        )
+                        applySpokenColors(to: attributed, spokenRange: effectiveSpokenRange, primaryColor: primaryColor, dimmedColor: dimmedColor)
                     }
                     TextKit2HighlightPresentation.applyFindMatchHighlights(
-                        to: attributed,
-                        matchRanges: searchMatchRanges,
-                        activeMatchRange: activeSearchMatchRange
+                        to: attributed, matchRanges: searchMatchRanges, activeMatchRange: activeSearchMatchRange
                     )
                     finalAttributed = attributed
                 }
@@ -856,8 +812,7 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             if let savedSelection {
                 let maxLength = finalAttributed.length
                 let clampedLoc = min(savedSelection.location, maxLength)
-                let clampedLen = min(savedSelection.length, max(0, maxLength - clampedLoc))
-                textView.selectedRange = NSRange(location: clampedLoc, length: clampedLen)
+                textView.selectedRange = NSRange(location: clampedLoc, length: min(savedSelection.length, max(0, maxLength - clampedLoc)))
             }
             context.coordinator.lastBaseKey = baseKey
             context.coordinator.lastLayoutMetricsKey = metricsKey
@@ -869,20 +824,20 @@ struct TextKit2ParagraphView: UIViewRepresentable {
             context.coordinator.lastResolvedHighlights = resolvedHighlights
             context.coordinator.lastIsDarkSurface = isDarkSurface
             if !resolvedHighlights.isEmpty || context.coordinator.yellowBackdropLayer != nil {
-                updateMinimalYellowBackdropLayer(
-                    on: textView,
-                    coordinator: context.coordinator,
-                    highlights: resolvedHighlights,
-                    isDarkSurface: isDarkSurface
-                )
+                if textView.bounds.width > 0 {
+                    syncContainerWidthToBounds(on: textView)
+                    updateMinimalYellowBackdropLayer(on: textView, coordinator: context.coordinator, highlights: resolvedHighlights, isDarkSurface: isDarkSurface)
+                } else {
+                    context.coordinator.scheduleBackdropRefresh()
+                }
             }
             if effectiveWordRange != nil || context.coordinator.spokenWordBackdropLayer != nil {
-                TextKit2SpokenWordBackdrop.update(
-                    on: textView,
-                    layerSlot: &context.coordinator.spokenWordBackdropLayer,
-                    activeWordRange: effectiveWordRange,
-                    isDarkSurface: isDarkSurface
-                )
+                if textView.bounds.width > 0 {
+                    syncContainerWidthToBounds(on: textView)
+                    TextKit2SpokenWordBackdrop.update(on: textView, layerSlot: &context.coordinator.spokenWordBackdropLayer, activeWordRange: effectiveWordRange, isDarkSurface: isDarkSurface)
+                } else {
+                    context.coordinator.scheduleBackdropRefresh()
+                }
             }
             return
         }
@@ -984,28 +939,13 @@ struct TextKit2ParagraphView: UIViewRepresentable {
 
         if widthChanged || heightConstrained {
             textView.textContainer.size = CGSize(width: targetWidth, height: .greatestFiniteMagnitude)
-            if let textLayoutManager = textView.textLayoutManager {
-                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
-            }
         }
 
         if let metricsKey = coordinator.lastLayoutMetricsKey,
            let cachedHeight = TextKit2LayoutCache.shared.cachedHeight(for: metricsKey, width: targetWidth) {
-            if !coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil {
-                updateMinimalYellowBackdropLayer(
-                    on: textView,
-                    coordinator: coordinator,
-                    highlights: coordinator.lastResolvedHighlights,
-                    isDarkSurface: coordinator.lastIsDarkSurface
-                )
-            }
-            if coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
-                TextKit2SpokenWordBackdrop.update(
-                    on: textView,
-                    layerSlot: &coordinator.spokenWordBackdropLayer,
-                    activeWordRange: coordinator.lastActiveWordRange,
-                    isDarkSurface: coordinator.lastIsDarkSurface
-                )
+            if !coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil
+                || coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
+                coordinator.scheduleBackdropRefresh()
             }
             let size = CGSize(width: targetWidth, height: cachedHeight)
             coordinator.lastMeasuredBaseKey = coordinator.lastBaseKey
@@ -1017,69 +957,18 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         let minLineHeightFloor = ceil(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
         let measuredHeight: CGFloat
         if let textLayoutManager = textView.textLayoutManager {
-            if !widthChanged && !heightConstrained {
-                textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
-            }
-            textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
-            if !coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil {
-                updateMinimalYellowBackdropLayer(
-                    on: textView,
-                    coordinator: coordinator,
-                    highlights: coordinator.lastResolvedHighlights,
-                    isDarkSurface: coordinator.lastIsDarkSurface
-                )
-            }
-            if coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
-                TextKit2SpokenWordBackdrop.update(
-                    on: textView,
-                    layerSlot: &coordinator.spokenWordBackdropLayer,
-                    activeWordRange: coordinator.lastActiveWordRange,
-                    isDarkSurface: coordinator.lastIsDarkSurface
-                )
-            }
-            // Defensive 3-signal height measurement eliminates Apple's TextKit 2 last-line clipping
-            // under lineSpacing > 0 + mixed CJK/Latin fonts while staying 100% pure TextKit 2.
-            let bounds = textLayoutManager.usageBoundsForTextContainer
-            let usageMaxY: CGFloat = bounds.maxY.isFinite ? max(bounds.maxY, bounds.height) : 0
-
-            var lastFragmentMaxY: CGFloat = 0
-            textLayoutManager.enumerateTextLayoutFragments(
-                from: textLayoutManager.documentRange.endLocation,
-                options: [.reverse, .ensuresLayout]
-            ) { fragment in
-                let frame = fragment.layoutFragmentFrame
-                if frame.maxY.isFinite {
-                    lastFragmentMaxY = max(lastFragmentMaxY, frame.maxY)
-                }
-                if let lastLine = fragment.textLineFragments.last {
-                    let lineBottom = frame.minY + lastLine.typographicBounds.maxY
-                    if lineBottom.isFinite {
-                        lastFragmentMaxY = max(lastFragmentMaxY, lineBottom)
-                    }
-                }
-                return lastFragmentMaxY <= 0
-            }
-
-            var coreTextHeight: CGFloat = 0
-            if let attributed = textView.attributedText, attributed.length > 0 {
-                let framesetter = CTFramesetterCreateWithAttributedString(attributed as CFAttributedString)
-                let suggested = CTFramesetterSuggestFrameSizeWithConstraints(
-                    framesetter,
-                    CFRange(location: 0, length: 0),
-                    nil,
-                    CGSize(width: targetWidth, height: .greatestFiniteMagnitude),
-                    nil
-                )
-                if suggested.height.isFinite {
-                    coreTextHeight = suggested.height
-                }
-            }
-
-            let defensiveMaxY = max(usageMaxY, max(lastFragmentMaxY, coreTextHeight))
-            measuredHeight = max(ceil(defensiveMaxY + 2.0), minLineHeightFloor)
+            textLayoutManager.invalidateLayout(for: textLayoutManager.documentRange)
+            measuredHeight = Self.measureTextLayoutManagerHeight(
+                textLayoutManager,
+                minLineHeightFloor: minLineHeightFloor
+            )
         } else {
             let fitted = textView.sizeThatFits(CGSize(width: targetWidth, height: .greatestFiniteMagnitude))
             measuredHeight = max(ceil(fitted.height + 2.0), minLineHeightFloor)
+        }
+        if !coordinator.lastResolvedHighlights.isEmpty || coordinator.yellowBackdropLayer != nil
+            || coordinator.lastActiveWordRange != nil || coordinator.spokenWordBackdropLayer != nil {
+            coordinator.scheduleBackdropRefresh()
         }
 
         let size = CGSize(width: targetWidth, height: measuredHeight)
@@ -1090,6 +979,177 @@ struct TextKit2ParagraphView: UIViewRepresentable {
         coordinator.lastMeasuredWidth = targetWidth
         coordinator.lastMeasuredSize = size
         return size
+    }
+
+    // MARK: - Pure TextKit 2 Offscreen Pre-Measurement Engine Entrypoints
+
+    private func syncContainerWidthToBounds(on textView: UITextView) {
+        if textView.textContainer.size.width != textView.bounds.width || textView.textContainer.size.height < 10_000_000 {
+            textView.textContainer.size = CGSize(width: textView.bounds.width, height: .greatestFiniteMagnitude)
+        }
+    }
+
+    private func buildBaseMutableAttributedString(
+        paragraphStyle: NSParagraphStyle,
+        foregroundColor: UIColor
+    ) -> NSMutableAttributedString {
+        let attributed = NSMutableAttributedString(
+            string: text,
+            attributes: [.font: font, .foregroundColor: foregroundColor, .paragraphStyle: paragraphStyle]
+        )
+        if let cjkFont {
+            for range in ScriptFontRunDetector.cjkCharacterRanges(in: text) {
+                attributed.addAttribute(.font, value: cjkFont, range: NSRange(range, in: text))
+            }
+        }
+        if !richSpans.isEmpty { applyRichSpans(to: attributed, baseFont: font) }
+        return attributed
+    }
+
+    @MainActor
+    private static func buildMetricsKeyAndParagraphStyle(
+        text: String, font: UIFont, cjkFont: UIFont?, lineSpacing: CGFloat,
+        paragraphRole: ReaderParagraphRole, isNarrationCaption: Bool, richSpans: [RichSpan]
+    ) -> (TextKit2LayoutMetricsKey, NSMutableParagraphStyle) {
+        let effectiveRole: ReaderParagraphRole = isNarrationCaption ? .narrationCaption : paragraphRole
+        let lineMetrics = ReaderTypographyMetrics.lineMetrics(
+            fontSize: Double(font.pointSize), userLineSpacing: Double(lineSpacing),
+            isCJKDominant: ReaderTypographyMetrics.isCJKDominant(text),
+            intrinsicLineHeight: Double(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
+        )
+        let resolvedAlignment: NSTextAlignment = ReaderTypographyMetrics.preferredAlignment(for: text, blockRole: effectiveRole) == .justified
+            ? .justified : .natural
+        let resolvedLineBreakStrategy: NSParagraphStyle.LineBreakStrategy = [.standard, .pushOut]
+        let cjkPunctuationCompressed = cjkFont.map { ReaderFontCache.shared.isCJKPunctuationCompressed(for: $0) }
+            ?? ReaderFontCache.shared.isCJKPunctuationCompressed(for: font)
+        let metricsKey = TextKit2LayoutMetricsKey(
+            text: text, fontName: font.fontName, fontSizeTenths: safeMetricInt(font.pointSize, scale: 10),
+            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: font), cjkFontName: cjkFont?.fontName,
+            cjkFontSizeTenths: cjkFont.map { safeMetricInt($0.pointSize, scale: 10) } ?? 0,
+            lineSpacingTenths: safeMetricInt(CGFloat(lineMetrics.effectiveLineSpacing), scale: 10),
+            targetLineHeightTenths: safeMetricInt(CGFloat(lineMetrics.targetLineHeight), scale: 10),
+            minimumLineHeightTenths: safeMetricInt(CGFloat(lineMetrics.minimumLineHeight), scale: 10),
+            maximumLineHeightTenths: safeMetricInt(CGFloat(lineMetrics.maximumLineHeight), scale: 10),
+            alignmentRawValue: resolvedAlignment.rawValue, lineBreakStrategyRawValue: resolvedLineBreakStrategy.rawValue,
+            cjkPunctuationCompression: cjkPunctuationCompressed, richSpans: richSpans
+        )
+        let style = NSMutableParagraphStyle()
+        style.minimumLineHeight = CGFloat(lineMetrics.minimumLineHeight)
+        style.maximumLineHeight = CGFloat(lineMetrics.maximumLineHeight)
+        style.lineSpacing = CGFloat(lineMetrics.effectiveLineSpacing)
+        style.lineBreakMode = .byWordWrapping
+        style.lineBreakStrategy = resolvedLineBreakStrategy
+        style.alignment = resolvedAlignment
+        style.hyphenationFactor = 0.0
+        return (metricsKey, style)
+    }
+
+    @MainActor
+    static func measureHeight(
+        attributedString: NSAttributedString,
+        width: CGFloat,
+        metricsKey: TextKit2LayoutMetricsKey? = nil,
+        minLineHeight: CGFloat? = nil
+    ) -> CGFloat {
+        TextKit2LayoutCache.shared.measureHeight(
+            attributedString: attributedString, width: width, metricsKey: metricsKey, minLineHeight: minLineHeight
+        )
+    }
+
+    @MainActor
+    static func measureHeight(
+        text: String,
+        font: UIFont,
+        cjkFont: UIFont? = nil,
+        lineSpacing: CGFloat,
+        primaryColor: UIColor = .label,
+        paragraphRole: ReaderParagraphRole = .prose,
+        isNarrationCaption: Bool = false,
+        richSpans: [RichSpan] = [],
+        width: CGFloat
+    ) -> CGFloat {
+        let (metricsKey, paragraphStyle) = buildMetricsKeyAndParagraphStyle(
+            text: text, font: font, cjkFont: cjkFont, lineSpacing: lineSpacing,
+            paragraphRole: paragraphRole, isNarrationCaption: isNarrationCaption, richSpans: richSpans
+        )
+        if let cached = TextKit2LayoutCache.shared.cachedHeight(for: metricsKey, width: width) { return cached }
+        let attributedKey = TextKit2AttributedKey(metrics: metricsKey, primaryColorRGBA: colorKey(primaryColor))
+        let attributed: NSAttributedString
+        if let cachedAttr = TextKit2LayoutCache.shared.cachedAttributedString(for: attributedKey) {
+            attributed = cachedAttr
+        } else {
+            let helper = TextKit2ParagraphView(
+                text: text, font: font, cjkFont: cjkFont, lineSpacing: lineSpacing,
+                primaryColor: primaryColor, dimmedColor: primaryColor,
+                isNarrationTrack: false, isNarrationCaption: isNarrationCaption,
+                paragraphRole: paragraphRole, richSpans: richSpans
+            )
+            let immutable = NSAttributedString(
+                attributedString: helper.buildBaseMutableAttributedString(paragraphStyle: paragraphStyle, foregroundColor: primaryColor)
+            )
+            TextKit2LayoutCache.shared.storeAttributedString(immutable, for: attributedKey)
+            attributed = immutable
+        }
+        return TextKit2LayoutCache.shared.measureHeight(
+            attributedString: attributed, width: width, metricsKey: metricsKey,
+            minLineHeight: ceil(max(font.lineHeight, cjkFont?.lineHeight ?? 0))
+        )
+    }
+
+    /// Pure TextKit 2 height measurement (`usageBoundsForTextContainer` + final layout fragment `typographicBounds` + 2pt safety margin).
+    @MainActor
+    static func measureTextLayoutManagerHeight(_ textLayoutManager: NSTextLayoutManager, minLineHeightFloor: CGFloat) -> CGFloat {
+        textLayoutManager.ensureLayout(for: textLayoutManager.documentRange)
+        let bounds = textLayoutManager.usageBoundsForTextContainer
+        let usageMaxY: CGFloat = bounds.maxY.isFinite ? max(bounds.maxY, bounds.height) : 0
+        var lastFragmentMaxY: CGFloat = 0
+        textLayoutManager.enumerateTextLayoutFragments(
+            from: textLayoutManager.documentRange.endLocation, options: [.reverse, .ensuresLayout]
+        ) { fragment in
+            let frame = fragment.layoutFragmentFrame
+            if frame.maxY.isFinite { lastFragmentMaxY = max(lastFragmentMaxY, frame.maxY) }
+            if let lastLine = fragment.textLineFragments.last {
+                let lineBottom = frame.minY + lastLine.typographicBounds.maxY
+                if lineBottom.isFinite { lastFragmentMaxY = max(lastFragmentMaxY, lineBottom) }
+            }
+            return lastFragmentMaxY <= 0
+        }
+        return max(ceil(max(usageMaxY, lastFragmentMaxY) + 2.0), minLineHeightFloor)
+    }
+
+    fileprivate static func resolvedLineHeightFloor(explicit: CGFloat?, attributedString: NSAttributedString) -> CGFloat {
+        if let explicit, explicit.isFinite, explicit > 0 { return ceil(explicit) }
+        var maxLineHeight: CGFloat = 0
+        if attributedString.length > 0 {
+            attributedString.enumerateAttribute(.font, in: NSRange(location: 0, length: attributedString.length), options: []) { value, _, _ in
+                if let runFont = value as? UIFont { maxLineHeight = max(maxLineHeight, runFont.lineHeight) }
+            }
+        }
+        return ceil(max(maxLineHeight, 1))
+    }
+
+    fileprivate static func fallbackMetricsKey(for attributed: NSAttributedString) -> TextKit2LayoutMetricsKey {
+        let primaryFont = (attributed.length > 0 ? attributed.attribute(.font, at: 0, effectiveRange: nil) as? UIFont : nil)
+            ?? UIFont.systemFont(ofSize: 17)
+        let style = (attributed.length > 0 ? attributed.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle : nil)
+        var secondaryFont: UIFont?
+        if attributed.length > 0 {
+            attributed.enumerateAttribute(.font, in: NSRange(location: 0, length: attributed.length), options: []) { value, _, stop in
+                if let candidate = value as? UIFont, candidate.fontName != primaryFont.fontName { secondaryFont = candidate; stop.pointee = true }
+            }
+        }
+        return TextKit2LayoutMetricsKey(
+            text: attributed.string, fontName: primaryFont.fontName, fontSizeTenths: safeMetricInt(primaryFont.pointSize, scale: 10),
+            cascadePrimaryName: ReaderFontCache.shared.cascadeKey(for: primaryFont), cjkFontName: secondaryFont?.fontName,
+            cjkFontSizeTenths: secondaryFont.map { safeMetricInt($0.pointSize, scale: 10) } ?? 0,
+            lineSpacingTenths: safeMetricInt(style?.lineSpacing ?? 0, scale: 10),
+            targetLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
+            minimumLineHeightTenths: safeMetricInt(style?.minimumLineHeight ?? 0, scale: 10),
+            maximumLineHeightTenths: safeMetricInt(style?.maximumLineHeight ?? 0, scale: 10),
+            alignmentRawValue: (style?.alignment ?? .natural).rawValue,
+            lineBreakStrategyRawValue: (style?.lineBreakStrategy ?? []).rawValue,
+            cjkPunctuationCompression: ReaderFontCache.shared.isCJKPunctuationCompressed(for: primaryFont), richSpans: []
+        )
     }
 
     private static func safeMetricInt(_ value: CGFloat, scale: CGFloat) -> Int {

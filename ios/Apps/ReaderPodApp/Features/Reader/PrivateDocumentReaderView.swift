@@ -67,6 +67,7 @@ private struct PrivateDocumentReaderView<Content: View>: View {
                     )
                 } else {
                     ProgressView("Opening document")
+                        .toolbarVisibility(.hidden, for: .tabBar)
                 }
             } else {
                 readerContent()
@@ -81,6 +82,7 @@ private struct PrivateDocumentReaderView<Content: View>: View {
                     }
             }
         }
+        .toolbarVisibility(.hidden, for: .tabBar)
         .task(id: requestID) {
             guard currentLease != nil, item.importStatus != "fallback", item.blocks.isEmpty else { return }
             loadFailed = false

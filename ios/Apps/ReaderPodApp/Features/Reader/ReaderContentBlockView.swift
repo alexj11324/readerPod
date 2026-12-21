@@ -1081,6 +1081,7 @@ struct InlineVideoBlockView: View {
     @State private var playerLooper: AVPlayerLooper?
     @State private var isMuted: Bool = true
     @State private var isShowingFullScreen: Bool = false
+    @State private var isVisible: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -1102,31 +1103,20 @@ struct InlineVideoBlockView: View {
                         height: height,
                         cornerRadius: 12,
                         contentMode: .fill,
-                        placeholder: {
-                            ZStack {
-                                surfaceColor
-                                ProgressView()
-                            }
-                        },
-                        failure: {
-                            surfaceColor
-                        }
+                        placeholder: { ZStack { surfaceColor; ProgressView() } },
+                        failure: { surfaceColor }
                     )
                 } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(surfaceColor)
-                        .frame(height: height)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(surfaceColor).frame(height: height)
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onTapGesture {
-                queuePlayer?.pause()
-                isShowingFullScreen = true
-            }
+            .onTapGesture { queuePlayer?.pause(); pauseReaderAudioIfPlaying(); isShowingFullScreen = true }
 
             Button {
                 isMuted.toggle()
                 queuePlayer?.isMuted = isMuted
+                if !isMuted { pauseReaderAudioIfPlaying() }
             } label: {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.caption.weight(.semibold))
@@ -1142,19 +1132,33 @@ struct InlineVideoBlockView: View {
             .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
         }
         .fullScreenCover(isPresented: $isShowingFullScreen, onDismiss: {
-            queuePlayer?.play()
-        }) {
-            DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL)
-        }
-        .onAppear {
+            if isVisible { pauseReaderAudioIfPlaying(); queuePlayer?.play() }
+        }) { DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL) }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false; queuePlayer?.pause() }
+        .task(id: videoURL) {
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled, isVisible else { return }
+            await Self.waitForScrollIdleRunLoop()
+            guard !Task.isCancelled, isVisible, !isShowingFullScreen else { return }
             startAutoPlayIfNeeded()
         }
-        .onDisappear {
-            queuePlayer?.pause()
+    }
+
+    private func pauseReaderAudioIfPlaying() {
+        if let audioPlayer = ReaderPodAppStore.current?.audioPlayer, audioPlayer.isPlaying { audioPlayer.pause() }
+    }
+
+    private static func waitForScrollIdleRunLoop() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let mainLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.defaultMode.rawValue) { continuation.resume() }
+            CFRunLoopWakeUp(mainLoop)
         }
     }
 
     private func startAutoPlayIfNeeded() {
+        pauseReaderAudioIfPlaying()
         if let existing = queuePlayer {
             existing.isMuted = isMuted
             existing.play()
