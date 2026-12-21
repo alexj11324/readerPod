@@ -19,12 +19,20 @@ const custom = checkpoint.replace("writer.substack.com", "journal.example");
 it("retires legacy Substack tokens without claiming a fetch or losing unrelated pending work", () => {
   const similar = custom.replace("/archive", "/archive-old");
   const page = "https://journal.example/archive?page=5";
-  const result = mergePaginationLedgers({
-    existingNext: [checkpoint, similar, page],
-    incomingNext: [custom, archive, page],
-  });
-  assert.deepEqual(result.nextArchiveUrls, [similar, page]);
-  assert.deepEqual(result.fetchedPageUrls, []);
+  const pending = [checkpoint, similar, page, custom, archive, page];
+  for (const rows of [pending, pending.toReversed()]) {
+    for (let split = 0; split <= rows.length; split++) {
+      const result = mergePaginationLedgers({
+        existingNext: rows.slice(0, split), incomingNext: rows.slice(split),
+      });
+      const expected = rows === pending ? [similar, page] : [page, similar];
+      assert.deepEqual(result.nextArchiveUrls, expected, "ledger split " + split);
+      assert.deepEqual(result.fetchedPageUrls, []);
+      const replay = mergePaginationLedgers({ existingNext: result.nextArchiveUrls,
+        incomingNext: rows, incomingFetched: [page] });
+      assert.deepEqual(replay, { nextArchiveUrls: [similar], fetchedPageUrls: [page] });
+    }
+  }
 });
 
 it("migrates an old custom publication without erasing other sources or claiming historical closure", () => {

@@ -487,6 +487,42 @@ test("Worker and Django official partner voice catalogs, Cantonese exclusions, a
   }
 });
 
+test("partner voices survive Edge outages and each advertised preview plays the selected narrator", async t => {
+  let roster;
+  t.mock.method(globalThis, "fetch", async () => Response.json(roster));
+  const env = { CONTENT_BUCKET: createInMemoryR2Bucket() };
+  const synthesized = [];
+  const synthesize = async request => {
+    const { provider, voice_id, language } = await request.json();
+    synthesized.push(voice_id);
+    return new Response([provider, voice_id, language].join("/"), { headers: { "Content-Type": "audio/mpeg" } });
+  };
+  for (const lang of ["en-US", "zh-Hans", "ja-JP", "ko-KR", "es-ES", "fr-FR"]) {
+    const base = lang.split("-")[0];
+    const expected = OFFICIAL_PARTNER_VOICES.filter(voice => voice.language_codes.includes(base));
+    assert.ok(expected.length, lang);
+    for (const [rows, status] of [[records, "complete"], [[null, {}], "unavailable"], [records.toReversed(), "complete"]]) {
+      roster = rows;
+      const response = await handleListDynamicVoices(new Request("https://fixture.example/catalog?lang=" + lang));
+      const catalog = await response.json();
+      assert.equal(catalog.edge_catalog, status, lang);
+      const partners = catalog.voices.filter(voice => voice.provider !== "edge_tts");
+      assert.deepEqual(partners.map(v => v.id).sort(), expected.map(v => v.id).sort(), lang);
+      assert.deepEqual(catalog.voices.filter(v => v.is_default).map(v => v.id), [catalog.default_voice_id]);
+      for (const voice of partners) {
+        const path = voice.preview_url;
+        assert.equal(path, "/v1/reader-audio/audio/voices/" + encodeURIComponent(voice.id) + "/preview");
+        const preview = await handleVoicePreview(new Request("https://fixture.example" + path),
+          path.split("/").at(-2), env, undefined, synthesize);
+        assert.equal(preview.status, 200, voice.id);
+        assert.equal(preview.headers.get("X-ReaderPod-Voice-Id"), voice.id);
+        assert.equal(await preview.text(), [voice.provider, voice.provider_voice_id, base].join("/"), voice.id);
+      }
+    }
+  }
+  assert.deepEqual(synthesized.sort(), OFFICIAL_PARTNER_VOICES.map(v => v.provider_voice_id).sort());
+});
+
 test("reordering or damaging neighboring voice entries cannot change the available Mandarin voices", async t => {
   let input;
   t.mock.method(globalThis, "fetch", async () => Response.json(input));
