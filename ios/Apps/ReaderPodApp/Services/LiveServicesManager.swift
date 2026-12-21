@@ -56,8 +56,7 @@ public enum LiveServicesManager {
     private static var isPostHogConfigured = false
     private static var featureFlagOverrides: [ReaderPodFeatureFlag: Bool] = [:]
     private static var featureFlagPayloadOverrides: [ReaderPodFeatureFlag: Data] = [:]
-    private static var cachedPostHogFeatureFlags: [String: FeatureFlagValue] = [:]
-    private static var cachedPostHogFeatureFlagPayloads: [String: Data] = [:]
+    private nonisolated static let postHogFeatureFlagCache = FeatureFlagCache()
     private static let accountEmailDefaultsKey = "readerpod.account.email"
     private static let telemetryOptOutDefaultsKey = "readerpod.telemetry.opted_out"
 
@@ -639,39 +638,45 @@ public enum LiveServicesManager {
         }
     }
 
-    /// Refreshes the MainActor feature-flag & payload snapshot on PostHog's serial `.default` queue.
-    /// `PostHogSDK.shared.getFeatureFlag` must never be called synchronously from `@MainActor`:
-    /// it can wait on PostHog's lower-QoS internal state and trip Thread Performance Checker.
-    private nonisolated static func refreshPostHogFeatureFlagCache(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
-        postHogDispatchQueue.async {
-            var resolvedValues: [String: FeatureFlagValue] = [:]
-            var resolvedPayloads: [String: Data] = [:]
-            for flag in ReaderPodFeatureFlag.allCases {
-                if let value = FeatureFlagEvaluator.parseRemoteObject(PostHogSDK.shared.getFeatureFlag(flag.rawValue, sendFeatureFlagEvent: false)) {
-                    resolvedValues[flag.rawValue] = value
+    @MainActor
+    final class FeatureFlagCache {
+        private(set) var snapshot: any FeatureFlagRemoteProvider = PostHogFeatureFlagProvider(cachedValues: [:], cachedPayloads: [:])
+
+        nonisolated init() {}
+
+        nonisolated func refresh(
+            read: @escaping @Sendable (String) -> (value: Any?, payload: Any?),
+            onLoaded: (@MainActor @Sendable () -> Void)? = nil
+        ) {
+            // SDK reads can wait on lower-QoS state. Only publish the finished snapshot on MainActor.
+            LiveServicesManager.postHogDispatchQueue.async {
+                var values: [String: FeatureFlagValue] = [:]
+                var payloads: [String: Data] = [:]
+                for flag in ReaderPodFeatureFlag.allCases {
+                    let key = flag.rawValue
+                    let raw = read(key)
+                    values[key] = FeatureFlagEvaluator.parseRemoteObject(raw.value)
+                    payloads[key] = FeatureFlagEvaluator.serializePayloadObject(raw.payload)
                 }
-                let payload = PostHogSDK.shared.getFeatureFlagResult(flag.rawValue, sendFeatureFlagEvent: false)?.payload
-                if let data = FeatureFlagEvaluator.serializePayloadObject(payload) {
-                    resolvedPayloads[flag.rawValue] = data
+                let next = PostHogFeatureFlagProvider(cachedValues: values, cachedPayloads: payloads)
+                Task { @MainActor in
+                    self.snapshot = next
+                    onLoaded?()
                 }
-            }
-            Task { @MainActor in
-                cachedPostHogFeatureFlags = resolvedValues
-                cachedPostHogFeatureFlagPayloads = resolvedPayloads
-                onLoaded?()
             }
         }
     }
 
+    private nonisolated static func refreshPostHogFeatureFlagCache(onLoaded: (@MainActor @Sendable () -> Void)? = nil) {
+        postHogFeatureFlagCache.refresh(read: { key in
+            (PostHogSDK.shared.getFeatureFlag(key, sendFeatureFlagEvent: false),
+             PostHogSDK.shared.getFeatureFlagResult(key, sendFeatureFlagEvent: false)?.payload)
+        }, onLoaded: onLoaded)
+    }
+
     private static func makeFeatureFlagEvaluator() -> FeatureFlagEvaluator {
-        let provider: (any FeatureFlagRemoteProvider)? = isPostHogConfigured
-            ? PostHogFeatureFlagProvider(
-                cachedValues: cachedPostHogFeatureFlags,
-                cachedPayloads: cachedPostHogFeatureFlagPayloads
-            )
-            : nil
-        return FeatureFlagEvaluator(
-            provider: provider,
+        FeatureFlagEvaluator(
+            provider: isPostHogConfigured ? postHogFeatureFlagCache.snapshot : nil,
             overrides: featureFlagOverrides,
             payloadOverrides: featureFlagPayloadOverrides
         )
@@ -682,7 +687,7 @@ public enum LiveServicesManager {
     /// then `flag.defaultValue` while PostHog is unconfigured/offline or its first snapshot is pending.
     public static func isFeatureEnabled(_ flag: ReaderPodFeatureFlag) -> Bool {
         let enabled = makeFeatureFlagEvaluator().isEnabled(flag)
-        if isPostHogConfigured, cachedPostHogFeatureFlags[flag.rawValue] != nil {
+        if isPostHogConfigured, postHogFeatureFlagCache.snapshot.rawFlagValue(forKey: flag.rawValue) != nil {
             postHogDispatchQueue.async {
                 // Preserve PostHog's real usage analytics without synchronously touching its
                 // lower-QoS state from MainActor; the SDK dedupes repeated `$feature_flag_called` events.
