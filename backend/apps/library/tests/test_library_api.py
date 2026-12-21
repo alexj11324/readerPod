@@ -958,7 +958,10 @@ def test_root_sync_queue_retry_and_second_device(auth_client, users):
 
 
 @pytest.mark.django_db
-def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, monkeypatch):
+@pytest.mark.parametrize("fresh_key", [False, True], ids=["existing-job", "new-key"])
+def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, monkeypatch, fresh_key):
+    from django.db import connection
+
     monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-import-secret")
     base = {"url": "https://readable.example.org/essay", "saved_via": "manual"}
     idem = "idem-art-copy-01"
@@ -973,6 +976,9 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     )
     assert seed.status_code == 201
     assert seed.json()["library_item"]["import_status"] == "ready"
+    lookup_key = "idem-art-copy-02" if fresh_key else idem
+    expected_job = None if fresh_key else seed.json()["import_job_id"]
+    assert ImportJob.objects.filter(idempotency_key=lookup_key).count() == (0 if fresh_key else 1)
     counts = (LibraryItem.objects.count(), ImportJob.objects.count())
     unknown = auth_client.post(
         "/v1/library/imports/existing-readable",
@@ -984,27 +990,33 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     assert unknown.status_code == 401
     assert not UserProfile.objects.filter(clerk_user_id="missing-import-fixture-owner").exists()
 
+    def read_only(execute, sql, params, many, context):
+        assert sql.split()[0].upper() not in {"INSERT", "UPDATE", "DELETE"}
+        return execute(sql, params, many, context)
+
     def lookup(token="tok-alice", payload=base, purpose="1"):
-        return auth_client.post(
-            "/v1/library/imports/existing-readable",
-            data=json.dumps(payload), content_type="application/json",
-            **_headers(token, HTTP_IDEMPOTENCY_KEY=idem, HTTP_X_WORKER_SECRET="fixture-import-secret",
-                       HTTP_X_READERPOD_IMPORT_REPLAY=purpose),
-        )
+        with connection.execute_wrapper(read_only):
+            return auth_client.post(
+                "/v1/library/imports/existing-readable",
+                data=json.dumps(payload), content_type="application/json",
+                **_headers(token, HTTP_IDEMPOTENCY_KEY=lookup_key, HTTP_X_WORKER_SECRET="fixture-import-secret",
+                           HTTP_X_READERPOD_IMPORT_REPLAY=purpose),
+            )
 
     article = CanonicalArticle.objects.get(library_items__id=seed.json()["library_item"]["id"])
     content_before = CanonicalArticle.objects.filter(pk=article.pk).values().get()
 
     def forbid_extraction(*args, **kwargs):
-        pytest.fail("existing-save lookup must not invoke extraction")
+        pytest.fail("existing-save lookup must not invoke extraction or write content")
 
     monkeypatch.setattr("apps.library.api.mark_import_job_extracted", forbid_extraction)
+    monkeypatch.setattr(content_store, "put_text", forbid_extraction)
 
     hit = lookup()
     assert hit.status_code == 200
     assert hit.json()["deduplicated"] is True
     assert hit.json()["library_item"] == seed.json()["library_item"]
-    assert hit.json()["import_job_id"] == seed.json()["import_job_id"]
+    assert hit.json()["import_job_id"] == expected_job
     assert lookup("tok-bob").status_code == 404
     assert lookup(purpose="").status_code == 404
     assert lookup(payload={**base, "saved_via": "authorized_web"}).status_code == 404
@@ -1022,6 +1034,7 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
             if token == "tok-alice" and version == 1:
                 assert candidate.status_code == 200
                 assert candidate.json()["library_item"] == seed.json()["library_item"]
+                assert candidate.json()["import_job_id"] == expected_job
             else:
                 assert candidate.status_code == 404
         assert (LibraryItem.objects.count(), ImportJob.objects.count()) == counts
