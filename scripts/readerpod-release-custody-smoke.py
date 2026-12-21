@@ -35,9 +35,9 @@ def pack(body):
     return out.getvalue()
 
 
-def scenario(n, age=33, fault=None, restored=False):
+def scenario(n, age=33, fault=None, restored=False, *, direct_step=8, receipt_second=90):
     issue = NOW - timedelta(days=age)
-    start, receipt, end = (issue + timedelta(seconds=s) for s in (0, 90, 100))
+    start, receipt, end = (issue + timedelta(seconds=s) for s in (0, receipt_second, 100))
     worker = str(UUID(int=n))
     image, previous = digest(n), digest(n - 1)
     source, artifact = oid(n), f"{n:064x}"
@@ -109,6 +109,7 @@ def scenario(n, age=33, fault=None, restored=False):
     typed = receipt.isoformat() + " " + json.dumps(base) + "\n"
     rollouts = [owned]
     query = f"?head_sha={source}&per_page=100"
+    direct_log = f"actions/jobs/{n+100}/steps/{direct_step}/logs"
     routes = {
         f"actions/runs/{n+10}": run(n + 10, 454588240, c.BUILD_PATH),
         "actions/workflows/454588242/runs" + query:
@@ -116,8 +117,8 @@ def scenario(n, age=33, fault=None, restored=False):
         "actions/workflows/454588240/runs" + query:
             payload("workflow_runs", [run(n + 10, 454588240, c.BUILD_PATH)]),
         f"actions/runs/{n}/attempts/1/jobs?per_page=100":
-            payload("jobs", [job(n, "paired", [step(c.CHECK, 6), step(c.BRIDGE, 7, "skipped"), step(c.DIRECT, 8)])]),
-        f"actions/jobs/{n+100}/steps/8/logs": (typed * (2 if fault == "duplicate" else 1)).encode(),
+            payload("jobs", [job(n, "paired", [step(c.CHECK, 6), step(c.BRIDGE, 7, "skipped"), step(c.DIRECT, direct_step)])]),
+        direct_log: (typed * (2 if fault == "duplicate" else 1)).encode(),
         f"actions/runs/{n+10}/attempts/1/jobs?per_page=100": payload("jobs", [job(n + 10, "build", [step(c.PRODUCER, 5)])]),
         f"actions/runs/{n+10}/artifacts": payload("artifacts", [metadata]),
         f"actions/artifacts/{n+900}": metadata,
@@ -130,15 +131,14 @@ def scenario(n, age=33, fault=None, restored=False):
     if fault == "revision":
         app["version"] += 1
     if fault == "receipt_mismatch":
-        routes[f"actions/jobs/{n+100}/steps/8/logs"] = typed.replace(image, digest(17)).encode()
+        routes[direct_log] = typed.replace(image, digest(17)).encode()
     if fault == "reordered_duplicate":
         reversed_order = dict(reversed(list(base.items())))
-        routes[f"actions/jobs/{n+100}/steps/8/logs"] = (typed + receipt.isoformat() + " "
-                                                        + json.dumps(reversed_order) + "\n").encode()
+        routes[direct_log] = (typed + receipt.isoformat() + " " + json.dumps(reversed_order) + "\n").encode()
     if fault == "not_owner":
         routes["actions/workflows/454588242/runs" + query]["workflow_runs"][0]["triggering_actor"]["id"] = 12
     if fault == "unreadable_old_log":
-        del routes[f"actions/jobs/{n+100}/steps/8/logs"]
+        del routes[direct_log]
 
     if restored:
         restore_id, restore_run = str(UUID(int=600 + n)), n + 1000
@@ -185,6 +185,8 @@ def scenario(n, age=33, fault=None, restored=False):
             routes[logs] = b"unrelated result\n"
 
     def read(path, *, raw=False):
+        if path.endswith("/logs"):
+            assert raw, "A receipt needs the original step log bytes"
         if path not in routes:
             raise RuntimeError("protected evidence unavailable")
         return routes[path] if raw else json.dumps(routes[path]).encode()
@@ -202,6 +204,18 @@ def test():
     a = c.resolve(*scenario(137, age=61), NOW)
     c.require_candidate(candidate(a, 138), a)
     b = c.resolve(*scenario(138, age=1), NOW)
+    for number in (8, 9, 17):
+        for second in (40, 99, 100, 101):
+            evidence = scenario(138, age=1, direct_step=number, receipt_second=second)
+            if second <= 100:
+                assert c.resolve(*evidence, NOW) == b, (number, second)
+            else:
+                try:
+                    c.resolve(*evidence, NOW)
+                except RuntimeError as exc:
+                    assert "outside issued step" in str(exc), exc
+                else:
+                    raise AssertionError(f"accepted a receipt after step {number} finished")
     c.require_candidate(candidate(b, 139), b)
     _, read = scenario(138)
     assert c.read_candidate_manifest(read, oid(138), "148", "synthetic-cut-138") == b.manifest
@@ -234,7 +248,7 @@ def test():
         except RuntimeError:
             continue
         raise AssertionError(f"accepted {fault}")
-    print("A→B→C and A→B→failed C→restored B→D: archived 61-day signed proof, 26 fail-closed cases")
+    print("A→B→C and A→B→failed C→restored B→D: archived 61-day proof from the exact release step and time window")
 
 
 if __name__ == "__main__":
