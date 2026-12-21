@@ -105,7 +105,7 @@ Detect iOS Changes (changes)
   ├── ReaderPodCore Swift Package Tests (swift-package-tests, TSan, macos-26)
   └── Build ReaderPodApp & RuntimeAPI Test Bundle (ios-app-build, arm64 + LLVM CAS, macos-26)
         ├── Run App Unit Tests (Fast-Fail)             [ios-app-unit-tests, 10m timeout, 0 retries]
-        │     └── ReaderPodAppTests (unit, snapshot & RuntimeAPI MTC/TPC diagnostics — ~2–3 min)
+        │     └── Selected cases on PRs, then ReaderPodAppTests with runtime diagnostics
         ├── Run RuntimeAPI Tests (feature-ui)          [ios-ui-tests, 20m timeout]
         │     └── AuthorIdentity, LayoutStability, SpotlightSettings + new ios/UITests/* catch-all
         ├── Run RuntimeAPI Tests (acceptance-ui)       [ios-ui-tests, 20m timeout]
@@ -117,7 +117,8 @@ Detect iOS Changes (changes)
 ```
 
 ### Why This Architecture Matters
-- **2–3 Minute Fast-Fail on Unit/Snapshot Regressions**: `Run App Unit Tests (Fast-Fail)` (`ios-app-unit-tests`) runs `ReaderPodAppTests` in isolation with **zero retries** and `timeout-minutes: 10`, surfacing unit or snapshot regressions immediately instead of blocking behind 20-minute XCUITest shards.
+- **Early feedback on reader changes**. A PR runs up to eight directly affected app checks before the full app suite, with existing tests first and zero retries. Run the [local reader checks](../testing/reader-regressions.md) before pushing. The hosted job also needs a runner, compiled products and a simulator.
+- **Simulator preparation**. All four jobs start booting during download. Once the archive arrives, unpack it, wait for the simulator and check supported Xcode options concurrently. Every prerequisite must succeed before testing. The ten-minute app job limit includes preparation, both test invocations, verification, uploads and runner cleanup. A [run that expired after upload](https://github.com/alexj11324/readerPod/actions/runs/50760233407/job/156641209890) still requires a successful check.
 - **3 Pure Parallel UI Shards**: `feature-ui`, `acceptance-ui`, and `accessibility-fuzz-ui` run concurrently with `ios-app-unit-tests`, reducing both failure latency and wall-clock green CI duration.
 - **Fail-Closed Coverage & Runtime Diagnostics**: Every shard enforces `Executed [1-9][0-9]* tests?` (preventing silent zero-test green runs), rejects accidental execution of `ReaderPodPerformanceUITests` inside PR shards, and runs `scripts/verify-apple-gates.sh --ci-mode` to audit `.xcresult` bundles and Main Thread Checker / Thread Performance Checker logs.
 - **Docs-Only Fast-Skip**: Pure documentation PRs skip macOS runners via the always-reporting `ios-ci-gate` without stalling Required Status Checks (`AGENTS.md` D7).

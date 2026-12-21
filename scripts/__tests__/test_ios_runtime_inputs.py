@@ -38,6 +38,7 @@ class RuntimeInputTests(unittest.TestCase):
         package = next(s for s in build_steps if s.get("id") == "package-inputs")
         cls.upload = next(s for s in build_steps if "actions/upload-artifact@" in s.get("uses", ""))["with"]
         cls.steps = {job: jobs[job]["steps"] for job in CONSUMERS}
+        cls.shards = jobs["ios-ui-tests"]["strategy"]["matrix"]["include"]
         cls.sha = run("git", "rev-parse", "HEAD").stdout.strip()
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
@@ -61,7 +62,10 @@ class RuntimeInputTests(unittest.TestCase):
         run("tar", "-cf", f"build/{PRODUCT}.tar", PRODUCT, root=cls.files)
         run("env", f"GIT_DIR={git_dir}", "bash", "-c", package["run"], root=cls.files, sha=cls.sha)
 
-    def extract(self, job, *, sha=None, missing=None, truncated=None):
+    def extract(
+        self, job, *, sha=None, missing=None, truncated=None, help_text="-testPlan",
+        boot_status=0, help_status=0, overlap=False,
+    ):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -78,7 +82,13 @@ class RuntimeInputTests(unittest.TestCase):
                     with dest.open("r+b") as stream:
                         stream.truncate(dest.stat().st_size - 1)
         extract = next(s for s in steps if s.get("id") == "extract-inputs")
-        result = run("bash", "-c", extract["run"], root=root, sha=sha or self.sha, check=False)
+        self.install_tools(root, overlap)
+        (root / "help.txt").write_text(help_text)
+        result = run(
+            "env", f"PATH={root / 'bin'}:{os.environ['PATH']}", "SIM_UDID=simulator",
+            f"BOOT_STATUS={boot_status}", f"HELP_STATUS={help_status}", f"GITHUB_ENV={root / 'job.env'}",
+            "bash", "-c", extract["run"], root=root, sha=sha or self.sha, check=False,
+        )
         return root, result
 
     def test_repeated_frameworks_cost_less_than_two_full_copies(self):
@@ -129,15 +139,25 @@ class RuntimeInputTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "build" / PRODUCT).exists())
 
-    def app_simulator(self):
-        root, result = self.extract("ios-app-unit-tests")
-        self.assertEqual(result.returncode, 0, result.stderr)
+    @staticmethod
+    def install_tools(root, overlap):
+        # A serial implementation cannot pass this rendezvous, even on a fast machine.
+        # The deadline only bounds a broken test. No elapsed duration is asserted.
+        barrier = """
+            touch "${0##*/}.started"
+            for _ in {1..200}; do
+                if [[ -e xcodebuild.started && -e xcrun.started && -e zstd.started ]]; then break; fi
+                sleep 0.02
+            done
+            [[ -e xcodebuild.started && -e xcrun.started && -e zstd.started ]] || exit 71
+        """ if overlap else ""
         tools = root / "bin"
         tools.mkdir()
         for name, script in {
+            "zstd": f'exec "{shutil.which("zstd")}" "$@"',
             "xcodebuild": """
                 echo "$*" >> invocations
-                if [[ "$1" == -help ]]; then cat help.txt >&2; exit 0; fi
+                if [[ "$1" == -help ]]; then cat help.txt >&2; exit "${HELP_STATUS:-0}"; fi
                 mkdir -p build/ReaderPodFocused.xcresult/Data
                 cat console.log
             """,
@@ -148,12 +168,32 @@ class RuntimeInputTests(unittest.TestCase):
             """,
         }.items():
             tool = tools / name
-            tool.write_text("#!/usr/bin/env bash\nset -eu\n" + script)
+            tool.write_text("#!/usr/bin/env bash\nset -eu\n" + barrier + script)
             tool.chmod(0o755)
+
+    def test_preparation_overlaps_and_requires_both_simulator_and_inputs(self):
+        for job in CONSUMERS:
+            with self.subTest(job=job, overlap=True):
+                root, result = self.extract(job, overlap=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue((root / "build" / PRODUCT / "fixture").exists())
+                self.assertEqual((root / "invocations").read_text().splitlines(), ["-help"])
+            for params in (
+                {"boot_status": 1}, {"help_text": ""}, {"help_text": "unavailable", "help_status": 1},
+                {"boot_status": 1, "truncated": PRODUCT + ".tar.zst"},
+            ):
+                with self.subTest(job=job, params=params):
+                    root, result = self.extract(job, **params)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse((root / "job.env").exists())
+
+    def app_simulator(self, **kwargs):
+        root, result = self.extract("ios-app-unit-tests", **kwargs)
+        self.assertEqual(result.returncode, 0, result.stderr)
         return root
 
-    def app_step(self, root, name, *env):
-        step = next(s for s in self.steps["ios-app-unit-tests"] if s["name"].startswith(name))
+    def simulator_step(self, root, name, *env, job="ios-app-unit-tests"):
+        step = next(s for s in self.steps[job] if s["name"].startswith(name))
         return run(
             "env", f"PATH={root / 'bin'}:{os.environ['PATH']}", "SIM_UDID=simulator",
             "FOCUSED=OneTests/testOpen TwoTests/testOpen", f"GITHUB_ENV={root / 'job.env'}",
@@ -161,22 +201,18 @@ class RuntimeInputTests(unittest.TestCase):
         )
 
     def test_focused_and_full_runs_share_one_probe_and_keep_supported_diagnostics(self):
-        root = self.app_simulator()
-        (root / "console.log").write_text("Testing complete")
-        (root / "results.json").write_text(json.dumps({"testNodes": [
-            self.app_case("OneTests"), self.app_case("TwoTests")
-        ]}))
         for supported, focused in itertools.product((False, True), repeat=2):
             with self.subTest(supported=supported, focused=focused):
-                (root / "job.env").write_text("")
-                (root / "invocations").write_text("")
-                (root / "help.txt").write_text("-testPlan" + (" -enableThreadPerformanceChecker" if supported else ""))
-                boot = self.app_step(root, "Wait for iPhone")
-                self.assertEqual(boot.returncode, 0, boot.stderr)
+                help_text = "-testPlan" + (" -enableThreadPerformanceChecker" if supported else "")
+                root = self.app_simulator(help_text=help_text)
+                (root / "console.log").write_text("Testing complete")
+                (root / "results.json").write_text(json.dumps({"testNodes": [
+                    self.app_case("OneTests"), self.app_case("TwoTests")
+                ]}))
                 flags = (root / "job.env").read_text().splitlines()
                 steps = ["Run directly affected"] if focused else []
                 for step in [*steps, "Run ReaderPodAppTests"]:
-                    result = self.app_step(root, step, *flags)
+                    result = self.simulator_step(root, step, *flags)
                     self.assertEqual(result.returncode, 0, result.stderr)
                 calls = (root / "invocations").read_text().splitlines()
                 self.assertEqual(calls.count("-help"), 1)
@@ -185,9 +221,33 @@ class RuntimeInputTests(unittest.TestCase):
                     self.assertEqual("-enableThreadPerformanceChecker YES" in call, supported)
                     self.assertIn("-testPlan RuntimeAPI", call)
                     self.assertNotIn("-retry-tests-on-failure", call)
-        self.assertNotEqual(self.app_step(root, "Wait for iPhone", "BOOT_STATUS=1").returncode, 0)
-        (root / "help.txt").write_text("")
-        self.assertNotEqual(self.app_step(root, "Wait for iPhone").returncode, 0)
+
+    def test_ui_shards_keep_supported_diagnostics_and_their_own_selection(self):
+        selectors = {
+            "acceptance": "-only-testing:ReaderPodUITests/ReaderPodAcceptanceUITests",
+            "accessibility-fuzz": "-only-testing:ReaderPodUITests/ReaderPodAccessibilityAndFuzzUITests",
+            "remaining": "-skip-testing:ReaderPodAppTests",
+        }
+        self.assertCountEqual((shard["ui_mode"] for shard in self.shards), selectors.keys())
+        for supported in (False, True):
+            help_text = "-testPlan" + (" -enableThreadPerformanceChecker" if supported else "")
+            # Xcode can print usage to stderr and exit with EX_USAGE.
+            root, result = self.extract("ios-ui-tests", help_text=help_text, help_status=64)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            flags = (root / "job.env").read_text().splitlines()
+            (root / "console.log").write_text("Testing complete")
+            for shard in self.shards:
+                mode = shard["ui_mode"]
+                with self.subTest(supported=supported, mode=mode):
+                    (root / "invocations").write_text("")
+                    result = self.simulator_step(
+                        root, "Run Functional", *flags, f"UI_MODE={mode}", f"SHARD_NAME={shard['shard']}", job="ios-ui-tests"
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    (call,) = (root / "invocations").read_text().splitlines()
+                    self.assertIn(selectors[mode], call)
+                    self.assertEqual("-enableThreadPerformanceChecker YES" in call, supported)
+                    self.assertIn("-test-iterations 2", call)
 
     @staticmethod
     def app_case(suite, name="testOpen", outcome="Passed", target="ReaderPodAppTests"):
@@ -209,7 +269,7 @@ class RuntimeInputTests(unittest.TestCase):
                 {"nodeType": "Unit test bundle", "name": "ReaderPodAppTests", "children": results}
             ]}]}
             (root / "results.json").write_text(json.dumps(payload) if results is not None else "{")
-            check = self.app_step(root, "Run directly affected", "APP_XCODE_TPC=no")
+            check = self.simulator_step(root, "Run directly affected", "RUNTIME_XCODE_TPC=no")
             self.assertEqual(check.returncode == 0, succeeds, (console, results, check.stderr))
 
         first, second = case("OneTests"), case("TwoTests")
