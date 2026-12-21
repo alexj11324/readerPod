@@ -8,6 +8,15 @@ private struct CapturedTelemetryEvent: Equatable, Sendable {
     let properties: [String: ReliabilityPropertyValue]
 }
 
+private struct AsyncTelemetrySink: ReliabilityTelemetrySink {
+    let deliveries = AsyncStream.makeStream(of: (CapturedTelemetryEvent, Bool).self)
+
+    func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+        let captured = CapturedTelemetryEvent(event: event, properties: properties)
+        deliveries.continuation.yield((captured, Thread.isMainThread))
+    }
+}
+
 private final class MockReliabilityTelemetrySink: ReliabilityTelemetrySink {
     private let lock = OSAllocatedUnfairLock<[CapturedTelemetryEvent]>(initialState: [])
 
@@ -466,6 +475,59 @@ struct ReliabilityTelemetryTests {
         #expect(sink.events[0].event == "reader_unexpected_content_replace")
         #expect(sink.events[0].properties["blocked_downgrade"] == .bool(true))
         #expect(sink.events[0].properties["request_id"] == .string("req_sspai_120244"))
+    }
+
+    @MainActor
+    @Test(.timeLimit(.minutes(1)), arguments: [1, 2, 16], [false, true])
+    func asyncReadyCallbacksRespectConsentAndDeliverEachStageOnce(producers: Int, uiFirst: Bool) async throws {
+        let sink = AsyncTelemetrySink()
+        defer { sink.deliveries.continuation.finish() }
+        let emitter = ReliabilityTelemetryEmitter(sink: sink, context: sampleContext)
+
+        // Replay the same operation after opt-in. The denied values must neither leak nor consume a stage.
+        for enabled in [false, true] {
+            emitter.setEnabled(enabled)
+            await withTaskGroup(of: Void.self) { group in
+                for index in 0..<producers {
+                    group.addTask {
+                        let startsWithUI = index.isMultiple(of: 2) ? uiFirst : !uiFirst
+                        let stages: [ReliabilityReadyStage] = startsWithUI
+                            ? [.uiReady, .dataReady] : [.dataReady, .uiReady]
+                        for stage in stages {
+                            emitter.recordReaderContentReady(
+                                operationID: "replayed-read",
+                                sourceType: .rss,
+                                bodyCompleteness: .full,
+                                readyStage: stage,
+                                cacheHit: .disk,
+                                durationMS: enabled ? 42 : 999,
+                                blockCount: 12,
+                                networkState: .online
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // The next main-actor submission marks the end of the burst without polling or a synchronous drain.
+        emitter.recordReaderOpen(operationID: "next-read", sourceType: .rss, cacheHit: .memory, networkState: .online)
+        var stages: [String] = []
+        for await (event, onMainThread) in sink.deliveries.stream {
+            #expect(onMainThread == false)
+            if event.event == "reader_open" {
+                #expect(event.properties["operation_id"] == .string("next-read"))
+                break
+            }
+            #expect(event.event == "reader_content_ready")
+            #expect(event.properties["operation_id"] == .string("replayed-read"))
+            #expect(event.properties["duration_ms"] == .int(42))
+            stages.append(try #require(event.properties["ready_stage"]?.stringValue))
+        }
+        #expect(stages.sorted() == ["data_ready", "ui_ready"])
+        let diagnostics = emitter.diagnosticsSnapshot()
+        #expect(diagnostics.droppedForOptOutCount == producers * 2)
+        #expect(diagnostics.droppedForDedupeCount == (producers - 1) * 2)
     }
 
     @Test func asynchronousCaptureEventuallyEmitsWithoutSynchronousCallerDrain() async {
