@@ -76,6 +76,12 @@ All 7 Test Plans are committed in canonical Xcode 16/26 JSON (`"version": 1`) an
 | `APPLE-DIAG-018` | Physical Device Launch Soak, `.ips` Crash-Delta & MetricKit Telemetry | `ReaderPodApp` | Physical iPhone/iPad | `blocked_no_device` | `release` | `scripts/ios-device-smoke.sh` + `MetricKitDiagnosticsMonitor.swift` + `scripts/release-crash-gate.sh` | Cloud CI has no tethered iPhone/iPad; executed locally on hardware prior to TestFlight/App Store release. |
 | `APPLE-DIAG-019` | Future macOS AppKit / Desktop Target | `ReaderPodMacApp` | macOS 15+ (Post-MVP) | `not_applicable` | `manual` | `swift test --package-path ios/Packages/ReaderPodCore --sanitize=thread` | macOS UI client is post-MVP (`Issue #1`, `AGENTS.md §1`). Only shared `ReaderPodCore` runs on macOS today. |
 
+### Release stability evidence
+
+For APPLE-DIAG-018 the live query in [release-crash-gate.sh](../../scripts/release-crash-gate.sh) counts starts and reports from `app.readerpod.ios` with an explicit `$is_emulator=false`. An automated simulator run can use the production bundle identifier. Its activity must not turn an otherwise failing release into a pass. The [regression tests](../../scripts/__tests__/test_release_crash_gate.py) exercise both sides of the 99.8% boundary.
+
+The default window is 24 hours. The result estimates stability across reporting builds. A launch without a known app and device flag cannot increase the sample. A possible crash with incomplete attribution or a window with no verified starts returns `NOT_MEASURED`. Check delayed diagnostics and run the physical device checks separately before promotion.
+
 ---
 
 ## 5. CI & Ruleset `#29108623` Audit
