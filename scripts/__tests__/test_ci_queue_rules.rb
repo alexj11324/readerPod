@@ -89,7 +89,9 @@ fake_gh = <<~'BASH'
 BASH
 
 Dir.mktmpdir do |dir|
-  File.symlink(`command -v jq`.strip, File.join(dir, "jq"))
+  jq, lookup = Open3.capture2("/bin/sh", "-c", "command -v jq")
+  abort "Closed PR cancellation tests require jq on PATH." unless lookup.success?
+  File.symlink(File.expand_path(jq.chomp), File.join(dir, "jq"))
   calls = File.join(dir, "calls")
   { "fix/mergify/merge-queue/108" => false, "mergify/merge-queue/main/108" => true }.each do |branch, queue|
     runs = []
