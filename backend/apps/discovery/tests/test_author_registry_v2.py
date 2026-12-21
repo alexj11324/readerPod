@@ -2298,7 +2298,7 @@ def test_legacy_work_kind_filters_partition_the_same_bibliography_on_every_page(
     """#140. Before classification, all three kinds were saved as articles."""
     author = AuthorProfile.objects.create(display_name="Ada Writer", normalized_name="ada writer")
     now = timezone.now()
-    works = []
+    works: list[tuple[str, str]] = []
     for number in range(3):
         for kind, path in [
             ("book", f"books/1234{number}/field-notes"),

@@ -527,7 +527,7 @@ def test_unsigned_shared_works_require_existing_credit_or_author_page(client, se
 def test_partial_bibliography_extends_previous_pages_without_pruning(client, pages):
     name = "Ada Writer"
     payload = snapshot(name=name, bibliography_incomplete=True)
-    expected = set()
+    expected: set[str] = set()
     for page in pages:
         payload["articles"] = [work(i, byline_authors=[name]) for i in page]
         expected.update(row["url"] for row in payload["articles"])

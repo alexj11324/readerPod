@@ -176,6 +176,42 @@ def anon_discover_client():
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("legacy_status", [
+    "restricted", "unverified", "verified_commercial", "verified_public_feed",
+])
+@pytest.mark.parametrize(("active", "withdrawn", "collect"), [
+    (True, False, True), (True, True, False), (False, False, False), (False, True, False),
+])
+def test_rss_collection_follows_source_lifecycle_across_legacy_licenses(
+    legacy_status, active, withdrawn, collect,
+):
+    """#79. The old license column may still be populated by a previous release."""
+    from unittest.mock import Mock
+
+    from django.db import connection
+
+    source = DiscoverySource.objects.create(
+        name="Public essays", feed_url="https://paulgraham.com/rss.xml",
+        site_domain="paulgraham.com", is_active=active, is_withdrawn=withdrawn,
+    )
+    with connection.cursor() as cursor:
+        cursor.execute("UPDATE discovery_source SET license_status = %s WHERE feed_url = %s",
+                       [legacy_status, source.feed_url])
+        assert cursor.rowcount == 1
+    source.refresh_from_db()
+    fetch = Mock(return_value=SAMPLE_RSS_XML)
+    imported = ingest_rss_source(source, http_get=fetch)
+    if collect:
+        fetch.assert_called_once_with(source.feed_url)
+    else:
+        fetch.assert_not_called()
+    expected = ["https://paulgraham.com/greatwork.html"] if collect else []
+    assert [item.canonical_url for item in imported] == expected
+    assert list(CatalogItem.objects.filter(source=source).values_list("canonical_url", flat=True)) == expected
+    assert list(CanonicalArticle.objects.values_list("canonical_url", flat=True)) == expected
+
+
+@pytest.mark.django_db
 def test_legacy_editorial_rows_stay_stored_but_no_longer_select_discover(anon_discover_client):
     from django.db import connection
     from django.test.utils import CaptureQueriesContext
