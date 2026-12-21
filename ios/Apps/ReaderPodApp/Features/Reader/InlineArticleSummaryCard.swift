@@ -73,6 +73,7 @@ struct InlineArticleSummaryCard: View {
                 .buttonStyle(.plain)
                 .padding(.vertical, -12)
                 .accessibilityLabel("Hide summary")
+                .accessibilityIdentifier("reader.summary.collapse")
             }
 
             if isLoading {

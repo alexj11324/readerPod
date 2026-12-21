@@ -317,6 +317,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
             NSPredicate(format: "label CONTAINS '为什么书本并不奏效' OR label CONTAINS '河流'")
         ).firstMatch
         XCTAssertTrue(bilingualText.waitForExistence(timeout: 8), "Bilingual Chinese translation should render")
+        try app.assertSummaryStartsCollapsed()
         snap("p06_reader_bilingual")
 
         // Tap Play -> Audio Mini Player -> Expand -> Enhance Dialogue

@@ -629,6 +629,7 @@ struct ArticleReaderHeaderView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(isSummaryExpanded ? "Hide article summary" : "Show article summary")
+                            .accessibilityIdentifier(isSummaryExpanded ? "reader.summary.hide" : "reader.summary.show")
                         }
 
                         if offersInlineTranslate, let onToggleTranslate {

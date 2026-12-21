@@ -328,6 +328,18 @@ def review_evidence(body, removed, added, images):
     return errors
 
 
+def ios_service_tests(root=ROOT):
+    # Include direct paths, relative URLs and path.join(..., "ios", "Apps", ...).
+    # A request fixture with platform: "ios" alone does not depend on the client.
+    ios_path = re.compile(r"""(?<![\w-])ios/|['"]ios['"]\s*,\s*['"](?:Apps|Packages|Config|Tests|UITests)\b""")
+    infra = root / "infra"
+    return sorted(
+        str(path.relative_to(infra))
+        for path in (infra / "workers/__tests__").glob("*.test.mjs")
+        if ios_path.search(path.read_text(encoding="utf-8"))
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -344,7 +356,20 @@ def main():
     parser.add_argument(
         "--pr-base-for", metavar="HEAD_SHA", help="Print the base of this GitHub PR checkout."
     )
+    parser.add_argument(
+        "--service-tests", action="store_true", help="Run Worker tests referencing iOS files in this checkout."
+    )
     args = parser.parse_args()
+    if args.service_tests:
+        if args.head:
+            parser.error("--service-tests runs the checked-out tree only")
+        files = ios_service_tests()
+        if not files:
+            parser.error("No Worker tests referencing iOS files found. Check the scan and test locations.")
+        print("Worker tests referencing iOS files", *files, sep="\n  ", flush=True)
+        return subprocess.run(
+            ["node", "--import", "./workers/__tests__/ts-loader.mjs", "--test", *files], cwd=ROOT / "infra"
+        ).returncode
     if args.pr_base_for:
         try:
             print(pr_base(args.pr_base_for))

@@ -73,6 +73,22 @@ class ReaderImpactTests(unittest.TestCase):
         target.parent.mkdir(exist_ok=True, parents=True)
         target.write_text(data)
 
+    def test_service_tests_follow_ios_paths_across_test_names(self):
+        worker = "workers/__tests__/"
+        sources = [
+            'readText("ios/Apps/ReaderPodApp/Features/Reader/ArticleReaderView.swift")',
+            'new URL("../../../ios/Tests/DiscoverReadingTime.json", import.meta.url)',
+            "path.join(root, 'ios', 'Packages', 'ReaderPodCore')",
+        ]
+        expected = []
+        for n, source in enumerate(sources):
+            name = f"{worker}new-{n}.test.mjs"
+            self.write("infra/" + name, source)
+            expected.append(name)
+        self.write("infra/" + worker + "other.test.mjs", 'const request = {platform: "ios"}')
+        self.write("infra/" + worker + "helper.mjs", sources[0])
+        self.assertEqual(policy["ios_service_tests"](self.root), expected)
+
     def test_review_only_covers_the_topic_when_another_pr_lands_during_review(self):
         earlier = self.git("rev-parse", "HEAD")
         self.git("branch", "-m", "trunk")
