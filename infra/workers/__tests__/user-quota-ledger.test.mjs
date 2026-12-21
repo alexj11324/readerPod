@@ -425,7 +425,7 @@ it("uses one read-only V2 membership for Nova, preview and quota after trial upg
   assert.equal(audioCalls, 6);
 });
 
-it("reuses the real SQLite quota cache without trusting old or cross-environment receipts", async t => {
+function sqliteQuotaLedger(t) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const ctx = {
@@ -445,6 +445,11 @@ it("reuses the real SQLite quota cache without trusting old or cross-environment
     assert.equal(response.status, 200);
     return response.json();
   };
+  return { db, request };
+}
+
+it("reuses the real SQLite quota cache without trusting old or cross-environment receipts", async t => {
+  const { db, request } = sqliteQuotaLedger(t);
   const at = { nowMs: 100, ttlMs: 10 };
   await request("tier-cache/set", { ...at, paidTier: "pro" });
   assert.equal((await request("tier-cache-v2/get", { ...at, environment: "production" })).paidTier, null);
@@ -467,6 +472,30 @@ it("reuses the real SQLite quota cache without trusting old or cross-environment
   assert.equal(existingTrial.paidTier, null);
   assert.equal((await request("reserve/existing-trial", reserveInput)).effectiveTier, "trial");
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM trial_state").get().count, 1);
+});
+
+it("keeps daily and monthly SQLite usage at the first settlement after duplicate or conflicting results (#517)", async t => {
+  const { request } = sqliteQuotaLedger(t);
+  let monthly = 0;
+  for (const [day, charge] of [[1, 2_500], [2, 0], [3, 7_300]]) {
+    const account = { paidTier: "pro", isAuthenticated: true, nowMs: Date.UTC(2026, 11, day) };
+    const reservation = await request("reserve", {
+      ...account, skuId: "fish_audio:s3-pro-free", capability: "tts_frontier", estimatedUnits: 900,
+    });
+    assert.ok(reservation.reservationId);
+    monthly += charge;
+    for (const [index, amount] of [charge, charge, charge ? 0 : 5_000].entries()) {
+      const nowMs = account.nowMs + index + 1;
+      const result = await request("reconcile", {
+        reservationId: reservation.reservationId, succeeded: amount > 0,
+        actualMicroUsd: amount, nowMs,
+      });
+      assert.equal(result.updated, index === 0);
+      const usage = await request("status", { ...account, nowMs });
+      assert.equal(usage.dailyUsedMicroUsd, charge);
+      assert.equal(usage.monthlyUsedMicroUsd, monthly);
+    }
+  }
 });
 
 describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
