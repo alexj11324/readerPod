@@ -110,7 +110,8 @@ public struct PDFOCRStatusDisclosureView: View {
                         Label("Inspect Original PDF", systemImage: "doc.richtext")
                             .font(DesignTokens.Typography.subheadlineMedium)
                             .foregroundStyle(DesignTokens.Colors.accent)
-                            .frame(minHeight: 44, alignment: .leading)
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityIdentifier("pdf.ocrStatus.openOriginalButton")
@@ -297,7 +298,7 @@ public struct PDFOriginalDocumentView: View {
                         Image(systemName: "magnifyingglass")
                             .font(DesignTokens.Typography.captionSemibold)
                             .foregroundStyle(DesignTokens.Colors.textPrimary)
-                            .frame(minWidth: 30, minHeight: 30)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Circle())
                     }
                     .buttonStyle(.plain)

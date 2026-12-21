@@ -37,7 +37,7 @@ struct InlineArticleSummaryCard: View {
         let detected = LanguagePreferences.detectArticleLanguage(title: item.title, blocks: item.blocks)
         self.articleLanguage = detected
         self.languagePreferences = prefs
-        let resolvedLang = prefs.resolvedSummaryLanguage(articleLanguage: detected)
+        let resolvedLang = Self.summaryLanguage(preferences: prefs, articleLanguage: detected)
         if let cached = ArticleAISummaryCache.shared.get(for: item, language: resolvedLang) {
             self._summaryText = State(initialValue: Self.normalizedSummaryText(cached.text))
         } else {
@@ -45,28 +45,37 @@ struct InlineArticleSummaryCard: View {
         }
     }
 
+    /// Single source of truth for the summary language used by `init` (cache seed),
+    /// `.task(id:)` (cache key) and the network request, so a cached summary never
+    /// misses, flashes the skeleton, or triggers a duplicate LLM call.
     private var targetLanguage: SupportedLanguage {
-        languagePreferences.preferredReadingLanguage
+        Self.summaryLanguage(preferences: languagePreferences, articleLanguage: articleLanguage)
     }
+
+    static func summaryLanguage(preferences: LanguagePreferences, articleLanguage: ArticleLanguageCode) -> SupportedLanguage {
+        preferences.resolvedSummaryLanguage(articleLanguage: articleLanguage)
+    }
+
+    private var theme: ReaderTheme { store.appearance.theme }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "list.bullet.rectangle.portrait")
                     .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .accessibilityHidden(true)
 
                 Text("Summary")
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
 
                 Spacer(minLength: 8)
 
                 Button(action: onCollapse) {
                     Image(systemName: "xmark")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .frame(minWidth: 44, minHeight: 44, alignment: .trailing)
                         .contentShape(Rectangle())
                 }
@@ -93,7 +102,7 @@ struct InlineArticleSummaryCard: View {
                         .accessibilityHidden(true)
                     Text(errorMessage)
                         .font(.footnote)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 6)
                     Button {
@@ -101,7 +110,7 @@ struct InlineArticleSummaryCard: View {
                     } label: {
                         Text("Retry")
                             .font(.footnote.weight(.semibold))
-                            .foregroundStyle(Color(uiColor: .systemBlue))
+                            .foregroundStyle(Color.accentColor)
                             .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
@@ -113,13 +122,13 @@ struct InlineArticleSummaryCard: View {
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
-            Color(uiColor: .secondarySystemGroupedBackground),
+            theme.secondarySurfaceColor(for: systemColorScheme),
             in: RoundedRectangle(cornerRadius: 16, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    Color.primary.opacity(systemColorScheme == .dark ? 0.12 : 0.08),
+                    theme.primaryTextColor(for: systemColorScheme).opacity(isDarkSurface ? 0.12 : 0.08),
                     lineWidth: 0.5
                 )
         )
@@ -134,6 +143,10 @@ struct InlineArticleSummaryCard: View {
         }
     }
 
+    private var isDarkSurface: Bool {
+        theme.preferredColorScheme.map { $0 == .dark } ?? (systemColorScheme == .dark)
+    }
+
     private func summaryLayout(_ text: String) -> some View {
         Markdown(text)
             .markdownTheme(inlineSummaryTheme)
@@ -145,7 +158,7 @@ struct InlineArticleSummaryCard: View {
     private var inlineSummaryTheme: MarkdownUI.Theme {
         MarkdownUI.Theme()
             .text {
-                ForegroundColor(Color(uiColor: .label))
+                ForegroundColor(theme.primaryTextColor(for: systemColorScheme))
                 FontSize(15)
             }
             .strong {

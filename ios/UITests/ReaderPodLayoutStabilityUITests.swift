@@ -152,4 +152,201 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
 
         attachScreenshot(named: "reader-layout-stability")
     }
+
+    /// Guard 4 (Post-Incident Permanent Regression Gate for PR #806):
+    /// Reproduces "Exit -> Reopen -> First Swipe Jumps" on a 40-paragraph Bilingual article:
+    /// 1. Open article, turn Bilingual ON, scroll deep mid-article, wait for idle flush.
+    /// 2. Navigate Back to exit, reopen the exact same article.
+    /// 3. Verify mid-article position & Bilingual mode restored (NOT snapped back to top `[P00]`).
+    /// 4. Perform a controlled 100pt FIRST drag upward (scrolling down) and a 100pt SECOND drag
+    ///    downward (scrolling up) with zero fling momentum; assert monotonic movement matching the
+    ///    drag delta with zero violent jump.
+    @MainActor
+    func testReaderExitReopenAndFirstSwipeStability() throws {
+        app.launchArguments = ["--acceptance-screen", "reader_continuity_reopen"]
+        app.launch()
+        waitForForeground()
+
+        let openButton = app.buttons["continuity.openArticle"].firstMatch
+        XCTAssertTrue(openButton.waitForExistence(timeout: 8), "Continuity harness open button must appear.")
+        openButton.tap()
+
+        let scrollView = app.scrollViews.firstMatch
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "ArticleReaderView ScrollView must appear.")
+        XCTAssertTrue(
+            app.textViews.firstMatch.waitForExistence(timeout: 8),
+            "TextKit 2 prose paragraphs must render."
+        )
+
+        // Enable Bilingual mode so tall (~300pt) bilingual blocks populate above the viewport.
+        let translateButton = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS[c] 'Translate' OR label CONTAINS[c] 'Bilingual' OR identifier CONTAINS[c] 'translate'")
+        ).firstMatch
+        XCTAssertTrue(translateButton.waitForExistence(timeout: 6), "Translate button must exist.")
+        translateButton.tap()
+
+        let firstZh = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        XCTAssertTrue(firstZh.waitForExistence(timeout: 6), "Bilingual Chinese paragraph [Z00] must appear.")
+
+        // Scroll deep into the middle of the 40-paragraph bilingual article (>= [P15], ~5,500pt below top)
+        // using controlled `.default` swipes so we never hit the bottom overscroll next-article trigger.
+        for _ in 0..<10 {
+            scrollView.swipeUp(velocity: .default)
+        }
+        var scrollAttempts = 0
+        while visibleContinuityParagraph(in: app, minIndex: 15) == nil && scrollAttempts < 8 {
+            scrollView.swipeUp(velocity: .default)
+            scrollAttempts += 1
+        }
+
+        // Wait deterministically (no sleep()) until a deep mid-article paragraph (>= P15) is visible.
+        let midParagraphPredicate = NSPredicate { _, _ in
+            self.visibleContinuityParagraph(in: self.app, minIndex: 15) != nil
+        }
+        let scrolledMidExpectation = XCTNSPredicateExpectation(predicate: midParagraphPredicate, object: nil)
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [scrolledMidExpectation], timeout: 10),
+            .completed,
+            "Failed to scroll to a deep mid-article paragraph (>= [P15])."
+        )
+
+        guard let midBeforeExit = visibleContinuityParagraph(in: app, minIndex: 15) else {
+            XCTFail("Expected a visible deep mid-article paragraph before exiting.")
+            return
+        }
+
+        // Navigate Back to exit ArticleReaderView (flushes reading progress & language mode).
+        let backButton = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backButton.waitForExistence(timeout: 5), "Navigation Back button must exist.")
+        backButton.tap()
+        XCTAssertTrue(openButton.waitForExistence(timeout: 6), "Must return to Queue harness after tapping Back.")
+
+        // Reopen the EXACT SAME article.
+        openButton.tap()
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "ArticleReaderView ScrollView must appear on reopen.")
+
+        // Verify deep mid-article paragraph restored cleanly (NOT snapped back to top [P00]) and Bilingual mode persisted.
+        let restoredMidPredicate = NSPredicate { _, _ in
+            self.visibleContinuityParagraph(in: self.app, minIndex: 10) != nil
+        }
+        let restoredExpectation = XCTNSPredicateExpectation(predicate: restoredMidPredicate, object: nil)
+        XCTAssertEqual(
+            XCTWaiter.wait(for: [restoredExpectation], timeout: 6),
+            .completed,
+            "Reopened article must restore deep mid-article reading position (expected >= [P10], was at [P\(midBeforeExit.index)] before exit)."
+        )
+
+        let p00 = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        XCTAssertFalse(
+            p00.exists && p00.frame.maxY > 40 && p00.frame.minY < app.frame.height - 40,
+            "Reopened article snapped back to top [P00] instead of restoring mid-article position!"
+        )
+
+        let anyVisibleZh = app.textViews.allElementsBoundByIndex.contains { el in
+            el.exists && el.frame.maxY > 60 && el.frame.minY < app.frame.height - 60
+                && ((el.value as? String)?.contains("[Z") == true)
+        }
+        XCTAssertTrue(anyVisibleZh, "Persisted Bilingual mode must hydrate on Frame 0 upon reopen.")
+
+        // Pick a well-centered visible English paragraph right after reopen to track across the FIRST swipe.
+        guard let anchor = visibleContinuityParagraph(in: app, minIndex: 10, preferCentered: true) else {
+            XCTFail("Expected a visible mid-article English paragraph anchor right after reopen.")
+            return
+        }
+        let anchorPredicate = NSPredicate(format: "value CONTAINS %@", anchor.tag)
+        let anchorElement = app.textViews.matching(anchorPredicate).firstMatch
+        XCTAssertTrue(anchorElement.exists, "Anchor element \(anchor.tag) must exist.")
+
+        let beforeY = anchorElement.frame.minY
+        let expectedDragPt: CGFloat = 100
+        let screenHeight = max(app.frame.height, 600)
+        let dragFraction = expectedDragPt / screenHeight
+
+        // FIRST SWIPE: Gentle 100pt upward drag (scrolls content UP / viewport DOWN) with hold-at-end (zero fling momentum).
+        let upStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+        let upEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65 - dragFraction))
+        upStart.press(forDuration: 0.05, thenDragTo: upEnd, withVelocity: .slow, thenHoldForDuration: 0.15)
+
+        XCTAssertTrue(anchorElement.exists, "Anchor \(anchor.tag) disappeared completely on a 100pt first swipe (violent jump!).")
+        let afterFirstSwipeY = anchorElement.frame.minY
+        let actualUpDelta = beforeY - afterFirstSwipeY
+
+        // SECOND SWIPE: Gentle 100pt downward drag (scrolls content DOWN / viewport UP) with hold-at-end.
+        let downStart = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45))
+        let downEnd = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.45 + dragFraction))
+        downStart.press(forDuration: 0.05, thenDragTo: downEnd, withVelocity: .slow, thenHoldForDuration: 0.15)
+
+        XCTAssertTrue(anchorElement.exists, "Anchor \(anchor.tag) disappeared completely on a 100pt reverse swipe (violent jump!).")
+        let afterSecondSwipeY = anchorElement.frame.minY
+        let actualDownDelta = afterSecondSwipeY - afterFirstSwipeY
+
+        let report = String(
+            format: "Continuity anchor %@ (pre-exit [P%02d]): beforeY=%.1f, afterUpY=%.1f (upDelta=%.1f vs 100pt), afterDownY=%.1f (downDelta=%.1f vs 100pt)",
+            anchor.tag, midBeforeExit.index, beforeY, afterFirstSwipeY, actualUpDelta, afterSecondSwipeY, actualDownDelta
+        )
+        let metricsAttachment = XCTAttachment(string: report)
+        metricsAttachment.name = "reopen-first-swipe-metrics"
+        metricsAttachment.lifetime = .keepAlways
+        add(metricsAttachment)
+        NSLog("[ReaderContinuityUITest] %@", report)
+
+        XCTAssertGreaterThan(
+            actualUpDelta,
+            15,
+            "First upward drag moved anchor backward or stalled! \(report)"
+        )
+        XCTAssertLessThanOrEqual(
+            abs(actualUpDelta - expectedDragPt),
+            90,
+            "Violent jump detected on FIRST swipe after reopen! \(report)"
+        )
+        XCTAssertGreaterThan(
+            actualDownDelta,
+            15,
+            "Second downward drag moved anchor backward or stalled! \(report)"
+        )
+        XCTAssertLessThanOrEqual(
+            abs(actualDownDelta - expectedDragPt),
+            90,
+            "Violent jump detected on SECOND (reverse) swipe after reopen! \(report)"
+        )
+
+        attachScreenshot(named: "reader-exit-reopen-first-swipe")
+    }
+
+    @MainActor
+    private func visibleContinuityParagraph(
+        in app: XCUIApplication,
+        minIndex: Int,
+        preferCentered: Bool = false
+    ) -> (index: Int, tag: String, minY: CGFloat)? {
+        let screenH = app.frame.height
+        let targetCenterY = screenH * 0.48
+        let englishQuery = app.textViews.matching(NSPredicate(format: "value BEGINSWITH '[P'"))
+        var best: (index: Int, tag: String, minY: CGFloat, score: CGFloat)?
+        for el in englishQuery.allElementsBoundByIndex {
+            let frame = el.frame
+            guard frame.height > 20,
+                  frame.midY >= 120,
+                  frame.midY <= screenH - 120,
+                  let text = el.value as? String,
+                  text.hasPrefix("[P"),
+                  text.count >= 5 else { continue }
+            let idxStr = String(text.dropFirst(2).prefix(2))
+            guard let idx = Int(idxStr), idx >= minIndex else { continue }
+            let tag = String(format: "[P%02d]", idx)
+            if !preferCentered {
+                return (idx, tag, frame.minY)
+            }
+            let score = abs(frame.midY - targetCenterY)
+            if let existing = best {
+                if score < existing.score {
+                    best = (idx, tag, frame.minY, score)
+                }
+            } else {
+                best = (idx, tag, frame.minY, score)
+            }
+        }
+        return best.map { ($0.index, $0.tag, $0.minY) }
+    }
 }

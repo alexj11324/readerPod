@@ -1119,8 +1119,8 @@ extension ArticleReaderView {
     }
 
     func openArticleFromPlayer(_ playing: LibraryItemViewModel, proxy: ScrollViewProxy? = nil) {
-        activeSheet = nil
         if matchesAudioArticle(playing) {
+            activeSheet = nil
             if let proxy, let activeID = activeAudioLocatorID {
                 jumpToPlayingBlock(activeID, proxy: proxy)
             }
@@ -1129,7 +1129,14 @@ extension ArticleReaderView {
         if store.pendingJumpLocatorID == nil {
             store.pendingJumpLocatorID = store.audioPlayer.activeLocatorID
         }
-        pushedReaderArticle = store.resolvedLibraryItem(for: playing)
+        let target = store.resolvedLibraryItem(for: playing)
+        if activeSheet != nil {
+            pendingPushArticleAfterDismiss = target
+            activeSheet = nil
+        } else {
+            dismissFindAndKeyboardForNavigation()
+            pushedReaderArticle = target
+        }
     }
 
 

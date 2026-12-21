@@ -93,6 +93,12 @@ private final class HackerNewsMemoryCache {
         }
         translationsByKey[key] = current
     }
+
+    func clearAll() {
+        lookupsByURLKey.removeAll()
+        digestsByKey.removeAll()
+        translationsByKey.removeAll()
+    }
 }
 
 /// Manages dual-core Article / Hacker News discussion state for a single `ArticleReaderView`.
@@ -148,6 +154,35 @@ public final class HackerNewsDiscussionStore {
 
     public init(apiClientFactory: (@Sendable () -> ReaderPodAPIClient)? = nil) {
         self.apiClientFactory = apiClientFactory ?? { HackerNewsHTTP.makeDefaultAPIClient() }
+    }
+
+    /// Synchronously hydrates `story`, `comments`, and `hasDiscussion` from `HackerNewsMemoryCache`
+    /// on Frame 0 so revisiting or switching to an already-looked-up article never flashes the HN badge.
+    public convenience init(
+        canonicalURL: String,
+        apiClientFactory: (@Sendable () -> ReaderPodAPIClient)? = nil
+    ) {
+        self.init(apiClientFactory: apiClientFactory)
+        hydrateFromMemoryCache(url: canonicalURL)
+    }
+
+    /// Synchronously populates `story` and `comments` from `HackerNewsMemoryCache` if a fresh
+    /// lookup entry exists for `url`. Returns `true` when a non-expired cache entry was applied.
+    @discardableResult
+    public func hydrateFromMemoryCache(url: String) -> Bool {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard HackerNewsURLDetector.isLookupEligibleURL(trimmed) else { return false }
+        let cacheKey = trimmed.lowercased()
+        guard let cached = HackerNewsMemoryCache.shared.cachedLookup(for: cacheKey) else {
+            return false
+        }
+        lastLookedUpURLKey = cacheKey
+        applyLookupResponse(cached)
+        return true
+    }
+
+    static func clearMemoryCacheForTesting() {
+        HackerNewsMemoryCache.shared.clearAll()
     }
 
     public var hasDiscussion: Bool {

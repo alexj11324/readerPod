@@ -1368,6 +1368,9 @@ private struct AdaptiveRootView: View {
                     }
             }
             .id(screen)
+        case "reader_continuity_reopen":
+            ReaderContinuityAcceptanceHostView(store: store)
+                .id(screen)
         case "reader_audio":
             if let firstItem {
                 NavigationStack {
