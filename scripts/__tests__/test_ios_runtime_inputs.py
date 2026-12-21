@@ -21,19 +21,110 @@ def run(*args, root=ROOT, sha="", check=True):
     )
 
 
+def workflow_jobs(name):
+    return json.loads(
+        run(
+            "ruby",
+            "-ryaml",
+            "-rjson",
+            "-e",
+            'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"])',
+            f".github/workflows/{name}.yml",
+        ).stdout
+    )
+
+
+class DiagnosticSelectionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ci = workflow_jobs("ios-ci")
+        cls.nightly = workflow_jobs("ios-diagnostics-nightly")
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.output = self.root / "outputs"
+
+    def shell(self, script, **env):
+        self.output.write_text("")
+        return subprocess.run(
+            ["bash", "--noprofile", "--norc", "-c", script], cwd=self.root, text=True,
+            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(self.output),
+                 "GITHUB_WORKSPACE": str(self.root), "TMPDIR": str(self.root), **env},
+            capture_output=True, timeout=10,
+        )
+
+    def test_nightly_matrix_resolves_only_requested_diagnostics(self):
+        steps = self.nightly["validate-apple-gate-registry"]["steps"]
+        script = next(step["run"] for step in steps if step.get("id") == "resolve_plans")
+        single = {"runtime-api": "RuntimeAPI", "asan": "ASan", "tsan": "TSan", "ubsan": "UBSan"}
+        dispatches = [("workflow_dispatch", s) for s in (*single, "all", "core-sanitizers")]
+        for event, selection in [("schedule", ""), *dispatches]:
+            with self.subTest(event=event, selection=selection):
+                result = self.shell(script, EVENT_NAME=event, SELECTED_PLANS=selection)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                outputs = dict(line.split("=", 1) for line in self.output.read_text().splitlines())
+                plans = json.loads(outputs["plans_json"])
+                self.assertIsInstance(plans, list)
+                self.assertEqual(outputs["run_simulator"], "false" if selection == "core-sanitizers" else "true")
+                if selection != "core-sanitizers":
+                    self.assertCountEqual(plans, [single[selection]] if selection in single else single.values())
+
+    def test_only_an_available_ios_phone_can_be_selected_and_booted(self):
+        tools = """
+            xcrun() {
+                case "$*" in
+                    "simctl list devices available -j") echo "$DEVICES" ;;
+                    *) echo "$*" >> calls ;;
+                esac
+            }
+        """
+        phone = {"name": "iPhone 16 Pro", "isAvailable": True, "udid": "preferred"}
+        ignored = [dict(phone, isAvailable=False, udid="offline"), dict(phone, name="iPad", udid="tablet")]
+        fallback = dict(phone, name="iPhone SE", udid="fallback")
+        cases = [([], None), ([fallback], "fallback"), ([phone, fallback], "preferred"), ([fallback, phone], "preferred")]
+        for job in (*CONSUMERS, "ios-simulator-diagnostics"):
+            jobs = self.ci if job in CONSUMERS else self.nightly
+            script = next(step["run"] for step in jobs[job]["steps"] if step.get("id") == "sim")
+            for candidates, expected in cases:
+                with self.subTest(job=job, candidates=candidates):
+                    calls = self.root / "calls"
+                    calls.write_text("")
+                    devices = {"watchOS": [dict(phone, udid="watch")], "iOS-26": [*ignored, *candidates]}
+                    result = self.shell(tools + script, DEVICES=json.dumps({"devices": devices}))
+                    self.assertEqual(result.returncode == 0, expected is not None, result.stderr)
+                    self.assertEqual(self.output.read_text().splitlines(), [f"udid={expected}"] if expected else [])
+                    boots = [f"simctl boot {expected}"] if expected and job in CONSUMERS else []
+                    self.assertEqual(calls.read_text().splitlines(), boots)
+
+    def test_effective_settings_require_a_valid_share_target_invocation(self):
+        # A standalone Xcode target rejects -derivedDataPath.
+        tool = """
+            xcodebuild() {
+                case " $* " in
+                    *" -scheme ReaderPodApp "*) echo "$APP" ;;
+                    *" -target ShareExtension "*)
+                        [[ " $* " != *" -derivedDataPath "* ]] || return 64
+                        echo "$EXTENSION" ;;
+                    *) return 64 ;;
+                esac
+            }
+        """
+        app = ["SWIFT_VERSION = 6.0", "SWIFT_STRICT_CONCURRENCY = complete", "SWIFT_TREAT_WARNINGS_AS_ERRORS = YES"]
+        for jobs, job in ((self.ci, "ios-app-build"), (self.nightly, "ios-simulator-diagnostics")):
+            script = next(s["run"] for s in jobs[job]["steps"] if s.get("name", "").startswith("Verify Effective Swift"))
+            for omitted, safe in itertools.product([None, *app], (True, False)):
+                with self.subTest(job=job, omitted=omitted, extension_safe=safe):
+                    result = self.shell(tool + script, APP="\n".join(s for s in app if s != omitted),
+                                        EXTENSION="APPLICATION_EXTENSION_API_ONLY = " + ("YES" if safe else "NO"))
+                    self.assertEqual(result.returncode == 0, omitted is None and safe, result.stderr)
+
+
 class RuntimeInputTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        jobs = json.loads(
-            run(
-                "ruby",
-                "-ryaml",
-                "-rjson",
-                "-e",
-                'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true)["jobs"])',
-                ".github/workflows/ios-ci.yml",
-            ).stdout
-        )
+        jobs = workflow_jobs("ios-ci")
         build_steps = jobs["ios-app-build"]["steps"]
         package = next(s for s in build_steps if s.get("id") == "package-inputs")
         cls.upload = next(s for s in build_steps if "actions/upload-artifact@" in s.get("uses", ""))["with"]

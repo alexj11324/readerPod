@@ -15,7 +15,7 @@ plan = {"app_path": "/containers/applications/fixture", "to_digest":digest}
 
 # Exercise the actual HTTP request constructors and deny behavior without egress.
 from contextlib import contextmanager, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from urllib.error import HTTPError
 
 ua = "ReaderPod-Release-Verification/1.0"
@@ -97,4 +97,27 @@ with patch.object(m, "public_deep", side_effect=(False, False, True)) as probe, 
     assert m.await_public_deep(transport_gate) and probe.call_count == 3
 with patch.object(m, "public_deep", return_value=False) as probe, patch.object(m.time, "sleep"):
     assert not m.await_public_deep(transport_gate) and probe.call_count == 5
+
+
+def bounded_rollback_readiness():
+    ok = b'{"status":"ok"}'
+    for rejected in ((503, ok), (200, b'{"status":"starting"}'), (200, ok.ljust(4097))):
+        for ready_at in range(1, 7):
+            responses = [rejected] * (ready_at - 1) + [(200, ok.ljust(4096))]
+
+            @contextmanager
+            def open_probe(request, timeout):
+                assert request.full_url == "https://ops.example.test/v1/health/deep"
+                assert request.get_header("User-agent") == ua and timeout == 45
+                status, body = responses.pop(0)
+                yield SimpleNamespace(status=status, read=BytesIO(body).read)
+
+            with patch.object(m.urllib.request, "build_opener", return_value=SimpleNamespace(open=open_probe)), \
+                 patch.object(m.time, "sleep") as pause:
+                assert m.await_public_deep(transport_gate) == (ready_at <= 5), ready_at
+            assert len(responses) == max(0, ready_at - 5)
+            assert pause.call_count == min(4, ready_at - 1)
+
+
+bounded_rollback_readiness()
 print("Paired rollback probe: exact sole Worker, completed running image and bounded public readiness")
