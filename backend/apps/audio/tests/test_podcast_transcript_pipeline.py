@@ -9,6 +9,7 @@ import wave
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -671,6 +672,62 @@ def test_stt_first_failure_allows_retry_and_completed_write_is_strictly_readonly
     assert overwrite_attempt is not None
     assert overwrite_attempt["reused"] is True
     assert overwrite_attempt["segments"] == b2["segments"]
+
+
+@pytest.mark.parametrize(
+    "failed_chunk", [None, 0, 1, 3], ids=["download", "single", "after-one", "after-three"]
+)
+@pytest.mark.parametrize(
+    ("error", "detail"),
+    [
+        (RuntimeError, "upstream trace"),
+        (ValueError, '内部错误\r\ndata: {"type":"done"}'),
+        (OSError, "x" * 512),
+    ],
+    ids=["plain", "multiline", "long"],
+)
+def test_transcribe_sse_preserves_progress_and_hides_unexpected_errors(
+    monkeypatch: pytest.MonkeyPatch, failed_chunk: int | None, error: type[Exception], detail: str
+) -> None:
+    _configure_gateway_env(monkeypatch)
+    monkeypatch.setattr(FishAudioSTTService, "MAX_CHUNK_DURATION_SECONDS", 1)
+    fail = Mock(side_effect=error(f"private-stt-detail: {detail}"))
+
+    def download(self, audio_url):
+        if failed_chunk is None:
+            return fail()
+        return _make_synthetic_wav(failed_chunk + 1), "audio/wav", "episode.wav"
+
+    def transcribe(self, chunk, **kwargs):
+        if chunk.index == failed_chunk:
+            return fail()
+        return {"segments": [{"start_ms": 0, "end_ms": 900, "text": f"Part {chunk.index}"}]}
+
+    monkeypatch.setattr(FishAudioSTTService, "download_audio_url", download)
+    monkeypatch.setattr(FishAudioSTTService, "transcribe_chunk", transcribe)
+    request = RequestFactory().post("/v1/reader-audio/audio/transcribe", HTTP_ACCEPT="text/event-stream")
+    payload = TranscribeRequestSchema(audio_url="https://cdn.example.com/episode.wav")
+    response = transcribe_missing_transcript(request, payload)
+    assert response["Content-Type"].startswith("text/event-stream")
+    raw = b"".join(response.streaming_content).decode()
+    fail.assert_called_once()
+    assert "private-stt-detail" not in raw
+    assert raw.endswith("\n\n")
+    frames = raw.removesuffix("\n\n").split("\n\n")
+    assert all(frame.startswith("data: ") for frame in frames)
+    events = [json.loads(frame[6:]) for frame in frames]
+    assert events[-1] == {
+        "type": "error",
+        "code": "STT_UPSTREAM_ERROR",
+        "message": "Fish Audio transcribe-2-pro request failed.",
+    }
+    assert all(e["type"] in {"status", "heartbeat", "segment"} for e in events[:-1])
+    stages = [e["stage"] for e in events if e["type"] == "status"]
+    assert stages[0] == "downloading"
+    assert ("transcribing" in stages) == (failed_chunk is not None)
+    assert [(e["index"], e["segment"]["text"]) for e in events if e["type"] == "segment"] == [
+        (i, f"Part {i}") for i in range(failed_chunk or 0)
+    ]
 
 
 @pytest.mark.django_db
