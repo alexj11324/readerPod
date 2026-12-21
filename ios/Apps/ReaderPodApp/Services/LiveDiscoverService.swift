@@ -1545,8 +1545,7 @@ public actor LiveDiscoverService {
         for (sectionIndex, section) in response.sections.enumerated() {
             let cards = section.cards.enumerated().compactMap { idx, card -> DiscoverCardItem? in
                 let item = card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
-                // Only exclude articles with a known reading time > 5 min; unknown (0 min) items remain eligible.
-                return section.sectionKey == "five_min_reads" && item.readingTimeMinutes > 5 ? nil : item
+                return section.sectionKey == "five_min_reads" && !item.qualifiesForFiveMinuteReads ? nil : item
             }
             guard !cards.isEmpty else { continue }
             liveSections.append(

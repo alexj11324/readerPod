@@ -865,8 +865,8 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(partitioned.secondarySections.flatMap(\.items).map(\.id) == ["d1", "r1"])
     }
 
-    @Test("five_min_reads preserves unknown readingTimeMinutes == 0 and excludes known > 5 min")
-    func fiveMinReadsRetainsUnknownReadingTimeAndExcludesLongReads() {
+    @Test("five_min_reads requires measured 1...5 minute reading time and excludes unknown (0) and > 5 min")
+    func fiveMinReadsRequiresMeasuredOneToFiveMinuteReadingTime() {
         let unknownDuration = LiveDiscoverCard(
             catalogItemID: "zero-min",
             articleID: "art-zero",
@@ -908,7 +908,7 @@ struct DiscoverFreshnessAndSignalHygieneTests {
             ])
         )
         let ids = mapped.liveSections.first?.items.map(\.id) ?? []
-        #expect(ids == ["zero-min", "four-min"])
+        #expect(ids == ["four-min"])
     }
 
     @Test("Known Discover section slugs resolve through localizedTitle instead of leaking raw custom server strings")
