@@ -145,4 +145,33 @@ struct ReaderTranslationContinuityTests {
         #expect(driftedNoCache.displayMode == .original)
         #expect(!driftedNoCache.authorizesTranslationGeneration)
     }
+
+    @Test("Already-active or persisted bilingual mode stays visible without authorizing network generation when fetchFailed/offline")
+    func activeOrPersistedBilingualPreservedWhenFullFeaturesUnavailable() {
+        let activeExplicit = ReaderTranslationPolicy.resolveInitialOpenDecision(
+            articleLanguage: "en",
+            targetLanguage: .zhHans,
+            globalAutoTranslate: false,
+            currentMode: .bilingual,
+            hasUserDisabledTranslation: false,
+            canRunFullArticleFeatures: false,
+            hasPlaceholderOnlyBlocks: false
+        )
+        #expect(activeExplicit.displayMode == .bilingual)
+        #expect(!activeExplicit.authorizesTranslationGeneration)
+
+        let persistedOffline = ReaderTranslationPolicy.resolveInitialOpenDecision(
+            articleLanguage: "en",
+            targetLanguage: .zhHans,
+            globalAutoTranslate: false,
+            currentMode: .original,
+            hasUserDisabledTranslation: false,
+            canRunFullArticleFeatures: false,
+            hasPlaceholderOnlyBlocks: false,
+            savedArticleLanguageMode: .bilingual,
+            savedArticleTargetLanguage: "zh-Hans"
+        )
+        #expect(persistedOffline.displayMode == .bilingual)
+        #expect(!persistedOffline.authorizesTranslationGeneration)
+    }
 }

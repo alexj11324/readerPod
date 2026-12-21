@@ -182,15 +182,13 @@ public enum ReaderTranslationPolicy {
         if savedArticleLanguageMode == .original {
             return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
         }
-        guard canRunFullArticleFeatures, !hasPlaceholderOnlyBlocks else {
-            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
-        }
         if let savedMode = savedArticleLanguageMode,
            savedMode == .bilingual || savedMode == .fullTranslation {
             let matchesTarget = savedArticleTargetLanguage == nil
                 || savedArticleTargetLanguage == targetLanguage.rawValue
             if matchesTarget {
-                return OpenArticleDecision(displayMode: savedMode, authorizesTranslationGeneration: true)
+                let canGenerate = canRunFullArticleFeatures && !hasPlaceholderOnlyBlocks
+                return OpenArticleDecision(displayMode: savedMode, authorizesTranslationGeneration: canGenerate)
             }
             if hasCompleteCachedTranslation {
                 return OpenArticleDecision(displayMode: savedMode, authorizesTranslationGeneration: false)
@@ -199,6 +197,9 @@ public enum ReaderTranslationPolicy {
         }
         guard currentMode == .original else {
             return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
+        }
+        guard canRunFullArticleFeatures, !hasPlaceholderOnlyBlocks else {
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
         }
         let automaticMode = initialDisplayMode(
             articleLanguage: articleLanguage,
