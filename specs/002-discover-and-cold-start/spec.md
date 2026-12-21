@@ -38,6 +38,7 @@ As a reader opening ReaderPod on iPhone or iPad, I want a calm, magazine-like **
 2. **Given** any recommendation card in Discover, **When** displayed to the user, **Then** the card presents real article artwork (or clean typographic fallback when no cover image exists), source/publication, author, title, concise summary, reading time, and an explicit, truthful recommendation reason label — with zero decorative gradients, fake popularity badges, or fabricated AI scores.
 3. **Given** a user taps the save action on a Discover card, **When** the action completes, **Then** the article is added idempotently to the user's `Queue` (via `001` library semantics) with immediate optimistic UI confirmation and offline persistence.
 4. **Given** the user switches between primary tabs on iPhone or iPad, **When** inspecting navigation, **Then** primary navigation remains strictly 4 entrypoints (`Discover`, `Inbox`, `Queue`, `Search` with native standalone search role), and `Inbox`/`Queue` remain clean vertical lists without duplicating Discover's carousel architecture.
+5. **Given** an eligible article with a reported or measured reading time, **When** selecting 5-Min Reads for the home feed or a section page, **Then** the service and app agree on one through five minutes inclusive. A missing time or a six-minute read cannot take a slot that the app would discard. Duration alone does not remove those articles from general recommendations.
 
 ---
 

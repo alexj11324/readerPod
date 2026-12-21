@@ -1055,11 +1055,10 @@ describe("Cloudflare Edge Discover Recommendation API", () => {
       }
     }
 
-    // Deep reads should prioritize >= 10 min articles; 5-min reads should prioritize <= 6 min
     const deepSection = feed.sections.find((s) => s.slug === "deep_reads");
     const fiveMinSection = feed.sections.find((s) => s.slug === "five_min_reads");
-    assert.ok(deepSection.cards[0].reading_time_minutes >= 10);
-    assert.ok(fiveMinSection.cards[0].reading_time_minutes <= 6);
+    assert.ok(deepSection.cards.every(card => card.reading_time_minutes >= 10));
+    assert.ok(fiveMinSection.cards.every(card => card.reading_time_minutes >= 1 && card.reading_time_minutes <= 5));
 
     // Section pagination + 404 on unknown slug
     const page1 = await editorialOnly(
@@ -3055,17 +3054,84 @@ describe("D-S01 • truthful selection and continuation", () => {
   });
 
   it("never borrows a long read for a quick shelf, a short read for a deep shelf, or an episode for either", () => {
-    const seed = buildVariedSnapshot(8).items;
-    const articles = seed.map((item, i) => ({ ...item, reading_time_minutes: [0, 1, 6, 7, 9, 10, 23, 4][i],
+    const seed = buildVariedSnapshot(9).items;
+    const articles = seed.map((item, i) => ({ ...item, reading_time_minutes: [0, 1, 6, 7, 9, 10, 23, 4, 5][i],
       ...(i === 6 ? { content_kind: "podcast_episode" } : {}),
       ...(i === 7 ? { canonical_url: "https://www.youtube.com/watch?v=12345" } : {}),
     }));
     const opts = { nowMs: Date.now(), preferredTopics: new Set(), profile: null };
     const minutes = (slug, pool) => buildSectionItems(slug, pool, opts).map(s => s.item.reading_time_minutes).sort((a,b) => a-b);
-    assert.deepEqual(minutes("five_min_reads", articles), [1, 6]);
+    assert.deepEqual(minutes("five_min_reads", articles), [1, 5]);
     assert.deepEqual(minutes("deep_reads", articles), [10]);
     assert.deepEqual(minutes("deep_reads", articles.slice(0, 3)), []);
-    assert.deepEqual(minutes("five_min_reads", articles.slice(5)), []);
+    assert.deepEqual(minutes("five_min_reads", articles.slice(5, 8)), []);
+  });
+
+  it("returns exactly the 5-Min Reads the app can display across page sizes and input orders", async () => {
+    const examples = JSON.parse(readFileSync(new URL("../../../ios/Tests/DiscoverReadingTime.json", import.meta.url), "utf8"));
+    for (const cards of [examples.cards, [...examples.cards].reverse()]) {
+      const snapshot = buildVariedSnapshot(cards.length);
+      snapshot.items = cards.map((card, index) => ({
+        ...snapshot.items[index], id: card.id, content_kind: "article", reading_time_minutes: card.reading_time_minutes,
+      }));
+      const general = buildSectionItems("for_you", snapshot.items, {
+        nowMs: Date.now(), preferredTopics: new Set(), profile: null,
+      });
+      assert.deepEqual(general.map(row => row.item.id).sort(), cards.map(card => card.id).sort());
+
+      for (const limit of [1, 3, 20]) {
+        const ids = [];
+        let cursor = null;
+        do {
+          const path = "sections/five_min_reads?limit=" + limit + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+          const page = await syntheticEditorial(snapshot, path);
+          assert.equal(page.status, 200);
+          assert.equal(page.body.total_count, examples.quick.length);
+          assert.ok(page.body.cards.length > 0 && page.body.cards.length <= limit);
+          ids.push(...page.body.cards.map(card => card.id));
+          assert.ok(ids.length <= examples.quick.length, "pagination must terminate without duplicate stories");
+          cursor = page.body.next_cursor;
+        } while (cursor);
+        assert.deepEqual(ids.sort(), [...examples.quick].sort());
+      }
+    }
+  });
+
+  it("keeps 5-Min Reads honest on the first feed and throughout a home scan without losing stories", async () => {
+    for (const minutes of [0, 5, 6]) {
+      const snapshot = buildVariedSnapshot(52);
+      for (const item of snapshot.items) item.reading_time_minutes = minutes;
+      const first = await syntheticEditorial(snapshot, "feed?limit_per_section=4");
+      assert.equal(first.status, 200);
+      const short = body => body.sections.find(section => section.slug === "five_min_reads")?.cards ?? [];
+      assert.equal(short(first.body).length > 0, minutes === 5, "first feed, minutes=" + minutes);
+
+      resetDiscoverCacheForTests();
+      const bucket = makeMemoryR2Bucket();
+      await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+      const ids = [];
+      let cursor = "start", pages = 0, quickCount = 0;
+      while (cursor) {
+        assert.ok(++pages <= snapshot.items.length, "home scan must finish");
+        const response = await handleDiscoverFeed(
+          new Request("https://api.example/v1/discover/feed?user_id=reader-52&limit_per_section=4", {
+            headers: { Authorization: "Bearer synthetic-reader", "X-ReaderPod-Discover-Scan": cursor },
+          }),
+          { CONTENT_BUCKET: bucket }, undefined,
+          async () => Response.json({ sections: [] }, { headers: {
+            "X-ReaderPod-Discover-Policy": "completed-v3", "X-ReaderPod-Discover-Completed-V3": "-",
+          } }),
+        );
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        quickCount += short(body).length;
+        ids.push(...body.sections.flatMap(section => section.cards.map(card => card.id)));
+        cursor = body.home_scan?.next_cursor;
+      }
+      assert.ok(pages > 1);
+      assert.equal(quickCount > 0, minutes === 5, "home scan, minutes=" + minutes);
+      assert.deepEqual(ids.sort(), snapshot.items.map(item => item.id).sort());
+    }
   });
 
   it("does not pad sparse shelves or resurrect a disabled article through a canonical alias", async () => {
