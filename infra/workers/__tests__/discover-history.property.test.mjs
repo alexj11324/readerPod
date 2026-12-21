@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { canonicalizeUrl, directoryFeedKey, feedEntryIdentity } from "../article-identity.ts";
 import { stripHtmlToPlainText } from "../feed-parser.ts";
@@ -96,6 +97,44 @@ test("hybrid shelves skip dismissed aliases before filling slots and show each w
       }
     }
   }
+});
+
+test("evergreen stories retain the same share of freshness as Django across ages and input orders", () => {
+  const file = new URL("../../../evals/discover-evergreen.json", import.meta.url);
+  const { checkpoints, other_ages_days: otherAges } = JSON.parse(readFileSync(file, "utf8"));
+  const ages = [...checkpoints.map(row => row.age_days), ...otherAges].sort((a, b) => a - b);
+  const nowMs = Date.UTC(2026, 11, 21);
+  const options = { nowMs, profile: null, preferredTopics: new Set(), preFiltered: true };
+  // Remove interests, quality and artwork from the comparison. The two rankers
+  // give freshness different weights, so compare each story with its own day zero.
+  const stories = ages.map(days => ({
+    id: String(days), canonical_url: "https://essays.example.org/story/" + days,
+    source_domain: "essays.example.org", topics: [], quality_weight: 0,
+    published_at: new Date(nowMs - days * 86_400_000).toISOString(),
+    jev_timeliness_type: "evergreen_deep", reading_time_minutes: 4,
+  }));
+  for (const section of ["top_picks", "for_you", "topics"]) {
+    for (let offset = 0; offset < stories.length; offset++) {
+      const ranked = buildSectionItems(section, rotate(stories, offset), options);
+      const scores = new Map(ranked.map(row => [Number(row.item.id), row.score]));
+      assert.equal(scores.size, ages.length);
+      assert.equal(ranked[0].item.id, "0");
+      const byAge = ages.map(days => scores.get(days));
+      assert.deepEqual(byAge, [...byAge].sort((a, b) => b - a));
+      assert.ok(byAge[0] > byAge.at(-1) && byAge.at(-1) > 0);
+      assert.equal(byAge.at(-1), byAge.at(-2));
+      for (const { age_days, retained } of checkpoints) {
+        const share = scores.get(age_days) / scores.get(0);
+        // Section scores are published to four decimal places.
+        assert.ok(Math.abs(share - retained) < 0.0005, section + " at day " + age_days + " retained " + share);
+      }
+    }
+  }
+  // Short-horizon recommendations must still distinguish a three-week-old
+  // article from a 45-day-old one, even if both are classified as evergreen.
+  const quick = buildSectionItems("five_min_reads", stories, options);
+  const quickScores = new Map(quick.map(row => [row.item.id, row.score]));
+  assert.ok(quickScores.get("21") > quickScores.get("45"));
 });
 
 test("a breaking story loses half its freshness every two days regardless of shelf or input order", () => {
