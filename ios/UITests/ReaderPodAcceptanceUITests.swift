@@ -86,38 +86,47 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.waitForExistence(timeout: 6))
     }
 
-    // MARK: - Page 2: Queue Overflow -> Import Library & Save From Computer
+    // MARK: - Page 2: Queue -> Import a Library
 
     @MainActor
-    func testPage02_Queue_ImportLibrary_And_DesktopSheet() throws {
-        app.launchArguments = ["--acceptance-screen", "queue"]
+    private func openQueueMenu(importEnabled: Bool) {
+        app.launchArguments = ["--acceptance-screen", "queue_share_setup"]
+        app.launchEnvironment["READERPOD_UI_QUEUE_IMPORT"] = String(importEnabled)
         app.launch()
-        waitForForegroundReady(timeout: 10)
+        XCTAssertEqual(waitForForegroundReady(), .completed)
 
-        let moreBtn = app.buttons["More Queue options"].firstMatch
-        let fallbackMore = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        let menuTrigger = moreBtn.waitForExistence(timeout: 10) ? moreBtn : fallbackMore
-        XCTAssertTrue(menuTrigger.waitForExistence(timeout: 8), "Queue overflow menu button should exist")
-        menuTrigger.tap()
+        let menu = app.buttons["More actions, sort, and filters"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout: 8))
+        XCTAssertTrue(menu.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        menu.tap()
+        XCTAssertTrue(app.buttons["Save Link"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["How to save from Safari"].exists)
+    }
 
-        let importBtn = app.buttons["Import a library"].firstMatch
-        let importVisible = importBtn.waitForExistence(timeout: 4)
+    @MainActor
+    func testPage02_Queue_ImportLibraryWhenEnabled() throws {
+        openQueueMenu(importEnabled: true)
+        let action = app.buttons["Import"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 5))
         snap("p02_queue_menu")
+        action.tap()
 
-        if importVisible {
-            importBtn.tap()
-            let importFileBtn = app.buttons["Import File"]
-            XCTAssertTrue(importFileBtn.waitForExistence(timeout: 5), "Real Import File button should exist")
-            snap("p02_import_sheet")
-            XCTAssertFalse(app.buttons["Email Me Instructions"].exists, "Fake Email Me Instructions button must not exist")
-            let doneBtn = app.buttons["Done"].firstMatch
-            if doneBtn.exists {
-                doneBtn.tap()
-                waitForElementToDisappear(importFileBtn, timeout: 4)
-            } else {
-                app.swipeDown()
-            }
-        }
+        let chooseFile = app.buttons["Choose File"].firstMatch
+        XCTAssertTrue(chooseFile.waitForExistence(timeout: 5))
+        XCTAssertTrue(chooseFile.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(app.buttons["queue.import.supportedApps"].exists)
+        XCTAssertFalse(app.buttons["Email Me Instructions"].exists)
+        snap("p02_import_sheet")
+        app.buttons["Done"].firstMatch.tap()
+        XCTAssertEqual(waitForElementToDisappear(chooseFile), .completed)
+    }
+
+    @MainActor
+    func testPage02_Queue_HidesImportWhenDisabled() throws {
+        openQueueMenu(importEnabled: false)
+        XCTAssertFalse(app.buttons["Import"].exists)
+        XCTAssertFalse(app.buttons["Import a Library"].exists)
+        snap("p02_queue_without_import")
     }
 
     @MainActor
@@ -338,58 +347,71 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertTrue(app.buttons["More reading options"].waitForExistence(timeout: 6), "The result should open the reader")
     }
 
-    // MARK: - Page 6: Reader -> Bilingual -> Audio Enhance Dialogue -> Folio
+    // MARK: - Page 6: Bilingual reader -> Folio and audio transcript
 
     @MainActor
     func testPage06_Reader_Bilingual_Audio_Folio() throws {
-        app.launchArguments = ["--acceptance-screen", "reader_bilingual"]
+        app.launchArguments = ["--acceptance-screen", "reader_bilingual", "--local-bilingual-article"]
         app.launch()
+        XCTAssertEqual(waitForForegroundReady(), .completed)
 
         let bilingualText = app.staticTexts.matching(
-            NSPredicate(format: "label CONTAINS '为什么书本并不奏效' OR label CONTAINS '河流'")
+            NSPredicate(format: "label CONTAINS %@", "把待读清单当作河流")
         ).firstMatch
-        XCTAssertTrue(bilingualText.waitForExistence(timeout: 8), "Bilingual Chinese translation should render")
+        XCTAssertTrue(bilingualText.waitForExistence(timeout: 8))
         try app.assertSummaryStartsCollapsed()
+        let ask = app.buttons["reader.toolbar.folio"].firstMatch
+        XCTAssertTrue(ask.waitForExistence(timeout: 6))
+        XCTAssertTrue(ask.wait(for: \.isHittable, toEqual: true, timeout: 5))
         snap("p06_reader_bilingual")
+        ask.tap()
 
-        // Tap Play -> Audio Mini Player -> Expand -> Enhance Dialogue
-        let listenBtn = app.buttons["Listen to article"].firstMatch
-        if listenBtn.waitForExistence(timeout: 4) {
-            listenBtn.tap()
-            let audioControl = app.buttons.matching(
-                NSPredicate(format: "label CONTAINS[c] 'Pause' OR label CONTAINS[c] 'Play' OR label CONTAINS[c] 'Audio'")
-            ).firstMatch
-            _ = audioControl.waitForExistence(timeout: 4)
-            snap("p06_audio_mini")
-        }
+        // Opening the composer with no question must not start a paid request.
+        let send = app.buttons["Send question"].firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 6))
+        XCTAssertFalse(send.isEnabled)
+        XCTAssertTrue(app.staticTexts["Ask Folio"].exists)
+        XCTAssertFalse(app.staticTexts["Broader Editorial & Technical Context"].exists)
+        snap("p06_folio_ready")
+        app.buttons["Close"].firstMatch.tap()
+        XCTAssertEqual(waitForElementToDisappear(send), .completed)
 
-        // Open Folio and ask a question
-        let moreMenu = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'More' OR label CONTAINS[c] 'ellipsis'")).firstMatch
-        let folioBtn = app.buttons["reader.toolbar.folio"].firstMatch
-        let folioLabelBtn = app.buttons["Folio"].firstMatch
-        if folioBtn.waitForExistence(timeout: 3) {
-            folioBtn.tap()
-        } else if folioLabelBtn.waitForExistence(timeout: 2) {
-            folioLabelBtn.tap()
-        } else if moreMenu.waitForExistence(timeout: 3) {
-            moreMenu.tap()
-            let folioMenu = app.buttons["Ask Folio"].firstMatch
-            if folioMenu.waitForExistence(timeout: 3) { folioMenu.tap() }
-        }
+        let miniPlayer = app.buttons.matching(
+            NSPredicate(format: "label BEGINSWITH %@", "Open audio player for Treat your to-read pile")
+        ).firstMatch
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 6))
+        miniPlayer.tap()
+        let show = app.buttons["Show transcript"].firstMatch
+        XCTAssertTrue(show.waitForExistence(timeout: 6))
+        let passage = app.buttons.matching(
+            NSPredicate(format: "label CONTAINS %@", "Most readers treat their list of saved articles")
+        ).firstMatch
+        XCTAssertFalse(passage.exists)
+        show.tap()
+        let hide = app.buttons["Hide transcript"].firstMatch
+        XCTAssertTrue(hide.waitForExistence(timeout: 5))
+        XCTAssertTrue(passage.waitForExistence(timeout: 5))
+        snap("p06_audio_transcript")
+        hide.tap()
+        XCTAssertEqual(waitForElementToDisappear(passage), .completed)
+        XCTAssertTrue(show.exists)
+        app.buttons["Collapse audio player"].firstMatch.tap()
+        XCTAssertEqual(waitForElementToDisappear(show), .completed)
+        XCTAssertTrue(miniPlayer.waitForExistence(timeout: 5))
 
-        let qBtn = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'argument' OR label CONTAINS[c] 'ideas'")).firstMatch
-        if qBtn.waitForExistence(timeout: 5) {
-            qBtn.tap()
-            let answerIndicator = app.staticTexts.matching(
-                NSPredicate(format: "label.length > 40")
-            ).firstMatch
-            _ = answerIndicator.waitForExistence(timeout: 6)
-            XCTAssertFalse(
-                app.staticTexts["Broader Editorial & Technical Context"].exists,
-                "Fake self-referencing external link must never appear"
-            )
-            snap("p06_folio_answer")
-        }
+        // The signed-out reader can view saved text, but must not report playing cloud audio.
+        let listen = app.buttons["reader.toolbar.listen"].firstMatch
+        XCTAssertTrue(listen.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertEqual(listen.label, "Listen to article")
+        listen.tap()
+        let unavailable = app.alerts["Playback Unavailable"].firstMatch
+        XCTAssertTrue(unavailable.waitForExistence(timeout: 6))
+        let signIn = unavailable.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "Sign in"))
+        XCTAssertTrue(signIn.firstMatch.exists)
+        snap("p06_signed_out_listen")
+        unavailable.buttons["Cancel"].tap()
+        XCTAssertEqual(waitForElementToDisappear(unavailable), .completed)
+        XCTAssertEqual(listen.label, "Listen to article")
     }
 
     // MARK: - Page 7: Profile -> Settings -> Dynamic StoreKit Paywall

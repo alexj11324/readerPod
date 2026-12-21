@@ -163,6 +163,27 @@ def checks(method, *, direct_only=False):
     return result
 
 
+def review_ui_wait(method):
+    """Flag common ways a UI action can be skipped even after an unrelated check."""
+    code = IGNORED.sub(" ", method)
+    wait = r"\.\s*waitForExistence\s*\("
+    if not re.search(wait, code):
+        return False
+    required = checks(method, direct_only=True)
+    if not required:
+        return True
+    # A failed wait yields false. A skipped branch or discarded result can hide
+    # missing controls. A fallback, helper or later assertion may still be valid.
+    if re.search(r"(?:\bif\s+|\b_\s*=\s*)[\w.]+\s*" + wait, code):
+        return True
+    for flag in re.findall(r"\b(?:let|var)\s+(\w+)\s*(?::\s*Bool\s*)?=\s*[\w.]+\s*" + wait, code):
+        if re.search(rf"\bif\s+{re.escape(flag)}\b", code) and not any(
+            f"{name}({flag})" in required for name in ("XCTAssert", "XCTAssertTrue", "#expect", "#require")
+        ):
+            return True
+    return False
+
+
 def test_bodies(source):
     # Swift Testing also accepts free functions and attributes spanning multiple
     # lines. Ignore fake scopes in titles and comments while preserving offsets.
@@ -319,15 +340,7 @@ def inspect_changes(base, head="", root=ROOT, *, on_source_check=None, on_ui_wai
             if not matches and path not in changed:
                 continue
             assertions = checks(method)
-            # A failed wait returns false. Optional taps can then silently pass.
-            # A helper might own the assertion, so ask for review without blocking it.
-            if (
-                edited
-                and path.startswith(UI)
-                and on_ui_wait
-                and re.search(r"\.\s*waitForExistence\s*\(", IGNORED.sub("", method))
-                and not checks(method, direct_only=True)
-            ):
+            if edited and path.startswith(UI) and on_ui_wait and review_ui_wait(method):
                 on_ui_wait(case)
             if path in changed:
                 new_checks[case] = assertions
@@ -454,7 +467,7 @@ def main():
     prefix = "::warning::" if args.pr else "Review: "
     if ui_waits:
         print(
-            prefix + "These edited UI tests wait for an element without an assertion at method level. "
+            prefix + "These edited UI tests may skip an action or ignore a wait result. "
             "Check that a missing control or skipped action fails the test. " + ", ".join(sorted(ui_waits))
         )
     if structural:

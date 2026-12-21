@@ -53,6 +53,45 @@ struct ReaderDocumentFindEngineTests {
         #expect(result.matches[4].occurrenceIndexInSegment == 1)
     }
 
+    @Test("Find visits each occurrence once in both directions regardless of paragraph breaks")
+    func allMatchesRemainReachableAcrossParagraphSplits() throws {
+        for total in [0, 1, 2, 3, 4, 5, 6, 15] {
+            for split in 0...total {
+                // Include an unmatched paragraph and vary which side holds the repeated word.
+                let counts = [split, 0, total - split]
+                let blocks = counts.enumerated().map { position, repeats in
+                    ContentBlock(
+                        locatorID: "paragraph-\(position)",
+                        position: position,
+                        blockType: "paragraph",
+                        plainText: "Bank. " + String(repeating: "River flows. ", count: repeats)
+                    )
+                }
+                let snapshot = ReaderDocumentFindEngine.makeSnapshot(
+                    documentSignature: "find-\(total)-\(split)", blocks: blocks,
+                    displayMode: .original, translatedTextForBlock: { _ in nil }
+                )
+                let result = ReaderDocumentFindEngine.search(query: "river", in: snapshot)
+                try #require(result.totalCount == total)
+                for block in blocks {
+                    let hits = result.matches(for: block.locatorID, track: .original)
+                    #expect(hits.map(\.occurrenceIndexInSegment) == Array(0..<counts[block.position]))
+                }
+                for forward in [true, false] {
+                    let order = forward ? Array(0..<total) : Array((0..<total).reversed())
+                    #expect(result.steppedIndex(from: nil, forward: forward) == order.first)
+                    for start in order.indices {
+                        var current = order[start]
+                        for expected in order.dropFirst(start + 1) + order.prefix(start + 1) {
+                            current = try #require(result.steppedIndex(from: current, forward: forward))
+                            #expect(current == expected)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test("Bilingual mode indexes both original and translation tracks in exact reading order")
     func bilingualModeIndexesOriginalAndTranslationTracks() {
         let blocks = [

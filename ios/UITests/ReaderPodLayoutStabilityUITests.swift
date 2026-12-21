@@ -97,7 +97,7 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
     /// Guard 2 & 3: Reader must hide the bottom Tab Bar and preserve viewport scroll position on Translate ON/OFF.
     @MainActor
     func testReaderTabBarIsolationAndTranslationScrollStability() throws {
-        app.launchArguments = ["--acceptance-screen", "reader"]
+        app.launchArguments = ["--acceptance-screen", "reader", "--local-translation-article"]
         app.launch()
         waitForForeground()
 
@@ -112,44 +112,32 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
             "Tab Bar leaked into ArticleReaderView! Ensure no parent view uses .toolbarVisibility(.visible, for: .tabBar)."
         )
 
-        // 2. Capture initial top-of-article visual anchor before toggling Translate
-        let firstAnchor = app.staticTexts.allElementsBoundByIndex.first { el in
-            el.exists && el.frame.minY > 60 && el.frame.maxY < app.frame.height - 80 && el.label.count > 12
-        }
-        let initialMinY = firstAnchor?.frame.minY
+        // Use the same visible heading throughout. The original and translated paragraphs
+        // distinguish a real mode change from a tap that did nothing.
+        let heading = app.staticTexts["Long-Form Zero-Jump Continuity Field Study"].firstMatch
+        let original = app.textViews.matching(NSPredicate(format: "value CONTAINS '[P00]'")).firstMatch
+        let translation = app.textViews.matching(NSPredicate(format: "value CONTAINS '[Z00]'")).firstMatch
+        let translate = app.buttons["reader.header.translate"].firstMatch
+        XCTAssertTrue(heading.waitForExistence(timeout: 6))
+        XCTAssertTrue(original.waitForExistence(timeout: 6))
+        XCTAssertFalse(translation.exists)
+        XCTAssertTrue(translate.waitForExistence(timeout: 6))
+        XCTAssertTrue(translate.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        XCTAssertTrue(!heading.frame.isEmpty && app.frame.contains(heading.frame))
+        let beforeY = heading.frame.minY
 
-        // 3. Locate Translate toolbar button and toggle ON -> OFF, verifying zero violent scroll jump
-        let translateButton = app.buttons.matching(
-            NSPredicate(format: "label CONTAINS[c] 'Translate' OR label CONTAINS[c] 'Bilingual' OR identifier CONTAINS[c] 'translate'")
-        ).firstMatch
+        translate.tap()
+        XCTAssertTrue(translation.waitForExistence(timeout: 6))
+        XCTAssertTrue(heading.waitForExistence(timeout: 3))
+        XCTAssertTrue(!heading.frame.isEmpty && app.frame.contains(heading.frame))
+        XCTAssertLessThanOrEqual(abs(heading.frame.minY - beforeY), 80, "Translation moved the article heading.")
 
-        if translateButton.waitForExistence(timeout: 4), translateButton.isHittable,
-           let anchorLabel = firstAnchor?.label,
-           let beforeY = initialMinY {
-            translateButton.tap()
-            let anchorAfterOn = app.staticTexts[anchorLabel].firstMatch
-            _ = anchorAfterOn.waitForExistence(timeout: 3)
-            if anchorAfterOn.exists {
-                let deltaOn = abs(anchorAfterOn.frame.minY - beforeY)
-                XCTAssertLessThanOrEqual(
-                    deltaOn,
-                    80,
-                    "Reader jumped by \(deltaOn)pt when toggling Translate ON (expected <= 80pt)."
-                )
-            }
-
-            translateButton.tap()
-            let anchorAfterOff = app.staticTexts[anchorLabel].firstMatch
-            _ = anchorAfterOff.waitForExistence(timeout: 3)
-            if anchorAfterOff.exists {
-                let deltaOff = abs(anchorAfterOff.frame.minY - beforeY)
-                XCTAssertLessThanOrEqual(
-                    deltaOff,
-                    80,
-                    "Reader jumped by \(deltaOff)pt when toggling Translate OFF (expected <= 80pt)."
-                )
-            }
-        }
+        translate.tap()
+        XCTAssertTrue(translation.waitForNonExistence(timeout: 6))
+        XCTAssertTrue(original.waitForExistence(timeout: 6))
+        XCTAssertTrue(heading.waitForExistence(timeout: 3))
+        XCTAssertTrue(!heading.frame.isEmpty && app.frame.contains(heading.frame))
+        XCTAssertLessThanOrEqual(abs(heading.frame.minY - beforeY), 80, "Returning to the original moved the heading.")
 
         attachScreenshot(named: "reader-layout-stability")
     }
