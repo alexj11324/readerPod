@@ -933,7 +933,7 @@ test("drainLegacyPrewarmMessages logs discover_prewarm_cancelled_legacy and acks
   }
 });
 
-test("iOS static boundary: zero implicit Cloud STT triggers and default-off automatic translation/summary on open", () => {
+test("iOS static boundary: zero implicit Cloud STT triggers", () => {
   const iosAppRoot = path.join(REPO_ROOT, "ios/Apps/ReaderPodApp");
   const swiftFiles = [];
   const walk = (dir) => {
@@ -967,23 +967,9 @@ test("iOS static boundary: zero implicit Cloud STT triggers and default-off auto
     "ReaderPodAppStore automatic library sync/self-healing must never invoke STT"
   );
 
-  const readerModelsSource = fs.readFileSync(
-    path.join(iosAppRoot, "Features/Reader/ReaderModels.swift"),
-    "utf8"
-  );
-  assert.ok(
-    readerModelsSource.includes("public var autoTranslateArticles: Bool = false"),
-    "autoTranslateArticles must default to false"
-  );
-
-  const readerViewSource = fs.readFileSync(
-    path.join(iosAppRoot, "Features/Reader/ArticleReaderView.swift"),
-    "utf8"
-  );
-  assert.ok(
-    readerViewSource.includes("@State private var isSummaryExpanded: Bool = false"),
-    "InlineArticleSummaryCard must default to collapsed so opening an article never auto-generates a summary"
-  );
+  // Swift exercises automatic translation in testDefaultAutoTranslateOffNeverGeneratesOnArticleOpen.
+  // The original and bilingual reader UI tests check the summary with assertSummaryStartsCollapsed.
+  // Neither default depends on the spelling or access level of a Swift declaration.
 });
 
 test("retired prewarm bursts acknowledge each delivery once, including duplicate URLs", t => {

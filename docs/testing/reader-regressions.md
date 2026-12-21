@@ -14,6 +14,15 @@ python3 scripts/reader-test-impact.py --base origin/main
 python3 scripts/__tests__/test_reader_test_impact.py
 ```
 
+Some Worker tests also read files in the iOS tree. Even an iOS-only PR runs those files on Linux before building the simulator app. To run this check locally with Node 22.15 or newer, use
+
+```sh
+npm --prefix infra ci --ignore-scripts --no-audit --no-fund
+python3 scripts/reader-test-impact.py --service-tests
+```
+
+This scan covers literal paths in Worker test files. The full Worker suite still covers indirect references. Keep behavior checks in the app. For example, opening an original or bilingual article must show the option to expand a summary and leave the card closed, regardless of how Swift declares the initial state.
+
 For local execution, use an installed iPhone or iPad simulator with the ReaderPod project configured according to the [worktree guide](../architecture/xcode-worktree-cache.md).
 
 ```sh
