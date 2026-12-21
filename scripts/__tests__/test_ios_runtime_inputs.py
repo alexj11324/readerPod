@@ -1,5 +1,6 @@
 """Run the build and consumer shell steps in fresh directories, without Xcode."""
 
+import itertools
 import json
 import os
 import shutil
@@ -100,6 +101,60 @@ class RuntimeInputTests(unittest.TestCase):
                     root, result = self.extract(job, **params)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "build" / PRODUCT).exists())
+
+    def test_ui_retries_in_the_archived_verifier(self):
+        root, result = self.extract("ios-ui-tests")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = root / "summary.md"
+
+        def verify(lines, *, retries, succeeds, other_log=None):
+            summary.write_text("")
+            (root / "attempts.log").write_text("\n".join(lines) + "\n")
+            extra = []
+            if other_log:
+                (root / "other.log").write_text(other_log + "\n")
+                extra = ["--require-clean-runtime-log", "other.log"]
+            result = run(
+                "env", f"GITHUB_STEP_SUMMARY={summary}", "bash", "scripts/verify-apple-gates.sh",
+                "--ci-mode", "--require-clean-runtime-log", "attempts.log", "--json-report", "report.json",
+                *extra, root=root, sha=self.sha, check=False,
+            )
+            self.assertEqual(result.returncode, 0 if succeeds else 1, result.stderr)
+            report = json.loads((root / "report.json").read_text())
+            self.assertCountEqual(report["ui_tests_passed_on_retry"], retries)
+            bullets = [line for line in summary.read_text().splitlines() if line.startswith("- ")]
+            self.assertCountEqual(bullets, [f"- `{test}`" for test in retries])
+            warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning::")]
+            self.assertEqual(len(warnings), len(retries))
+            for test in retries:
+                self.assertTrue(any(test in line for line in warnings))
+            return result.stderr
+
+        def event(suite, outcome):
+            return f"Test Case '-[ReaderPodUITests.{suite} testOpen]' {outcome} (1.023 seconds)."
+
+        failure, success = event("One", "failed"), event("One", "passed")
+        verify([f"Log text: {failure}", success], retries=[], succeeds=True)
+        verify([failure, success, success], retries=["One/testOpen"], succeeds=True)
+        verify([failure, success, failure], retries=[], succeeds=False, other_log=success)
+
+        # Two suites share a method name. Every combination must classify each independently.
+        for a, b, c, d in itertools.product(("failed", "passed"), repeat=4):
+            with self.subTest(first=(a, b), last=(c, d)):
+                lines = [event("One", a), event("Two", b), event("One", c), event("Two", d)]
+                recovered = [
+                    f"{suite}/testOpen" for suite, first, last in (("One", a, c), ("Two", b, d))
+                    if first == "failed" and last == "passed"
+                ]
+                verify(lines, retries=recovered, succeeds=c == d == "passed")
+
+        for fault in (
+            "SIGABRT", "EXC_BAD_ACCESS", "Main Thread Checker: issue", "Thread Performance Checker: issue",
+            "ERROR: AddressSanitizer: issue", "WARNING: ThreadSanitizer: issue", "UndefinedBehaviorSanitizer",
+        ):
+            with self.subTest(fault=fault):
+                errors = verify([failure, fault, success], retries=["One/testOpen"], succeeds=False)
+                self.assertIn("[ci_runtime_fault:", errors)
 
 
 if __name__ == "__main__":
