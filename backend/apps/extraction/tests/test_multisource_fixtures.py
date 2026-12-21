@@ -253,6 +253,59 @@ def test_web_longform_article_extracts_semantic_blocks_without_firecrawl():
 # ---------------------------------------------------------------------------
 
 
+def _news_access(domain: str, word_count: int, notice: str = "") -> tuple[str, str | None]:
+    # Keep the visible notice outside the article so it cannot move the word-count boundary.
+    words = (
+        "For years the local library opened its doors after the first train had already left town. "
+        "Readers who worked in the city had to wait until Saturday to collect a book or ask a "
+        "librarian for help with local research. "
+        "That changed in March when volunteers began taking turns at the desk before sunrise. "
+        "Commuters can now pick up a novel on the way to the station and return it on the same "
+        "walk home when they finish reading it. "
+        "The first month has already brought more than a hundred visits. Some passengers have "
+        "started arriving early enough to read the paper by the window, where they can see the "
+        "crossing lights before the morning train comes into view again."
+    ).split()
+    url = f"https://{domain}/library"
+    page = FetchedDocument(
+        url=url,
+        canonical_url=url,
+        source_domain=domain,
+        status_code=200,
+        html=(
+            f"<div>{notice}</div><article><p>{' '.join(words[:40])}</p>"
+            f"<p>{' '.join(words[40:word_count])}</p></article>"
+        ),
+    )
+    result = ContentExtractionService(primary_fetcher=StubFetcher({url: page})).extract(url)
+    assert result.word_count == word_count
+    return result.access_state, result.fallback_reason
+
+
+@pytest.mark.parametrize("domain", ["apple.news", "www.apple.news"])
+def test_apple_news_short_pages_need_no_redirect_notice(domain):
+    assert _news_access(domain, 119) == ("fetch_failed", "apple_news_interstitial")
+    assert _news_access(domain, 120) == ("public_full", None)
+
+
+def test_opening_story_alone_only_rejects_short_publisher_pages():
+    assert _news_access("news.example.org", 79) == ("public_full", None)
+    assert _news_access("news.example.org", 79, "Opening story…") == (
+        "fetch_failed", "apple_news_interstitial"
+    )
+    assert _news_access("news.example.org", 80, "Opening story…") == ("public_full", None)
+
+
+@pytest.mark.parametrize(
+    "cue", ["Learn more about Apple News", "If the story doesn’t open", "Click here", "Tap here"]
+)
+def test_apple_news_redirect_cues_require_opening_story_on_long_publisher_pages(cue):
+    assert _news_access("news.example.org", 120, cue) == ("public_full", None)
+    assert _news_access("news.example.org", 120, f"Opening <b>STORY</b>… {cue}") == (
+        "fetch_failed", "apple_news_interstitial"
+    )
+
+
 def test_http200_cookie_wall_is_never_classified_as_public_full():
     url = "https://blocked.example.com/article"
     primary = StubFetcher(
