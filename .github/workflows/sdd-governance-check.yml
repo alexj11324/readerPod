@@ -62,7 +62,7 @@ jobs:
             IOS_CHANGED="false"
           fi
 
-          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh|scripts/__tests__/test_ci_queue_rules\.rb)'; then
+          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh|scripts/__tests__/test_ci_queue_rules\.rb|scripts/release-crash-gate\.sh|scripts/__tests__/test_release_crash_gate\.py)'; then
             WORKFLOWS_CHANGED="true"
           else
             WORKFLOWS_CHANGED="false"
@@ -177,6 +177,7 @@ jobs:
           set -euo pipefail
           bash scripts/ci-governance-guard.sh
           ruby scripts/__tests__/test_ci_queue_rules.rb
+          python3 scripts/__tests__/test_release_crash_gate.py
 
       - name: Write Governance Summary
         run: |

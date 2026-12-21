@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   release-preflight-guard:
-    name: Release Config & Crash-Free Session Rate Gate (>= 99.8%)
+    name: Release configuration and crash evidence
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -50,21 +50,24 @@ jobs:
           grep -Eq '^ENABLE_NS_ASSERTIONS[[:space:]]*=[[:space:]]*NO$' "$CONFIG_FILE"
           echo "PASS: Release.xcconfig passed environment isolation."
 
-      - name: Enforce Crash-Free Session Rate >= 99.8% Gate
+      - name: Check crash evidence (99.8% required for release)
         env:
           POSTHOG_PROJECT_ID: ${{ secrets.POSTHOG_PROJECT_ID }}
           POSTHOG_PERSONAL_API_KEY: ${{ secrets.POSTHOG_PERSONAL_API_KEY }}
           CRASH_FREE_RATE_OVERRIDE: ${{ inputs.crash_free_rate_override }}
         run: |
           set -euo pipefail
-          chmod +x scripts/release-crash-gate.sh
-          if [[ -n "${CRASH_FREE_RATE_OVERRIDE:-}" ]]; then
-            bash scripts/release-crash-gate.sh --crash-free-rate "$CRASH_FREE_RATE_OVERRIDE"
-          elif [[ -n "${POSTHOG_PROJECT_ID:-}" && -n "${POSTHOG_PERSONAL_API_KEY:-}" ]]; then
-            bash scripts/release-crash-gate.sh --min-rate 99.8
-          else
-            bash scripts/release-crash-gate.sh --allow-unconfigured --min-rate 99.8
+          args=(--min-rate 99.8)
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "${CRASH_FREE_RATE_OVERRIDE:-}" ]]; then
+            args+=(--crash-free-rate "$CRASH_FREE_RATE_OVERRIDE")
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" != refs/tags/* &&
+                  ( -z "${POSTHOG_PROJECT_ID:-}" || -z "${POSTHOG_PERSONAL_API_KEY:-}" ) ]]; then
+            args+=(--allow-unconfigured)
+            echo "::warning::Crash rate was not measured. This run checks an unsigned build only."
+            echo "### Crash rate not measured" >> "$GITHUB_STEP_SUMMARY"
+            echo "Unsigned build only. Verify stability separately before promotion." >> "$GITHUB_STEP_SUMMARY"
           fi
+          bash scripts/release-crash-gate.sh "${args[@]}"
 
   release-archive-validation:
     name: Validate Release dSYM & Archive Build Settings
@@ -179,5 +182,5 @@ jobs:
 
       - name: Document TestFlight Archive & dSYM Symbolication Handoff
         run: |
-          echo "Release preflight, dSYM build settings, and Crash-Free Session Rate >= 99.8% gate passed."
-          echo "This workflow proves unsigned Release configuration and compilation only; sign and validate the app archive in the existing Xcode Organizer release path."
+          echo "Unsigned Release compilation and dSYM build settings passed."
+          echo "Check crash evidence in the configuration job before promotion. Sign and validate the archive in Xcode Organizer."
