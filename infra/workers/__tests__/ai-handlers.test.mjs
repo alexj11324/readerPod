@@ -3218,8 +3218,9 @@ ${normalizeCacheText(cachedSrc)}`);
     }
   });
 
-  for (const leader of ["JSON", "SSE"]) {
-    it(leader + " and overlapping SSE batches translate each source once under the caller's own locators", async t => {
+  for (const [leader, follower] of [["JSON", "JSON"], ["JSON", "SSE"], ["SSE", "JSON"], ["SSE", "SSE"]]) {
+    const name = leader + " and overlapping " + follower + " batches translate each source once under the caller's own locators";
+    it(name, { timeout: 10000 }, async t => {
       useProductFixture(t);
       const env = { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: createInMemoryR2Bucket() };
       const source = [
@@ -3277,11 +3278,20 @@ ${normalizeCacheText(cachedSrc)}`);
         assert.deepEqual(delivered.sort((a, b) => a.locator_id.localeCompare(b.locator_id)), batch.expected);
       }
 
-      // Wait for the second stream to open while the first provider response is still pending.
       const first = post(leader, [0, 1], "a");
       await started.promise;
-      const second = post("SSE", [1, 2, 0], "b");
-      await second.response.finally(release.resolve);
+      // JSON cannot return headers until completion. Let the follower finish all cold lookups first.
+      const pending = new Set(await Promise.all(source.map(async text => {
+        const keys = await computeTranslationCacheKeys({ text, targetLang: "zh-Hans", contentFormat: "markdown_v1" });
+        return keys.v2Key;
+      })));
+      const read = env.CONTENT_BUCKET.get;
+      t.mock.method(env.CONTENT_BUCKET, "get", async key => {
+        const entry = await read(key);
+        if (pending.delete(key) && pending.size === 0) setImmediate(release.resolve);
+        return entry;
+      });
+      const second = post(follower, [1, 2, 0], "b");
       await check(first);
       await check(second);
       await check(post("JSON", [2, 0, 1], "c"));
