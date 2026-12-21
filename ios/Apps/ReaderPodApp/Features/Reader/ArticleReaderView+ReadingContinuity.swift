@@ -288,7 +288,7 @@ extension ArticleReaderView {
         currentItem: LibraryItemViewModel? = nil
     ) {
         let item = currentItem ?? liveItem
-        let prefixEnd = min(blocks.count, max(anchorIndex + 8, 0))
+        let prefixEnd = min(blocks.count, max(anchorIndex + 10, 0))
         Self.premeasureFrameZeroPrefix(
             item: item,
             blocks: blocks,
@@ -299,6 +299,21 @@ extension ArticleReaderView {
             detectedLanguage: detectedArticleLanguage,
             containerWidth: scrollPositionBox.containerWidth
         )
+    }
+
+    func updateMaterializedWindowIfNeeded(blocks: [ContentBlock]) {
+        guard blocks.count > 13,
+              let anchorID = scrollMetrics.centeredLocatorID ?? scrollMetrics.firstVisibleLocatorID,
+              let idx = blocks.firstIndex(where: { $0.locatorID == anchorID }),
+              abs(idx - materializedWindowCenter) >= 3 else {
+            return
+        }
+        premeasurePrefixForAnchor(blocks: blocks, anchorIndex: idx)
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            materializedWindowCenter = idx
+        }
     }
 
     /// Switches `languageMode` without a competing height animation while locking the reader's
@@ -322,7 +337,7 @@ extension ArticleReaderView {
                 Self.premeasureFrameZeroPrefix(
                     item: liveItem,
                     blocks: blocks,
-                    prefixEndExclusive: min(blocks.count, anchorIdx + 8),
+                    prefixEndExclusive: min(blocks.count, anchorIdx + 10),
                     appearance: store.appearance,
                     languageMode: nextMode,
                     targetLanguage: effectiveTarget,
@@ -330,6 +345,17 @@ extension ArticleReaderView {
                     containerWidth: scrollPositionBox.containerWidth
                 )
             }
+        } else {
+            Self.premeasureFrameZeroPrefix(
+                item: liveItem,
+                blocks: blocks,
+                prefixEndExclusive: min(blocks.count, materializedWindowCenter + 10),
+                appearance: store.appearance,
+                languageMode: nextMode,
+                targetLanguage: effectiveTarget,
+                detectedLanguage: detectedArticleLanguage,
+                containerWidth: scrollPositionBox.containerWidth
+            )
         }
 
         if nextMode == .original {
@@ -426,8 +452,16 @@ extension ArticleReaderView {
         scrollMetrics.scrollOffsetY = 64
         scrollMetrics.lastPersistedProgressRatio = restore.savedRatio
         isScrolledPastMasthead = true
+        var windowTx = Transaction()
+        windowTx.disablesAnimations = true
+        withTransaction(windowTx) {
+            materializedWindowCenter = savedIdx
+        }
         scrollPositionBox.position.scrollTo(id: savedLocator, anchor: .center)
         scrollPositionSyncToken &+= 1
+        var immediateTx = Transaction()
+        immediateTx.disablesAnimations = true
+        withTransaction(immediateTx) { proxy.scrollTo(savedLocator, anchor: .center) }
         scheduleAnchorSettle(proxy: proxy, anchorID: savedLocator, reason: .initialRestore)
     }
 

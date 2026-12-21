@@ -45,6 +45,7 @@ public struct ArticleReaderView: View {
     @State var scrollMetrics = ReaderScrollMetrics()
     @State var scrollPositionBox = ReaderScrollPositionBox()
     @State var scrollPositionSyncToken: Int = 0
+    @State var materializedWindowCenter: Int = 0
     @State var followsAudioPlayback = true
     @State var audioFollowOverlayState = ReaderAudioFollowOverlayState()
     @State private var bottomPillState = ReaderBottomPillState()
@@ -121,16 +122,17 @@ public struct ArticleReaderView: View {
             Self.premeasureFrameZeroPrefix(
                 item: resolvedItem,
                 blocks: initialBlocks,
-                prefixEndExclusive: min(initialBlocks.count, savedIdx + 8),
+                prefixEndExclusive: min(initialBlocks.count, savedIdx + 10),
                 appearance: store.appearance,
                 languageMode: frameZero.mode,
                 targetLanguage: store.languagePreferences.preferredReadLanguage,
                 detectedLanguage: frameZero.detectedLanguage
             )
-            self._hasRestoredSavedPosition = State(initialValue: true)
+            self._materializedWindowCenter = State(initialValue: savedIdx)
         } else {
-            self._hasRestoredSavedPosition = State(initialValue: false)
+            self._materializedWindowCenter = State(initialValue: 0)
         }
+        self._hasRestoredSavedPosition = State(initialValue: false)
         self._scrollMetrics = State(initialValue: metrics)
         self._scrollPositionBox = State(initialValue: posBox)
         self._hnStore = State(initialValue: HackerNewsDiscussionStore(canonicalURL: resolvedItem.canonicalURL))
@@ -192,6 +194,7 @@ public struct ArticleReaderView: View {
 
         if framesChanged {
             recomputeViewportAnchors(blocks: blocks)
+            updateMaterializedWindowIfNeeded(blocks: blocks)
         }
         if visibilityChanged && isAudioActiveOnThisArticle {
             syncAudioFollowOverlayState(blocks: blocks)
@@ -403,7 +406,10 @@ public struct ArticleReaderView: View {
                         )
                     }
                     let stackBaseSpacing = readerStackBaseSpacing()
-                    LazyVStack(alignment: .leading, spacing: stackBaseSpacing) {
+                    // Exact-height virtualized VStack: every above-viewport block reserves its exact
+                    // TextKit 2 / ImageAspectRatioCache pixel height on Frame 0 (zero LazyVStack 70pt
+                    // estimate lurches on first swipe), while keeping only ~29 UITextViews materialized.
+                    VStack(alignment: .leading, spacing: stackBaseSpacing) {
                         if isAwaitingExtraction {
                             VStack(alignment: .leading, spacing: store.appearance.paragraphSpacing(isCJKDominant: false)) {
                                 articleHeader(currentItem: currentItem, isPaywallHandoff: false, showsPublicationMasthead: showBrandMasthead, mastheadTitle: mastheadTitle, isLoading: true)
@@ -492,55 +498,75 @@ public struct ArticleReaderView: View {
                                 let blockSpacingByID = readerBlockSpacingMap(for: blocks, stackBaseSpacing: stackBaseSpacing)
                                 let resolvedAudioLocator = resolvedAudioLocatorID(in: blocks, aliases: locatorAliases)
                                 let scrolledAwayFromAudio = isAudioActiveOnThisArticle && audioFollowOverlayState.isScrolledAway
+                                let windowHalfSpan = 6
+                                let windowLower = max(0, materializedWindowCenter - windowHalfSpan)
+                                let windowUpper = min(blocks.count - 1, materializedWindowCenter + windowHalfSpan)
+                                let blockIndexByID = Dictionary(
+                                    uniqueKeysWithValues: blocks.enumerated().map { ($1.locatorID, $0) }
+                                )
                                 ForEach(blocks) { block in
-                                    let blockAnnotations = annotationsByLocator[block.locatorID] ?? []
-                                    let annotation = blockAnnotations.first
-                                    let blockSpacing = blockSpacingByID[block.locatorID] ?? .zero
-                                    let isAudioActive = resolvedAudioLocator == block.locatorID
-                                    let isCenteredAudioPreview = scrolledAwayFromAudio && (centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID) == block.locatorID && !isAudioActive
+                                    let blockIdx = blockIndexByID[block.locatorID] ?? 0
                                     let reservedMinHeight = reservedHeights[block.locatorID] ?? 0
-                                    ReaderContentBlockView(
-                                        block: block, languageMode: languageMode, targetLanguage: targetLanguage,
-                                        articleDetectedLanguage: detectedArticleLanguage, contentVersion: articleContentVersion, locatorAliases: locatorAliases,
-                                        appearance: store.appearance, annotation: annotation, paragraphAnnotations: blockAnnotations,
-                                        isAudioPlayingBlock: isAudioActive, isPlayingAudio: isAudioActiveOnThisArticle && store.audioPlayer.isPlaying,
-                                        audioTickState: isAudioActive ? store.audioPlayer.tickState : nil, isCenteredAudioPreview: isCenteredAudioPreview,
-                                        followsSpokenLine: followsAudioPlayback && !findController.isNavigatorVisible,
-                                        originalSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .original),
-                                        activeOriginalSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .original),
-                                        translationSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .translation),
-                                        activeTranslationSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .translation),
-                                        isCitationFlash: citationFlashLocatorID == block.locatorID,
-                                        onQuickHighlight: { anchor, color, style in
-                                            let targetItem = ensurePersistedLibraryItem()
-                                            let matched = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: targetItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: anchor.quotedText)
-                                            _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: matched?.noteBody ?? "", color: color, presentationStyle: style)
-                                        },
-                                        onEditNote: { activeSheet = .annotationEditor(block: block, anchor: $0, selectedQuote: $1) },
-                                        onCopyText: {
-                                            #if canImport(UIKit)
-                                            let quoted = annotation?.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                            UIPasteboard.general.string = quoted.isEmpty ? activeDisplayText(for: block) : quoted
-                                            ClipboardLinkPromptModifier.markInternalCopyHandled()
-                                            #endif
-                                            showToast(icon: "doc.on.doc", message: String(localized: "Copied passage"))
-                                        },
-                                        onAskFolio: { activeSheet = .folio(selectedBlock: block, selectedQuote: $0, initialPrompt: nil) },
-                                        onRemoveHighlight: { if let annotation { removeHighlightWithUndo(annotation) } },
-                                        onChangeHighlightColor: { store.updateAnnotationColor(id: $0.id, color: $1) },
-                                        onChangeHighlightStyle: { store.updateAnnotationStyle(id: $0.id, style: $1) },
-                                        onRemoveSpecificHighlight: { removeHighlightWithUndo($0) },
-                                        onListenFromHere: {
-                                            followsAudioPlayback = true
-                                            startAudio(startingAt: block.locatorID, expandPlayer: false, blocks: blocks)
-                                        },
-                                        onOpenFullScreen: { activeFullScreenMedia = .image($0, referer: articleRefererURL) },
-                                        tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
-                                        codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID),
-                                        articleRefererURL: articleRefererURL, isDeviceOffline: store.isOfflineMode, paragraphStyleContext: paragraphStyleContext,
-                                        extraTopSpacing: CGFloat(blockSpacing.top), extraBottomSpacing: CGFloat(blockSpacing.bottom)
-                                    )
-                                    .frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)
+                                    let isInActiveWindow = blockIdx >= windowLower && blockIdx <= windowUpper
+                                    let canVirtualize = !isInActiveWindow
+                                        && (reservedMinHeight > 0 || blockIdx > windowUpper)
+                                        && resolvedAudioLocator != block.locatorID
+                                        && citationFlashLocatorID != block.locatorID
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        if canVirtualize {
+                                            Color.clear
+                                                .frame(maxWidth: .infinity)
+                                                .frame(height: reservedMinHeight > 0 ? reservedMinHeight : 88)
+                                        } else {
+                                            let blockAnnotations = annotationsByLocator[block.locatorID] ?? []
+                                            let annotation = blockAnnotations.first
+                                            let blockSpacing = blockSpacingByID[block.locatorID] ?? .zero
+                                            let isAudioActive = resolvedAudioLocator == block.locatorID
+                                            let isCenteredAudioPreview = scrolledAwayFromAudio && (centeredBlockLocatorID ?? scrollMetrics.centeredLocatorID) == block.locatorID && !isAudioActive
+                                            ReaderContentBlockView(
+                                                block: block, languageMode: languageMode, targetLanguage: targetLanguage,
+                                                articleDetectedLanguage: detectedArticleLanguage, contentVersion: articleContentVersion, locatorAliases: locatorAliases,
+                                                appearance: store.appearance, annotation: annotation, paragraphAnnotations: blockAnnotations,
+                                                isAudioPlayingBlock: isAudioActive, isPlayingAudio: isAudioActiveOnThisArticle && store.audioPlayer.isPlaying,
+                                                audioTickState: isAudioActive ? store.audioPlayer.tickState : nil, isCenteredAudioPreview: isCenteredAudioPreview,
+                                                followsSpokenLine: followsAudioPlayback && !findController.isNavigatorVisible,
+                                                originalSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .original),
+                                                activeOriginalSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .original),
+                                                translationSearchMatchRanges: findController.matchRanges(for: block.locatorID, track: .translation),
+                                                activeTranslationSearchMatchRange: findController.activeMatchRange(for: block.locatorID, track: .translation),
+                                                isCitationFlash: citationFlashLocatorID == block.locatorID,
+                                                onQuickHighlight: { anchor, color, style in
+                                                    let targetItem = ensurePersistedLibraryItem()
+                                                    let matched = ReaderAnnotationMatcher.matchingAnnotation(in: annotationsForBlock(itemID: targetItem.id, locatorID: block.locatorID), anchor: anchor, selectedQuote: anchor.quotedText)
+                                                    _ = store.upsertAnchoredAnnotation(item: targetItem, anchor: anchor, noteBody: matched?.noteBody ?? "", color: color, presentationStyle: style)
+                                                },
+                                                onEditNote: { activeSheet = .annotationEditor(block: block, anchor: $0, selectedQuote: $1) },
+                                                onCopyText: {
+                                                    #if canImport(UIKit)
+                                                    let quoted = annotation?.quotedText.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                                    UIPasteboard.general.string = quoted.isEmpty ? activeDisplayText(for: block) : quoted
+                                                    ClipboardLinkPromptModifier.markInternalCopyHandled()
+                                                    #endif
+                                                    showToast(icon: "doc.on.doc", message: String(localized: "Copied passage"))
+                                                },
+                                                onAskFolio: { activeSheet = .folio(selectedBlock: block, selectedQuote: $0, initialPrompt: nil) },
+                                                onRemoveHighlight: { if let annotation { removeHighlightWithUndo(annotation) } },
+                                                onChangeHighlightColor: { store.updateAnnotationColor(id: $0.id, color: $1) },
+                                                onChangeHighlightStyle: { store.updateAnnotationStyle(id: $0.id, style: $1) },
+                                                onRemoveSpecificHighlight: { removeHighlightWithUndo($0) },
+                                                onListenFromHere: {
+                                                    followsAudioPlayback = true
+                                                    startAudio(startingAt: block.locatorID, expandPlayer: false, blocks: blocks)
+                                                },
+                                                onOpenFullScreen: { activeFullScreenMedia = .image($0, referer: articleRefererURL) },
+                                                tableData: ArticleDocumentProjectionCache.shared.tableData(for: currentItem.articleID, locatorID: block.locatorID),
+                                                codeLanguage: ArticleDocumentProjectionCache.shared.codeLanguage(for: currentItem.articleID, locatorID: block.locatorID),
+                                                articleRefererURL: articleRefererURL, isDeviceOffline: store.isOfflineMode, paragraphStyleContext: paragraphStyleContext,
+                                                extraTopSpacing: CGFloat(blockSpacing.top), extraBottomSpacing: CGFloat(blockSpacing.bottom)
+                                            )
+                                            .frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)
+                                        }
+                                    }
                                     .id(block.locatorID)
                                 }
                             }
@@ -599,6 +625,7 @@ public struct ArticleReaderView: View {
                 }
                 if snapshot.containerWidth > 0 && abs(scrollPositionBox.containerWidth - snapshot.containerWidth) >= 2 {
                     scrollPositionBox.containerWidth = snapshot.containerWidth
+                    premeasurePrefixForAnchor(blocks: blocks, anchorIndex: materializedWindowCenter, currentItem: currentItem)
                 }
                 guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
                 let now = ProcessInfo.processInfo.systemUptime
@@ -750,6 +777,12 @@ public struct ArticleReaderView: View {
                     scrollMetrics.centeredLocatorID ?? scrollMetrics.firstVisibleLocatorID ?? scrollMetrics.activeLocatorID
                 }
                 findController.onNavigateToMatch = { match in
+                    if let matchIdx = displayBlocks.firstIndex(where: { $0.locatorID == match.locatorID }) {
+                        premeasurePrefixForAnchor(blocks: displayBlocks, anchorIndex: matchIdx)
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) { materializedWindowCenter = matchIdx }
+                    }
                     withAnimation(.easeInOut(duration: 0.2)) { proxy.scrollTo(match.locatorID, anchor: .center) }
                 }
                 if !didApplyDefaultReaderMode {
@@ -804,7 +837,7 @@ public struct ArticleReaderView: View {
                 previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false; hasRestoredSavedPosition = false
                 isScrolledPastMasthead = false; heroLoadFailed = false
                 dismissFindAndKeyboardForNavigation(); findController.clearResults()
-                scrollMetrics.resetForNewArticle(); scrollPositionBox.reset(); scrollPositionSyncToken &+= 1
+                scrollMetrics.resetForNewArticle(); scrollPositionBox.reset(); scrollPositionSyncToken &+= 1; materializedWindowCenter = 0
                 bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()

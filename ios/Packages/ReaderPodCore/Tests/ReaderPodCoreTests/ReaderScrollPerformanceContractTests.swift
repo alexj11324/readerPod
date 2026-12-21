@@ -248,10 +248,12 @@ struct ReaderScrollPerformanceContractTests {
         let settleBody = try extractBlock(containing: "func scheduleAnchorSettle(", in: continuitySource)
         let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: readerSource)
 
-        // Zero-jump Frame-0 restoration & height reservation
+        // Zero-jump Frame-0 restoration & exact-height virtualized VStack (prevents LazyVStack 260pt first-swipe lurch)
         #expect(readerSource.contains("ReaderBlockHeightEngine.shared.reservedHeights("))
         #expect(readerSource.contains(".scrollPosition(scrollPositionBinding, anchor: .center)"))
         #expect(readerSource.contains(".frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)"))
+        #expect(readerSource.contains("materializedWindowCenter"))
+        #expect(!readerSource.contains("LazyVStack(alignment: .leading, spacing: stackBaseSpacing)"), "ArticleReaderView body must use exact-height virtualized VStack so above-viewport blocks never lurch on first swipe")
         #expect(!settleBody.contains("Task.sleep"), "scheduleAnchorSettle must not run a delayed Task.sleep second hop that races user swipes")
 
         // Protect scrollOffsetY during anchor lock & top-of-article exit guard

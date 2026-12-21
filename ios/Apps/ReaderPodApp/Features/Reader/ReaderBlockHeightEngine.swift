@@ -438,3 +438,112 @@ final class ReaderScrollPositionBox {
         }
     }
 }
+
+#if DEBUG
+@MainActor
+enum ReaderContinuityAcceptanceSeed {
+    static let itemID = "item-acceptance-continuity-reopen"
+    static let articleID = "art-acceptance-continuity-reopen"
+    static let title = "Long-Form Zero-Jump Continuity Field Study"
+    static let blockCount = 40
+
+    static func makeSeedItem() -> LibraryItemViewModel {
+        let blocks: [ContentBlock] = (0..<blockCount).map { idx in
+            let tag = String(format: "[P%02d]", idx)
+            let text = "\(tag) Careful reading software must preserve your exact place when you leave mid-essay and return later. "
+                + "Every unrendered paragraph above the viewport carries real typographic height across Latin and Chinese runs, "
+                + "and deterministic TextKit 2 pre-measurement prevents SwiftUI LazyVStack from lurching on the first touch."
+            return ContentBlock(
+                locatorID: String(format: "blk_cont_%02d", idx),
+                position: idx,
+                blockType: "paragraph",
+                plainText: text
+            )
+        }
+        return LibraryItemViewModel(
+            id: itemID,
+            articleID: articleID,
+            sourceType: .web,
+            canonicalURL: "https://readerpod.app/articles/continuity-reopen-acceptance",
+            sourceDomain: "readerpod.app",
+            title: title,
+            authors: ["ReaderPod Engineering"],
+            summary: "Multi-screen deterministic continuity acceptance article for exit-reopen-first-swipe testing.",
+            state: .queue,
+            queueOrder: 1,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["reading"],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 16,
+            publishedAt: Date(timeIntervalSince1970: 1_760_000_000),
+            savedAt: Date(timeIntervalSince1970: 1_760_000_000),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: blocks,
+            transcriptMetadata: nil,
+            transcriptSegments: []
+        )
+    }
+
+    @discardableResult
+    static func prepareFreshLaunch(in store: ReaderPodAppStore) -> LibraryItemViewModel {
+        let seed = makeSeedItem()
+        store.items.removeAll { $0.id == itemID }
+        store.items.insert(seed, at: 0)
+        store.setReadStatus(itemID: itemID, isRead: false)
+        store.languagePreferences.preferredReadLanguage = .zhHans
+        store.saveArticleLanguageMode(.original, targetLanguage: .zhHans, for: seed)
+        for idx in 0..<blockCount {
+            let locatorID = String(format: "blk_cont_%02d", idx)
+            let tag = String(format: "[Z%02d]", idx)
+            let zh = "\(tag) 优秀的阅读器应当在你离开文章再重新打开时精准保持当前位置，并在首次滑动时避免视口上方的未测量段落导致剧烈跳动。通过预先测量文本高度并锁定初始滚动位置，双语长文阅读体验可以始终保持平滑稳定。"
+            LiveTranslationCache.shared.commitTranslationForTesting(
+                locatorID: locatorID,
+                text: zh,
+                targetLanguage: .zhHans,
+                articleID: articleID
+            )
+        }
+        return store.items.first(where: { $0.id == itemID }) ?? seed
+    }
+}
+
+struct ReaderContinuityAcceptanceHostView: View {
+    @Bindable var store: ReaderPodAppStore
+    @State private var isArticleOpen: Bool = false
+    @State private var hasPrepared: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: DesignTokens.Spacing.lg) {
+                Text(verbatim: "Continuity Harness")
+                    .font(.headline)
+                Button {
+                    isArticleOpen = true
+                } label: {
+                    Text(verbatim: "Open Continuity Article")
+                        .font(.body.weight(.semibold))
+                        .frame(minWidth: 220, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .accessibilityIdentifier("continuity.openArticle")
+            }
+            .navigationTitle("Queue")
+            .navigationDestination(isPresented: $isArticleOpen) {
+                if let item = store.items.first(where: { $0.id == ReaderContinuityAcceptanceSeed.itemID }) {
+                    ArticleReaderView(item: item, store: store)
+                }
+            }
+        }
+        .onAppear {
+            guard !hasPrepared else { return }
+            hasPrepared = true
+            _ = ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: store)
+        }
+    }
+}
+#endif

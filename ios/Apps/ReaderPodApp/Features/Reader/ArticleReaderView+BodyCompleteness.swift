@@ -474,9 +474,14 @@ extension ArticleReaderView {
 
     func jumpAndFlash(locatorID: String, proxy: ScrollViewProxy) {
         let blocks = displayBlocks
-        if let targetIdx = blocks.firstIndex(where: { $0.locatorID == locatorID }), targetIdx >= 4 {
-            scrollMetrics.scrollOffsetY = 64
+        if let targetIdx = blocks.firstIndex(where: { $0.locatorID == locatorID }) {
+            if targetIdx >= 4 {
+                scrollMetrics.scrollOffsetY = 64
+            }
             premeasurePrefixForAnchor(blocks: blocks, anchorIndex: targetIdx)
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) { materializedWindowCenter = targetIdx }
         }
         scrollMetrics.activeLocatorID = locatorID
         scrollMetrics.firstVisibleLocatorID = locatorID
