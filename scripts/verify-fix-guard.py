@@ -2,10 +2,12 @@
 """Check for regression evidence on a product fix, leaving its adequacy to review."""
 
 import argparse
+import ast
 import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,9 +54,84 @@ def names_check(path, label, source):
     return re.search(rf"(?<!\w){name}(?!\w)", text)
 
 
-def check(root, base, head, title, body):
+def source_reads(path, text):
+    """Recognize common explicit source reads. Fixtures and ordinary imports are fine."""
+    if not path.endswith(".py"):
+        # Limit this hint to literal paths in direct Node reads, including path.join and new URL.
+        code = "\n".join(line for line in text.splitlines() if substantive(line))
+        return Counter(
+            re.findall(
+                r"""\breadFile(?:Sync)?\s*\(\s*(?:(?:new URL|(?:path\.)?(?:resolve|join))\s*\(\s*)?"""
+                r"""[^);\n]*?["'`]([^"'`\n]+\.(?:py|ts|m?js|swift))["'`]""",
+                code,
+            )
+        )
+
+    try:
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError):
+        # A newer Python grammar must not turn a review hint into a build failure.
+        return Counter()
+    # Handle a module-level source path used later in a test, as in #814.
+    paths = {
+        node.targets[0].id: node.value
+        for node in tree.body
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name)
+    }
+    reads = Counter()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Attribute) and node.func.attr in {"read_text", "read_bytes"}:
+            target = node.func.value
+        elif isinstance(node.func, ast.Name) and node.func.id == "open" and node.args:
+            mode = (
+                node.args[1]
+                if len(node.args) > 1
+                else next((kw.value for kw in node.keywords if kw.arg == "mode"), None)
+            )
+            if mode is not None and (
+                not isinstance(mode, ast.Constant) or mode.value not in ("r", "rt", "rb")
+            ):
+                continue
+            target = node.args[0]
+        else:
+            continue
+        if isinstance(target, ast.Name):
+            target = paths.get(target.id, target)
+        for item in ast.walk(target):
+            if (
+                isinstance(item, ast.Constant)
+                and isinstance(item.value, str)
+                and item.value.endswith((".py", ".ts", ".js", ".mjs", ".swift"))
+            ):
+                reads[item.value] += 1
+    return reads
+
+
+def new_source_readers(git, changed, base, head):
+    tests = {p for p in changed if p.startswith(("backend/", "infra/")) and test_file(p)}
+    if not tests:
+        return
+
+    def reads_at(revision):
+        result = {}
+        for entry in git("ls-tree", "-rz", revision, "--", *sorted(tests)).split("\0"):
+            path = entry.partition("\t")[2]
+            if entry.startswith("100") and path in tests:
+                result[path] = source_reads(path, git("show", f"{revision}:{path}"))
+        return result
+
+    previous = reads_at(base)
+    for path, current in reads_at(head).items():
+        if current - previous.get(path, Counter()):
+            yield path
+
+
+def check(root, base, head, title, body, *, on_source_read=None):
     """Compare committed trees. On a PR, base is the first parent of GitHub's trial merge."""
-    if not FIX.match(title):
+    is_fix = FIX.match(title)
+    if on_source_read is None and not is_fix:
         return None
 
     def git(*args):
@@ -64,6 +141,11 @@ def check(root, base, head, title, body):
 
     diff = ("diff", "--no-ext-diff", "--no-textconv", "--no-renames")
     changed = git(*diff, "--name-only", "-z", base, head).split("\0")
+    if on_source_read is not None:
+        for path in new_source_readers(git, changed, base, head):
+            on_source_read(path)
+    if not is_fix:
+        return None
     if not any(PRODUCT.match(p) and "/migrations/" not in p and not test_file(p) for p in changed):
         return None
 
@@ -115,7 +197,14 @@ def main():
     if not args.title.strip():
         parser.error("Set PR_TITLE or pass --title.")
     base = subprocess.check_output(["git", "merge-base", args.base, args.head], cwd=ROOT, text=True).strip()
-    error = check(ROOT, base, args.head, args.title, os.environ.get("PR_BODY", ""))
+    readers = []
+    error = check(ROOT, base, args.head, args.title, os.environ.get("PR_BODY", ""), on_source_read=readers.append)
+    if readers:
+        names = ", ".join(map(repr, readers)).replace("%", "%25")
+        print(
+            "::warning::Service tests added reads of source code. Check whether this protects an architecture "
+            "rule. For product behavior, exercise the result with varied inputs too. " + names
+        )
     if error:
         sys.exit(error)
 
