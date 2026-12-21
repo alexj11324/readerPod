@@ -189,4 +189,73 @@ final class HackerNewsDiscussionStoreTests: XCTestCase {
         await store.setCommentLanguageMode(.bilingual, targetLang: "zh-Hans", isOffline: false)
         XCTAssertEqual(transport.recordedRequests.count, 3)
     }
+
+    func testInitWithCanonicalURLSynchronouslyHydratesFrameZeroFromMemoryCache() async throws {
+        HackerNewsDiscussionStore.clearMemoryCacheForTesting()
+        let articleURL = "https://example.com/frame-zero-hn-hydration-\(UUID().uuidString)"
+
+        // Cold Frame 0 before lookup: hasDiscussion is false
+        let coldCheck = HackerNewsDiscussionStore(canonicalURL: articleURL)
+        XCTAssertFalse(coldCheck.hasDiscussion)
+        XCTAssertNil(coldCheck.story)
+
+        let transport = StubHNTransport { request in
+            let url = try XCTUnwrap(request.url)
+            let response = try XCTUnwrap(
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+            )
+            let json = """
+            {
+              "found": true,
+              "cached": true,
+              "story": {
+                "id": 9200042,
+                "title": "Frame Zero Synchronous Hydration Story",
+                "url": "\(articleURL)",
+                "hn_url": "https://news.ycombinator.com/item?id=9200042",
+                "author": "hn_author",
+                "points": 312,
+                "num_comments": 87,
+                "created_at": "2026-12-20T18:00:00.000Z"
+              },
+              "comments": [
+                {
+                  "id": 9200099,
+                  "parent_id": 9200042,
+                  "author": "commenter",
+                  "text": "Instant Frame-0 HN availability.",
+                  "created_at": "2026-12-20T18:05:00.000Z",
+                  "depth": 0,
+                  "children_count": 0
+                }
+              ]
+            }
+            """
+            return (Data(json.utf8), response)
+        }
+
+        let firstStore = makeStore(transport: transport)
+        await firstStore.lookupIfEligible(url: articleURL, isOffline: false, isPrivateLocalDocument: false)
+        XCTAssertTrue(firstStore.hasDiscussion)
+        XCTAssertEqual(transport.recordedRequests.count, 1)
+
+        // Second store created with init(canonicalURL:) knows hasDiscussion == true synchronously on Frame 0!
+        let baseURL = URL(string: "https://readerpod.invalid/v1") ?? URL(fileURLWithPath: "/dev/null")
+        let hydratedStore = HackerNewsDiscussionStore(canonicalURL: "  \(articleURL.uppercased())  ") {
+            ReaderPodAPIClient(
+                baseURL: baseURL,
+                tokenProvider: StaticAuthTokenProvider(token: "test-token"),
+                transport: transport,
+                requireAuthToken: true
+            )
+        }
+        XCTAssertTrue(hydratedStore.hasDiscussion)
+        XCTAssertEqual(hydratedStore.story?.id, 9200042)
+        XCTAssertEqual(hydratedStore.displayedCommentCount, 87)
+        XCTAssertEqual(hydratedStore.comments.count, 1)
+
+        // Subsequent .task lookupIfEligible is an immediate no-op with zero extra network calls
+        await hydratedStore.lookupIfEligible(url: articleURL, isOffline: false, isPrivateLocalDocument: false)
+        XCTAssertEqual(transport.recordedRequests.count, 1)
+    }
 }

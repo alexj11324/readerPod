@@ -119,7 +119,11 @@ struct ReaderContentBlockView: View {
     private var translatedText: String {
         // Keep the visible translation attached to the spoken snapshot until this passage ends.
         if isAudioPlayingBlock, let spoken = audioTickState?.spokenText(on: .translation) { return spoken }
-        if let live = LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) {
+        if block.blockType != "code"
+            && block.blockType != "table"
+            && block.blockType != "formula"
+            && block.blockType != "divider",
+           let live = LiveTranslationCache.shared.slot(locatorID: block.locatorID, targetLanguage: targetLanguage).text {
             return live
         }
         return ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage)
@@ -572,49 +576,12 @@ struct ReaderContentBlockView: View {
         let matchRanges = track == .translation ? translationSearchMatchRanges : originalSearchMatchRanges
         let activeMatchRange = track == .translation ? activeTranslationSearchMatchRange : activeOriginalSearchMatchRange
 
-        if isAudioPlayingBlock, let tick = audioTickState {
-            SpokenTextKit2ParagraphView(audioTickState: tick, track: track, text: text) { isNarrationTrack, spokenRange, activeWordRange in
-                TextKit2ParagraphView(
-                    text: text,
-                    font: font,
-                    cjkFont: effectiveCJKFont,
-                    lineSpacing: userLineSpacing,
-                    primaryColor: primaryUIColor,
-                    dimmedColor: dimmedUIColor,
-                    locatorID: block.locatorID,
-                    track: track,
-                    viewLanguage: viewLanguage,
-                    articleDetectedLanguage: articleDetectedLanguage,
-                    contentVersion: contentVersion,
-                    locatorAliases: locatorAliases,
-                    isDarkSurface: isDarkSurface,
-                    searchMatchRanges: matchRanges,
-                    activeSearchMatchRange: activeMatchRange,
-                    isNarrationTrack: isNarrationTrack,
-                    spokenRange: spokenRange,
-                    activeWordRange: activeWordRange,
-                    followsSpokenLine: followsSpokenLine,
-                    paragraphRole: blockParagraphRole,
-                    onHighlightSelection: { anchor, color, style in
-                        onQuickHighlight(anchor, color, style)
-                    },
-                    onNoteSelection: { anchor, selected in
-                        onEditNote(anchor, selected.isEmpty ? primaryAnnotation?.quotedText : selected)
-                    },
-                    onAskFolioSelection: { selected in
-                        onAskFolio(selected.isEmpty ? primaryAnnotation?.quotedText : selected)
-                    },
-                    onCopyHighlight: onCopyText,
-                    onRemoveHighlight: onRemoveHighlight,
-                    onListenFromHere: onListenFromHere,
-                    paragraphAnnotations: trackAnnotations,
-                    richSpans: richSpans,
-                    onChangeHighlightColor: onChangeHighlightColor,
-                    onChangeHighlightStyle: onChangeHighlightStyle,
-                    onRemoveSpecificHighlight: onRemoveSpecificHighlight
-                )
-            }
-        } else {
+        StableParagraphTextKitHost(
+            audioTickState: isAudioPlayingBlock ? audioTickState : nil,
+            track: track,
+            text: text,
+            followsSpokenLine: followsSpokenLine
+        ) { isNarrationTrack, spokenRange, activeWordRange, resolvedFollowsSpokenLine in
             TextKit2ParagraphView(
                 text: text,
                 font: font,
@@ -631,10 +598,10 @@ struct ReaderContentBlockView: View {
                 isDarkSurface: isDarkSurface,
                 searchMatchRanges: matchRanges,
                 activeSearchMatchRange: activeMatchRange,
-                isNarrationTrack: false,
-                spokenRange: nil,
-                activeWordRange: nil,
-                followsSpokenLine: false,
+                isNarrationTrack: isNarrationTrack,
+                spokenRange: spokenRange,
+                activeWordRange: activeWordRange,
+                followsSpokenLine: resolvedFollowsSpokenLine,
                 paragraphRole: blockParagraphRole,
                 onHighlightSelection: { anchor, color, style in
                     onQuickHighlight(anchor, color, style)
@@ -658,6 +625,43 @@ struct ReaderContentBlockView: View {
     }
     #endif
 }
+
+#if canImport(UIKit)
+/// Single-identity leaf wrapper around `TextKit2ParagraphView` that preserves the underlying
+/// `UITextView` instance across `isAudioPlayingBlock` (`false <-> true`) transitions while
+/// subscribing to `AudioPlaybackTickState` ONLY when `audioTickState` is non-nil.
+private struct StableParagraphTextKitHost: View {
+    let audioTickState: AudioPlaybackTickState?
+    let track: HighlightTrack
+    let text: String
+    let followsSpokenLine: Bool
+    let content: (
+        _ isNarrationTrack: Bool,
+        _ spokenRange: NSRange?,
+        _ activeWordRange: NSRange?,
+        _ followsSpokenLine: Bool
+    ) -> TextKit2ParagraphView
+
+    var body: some View {
+        let isNarrationTrack = audioTickState?.matches(text: text, track: track) ?? false
+        let spokenRange: NSRange? = isNarrationTrack ? audioTickState?.activeSpokenRange : nil
+        let activeWordRange: NSRange? = {
+            guard isNarrationTrack else { return nil }
+            if let word = audioTickState?.activeWordRange, word.length > 0 {
+                return word
+            }
+            guard let spokenRange, spokenRange.length > 0 else { return nil }
+            return SpokenTextProgress(text: text).wordRange(forSpokenRange: spokenRange)
+        }()
+        content(
+            isNarrationTrack,
+            spokenRange,
+            activeWordRange,
+            audioTickState != nil ? followsSpokenLine : false
+        )
+    }
+}
+#endif
 
 private struct ReaderTableBlockView: View {
     let tableData: MarkdownTableData?
@@ -871,8 +875,13 @@ final class ReaderScrollMetrics {
     var firstVisibleLocatorID: String?
     var pendingProgressBlock: ContentBlock?
     var lastPersistedProgressRatio: Double = -1
+    var anchorCoordinator = ReaderScrollAnchorCoordinator()
+    var anchorSettleTask: Task<Void, Never>?
 
     func resetForNewArticle() {
+        anchorSettleTask?.cancel()
+        anchorSettleTask = nil
+        anchorCoordinator.resetForNewArticle()
         blockFrames.removeAll()
         visibleLocatorIDs.removeAll()
         hasReportedVisibility = false
@@ -885,6 +894,16 @@ final class ReaderScrollMetrics {
         firstVisibleLocatorID = nil
         pendingProgressBlock = nil
         lastPersistedProgressRatio = -1
+    }
+
+    func currentReadingAnchorLocatorID(now: TimeInterval) -> String? {
+        ReaderScrollAnchorCoordinator.resolveReadingAnchor(
+            centeredLocatorID: centeredLocatorID,
+            activeLocatorID: activeLocatorID,
+            firstVisibleLocatorID: firstVisibleLocatorID,
+            lockedAnchorLocatorID: anchorCoordinator.lockedAnchorLocatorID,
+            isLockActive: anchorCoordinator.isLocked(now: now)
+        )
     }
 
     func computeCenteredLocatorID() -> String? {
@@ -939,49 +958,6 @@ final class ReaderScrollMetrics {
             viewportHeight: Double(viewportHeight),
             anchorIndex: anchorIdx
         )
-    }
-}
-
-struct ReaderTranslationUnavailableBanner: View {
-    let articleID: String
-    let displayBlocks: [ContentBlock]
-    let targetLanguage: SupportedLanguage
-    let isOfflineMode: Bool
-    let theme: ReaderTheme
-    let onRetry: () -> Void
-
-    @Environment(\.colorScheme) private var systemColorScheme
-
-    var body: some View {
-        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
-        let hasCachedTranslations = displayBlocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-        }
-        let isUnavailable = !isTranslating && !hasCachedTranslations
-            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
-        if isUnavailable {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.orange)
-                Text("Translation unavailable")
-                    .font(.subheadline)
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                Spacer()
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBlue))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isOfflineMode)
-            }
-            .padding(.horizontal, 14)
-            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
     }
 }
 
@@ -1105,6 +1081,7 @@ struct InlineVideoBlockView: View {
     @State private var playerLooper: AVPlayerLooper?
     @State private var isMuted: Bool = true
     @State private var isShowingFullScreen: Bool = false
+    @State private var isVisible: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
@@ -1126,31 +1103,20 @@ struct InlineVideoBlockView: View {
                         height: height,
                         cornerRadius: 12,
                         contentMode: .fill,
-                        placeholder: {
-                            ZStack {
-                                surfaceColor
-                                ProgressView()
-                            }
-                        },
-                        failure: {
-                            surfaceColor
-                        }
+                        placeholder: { ZStack { surfaceColor; ProgressView() } },
+                        failure: { surfaceColor }
                     )
                 } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(surfaceColor)
-                        .frame(height: height)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(surfaceColor).frame(height: height)
                 }
             }
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onTapGesture {
-                queuePlayer?.pause()
-                isShowingFullScreen = true
-            }
+            .onTapGesture { queuePlayer?.pause(); pauseReaderAudioIfPlaying(); isShowingFullScreen = true }
 
             Button {
                 isMuted.toggle()
                 queuePlayer?.isMuted = isMuted
+                if !isMuted { pauseReaderAudioIfPlaying() }
             } label: {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.caption.weight(.semibold))
@@ -1166,19 +1132,33 @@ struct InlineVideoBlockView: View {
             .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
         }
         .fullScreenCover(isPresented: $isShowingFullScreen, onDismiss: {
-            queuePlayer?.play()
-        }) {
-            DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL)
-        }
-        .onAppear {
+            if isVisible { pauseReaderAudioIfPlaying(); queuePlayer?.play() }
+        }) { DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL) }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false; queuePlayer?.pause() }
+        .task(id: videoURL) {
+            try? await Task.sleep(for: .milliseconds(240))
+            guard !Task.isCancelled, isVisible else { return }
+            await Self.waitForScrollIdleRunLoop()
+            guard !Task.isCancelled, isVisible, !isShowingFullScreen else { return }
             startAutoPlayIfNeeded()
         }
-        .onDisappear {
-            queuePlayer?.pause()
+    }
+
+    private func pauseReaderAudioIfPlaying() {
+        if let audioPlayer = ReaderPodAppStore.current?.audioPlayer, audioPlayer.isPlaying { audioPlayer.pause() }
+    }
+
+    private static func waitForScrollIdleRunLoop() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let mainLoop = CFRunLoopGetMain()
+            CFRunLoopPerformBlock(mainLoop, CFRunLoopMode.defaultMode.rawValue) { continuation.resume() }
+            CFRunLoopWakeUp(mainLoop)
         }
     }
 
     private func startAutoPlayIfNeeded() {
+        pauseReaderAudioIfPlaying()
         if let existing = queuePlayer {
             existing.isMuted = isMuted
             existing.play()

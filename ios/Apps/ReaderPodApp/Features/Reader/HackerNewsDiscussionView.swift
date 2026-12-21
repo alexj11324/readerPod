@@ -112,7 +112,7 @@ struct HackerNewsDiscussionView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.readableLink(for: effectiveColorScheme))
                         .padding(.horizontal, DesignTokens.Spacing.sm)
-                        .frame(minHeight: 32)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -288,7 +288,7 @@ private struct HackerNewsDigestSectionView: View {
                     Text("Retry")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(DesignTokens.Colors.readableLink(for: effectiveColorScheme))
-                        .frame(minHeight: 44)
+                        .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -482,7 +482,8 @@ private struct HackerNewsDigestSectionView: View {
                 DesignTokens.Colors.elevatedSurface,
                 in: Capsule()
             )
-            .contentShape(Capsule())
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "Jump to comment by \(author ?? chipText)"))
@@ -682,7 +683,7 @@ private struct HackerNewsCommentsSectionView: View {
                     : theme.secondaryTextColor(for: systemColorScheme)
             )
             .padding(.horizontal, DesignTokens.Spacing.md)
-            .frame(minHeight: 30)
+            .frame(minWidth: 44, minHeight: 44)
             .background(
                 isSelected ? Color.primary : Color.clear,
                 in: Capsule()
@@ -809,7 +810,7 @@ private struct HackerNewsCommentRowView: View {
                     }
                     .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
                     .padding(.horizontal, DesignTokens.Spacing.sm)
-                    .frame(minWidth: 36, minHeight: 32)
+                    .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)

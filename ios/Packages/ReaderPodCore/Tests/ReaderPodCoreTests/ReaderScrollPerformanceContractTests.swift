@@ -209,6 +209,65 @@ struct ReaderScrollPerformanceContractTests {
         #expect(metricsBody.contains("var centeredLocatorID: String?"))
         #expect(metricsBody.contains("var activeLocatorID: String?"))
         #expect(metricsBody.contains("var pendingProgressBlock: ContentBlock?"))
+        #expect(metricsBody.contains("var anchorCoordinator = ReaderScrollAnchorCoordinator()"))
+    }
+
+    @Test func articleReaderPersistsPerArticleTranslationAndPinsAnchorAcrossReflows() throws {
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
+        let updateVisibleBody = try extractBlock(containing: "private func updateVisibleBlocks(", in: readerSource)
+        let recomputeBody = try extractBlock(containing: "private func recomputeViewportAnchors(", in: readerSource)
+
+        // Frame-0 per-article hydration + GRDB persistence on language mode changes & exit
+        #expect(readerSource.contains("resolveFrameZeroLanguageState("))
+        #expect(continuitySource.contains("store.saveArticleLanguageMode("))
+        #expect(readerSource.contains("store.saveArticleReadingProgress("))
+
+        // Top-visible locator tracking must NEVER be skipped in Original mode
+        let guardOriginalRange = recomputeBody.range(of: "guard languageMode != .original else { return }")
+        let firstVisibleRange = recomputeBody.range(of: "scrollMetrics.firstVisibleLocatorID = nextFirstVisible")
+        #expect(firstVisibleRange != nil)
+        if let guardOriginalRange, let firstVisibleRange {
+            #expect(firstVisibleRange.lowerBound < guardOriginalRange.lowerBound, "firstVisibleLocatorID must update in Original mode before translation-only guard")
+        }
+
+        // Reflow drift suppression, touch cancellation, non-animated mode flip, and anti-feedback-loop invariants
+        #expect(updateVisibleBody.contains("scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift("))
+        #expect(readerSource.contains("scrollMetrics.anchorCoordinator.handleUserInteractionStarted()"))
+        #expect(!readerSource.contains("handleContentHeightChangeForAnchor"), "Must never re-trigger proxy.scrollTo from LazyVStack contentHeight changes (feedback loop)")
+        #expect(!readerSource.contains("handleTranslationBlocksUpdated"), "Must never re-trigger proxy.scrollTo from streaming translation chunks (fights scrolling)")
+        #expect(!continuitySource.contains("anchor: .top"), "Reading continuity settle must use fixed-point anchor: .center to avoid top-bar overlap upward crawl")
+        #expect(continuitySource.contains("anchor: .center"))
+        #expect(continuitySource.contains("tx.disablesAnimations = true"))
+        #expect(!continuitySource.contains("withAnimation(.snappy(duration: 0.2)) { languageMode"), "Mode toggle must not run a competing height animation against scroll anchoring")
+    }
+
+    @Test func articleReaderEnforcesZeroJumpReopenAndChromeIsolationContracts() throws {
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
+        let settleBody = try extractBlock(containing: "func scheduleAnchorSettle(", in: continuitySource)
+        let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: readerSource)
+
+        // Zero-jump Frame-0 restoration & exact-height virtualized VStack (prevents LazyVStack 260pt first-swipe lurch)
+        #expect(readerSource.contains("ReaderBlockHeightEngine.shared.reservedHeights("))
+        #expect(readerSource.contains(".scrollPosition(scrollPositionBinding, anchor: .center)"))
+        #expect(readerSource.contains(".frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)"))
+        #expect(readerSource.contains("materializedWindowCenter"))
+        #expect(!readerSource.contains("LazyVStack(alignment: .leading, spacing: stackBaseSpacing)"), "ArticleReaderView body must use exact-height virtualized VStack so above-viewport blocks never lurch on first swipe")
+        #expect(!settleBody.contains("Task.sleep"), "scheduleAnchorSettle must not run a delayed Task.sleep second hop that races user swipes")
+
+        // Protect scrollOffsetY during anchor lock & top-of-article exit guard
+        #expect(readerSource.contains("isAnchorLocked && !snapshot.isScrolledPastTop && scrollMetrics.scrollOffsetY >= 48"))
+        #expect(flushBody.contains("scrollMetrics.scrollOffsetY < 48 && !scrollMetrics.isNearArticleEnd"))
+        #expect(readerSource.contains("@Environment(\\.scenePhase)"))
+
+        // No async +48pt safeAreaInset HN pushdown; keep ScrollView mounted across HN toggle
+        #expect(!readerSource.contains(".safeAreaInset(edge: .top, spacing: 0) { hnDualCoreHeaderSwitcher }"))
+        #expect(readerSource.contains(".opacity(isArticleMode ? 1 : 0)"))
+
+        // No LiveTranslationCache.translations.count blast radius in ArticleReaderView find snapshot key
+        #expect(!readerSource.contains("LiveTranslationCache.shared.translations.count"))
+        #expect(readerSource.contains("guard findController.isNavigatorVisible else { return }"))
     }
 
     @Test func authorDetailViewEnforcesQuietZeroLayoutShiftBackgroundRefresh() throws {
