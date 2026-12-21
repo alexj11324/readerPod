@@ -8,6 +8,7 @@ import {
   extractTargetPersonIdentityLinksFromHtml, googleNewsTitleConflict, isArticleStrictlyForXAuthor,
 } from "../authors.ts";
 import { extractEmployerClaims, resolvePublisherCandidates } from "../author-crossplatform.ts";
+import { verifyCrossWebCandidatesWithJev } from "../author-firecrawl.ts";
 
 const profile = (domain, displayName, sameAs) => ({ displayName, domain, sameAs, bio: null });
 const identity = (sameAs, authorName = "Taylor Reed", domain = "journal.example") =>
@@ -98,6 +99,33 @@ test("only the requested person contributes profile links across graph and bylin
         const expected = authors.includes(person) ? "https://journal.example/by/owner" : null;
         assert.equal(links.authorUrl, expected);
         assert.deepEqual(links.sameAs.sort(), expected ? [expected, "https://x.com/owner"] : []);
+      }
+    }
+  }
+});
+
+test("exact JSON-LD article credits outrank conflicting print bylines in either graph order", async t => {
+  const url = "https://journal.example/articles/coastal-field-notes";
+  const candidate = { url, title: "Field notes from the coast" };
+  const authorName = "Taylor Reed";
+  const other = "Sam Lane";
+  let html;
+  t.mock.method(globalThis, "fetch", async () => new Response(html, { headers: { "content-type": "text/html" } }));
+  for (const field of ["url", "@id", "mainEntityOfPage"]) {
+    const article = (address, author) => ({
+      "@type": "NewsArticle", author, [field]: field === "mainEntityOfPage" ? { "@id": address } : address,
+    });
+    for (const exactAuthor of [authorName, other]) {
+      const exact = article(url, exactAuthor);
+      const print = article("https://journal.example/print/articles/coastal-field-notes", exactAuthor === authorName ? other : authorName);
+      for (const graph of [[exact, print], [print, exact], [print]]) {
+        html = '<script type="application/ld+json">' + JSON.stringify({ "@graph": graph }) + "</script>";
+        const result = await verifyCrossWebCandidatesWithJev({}, [candidate],
+          { authorName, primaryDomain: "writer.example" }, { fetchPageEvidence: true, unattributedFallback: "reject" });
+        const credited = (graph.includes(exact) ? exact.author : print.author) === authorName;
+        assert.deepEqual(result.accepted.map(row => row.url), credited ? [url] : [], JSON.stringify(graph));
+        assert.equal(result.rejectedCount, credited ? 0 : 1);
+        assert.deepEqual(result.unevaluated, []);
       }
     }
   }
