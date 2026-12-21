@@ -35,23 +35,6 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         XCTAssertEqual(result, .completed, "App failed to enter runningForeground state within \(timeout)s")
     }
 
-    @MainActor
-    private func waitForPrimarySurface(timeout: TimeInterval = 6) {
-        let navBar = app.navigationBars.firstMatch
-        let scrollView = app.scrollViews.firstMatch
-        let collectionView = app.collectionViews.firstMatch
-        let predicate = NSPredicate(format: "exists == true")
-        let expectations = [
-            XCTNSPredicateExpectation(predicate: predicate, object: navBar),
-            XCTNSPredicateExpectation(predicate: predicate, object: scrollView),
-            XCTNSPredicateExpectation(predicate: predicate, object: collectionView)
-        ]
-        let waiter = XCTWaiter()
-        for expectation in expectations where waiter.wait(for: [expectation], timeout: timeout / 3) == .completed {
-            return
-        }
-    }
-
     // MARK: - P0-4: Accessibility Audits Across Core Tabs
 
     /// Deterministic structural accessibility audit types that avoid iOS 26 Liquid Glass
@@ -84,7 +67,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "queue"]
         app.launch()
         waitForForeground()
-        waitForPrimarySurface()
+        XCTAssertTrue(app.segmentedControls["queue.segment.picker"].waitForExistence(timeout: 6))
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
@@ -95,7 +78,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "inbox"]
         app.launch()
         waitForForeground()
-        waitForPrimarySurface()
+        XCTAssertTrue(app.navigationBars["Feeds"].waitForExistence(timeout: 6))
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
@@ -106,7 +89,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "discover"]
         app.launch()
         waitForForeground()
-        waitForPrimarySurface()
+        XCTAssertTrue(app.navigationBars["Discover"].waitForExistence(timeout: 6))
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
@@ -117,10 +100,72 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "search"]
         app.launch()
         waitForForeground()
-        waitForPrimarySurface()
+        XCTAssertTrue(app.searchFields.firstMatch.waitForExistence(timeout: 6))
 
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
         XCTAssertEqual(app.state, .runningForeground)
+    }
+
+    @MainActor
+    func testDiscoverCardsKeepOneLabeledTargetAcrossCoverShapesAndScrolling() throws {
+        let ratios: [Double?] = [2.4, 0.9, 1.1, 1.8, nil]
+        let cards = ratios.enumerated().map { index, ratio -> [String: Any] in
+            var card: [String: Any] = [
+                "catalog_item_id": "report-\(index)", "article_id": "article-\(index)",
+                "title": "Field report \(index)", "source_name": "Journal \(index)",
+                "canonical_url": "https://journal-\(index).invalid/story",
+                "source_domain": "journal-\(index).invalid", "reading_time_minutes": index
+            ]
+            if let ratio {
+                card["cover_image_url"] = "https://artwork.invalid/cover-\(index).jpg"
+                card["cover_image_aspect_ratio"] = ratio
+            }
+            return card
+        }
+        let feed = try JSONSerialization.data(withJSONObject: ["sections": [["section_key": "top_picks", "cards": cards]]])
+        app.launchArguments = ["--acceptance-screen", "discover"]
+        app.launchEnvironment["READERPOD_UI_DISCOVER_FEED"] = String(decoding: feed, as: UTF8.self)
+        app.launch()
+        XCTAssertTrue(app.buttons["discover.card.report-0"].waitForExistence(timeout: 8))
+
+        for index in cards.indices {
+            let matches = app.buttons.matching(identifier: "discover.card.report-\(index)")
+            let card = matches.firstMatch
+            for _ in 0..<4 {
+                if card.exists && card.isHittable { break }
+                app.swipeUp(velocity: .slow)
+            }
+            XCTAssertEqual(matches.count, 1)
+            XCTAssertTrue(card.isHittable)
+            XCTAssertTrue(card.label.contains("Field report \(index)"))
+            XCTAssertTrue(card.label.contains("Journal \(index)"))
+            XCTAssertGreaterThanOrEqual(card.frame.minX, app.frame.minX)
+            XCTAssertLessThanOrEqual(card.frame.maxX, app.frame.maxX)
+        }
+        let first = app.buttons["discover.card.report-0"]
+        for _ in 0..<5 {
+            if first.exists && first.isHittable { break }
+            app.swipeDown(velocity: .slow)
+        }
+        XCTAssertTrue(first.isHittable)
+        XCTAssertTrue(first.label.contains("Field report 0"))
+        try app.performAccessibilityAudit(for: [.sufficientElementDescription, .trait])
+        attachScreenshot(named: "discover_mixed_covers")
+    }
+
+    @MainActor
+    func testDirectoryRowsSeparateFollowFromTheSpokenLinkAtAccessibilitySize() throws {
+        let stub = try FeedDirectoryTestHTTPStub()
+        defer { stub.stop() }
+        stub.configure(app: app)
+        app.launchArguments = [
+            "--acceptance-screen", "add_sources", "-readerpod.feeds.discoveryShowAllLanguages.v1", "YES",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"
+        ]
+        app.launch()
+        app.checkDirectoryRows(stacked: true)
+        try app.performAccessibilityAudit(for: .sufficientElementDescription)
+        attachScreenshot(named: "directory_accessibility")
     }
 
     // MARK: - P2-4: Bounded Deterministic Stress Fuzz Explorer
@@ -130,7 +175,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         app.launchArguments = ["--acceptance-screen", "queue"]
         app.launch()
         waitForForeground()
-        waitForPrimarySurface()
+        XCTAssertTrue(app.segmentedControls["queue.segment.picker"].waitForExistence(timeout: 6))
 
         let tabLabels = ["Queue", "Feeds", "Discover", "Search"]
         var rngState: UInt64 = 0x5EED_CAFE_1234_5678
@@ -229,6 +274,39 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
         ).firstMatch
         if dismissButton.waitForExistence(timeout: 2), dismissButton.isHittable {
             dismissButton.tap()
+        }
+    }
+}
+
+extension XCUIApplication {
+    @MainActor
+    func checkDirectoryRows(stacked: Bool) {
+        for (id, title, host) in [
+            ("stub-systems-weekly", "Systems Weekly", "systems-weekly.example.org"),
+            ("stub-zh-engineering", "系统架构周刊", "zh-systems.example.cn")
+        ] {
+            let row = descendants(matching: .any)["addSources.directoryRow.\(id)"].firstMatch
+            let follow = buttons["feedDirectory.followButton.\(id)"]
+            XCTAssertTrue(row.waitForExistence(timeout: 6))
+            XCTAssertTrue(follow.waitForExistence(timeout: 6))
+            for _ in 0..<3 {
+                if follow.isHittable { break }
+                swipeUp(velocity: .slow)
+            }
+            XCTAssertTrue(follow.isHittable)
+            XCTAssertEqual(follow.label, "Follow \(title)")
+            XCTAssertGreaterThanOrEqual(follow.frame.height, 44)
+            let links = row.children(matching: .button).matching(
+                NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", title, host)
+            )
+            XCTAssertEqual(links.count, 1, "The name and domain must be one spoken link for \(id): \(row.debugDescription)")
+            let link = links.firstMatch
+            XCTAssertTrue(link.isHittable)
+            if stacked {
+                XCTAssertLessThanOrEqual(link.frame.maxY, follow.frame.minY)
+            } else {
+                XCTAssertLessThanOrEqual(link.frame.maxX, follow.frame.minX)
+            }
         }
     }
 }
