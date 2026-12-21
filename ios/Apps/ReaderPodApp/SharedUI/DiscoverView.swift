@@ -654,6 +654,11 @@ public struct DiscoverView: View {
         #if canImport(UIKit)
         UIAccessibility.post(notification: .announcement, argument: message)
         #endif
+        #if DEBUG
+        // A simulator can finish the menu tap after a transient toast has disappeared.
+        // In the explicit UI scenario, let the reader dismiss the same toast by tapping it.
+        if ProcessInfo.processInfo.arguments.contains("--hold-discover-feedback") { return }
+        #endif
         let dwellSeconds: Double = isError ? 5.5 : 2.5
         let toastID = toast.id
         toastDismissTask = Task { @MainActor in

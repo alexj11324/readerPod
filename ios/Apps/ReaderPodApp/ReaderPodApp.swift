@@ -72,11 +72,21 @@ struct ReaderPodApp: App {
         EditorialBrandMetadataCache.preloadFromDiskAsync()
         #if DEBUG
         let launchArguments = ProcessInfo.processInfo.arguments
-        let isQueueShareSetupAcceptance = launchArguments.firstIndex(of: "--acceptance-screen")
-            .flatMap { launchArguments.dropFirst($0 + 1).first } == "queue_share_setup"
-        let initialStore = isQueueShareSetupAcceptance
-            ? ReaderPodAppStore.previewStore()
-            : ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        let acceptanceScreen = launchArguments.firstIndex(of: "--acceptance-screen")
+            .flatMap { launchArguments.dropFirst($0 + 1).first }
+        let initialStore: ReaderPodAppStore
+        if acceptanceScreen == "queue_share_setup" {
+            initialStore = ReaderPodAppStore.previewStore()
+        } else if acceptanceScreen == "inbox", launchArguments.contains("--empty-inbox") {
+            initialStore = ReaderPodAppStore(
+                database: try? ReaderPodDatabase.inMemory(), apiBaseURL: nil, overrideOnboardingCompleted: true
+            )
+        } else if acceptanceScreen == "discover",
+                  let feed = ProcessInfo.processInfo.environment["READERPOD_UI_DISCOVER_FEED"] {
+            initialStore = DiscoverAcceptanceTransport(feed: Data(feed.utf8)).makeIsolatedDiscoverStore()
+        } else {
+            initialStore = ReaderPodAppStore(apiBaseURL: LiveServicesManager.apiBaseURL, authTokenProvider: ClerkAuthTokenProvider())
+        }
         if launchArguments.contains("--marketing-mode") {
             initialStore.isDebugProOverrideEnabled = true
             initialStore.markOnboardedForPreview()
@@ -121,9 +131,7 @@ struct ReaderPodApp: App {
         if launchArguments.contains("reader_bilingual") {
             initialStore.languagePreferences.preferredReadLanguage = .zhHans
         }
-        if let screenIdx = launchArguments.firstIndex(of: "--acceptance-screen"),
-           screenIdx + 1 < launchArguments.count {
-            let screen = launchArguments[screenIdx + 1]
+        if let screen = acceptanceScreen {
             if screen == "queue" || (screen == "queue_share_setup" && !launchArguments.contains("--empty-queue")) {
                 initialStore.ensureDeterministicAcceptanceQueueItemIfNeeded()
             } else if screen == "inbox" || screen == "discover" {
@@ -1780,6 +1788,45 @@ private struct AdaptiveRootView: View {
 }
 
 #if DEBUG
+/// Only the Discover UI test supplies a feed. Keep its card and feedback off the live service
+/// and out of the library and feed cache used by other launches.
+private struct DiscoverAcceptanceTransport: HTTPTransport {
+    let feed: Data
+
+    @MainActor
+    func makeIsolatedDiscoverStore() -> ReaderPodAppStore {
+        guard let database = try? ReaderPodDatabase.inMemory(),
+              let baseURL = URL(string: "https://discover.invalid/v1") else {
+            // Never attach the test feed to a persistent library. The required card will be absent.
+            return ReaderPodAppStore.previewStore()
+        }
+        let service = LiveDiscoverService(
+            httpClient: ResilientHTTPClient(transport: self),
+            cacheFileURL: nil,
+            apiBaseURLProvider: { baseURL },
+            userIDProvider: { nil },
+            authTokenProvider: { nil }
+        )
+        return ReaderPodAppStore(
+            database: database, apiBaseURL: nil, overrideOnboardingCompleted: true, discoverService: service
+        )
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        guard let url = request.url else { throw URLError(.badURL) }
+        let body: Data
+        switch (request.httpMethod, url.path) {
+        case ("GET", "/v1/discover/feed"): body = feed
+        case ("POST", "/v1/discover/signals"): body = Data(#"{"accepted":true}"#.utf8)
+        default: throw URLError(.unsupportedURL)
+        }
+        guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) else {
+            throw URLError(.badServerResponse)
+        }
+        return (body, response)
+    }
+}
+
 @MainActor
 final class DebugNavigationBridge {
     static let shared = DebugNavigationBridge()

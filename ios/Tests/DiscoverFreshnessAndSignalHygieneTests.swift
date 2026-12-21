@@ -246,11 +246,11 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(transport.feedRequests().count == 2)
     }
 
-    // MARK: - 2. .open / .save / .dismiss mark cache stale while preserving offline fallback
+    // MARK: - 2. .open / .save / .thumbsUp / .dismiss mark cache stale while preserving offline fallback
 
     @Test(
-        "Recording open, save, or dismiss marks cache stale while preserving the offline fallback snapshot",
-        arguments: [DiscoverSignalKind.open, .save, .dismiss, .thumbsDown]
+        "Recording open, save, recommendation, or dismissal marks cache stale while preserving the offline fallback snapshot",
+        arguments: [DiscoverSignalKind.open, .save, .thumbsUp, .dismiss, .thumbsDown]
     )
     func recordingSignalMarksCacheStaleWhilePreservingOfflineSnapshot(signal: DiscoverSignalKind) async throws {
         let (tempDir, cacheURL) = makeTempCacheURL()
@@ -309,8 +309,8 @@ struct DiscoverFreshnessAndSignalHygieneTests {
     // MARK: - 3. Next fetch after signal hits network; offline/failure falls back cleanly to last cache
 
     @Test(
-        "Next online fetch after open, save, or dismiss hits network; offline failure falls back to cached snapshot",
-        arguments: [DiscoverSignalKind.open, .save, .dismiss]
+        "Next online fetch after open, save, recommendation, or dismissal hits network; offline failure falls back to cached snapshot",
+        arguments: [DiscoverSignalKind.open, .save, .thumbsUp, .dismiss]
     )
     func nextFetchAfterSignalHitsNetworkAndOfflineFallsBack(signal: DiscoverSignalKind) async throws {
         let (tempDir, cacheURL) = makeTempCacheURL()
