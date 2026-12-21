@@ -4,6 +4,8 @@ A reader should see the last line of each paragraph, keep every character when c
 
 For layout changes, vary one control at a time and include large text, narrow widths, Latin and CJK fonts, mixed text and a short last line. Check visible bounds with the actual text layout. When a spacing range is specified, include its endpoints and allow the supported maximum to plateau. Keep the reasoning for numerical limits next to the test or in the specification.
 
+The old mixed-script case set spacing to one third of the font size. Substituting that same value for the reader's choice made the control inert and still passed the case. [The app tests](../../ios/Tests/ReaderPodSnapshotTests.swift) now hold spacing steady while changing font size, then exercise all 15 spacing choices at each of the 15 supported sizes. They also measure wrapped paragraphs and translated headings at compact, default and wide spacing. If either control changes its range, include the new endpoints in this check.
+
 ## Before opening a PR
 
 Fetch the current base, then run the same comparison as the iOS change-detection job.
