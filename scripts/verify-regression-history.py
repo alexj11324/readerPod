@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT = "56aad3dbbc5d3fd67be3645709c41b54c2a7e3a4"
 # The follow-up table stops at the last change reviewed. Later work can
 # extend the inventory without rewriting the original counts.
-REVIEW_END = "948d3eb70018b5f5f00050212de5b3f32b72f8c2"
+REVIEW_END = "4dbe83087ea68ed5ec4f861fea3117b8f088dbe3"
 INDEX = "historical-properties.md"
 TABLES = (INDEX, "author-history.md", "discovery-history.md", "app-history.md")
 FIX = re.compile(r"^\s*(?:[-*]\s*)?(?:fix\b|修复|修正|修補)", re.IGNORECASE)
