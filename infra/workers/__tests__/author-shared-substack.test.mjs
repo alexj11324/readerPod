@@ -193,3 +193,38 @@ it("keeps Subscriber Writing while rejecting a Subscribe prompt in a signed RSS 
   const result = await enrichAuthorAndPersist({ domain: new URL(origin).hostname, authorName: writer }, registry());
   assert.deepEqual(result.articles.map(a => a.title).sort(), [...essays].sort());
 });
+
+for (const [handle, placement] of [["WriTer", "text"], ["field-notes", "embed"], ["report7", "facet"]]) {
+  for (const signed of [true, false]) {
+    it("resolves an apex share to the writer feed and checks item credits for " + [handle, placement, signed].join("/"), async t => {
+      const origin = "https://" + handle.toLowerCase() + ".substack.com";
+      const link = "https://substack.com/@" + handle + "/p/linked-essay/?utm_source=share";
+      const post = { record: { text: "My latest essay" } };
+      if (placement === "text") post.record.text += " " + link;
+      if (placement === "embed") post.embed = { external: { uri: link } };
+      if (placement === "facet") post.record.facets = [{ features: [{ uri: link }] }];
+      const requests = [];
+      t.mock.method(globalThis, "fetch", async input => {
+        const url = new URL(input);
+        requests.push(url);
+        if (url.pathname.endsWith("app.bsky.actor.getProfile")) {
+          return Response.json({ handle: "examplewriter.bsky.social", displayName: writer });
+        }
+        if (url.pathname.endsWith("app.bsky.feed.getAuthorFeed")) return Response.json({ feed: [{ post }] });
+        if (url.href === origin + "/feed") return feed(origin, [
+          ["guest-essay", guest], ["linked-essay", signed ? writer : writer + "son"],
+        ]);
+        return new Response(null, { status: 404 });
+      });
+      const env = registry();
+      const result = await enrichAuthorAndPersist({ domain: "examplewriter.example", authorName: writer }, env);
+      const { record } = await lookupAuthorRegistry(env, { authorId: result.author_id });
+      assertRssOnly(requests, origin);
+      assert.ok(!requests.some(url => url.hostname === "substack.com"));
+      assert.deepEqual(record.cross_platform_evidence.map(e => [e.publisher_domain, e.corroborated]),
+        [[new URL(origin).hostname, signed]]);
+      assert.deepEqual(record.source_feeds.map(f => f.feedUrl), signed ? [origin + "/feed"] : []);
+      assert.deepEqual(record.articles.map(a => a.url), signed ? [origin + "/p/linked-essay"] : []);
+    });
+  }
+}
