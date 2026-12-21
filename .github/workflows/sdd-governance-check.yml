@@ -24,6 +24,9 @@ jobs:
     name: Detect Governance & Scope Changes
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
       ios_changed: ${{ steps.filter.outputs.ios_changed }}
@@ -80,6 +83,25 @@ jobs:
           set -euo pipefail
           python3 scripts/__tests__/test_regression_history.py
           python3 scripts/verify-regression-history.py
+          python3 scripts/__tests__/test_fix_guard.py
+
+      - name: Check regression evidence for product fixes
+        if: github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/')
+        env:
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # A rerun can pick up an existing test reference added during review.
+          if (( GITHUB_RUN_ATTEMPT > 1 )); then
+            PR_BODY="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.body // ""')"
+          fi
+          unset GH_TOKEN
+          BASE="$(python3 scripts/reader-test-impact.py --pr-base-for "$PR_HEAD")"
+          python3 scripts/verify-fix-guard.py --base "$BASE"
 
   governance-check:
     name: Verify Spec Kit integrity, hygiene & SDD traceability
@@ -91,7 +113,7 @@ jobs:
       - name: Require scope detection and regression history
         if: needs.changes.result != 'success'
         run: |
-          echo "::error::Scope detection or the regression inventory failed. See Detect Governance & Scope Changes."
+          echo "::error::Scope detection or a regression check failed. See Detect Governance & Scope Changes."
           exit 1
 
       - name: Checkout repository

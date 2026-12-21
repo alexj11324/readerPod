@@ -43,6 +43,12 @@ Related Issue: `#`
 
 <!-- Mandatory for bugfix, incident, or reliability PRs. Every production incident must permanently eliminate its bug class. -->
 
+<!-- For a fix, give the failing example, the inputs you varied and the result that must hold.
+If a check already covers the failure and needs no edits, copy this line outside the comment
+with the real file and test name or title. See docs/testing/historical-properties.md.
+Existing guard — path/to/test#testName
+-->
+
 <!--
 If you replace Swift expectations, explain the old and new outcomes and name
 the active replacement test from scripts/reader-test-impact.py. Copy the relevant
