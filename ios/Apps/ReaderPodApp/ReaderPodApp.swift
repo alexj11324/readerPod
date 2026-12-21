@@ -66,6 +66,14 @@ struct ReaderPodApp: App {
         var id: String { rawValue }
     }
 
+    #if DEBUG
+    private static func localAcceptanceStore() -> ReaderPodAppStore {
+        // Passing nil to ReaderPodAppStore would open the on-disk library.
+        let database = try? ReaderPodDatabase.inMemory()
+        assert(database != nil, "UI tests need a fresh in-memory library")
+        return ReaderPodAppStore(database: database, apiBaseURL: nil, overrideOnboardingCompleted: true)
+    }
+    #endif
     init() {
         LiveServicesManager.configureIfNeeded()
         MetricKitDiagnosticsMonitor.shared.start()
@@ -76,11 +84,30 @@ struct ReaderPodApp: App {
             .flatMap { launchArguments.dropFirst($0 + 1).first }
         let initialStore: ReaderPodAppStore
         if acceptanceScreen == "queue_share_setup" {
-            initialStore = ReaderPodAppStore.previewStore()
+            if let enabled = ProcessInfo.processInfo.environment["READERPOD_UI_QUEUE_IMPORT"].flatMap(Bool.init) {
+                LiveServicesManager.setFeatureFlagOverride(.externalAppImportEnabled, value: enabled)
+                initialStore = Self.localAcceptanceStore()
+            } else {
+                initialStore = ReaderPodAppStore.previewStore()
+            }
+        } else if acceptanceScreen == "reader", launchArguments.contains("--local-translation-article") {
+            initialStore = Self.localAcceptanceStore()
+            ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: initialStore)
+        } else if acceptanceScreen == "reader_bilingual", launchArguments.contains("--local-bilingual-article") {
+            // Exercise the complete reader with a saved file. Refreshing a live preview can
+            // leave a translated heading above an error and remove the reading controls.
+            initialStore = Self.localAcceptanceStore()
+            if LiveServicesManager.productReadLease == nil,
+               var article = ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }) {
+                article.savedVia = .fileImport
+                article.bodyCompleteness = .full
+                initialStore.items = [article]
+                // A paused session lets the test read the transcript before requesting narration.
+                initialStore.audioPlayer.activeItem = article
+                initialStore.audioPlayer.audioMode = .original
+            }
         } else if acceptanceScreen == "inbox", launchArguments.contains("--empty-inbox") {
-            initialStore = ReaderPodAppStore(
-                database: try? ReaderPodDatabase.inMemory(), apiBaseURL: nil, overrideOnboardingCompleted: true
-            )
+            initialStore = Self.localAcceptanceStore()
         } else if acceptanceScreen == "discover",
                   let feed = ProcessInfo.processInfo.environment["READERPOD_UI_DISCOVER_FEED"] {
             initialStore = DiscoverAcceptanceTransport(feed: Data(feed.utf8)).makeIsolatedDiscoverStore()

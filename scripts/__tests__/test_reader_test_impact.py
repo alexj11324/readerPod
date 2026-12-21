@@ -444,6 +444,32 @@ func paragraph() {
             review(branch.replace("// XCTAssertTrue(available)", "XCTAssertTrue(available)")), []
         )
 
+    def test_an_unrelated_check_cannot_hide_a_conditional_action_from_review(self):
+        path = "ios/UITests/ImportUITests.swift"
+        source = """final class ImportUITests: XCTestCase {
+    func testImport() {
+        XCTAssertTrue(menu.waitForExistence(timeout: 4))
+        %s
+    }
+}
+"""
+        for body, warn in [
+            ("let found = entry.waitForExistence(timeout: 4)\n        if found { entry.tap() }", True),
+            ("let found: Bool = entry.waitForExistence(timeout: 4)\n        if found { entry.tap() }", True),
+            ("if listen.waitForExistence(timeout: 4) { listen.tap() }", True),
+            ("_ = answer.waitForExistence(timeout: 4)", True),
+            ("XCTAssertTrue(entry.waitForExistence(timeout: 4))\n        entry.tap()", False),
+            ("let ready = entry.waitForExistence(timeout: 4)\n        XCTAssertTrue(ready)", False),
+            ('print("if entry.waitForExistence(timeout: 4)")', False),
+            ("// _ = answer.waitForExistence(timeout: 4)", False),
+        ]:
+            with self.subTest(body=body):
+                self.write(path, source % body)
+                hints = []
+                *_, errors = inspect("HEAD", root=self.root, on_ui_wait=hints.append)
+                self.assertFalse(errors)
+                self.assertEqual(hints, ["ImportUITests/testImport"] if warn else [])
+
     def test_updated_cases_run_even_when_no_product_symbol_changed(self):
         self.write(TESTS, APP_TESTS % BEHAVIOR)
         self.write(CORE, (self.root / CORE).read_text().replace(" > 0", " >= 1"))

@@ -57,28 +57,28 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
         findField.tap()
         findField.typeText("river")
 
-        // 6. Verify exact occurrence summary reports 5 total matches (3 in paragraph 1 + 2 in paragraph 2),
-        //    never the old block count of 2.
-        let countPredicate = NSPredicate(
-            format: "label CONTAINS '1 of 5' OR label CONTAINS '5' OR value CONTAINS '1 of 5'"
-        )
-        let countMatch = app.staticTexts.matching(countPredicate).firstMatch
-        XCTAssertTrue(
-            countMatch.waitForExistence(timeout: 6),
-            "Native UIFindSession must report exact 5 occurrences (3 + 2), not 2 matching blocks"
-        )
+        // The starting match depends on the visible passage. Only an exact position out of
+        // five counts. A date or a larger count containing the digit 5 used to pass here.
+        let positions = (1...5).map { "\($0) of 5" }
+        let count = app.staticTexts.matching(NSPredicate(format: "label IN %@", positions as NSArray)).firstMatch
+        XCTAssertTrue(count.waitForExistence(timeout: 6))
+        let start = try XCTUnwrap(positions.firstIndex(of: count.label))
 
-        // 7. Step forward using system Find Next control if present, then dismiss native navigator.
-        let nextPredicate = NSPredicate(format: "label CONTAINS[c] 'Next' OR identifier CONTAINS[c] 'next'")
-        let nextButton = app.buttons.matching(nextPredicate).firstMatch
-        if nextButton.waitForExistence(timeout: 2), nextButton.isHittable {
-            nextButton.tap()
+        // Each occurrence is reachable, including repeated hits in a single paragraph.
+        let next = app.buttons["Next Result"].firstMatch
+        XCTAssertTrue(next.waitForExistence(timeout: 5))
+        for step in 1...positions.count {
+            next.tap()
+            let expected = positions[(start + step) % positions.count]
+            XCTAssertTrue(
+                app.staticTexts[expected].waitForExistence(timeout: 4),
+                "Expected the counter to advance to \(expected)"
+            )
         }
-
-        let doneButton = app.buttons["Done"].firstMatch
-        if doneButton.waitForExistence(timeout: 3), doneButton.isHittable {
-            doneButton.tap()
-        }
-
+        let done = app.buttons["Done"].firstMatch
+        XCTAssertTrue(done.waitForExistence(timeout: 4))
+        done.tap()
+        XCTAssertTrue(findField.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(count.waitForNonExistence(timeout: 5))
     }
 }
