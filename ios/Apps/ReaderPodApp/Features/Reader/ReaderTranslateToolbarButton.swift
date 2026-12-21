@@ -127,14 +127,40 @@ public enum ReaderTranslationPolicy {
         }
     }
 
+    public static func decodePersistedMode(_ raw: String?) -> ReaderLanguageMode? {
+        guard let raw else { return nil }
+        switch raw {
+        case ReaderLanguageMode.original.rawValue, "original":
+            return .original
+        case ReaderLanguageMode.bilingual.rawValue, bilingualStorageValue:
+            return .bilingual
+        case ReaderLanguageMode.fullTranslation.rawValue, fullTranslationStorageValue, "translated":
+            return .fullTranslation
+        default:
+            return nil
+        }
+    }
+
+    public static func persistedModeRawValue(for mode: ReaderLanguageMode) -> String {
+        switch mode {
+        case .original: return "original"
+        case .bilingual: return bilingualStorageValue
+        case .fullTranslation: return fullTranslationStorageValue
+        }
+    }
+
     /// Resolves whether opening a foreground article should automatically enter the user's preferred
     /// translation layout and authorize live translation generation (local cache -> R2 cache -> stream).
     ///
-    /// Fail-closed invariants:
-    /// - Same-language articles always stay `.original` with `authorizesTranslationGeneration == false`.
-    /// - Respects manual opt-out (`hasUserDisabledTranslation == true`) on the current article.
-    /// - Never triggers on paywall handoff, non-prose articles, or placeholder-only blocks.
-    /// - Default OFF (`globalAutoTranslate == false` with no per-language opt-in) stays `.original`.
+    /// Precedence & fail-closed invariants:
+    /// 1. Same-language articles always stay `.original` with `authorizesTranslationGeneration == false`.
+    /// 2. Explicit manual opt-out (`hasUserDisabledTranslation == true` or persisted `.original` for this article)
+    ///    always stays `.original` with `authorizesTranslationGeneration == false`.
+    /// 3. Explicit persisted per-article translation mode (`.bilingual` / `.fullTranslation`) restores the user's
+    ///    chosen layout across exit & reopen (authorizing continuation when the target language matches, or
+    ///    staying cache-only fail-closed if global target language changed externally).
+    /// 4. Untouched articles fall through to explicit opt-in Auto-Translate (default OFF stays `.original`).
+    /// 5. Never triggers on paywall handoff, non-prose articles, or placeholder-only blocks.
     public static func resolveInitialOpenDecision(
         articleLanguage: ArticleLanguageCode,
         targetLanguage: SupportedLanguage,
@@ -142,7 +168,10 @@ public enum ReaderTranslationPolicy {
         currentMode: ReaderLanguageMode,
         hasUserDisabledTranslation: Bool,
         canRunFullArticleFeatures: Bool,
-        hasPlaceholderOnlyBlocks: Bool
+        hasPlaceholderOnlyBlocks: Bool,
+        savedArticleLanguageMode: ReaderLanguageMode? = nil,
+        savedArticleTargetLanguage: String? = nil,
+        hasCompleteCachedTranslation: Bool = false
     ) -> OpenArticleDecision {
         guard LanguagePreferences.needsTranslation(from: articleLanguage, to: targetLanguage) else {
             return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
@@ -150,11 +179,26 @@ public enum ReaderTranslationPolicy {
         guard !hasUserDisabledTranslation else {
             return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
         }
-        guard currentMode == .original else {
-            return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
+        if savedArticleLanguageMode == .original {
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
         }
         guard canRunFullArticleFeatures, !hasPlaceholderOnlyBlocks else {
             return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
+        }
+        if let savedMode = savedArticleLanguageMode,
+           savedMode == .bilingual || savedMode == .fullTranslation {
+            let matchesTarget = savedArticleTargetLanguage == nil
+                || savedArticleTargetLanguage == targetLanguage.rawValue
+            if matchesTarget {
+                return OpenArticleDecision(displayMode: savedMode, authorizesTranslationGeneration: true)
+            }
+            if hasCompleteCachedTranslation {
+                return OpenArticleDecision(displayMode: savedMode, authorizesTranslationGeneration: false)
+            }
+            return OpenArticleDecision(displayMode: .original, authorizesTranslationGeneration: false)
+        }
+        guard currentMode == .original else {
+            return OpenArticleDecision(displayMode: currentMode, authorizesTranslationGeneration: false)
         }
         let automaticMode = initialDisplayMode(
             articleLanguage: articleLanguage,

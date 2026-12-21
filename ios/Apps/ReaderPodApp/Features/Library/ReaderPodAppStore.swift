@@ -378,6 +378,7 @@ public final class ReaderPodAppStore {
     private let interactiveAPIClient: ReaderPodAPIClient?
     private let syncEngine: OfflineImportSyncEngine?
     @ObservationIgnored private var backgroundQueueHydrationTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var articleReadingStatesByKey: [String: ArticleReadingStateRecord] = [:]
     internal let spotlightIndexService: CoreSpotlightIndexService
     internal let discoverService: LiveDiscoverService
     @ObservationIgnored internal let spotlightAccountIDProvider: @MainActor () -> String?
@@ -478,6 +479,7 @@ public final class ReaderPodAppStore {
         self.lastReadTimestamps = Self.loadPersistedReadingActivityTimestamps()
 
         loadOrSeedFromDatabase(seedItems: seedItems)
+        loadPersistedArticleReadingStates()
         purgePoisonedGmailItems()
         normalizePersistedAuthors()
         deduplicateLibraryItems()
@@ -707,6 +709,7 @@ public final class ReaderPodAppStore {
         annotations = []
         folioThreads = [:]
         lastReadTimestamps = [:]
+        articleReadingStatesByKey = [:]
         dismissedDiscoverTargets = []
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
@@ -769,6 +772,7 @@ public final class ReaderPodAppStore {
         annotations.removeAll()
         folioThreads.removeAll()
         subscriptions.removeAll()
+        articleReadingStatesByKey.removeAll()
         dismissedDiscoverTargets.removeAll()
         lastDismissedTarget = nil
         lastDismissedItemURL = nil
@@ -3226,12 +3230,89 @@ public final class ReaderPodAppStore {
             growthCoordinator.recordArticleCompleted(itemID: itemID)
         }
         _ = try? libraryStore?.updateProgress(itemID: itemID, locatorID: locatorID, ratio: clamped)
+        saveArticleReadingProgress(for: items[index], locatorID: locatorID, ratio: clamped)
         scheduleProgressCloudSync(
             itemID: itemID,
             locatorID: locatorID,
             ratio: clamped,
             immediate: clamped >= 0.99
         )
+    }
+
+    // MARK: - Per-Article Reading Continuity (Language Mode + Semantic Position)
+
+    private func loadPersistedArticleReadingStates() {
+        guard let records = try? database?.fetchAllArticleReadingStates() else { return }
+        var map: [String: ArticleReadingStateRecord] = Dictionary(minimumCapacity: records.count)
+        for record in records {
+            map[record.articleKey] = record
+        }
+        articleReadingStatesByKey = map
+    }
+
+    public static func canonicalReadingStateKey(for item: LibraryItemViewModel) -> String {
+        ArticleReadingStateRecord.canonicalKey(
+            articleID: item.articleID,
+            canonicalURL: item.canonicalURL,
+            itemID: item.id
+        )
+    }
+
+    public func savedReadingState(for item: LibraryItemViewModel) -> ArticleReadingStateRecord? {
+        let primaryKey = Self.canonicalReadingStateKey(for: item)
+        if !primaryKey.isEmpty, let hit = articleReadingStatesByKey[primaryKey] {
+            return hit
+        }
+        // Fallback lookup by normalized URL key in case an article transitioned from a Discover preview
+        // to a saved Queue item with a newly assigned server articleID.
+        let urlKey = ArticleReadingStateRecord.canonicalKey(
+            articleID: "",
+            canonicalURL: item.canonicalURL,
+            itemID: ""
+        )
+        if !urlKey.isEmpty, urlKey != primaryKey, let hit = articleReadingStatesByKey[urlKey] {
+            return hit
+        }
+        return nil
+    }
+
+    public func saveArticleLanguageMode(
+        _ mode: ReaderLanguageMode,
+        targetLanguage: SupportedLanguage,
+        for item: LibraryItemViewModel
+    ) {
+        let key = Self.canonicalReadingStateKey(for: item)
+        guard !key.isEmpty else { return }
+        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
+        record.articleKey = key
+        record.languageMode = ReaderTranslationPolicy.persistedModeRawValue(for: mode)
+        record.targetLanguage = targetLanguage.rawValue
+        record.updatedAt = Date()
+        articleReadingStatesByKey[key] = record
+        try? database?.saveArticleReadingState(record)
+    }
+
+    public func saveArticleReadingProgress(
+        for item: LibraryItemViewModel,
+        locatorID: String,
+        ratio: Double
+    ) {
+        let trimmedLocator = locatorID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = Self.canonicalReadingStateKey(for: item)
+        guard !key.isEmpty, !trimmedLocator.isEmpty else { return }
+        let clamped = min(max(ratio, 0), 1)
+        var record = savedReadingState(for: item) ?? ArticleReadingStateRecord(articleKey: key)
+        if record.articleKey == key,
+           record.progressLocatorID == trimmedLocator,
+           abs(record.progressRatio - clamped) < 0.001 {
+            return
+        }
+        record.articleKey = key
+        record.progressLocatorID = trimmedLocator
+        record.progressRatio = clamped
+        record.updatedAt = Date()
+        articleReadingStatesByKey[key] = record
+        try? database?.saveArticleReadingState(record)
     }
 
     public func setReadStatus(itemID: String, isRead: Bool) {

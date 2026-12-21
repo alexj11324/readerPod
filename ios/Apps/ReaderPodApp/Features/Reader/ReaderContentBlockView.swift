@@ -860,6 +860,7 @@ struct ReaderToastState: Equatable {
 final class ReaderScrollMetrics {
     var viewportHeight: CGFloat = 0
     var scrollOffsetY: CGFloat = 0
+    var lastKnownContentHeight: CGFloat = 0
     var blockFrames: [String: ReaderBlockVerticalFrame] = [:]
     var visibleLocatorIDs: Set<String> = []
     var hasReportedVisibility: Bool = false
@@ -871,12 +872,18 @@ final class ReaderScrollMetrics {
     var firstVisibleLocatorID: String?
     var pendingProgressBlock: ContentBlock?
     var lastPersistedProgressRatio: Double = -1
+    var anchorCoordinator = ReaderScrollAnchorCoordinator()
+    var anchorSettleTask: Task<Void, Never>?
 
     func resetForNewArticle() {
+        anchorSettleTask?.cancel()
+        anchorSettleTask = nil
+        anchorCoordinator.resetForNewArticle()
         blockFrames.removeAll()
         visibleLocatorIDs.removeAll()
         hasReportedVisibility = false
         scrollOffsetY = 0
+        lastKnownContentHeight = 0
         isDraggingScroll = false
         isScrolling = false
         isNearArticleEnd = false
@@ -885,6 +892,16 @@ final class ReaderScrollMetrics {
         firstVisibleLocatorID = nil
         pendingProgressBlock = nil
         lastPersistedProgressRatio = -1
+    }
+
+    func currentReadingAnchorLocatorID(now: TimeInterval) -> String? {
+        ReaderScrollAnchorCoordinator.resolveReadingAnchor(
+            firstVisibleLocatorID: firstVisibleLocatorID,
+            centeredLocatorID: centeredLocatorID,
+            activeLocatorID: activeLocatorID,
+            lockedAnchorLocatorID: anchorCoordinator.lockedAnchorLocatorID,
+            isLockActive: anchorCoordinator.isLocked(now: now)
+        )
     }
 
     func computeCenteredLocatorID() -> String? {
@@ -939,49 +956,6 @@ final class ReaderScrollMetrics {
             viewportHeight: Double(viewportHeight),
             anchorIndex: anchorIdx
         )
-    }
-}
-
-struct ReaderTranslationUnavailableBanner: View {
-    let articleID: String
-    let displayBlocks: [ContentBlock]
-    let targetLanguage: SupportedLanguage
-    let isOfflineMode: Bool
-    let theme: ReaderTheme
-    let onRetry: () -> Void
-
-    @Environment(\.colorScheme) private var systemColorScheme
-
-    var body: some View {
-        let isTranslating = LiveTranslationCache.shared.isTranslating(articleID: articleID, targetLanguage: targetLanguage)
-        let hasCachedTranslations = displayBlocks.contains { block in
-            LiveTranslationCache.shared.translatedText(for: block, targetLanguage: targetLanguage) != nil
-                || ArticleTranslationHelper.translatedText(for: block, targetLanguage: targetLanguage) != block.plainText
-        }
-        let isUnavailable = !isTranslating && !hasCachedTranslations
-            && (LiveTranslationCache.shared.hasFailed(articleID: articleID, targetLanguage: targetLanguage) || isOfflineMode)
-        if isUnavailable {
-            HStack(spacing: 10) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.subheadline)
-                    .foregroundStyle(.orange)
-                Text("Translation unavailable")
-                    .font(.subheadline)
-                    .foregroundStyle(theme.secondaryTextColor(for: systemColorScheme))
-                Spacer()
-                Button(action: onRetry) {
-                    Text("Retry")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(Color(uiColor: .systemBlue))
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(isOfflineMode)
-            }
-            .padding(.horizontal, 14)
-            .background(theme.secondarySurfaceColor(for: systemColorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
     }
 }
 

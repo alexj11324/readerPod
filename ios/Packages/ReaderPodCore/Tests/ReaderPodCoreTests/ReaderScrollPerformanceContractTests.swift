@@ -209,6 +209,35 @@ struct ReaderScrollPerformanceContractTests {
         #expect(metricsBody.contains("var centeredLocatorID: String?"))
         #expect(metricsBody.contains("var activeLocatorID: String?"))
         #expect(metricsBody.contains("var pendingProgressBlock: ContentBlock?"))
+        #expect(metricsBody.contains("var anchorCoordinator = ReaderScrollAnchorCoordinator()"))
+    }
+
+    @Test func articleReaderPersistsPerArticleTranslationAndPinsAnchorAcrossReflows() throws {
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
+        let updateVisibleBody = try extractBlock(containing: "private func updateVisibleBlocks(", in: readerSource)
+        let recomputeBody = try extractBlock(containing: "private func recomputeViewportAnchors(", in: readerSource)
+
+        // Frame-0 per-article hydration + GRDB persistence on language mode changes & exit
+        #expect(readerSource.contains("resolveFrameZeroLanguageState("))
+        #expect(continuitySource.contains("store.saveArticleLanguageMode("))
+        #expect(readerSource.contains("store.saveArticleReadingProgress("))
+
+        // Top-visible locator tracking must NEVER be skipped in Original mode
+        let guardOriginalRange = recomputeBody.range(of: "guard languageMode != .original else { return }")
+        let firstVisibleRange = recomputeBody.range(of: "scrollMetrics.firstVisibleLocatorID = nextFirstVisible")
+        #expect(firstVisibleRange != nil)
+        if let guardOriginalRange, let firstVisibleRange {
+            #expect(firstVisibleRange.lowerBound < guardOriginalRange.lowerBound, "firstVisibleLocatorID must update in Original mode before translation-only guard")
+        }
+
+        // Reflow drift suppression, touch cancellation, non-animated mode flip, and streaming compensation
+        #expect(updateVisibleBody.contains("scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift("))
+        #expect(readerSource.contains("scrollMetrics.anchorCoordinator.handleUserInteractionStarted()"))
+        #expect(readerSource.contains("handleContentHeightChangeForAnchor("))
+        #expect(readerSource.contains(".readerPodTranslationBlocksUpdated"))
+        #expect(continuitySource.contains("tx.disablesAnimations = true"))
+        #expect(!continuitySource.contains("withAnimation(.snappy(duration: 0.2)) { languageMode"), "Mode toggle must not run a competing height animation against scroll anchoring")
     }
 
     @Test func authorDetailViewEnforcesQuietZeroLayoutShiftBackgroundRefresh() throws {

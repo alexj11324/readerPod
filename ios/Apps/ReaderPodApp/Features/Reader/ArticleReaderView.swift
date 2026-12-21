@@ -26,14 +26,14 @@ public struct ArticleReaderView: View {
     @State var relatedNoteMatches: [NotebookRecallMatch] = []
     @State var isRelatedNotesDismissed: Bool = false
     @State private var activeFullScreenMedia: ReaderFullScreenMedia? = nil
-    @State private var isShowingAuthorDetail: Bool = false
+    @State var isShowingAuthorDetail: Bool = false
     @State private var isSummaryExpanded: Bool = false
     @State private var previewItem: LibraryItemViewModel? = nil
     @State var pushedReaderArticle: LibraryItemViewModel? = nil
 
     @State var languageMode: ReaderLanguageMode = .original
     @State var translationGenerationApprovedTargetLanguage: SupportedLanguage? = nil
-    @State private var hasUserDisabledTranslation: Bool = false
+    @State var hasUserDisabledTranslation: Bool = false
     @State var detectedArticleLanguage: ArticleLanguageCode = "en"
     @State private var citationFlashLocatorID: String?
 
@@ -45,8 +45,9 @@ public struct ArticleReaderView: View {
     @State var audioFollowOverlayState = ReaderAudioFollowOverlayState()
     @State private var bottomPillState = ReaderBottomPillState()
     @State var centeredBlockLocatorID: String? = nil
-    @State private var firstVisibleBlockLocatorID: String? = nil
+    @State var firstVisibleBlockLocatorID: String? = nil
     @State private var didApplyDefaultReaderMode: Bool = false
+    @State var hasRestoredSavedPosition: Bool = false
     @State private var isConfirmingDelete: Bool = false
     @State private var isExtractingContent: Bool = false
     @State var hasCompletedExtractionCheck: Bool = false
@@ -73,7 +74,14 @@ public struct ArticleReaderView: View {
     ) {
         self.item = item
         self.store = store
-        self._languageMode = State(initialValue: initialLanguageMode)
+        let frameZero = Self.resolveFrameZeroLanguageState(
+            item: item,
+            store: store,
+            explicitInitialMode: initialLanguageMode
+        )
+        self._languageMode = State(initialValue: frameZero.mode)
+        self._hasUserDisabledTranslation = State(initialValue: frameZero.disabledByUser)
+        self._translationGenerationApprovedTargetLanguage = State(initialValue: frameZero.approvedTargetLanguage)
         self._cachedAuthorAvatarURL = State(initialValue: item.authorAvatarURL.flatMap(URL.init(string:)))
         if initialShowAppearance {
             self._activeSheet = State(initialValue: .appearance)
@@ -96,6 +104,14 @@ public struct ArticleReaderView: View {
         }
         let blocks = displayBlocks
         guard !blocks.isEmpty else { return }
+        // Ignore transient visibility drift caused by layout reflows while a semantic reading anchor is locked.
+        if scrollMetrics.anchorCoordinator.shouldIgnoreVisibilityDrift(now: ProcessInfo.processInfo.systemUptime) {
+            if visibilityChanged && isAudioActiveOnThisArticle {
+                syncAudioFollowOverlayState(blocks: blocks)
+            }
+            if visibilityChanged { prefetchUpcomingArticleImages(blocks: blocks) }
+            return
+        }
         if visibleSet != Set(scrollMetrics.blockFrames.keys) {
             let orderedVisible = blocks.filter { visibleSet.contains($0.locatorID) }
             if !orderedVisible.isEmpty {
@@ -122,51 +138,64 @@ public struct ArticleReaderView: View {
         if visibilityChanged { prefetchUpcomingArticleImages(blocks: blocks) }
     }
 
-    private func preserveReadingAnchor(proxy: ScrollViewProxy) {
-        guard scrollMetrics.scrollOffsetY >= 48,
-              let preserved = scrollMetrics.centeredLocatorID ?? scrollMetrics.activeLocatorID else { return }
-        Task { @MainActor in
-            await Task.yield()
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) { proxy.scrollTo(preserved, anchor: .center) }
-        }
+    func preserveReadingAnchor(
+        proxy: ScrollViewProxy,
+        reason: ReaderAnchorLockReason = .languageModeSwitch
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard scrollMetrics.scrollOffsetY >= 48 || scrollMetrics.anchorCoordinator.isLocked(now: now),
+              let preserved = scrollMetrics.currentReadingAnchorLocatorID(now: now) else { return }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) { proxy.scrollTo(preserved, anchor: .top) }
+        scheduleAnchorRepin(proxy: proxy, anchorID: preserved, reason: reason)
     }
 
     private func recomputeViewportAnchors(blocks precomputedBlocks: [ContentBlock]? = nil) {
         guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
-        if let bestID = scrollMetrics.computeCenteredLocatorID(), bestID != scrollMetrics.centeredLocatorID {
-            scrollMetrics.centeredLocatorID = bestID
-            scrollMetrics.activeLocatorID = bestID
-            let blocks = precomputedBlocks ?? displayBlocks
-            if let block = blocks.first(where: { $0.locatorID == bestID }) {
-                scrollMetrics.pendingProgressBlock = block
-            }
-            if isAudioActiveOnThisArticle {
-                withAnimation(.snappy(duration: 0.18)) { centeredBlockLocatorID = bestID }
-            }
-        } else if isAudioActiveOnThisArticle,
-                  let currentCentered = scrollMetrics.centeredLocatorID,
-                  centeredBlockLocatorID != currentCentered {
-            centeredBlockLocatorID = currentCentered
-        }
-        guard languageMode != .original else { return }
         let blocks = precomputedBlocks ?? displayBlocks
         guard !blocks.isEmpty else { return }
+
+        // Always track the top-visible prose block in ALL reading modes (Original, Bilingual, Full Translation)
+        // so switching modes or reopening restores the exact paragraph under the reader's eyes.
         let topIdx = scrollMetrics.translationAnchorIndex(
             blocks: blocks,
             fallbackLocatorID: scrollMetrics.centeredLocatorID ?? scrollMetrics.activeLocatorID
         )
         let nextFirstVisible = blocks[topIdx].locatorID
-        if nextFirstVisible != scrollMetrics.firstVisibleLocatorID {
+        let topVisibleChanged = nextFirstVisible != scrollMetrics.firstVisibleLocatorID
+        if topVisibleChanged {
             scrollMetrics.firstVisibleLocatorID = nextFirstVisible
             if isActivelyTranslatingThisArticle {
                 firstVisibleBlockLocatorID = nextFirstVisible
             }
-            if hasCompletedExtractionCheck,
-               translationGenerationApprovedTargetLanguage == targetLanguage {
-                Task { await requestLiveTranslationsIfNeeded() }
+        }
+
+        if let bestID = scrollMetrics.computeCenteredLocatorID(), bestID != scrollMetrics.centeredLocatorID {
+            scrollMetrics.centeredLocatorID = bestID
+            let progressAnchorID = scrollMetrics.firstVisibleLocatorID ?? bestID
+            scrollMetrics.activeLocatorID = progressAnchorID
+            if let block = blocks.first(where: { $0.locatorID == progressAnchorID }) {
+                scrollMetrics.pendingProgressBlock = block
             }
+            if isAudioActiveOnThisArticle {
+                withAnimation(.snappy(duration: 0.18)) { centeredBlockLocatorID = bestID }
+            }
+        } else if topVisibleChanged,
+                  let block = blocks.first(where: { $0.locatorID == nextFirstVisible }) {
+            scrollMetrics.activeLocatorID = nextFirstVisible
+            scrollMetrics.pendingProgressBlock = block
+        } else if isAudioActiveOnThisArticle,
+                  let currentCentered = scrollMetrics.centeredLocatorID,
+                  centeredBlockLocatorID != currentCentered {
+            centeredBlockLocatorID = currentCentered
+        }
+
+        guard languageMode != .original else { return }
+        if topVisibleChanged,
+           hasCompletedExtractionCheck,
+           translationGenerationApprovedTargetLanguage == targetLanguage {
+            Task { await requestLiveTranslationsIfNeeded() }
         }
     }
 
@@ -174,7 +203,7 @@ public struct ArticleReaderView: View {
     private var effectiveThemeColorScheme: ColorScheme { theme == .matchSystem ? systemColorScheme : (theme.isDarkSwatch ? .dark : .light) }
     private var hasQueuedPlaceholderBlock: Bool { liveItem.importStatus == "queued" || liveItem.blocks.contains { $0.plainText.hasPrefix("Queued for extraction") } }
     private var hasFailedPlaceholderBlock: Bool { liveItem.importStatus == "failed" || liveItem.blocks.contains { $0.plainText.hasPrefix("Extraction failed") } }
-    private var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
+    var hasPlaceholderOnlyBlocks: Bool { hasQueuedPlaceholderBlock || hasFailedPlaceholderBlock || (displayBlocks.count == 1 && displayBlocks.first?.locatorID == "blk_0001_summary") }
 
     var displayBlocks: [ContentBlock] {
         var enriched = ArticleEditorialMetadata.enrichedBlocks(for: liveItem)
@@ -488,18 +517,24 @@ public struct ArticleReaderView: View {
                         isNearEnd: isNearEnd,
                         overscroll: (overscroll * 2).rounded() / 2,
                         isScrolledPastTop: (geo.contentOffset.y - minOffsetY) >= 48,
-                        viewportHeight: (geo.containerSize.height / 10).rounded() * 10
+                        viewportHeight: (geo.containerSize.height / 10).rounded() * 10,
+                        contentHeight: (geo.contentSize.height / 4).rounded() * 4
                     )
                 } action: { _, snapshot in
                     if snapshot.viewportHeight > 0 && abs(scrollMetrics.viewportHeight - snapshot.viewportHeight) >= 10 {
                         scrollMetrics.viewportHeight = snapshot.viewportHeight
                     }
                     guard !isShowingAuthorDetail && pushedReaderArticle == nil else { return }
+                    if snapshot.contentHeight > 0 && snapshot.contentHeight != scrollMetrics.lastKnownContentHeight {
+                        handleContentHeightChangeForAnchor(contentHeight: snapshot.contentHeight, proxy: proxy)
+                    }
                     let newScrollOffsetY: CGFloat = snapshot.isScrolledPastTop ? 64 : 0
                     let scrollTopChanged = newScrollOffsetY != scrollMetrics.scrollOffsetY
                     scrollMetrics.scrollOffsetY = newScrollOffsetY
                     if snapshot.isScrolledPastTop != isScrolledPastMasthead { isScrolledPastMasthead = snapshot.isScrolledPastTop }
-                    if scrollTopChanged { recomputeViewportAnchors() }
+                    if scrollTopChanged && !scrollMetrics.anchorCoordinator.isLocked(now: ProcessInfo.processInfo.systemUptime) {
+                        recomputeViewportAnchors()
+                    }
                     if snapshot.isNearEnd != bottomPillState.isNearArticleEnd {
                         scrollMetrics.isNearArticleEnd = snapshot.isNearEnd
                         withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) { bottomPillState.isNearArticleEnd = snapshot.isNearEnd }
@@ -519,6 +554,11 @@ public struct ArticleReaderView: View {
                     scrollMetrics.isDraggingScroll = (newPhase == .interacting)
                     scrollMetrics.isScrolling = (newPhase != .idle)
                     if newPhase == .idle { flushPendingReadingProgress() }
+                    if newPhase == .interacting {
+                        scrollMetrics.anchorSettleTask?.cancel()
+                        scrollMetrics.anchorSettleTask = nil
+                        scrollMetrics.anchorCoordinator.handleUserInteractionStarted()
+                    }
                     if newPhase == .interacting, isAudioActiveOnThisArticle {
                         followsAudioPlayback = false
                         syncAudioFollowOverlayState()
@@ -616,22 +656,10 @@ public struct ArticleReaderView: View {
                 }
                 if !didApplyDefaultReaderMode {
                     didApplyDefaultReaderMode = true
-                    if store.pendingJumpLocatorID == nil {
-                        if isAudioActiveOnThisArticle, let activeID = activeAudioLocatorID {
-                            scrollMetrics.activeLocatorID = activeID
-                            proxy.scrollTo(activeID, anchor: .center)
-                        } else if let savedLocator = liveItem.progressLocatorID,
-                                  let savedIdx = displayBlocks.firstIndex(where: { $0.locatorID == savedLocator }),
-                                  savedIdx >= 4 {
-                            scrollMetrics.activeLocatorID = savedLocator
-                            scrollMetrics.firstVisibleLocatorID = savedLocator
-                            scrollMetrics.scrollOffsetY = 64
-                            proxy.scrollTo(savedLocator, anchor: .center)
-                        }
-                    }
                     if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
                         applyInitialTranslationMode()
                     }
+                    restoreSavedReadingPositionIfNeeded(proxy: proxy)
                 }
                 syncAudioFollowOverlayState()
                 if let pending = store.pendingJumpLocatorID {
@@ -647,6 +675,9 @@ public struct ArticleReaderView: View {
                 // Keep `activeReaderDepth` stable when pushing AuthorDetailView / similar article
                 // so interactive swipe-back never thrashes root TabView layout.
                 if !isShowingAuthorDetail && pushedReaderArticle == nil {
+                    scrollMetrics.anchorSettleTask?.cancel()
+                    scrollMetrics.anchorSettleTask = nil
+                    scrollMetrics.anchorCoordinator.cancelLock()
                     openTracker.cancelIfPending(isOffline: store.isOfflineMode)
                     depthLease.release(isShowingAuthorDetail: isShowingAuthorDetail, hasPushedSimilar: pushedReaderArticle != nil)
                     LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
@@ -660,19 +691,27 @@ public struct ArticleReaderView: View {
             }
             .onChange(of: readerArticleTaskKey) { oldArticleID, _ in LiveTranslationCache.shared.cancelArticleTranslation(articleID: oldArticleID) }
             .onChange(of: item.id) { _, _ in
-                previewItem = nil; completedExtractionTaskKey = nil; languageMode = .original; didApplyDefaultReaderMode = false
-                hasUserDisabledTranslation = false; translationGenerationApprovedTargetLanguage = nil
+                previewItem = nil; completedExtractionTaskKey = nil; didApplyDefaultReaderMode = false; hasRestoredSavedPosition = false
                 findController.requestDismissFindNavigator(); findController.clearResults()
                 scrollMetrics.resetForNewArticle(); bottomPillState.reset(); audioFollowOverlayState.reset(); imagePrefetchCoordinator.reset(); hnStore.resetForNewArticle()
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()
+                hydratePersistedLanguageStateForCurrentArticle()
                 refreshAuthorIdentityState(); prefetchUpcomingArticleImages()
-                if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks { applyInitialTranslationMode() }
+                if !displayBlocks.isEmpty && !hasPlaceholderOnlyBlocks {
+                    applyInitialTranslationMode()
+                    restoreSavedReadingPositionIfNeeded(proxy: proxy)
+                }
             }
             .onChange(of: displayBlocks.count) { _, newCount in
                 prefetchUpcomingArticleImages()
-                if newCount > 0 && !hasPlaceholderOnlyBlocks && languageMode == .original && !hasUserDisabledTranslation {
-                    applyInitialTranslationMode()
+                if newCount > 0 && !hasPlaceholderOnlyBlocks {
+                    if languageMode == .original && !hasUserDisabledTranslation {
+                        applyInitialTranslationMode()
+                    }
+                    if !hasRestoredSavedPosition && scrollMetrics.scrollOffsetY < 48 {
+                        restoreSavedReadingPositionIfNeeded(proxy: proxy)
+                    }
                 }
             }
             .onChange(of: store.audioPlayer.isExpandedPlayerPresented) { _, isPresented in
@@ -697,35 +736,13 @@ public struct ArticleReaderView: View {
                 if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
                     store.audioPlayer.syncReadingLanguage(isTranslated: newMode != .original, targetLanguage: targetLanguage)
                 }
-                preserveReadingAnchor(proxy: proxy)
+                preserveReadingAnchor(proxy: proxy, reason: .languageModeSwitch)
             }
             .onChange(of: targetLanguage) { oldLang, newLang in
-                LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: oldLang)
-                if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: newLang) {
-                    translationGenerationApprovedTargetLanguage = nil
-                    languageMode = .original
-                } else if languageMode == .bilingual || languageMode == .fullTranslation {
-                    if translationGenerationApprovedTargetLanguage == newLang {
-                        Task { await requestLiveTranslationsIfNeeded() }
-                    } else {
-                        languageMode = ReaderTranslationPolicy.cacheOnlyDisplayModeAfterTargetLanguageChange(
-                            currentMode: languageMode,
-                            needsTranslation: true,
-                            hasCompleteCachedTranslation: ReaderTranslationPolicy.hasCompleteCachedTranslation(
-                                articleID: liveItem.articleID,
-                                title: liveItem.title,
-                                blocks: displayBlocks,
-                                targetLanguage: newLang
-                            )
-                        )
-                    }
-                }
-                if isAudioActiveOnThisArticle, store.languagePreferences.ttsFollowsReadingLanguage {
-                    store.audioPlayer.syncReadingLanguage(isTranslated: languageMode != .original, targetLanguage: newLang)
-                }
-                preserveReadingAnchor(proxy: proxy)
+                handleTargetLanguageChange(oldLang: oldLang, newLang: newLang, proxy: proxy)
             }
-            .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy) }
+            .onChange(of: appearanceLayoutKey) { _, _ in preserveReadingAnchor(proxy: proxy, reason: .appearanceChange) }
+            .onReceive(NotificationCenter.default.publisher(for: .readerPodTranslationBlocksUpdated)) { handleTranslationBlocksUpdated($0, proxy: proxy) }
             .onChange(of: isAudioActiveOnThisArticle) { _, isActive in
                 if isActive { followsAudioPlayback = true }
                 syncAudioFollowOverlayState()
@@ -822,18 +839,6 @@ public struct ArticleReaderView: View {
             && LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage)
     }
 
-    private func toggleOrStopTranslation() {
-        if languageMode != .original || LiveTranslationCache.shared.isTranslating(articleID: liveItem.articleID, targetLanguage: targetLanguage) {
-            hasUserDisabledTranslation = true; translationGenerationApprovedTargetLanguage = nil
-            LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
-            withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
-        } else {
-            hasUserDisabledTranslation = false
-            translationGenerationApprovedTargetLanguage = targetLanguage
-            withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
-        }
-    }
-
     private func effectiveMastheadIsDarkSurface(for currentItem: LibraryItemViewModel) -> Bool {
         if let resolvedMastheadIsDarkSurface {
             return resolvedMastheadIsDarkSurface
@@ -864,28 +869,24 @@ public struct ArticleReaderView: View {
             displayMode: $languageMode,
             onToggleTranslate: { toggleOrStopTranslation() },
             onSelectMode: { mode in
-                if mode == .original {
-                    hasUserDisabledTranslation = true; translationGenerationApprovedTargetLanguage = nil
-                    LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID, targetLanguage: targetLanguage)
-                } else {
-                    hasUserDisabledTranslation = false
-                    translationGenerationApprovedTargetLanguage = targetLanguage
+                if mode != .original {
                     ReaderTranslationPolicy.setPreferredTranslationLayout(mode)
                 }
-                withAnimation(.snappy(duration: 0.2)) { languageMode = mode }
+                applyUserLanguageModeSelection(mode, authorizeGeneration: mode != .original)
             },
             onSelectTargetLanguage: { lang in
                 store.languagePreferences.preferredReadLanguage = lang
                 if !LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: lang) {
-                    translationGenerationApprovedTargetLanguage = nil
-                    LiveTranslationCache.shared.cancelArticleTranslation(articleID: liveItem.articleID)
-                    withAnimation(.snappy(duration: 0.2)) { languageMode = .original }
+                    applyUserLanguageModeSelection(.original, targetLanguageOverride: lang, authorizeGeneration: false)
                 } else if languageMode == .original {
-                    hasUserDisabledTranslation = false
-                    translationGenerationApprovedTargetLanguage = lang
-                    withAnimation(.snappy(duration: 0.2)) { languageMode = ReaderTranslationPolicy.preferredTranslationLayout }
+                    applyUserLanguageModeSelection(
+                        ReaderTranslationPolicy.preferredTranslationLayout,
+                        targetLanguageOverride: lang,
+                        authorizeGeneration: true
+                    )
                 } else {
                     translationGenerationApprovedTargetLanguage = lang
+                    store.saveArticleLanguageMode(languageMode, targetLanguage: lang, for: liveItem)
                 }
             }
         )
@@ -996,27 +997,6 @@ public struct ArticleReaderView: View {
 
     // MARK: - Helpers
 
-    private func applyInitialTranslationMode() {
-        detectedArticleLanguage = LanguagePreferences.detectArticleLanguage(title: liveItem.title, blocks: displayBlocks)
-        let decision = ReaderTranslationPolicy.resolveInitialOpenDecision(
-            articleLanguage: detectedArticleLanguage,
-            targetLanguage: targetLanguage,
-            globalAutoTranslate: store.languagePreferences.autoTranslateArticles,
-            currentMode: languageMode,
-            hasUserDisabledTranslation: hasUserDisabledTranslation,
-            canRunFullArticleFeatures: canRunFullArticleFeatures,
-            hasPlaceholderOnlyBlocks: hasPlaceholderOnlyBlocks
-        )
-        if decision.authorizesTranslationGeneration {
-            translationGenerationApprovedTargetLanguage = targetLanguage
-        } else if decision.displayMode == .original {
-            translationGenerationApprovedTargetLanguage = nil
-        }
-        if languageMode != decision.displayMode {
-            languageMode = decision.displayMode
-        }
-    }
-
     private func presentWebView() {
         guard let url = URL(string: liveItem.canonicalURL),
               let scheme = url.scheme?.lowercased(),
@@ -1053,11 +1033,11 @@ public struct ArticleReaderView: View {
         dismiss()
     }
 
-    private var canRunFullArticleFeatures: Bool { liveItem.accessState != .paywallPreview && canRunProseFeature }
-    private var canRunProseFeature: Bool {
+    var canRunFullArticleFeatures: Bool { liveItem.accessState != .paywallPreview && canRunProseFeature }
+    var canRunProseFeature: Bool {
         liveItem.accessState != .fetchFailed && liveItem.accessState != .unsupportedFormat && displayBlocks.contains { !["image", "cover", "video", "divider"].contains($0.blockType) && !LiveWebArticleExtractor.isInterstitialOrPaywallBoilerplate($0.plainText) }
     }
-    private func requestLiveTranslationsIfNeeded() async {
+    func requestLiveTranslationsIfNeeded() async {
         guard ReaderTranslationPolicy.allowsTranslationGenerationRequest(
             translationGenerationApproved: translationGenerationApprovedTargetLanguage == targetLanguage,
             languageMode: languageMode,
@@ -1175,9 +1155,17 @@ public struct ArticleReaderView: View {
     }
 
     private func flushPendingReadingProgress(force: Bool = false) {
-        guard let block = scrollMetrics.pendingProgressBlock else { return }
-        scrollMetrics.activeLocatorID = block.locatorID
         let blocks = displayBlocks
+        let effectiveBlock: ContentBlock? = {
+            if let pending = scrollMetrics.pendingProgressBlock { return pending }
+            guard force,
+                  let anchorID = scrollMetrics.currentReadingAnchorLocatorID(now: ProcessInfo.processInfo.systemUptime) else {
+                return nil
+            }
+            return blocks.first(where: { $0.locatorID == anchorID })
+        }()
+        guard let block = effectiveBlock else { return }
+        scrollMetrics.activeLocatorID = block.locatorID
         let effectiveBodyCompleteness = resolvedBodyCompleteness(for: liveItem, blocks: blocks)
         let canComplete = BodyCompletenessPolicy.canRecordCompletionOrAutoArchive(
             bodyCompleteness: effectiveBodyCompleteness, accessState: liveItem.accessState, isTranscriptItem: liveItem.isTranscriptItem
@@ -1193,5 +1181,6 @@ public struct ArticleReaderView: View {
         scrollMetrics.pendingProgressBlock = nil
         scrollMetrics.lastPersistedProgressRatio = ratio
         store.updateReadingProgress(itemID: liveItem.id, locatorID: block.locatorID, ratio: ratio)
+        store.saveArticleReadingProgress(for: liveItem, locatorID: block.locatorID, ratio: ratio)
     }
 }
