@@ -1684,7 +1684,7 @@ public enum LiveWebArticleExtractor {
     /// Resolves an Apple Podcasts URL (`podcasts.apple.com/.../id<showID>?i=<episodeID>`) via Apple's
     /// official public iTunes Lookup API so we get the real episode title, show/artist name, artwork,
     /// direct playable MP3/M4A `episodeUrl`, duration, and episode show notes.
-    private static func extractApplePodcast(url: URL) async -> ExtractedWebArticle? {
+    static func extractApplePodcast(url: URL, lookupClient: ResilientHTTPClient = .shared) async -> ExtractedWebArticle? {
         guard let showID = url.pathComponents.reversed().first(where: {
             $0.lowercased().hasPrefix("id") && $0.dropFirst(2).allSatisfy(\.isNumber) && $0.count > 2
         }).map({ String($0.dropFirst(2)) }) else {
@@ -1721,7 +1721,7 @@ public enum LiveWebArticleExtractor {
         do {
             var request = URLRequest(url: lookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
             request.httpMethod = "GET"
-            let (data, response) = try await ResilientHTTPClient.shared.data(for: request)
+            let (data, response) = try await lookupClient.data(for: request)
             guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
                 return nil
             }
@@ -1735,7 +1735,7 @@ public enum LiveWebArticleExtractor {
                 } else if let directLookupURL = URL(string: "https://itunes.apple.com/lookup?id=\(reqID)") {
                     var epReq = URLRequest(url: directLookupURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 15)
                     epReq.httpMethod = "GET"
-                    if let (epData, epResp) = try? await ResilientHTTPClient.shared.data(for: epReq),
+                    if let (epData, epResp) = try? await lookupClient.data(for: epReq),
                        let epHTTP = epResp as? HTTPURLResponse,
                        (200...299).contains(epHTTP.statusCode),
                        let epDecoded = try? JSONDecoder().decode(ITunesLookupResponse.self, from: epData) {
