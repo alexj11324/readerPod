@@ -90,6 +90,50 @@ test("publisher and independent writer converge in both save orders with the wri
   }
 });
 
+for (const phase of ["pre-write", "post-write"]) {
+  test(phase + " publisher lookup merges matching person keys without a bare pointer", async () => {
+    for (const reverse of phase === "post-write" ? [false, true] : [false]) {
+      const { writer, publisher } = pair();
+      const extra = {
+        ...publisher.articles[0], substack_user_id: "4202",
+        url: "https://publisher.example/essays/unique-post-3", title: "An essay about software number 3",
+      };
+      publisher.articles.push(extra);
+      publisher.article_count = publisher.articles.length;
+      publisher.cross_platform_evidence[0].recall_work_count = publisher.article_count;
+      const bucket = memory();
+      const save = record => saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, record);
+      if (phase === "pre-write") {
+        await save(writer);
+        await save(publisher);
+      } else {
+        // The lower ID wins a race. Make both bindings visible before either save reads back.
+        [writer.author_id, publisher.author_id] = [publisherId, writerId];
+        const ready = Promise.withResolvers();
+        const put = bucket.put;
+        let bindings = 0;
+        bucket.put = async (key, value) => {
+          await put(key, value);
+          if (!key.startsWith(binding + "__pk_")) return;
+          if (++bindings === 2) ready.resolve();
+          await ready.promise;
+        };
+        await Promise.all((reverse ? [publisher, writer] : [writer, publisher]).map(save));
+      }
+      assert.equal(bucket.data.has(binding + ".json"), false);
+      assert.equal(bucket.data.get(byId(publisher.author_id)).alias_of, writer.author_id);
+      const saved = bucket.data.get(byId(writer.author_id));
+      const indexed = bucket.data.get("authors/by-key/publisher.example::test-writer.json");
+      assert.equal(indexed.author_id, writer.author_id);
+      const expected = [...writer.articles, extra].map(a => a.url).sort();
+      for (const record of [saved, indexed]) {
+        assert.equal(record.article_count, 4);
+        assert.deepEqual(record.articles.map(a => a.url).sort(), expected);
+      }
+    }
+  });
+}
+
 test("sweep resolves a corroborated publisher race exactly once", async () => {
   const env = simultaneous(pair());
   assert.equal((await reconcilePublisherEdgeDuplicateIdentities(env)).merged_groups, 1);
