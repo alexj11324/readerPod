@@ -155,4 +155,26 @@ struct AppNetworkErrorCategoryTests {
             }
         }
     }
+
+    @Test("Discover cachedNotice strings remain concise enough for 1-2 lines on 375pt iPhones and Dynamic Type AX1-AX3")
+    func discoverCachedNoticesAreConcise() {
+        let categories: [AppNetworkErrorCategory] = [
+            .offline,
+            .timedOut,
+            .unauthorized,
+            .membershipUnavailable(serverMessage: nil),
+            .rateLimited(retryAfter: 30),
+            .serverUnavailable(statusCode: 503),
+            .decodeFailed,
+            .connectionInterrupted
+        ]
+        for category in categories {
+            let notice = category.presentation(context: .discover).cachedNotice
+            #expect(!notice.isEmpty, "Expected non-empty Discover cachedNotice for \(category)")
+            #expect(
+                notice.count <= 40,
+                "Discover cachedNotice '\(notice)' (\(notice.count) chars) is too verbose for compact toast display"
+            )
+        }
+    }
 }

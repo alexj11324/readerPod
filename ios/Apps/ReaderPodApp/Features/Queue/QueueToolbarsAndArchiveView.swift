@@ -200,14 +200,18 @@ public struct UndoToastBar: View {
             Text(message)
                 .font(.subheadline.weight(.medium))
                 .foregroundStyle(.white)
-                .lineLimit(1)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.vertical, 6)
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Button(action: onUndo) {
                 Text("Undo")
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(DesignTokens.Colors.toastAction)
+                    .fixedSize()
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
