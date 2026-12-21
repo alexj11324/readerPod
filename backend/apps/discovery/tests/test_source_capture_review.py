@@ -407,11 +407,19 @@ def test_read_source_capture_evidence_uses_settled_provenance_without_writing():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize(("disposition", "count", "status"), [
-    ("not_attempted", 0, "observation_incomplete"),
-    ("parsed", 1, "captured"),
+@pytest.mark.parametrize(("disposition", "raw", "observed", "count", "status", "reported"), [
+    ("not_attempted", None, None, 0, "observation_incomplete", None),
+    ("invalid_feed", None, None, 0, "observation_incomplete", None),
+    ("sampled", None, 3, 0, "observation_incomplete", None),
+    ("parsed", 5, 3, 0, "observation_incomplete", None),
+    ("parsed", 3, 3, None, "intake_unconfirmed", None),
+    ("parsed", 3, 3, 0, "zero_captured", 0),
+    ("parsed", 1, 1, 1, "captured", 1),
+    ("parsed", 7, 5, 2, "captured", 2),
 ])
-def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(disposition, count, status):
+def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(
+    disposition, raw, observed, count, status, reported,
+):
     import json
     from io import StringIO
 
@@ -423,19 +431,20 @@ def test_read_source_capture_evidence_distinguishes_nonattempt_and_capture(dispo
     settlement["outbox_fingerprint"] = "b" * 64
     publisher = next(row for row in settlement["publishers"] if row["publisher"] == ZERO)
     publisher.update(status=status, dispositions={disposition: 1}, durable_captured_distinct=count,
-                     incomplete_source_observations=int(disposition == "not_attempted"))
+                     incomplete_source_observations=int(raw is None or raw != observed))
     publisher["receipts"][0].update(
-        disposition=disposition, raw_entries=count or None, observed_distinct=count or None,
+        disposition=disposition, raw_entries=raw, observed_distinct=observed,
         durable_captured_distinct=count,
     )
-    source.update(generated_at=datetime(2026, 12, 16, 5, 1, tzinfo=UTC), item_identity_fingerprint="b" * 64,
+    source.update(generated_at=datetime(2026, 12, 16, 5, 1, tzinfo=UTC), item_count=max(1, count or 0),
+                  item_identity_fingerprint="b" * 64,
                   source_capture_digest=capture_settlement_digest(DAY, settlement))
     assert _upsert_edge_daily_run_ledger(DAY, DiscoverCatalogSyncRunSchema.model_validate(source))
     output = StringIO()
     call_command("read_source_capture_evidence", day=DAY, publisher=ZERO, stdout=output)
     value = json.loads(output.getvalue())
     assert value["status"] == status and value["dispositions"] == {disposition: 1}
-    assert value["durable_captured_distinct"] == (count or None)
+    assert value["durable_captured_distinct"] == reported
     assert value["evidence_digest"] == _evidence()["digest"]
     assert value["outbox_fingerprint"] == "b" * 64
     assert value["settlement_digest"] == source["source_capture_digest"]

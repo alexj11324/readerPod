@@ -519,15 +519,22 @@ def test_unsigned_shared_works_require_existing_credit_or_author_page(client, se
     )
 
 
-def test_partial_bibliography_extends_previous_pages_without_pruning(client):
+@pytest.mark.parametrize("pages", [
+    [(1,), (2,), (2,), (3,)],
+    [(3, 2), (1, 2), (3,), (1, 2, 3)],
+    [(2,), (4, 1), (2, 3), (1, 4)],
+])
+def test_partial_bibliography_extends_previous_pages_without_pruning(client, pages):
     name = "Ada Writer"
-    payload = snapshot(name=name, articles=[work(1, byline_authors=[name])])
-    payload["bibliography_incomplete"] = True
-    for page in (1, 2, 2, 3):
-        payload["articles"] = [work(page, byline_authors=[name])]
+    payload = snapshot(name=name, bibliography_incomplete=True)
+    expected: set[str] = set()
+    for page in pages:
+        payload["articles"] = [work(i, byline_authors=[name]) for i in page]
+        expected.update(row["url"] for row in payload["articles"])
         response = client.post(PATH, headers=AUTH, json=payload)
         assert response.status_code == 200, response.content
-        assert response.json()["article_count"] == page
+        assert response.json()["article_count"] == len(expected)
+        assert sorted(row["url"] for row in response.json()["articles"]) == sorted(expected)
 
 
 def test_namesake_on_same_publication_requires_author_specific_evidence_per_work(client):
