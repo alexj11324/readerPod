@@ -253,6 +253,7 @@ async function headReadingProof(
 export interface BoundedReadingProofOptions {
   urls: ReadonlySet<string>;
   maxWindowSize?: number;
+  maxConcurrency?: number;
   requestCache?: DiscoverRequestProofCache;
   observation?: {
     proofAvailable?(): void;
@@ -329,7 +330,7 @@ export async function prepareBoundedReadingFilter(
       const uniqueKeys = [...new Set(exact.map(readingKey))];
       let lastTransientError: unknown;
       let transientFailures = 0;
-      const headConcurrency = 16;
+      const headConcurrency = options.maxConcurrency ?? (maxWindowSize <= 20 ? 6 : 16);
       const retryIsolatedHead = uniqueKeys.length > 2;
       for (let i = 0; i < uniqueKeys.length; i += headConcurrency) {
         await Promise.all(uniqueKeys.slice(i, i + headConcurrency).map(async key => {
