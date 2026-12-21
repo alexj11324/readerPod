@@ -1,7 +1,9 @@
 """Run the build and consumer shell steps in fresh directories, without Xcode."""
 
+import itertools
 import json
 import os
+import random
 import shutil
 import subprocess
 import tempfile
@@ -10,7 +12,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = "ReaderPod-RuntimeAPI.xctestproducts"
-INPUTS = "ReaderPod-RuntimeAPI.inputs.tar"
 CONSUMERS = ("ios-app-unit-tests", "ios-ui-tests")
 
 
@@ -44,12 +45,23 @@ class RuntimeInputTests(unittest.TestCase):
         (cls.files / "build").mkdir()
         # Read the same commit as CI, writing only to our temporary build folder.
         git_dir = run("git", "rev-parse", "--absolute-git-dir").stdout.strip()
-        run("env", f"GIT_DIR={git_dir}", "bash", "-c", package["run"], root=cls.files, sha=cls.sha)
         (cls.files / PRODUCT).mkdir()
-        (cls.files / PRODUCT / "fixture").write_text("compiled")
+        fixture = cls.files / PRODUCT / "fixture"
+        fixture.write_bytes(b"\0compiled\xff")
+        fixture.chmod(0o755)
+        (cls.files / PRODUCT / "link").symlink_to("fixture")
+        # A linked framework can appear in multiple bundles. The copies must
+        # ship together without paying for the same binary three times.
+        cls.framework = random.Random(810).randbytes(4 * 1024 * 1024)
+        cls.bundles = ("App", "Extension", "TestRunner")
+        for name in cls.bundles:
+            bundle = cls.files / PRODUCT / name
+            bundle.mkdir()
+            (bundle / "Shared").write_bytes(cls.framework)
         run("tar", "-cf", f"build/{PRODUCT}.tar", PRODUCT, root=cls.files)
+        run("env", f"GIT_DIR={git_dir}", "bash", "-c", package["run"], root=cls.files, sha=cls.sha)
 
-    def extract(self, job, *, sha=None, missing=None):
+    def extract(self, job, *, sha=None, missing=None, truncated=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -62,9 +74,17 @@ class RuntimeInputTests(unittest.TestCase):
                 dest = root / download["path"] / Path(path).name
                 dest.parent.mkdir(exist_ok=True)
                 shutil.copy(self.files / path, dest)
+                if dest.name == truncated:
+                    with dest.open("r+b") as stream:
+                        stream.truncate(dest.stat().st_size - 1)
         extract = next(s for s in steps if s.get("id") == "extract-inputs")
         result = run("bash", "-c", extract["run"], root=root, sha=sha or self.sha, check=False)
         return root, result
+
+    def test_repeated_frameworks_cost_less_than_two_full_copies(self):
+        product_files = [self.files / path for path in self.upload["path"].splitlines() if PRODUCT in path]
+        self.assertTrue(product_files)
+        self.assertLess(sum(p.stat().st_size for p in product_files), 2 * len(self.framework))
 
     def test_fresh_simulator_gets_products_sources_and_diagnostics(self):
         tracked = set(run("git", "ls-tree", "-r", "--name-only", "HEAD", "--", "ios").stdout.splitlines())
@@ -77,7 +97,12 @@ class RuntimeInputTests(unittest.TestCase):
             with self.subTest(job=job):
                 root, result = self.extract(job)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual((root / "build" / PRODUCT / "fixture").read_text(), "compiled")
+                product = root / "build" / PRODUCT
+                self.assertEqual((product / "link").readlink(), Path("fixture"))
+                self.assertEqual((product / "link").read_bytes(), (self.files / PRODUCT / "fixture").read_bytes())
+                self.assertTrue(os.access(product / "fixture", os.X_OK))
+                for bundle in self.bundles:
+                    self.assertEqual((product / bundle / "Shared").read_bytes(), self.framework)
                 files = {str(p.relative_to(root)) for p in (root / "ios").rglob("*") if p.is_file()}
                 self.assertEqual(files, tracked - fonts)
                 check = run(
@@ -94,12 +119,69 @@ class RuntimeInputTests(unittest.TestCase):
                 self.assertEqual(json.loads((root / "report.json").read_text())["commit_sha"], self.sha)
 
     def test_rejects_wrong_revision_or_incomplete_download_before_testing(self):
+        variants = [{"sha": "wrong-revision"}]
+        for path in self.upload["path"].splitlines():
+            variants.extend([{"missing": Path(path).name}, {"truncated": Path(path).name}])
         for job in CONSUMERS:
-            for params in ({"sha": "wrong-revision"}, {"missing": INPUTS}, {"missing": PRODUCT + ".tar"}):
+            for params in variants:
                 with self.subTest(job=job, params=params):
                     root, result = self.extract(job, **params)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "build" / PRODUCT).exists())
+
+    def test_ui_retries_in_the_archived_verifier(self):
+        root, result = self.extract("ios-ui-tests")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = root / "summary.md"
+
+        def verify(lines, *, retries, succeeds, other_log=None):
+            summary.write_text("")
+            (root / "attempts.log").write_text("\n".join(lines) + "\n")
+            extra = []
+            if other_log:
+                (root / "other.log").write_text(other_log + "\n")
+                extra = ["--require-clean-runtime-log", "other.log"]
+            result = run(
+                "env", f"GITHUB_STEP_SUMMARY={summary}", "bash", "scripts/verify-apple-gates.sh",
+                "--ci-mode", "--require-clean-runtime-log", "attempts.log", "--json-report", "report.json",
+                *extra, root=root, sha=self.sha, check=False,
+            )
+            self.assertEqual(result.returncode, 0 if succeeds else 1, result.stderr)
+            report = json.loads((root / "report.json").read_text())
+            self.assertCountEqual(report["ui_tests_passed_on_retry"], retries)
+            bullets = [line for line in summary.read_text().splitlines() if line.startswith("- ")]
+            self.assertCountEqual(bullets, [f"- `{test}`" for test in retries])
+            warnings = [line for line in result.stdout.splitlines() if line.startswith("::warning::")]
+            self.assertEqual(len(warnings), len(retries))
+            for test in retries:
+                self.assertTrue(any(test in line for line in warnings))
+            return result.stderr
+
+        def event(suite, outcome):
+            return f"Test Case '-[ReaderPodUITests.{suite} testOpen]' {outcome} (1.023 seconds)."
+
+        failure, success = event("One", "failed"), event("One", "passed")
+        verify([f"Log text: {failure}", success], retries=[], succeeds=True)
+        verify([failure, success, success], retries=["One/testOpen"], succeeds=True)
+        verify([failure, success, failure], retries=[], succeeds=False, other_log=success)
+
+        # Two suites share a method name. Every combination must classify each independently.
+        for a, b, c, d in itertools.product(("failed", "passed"), repeat=4):
+            with self.subTest(first=(a, b), last=(c, d)):
+                lines = [event("One", a), event("Two", b), event("One", c), event("Two", d)]
+                recovered = [
+                    f"{suite}/testOpen" for suite, first, last in (("One", a, c), ("Two", b, d))
+                    if first == "failed" and last == "passed"
+                ]
+                verify(lines, retries=recovered, succeeds=c == d == "passed")
+
+        for fault in (
+            "SIGABRT", "EXC_BAD_ACCESS", "Main Thread Checker: issue", "Thread Performance Checker: issue",
+            "ERROR: AddressSanitizer: issue", "WARNING: ThreadSanitizer: issue", "UndefinedBehaviorSanitizer",
+        ):
+            with self.subTest(fault=fault):
+                errors = verify([failure, fault, success], retries=["One/testOpen"], succeeds=False)
+                self.assertIn("[ci_runtime_fault:", errors)
 
 
 if __name__ == "__main__":

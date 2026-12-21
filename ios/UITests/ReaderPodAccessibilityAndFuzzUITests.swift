@@ -67,6 +67,7 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
     func testColdReaderShowsNoImportIdentifierOrContentActions() {
         app.launchArguments = ["--acceptance-screen", "reader_loading"]
         app.launch()
+        waitForForeground()
         let skeleton = app.descendants(matching: .any)["reader.loading"].firstMatch
         XCTAssertTrue(skeleton.waitForExistence(timeout: 10))
         XCTAssertFalse(app.staticTexts["1234567890123456789"].exists)
