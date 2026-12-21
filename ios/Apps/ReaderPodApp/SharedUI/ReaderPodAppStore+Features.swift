@@ -465,11 +465,26 @@ public extension ReaderPodAppStore {
             if existing.state != .queue {
                 moveItem(existing.id, to: .queue)
             }
+            if let existingIdx = items.firstIndex(where: { $0.id == existing.id }) {
+                var mergedExisting = items[existingIdx]
+                syncReadingStateAndProgress(from: item, into: &mergedExisting)
+                items[existingIdx] = mergedExisting
+                rekeyAnnotations(
+                    fromItemID: item.id,
+                    oldArticleID: item.articleID,
+                    toItemID: mergedExisting.id,
+                    newArticleID: mergedExisting.articleID,
+                    title: mergedExisting.title,
+                    sourceDomain: mergedExisting.sourceDomain
+                )
+                persist(mergedExisting, includeContent: false)
+                return mergedExisting
+            }
             return self.item(for: existing.id) ?? existing
         }
 
         let topOrder = (items.filter { $0.state == .queue }.map(\.queueOrder).min() ?? 1000.0) - 100.0
-        let newItem = LibraryItemViewModel(
+        var newItem = LibraryItemViewModel(
             id: UUID().uuidString,
             articleID: item.articleID,
             sourceType: item.sourceType,
@@ -501,6 +516,7 @@ public extension ReaderPodAppStore {
             bodyCompleteness: item.bodyCompleteness,
             contentVersion: item.contentVersion
         )
+        syncReadingStateAndProgress(from: item, into: &newItem)
         items.insert(newItem, at: 0)
         rekeyAnnotations(
             fromItemID: item.id,

@@ -133,6 +133,7 @@ public struct ArticleReaderView: View {
         }
         self._scrollMetrics = State(initialValue: metrics)
         self._scrollPositionBox = State(initialValue: posBox)
+        self._hnStore = State(initialValue: HackerNewsDiscussionStore(canonicalURL: resolvedItem.canonicalURL))
 
         if initialShowAppearance {
             self._activeSheet = State(initialValue: .appearance)
@@ -790,6 +791,8 @@ public struct ArticleReaderView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .background || newPhase == .inactive {
                     flushPendingReadingProgress(force: true)
+                    LiveTranslationCache.shared.scheduleFlushPendingPersistence()
+                    Task { await ImageAspectRatioCache.shared.flushPendingPersistence() }
                 }
             }
             .onChange(of: isShowingAuthorDetail) { wasShowing, isShowing in
@@ -806,6 +809,7 @@ public struct ArticleReaderView: View {
                 centeredBlockLocatorID = nil; firstVisibleBlockLocatorID = nil; resolvedMastheadSiteName = nil
                 resetRelatedNotesState()
                 let nextItem = liveItem
+                _ = hnStore.hydrateFromMemoryCache(url: nextItem.canonicalURL)
                 let nextBlocks = Self.computeDisplayBlocks(for: nextItem)
                 let nextAwaiting = Self.resolveAwaitingExtraction(
                     for: nextItem,

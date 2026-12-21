@@ -255,7 +255,13 @@ extension ArticleReaderView {
     }
 
     static var cachedImageHeightProvider: (URL, CGFloat, CGFloat) -> CGFloat? {
-        { _, _, _ in nil }
+        { url, contentWidth, maxHeight in
+            ImageAspectRatioCache.shared.fittedHeight(
+                for: url,
+                contentWidth: contentWidth,
+                maxHeight: maxHeight
+            )
+        }
     }
 
     func activeContentColumnWidth() -> CGFloat {
