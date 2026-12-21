@@ -487,6 +487,51 @@ def test_shared_publication_only_credits_proven_works_under_replay(client, seed)
         assert not profile.same_as_urls
 
 
+@pytest.mark.parametrize("personal", [False, True], ids=["shared", "personal"])
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_mixed_feed_credits_survive_primary_byline_and_replay_order(client, personal, position):
+    """#717. The feed's first author is only one of the explicit credits."""
+    name, guest = "Ada Writer", "Grace Guest"
+
+    def signed(index, *credits, **fields):
+        return work(index, author_name=credits[0], byline_authors=list(credits), **fields)
+
+    earlier = signed("earlier", name)
+    retained = signed("retained", name)
+    payload = snapshot(
+        name=name, is_personal_site=personal, is_multi_author=not personal,
+        enrichment_status="ready", articles=[earlier, retained, signed("revised", name)],
+    )
+    initial = client.post(PATH, headers=AUTH, json=payload)
+    assert initial.status_code == 200, initial.content
+    assert initial.json()["is_personal_site"] is personal
+
+    credits = [guest, "Robin Reporter"]
+    credits.insert(position, name)
+    joint = signed("joint", *credits)
+    revised = signed("revised", *credits, title="Corrected joint essay")
+    solo = signed("solo", name)
+    unsigned = work("unsigned", evidence_url=payload["feed_url"])
+    rows = [
+        signed("guest", guest), signed("retained", guest, title="Unrelated report"),
+        joint, unsigned, signed("revised", guest, title="Incorrect revision"), solo, revised,
+    ]
+    accepted = [earlier, retained, joint, solo, revised]
+    if personal:
+        accepted.append(unsigned)
+    expected = sorted((row["url"], row["title"]) for row in accepted)
+    for batch in (rows, rows[::-1], rows):
+        response = client.post(PATH, headers=AUTH, json={**payload, "articles": batch})
+        assert response.status_code == 200, response.content
+        body = response.json()
+        assert body["is_personal_site"] is personal
+        assert body["enrichment_status"] == "partial"
+        assert body["article_count"] == len(expected)
+        assert sorted((row["url"], row["title"]) for row in body["articles"]) == expected
+        saved = AuthorArticle.objects.filter(author_id=payload["author_id"])
+        assert sorted(saved.values_list("canonical_url", "title")) == expected
+
+
 @pytest.mark.parametrize("seed", range(5))
 def test_unsigned_shared_works_require_existing_credit_or_author_page(client, seed):
     from random import Random
