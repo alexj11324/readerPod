@@ -589,7 +589,11 @@ public extension ReaderPodAppStore {
         let targetURL = isLegacyPaywallNeedingHeal
             ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
             : URL(string: item.canonicalURL)
-        let shouldAttemptRetry = forceRetry && !Self.hasReadableArticleBody(item)
+        let shouldAttemptRetry = forceRetry && (
+            (item.accessState != .publicFull && item.accessState != .authorizedFull)
+                || effectiveBodyCompleteness != .full
+                || !Self.hasReadableArticleBody(item)
+        )
         guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal || shouldAttemptRetry,
               let url = targetURL,
               let scheme = url.scheme?.lowercased(),
@@ -724,24 +728,27 @@ public extension ReaderPodAppStore {
             guard !Self.hasReadableArticleBody(updated) else {
                 return updated
             }
-            updated.accessState = .fetchFailed
+            let hasReadableExcerpt = !Self.readableProseBlocks(in: updated.blocks).isEmpty
             updated.fallbackReason = "unreadable_content"
-            updated.bodyCompleteness = .empty
-            updated.blocks = []
             updated.importStatus = "failed"
+            if hasReadableExcerpt {
+                updated.accessState = .partialExtraction
+                updated.bodyCompleteness = (updated.bodyCompleteness == .partial) ? .partial : .summaryOnly
+            } else {
+                updated.accessState = .fetchFailed
+                updated.bodyCompleteness = .empty
+                updated.blocks = []
+            }
         case .failure(let error):
             guard !Self.hasReadableArticleBody(updated) else {
                 return updated
             }
-            let hasSummaryStub = updated.blocks.contains {
-                $0.locatorID == "blk_0001_summary"
-                    && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
+            let hasReadableExcerpt = !Self.readableProseBlocks(in: updated.blocks).isEmpty
             updated.fallbackReason = error.localizedDescription
             updated.importStatus = "failed"
-            if hasSummaryStub {
+            if hasReadableExcerpt {
                 updated.accessState = .partialExtraction
-                updated.bodyCompleteness = .summaryOnly
+                updated.bodyCompleteness = (updated.bodyCompleteness == .partial) ? .partial : .summaryOnly
             } else {
                 updated.accessState = .fetchFailed
                 updated.bodyCompleteness = .empty

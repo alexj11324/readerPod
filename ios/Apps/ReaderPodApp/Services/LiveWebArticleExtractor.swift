@@ -305,13 +305,14 @@ public enum LiveWebArticleExtractor {
         return true
     }
 
-    /// Testable ADR-0307 extraction pipeline separating ReaderPod product admission failures
-    /// (`.signInRequired`, fail-closed — never bypassing admission with anonymous direct fetch)
+    /// Production & testable ADR-0307 extraction pipeline separating ReaderPod product admission
+    /// failures (`.signInRequired`, fail-closed — never bypassing admission with anonymous direct fetch)
     /// from upstream publisher HTTP errors (`.httpStatus(401)` etc.) and admitted Edge->direct fallback.
     static func runAdmittedExtractionPipeline<Lease: Sendable>(
         url: URL,
         requireAdmission: @Sendable () async throws -> Lease,
         hasAdmission: @escaping @Sendable (Lease) async -> Bool,
+        extractSpecialized: @Sendable (URL) async -> ExtractedWebArticle? = { _ in nil },
         extractViaEdge: @Sendable (URL, Lease) async throws -> ExtractedWebArticle?,
         extractDirect: @Sendable (URL, Lease) async throws -> Result<ExtractedWebArticle, ExtractionError>
     ) async -> Result<ExtractedWebArticle, ExtractionError> {
@@ -323,6 +324,9 @@ public enum LiveWebArticleExtractor {
             return try await ReaderPodProductRequest.withCurrentAdmission({
                 await hasAdmission(lease)
             }) {
+                if let specialized = await extractSpecialized(url) {
+                    return .success(specialized)
+                }
                 let edgeExtracted = try await extractViaEdge(url, lease)
                 if let edgeExtracted,
                    !shouldFallbackToDirectFetch(afterEdgeResult: edgeExtracted, url: url) {
@@ -340,45 +344,34 @@ public enum LiveWebArticleExtractor {
     /// Typed extraction entrypoint returning `Result<ExtractedWebArticle, ExtractionError>` so callers can
     /// mark unreachable/404/unreadable items as `"failed"` instead of leaving them stuck in `"queued"`.
     public static func fetchAndExtractResult(url: URL) async -> Result<ExtractedWebArticle, ExtractionError> {
-        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
-            return .failure(.invalidURL)
-        }
-
-        do {
-            let lease = try await LiveServicesManager.requireProductAdmission()
-            let result = try await ReaderPodProductRequest.withCurrentAdmission({
-                await LiveServicesManager.hasProductAdmission(lease)
-            }) {
-                try await fetchAndExtractForAdmittedSession(url: url, lease: lease)
-            }
-            return result
-        } catch let error as URLError where error.code == .userAuthenticationRequired {
-            return .failure(.signInRequired)
-        } catch {
-            return .failure(.networkFailure(error.localizedDescription))
-        }
+        await runAdmittedExtractionPipeline(
+            url: url,
+            requireAdmission: { try await LiveServicesManager.requireProductAdmission() },
+            hasAdmission: { lease in await LiveServicesManager.hasProductAdmission(lease) },
+            extractSpecialized: { targetURL in await extractSpecializedSourceIfApplicable(url: targetURL) },
+            extractViaEdge: { targetURL, lease in try await extractViaEdgeWorker(url: targetURL, lease: lease) },
+            extractDirect: { targetURL, lease in try await fetchDirectAfterEdgeFallback(url: targetURL, lease: lease) }
+        )
     }
 
-    private static func fetchAndExtractForAdmittedSession(
-        url: URL, lease: LiveServicesManager.ProductReadLease
-    ) async throws -> Result<ExtractedWebArticle, ExtractionError> {
+    private static func extractSpecializedSourceIfApplicable(url: URL) async -> ExtractedWebArticle? {
         // 1. Direct audio file URLs (.mp3, .m4a, .wav, .aac) — avoid downloading full media payload.
         if isDirectAudioURL(url) {
-            return .success(makeDirectAudioArticle(url: url))
+            return makeDirectAudioArticle(url: url)
         }
 
         // 1b. Apple Podcasts URLs (podcasts.apple.com/.../id123456?i=...) — resolve real show/episode
         // title, author, artwork, duration, direct MP3/M4A episodeUrl, and show notes via iTunes Lookup API.
         if let host = url.host?.lowercased(), host.contains("podcasts.apple.com"),
            let applePodcast = await extractApplePodcast(url: url) {
-            return .success(applePodcast)
+            return applePodcast
         }
 
         // 1c. YouTube URLs (youtube.com / youtu.be) — extract video metadata and captionTracks.
         if let host = url.host?.lowercased(),
            (host.contains("youtube.com") || host == "youtu.be" || host.hasSuffix(".youtu.be")),
            let ytArticle = await extractYouTube(url: url) {
-            return .success(ytArticle)
+            return ytArticle
         }
 
         // 1d. X / Twitter Posts & X Articles (x.com / twitter.com) — resolve clean title, real author,
@@ -386,17 +379,15 @@ public enum LiveWebArticleExtractor {
         if let host = url.host?.lowercased(),
            (host == "x.com" || host.hasSuffix(".x.com") || host == "twitter.com" || host.hasSuffix(".twitter.com")),
            let xArticle = await extractXPostOrArticle(url: url) {
-            return .success(xArticle)
+            return xArticle
         }
 
-        // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
-        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio),
-        // unavailable, or Edge hit a publisher datacenter block (`fetch_failed`) on a public URL.
-        let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease)
-        if let edgeExtracted,
-           !shouldFallbackToDirectFetch(afterEdgeResult: edgeExtracted, url: url) {
-            return .success(edgeExtracted)
-        }
+        return nil
+    }
+
+    private static func fetchDirectAfterEdgeFallback(
+        url: URL, lease: LiveServicesManager.ProductReadLease
+    ) async throws -> Result<ExtractedWebArticle, ExtractionError> {
 
         // 1g. Client-side paywall allowlist fallback: for non-allowlisted paywalled hosts when Edge is
         // unavailable, return a clean paywall handoff record rather than attempting paywall bypass or

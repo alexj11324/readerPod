@@ -345,5 +345,10 @@ struct ReaderScrollPerformanceContractTests {
         #expect(markFailedBlock.contains("updated.accessState = .fetchFailed"))
         #expect(markFailedBlock.contains("Self.hasReadableArticleBody(updated)"))
         #expect(!markFailedBlock.contains("Open the original link in Safari or retry later."), "Never dump unlocalized mixed-language error prose into article blocks")
+
+        // 4. Production fetchAndExtractResult MUST delegate directly to runAdmittedExtractionPipeline (zero shadow test copy).
+        let extractorSource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Services/LiveWebArticleExtractor.swift")
+        let fetchEntrypointBlock = try extractBlock(containing: "public static func fetchAndExtractResult(", in: extractorSource)
+        #expect(fetchEntrypointBlock.contains("runAdmittedExtractionPipeline("))
     }
 }

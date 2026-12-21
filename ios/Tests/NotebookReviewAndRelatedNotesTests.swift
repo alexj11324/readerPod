@@ -606,23 +606,211 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
         ]
         XCTAssertTrue(ArticleReaderView.computeDisplayBlocks(for: legacyCorrupted).isEmpty)
 
-        // 2. Full readable article (even with stale importStatus/unknown completeness) MUST NEVER be clobbered!
-        var river = try XCTUnwrap(ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }))
-        river.importStatus = "fallback"
-        river.bodyCompleteness = .unknown
-        store.items.insert(river, at: 0)
+        // 2. Genuine complete readable article (both explicit .full and legacy ready/.unknown) MUST NEVER be clobbered!
+        var fullRiver = try XCTUnwrap(ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }))
+        fullRiver.importStatus = "fallback"
+        fullRiver.bodyCompleteness = .full
+        store.items.insert(fullRiver, at: 0)
 
         store.markExtractionFailed(
-            targetID: river.id,
-            fallbackLocalID: river.id,
+            targetID: fullRiver.id,
+            fallbackLocalID: fullRiver.id,
             error: .httpStatus(401),
             showBanner: false
         )
 
-        let preserved = try XCTUnwrap(store.items.first(where: { $0.id == river.id }))
-        XCTAssertEqual(preserved.accessState, .publicFull, "Readable article must never be downgraded to .fetchFailed")
-        XCTAssertEqual(preserved.importStatus, "fallback", "Readable article importStatus must not be clobbered to failed")
-        XCTAssertEqual(preserved.blocks.count, river.blocks.count)
+        let preserved = try XCTUnwrap(store.items.first(where: { $0.id == fullRiver.id }))
+        XCTAssertEqual(preserved.accessState, .publicFull, "Readable full article must never be downgraded to .fetchFailed")
+        XCTAssertEqual(preserved.importStatus, "fallback", "Readable full article importStatus must not be clobbered to failed")
+        XCTAssertEqual(preserved.blocks.count, fullRiver.blocks.count)
+
+        var legacyReadyRiver = try XCTUnwrap(ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-1" }))
+        legacyReadyRiver.bodyCompleteness = .unknown
+        legacyReadyRiver.importStatus = "ready"
+        XCTAssertTrue(ReaderPodAppStore.hasReadableArticleBody(legacyReadyRiver))
+
+        // 2a. Heading + truncated teaser or long truncated RSS snippet MUST NOT be classified as a complete readable body.
+        let headingAndTeaser = LibraryItemViewModel(
+            id: "item-rss-teaser",
+            articleID: "art-rss-teaser",
+            sourceType: .web,
+            canonicalURL: "https://example.org/rss-teaser",
+            sourceDomain: "example.org",
+            title: "Short Teaser",
+            authors: ["Writer"],
+            summary: "Short teaser... Read more",
+            state: .inbox,
+            queueOrder: 20,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "h0", position: 0, blockType: "heading", level: 1, plainText: "Short Teaser"),
+                ContentBlock(locatorID: "p1", position: 1, blockType: "paragraph", plainText: "Short teaser... Read more")
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .summaryOnly
+        )
+        XCTAssertFalse(ReaderPodAppStore.hasReadableArticleBody(headingAndTeaser))
+
+        // 2b. Multi-block / 240+ char truncated RSS stub failing extraction preserves excerpts AND records .partialExtraction + fallbackReason.
+        let truncatedLongStub = LibraryItemViewModel(
+            id: "item-rss-truncated-stub",
+            articleID: "art-rss-truncated-stub",
+            sourceType: .web,
+            canonicalURL: "https://example.org/rss-stub",
+            sourceDomain: "example.org",
+            title: "Truncated RSS Story",
+            authors: ["Writer"],
+            summary: "First excerpt paragraph",
+            state: .inbox,
+            queueOrder: 30,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "stub_0", position: 0, blockType: "paragraph", plainText: String(repeating: "Detailed summary prose sentence. ", count: 6)),
+                ContentBlock(locatorID: "stub_1", position: 1, blockType: "paragraph", plainText: "Continued teaser excerpt ... 查看全文")
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .partial
+        )
+        XCTAssertFalse(ReaderPodAppStore.hasReadableArticleBody(truncatedLongStub))
+        store.items.insert(truncatedLongStub, at: 0)
+        store.markExtractionFailed(
+            targetID: truncatedLongStub.id,
+            fallbackLocalID: truncatedLongStub.id,
+            error: .signInRequired,
+            showBanner: false
+        )
+        let failedStub = try XCTUnwrap(store.items.first(where: { $0.id == truncatedLongStub.id }))
+        XCTAssertEqual(failedStub.accessState, .partialExtraction, "Failed truncated RSS stub must downgrade from .publicFull to .partialExtraction")
+        XCTAssertEqual(failedStub.importStatus, "failed")
+        XCTAssertEqual(failedStub.fallbackReason, ExtractionError.signInRequired.localizedDescription)
+        XCTAssertEqual(failedStub.bodyCompleteness, .partial)
+        XCTAssertEqual(failedStub.blocks.count, 2, "Truncated RSS stub must keep its readable excerpts intact")
+
+        // 2d. [cover, "Queued for extraction..."] has zero readable prose -> .fetchFailed, .empty, blocks = [] (never "Preview Only").
+        let coverPlusQueued = LibraryItemViewModel(
+            id: "item-cover-queued",
+            articleID: "art-cover-queued",
+            sourceType: .web,
+            canonicalURL: "https://example.org/cover-only",
+            sourceDomain: "example.org",
+            title: "Cover Only Queued",
+            authors: ["Writer"],
+            summary: placeholderText,
+            state: .queue,
+            queueOrder: 40,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "cov_0", position: 0, blockType: "cover", plainText: "", mediaRef: "https://example.org/hero.jpg"),
+                ContentBlock(locatorID: "q_1", position: 1, blockType: "paragraph", plainText: placeholderText)
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .empty
+        )
+        store.items.insert(coverPlusQueued, at: 0)
+        store.markExtractionFailed(
+            targetID: coverPlusQueued.id,
+            fallbackLocalID: coverPlusQueued.id,
+            error: .signInRequired,
+            showBanner: false
+        )
+        let failedCoverOnly = try XCTUnwrap(store.items.first(where: { $0.id == coverPlusQueued.id }))
+        XCTAssertEqual(failedCoverOnly.accessState, .fetchFailed, "Cover + queued placeholder must become .fetchFailed, never .partialExtraction")
+        XCTAssertEqual(failedCoverOnly.bodyCompleteness, .empty)
+        XCTAssertEqual(failedCoverOnly.importStatus, "failed")
+        XCTAssertTrue(failedCoverOnly.blocks.isEmpty)
+    }
+
+    func testExplicitForceRetryExecutesOnPartialBannerItemWithoutNoOp() async throws {
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil, overrideOnboardingCompleted: true)
+
+        // 2c. A <5-block partial item displaying AccessStateBannerView (non-full accessState / completeness)
+        //     must execute extraction when the user explicitly taps Retry (forceRetry: true), updating failure state
+        //     instead of silently no-oping while still preserving its readable excerpts.
+        let partialItem = LibraryItemViewModel(
+            id: "item-partial-retry",
+            articleID: "art-partial-retry",
+            sourceType: .web,
+            canonicalURL: "https://example.org/partial-retry",
+            sourceDomain: "example.org",
+            title: "Partial Extraction Item",
+            authors: ["Writer"],
+            summary: "Excerpt summary",
+            state: .queue,
+            queueOrder: 50,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .partialExtraction,
+            fallbackReason: "http200_incomplete",
+            importStatus: "fallback",
+            estimatedMinutes: 2,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(locatorID: "p0", position: 0, blockType: "paragraph", plainText: "First partial paragraph from publisher."),
+                ContentBlock(locatorID: "p1", position: 1, blockType: "paragraph", plainText: "Second partial paragraph from publisher.")
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .partial
+        )
+
+        // Preview path (not in store.items) with forceRetry: true must execute and update fallbackReason & importStatus.
+        let retriedPreview = await store.extractPreviewItem(partialItem, forceRetry: true)
+        XCTAssertEqual(retriedPreview.importStatus, "failed")
+        XCTAssertEqual(retriedPreview.accessState, .partialExtraction)
+        XCTAssertEqual(retriedPreview.fallbackReason, ExtractionError.signInRequired.localizedDescription)
+        XCTAssertEqual(retriedPreview.blocks.count, 2, "Retry failure must keep existing partial excerpts intact")
+
+        // Persisted store path (ensureExtractedIfPlaceholder with forceRetry: true) must likewise execute.
+        store.items.insert(partialItem, at: 0)
+        await store.ensureExtractedIfPlaceholder(for: partialItem.id, forceRetry: true)
+        let retriedStored = try XCTUnwrap(store.items.first(where: { $0.id == partialItem.id }))
+        XCTAssertEqual(retriedStored.importStatus, "failed")
+        XCTAssertEqual(retriedStored.accessState, .partialExtraction)
+        XCTAssertEqual(retriedStored.fallbackReason, ExtractionError.signInRequired.localizedDescription)
+        XCTAssertEqual(retriedStored.blocks.count, 2)
     }
 
     func testSeedCatalogAndPreviewExtractionNeverClobberFullBodyArticles() async throws {
