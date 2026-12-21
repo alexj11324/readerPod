@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import worker from "../index.ts";
 
 import {
   DJANGO_CONTAINER_STEP_TIMEOUT,
@@ -70,6 +71,44 @@ test("legacy import-job queue messages use the backend worker-secret contract", 
     });
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test("#166: mixed RSS import deliveries retry only active leases and preserve each job on replay", async () => {
+  const jobs = [0, 1, 2].map(i => ({
+    kind: "import_job", jobId: "job-" + i, url: "https://example.org/" + i,
+    userId: "owner-" + i, sourceType: "web", idempotencyKey: "rss-import:f:job-" + i,
+  }));
+  for (let mask = 1; mask < 2 ** jobs.length - 1; mask++) {
+    const pending = jobs.filter((_, i) => mask & (1 << i));
+    const leased = new Set(pending.map(job => job.jobId));
+    const requests = [];
+    const env = {
+      IMPORT_QUEUE: {}, RSS_QUEUE: {}, WORKER_SHARED_SECRET: "test-only",
+      INGESTION_DLQ: { send: async () => assert.fail("an active lease is retryable") },
+      DJANGO_BACKEND: { async __fetch(request) {
+        const body = await request.json();
+        requests.push([body.job_id, body.url, body.user_id, body.idempotency_key, request.headers.get("Idempotency-Key")]);
+        if (leased.delete(body.job_id)) {
+          return jsonResponse({ code: "import_processing_in_progress" }, 503);
+        }
+        return jsonResponse({ job_id: body.job_id, status: "completed", deduplicated: true });
+      } },
+    };
+    for (const [attempts, batch] of [[1, jobs], [2, pending]]) {
+      const messages = batch.map(job => ({
+        body: { ...job }, id: job.jobId + "-" + attempts, attempts, events: [],
+        ack() { this.events.push("ack"); },
+        retry() { this.events.push("retry"); },
+      }));
+      await worker.queue({ queue: IMPORT_JOBS_QUEUE_NAME, messages }, env, {});
+      for (const [i, message] of messages.entries()) {
+        const retry = attempts === 1 && pending.includes(batch[i]);
+        assert.deepEqual(message.events, [retry ? "retry" : "ack"], message.id);
+      }
+    }
+    assert.deepEqual(requests.sort(), [...jobs, ...pending].map(job =>
+      [job.jobId, job.url, job.userId, job.idempotencyKey, job.idempotencyKey]).sort());
   }
 });
 

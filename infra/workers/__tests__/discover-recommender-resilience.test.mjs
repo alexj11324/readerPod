@@ -806,6 +806,49 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     }
   });
 
+  it("#814: a failed publication read rechecks eligibility and falls back only in the same bucket for five minutes", async t => {
+    const start = Date.UTC(2026, 11, 20, 12);
+    t.mock.timers.enable({ apis: ["Date"], now: start });
+    const snapshot = makePublishedCatalog({ count: 40, independentCount: 0 });
+    const bucket = makeCasMemoryR2Bucket({ [PUBLISHED_READING_KEY]: JSON.stringify(snapshot) });
+    seedProofs(bucket, snapshot.items);
+    const env = { CONTENT_BUCKET: bucket, DISCOVER_PUBLIC_READING: "true", DISCOVER_READ_ONLY_PUBLICATION: "true" };
+    const feed = async (status = 200) => {
+      const response = await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"), env);
+      assert.equal(response.status, status);
+      if (status === 503) return;
+      const cards = (await response.json()).sections.flatMap(section => section.cards);
+      assert.ok(cards.length >= 20);
+      return cards;
+    };
+    const [first] = await feed();
+    await rssOnlyOrigins(bucket, [first.source_domain]);
+    const get = bucket.get.bind(bucket);
+    const outage = t.mock.method(bucket, "get", async key => {
+      if (key === PUBLISHED_READING_KEY) throw new Error("publication temporarily unavailable");
+      return get(key);
+    });
+    assert.equal(await publishedReading({ ...env, CONTENT_BUCKET: { ...bucket } }), null);
+    for (const elapsed of [1, 60_000, 299_999]) {
+      t.mock.timers.setTime(start + elapsed);
+      const cached = await publishedReading(env);
+      assert.ok(cached, "the official edition remains available after " + elapsed + " ms");
+      assert.deepEqual(cached.items, snapshot.items.filter(item => item.source_domain !== first.source_domain));
+      assert.equal(cached.item_count, snapshot.item_count - 1);
+      assert.ok((await feed()).every(card => card.source_domain !== first.source_domain));
+    }
+    t.mock.timers.tick(1);
+    assert.equal(await publishedReading(env), null, "fallback hits must not extend the deadline");
+    await feed(503);
+    outage.mock.restore();
+    const next = makePublishedCatalog({ count: 24, independentCount: 0 });
+    await bucket.put(PUBLISHED_READING_KEY, next);
+    assert.equal((await publishedReading(env)).generated_at, next.generated_at);
+    await feed();
+    await bucket.delete(PUBLISHED_READING_KEY);
+    assert.equal(await publishedReading(env), null, "an explicit removal is not a transient failure");
+  });
+
   it("P0-6: R2 read errors degrade gracefully (zero uncaught HTTP 500s) and single-URL transient HEAD errors only drop that URL", async () => {
     const failingBucket = {
       async get() {
