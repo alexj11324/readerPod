@@ -5110,6 +5110,48 @@ for (const legacyHasResult of [true, false]) {
   });
 }
 
+test("#814: a temporary origin outage reuses only unexpired approvals without extending their lifetime", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(now) });
+  const hour = 3600_000;
+  const ages = [18 * hour - 1, 18 * hour, 24 * hour, 48 * hour - 1, 48 * hour];
+  const from = await priorPool(t, ages.length);
+  const f = await nextPool(t, from, 0);
+  f.items.push(...from.f.items);
+  f.snapshot.item_count = f.items.length;
+  await f.save();
+  const proofs = f.items.map(({ canonical_url }, i) => {
+    const proof = f.bucket.store.get(readingKey(canonical_url));
+    proof.uploaded = new Date(Date.now() - ages[i]);
+    return [proof.etag, proof.uploaded.getTime()];
+  });
+  f.origin = () => new Response(null, { status: 503 });
+  const jobs = await startFree(f);
+  assert.equal(jobs.length, ages.length);
+  for (const [i, item] of f.items.entries()) {
+    const digest = readingDigest(item.canonical_url);
+    const { body } = jobs.find(job => job.body.digest === digest);
+    if (i === 0) {
+      await f.execute(body);
+    } else {
+      await assert.rejects(f.execute(body), /transient_origin/);
+      await assert.rejects(f.execute(body, 2), /transient_origin/);
+      await f.execute(body, 3);
+    }
+    const receipt = await f.read(base + "free/" + digest);
+    assert.equal(receipt.result, i === ages.length - 1 ? "http_503" : "reused", "proof age in ms: " + ages[i]);
+    assert.equal(f.calls.filter(url => url === item.canonical_url).length, i === 0 ? 0 : 3);
+  }
+  await f.execute(cycle);
+  const retained = f.items.slice(0, -1);
+  const released = await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(released.items.map(item => item.id).sort(), retained.map(item => item.id).sort());
+  for (const [i, item] of retained.entries()) {
+    const proof = await f.bucket.get(readingKey(item.canonical_url));
+    assert.deepEqual([proof.etag, proof.uploaded.getTime()], proofs[i]);
+  }
+  assert.deepEqual(f.posts, []);
+});
+
 test("P0-1: 24h-old proof (>= PROOF_REUSE_MAX_AGE) is freshly re-verified on daily run and discardExpiredWork never deletes active current.json proofs", async t => {
   const from = await priorPool(t, 2);
   const f = await nextPool(t, from, 0);
