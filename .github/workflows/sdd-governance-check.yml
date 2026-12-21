@@ -62,7 +62,7 @@ jobs:
             IOS_CHANGED="false"
           fi
 
-          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh)'; then
+          if echo "$CHANGED" | grep -qE '^(\.github/workflows/|\.github/dependabot\.yml|\.github/CODEOWNERS|\.mergify\.yml|scripts/ci-governance-guard\.sh|scripts/__tests__/test_ci_queue_rules\.rb)'; then
             WORKFLOWS_CHANGED="true"
           else
             WORKFLOWS_CHANGED="false"
@@ -73,12 +73,27 @@ jobs:
           echo "workflows_changed=${WORKFLOWS_CHANGED}" >> "$GITHUB_OUTPUT"
           echo "Detected scope: docs_only=${DOCS_ONLY}, ios_changed=${IOS_CHANGED}, workflows_changed=${WORKFLOWS_CHANGED}"
 
+      # Use the full history already present in this job. Never require a
+      # second fetch or a simulator to catch a deleted regression reference.
+      - name: Check the historical regression inventory
+        run: |
+          set -euo pipefail
+          python3 scripts/__tests__/test_regression_history.py
+          python3 scripts/verify-regression-history.py
+
   governance-check:
     name: Verify Spec Kit integrity, hygiene & SDD traceability
     needs: [changes]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Require scope detection and regression history
+        if: needs.changes.result != 'success'
+        run: |
+          echo "::error::Scope detection or the regression inventory failed. See Detect Governance & Scope Changes."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@v7
 
@@ -161,6 +176,7 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/ci-governance-guard.sh
+          ruby scripts/__tests__/test_ci_queue_rules.rb
 
       - name: Write Governance Summary
         run: |
@@ -202,7 +218,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ needs.changes.result }}" != "success" ]; then
-            echo "::error::Change detection failed (${{ needs.changes.result }})."
+            echo "::error::Scope detection or the regression inventory failed (${{ needs.changes.result }})."
             exit 1
           fi
           if [ "${{ needs.changes.outputs.ios_changed }}" != "true" ]; then
