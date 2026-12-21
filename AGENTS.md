@@ -185,6 +185,10 @@ bash scripts/synthetic-canary.sh
 # Physical iOS device build, launch soak & .ips crash-delta check (when device connected)
 bash scripts/ios-device-smoke.sh
 
-# Release Crash-Free Session Rate gate (before TestFlight / App Store promotion)
+# Check release decisions with offline fixtures. Live statistics never gate a PR.
+python3 scripts/__tests__/test_release_crash_gate.py
+
+# Check stability before TestFlight or App Store promotion. A manual unsigned
+# build marked NOT_MEASURED supplies no evidence for the 99.8% requirement.
 bash scripts/release-crash-gate.sh
 ```
