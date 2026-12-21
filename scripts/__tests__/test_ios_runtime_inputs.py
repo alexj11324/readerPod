@@ -129,21 +129,20 @@ class RuntimeInputTests(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertFalse((root / "build" / PRODUCT).exists())
 
-    def test_focused_results_survive_interleaved_logs_but_require_each_exact_pass(self):
+    def app_simulator(self):
         root, result = self.extract("ios-app-unit-tests")
         self.assertEqual(result.returncode, 0, result.stderr)
-        step = next(s for s in self.steps["ios-app-unit-tests"] if s.get("id") == "focused-tests")
-        # Reproduce the split XCTest summary in #816. A runtime message arrived
-        # between two parts of the method name after all three tests passed.
         tools = root / "bin"
         tools.mkdir()
         for name, script in {
             "xcodebuild": """
-                if [[ "$1" == -help ]]; then exit 0; fi
+                echo "$*" >> invocations
+                if [[ "$1" == -help ]]; then cat help.txt >&2; exit 0; fi
                 mkdir -p build/ReaderPodFocused.xcresult/Data
                 cat console.log
             """,
             "xcrun": """
+                if [[ "$*" == "simctl bootstatus simulator -b" ]]; then exit "${BOOT_STATUS:-0}"; fi
                 [[ "$*" == "xcresulttool get test-results tests --path build/ReaderPodFocused.xcresult" ]] || exit 1
                 cat results.json
             """,
@@ -151,13 +150,58 @@ class RuntimeInputTests(unittest.TestCase):
             tool = tools / name
             tool.write_text("#!/usr/bin/env bash\nset -eu\n" + script)
             tool.chmod(0o755)
+        return root
 
-        def case(suite, name="testOpen", outcome="Passed", target="ReaderPodAppTests"):
-            return {
-                "nodeType": "Test Case", "name": name + "()", "result": outcome,
-                "nodeIdentifier": f"{suite}/{name}()",
-                "nodeIdentifierURL": f"test://com.apple.xcode/ReaderPod/{target}/{suite}/{name}",
-            }
+    def app_step(self, root, name, *env):
+        step = next(s for s in self.steps["ios-app-unit-tests"] if s["name"].startswith(name))
+        return run(
+            "env", f"PATH={root / 'bin'}:{os.environ['PATH']}", "SIM_UDID=simulator",
+            "FOCUSED=OneTests/testOpen TwoTests/testOpen", f"GITHUB_ENV={root / 'job.env'}",
+            *env, "bash", "-c", step["run"], root=root, sha=self.sha, check=False
+        )
+
+    def test_focused_and_full_runs_share_one_probe_and_keep_supported_diagnostics(self):
+        root = self.app_simulator()
+        (root / "console.log").write_text("Testing complete")
+        (root / "results.json").write_text(json.dumps({"testNodes": [
+            self.app_case("OneTests"), self.app_case("TwoTests")
+        ]}))
+        for supported, focused in itertools.product((False, True), repeat=2):
+            with self.subTest(supported=supported, focused=focused):
+                (root / "job.env").write_text("")
+                (root / "invocations").write_text("")
+                (root / "help.txt").write_text("-testPlan" + (" -enableThreadPerformanceChecker" if supported else ""))
+                boot = self.app_step(root, "Wait for iPhone")
+                self.assertEqual(boot.returncode, 0, boot.stderr)
+                flags = (root / "job.env").read_text().splitlines()
+                steps = ["Run directly affected"] if focused else []
+                for step in [*steps, "Run ReaderPodAppTests"]:
+                    result = self.app_step(root, step, *flags)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                calls = (root / "invocations").read_text().splitlines()
+                self.assertEqual(calls.count("-help"), 1)
+                self.assertEqual(len(calls), 2 + int(focused))
+                for call in calls[1:]:
+                    self.assertEqual("-enableThreadPerformanceChecker YES" in call, supported)
+                    self.assertIn("-testPlan RuntimeAPI", call)
+                    self.assertNotIn("-retry-tests-on-failure", call)
+        self.assertNotEqual(self.app_step(root, "Wait for iPhone", "BOOT_STATUS=1").returncode, 0)
+        (root / "help.txt").write_text("")
+        self.assertNotEqual(self.app_step(root, "Wait for iPhone").returncode, 0)
+
+    @staticmethod
+    def app_case(suite, name="testOpen", outcome="Passed", target="ReaderPodAppTests"):
+        return {
+            "nodeType": "Test Case", "name": name + "()", "result": outcome,
+            "nodeIdentifier": f"{suite}/{name}()",
+            "nodeIdentifierURL": f"test://com.apple.xcode/ReaderPod/{target}/{suite}/{name}",
+        }
+
+    def test_focused_results_survive_interleaved_logs_but_require_each_exact_pass(self):
+        root = self.app_simulator()
+        case = self.app_case
+        # Reproduce the split XCTest summary in #816. A runtime message arrived
+        # between two parts of the method name after all three tests passed.
 
         def verify(results, console, succeeds):
             (root / "console.log").write_text(console)
@@ -165,11 +209,7 @@ class RuntimeInputTests(unittest.TestCase):
                 {"nodeType": "Unit test bundle", "name": "ReaderPodAppTests", "children": results}
             ]}]}
             (root / "results.json").write_text(json.dumps(payload) if results is not None else "{")
-            check = run(
-                "env", f"PATH={tools}:{os.environ['PATH']}", "SIM_UDID=simulator",
-                "FOCUSED=OneTests/testOpen TwoTests/testOpen",
-                "bash", "-c", step["run"], root=root, sha=self.sha, check=False
-            )
+            check = self.app_step(root, "Run directly affected", "APP_XCODE_TPC=no")
             self.assertEqual(check.returncode == 0, succeeds, (console, results, check.stderr))
 
         first, second = case("OneTests"), case("TwoTests")

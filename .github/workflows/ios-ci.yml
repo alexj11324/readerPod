@@ -357,7 +357,20 @@ jobs:
           SIM_UDID: ${{ steps.sim.outputs.udid }}
         run: |
           set -euo pipefail
+          # Both app invocations use the same Xcode. Read its supported
+          # options once while the simulator finishes booting.
+          TMP_HELP="$(mktemp)"
+          trap 'rm -f "$TMP_HELP"' EXIT
+          xcodebuild -help > "$TMP_HELP" 2>&1 &
+          help_pid=$!
           xcrun simctl bootstatus "${SIM_UDID}" -b
+          wait "$help_pid" || grep -Fq -- "-testPlan" "$TMP_HELP"
+          test -s "$TMP_HELP"
+          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+            echo "APP_XCODE_TPC=yes" >> "$GITHUB_ENV"
+          else
+            echo "APP_XCODE_TPC=no" >> "$GITHUB_ENV"
+          fi
       - name: Run directly affected app tests
         id: focused-tests
         if: needs.changes.outputs.focused != ''
@@ -366,11 +379,8 @@ jobs:
           FOCUSED: ${{ needs.changes.outputs.focused }}
         run: |
           set -euo pipefail
-          TMP_HELP="$(mktemp)"
-          trap 'rm -f "$TMP_HELP"' EXIT
-          xcodebuild -help > "$TMP_HELP" 2>&1 || true
           TPC_ARGS=()
-          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+          if [[ "$APP_XCODE_TPC" == yes ]]; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           read -r -a tests <<< "$FOCUSED"
@@ -409,11 +419,8 @@ jobs:
           set -euo pipefail
           rm -rf build/ReaderPodAppTests-RuntimeAPI.xcresult build/ReaderPodAppTests-RuntimeAPI.log
           mkdir -p build
-          TMP_HELP="$(mktemp)"
-          trap 'rm -f "$TMP_HELP"' EXIT
-          xcodebuild -help > "$TMP_HELP" 2>&1 || true
           TPC_ARGS=()
-          if grep -Fq "enableThreadPerformanceChecker" "$TMP_HELP"; then
+          if [[ "$APP_XCODE_TPC" == yes ]]; then
             TPC_ARGS+=(-enableThreadPerformanceChecker YES)
           fi
           xcodebuild test-without-building \
