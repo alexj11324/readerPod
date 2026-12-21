@@ -75,7 +75,7 @@ final class ReaderPodNativeReaderUITests: XCTestCase {
                 "Expected the counter to advance to \(expected)"
             )
         }
-        let done = app.buttons["Done"].firstMatch
+        let done = app.buttons["find.doneButton"].firstMatch
         XCTAssertTrue(done.waitForExistence(timeout: 4))
         done.tap()
         XCTAssertTrue(findField.waitForNonExistence(timeout: 5))
