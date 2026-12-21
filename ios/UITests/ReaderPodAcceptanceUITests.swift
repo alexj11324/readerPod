@@ -239,7 +239,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
     @MainActor
     func testPage04_Discover_RecommendFromArticleMenu() throws {
-        app.launchArguments = ["--acceptance-screen", "discover"]
+        app.launchArguments = ["--acceptance-screen", "discover", "--hold-discover-feedback"]
         app.launchEnvironment["READERPOD_UI_DISCOVER_FEED"] = """
         {"sections":[{"section_key":"top_picks","cards":[{
           "catalog_item_id":"garden","article_id":"garden-article","title":"The Garden Almanac",
@@ -261,12 +261,18 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let recommend = app.buttons["Recommend More Like This"].firstMatch
         XCTAssertTrue(recommend.waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Save to Queue"].firstMatch.exists)
+        let confirmation = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@", "We'll show more like this")
+        ).firstMatch
+        XCTAssertFalse(confirmation.exists)
         snap("p04_discover_menu")
         recommend.tap()
 
-        XCTAssertTrue(app.staticTexts["We'll show more like this"].firstMatch.waitForExistence(timeout: 4))
-        snap("p04_discover_after_love")
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 4))
         XCTAssertEqual(waitForElementToDisappear(recommend), .completed)
+        snap("p04_discover_after_love")
+        confirmation.tap()
+        XCTAssertEqual(waitForElementToDisappear(confirmation), .completed)
     }
 
     // MARK: - Page 5: Search -> Real Query
