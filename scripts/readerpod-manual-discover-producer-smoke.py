@@ -1,7 +1,7 @@
 """Exercise the exact embedded producer against a closed synthetic transport."""
 import ast
 from contextlib import redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 import json
 import os
@@ -44,7 +44,7 @@ class Reply(BytesIO):
 
 captures = []
 
-def trial(changed=None, *, fail=None, account_id=account):
+def trial(changed=None, *, fail=None, account_id=account, started=now, run_id=env["GITHUB_RUN_ID"]):
     emitted, requests = StringIO(), []
     def request(req, timeout):
         assert timeout == 15
@@ -54,7 +54,7 @@ def trial(changed=None, *, fail=None, account_id=account):
             assert urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query) == {
                 "api-version": ["2.0"],
                 "audience": ["urn:readerpod:discover:manual-collection:" +
-                             datetime.fromisoformat(now.replace("Z", "+00:00")).strftime("%Y-%m-%dT%H:%M:%SZ")],
+                             datetime.fromisoformat(started.replace("Z", "+00:00")).strftime("%Y-%m-%dT%H:%M:%SZ")],
             }
             requests.append("OIDC")
             if fail == "OIDC":
@@ -77,7 +77,8 @@ def trial(changed=None, *, fail=None, account_id=account):
         assert payload["body"]["proof"] == assertion
         captures.append(payload["body"])
         return Reply(b'{"success":true}')
-    with patch.dict(os.environ,{**env,"CF_ACCOUNT_ID":account_id},clear=True), \
+    inputs = {**env, "CF_ACCOUNT_ID": account_id, "OP_STARTED": started, "GITHUB_RUN_ID": run_id}
+    with patch.dict(os.environ, inputs, clear=True), \
          patch.object(urllib.request,"build_opener",return_value=SimpleNamespace(open=request)), redirect_stdout(emitted):
         try:
             exec(compile(tree,str(arm),"exec"),{})
@@ -103,6 +104,29 @@ assert calls == ["GET","OIDC"] and "GitHub Actions identity unavailable" in erro
 calls,error,text = trial(fail="POST")
 assert calls == ["GET","OIDC","POST"] and "same protected run" in error and not text
 assert trial(account_id="b"*32)[0] == []
+
+
+def verify_dispatch_window():
+    # Queue delivery can cross midnight. The day and proof still belong to the dispatch.
+    started = "2026-12-31T23:59:50Z"
+    identifiers = {}
+    with patch("datetime.datetime", wraps=datetime) as clock:
+        for run in ("2001", "2002"):
+            for age in (-31, -30, 0, 10, 899, 900):
+                clock.now.return_value = datetime.fromisoformat(started) + timedelta(seconds=age)
+                before = len(captures)
+                calls, error, text = trial(started=started, run_id=run)
+                if age in (-31, 900):
+                    assert not calls and not text and "Admission window closed" in error, age
+                    assert len(captures) == before
+                    continue
+                assert calls == ["GET", "OIDC", "POST"] and error is None and len(captures) == before + 1, age
+                body = captures[-1]
+                assert (body["issued_at"], body["day"], body["workflow_run_id"]) == (started, "2026-12-31", run)
+                assert identifiers.setdefault(run, body["run_id"]) == body["run_id"]
+    assert identifiers["2001"] != identifiers["2002"]
+
+
 def verify_main_backend_guard():
     # Run the exact workflow's Bash in a local Git history. gh has no network transport.
     script = dedent(workflow.split('      - name: Verify checked backend on protected main\n', 1)[1]
@@ -120,7 +144,8 @@ gh() {
 }
 '''
     with TemporaryDirectory() as directory:
-        git_env = {**os.environ, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
+        git_env = {'PATH': os.environ['PATH'], 'GIT_ALLOW_PROTOCOL': 'file', 'GIT_TERMINAL_PROMPT': '0',
+                   'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
                    'GIT_AUTHOR_NAME': 'Isolated CI fixture', 'GIT_AUTHOR_EMAIL': 'test@example.org',
                    'GIT_COMMITTER_NAME': 'Isolated CI fixture', 'GIT_COMMITTER_EMAIL': 'test@example.org'}
 
@@ -165,9 +190,52 @@ gh() {
         run(c, [{**verified, 'head_sha': b}], accepted=False)
         run(c, [{**verified, 'head_sha': c}], accepted=True)
 
+        # The automatic publisher checks the latest main again after CI. Fetch only from the fixture.
+        jobs = json.loads(subprocess.check_output([
+            "ruby", "-ryaml", "-rjson", "-e",
+            'puts JSON.generate(YAML.safe_load(File.read(ARGV[0]), aliases: true).fetch("jobs"))',
+            root / ".github/workflows/backend-ci.yml",
+        ], text=True))
+        freshness = next(s["run"] for s in jobs["publish-backend"]["steps"] if s.get("id") == "current")
+        changes = next(s["run"] for s in jobs["changes"]["steps"] if s.get("id") == "filter")
+        changes = changes.replace("${{ github.event_name }}", "push")
+        output = Path(directory) / "outputs"
+        runner = Path(directory) / "runner"
+        git("clone", "--quiet", "--no-checkout", "--local", ".", str(runner))
+
+        def evaluate(script, sha, cwd, **inputs):
+            output.write_text("")
+            subprocess.run(["bash", "--noprofile", "--norc", "-c", script], cwd=cwd, check=True, timeout=10,
+                           env={**git_env, "GITHUB_SHA": sha, "GITHUB_OUTPUT": str(output),
+                                "GITHUB_STEP_SUMMARY": str(output.with_suffix(".md")), **inputs},
+                           capture_output=True, text=True)
+            return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+        previous = c
+        for name, supersedes in (("docs/notes.md", False), ("ios/Client.swift", False),
+                                 ("backend/runtime.txt", True), ("infra/runtime.txt", True),
+                                 (".github/workflows/backend-ci.yml", True)):
+            head = commit(name, "new version")
+            previous_allowed = evaluate(freshness, previous, runner).get("publish") == "true"
+            assert previous_allowed == (not supersedes), name
+            assert evaluate(freshness, head, runner).get("publish") == "true", name
+            previous = head
+
+        pending = commit("backend/apps/library/migrations/0002_example.py", "new schema")
+        later = commit("backend/runtime.txt", "later ordinary change")
+        for before, head, applied, expected in (
+            (b, c, a, "false"), (previous, pending, previous, "false"),
+            (pending, later, previous, "false"), (pending, later, pending, "true"),
+        ):
+            decision = evaluate(changes, head, directory, PUSH_BEFORE=before, APPLIED_MIGRATION_SOURCE=applied)
+            assert decision["should_run"] == "true" and decision["should_publish"] == expected, (before, head, applied)
+
+
+verify_dispatch_window()
 if sys.argv[1:] == ["--body"]:
     print(json.dumps(captures[0]))
 else:
     verify_main_backend_guard()
+    print("automatic publication: superseded revisions and unapplied migrations held")
     print("manual backend CI: docs/client changes reuse exact checked backend; stale, changed or unchecked main holds")
     print("manual protected queue producer: exact direct GET, out-of-scope targets denied, one bounded POST, stable identity")
