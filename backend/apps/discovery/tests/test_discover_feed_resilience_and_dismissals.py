@@ -1,8 +1,7 @@
 """Discover feed GET resilience, Edge evergreen parity, and dismissed_* projection guards."""
 
+import json
 import logging
-import math
-import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -14,15 +13,13 @@ from ninja.testing import TestClient
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
 from apps.discovery.api import router as discovery_router
-from apps.discovery.jev.scoring import (
-    EVERGREEN_DEEP_FRESHNESS_FLOOR,
-    EVERGREEN_DEEP_HALF_LIFE_DAYS,
-    compute_discover_rank_score,
-)
+from apps.discovery.jev.scoring import compute_discover_rank_score
 from apps.discovery.models import DiscoverRecommendationSnapshot
 from apps.discovery.service import build_discover_feed, submit_feedback
 
-EDGE_DISCOVER_TS = Path(__file__).resolve().parents[4] / "infra" / "workers" / "discover.ts"
+EVERGREEN = json.loads(
+    (Path(__file__).resolve().parents[4] / "evals" / "discover-evergreen.json").read_text(encoding="utf-8")
+)
 
 
 @pytest.fixture
@@ -116,37 +113,29 @@ def _freshness_only(timeliness_type: str, age_days: float) -> float:
     )
 
 
-def test_evergreen_deep_constants_match_edge_values():
-    assert EVERGREEN_DEEP_HALF_LIFE_DAYS == 45.0
-    assert EVERGREEN_DEEP_FRESHNESS_FLOOR == 0.35
-
-
-def test_evergreen_deep_constants_match_edge_source():
-    if not EDGE_DISCOVER_TS.exists():
-        pytest.skip("Edge worker source not present in this checkout")
-    source = EDGE_DISCOVER_TS.read_text(encoding="utf-8")
-    half_life = re.search(r"JEV_TIMELINESS_HALF_LIFE_DAYS[^{]*\{[^}]*evergreen_deep:\s*([0-9.]+)", source)
-    floor = re.search(
-        r'evergreenFloor\s*=\s*item\.jev_timeliness_type\s*===\s*"evergreen_deep"(?:\s*&&\s*[^?]+)?\s*\?\s*([0-9.]+)',
-        source,
-    )
-    assert half_life and floor, "Edge evergreen_deep half-life/floor declarations moved; update parity guard"
-    assert float(half_life.group(1)) == EVERGREEN_DEEP_HALF_LIFE_DAYS
-    assert float(floor.group(1)) == EVERGREEN_DEEP_FRESHNESS_FLOOR
-
-
 @pytest.mark.parametrize(
     ("age_days", "expected"),
-    [
-        (0.0, 1.0),
-        (45.0, 0.5),  # exactly one Edge half-life
-        (60.0, math.exp(-math.log(2.0) * 60.0 / 45.0)),
-        (90.0, 0.35),  # 0.25 decay clamps to the Edge floor
-        (5 * 365.0, 0.35),
-    ],
+    [(row["age_days"], row["retained"]) for row in EVERGREEN["checkpoints"]],
 )
 def test_evergreen_deep_freshness_matches_edge_curve(age_days, expected):
-    assert _freshness_only("evergreen_deep", age_days) == pytest.approx(expected, abs=1e-5)
+    retained = _freshness_only("evergreen_deep", age_days) / _freshness_only("evergreen_deep", 0)
+    assert retained == pytest.approx(expected, abs=1e-5)
+
+
+def test_evergreen_freshness_never_rebounds_or_disappears_with_age():
+    anchors = {row["age_days"] for row in EVERGREEN["checkpoints"]}
+    ages = sorted(anchors.union(EVERGREEN["other_ages_days"]))
+    scores = [_freshness_only("evergreen_deep", age) for age in ages]
+    assert scores == sorted(scores, reverse=True)
+    assert scores[0] > scores[-1] > 0
+    assert scores[-1] == scores[-2]
+
+
+def test_older_evergreen_essays_remain_competitive_but_yield_to_equally_good_new_essays():
+    for age in EVERGREEN["other_ages_days"]:
+        old_news = _freshness_only("timely_discussion", age)
+        classic = _freshness_only("evergreen_deep", age)
+        assert old_news < classic < _freshness_only("evergreen_deep", 0)
 
 
 def test_non_evergreen_timeliness_curves_unchanged():

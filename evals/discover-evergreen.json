@@ -1,0 +1,10 @@
+{
+  "checkpoints": [
+    { "age_days": 0, "retained": 1 },
+    { "age_days": 45, "retained": 0.5 },
+    { "age_days": 60, "retained": 0.39685026 },
+    { "age_days": 90, "retained": 0.35 },
+    { "age_days": 1825, "retained": 0.35 }
+  ],
+  "other_ages_days": [0.25, 1, 7, 21, 44.5, 45.5, 59, 61, 68, 69, 91, 365, 3650]
+}
