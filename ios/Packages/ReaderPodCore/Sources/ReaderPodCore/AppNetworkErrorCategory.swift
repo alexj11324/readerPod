@@ -289,7 +289,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Offline — showing cached Discover feed.", bundle: .module, comment: "Toast notice when offline while viewing cached Discover feed")
+                cachedNotice = String(localized: "Offline · Showing cached feed", bundle: .module, comment: "Toast notice when offline while viewing cached Discover feed")
             case .directory:
                 cachedNotice = String(localized: "Offline · Showing saved sources", bundle: .module, comment: "Banner notice when offline while viewing cached source directory")
             default:
@@ -330,7 +330,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Discover timed out — showing cached feed.", bundle: .module, comment: "Toast notice when Discover refresh times out with cached items visible")
+                cachedNotice = String(localized: "Timed out · Showing cached feed", bundle: .module, comment: "Toast notice when Discover refresh times out with cached items visible")
             case .directory:
                 cachedNotice = String(localized: "Directory timed out · Showing saved sources", bundle: .module, comment: "Banner notice when directory refresh times out with saved sources visible")
             default:
@@ -351,7 +351,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Session expired — sign in to refresh Discover.", bundle: .module, comment: "Toast notice when Discover refresh fails due to expired session")
+                cachedNotice = String(localized: "Session expired · Sign in to refresh", bundle: .module, comment: "Toast notice when Discover refresh fails due to expired session")
             case .directory:
                 cachedNotice = String(localized: "Session expired · Showing saved sources", bundle: .module, comment: "Banner notice when source directory refresh fails due to expired session")
             default:
@@ -372,7 +372,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             return AppNetworkErrorPresentation(
                 title: String(localized: "Membership Verification Unavailable", bundle: .module, comment: "Alert title when membership verification service is temporarily unavailable"),
                 message: String(localized: "We couldn't verify your membership status right now. Please try again in a moment.", bundle: .module, comment: "Error message when membership verification service is temporarily unavailable"),
-                cachedNotice: String(localized: "Membership check unavailable · Showing saved content", bundle: .module, comment: "Banner notice when membership verification is temporarily unavailable"),
+                cachedNotice: String(localized: "Membership unavailable · Showing saved", bundle: .module, comment: "Banner notice when membership verification is temporarily unavailable"),
                 systemImage: "exclamationmark.icloud",
                 shouldPresent: true,
                 isRetryable: true,
@@ -383,7 +383,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Rate limited — showing cached Discover feed.", bundle: .module, comment: "Toast notice when Discover refresh is rate limited")
+                cachedNotice = String(localized: "Rate limited · Showing cached feed", bundle: .module, comment: "Toast notice when Discover refresh is rate limited")
             case .directory:
                 cachedNotice = String(localized: "Temporarily rate limited · Showing saved sources", bundle: .module, comment: "Banner notice when source directory refresh is rate limited")
             default:
@@ -440,7 +440,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Discover unavailable — showing cached feed.", bundle: .module, comment: "Toast notice when Discover server is unavailable while cached feed is visible")
+                cachedNotice = String(localized: "Discover unavailable · Showing cached", bundle: .module, comment: "Toast notice when Discover server is unavailable while cached feed is visible")
             case .directory:
                 cachedNotice = String(localized: "Directory unavailable · Showing saved sources", bundle: .module, comment: "Banner notice when source directory server is unavailable while saved sources are visible")
             default:
@@ -461,7 +461,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Couldn't refresh Discover — showing cached feed.", bundle: .module, comment: "Toast notice when Discover response decoding fails with cached feed visible")
+                cachedNotice = String(localized: "Couldn't refresh · Showing cached", bundle: .module, comment: "Toast notice when Discover response decoding fails with cached feed visible")
             case .directory:
                 cachedNotice = String(localized: "Couldn't refresh directory · Showing saved sources", bundle: .module, comment: "Banner notice when directory response decoding fails with saved sources visible")
             default:
@@ -492,7 +492,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
             let cachedNotice: String
             switch context {
             case .discover:
-                cachedNotice = String(localized: "Connection interrupted — showing cached Discover feed.", bundle: .module, comment: "Toast notice when Discover connection is interrupted with cached feed visible")
+                cachedNotice = String(localized: "Connection lost · Showing cached feed", bundle: .module, comment: "Toast notice when Discover connection is interrupted with cached feed visible")
             case .directory:
                 cachedNotice = String(localized: "Connection interrupted · Showing saved sources", bundle: .module, comment: "Banner notice when directory connection is interrupted with saved sources visible")
             default:
