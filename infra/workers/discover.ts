@@ -6725,10 +6725,7 @@ export function buildSectionItems(
     case "deep_reads":
     case "five_min_reads": {
       const long = section === "deep_reads";
-      filtered = eligible.filter((item) =>
-        !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" &&
-        (long ? item.reading_time_minutes >= 10 : item.reading_time_minutes > 0 && item.reading_time_minutes <= 6)
-      );
+      filtered = eligible.filter(item => railAcceptsItem(section, item, options.nowMs, personalized));
       halfLifeDays = long ? 30 : 7;
       reasonLabel = long ? "Deep long-form essay" : "Quick 5-min read";
       break;
@@ -6749,9 +6746,7 @@ export function buildSectionItems(
     .map((item) => {
       const detailed = scoreArticleHybridDetailed(item, options.nowMs, affinity, profile, halfLifeDays, fatigueLookup);
       let sectionBonus = 0;
-      if (section === "deep_reads" && item.reading_time_minutes >= 10) {
-        sectionBonus = 0.15;
-      } else if (section === "five_min_reads" && item.reading_time_minutes <= 6) {
+      if (section === "deep_reads" || section === "five_min_reads") {
         sectionBonus = 0.15;
       } else if (section === "rising") {
         const ageHours = Math.max(
@@ -7115,7 +7110,7 @@ function railAcceptsItem(slug: DiscoverSectionSlug, item: DiscoverCatalogArticle
       return !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" && item.reading_time_minutes >= 10;
     case "five_min_reads":
       return !isVideoOnlyUrl(item.canonical_url) && item.content_kind !== "podcast_episode" &&
-        item.reading_time_minutes > 0 && item.reading_time_minutes <= 6;
+        Number.isInteger(item.reading_time_minutes) && item.reading_time_minutes >= 1 && item.reading_time_minutes <= 5;
     case "rising":
       return isRecentPublication(item, nowMs);
   }
