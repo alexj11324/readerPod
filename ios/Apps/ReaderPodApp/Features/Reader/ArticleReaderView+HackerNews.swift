@@ -41,7 +41,6 @@ extension ArticleReaderView {
             .readerPodGlassCapsule(prominent: false, interactive: false)
             .padding(.top, DesignTokens.Spacing.xs)
             .padding(.bottom, DesignTokens.Spacing.xs)
-            .frame(maxWidth: .infinity)
             .transition(.opacity.combined(with: .move(edge: .top)))
             .accessibilityIdentifier("reader.hn.modeSwitcher")
         }
@@ -103,5 +102,6 @@ extension ArticleReaderView {
                 activeSheet = .safari(url)
             }
         )
+        .safeAreaPadding(.top, hnStore.hasDiscussion ? 48 : 0)
     }
 }

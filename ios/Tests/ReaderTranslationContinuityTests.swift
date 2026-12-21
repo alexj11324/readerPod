@@ -174,4 +174,135 @@ struct ReaderTranslationContinuityTests {
         #expect(persistedOffline.displayMode == .bilingual)
         #expect(!persistedOffline.authorizesTranslationGeneration)
     }
+
+    @Test("Frame-0 language resolution respects global Auto-Translate without waiting for onAppear")
+    func frameZeroLanguageRespectsGlobalAutoTranslate() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-frame0-auto-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        let article = makeArticleItem(id: "auto-1", articleID: "art-auto-1", canonicalURL: "https://example.com/auto-essay")
+        let store = ReaderPodAppStore(database: db, seedItems: [article], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        store.languagePreferences.preferredReadLanguage = .zhHans
+        store.languagePreferences.autoTranslateArticles = true
+
+        let state = ArticleReaderView.resolveFrameZeroLanguageState(
+            item: article,
+            store: store,
+            explicitInitialMode: .original
+        )
+        #expect(state.mode == ReaderTranslationPolicy.preferredTranslationLayout)
+        #expect(!state.disabledByUser)
+        #expect(state.approvedTargetLanguage == .zhHans)
+
+        // Explicit per-article Original opt-out still wins on Frame 0 even with global Auto-Translate ON
+        store.saveArticleLanguageMode(.original, targetLanguage: .zhHans, for: article)
+        let optedOut = ArticleReaderView.resolveFrameZeroLanguageState(
+            item: article,
+            store: store,
+            explicitInitialMode: .original
+        )
+        #expect(optedOut.mode == .original)
+        #expect(optedOut.disabledByUser)
+        #expect(optedOut.approvedTargetLanguage == nil)
+    }
+
+    @Test("Frame-0 restore state defers while awaiting extraction and resolves once real blocks arrive")
+    func frameZeroRestoreDefersWhileAwaitingExtraction() throws {
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-restore-defer-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        var article = makeArticleItem(id: "defer-1", articleID: "art-defer-1", canonicalURL: "https://example.com/defer-essay")
+        article.progressLocatorID = "blk_10"
+        article.progressRatio = 0.55
+        let store = ReaderPodAppStore(database: db, seedItems: [article], apiBaseURL: nil, overrideOnboardingCompleted: true)
+        let blocks = ArticleReaderView.computeDisplayBlocks(for: article)
+
+        let awaiting = ArticleReaderView.resolveFrameZeroRestoreState(
+            item: article,
+            store: store,
+            blocks: blocks,
+            isAwaitingExtraction: true
+        )
+        #expect(awaiting.savedLocatorID == nil)
+        #expect(awaiting.savedIndex == nil)
+
+        let ready = ArticleReaderView.resolveFrameZeroRestoreState(
+            item: article,
+            store: store,
+            blocks: blocks,
+            isAwaitingExtraction: false
+        )
+        #expect(ready.savedLocatorID == "blk_10")
+        #expect(ready.savedIndex == 10)
+    }
+
+    @Test("ReaderBlockHeightEngine produces deterministic heights across exit/reopen and bilingual mode")
+    func readerBlockHeightEngineDeterminismAndBilingualGrowth() {
+        let engine = ReaderBlockHeightEngine()
+        let appearance = ReaderAppearanceSettings()
+        let blocks: [ContentBlock] = [
+            ContentBlock(locatorID: "p0", position: 0, blockType: "paragraph", plainText: "First paragraph with enough English prose to wrap across multiple lines on an iPhone screen."),
+            ContentBlock(locatorID: "q1", position: 1, blockType: "blockquote", plainText: "A quoted insight that should also measure deterministically in TextKit 2."),
+            ContentBlock(locatorID: "img2", position: 2, blockType: "image", plainText: "Figure 1", mediaRef: "https://example.com/chart.png"),
+            ContentBlock(locatorID: "vid3", position: 3, blockType: "video", plainText: "", mediaRef: "https://example.com/clip.mp4"),
+            ContentBlock(locatorID: "div4", position: 4, blockType: "divider", plainText: "")
+        ]
+        let spacingByID: [String: ReaderBlockSpacing] = [:]
+        let width: CGFloat = 353
+
+        let originalFirst = engine.premeasurePrefix(
+            articleID: "art-det",
+            blocks: blocks,
+            prefixEndExclusive: blocks.count,
+            contentWidth: width,
+            appearance: appearance,
+            languageMode: .original,
+            targetLanguage: .zhHans,
+            systemColorScheme: .light,
+            spacingByID: spacingByID,
+            imageHeightProvider: { url, contentW, maxH in
+                url.absoluteString == "https://example.com/chart.png" ? min(maxH, contentW * 0.75) : nil
+            }
+        )
+        let originalReopen = engine.premeasurePrefix(
+            articleID: "art-det",
+            blocks: blocks,
+            prefixEndExclusive: blocks.count,
+            contentWidth: width,
+            appearance: appearance,
+            languageMode: .original,
+            targetLanguage: .zhHans,
+            systemColorScheme: .light,
+            spacingByID: spacingByID,
+            imageHeightProvider: { url, contentW, maxH in
+                url.absoluteString == "https://example.com/chart.png" ? min(maxH, contentW * 0.75) : nil
+            }
+        )
+        #expect(originalFirst == originalReopen)
+        #expect((originalFirst["p0"] ?? 0) > 20)
+        #expect((originalFirst["q1"] ?? 0) > 20)
+        #expect((originalFirst["img2"] ?? 0) == min(460, width * 0.75) + 22)
+        #expect(originalFirst["vid3"] == 220)
+        #expect(originalFirst["div4"] == 13)
+
+        let bilingual = engine.premeasurePrefix(
+            articleID: "art-det",
+            blocks: blocks,
+            prefixEndExclusive: blocks.count,
+            contentWidth: width,
+            appearance: appearance,
+            languageMode: .bilingual,
+            targetLanguage: .zhHans,
+            systemColorScheme: .light,
+            spacingByID: spacingByID,
+            translatedTextProvider: { block in
+                block.locatorID == "p0" ? "第一段包含足够长的中文译文，用于在双语模式下验证高度增加且保持确定性。" : block.plainText
+            }
+        )
+        #expect((bilingual["p0"] ?? 0) > (originalFirst["p0"] ?? 0))
+    }
 }

@@ -242,6 +242,32 @@ struct ReaderScrollPerformanceContractTests {
         #expect(!continuitySource.contains("withAnimation(.snappy(duration: 0.2)) { languageMode"), "Mode toggle must not run a competing height animation against scroll anchoring")
     }
 
+    @Test func articleReaderEnforcesZeroJumpReopenAndChromeIsolationContracts() throws {
+        let readerSource = try loadAppSource(relativePath: Self.articleReaderPath)
+        let continuitySource = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/ArticleReaderView+ReadingContinuity.swift")
+        let settleBody = try extractBlock(containing: "func scheduleAnchorSettle(", in: continuitySource)
+        let flushBody = try extractBlock(containing: "private func flushPendingReadingProgress(", in: readerSource)
+
+        // Zero-jump Frame-0 restoration & height reservation
+        #expect(readerSource.contains("ReaderBlockHeightEngine.shared.reservedHeights("))
+        #expect(readerSource.contains(".scrollPosition(scrollPositionBinding, anchor: .center)"))
+        #expect(readerSource.contains(".frame(minHeight: reservedMinHeight > 0 ? reservedMinHeight : nil, alignment: .top)"))
+        #expect(!settleBody.contains("Task.sleep"), "scheduleAnchorSettle must not run a delayed Task.sleep second hop that races user swipes")
+
+        // Protect scrollOffsetY during anchor lock & top-of-article exit guard
+        #expect(readerSource.contains("isAnchorLocked && !snapshot.isScrolledPastTop && scrollMetrics.scrollOffsetY >= 48"))
+        #expect(flushBody.contains("scrollMetrics.scrollOffsetY < 48 && !scrollMetrics.isNearArticleEnd"))
+        #expect(readerSource.contains("@Environment(\\.scenePhase)"))
+
+        // No async +48pt safeAreaInset HN pushdown; keep ScrollView mounted across HN toggle
+        #expect(!readerSource.contains(".safeAreaInset(edge: .top, spacing: 0) { hnDualCoreHeaderSwitcher }"))
+        #expect(readerSource.contains(".opacity(isArticleMode ? 1 : 0)"))
+
+        // No LiveTranslationCache.translations.count blast radius in ArticleReaderView find snapshot key
+        #expect(!readerSource.contains("LiveTranslationCache.shared.translations.count"))
+        #expect(readerSource.contains("guard findController.isNavigatorVisible else { return }"))
+    }
+
     @Test func authorDetailViewEnforcesQuietZeroLayoutShiftBackgroundRefresh() throws {
         let source = try loadAppSource(relativePath: "Apps/ReaderPodApp/Features/Reader/AuthorDetailView.swift")
 

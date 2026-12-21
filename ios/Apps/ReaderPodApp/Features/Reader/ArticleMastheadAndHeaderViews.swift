@@ -738,7 +738,7 @@ struct ReaderMoreOptionsMenu: View {
     let isPersistedInLibrary: Bool
     let isArchived: Bool
     let onAppearance: () -> Void
-    let onFindInArticle: () -> Void
+    let onFindInArticle: (() -> Void)?
     let onNotebook: () -> Void
     let onViewOriginal: () -> Void
     let onToggleFavorite: () -> Void
@@ -750,7 +750,9 @@ struct ReaderMoreOptionsMenu: View {
         Menu {
             Section {
                 Button(action: onAppearance) { Label("Appearance", systemImage: "textformat.size") }
-                Button(action: onFindInArticle) { Label("Find in Article", systemImage: "magnifyingglass") }
+                if let onFindInArticle {
+                    Button(action: onFindInArticle) { Label("Find in Article", systemImage: "magnifyingglass") }
+                }
                 Button(action: onNotebook) { Label("Notebook", systemImage: "book.pages") }
             }
             Section {

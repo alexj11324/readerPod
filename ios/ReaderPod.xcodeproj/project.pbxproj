@@ -66,6 +66,7 @@
 		3B3D1588A365C2B823EC85C7 /* FolioModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45E5CA2BD69BE9E2DBE49AB7 /* FolioModels.swift */; };
 		3E08F1AF0A64B5EB0A8BDB03 /* fish_es_mateo.png in Resources */ = {isa = PBXBuildFile; fileRef = 532A8EDB9C7A9840C1CE80F2 /* fish_es_mateo.png */; };
 		3EC3BB865960AAA00610A9FC /* ReaderPodAppStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 23CB53A3921ED5C1201C2617 /* ReaderPodAppStore.swift */; };
+		3F1009E8858D58CFD16175AC /* RestoredHighlightPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5A2D3C39CA3BF2CFB31C64D2 /* RestoredHighlightPresentationTests.swift */; };
 		40749BEA7DD5998346EE1AE6 /* ClipboardLinkPromptBanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CE82134F4627D4F324A370C /* ClipboardLinkPromptBanner.swift */; };
 		40B5910A4A0F1E167A159D18 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = D49453931B2EBDC0A99DD527 /* Inter-Regular.ttf */; };
 		4140342B8DE32C6A3825F67C /* edge_ko_injoon.png in Resources */ = {isa = PBXBuildFile; fileRef = 8C9C9A5E72E77473E6801629 /* edge_ko_injoon.png */; };
@@ -230,6 +231,7 @@
 		EEBB4E1955539BBF5133E202 /* DesignTokens.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA022200CC369018386C4BC7 /* DesignTokens.swift */; };
 		EF349B25A7D5C50A36B5EB94 /* mimo_zh_bingtang.png in Resources */ = {isa = PBXBuildFile; fileRef = 059736D65B42B1B858191EE3 /* mimo_zh_bingtang.png */; };
 		EF7EAA37A222BAD64ED43759 /* FolioMemorySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B2CE92F860BE919FD43472B /* FolioMemorySettingsView.swift */; };
+		F04B3918B5C909288961E906 /* ReaderBlockHeightEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = D7EF886D5D7056F06DF7EF31 /* ReaderBlockHeightEngine.swift */; };
 		F13D04585D7A0FFE30350521 /* AppErrorCategorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = 329F2DCA70E62028263FC9CA /* AppErrorCategorization.swift */; };
 		F244ECCA1C25A529687A3D56 /* InboxArticleRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD10FF3F3A2F71648F78469C /* InboxArticleRowView.swift */; };
 		F26FF4EA33506F75798022B3 /* ShareExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = FC85F0E69A0C5B0F688BBF80 /* ShareExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -374,6 +376,7 @@
 		573C73AD31CA49B7C4C2FF31 /* fish_en_nova.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_nova.png; sourceTree = "<group>"; };
 		57D9398CAFD24957D0F046F6 /* AtkinsonHyperlegible-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "AtkinsonHyperlegible-Regular.ttf"; sourceTree = "<group>"; };
 		57F54EC699439BF9E5670A01 /* QueueToolbarsAndArchiveView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QueueToolbarsAndArchiveView.swift; sourceTree = "<group>"; };
+		5A2D3C39CA3BF2CFB31C64D2 /* RestoredHighlightPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RestoredHighlightPresentationTests.swift; sourceTree = "<group>"; };
 		5C3D2225EFEA221200F8C137 /* InboxGmailAndNewslettersView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxGmailAndNewslettersView.swift; sourceTree = "<group>"; };
 		5C506D0ECB6D96D6B1C4EB91 /* ArticleReaderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleReaderView.swift; sourceTree = "<group>"; };
 		5C9F066BF5C8DB9E2E0CAEC9 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -493,6 +496,7 @@
 		D49453931B2EBDC0A99DD527 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		D594756C37A2EF1110AE7C7C /* TSan.xctestplan */ = {isa = PBXFileReference; path = TSan.xctestplan; sourceTree = "<group>"; };
 		D7AF84A65F037490A3755B3D /* fish_jianguo.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_jianguo.png; sourceTree = "<group>"; };
+		D7EF886D5D7056F06DF7EF31 /* ReaderBlockHeightEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderBlockHeightEngine.swift; sourceTree = "<group>"; };
 		DBB6AC85E27111DC2303EFD1 /* edge_fr_henri.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_fr_henri.png; sourceTree = "<group>"; };
 		DBC5D0CCD172ED60D75597F9 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 		DD5E46F7D5F8D4C70F541F58 /* ReaderPodAppStore+HighlightGRDB.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ReaderPodAppStore+HighlightGRDB.swift"; sourceTree = "<group>"; };
@@ -619,6 +623,7 @@
 				B35BC86557E469E5E8FDAEE4 /* ReaderPodSnapshotTests.swift */,
 				959ADDDDDCB501EF75712F41 /* ReaderTranslationContinuityTests.swift */,
 				4790E821302B3202A1556FF8 /* RemoteVoiceCatalogTests.swift */,
+				5A2D3C39CA3BF2CFB31C64D2 /* RestoredHighlightPresentationTests.swift */,
 				FA358EB9B3D98FD4272B44C2 /* StarterPackTests.swift */,
 				2B2B1EC39BB36245A2379996 /* SubscriptionEnvironmentTests.swift */,
 				EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */,
@@ -965,6 +970,7 @@
 				296064438AF41ED1582C3E65 /* NativeVideoPlayerViews.swift */,
 				AF71F6DE591EA58EA76045CC /* PDFOriginalDocumentView.swift */,
 				BD60D9FCF9AB08130D811A31 /* PrivateDocumentReaderView.swift */,
+				D7EF886D5D7056F06DF7EF31 /* ReaderBlockHeightEngine.swift */,
 				7BF72A48AFE8B6468993E046 /* ReaderContentBlockView.swift */,
 				9568B82411DEA711EB5641C6 /* ReaderFindBarView.swift */,
 				F9BBABA0F38DEC75B7CCADC9 /* ReaderModels.swift */,
@@ -1362,6 +1368,7 @@
 				EDDE12BD4A013A650B1F2414 /* ReaderPodSnapshotTests.swift in Sources */,
 				0617C4596FA4275A95420344 /* ReaderTranslationContinuityTests.swift in Sources */,
 				2D0F39E2F81B8A7F866AE232 /* RemoteVoiceCatalogTests.swift in Sources */,
+				3F1009E8858D58CFD16175AC /* RestoredHighlightPresentationTests.swift in Sources */,
 				F69A2AF9E29DB9A043A0EBFE /* StarterPackTests.swift in Sources */,
 				8A23B09F100E1CDE8E76B443 /* SubscriptionEnvironmentTests.swift in Sources */,
 				9E1EF1BA5001A50680CD3AAF /* TextKit2NativeReaderTests.swift in Sources */,
@@ -1466,6 +1473,7 @@
 				B227FDBC3FB9C8C77F69A5A0 /* QueueToolbarsAndArchiveView.swift in Sources */,
 				7439796E1EC2C2564F8B4F33 /* RSSFeedFetcher.swift in Sources */,
 				12D5D2DA1B0E64A9767DAD4E /* RSSHubRouteBuilderSheet.swift in Sources */,
+				F04B3918B5C909288961E906 /* ReaderBlockHeightEngine.swift in Sources */,
 				541C4EA00276DF79887B831A /* ReaderContentBlockView.swift in Sources */,
 				46F1EBAF1940FC2838ACF486 /* ReaderFindBarView.swift in Sources */,
 				250F739E8EBB847D07025902 /* ReaderMediaImageViews.swift in Sources */,
