@@ -451,7 +451,8 @@ enum ReaderContinuityAcceptanceSeed {
             progressRatio: 0,
             blocks: blocks,
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         )
     }
 
@@ -460,6 +461,7 @@ enum ReaderContinuityAcceptanceSeed {
         let seed = makeSeedItem()
         store.items.removeAll { $0.id == itemID }
         store.items.insert(seed, at: 0)
+        store.persistImportedItem(seed, includeContent: true)
         store.setReadStatus(itemID: itemID, isRead: false)
         store.languagePreferences.preferredReadLanguage = .zhHans
         store.saveArticleLanguageMode(.original, targetLanguage: .zhHans, for: seed)

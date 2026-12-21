@@ -78,7 +78,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         ),
         LibraryItemViewModel(
             id: "item-queue-2",
@@ -115,7 +116,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         ),
         LibraryItemViewModel(
             id: "item-queue-3",
@@ -152,7 +154,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         ),
         LibraryItemViewModel(
             id: "item-queue-4",
@@ -188,7 +191,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         ),
         LibraryItemViewModel(
             id: "item-inbox-1",
@@ -223,7 +227,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         ),
         LibraryItemViewModel(
             id: "item-inbox-2",
@@ -258,7 +263,8 @@ public extension ReaderPodAppStore {
                 ]
             ),
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         )
     ]
 

@@ -557,7 +557,7 @@ struct ReaderCollectionEngineTests {
         // Simulate an oscillating hosted cell flipping 180 <-> 184 repeatedly within one layout burst.
         var accepted = 0
         for step in 0..<10 {
-            let nextHeight: CGFloat = (step % 2 == 0) ? 184 : 180
+            let nextHeight: CGFloat = step.isMultiple(of: 2) ? 184 : 180
             let original = try #require(layout.layoutAttributesForItem(at: path))
             let preferred = (original.copy() as? UICollectionViewLayoutAttributes) ?? original
             preferred.size = CGSize(width: original.size.width, height: nextHeight)
@@ -567,6 +567,188 @@ struct ReaderCollectionEngineTests {
             }
         }
         #expect(accepted == 4, "Oscillating self-sizing bursts must be bounded at 4 invalidations to make recursive _updateVisibleCellsNow crashes impossible")
+    }
+
+    @Test("Retry updating AccessStateBannerView reason/importStatus reconfigures visible cell, invalidates chrome height cache, and resizes layout")
+    func testRetryUpdatesVisibleAccessBannerAndHeaderSignaturesWithoutStaleState() throws {
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        var item = try #require(ReaderPodAppStore.sampleItems.first)
+        item.accessState = .fetchFailed
+        item.importStatus = "failed"
+        item.bodyCompleteness = .empty
+        item.fallbackReason = nil
+        item.blocks = []
+
+        func makeSnapshot(for currentItem: LibraryItemViewModel) -> ReaderArticleCollectionSnapshot {
+            let stackBase = CGFloat(ReaderTypographyMetrics.listItemSpacing(fontSize: store.appearance.fontSize))
+            return ReaderArticleCollectionSnapshot(
+                item: currentItem,
+                store: store,
+                blocks: currentItem.blocks,
+                previewTextBlocks: currentItem.blocks,
+                languageMode: .original,
+                targetLanguage: .zhHans,
+                detectedArticleLanguage: "en",
+                articleContentVersion: currentItem.contentVersion,
+                locatorAliases: nil,
+                annotationsByLocator: [:],
+                annotationsRevision: 0,
+                appearance: store.appearance,
+                appearanceLayoutKey: "default",
+                systemColorScheme: .light,
+                effectiveThemeColorScheme: .light,
+                mastheadDomain: currentItem.sourceDomain,
+                mastheadTitle: currentItem.sourceDomain,
+                showBrandMasthead: true,
+                isAwaitingExtraction: false,
+                isPaywallHandoff: false,
+                isSummaryExpanded: false,
+                heroVideo: nil,
+                heroBannerURL: nil,
+                articleRefererURL: nil,
+                heroLoadFailed: false,
+                showsTranslationBanner: false,
+                showsAccessBanner: true,
+                isActivelyTranslating: false,
+                isAudioActiveOnThisArticle: false,
+                isPlayingAudio: false,
+                resolvedAudioLocator: nil,
+                audioTickState: nil,
+                followsAudioPlayback: false,
+                findController: ReaderDocumentFindController(),
+                findHighlightSignature: "hidden",
+                citationFlashLocatorID: nil,
+                isDeviceOffline: false,
+                safeAreaInsets: EdgeInsets(top: 98, leading: 0, bottom: 34, trailing: 0),
+                hideTopScrollEdge: true,
+                isReaderForegroundVisible: true,
+                mediaZoomNamespace: nil,
+                resolvedAuthorProfile: nil,
+                resolvedAuthorID: nil,
+                resolvedAuthorAvatarURL: nil,
+                authorAvatarRefreshToken: 0,
+                formattedPublishDate: "Dec 21",
+                initialRestoreLocatorID: nil,
+                stackBaseSpacing: stackBase,
+                blockSpacingByID: [:]
+            )
+        }
+
+        let callbacks = ReaderArticleCollectionCallbacks(
+            onSurfacePolarityChanged: { _ in },
+            onSiteNameResolved: { _ in },
+            onTapAuthor: {},
+            onToggleSummary: {},
+            onCollapseSummary: {},
+            onToggleTranslate: {},
+            onPlayVideo: { _ in },
+            onHeroImageLoadFailed: {},
+            onOpenFullScreenImage: { _ in },
+            onRetryTranslation: {},
+            onOpenOriginal: {},
+            onRetryExtraction: {},
+            onArchive: {},
+            onDelete: {},
+            onOpenLink: { _ in },
+            onQuickHighlight: { _, _, _, _ in },
+            onEditNote: { _, _, _ in },
+            onCopyText: { _ in },
+            onAskFolio: { _, _ in },
+            onRemoveHighlight: { _ in },
+            onChangeHighlightColor: { _, _ in },
+            onChangeHighlightStyle: { _, _ in },
+            onRemoveSpecificHighlight: { _ in },
+            onListenFromHere: { _ in },
+            onActiveDisplayText: { $0.plainText },
+            onScrolledPastMastheadChanged: { _ in },
+            onVisibleTopBlockChangedForTranslation: { _ in },
+            onSyncAudioFollowOverlay: {},
+            onUserStartedScrollingDuringAudio: {},
+            onPrefetchImages: {},
+            onFlushReadingProgress: { _ in },
+            onOpenNextArticle: {}
+        )
+
+        let layout = ReaderArticleCollectionLayout()
+        let initialSnapshot = makeSnapshot(for: item)
+        let coordinator = ReaderArticleCollectionCoordinator(
+            layout: layout,
+            snapshot: initialSnapshot,
+            callbacks: callbacks,
+            scrollMetrics: ReaderScrollMetrics(),
+            bottomPillState: ReaderBottomPillState(),
+            audioFollowOverlayState: ReaderAudioFollowOverlayState()
+        )
+        let vc = ReaderArticleCollectionViewController(layout: layout)
+        vc.coordinator = coordinator
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.view.frame = window.bounds
+        vc.loadViewIfNeeded()
+        vc.view.layoutIfNeeded()
+        coordinator.attach(to: vc.collectionView)
+        vc.viewDidLayoutSubviews()
+        vc.updateSafeAreaInsets(EdgeInsets(top: 98, leading: 0, bottom: 34, trailing: 0))
+        vc.collectionView.layoutIfNeeded()
+
+        let bannerPath = try #require(
+            layout.items.firstIndex(where: { $0.id == ReaderCollectionItem.accessBanner.id })
+                .map { IndexPath(item: $0, section: 0) }
+        )
+        let headerPath = try #require(
+            layout.items.firstIndex(where: { $0.id == ReaderCollectionItem.header.id })
+                .map { IndexPath(item: $0, section: 0) }
+        )
+        let initialBannerCell = try #require(vc.collectionView.cellForItem(at: bannerPath) as? ReaderHostedSwiftUICell)
+        let initialHeaderCell = try #require(vc.collectionView.cellForItem(at: headerPath) as? ReaderHostedSwiftUICell)
+        let initialBannerSig = try #require(initialBannerCell.lastConfigSignature)
+        let initialHeaderSig = try #require(initialHeaderCell.lastConfigSignature)
+        #expect(initialBannerSig.contains("|failed|"))
+        #expect(initialHeaderSig.contains("|ha:false|"))
+
+        // Prime ReaderChromeHeightCache for the access banner to verify transition invalidates cached height.
+        let cachedBannerKey = ReaderChromeHeightCache.Key(
+            articleID: initialSnapshot.articleKey,
+            itemID: ReaderCollectionItem.accessBanner.id,
+            widthTenths: Int((layout.columnWidth(for: 393) * 10).rounded()),
+            appearanceLayoutKey: initialSnapshot.appearanceLayoutKey,
+            languageModeRaw: initialSnapshot.languageMode.rawValue,
+            targetLanguageRaw: initialSnapshot.targetLanguage.rawValue,
+            contentSizeCategory: ReaderBlockHeightEngine.activeContentSizeCategory()
+        )
+        ReaderChromeHeightCache.shared.store(140, for: cachedBannerKey)
+        #expect(ReaderChromeHeightCache.shared.height(for: cachedBannerKey) == 140)
+
+        // Simulate Retry failing with a long localized reason while structureSignature & blocks remain identical (`[]`).
+        var retriedItem = item
+        let retryReason = "Sign in to ReaderPod to load this article. Additional retry context spanning multiple lines to confirm banner cell height expands cleanly."
+        retriedItem.accessState = .partialExtraction
+        retriedItem.importStatus = "fallback"
+        retriedItem.fallbackReason = retryReason
+        let retriedSnapshot = makeSnapshot(for: retriedItem)
+        let initialBannerHeight = try #require(layout.height(at: bannerPath.item))
+
+        coordinator.applySnapshot(retriedSnapshot, callbacks: callbacks)
+        vc.collectionView.layoutIfNeeded()
+
+        #expect(
+            ReaderChromeHeightCache.shared.height(for: cachedBannerKey) == nil,
+            "AccessStateBanner transition must invalidate stale ReaderChromeHeightCache entry"
+        )
+        let updatedBannerCell = try #require(vc.collectionView.cellForItem(at: bannerPath) as? ReaderHostedSwiftUICell)
+        let updatedBannerSig = try #require(updatedBannerCell.lastConfigSignature)
+        #expect(updatedBannerSig != initialBannerSig)
+        #expect(updatedBannerSig.contains("partial_extraction|fallback|\(retryReason)"))
+        let updatedBannerHeight = try #require(layout.height(at: bannerPath.item))
+        #expect(updatedBannerHeight > initialBannerHeight, "Expanded localized retry reason must resize banner layout height")
+
+        window.isHidden = true
+        window.rootViewController = nil
     }
 }
 #endif

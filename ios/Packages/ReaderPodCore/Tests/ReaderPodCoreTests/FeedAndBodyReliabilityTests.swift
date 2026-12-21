@@ -706,4 +706,71 @@ struct FeedAndBodyReliabilityTests {
         #expect(store.hasMultiAuthorSignal(forDomain: "theguardian.com"))
         #expect(!store.hasMultiAuthorSignal(forDomain: "futseyi.com"))
     }
+
+    @Test("Failed extraction and legacy Extraction failed placeholders NEVER resolve as full or summaryOnly")
+    func failedExtractionAndPlaceholdersResolveEmptyAndHonestError() {
+        let failedPlaceholder = ContentBlock(
+            locatorID: "blk_failed_0",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Extraction failed: HTTP 401. Open the original link in Safari or retry later."
+        )
+        let longFailedPlaceholder = ContentBlock(
+            locatorID: "blk_failed_long",
+            position: 0,
+            blockType: "paragraph",
+            plainText: "Extraction failed: " + String(repeating: "verbose error details ", count: 20)
+        )
+
+        #expect(
+            BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: .publicFull,
+                importStatus: "failed",
+                blocks: [failedPlaceholder]
+            ) == .empty
+        )
+        #expect(
+            BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: .publicFull,
+                importStatus: "ready",
+                blocks: [longFailedPlaceholder]
+            ) == .unknown
+        )
+        #expect(
+            BodyCompletenessPolicy.inferLegacyCompleteness(
+                accessState: .fetchFailed,
+                importStatus: "ready",
+                blocks: [failedPlaceholder]
+            ) == .empty
+        )
+        #expect(
+            BodyCompletenessPolicy.decideReaderOpenAction(
+                accessState: .fetchFailed,
+                bodyCompleteness: .empty,
+                importStatus: "ready",
+                proseBlockCount: 0,
+                isTranscriptOrMedia: false
+            ) == .showHonestError
+        )
+        #expect(
+            BodyCompletenessPolicy.decideReaderOpenAction(
+                accessState: .fetchFailed,
+                bodyCompleteness: .empty,
+                importStatus: "failed",
+                proseBlockCount: 0,
+                isTranscriptOrMedia: false
+            ) == .showHonestError
+        )
+
+        // AccessStateBannerPolicy fails closed across every AccessState x importStatus pair.
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .publicFull, importStatus: "failed") == .fetchFailed)
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .authorizedFull, importStatus: "failed") == .fetchFailed)
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .publicFull, importStatus: "ready") == .partialExtraction)
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .authorizedFull, importStatus: "") == .partialExtraction)
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .fetchFailed, importStatus: "ready") == .fetchFailed)
+        #expect(AccessStateBannerPolicy.resolvedKind(accessState: .paywallPreview, importStatus: "fallback") == .paywallPreview)
+        #expect(AccessStateBannerPolicy.displayableFallbackReason("fetch_failed") == nil)
+        #expect(AccessStateBannerPolicy.displayableFallbackReason("http200_incomplete") == nil)
+        #expect(AccessStateBannerPolicy.displayableFallbackReason("Sign in to ReaderPod to load this article.") == "Sign in to ReaderPod to load this article.")
+    }
 }

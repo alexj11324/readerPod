@@ -148,7 +148,7 @@ public enum BodyCompletenessPolicy {
         if accessState == .paywallPreview {
             return .showPaywallHandoff
         }
-        if accessState == .unsupportedFormat {
+        if accessState == .unsupportedFormat || (accessState == .fetchFailed && proseBlockCount == 0) {
             return .showHonestError
         }
         if bodyCompleteness == .full && proseBlockCount > 0 {
@@ -259,15 +259,19 @@ public enum BodyCompletenessPolicy {
         blocks: [ContentBlock],
         savedVia: String = ""
     ) -> BodyCompleteness {
+        if accessState == .fetchFailed || accessState == .unsupportedFormat {
+            return .empty
+        }
         if accessState == .paywallPreview || accessState == .partialExtraction {
             return .partial
         }
         let nonMediaBlocks = blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
                 && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed")
         }
         guard !nonMediaBlocks.isEmpty else {
-            return importStatus == "queued" ? .empty : .unknown
+            return (importStatus == "queued" || importStatus == "failed") ? .empty : .unknown
         }
         if nonMediaBlocks.count == 1 && nonMediaBlocks[0].locatorID == "blk_0001_summary" {
             return .summaryOnly
@@ -287,5 +291,51 @@ public enum BodyCompletenessPolicy {
             return .summaryOnly
         }
         return importStatus == "ready" ? .full : .unknown
+    }
+}
+
+// MARK: - Access State Banner Fail-Closed Policy
+
+/// Fail-closed visual classification for `AccessStateBannerView`.
+/// By omitting `.publicFull` / `.authorizedFull` from this enum, it is compile-time impossible
+/// for an error or incomplete-extraction banner to render a green `"Full Text Available"` shield.
+public enum AccessStateBannerKind: String, Equatable, Sendable, CaseIterable {
+    case paywallPreview
+    case partialExtraction
+    case fetchFailed
+    case unsupportedFormat
+}
+
+public enum AccessStateBannerPolicy {
+    public static func resolvedKind(
+        accessState: AccessState,
+        importStatus: String
+    ) -> AccessStateBannerKind {
+        switch accessState {
+        case .paywallPreview:
+            return .paywallPreview
+        case .partialExtraction:
+            return .partialExtraction
+        case .fetchFailed:
+            return .fetchFailed
+        case .unsupportedFormat:
+            return .unsupportedFormat
+        case .publicFull, .authorizedFull:
+            return importStatus == "failed" ? .fetchFailed : .partialExtraction
+        }
+    }
+
+    /// Surfaces localized human-readable failure reasons inside the banner while suppressing
+    /// internal machine codes (e.g. `"fetch_failed"`, `"http200_incomplete"`).
+    public static func displayableFallbackReason(_ rawReason: String?) -> String? {
+        guard let trimmed = rawReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        let isMachineCode = !trimmed.contains(where: \.isWhitespace)
+            && trimmed.unicodeScalars.allSatisfy {
+                CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-" || $0 == "."
+            }
+        return isMachineCode ? nil : trimmed
     }
 }
