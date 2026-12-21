@@ -170,6 +170,14 @@ public struct SystemSpotlightIndexClient: SpotlightIndexClient {
 
 // MARK: - Scalar Privacy Settings Store
 
+private extension SpotlightPrivacySettings {
+    // The two defaults are stored separately. An older record can have a private
+    // choice left over after general search was turned off or its key was lost.
+    var respectingOptOut: Self {
+        isSpotlightIndexingEnabled ? self : Self()
+    }
+}
+
 /// Persists only tiny scalar Spotlight opt-in flags and the opaque SHA-256 account domain hash
 /// (strictly `< 128` bytes total, compliant with AGENTS.md D3 & PrivacyInfo.xcprivacy CA92.1).
 public protocol SpotlightSettingsStore: Sendable {
@@ -199,13 +207,22 @@ public struct UserDefaultsSpotlightSettingsStore: SpotlightSettingsStore {
         return SpotlightPrivacySettings(
             isSpotlightIndexingEnabled: defaults.bool(forKey: SpotlightPrivacySettings.enabledDefaultsKey),
             includePrivateNewslettersAndDocs: defaults.bool(forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey)
-        )
+        ).respectingOptOut
     }
 
     public func saveSettings(_ settings: SpotlightPrivacySettings) {
         let defaults = resolvedDefaults()
-        defaults.set(settings.isSpotlightIndexingEnabled, forKey: SpotlightPrivacySettings.enabledDefaultsKey)
-        defaults.set(settings.includePrivateNewslettersAndDocs, forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey)
+        // Apply an opt-out first. When opting back in, replace any old private
+        // choice before enabling search. Reads also handle a partially saved pair.
+        let enabledKey = SpotlightPrivacySettings.enabledDefaultsKey
+        let privateKey = SpotlightPrivacySettings.includePrivateContentDefaultsKey
+        if settings.isSpotlightIndexingEnabled {
+            defaults.set(settings.includePrivateNewslettersAndDocs, forKey: privateKey)
+            defaults.set(true, forKey: enabledKey)
+        } else {
+            defaults.set(false, forKey: enabledKey)
+            defaults.set(false, forKey: privateKey)
+        }
     }
 
     public func loadIndexedDomainIdentifier() -> String? {
@@ -341,7 +358,7 @@ public actor CoreSpotlightIndexService {
         self.settingsStore = settingsStore
         self.debounceDuration = debounceDuration
         self.policy = CoreSpotlightIndexingPolicy(
-            settings: settingsStore.loadSettings(),
+            settings: settingsStore.loadSettings().respectingOptOut,
             limits: limits
         )
         self.indexedDomainIdentifier = settingsStore.loadIndexedDomainIdentifier()
@@ -374,12 +391,13 @@ public actor CoreSpotlightIndexService {
     /// Updates user privacy settings and immediately applies the corresponding Spotlight sync/wipe plan.
     @discardableResult
     public func updateSettings(
-        _ newSettings: SpotlightPrivacySettings,
+        _ requestedSettings: SpotlightPrivacySettings,
         activeAccountID: String?,
         isAuthorized: Bool,
         currentCandidates: [SpotlightArticleCandidate]
     ) async -> SpotlightExecutionReport {
         let previousSettings = policy.settings
+        let newSettings = requestedSettings.respectingOptOut
         policy.settings = newSettings
         settingsStore.saveSettings(newSettings)
 

@@ -420,12 +420,9 @@ public final class ReaderPodAppStore {
         self.discoverService = discoverService
         self.spotlightAccountIDProvider = spotlightAccountIDProvider ?? { LiveServicesManager.currentUserID }
         if spotlightIndexService === CoreSpotlightIndexService.shared {
-            self.isSpotlightIndexingEnabled = UserDefaults.standard.bool(
-                forKey: SpotlightPrivacySettings.enabledDefaultsKey
-            )
-            self.includePrivateSpotlightContent = UserDefaults.standard.bool(
-                forKey: SpotlightPrivacySettings.includePrivateContentDefaultsKey
-            )
+            let settings = UserDefaultsSpotlightSettingsStore().loadSettings()
+            self.isSpotlightIndexingEnabled = settings.isSpotlightIndexingEnabled
+            self.includePrivateSpotlightContent = settings.includePrivateNewslettersAndDocs
         }
         if let apiBaseURL {
             let resolvedTokenProvider = authTokenProvider ?? StaticAuthTokenProvider(token: nil)
