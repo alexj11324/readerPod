@@ -8,6 +8,8 @@
 
 ## Regression checks
 
+For 5-Min Reads, replay the same article IDs from `ios/Tests/DiscoverReadingTime.json` through the Worker and iOS feed decoder. Vary card order and section page size. Verify that every quick read survives the round trip, six-minute and untimed articles stay eligible for general recommendations, and no longer item fills an empty short-read slot. Check the first feed, continuation pages and the dedicated section.
+
 Run `npm run typecheck` and `npm test` in `infra/`. Exercise these cases for both a hosted publication and a verified custom domain. Record the request destinations and emitted queue messages as well as the resulting works.
 
 | Case | Required observation |
