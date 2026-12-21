@@ -161,6 +161,43 @@ final class SubscriptionEnvironmentTests: XCTestCase {
         XCTAssertEqual(LiveServicesManager.productAPIEndpoint(nil, isDebug: false).scheme, "readerpod-unconfigured")
     }
 
+    func testFeatureFlagRefreshReplacesValuesAndPayloadsBeforeMainThreadCompletion() async {
+        let cache = LiveServicesManager.FeatureFlagCache()
+        let keys = ReaderPodFeatureFlag.allCases.map(\.rawValue)
+        typealias Batch = [String: (value: Bool?, payload: Data?)]
+
+        func refresh(_ batch: Batch) async {
+            await withCheckedContinuation { (completion: CheckedContinuation<Void, Never>) in
+                cache.refresh(read: { key in
+                    XCTAssertFalse(Thread.isMainThread, key)
+                    return (batch[key]?.value, batch[key]?.payload)
+                }) {
+                    XCTAssertTrue(Thread.isMainThread)
+                    for key in keys {
+                        let expectedValue = batch[key]?.value.map(FeatureFlagValue.bool)
+                        XCTAssertEqual(cache.snapshot.rawFlagValue(forKey: key), expectedValue, key)
+                        XCTAssertEqual(cache.snapshot.rawPayloadData(forKey: key), batch[key]?.payload, key)
+                    }
+                    completion.resume()
+                }
+            }
+        }
+
+        var full: Batch = [:]
+        for key in keys {
+            full[key] = (true, Data("{\"\(key)\":0}".utf8))
+        }
+        await refresh(full)
+        for parity in [0, 1] {
+            var batch: Batch = [:]
+            for (index, key) in keys.enumerated() {
+                batch[key] = index % 2 == parity ? (false, nil) : (nil, Data("{\"\(key)\":1}".utf8))
+            }
+            await refresh(batch)
+        }
+        await refresh([:])
+    }
+
     func testExplicitCampaignDoesNotFallBackToAnUnrelatedOffering() {
         let current = Offering(identifier: "current", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
         let sale = Offering(identifier: "sale", serverDescription: "", availablePackages: [], webCheckoutUrl: nil)
