@@ -75,6 +75,80 @@ struct ResilientHTTPClientTests {
         let message: String
     }
 
+    @Test("A byte stream flushes its last fragment and cannot turn an incomplete MP3 into playback",
+          arguments: [1, 1023, 1024, 1025, 4097, 5121])
+    @MainActor
+    func audioByteStreamFlushesItsLastFragment(byteCount: Int) async throws {
+        let host = "tail-\(byteCount).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/audio"))
+        // An unfinished 16 KiB ID3 tag gives AsyncBytes a real MP3 header without starting the audio device.
+        let header = Data([0x49, 0x44, 0x33, 3, 0, 0, 0, 1, 0, 0])
+        let bytes = (header + Data(repeating: 0, count: byteCount)).prefix(byteCount)
+        StubURLProtocol.register(host: host) { _ in
+            (makeHTTPResponse(url: url, statusCode: 200, headers: ["Content-Type": "audio/mpeg"]), bytes)
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let error: StreamingMP3Error? = await withCheckedContinuation { end in
+            player.playStream(
+                request: URLRequest(url: url), rate: 1, httpClient: client,
+                onComplete: { _, _ in end.resume(returning: nil) },
+                onError: { end.resume(returning: $0 as? StreamingMP3Error) }
+            )
+        }
+        guard case .emptyAudioStream = error else {
+            Issue.record("An incomplete stream should fail as empty audio, got \(String(describing: error))")
+            return
+        }
+        #expect(player.accumulatedData == bytes)
+        #expect(player.isStreaming == false)
+        #expect(player.isPlaying == false)
+    }
+
+    @Test("Only the active narration can end buffering or report a voice rejection",
+          .timeLimit(.minutes(1)), arguments: [0, 1, 3, 8])
+    @MainActor
+    func switchedNarrationDropsStaleFailures(switches: Int) async throws {
+        let host = "switch-\(switches).readerpod.test"
+        let url = try #require(URL(string: "https://\(host)/audio"))
+        StubURLProtocol.register(host: host) { _ in
+            (makeHTTPResponse(url: url, statusCode: 200, headers: ["Content-Type": "audio/mpeg"]), Data())
+        }
+        defer { StubURLProtocol.unregister(host: host) }
+        let player = StreamingMP3AudioPlayer()
+        defer { player.stop() }
+        let client = ResilientHTTPClient(streamingSession: makeStubSession())
+        let (errors, sender) = AsyncStream<String>.makeStream()
+
+        func play(_ index: Int) {
+            player.playStream(
+                request: URLRequest(url: url), rate: 1, httpClient: client,
+                onHeaderValidation: { _ in
+                    #expect(player.isStreaming, "A previous response stopped request \(index)")
+                    // Switch before the old rejection is delivered, without racing a wall clock.
+                    if index < switches { play(index + 1) }
+                    return "rejected-\(index)"
+                },
+                onError: { error in
+                    guard case StreamingMP3Error.rejectedResponseHeader(let reason) = error else {
+                        Issue.record("Unexpected playback error: \(error)")
+                        return sender.finish()
+                    }
+                    sender.yield(reason)
+                    if index == switches { sender.finish() }
+                }
+            )
+        }
+        play(0)
+        var reported: [String] = []
+        for await reason in errors { reported.append(reason) }
+        #expect(reported == ["rejected-\(switches)"])
+        #expect(player.isStreaming == false)
+        #expect(player.isPlaying == false)
+    }
+
     @Test("Article audio stream preserves the Edge's Nova admission reason",
           arguments: ["TIER_REQUIRED", "QUOTA_EXCEEDED", "DAILY_QUOTA_EXCEEDED"])
     @MainActor
