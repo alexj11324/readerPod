@@ -87,6 +87,7 @@ public struct ExtractedWebArticle: Sendable, Equatable {
 
 public enum ExtractionError: LocalizedError, Sendable, Equatable {
     case invalidURL
+    case signInRequired
     case networkFailure(String)
     case httpStatus(Int)
     case emptyResponse
@@ -96,6 +97,8 @@ public enum ExtractionError: LocalizedError, Sendable, Equatable {
         switch self {
         case .invalidURL:
             return String(localized: "This link is not a valid web address.")
+        case .signInRequired:
+            return String(localized: "Sign in to ReaderPod to load this article.")
         case .networkFailure(let detail):
             return String(localized: "Couldn't reach the page (\(detail)).")
         case .httpStatus(let code):
@@ -280,6 +283,60 @@ public enum LiveWebArticleExtractor {
         try? await fetchAndExtractResult(url: url).get()
     }
 
+    /// Returns `true` when an admitted extraction session should fall back from Cloudflare Edge
+    /// `/v1/extract` to direct on-device public HTML extraction (e.g. when Edge was unavailable or
+    /// the publisher blocked datacenter IPs with `fetch_failed`), while strictly preserving paywall
+    /// handoffs and aggregator-wrapper failures.
+    static func shouldFallbackToDirectFetch(
+        afterEdgeResult edgeResult: ExtractedWebArticle?,
+        url: URL
+    ) -> Bool {
+        guard let edgeResult else { return true }
+        guard edgeResult.accessState == .fetchFailed else { return false }
+        let requestHost = url.host ?? ""
+        let effectiveURL = edgeResult.canonicalURL ?? url
+        let effectiveHost = effectiveURL.host ?? ""
+        if isAggregatorWrapperHost(requestHost) || isAggregatorWrapperHost(effectiveHost) {
+            return false
+        }
+        if isNonAllowlistedPaywallURL(url) || isNonAllowlistedPaywallURL(effectiveURL) {
+            return false
+        }
+        return true
+    }
+
+    /// Testable ADR-0307 extraction pipeline separating ReaderPod product admission failures
+    /// (`.signInRequired`, fail-closed — never bypassing admission with anonymous direct fetch)
+    /// from upstream publisher HTTP errors (`.httpStatus(401)` etc.) and admitted Edge->direct fallback.
+    static func runAdmittedExtractionPipeline<Lease: Sendable>(
+        url: URL,
+        requireAdmission: @Sendable () async throws -> Lease,
+        hasAdmission: @escaping @Sendable (Lease) async -> Bool,
+        extractViaEdge: @Sendable (URL, Lease) async throws -> ExtractedWebArticle?,
+        extractDirect: @Sendable (URL, Lease) async throws -> Result<ExtractedWebArticle, ExtractionError>
+    ) async -> Result<ExtractedWebArticle, ExtractionError> {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            return .failure(.invalidURL)
+        }
+        do {
+            let lease = try await requireAdmission()
+            return try await ReaderPodProductRequest.withCurrentAdmission({
+                await hasAdmission(lease)
+            }) {
+                let edgeExtracted = try await extractViaEdge(url, lease)
+                if let edgeExtracted,
+                   !shouldFallbackToDirectFetch(afterEdgeResult: edgeExtracted, url: url) {
+                    return .success(edgeExtracted)
+                }
+                return try await extractDirect(url, lease)
+            }
+        } catch let error as URLError where error.code == .userAuthenticationRequired {
+            return .failure(.signInRequired)
+        } catch {
+            return .failure(.networkFailure(error.localizedDescription))
+        }
+    }
+
     /// Typed extraction entrypoint returning `Result<ExtractedWebArticle, ExtractionError>` so callers can
     /// mark unreachable/404/unreadable items as `"failed"` instead of leaving them stuck in `"queued"`.
     public static func fetchAndExtractResult(url: URL) async -> Result<ExtractedWebArticle, ExtractionError> {
@@ -296,7 +353,7 @@ public enum LiveWebArticleExtractor {
             }
             return result
         } catch let error as URLError where error.code == .userAuthenticationRequired {
-            return .failure(.httpStatus(401))
+            return .failure(.signInRequired)
         } catch {
             return .failure(.networkFailure(error.localizedDescription))
         }
@@ -333,8 +390,11 @@ public enum LiveWebArticleExtractor {
         }
 
         // 1f. Primary HTML extractor: Cloudflare Edge Worker DOM-tree + Readability extraction (`POST /v1/extract`).
-        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio), or unavailable.
-        if let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease) {
+        // Falls back to local on-device fetch + regex parser below if offline, non-HTML (RSS/audio),
+        // unavailable, or Edge hit a publisher datacenter block (`fetch_failed`) on a public URL.
+        let edgeExtracted = try await extractViaEdgeWorker(url: url, lease: lease)
+        if let edgeExtracted,
+           !shouldFallbackToDirectFetch(afterEdgeResult: edgeExtracted, url: url) {
             return .success(edgeExtracted)
         }
 

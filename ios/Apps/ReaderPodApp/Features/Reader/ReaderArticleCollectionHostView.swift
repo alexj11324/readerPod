@@ -458,6 +458,8 @@ extension ReaderArticleCollectionCoordinator {
             }
 
         case .header:
+            let canRunHeaderActions = !snap.isPaywallHandoff
+                && ArticleReaderView.canRunFullArticleFeatures(for: snap.item, blocks: snap.blocks)
             ArticleReaderHeaderView(
                 item: snap.item,
                 languageMode: snap.languageMode,
@@ -468,15 +470,15 @@ extension ReaderArticleCollectionCoordinator {
                 authorID: snap.resolvedAuthorID,
                 preResolvedAvatarURL: snap.resolvedAuthorAvatarURL,
                 formattedPublishDate: snap.formattedPublishDate,
-                showReadingTime: !snap.isPaywallHandoff && snap.item.shouldDisplayReadingTime,
+                showReadingTime: canRunHeaderActions && snap.item.shouldDisplayReadingTime,
                 showsPublicationMasthead: snap.showBrandMasthead,
                 mastheadPublicationTitle: snap.mastheadTitle,
                 isSummaryExpanded: snap.isSummaryExpanded,
                 isTranslating: snap.isActivelyTranslating,
                 isLoading: false,
                 onTapAuthor: cbs.onTapAuthor,
-                onTapSummary: snap.isPaywallHandoff ? nil : cbs.onToggleSummary,
-                onToggleTranslate: snap.isPaywallHandoff ? nil : cbs.onToggleTranslate
+                onTapSummary: canRunHeaderActions ? cbs.onToggleSummary : nil,
+                onToggleTranslate: canRunHeaderActions ? cbs.onToggleTranslate : nil
             )
 
         case .summary:
@@ -512,6 +514,7 @@ extension ReaderArticleCollectionCoordinator {
         case .accessBanner:
             AccessStateBannerView(
                 accessState: snap.item.accessState,
+                importStatus: snap.item.importStatus,
                 fallbackReason: snap.item.fallbackReason,
                 surfaceColor: snap.appearance.theme.secondarySurfaceColor(for: snap.systemColorScheme),
                 onOpenOriginal: cbs.onOpenOriginal,

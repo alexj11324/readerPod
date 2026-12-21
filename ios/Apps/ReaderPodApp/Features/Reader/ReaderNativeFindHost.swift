@@ -496,7 +496,8 @@ enum ReaderNativeAcceptanceSeed {
             progressRatio: 0,
             blocks: [blk1, blk2, blk3],
             transcriptMetadata: nil,
-            transcriptSegments: []
+            transcriptSegments: [],
+            bodyCompleteness: .full
         )
     }
 

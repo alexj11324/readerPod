@@ -36,6 +36,7 @@ struct RelatedNotesPillView: View {
                         .font(DesignTokens.Typography.captionSemibold)
                         .foregroundStyle(DesignTokens.Colors.textPrimary)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
                 .padding(.leading, 14)
                 .padding(.trailing, 10)

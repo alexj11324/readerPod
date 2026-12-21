@@ -350,4 +350,430 @@ final class NotebookReviewAndRelatedNotesTests: XCTestCase {
             .environment(\.dynamicTypeSize, .accessibility3)
         )
     }
+
+    // MARK: - Permanent Reader UI Overlap, Access Banner & Extraction Regression Guards
+
+    func testRelatedNotesOverlayPolicyIsZeroOverlapAndMutuallyExclusiveWithBottomPills() {
+        // Visible at top of article when matches exist and bottom pills are inactive.
+        XCTAssertTrue(
+            RelatedNotesOverlayPolicy.shouldShowBottomPill(
+                matchCount: 1,
+                isDismissed: false,
+                isAwaitingExtraction: false,
+                isScrolledPastMasthead: false,
+                isArticleMode: true,
+                isFindVisible: false,
+                isNearArticleEnd: false,
+                bottomOverscroll: 0,
+                isArmedForNextArticle: false
+            )
+        )
+
+        // Mutually exclusive with ReaderBottomFloatingPills (More like this / Release for next).
+        XCTAssertFalse(
+            RelatedNotesOverlayPolicy.shouldShowBottomPill(
+                matchCount: 2,
+                isDismissed: false,
+                isAwaitingExtraction: false,
+                isScrolledPastMasthead: false,
+                isArticleMode: true,
+                isFindVisible: false,
+                isNearArticleEnd: true,
+                bottomOverscroll: 0,
+                isArmedForNextArticle: false
+            )
+        )
+        XCTAssertFalse(
+            RelatedNotesOverlayPolicy.shouldShowBottomPill(
+                matchCount: 2,
+                isDismissed: false,
+                isAwaitingExtraction: false,
+                isScrolledPastMasthead: false,
+                isArticleMode: true,
+                isFindVisible: false,
+                isNearArticleEnd: false,
+                bottomOverscroll: 12,
+                isArmedForNextArticle: false
+            )
+        )
+        XCTAssertFalse(
+            RelatedNotesOverlayPolicy.shouldShowBottomPill(
+                matchCount: 2,
+                isDismissed: false,
+                isAwaitingExtraction: false,
+                isScrolledPastMasthead: false,
+                isArticleMode: true,
+                isFindVisible: false,
+                isNearArticleEnd: false,
+                bottomOverscroll: 0,
+                isArmedForNextArticle: true
+            )
+        )
+
+        // Hidden when scrolled past masthead, dismissed, awaiting extraction, in HN mode, Find visible, or 0 matches.
+        let hiddenScenarios: [(Int, Bool, Bool, Bool, Bool, Bool)] = [
+            (0, false, false, false, true, false),
+            (1, true, false, false, true, false),
+            (1, false, true, false, true, false),
+            (1, false, false, true, true, false),
+            (1, false, false, false, false, false),
+            (1, false, false, false, true, true)
+        ]
+        for (count, dismissed, awaiting, pastMasthead, articleMode, findVisible) in hiddenScenarios {
+            XCTAssertFalse(
+                RelatedNotesOverlayPolicy.shouldShowBottomPill(
+                    matchCount: count,
+                    isDismissed: dismissed,
+                    isAwaitingExtraction: awaiting,
+                    isScrolledPastMasthead: pastMasthead,
+                    isArticleMode: articleMode,
+                    isFindVisible: findVisible,
+                    isNearArticleEnd: false,
+                    bottomOverscroll: 0,
+                    isArmedForNextArticle: false
+                )
+            )
+        }
+
+        // Verify hosted bottom overlay + pill fit cleanly across iPhone SE, iPhone Pro, and iPad at Default & AX3.
+        let pillState = ReaderBottomPillState()
+        let viewports = [
+            CGSize(width: 375, height: 667),
+            CGSize(width: 393, height: 852),
+            CGSize(width: 1024, height: 1366)
+        ]
+        for size in viewports {
+            for typeSize in [DynamicTypeSize.large, .accessibility3] {
+                verifyHostedLayout(
+                    ReaderRelatedNotesBottomOverlay(
+                        matchCount: 3,
+                        isDismissed: false,
+                        isAwaitingExtraction: false,
+                        isScrolledPastMasthead: false,
+                        isArticleMode: true,
+                        isFindVisible: false,
+                        bottomPillState: pillState,
+                        reduceMotion: true,
+                        onOpen: {},
+                        onDismiss: {}
+                    )
+                    .environment(\.dynamicTypeSize, typeSize),
+                    size: size
+                )
+            }
+        }
+    }
+
+    func testAccessStateBannerFailsClosedNeverShowsGreenShieldAndLocalizesSignInReason() {
+        // Exhaustive fail-closed check across every AccessState x importStatus combination.
+        let statuses = ["", "ready", "queued", "fallback", "failed"]
+        for state in [AccessState.publicFull, .authorizedFull, .partialExtraction, .paywallPreview, .fetchFailed, .unsupportedFormat] {
+            for status in statuses {
+                let banner = AccessStateBannerView(
+                    accessState: state,
+                    importStatus: status,
+                    fallbackReason: ExtractionError.signInRequired.localizedDescription,
+                    onOpenOriginal: {},
+                    onRetry: {}
+                )
+                XCTAssertNotEqual(banner.iconName, "checkmark.shield", "AccessStateBannerView must never render green checkmark.shield for (\(state), \(status))")
+                XCTAssertNotEqual(banner.tintColor, .green, "AccessStateBannerView must never render green tint for (\(state), \(status))")
+            }
+        }
+        XCTAssertEqual(AccessStateBannerView.resolvedBannerKind(accessState: .publicFull, importStatus: "failed"), .fetchFailed)
+        XCTAssertEqual(AccessStateBannerView.resolvedBannerKind(accessState: .authorizedFull, importStatus: "failed"), .fetchFailed)
+        XCTAssertEqual(AccessStateBannerView.resolvedBannerKind(accessState: .publicFull, importStatus: "ready"), .partialExtraction)
+        XCTAssertEqual(AccessStateBannerView.resolvedBannerKind(accessState: .authorizedFull, importStatus: ""), .partialExtraction)
+
+        // Suppress raw machine codes while preserving clean localized human prose.
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason(nil))
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason("   "))
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason("fetch_failed"))
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason("http200_incomplete"))
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason("paywall_allowlist_handoff"))
+        XCTAssertNil(AccessStateBannerView.displayableFallbackReason("unreadable_content"))
+        XCTAssertEqual(
+            AccessStateBannerView.displayableFallbackReason("Sign in to ReaderPod to load this article."),
+            "Sign in to ReaderPod to load this article."
+        )
+
+        // Verify ExtractionError.signInRequired localization across all 7 locales & error categorization.
+        XCTAssertEqual(
+            AppNetworkErrorCategory.classify(ExtractionError.signInRequired, isDeviceOffline: false),
+            .unauthorized
+        )
+        let enSignIn = localized("Sign in to ReaderPod to load this article.", locale: "en")
+        for locale in ["zh-Hans", "zh-Hant", "fr", "ja", "es", "ko"] {
+            let value = localized("Sign in to ReaderPod to load this article.", locale: locale)
+            XCTAssertFalse(value.isEmpty)
+            XCTAssertNotEqual(value, enSignIn, "Expected localized signInRequired copy for \(locale)")
+            XCTAssertTrue(value.contains("ReaderPod"), "Expected ReaderPod brand in \(locale): \(value)")
+        }
+
+        // Verify AccessStateBannerView renders cleanly across Default & AX3 on iPhone SE, iPhone, and iPad.
+        for size in [CGSize(width: 375, height: 667), CGSize(width: 393, height: 852), CGSize(width: 1024, height: 1366)] {
+            for typeSize in [DynamicTypeSize.large, .accessibility3] {
+                verifyHostedLayout(
+                    AccessStateBannerView(
+                        accessState: .fetchFailed,
+                        importStatus: "failed",
+                        fallbackReason: enSignIn,
+                        onOpenOriginal: {},
+                        onRetry: {}
+                    )
+                    .padding()
+                    .environment(\.dynamicTypeSize, typeSize),
+                    size: size
+                )
+            }
+        }
+    }
+
+    func testMarkExtractionFailedSetsFetchFailedWithoutMixedLanguageProseAndNeverClobbersReadableArticles() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, apiBaseURL: nil, overrideOnboardingCompleted: true)
+
+        // 1. Placeholder-only item failing extraction MUST set accessState = .fetchFailed, bodyCompleteness = .empty,
+        //    and empty blocks (ZERO green .publicFull shield, ZERO unlocalized English "Extraction failed: ..." block).
+        let placeholderText = "Queued for extraction from example.org. Offline copy will sync automatically."
+        let queuedItem = LibraryItemViewModel(
+            id: "item-queued-fail-test",
+            articleID: "art-queued-fail-test",
+            sourceType: .web,
+            canonicalURL: "https://example.org/post",
+            sourceDomain: "example.org",
+            title: "Queued Post",
+            authors: ["Author"],
+            summary: placeholderText,
+            state: .queue,
+            queueOrder: 10,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: nil,
+            savedAt: Date(),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [
+                ContentBlock(
+                    locatorID: "blk_q0",
+                    position: 0,
+                    blockType: "paragraph",
+                    plainText: placeholderText
+                )
+            ],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            bodyCompleteness: .empty
+        )
+        store.items.insert(queuedItem, at: 0)
+        store.persistImportedItem(queuedItem, includeContent: true)
+
+        store.markExtractionFailed(
+            targetID: queuedItem.id,
+            fallbackLocalID: queuedItem.id,
+            error: .signInRequired,
+            showBanner: false
+        )
+
+        let failed = try XCTUnwrap(store.items.first(where: { $0.id == queuedItem.id }))
+        XCTAssertEqual(failed.accessState, .fetchFailed)
+        XCTAssertEqual(failed.importStatus, "failed")
+        XCTAssertEqual(failed.bodyCompleteness, .empty)
+        XCTAssertTrue(failed.blocks.isEmpty, "Failed extraction must not inject unlocalized 'Extraction failed: ...' prose blocks")
+        XCTAssertEqual(failed.fallbackReason, ExtractionError.signInRequired.localizedDescription)
+        XCTAssertFalse(failed.summary.contains("Open the original link in Safari or retry later."))
+        XCTAssertFalse(ArticleReaderView.canRunFullArticleFeatures(for: failed, blocks: ArticleReaderView.computeDisplayBlocks(for: failed)))
+
+        // Persisted GRDB content blocks must also be cleared so stale placeholders cannot resurrect on relaunch.
+        let persistedBlocks = try LibraryStore(database: db).fetchContentBlocks(articleID: queuedItem.articleID)
+        XCTAssertTrue(persistedBlocks.isEmpty)
+
+        // Legacy persisted "Extraction failed: ..." blocks must also be stripped by computeDisplayBlocks.
+        var legacyCorrupted = failed
+        legacyCorrupted.blocks = [
+            ContentBlock(
+                locatorID: "blk_legacy_fail",
+                position: 0,
+                blockType: "paragraph",
+                plainText: "Extraction failed: HTTP 401. Open the original link in Safari or retry later."
+            )
+        ]
+        XCTAssertTrue(ArticleReaderView.computeDisplayBlocks(for: legacyCorrupted).isEmpty)
+
+        // 2. Full readable article (even with stale importStatus/unknown completeness) MUST NEVER be clobbered!
+        var river = try XCTUnwrap(ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }))
+        river.importStatus = "fallback"
+        river.bodyCompleteness = .unknown
+        store.items.insert(river, at: 0)
+
+        store.markExtractionFailed(
+            targetID: river.id,
+            fallbackLocalID: river.id,
+            error: .httpStatus(401),
+            showBanner: false
+        )
+
+        let preserved = try XCTUnwrap(store.items.first(where: { $0.id == river.id }))
+        XCTAssertEqual(preserved.accessState, .publicFull, "Readable article must never be downgraded to .fetchFailed")
+        XCTAssertEqual(preserved.importStatus, "fallback", "Readable article importStatus must not be clobbered to failed")
+        XCTAssertEqual(preserved.blocks.count, river.blocks.count)
+    }
+
+    func testSeedCatalogAndPreviewExtractionNeverClobberFullBodyArticles() async throws {
+        // Every seed & acceptance fixture must declare .full and open directly without refetching.
+        var fixtures = ReaderPodAppStore.sampleItems
+        #if DEBUG
+        fixtures.append(ReaderContinuityAcceptanceSeed.makeSeedItem())
+        fixtures.append(ReaderNativeAcceptanceSeed.makeSeedItem())
+        #endif
+        for fixture in fixtures {
+            XCTAssertEqual(fixture.bodyCompleteness, .full, "Seed fixture \(fixture.id) must declare bodyCompleteness == .full")
+            let proseCount = fixture.blocks.filter {
+                $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+            }.count
+            let action = BodyCompletenessPolicy.decideReaderOpenAction(
+                accessState: fixture.accessState,
+                bodyCompleteness: fixture.bodyCompleteness,
+                importStatus: fixture.importStatus,
+                proseBlockCount: proseCount,
+                isTranscriptOrMedia: fixture.isTranscriptItem
+            )
+            XCTAssertEqual(action, .renderCachedFull, "Seed fixture \(fixture.id) must render immediately without refetch")
+        }
+
+        // extractPreviewItem on an unstored full-body item (even with legacy .unknown bodyCompleteness)
+        // must resolve completeness and NEVER clobber readable paragraphs with .fetchFailed!
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil, overrideOnboardingCompleted: true)
+        var legacyRiver = try XCTUnwrap(ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }))
+        legacyRiver.bodyCompleteness = .unknown
+
+        let result = await store.extractPreviewItem(legacyRiver)
+        XCTAssertEqual(result.accessState, .publicFull)
+        XCTAssertEqual(result.importStatus, "ready")
+        XCTAssertEqual(result.blocks.count, legacyRiver.blocks.count)
+        XCTAssertNil(result.fallbackReason)
+    }
+
+    func testExtractionPipelineSeparatesAdmissionErrorsFromPublisher401AndFallsBackWhenAdmitted() async throws {
+        let publicURL = try XCTUnwrap(URL(string: "https://example.org/essays/river"))
+        let paywallURL = try XCTUnwrap(URL(string: "https://www.wsj.com/articles/sample"))
+        let wrapperURL = try XCTUnwrap(URL(string: "https://apple.news/A1234567890"))
+        let directArticle = ExtractedWebArticle(
+            title: "River Essay",
+            authors: ["Example Author"],
+            summary: "Direct summary",
+            heroImageURL: nil,
+            blocks: [
+                ContentBlock(locatorID: "p0", position: 0, blockType: "paragraph", plainText: "First direct paragraph."),
+                ContentBlock(locatorID: "p1", position: 1, blockType: "paragraph", plainText: "Second direct paragraph.")
+            ],
+            estimatedReadingMinutes: 3,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .publicFull
+        )
+
+        actor Counter {
+            var directCalls = 0
+            func increment() { directCalls += 1 }
+        }
+
+        // 1. Signed-out / unadmitted session -> .signInRequired (NOT misleading publisher .httpStatus(401)) & 0 direct fetches (ADR-0307).
+        let unadmittedCounter = Counter()
+        let unadmitted = await LiveWebArticleExtractor.runAdmittedExtractionPipeline(
+            url: publicURL,
+            requireAdmission: { () async throws -> String in throw URLError(.userAuthenticationRequired) },
+            hasAdmission: { _ in false },
+            extractViaEdge: { _, _ in nil },
+            extractDirect: { _, _ in
+                await unadmittedCounter.increment()
+                return .success(directArticle)
+            }
+        )
+        XCTAssertEqual(unadmitted, .failure(.signInRequired))
+        let unadmittedDirectCalls = await unadmittedCounter.directCalls
+        XCTAssertEqual(unadmittedDirectCalls, 0)
+
+        // 2. Admitted session where Edge rejects admission with 401 -> .signInRequired & 0 direct fetches (ADR-0307).
+        let edge401Counter = Counter()
+        let edge401 = await LiveWebArticleExtractor.runAdmittedExtractionPipeline(
+            url: publicURL,
+            requireAdmission: { "lease-1" },
+            hasAdmission: { _ in true },
+            extractViaEdge: { _, _ in throw URLError(.userAuthenticationRequired) },
+            extractDirect: { _, _ in
+                await edge401Counter.increment()
+                return .success(directArticle)
+            }
+        )
+        XCTAssertEqual(edge401, .failure(.signInRequired))
+        let edge401DirectCalls = await edge401Counter.directCalls
+        XCTAssertEqual(edge401DirectCalls, 0)
+
+        // 3. Admitted session where Edge returns nil (502/503/network) -> direct fallback succeeds.
+        let fallbackSuccess = await LiveWebArticleExtractor.runAdmittedExtractionPipeline(
+            url: publicURL,
+            requireAdmission: { "lease-1" },
+            hasAdmission: { _ in true },
+            extractViaEdge: { _, _ in nil },
+            extractDirect: { _, _ in .success(directArticle) }
+        )
+        XCTAssertEqual(fallbackSuccess, .success(directArticle))
+
+        // 4. Admitted session where Edge returns fetch_failed on public URL (e.g. datacenter IP blocked) -> direct fallback succeeds.
+        let edgeFetchFailed = ExtractedWebArticle(
+            title: "Blocked on Edge",
+            authors: [],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .fetchFailed,
+            fallbackReason: "http_403"
+        )
+        XCTAssertTrue(LiveWebArticleExtractor.shouldFallbackToDirectFetch(afterEdgeResult: edgeFetchFailed, url: publicURL))
+        let recoveredFromEdgeBlock = await LiveWebArticleExtractor.runAdmittedExtractionPipeline(
+            url: publicURL,
+            requireAdmission: { "lease-1" },
+            hasAdmission: { _ in true },
+            extractViaEdge: { _, _ in edgeFetchFailed },
+            extractDirect: { _, _ in .success(directArticle) }
+        )
+        XCTAssertEqual(recoveredFromEdgeBlock, .success(directArticle))
+
+        // 5. Paywall handoff & Apple News wrapper fetch_failed NEVER trigger direct fallback.
+        let paywallPreview = ExtractedWebArticle(
+            title: "WSJ Story",
+            authors: ["The Wall Street Journal"],
+            summary: "",
+            heroImageURL: nil,
+            blocks: [],
+            estimatedReadingMinutes: 0,
+            audioStreamURL: nil,
+            isPodcast: false,
+            accessState: .paywallPreview,
+            paywallPolicy: "allowlist_handoff"
+        )
+        XCTAssertFalse(LiveWebArticleExtractor.shouldFallbackToDirectFetch(afterEdgeResult: paywallPreview, url: paywallURL))
+        XCTAssertFalse(LiveWebArticleExtractor.shouldFallbackToDirectFetch(afterEdgeResult: edgeFetchFailed, url: wrapperURL))
+        XCTAssertFalse(LiveWebArticleExtractor.shouldFallbackToDirectFetch(afterEdgeResult: edgeFetchFailed, url: paywallURL))
+
+        // 6. Upstream publisher HTTP 401 during admitted direct fetch surfaces authentic .httpStatus(401).
+        let publisher401 = await LiveWebArticleExtractor.runAdmittedExtractionPipeline(
+            url: publicURL,
+            requireAdmission: { "lease-1" },
+            hasAdmission: { _ in true },
+            extractViaEdge: { _, _ in nil },
+            extractDirect: { _, _ in .failure(.httpStatus(401)) }
+        )
+        XCTAssertEqual(publisher401, .failure(.httpStatus(401)))
+    }
 }

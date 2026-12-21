@@ -538,7 +538,7 @@ public extension ReaderPodAppStore {
         return newItem
     }
 
-    func extractPreviewItem(_ item: LibraryItemViewModel) async -> LibraryItemViewModel {
+    func extractPreviewItem(_ item: LibraryItemViewModel, forceRetry: Bool = false) async -> LibraryItemViewModel {
         if Self.isEmailNewsletterItem(item) {
             return item
         }
@@ -547,16 +547,25 @@ public extension ReaderPodAppStore {
             articleID: item.articleID,
             id: item.id
         ) {
-            await ensureExtractedIfPlaceholder(for: existing.id)
+            await ensureExtractedIfPlaceholder(for: existing.id, forceRetry: forceRetry)
             return resolvedLibraryItem(for: item)
         }
 
         let proseCount = item.blocks.filter {
             $0.blockType != "image" && $0.blockType != "video" && $0.blockType != "cover"
+                && !$0.plainText.hasPrefix("Queued for extraction")
+                && !$0.plainText.hasPrefix("Extraction failed")
         }.count
+        let effectiveBodyCompleteness = BodyCompletenessPolicy.resolveEffectiveCompleteness(
+            stored: item.bodyCompleteness,
+            accessState: item.accessState,
+            importStatus: item.importStatus,
+            blocks: item.blocks,
+            savedVia: item.savedVia.rawValue
+        )
         let openAction = BodyCompletenessPolicy.decideReaderOpenAction(
             accessState: item.accessState,
-            bodyCompleteness: item.bodyCompleteness,
+            bodyCompleteness: effectiveBodyCompleteness,
             importStatus: item.importStatus,
             proseBlockCount: proseCount,
             isTranscriptOrMedia: item.isTranscriptItem,
@@ -580,7 +589,8 @@ public extension ReaderPodAppStore {
         let targetURL = isLegacyPaywallNeedingHeal
             ? (item.appleNewsURL ?? URL(string: item.canonicalURL))
             : URL(string: item.canonicalURL)
-        guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal,
+        let shouldAttemptRetry = forceRetry && !Self.hasReadableArticleBody(item)
+        guard openAction == .showSkeletonAndFetchFull || isLegacyPaywallNeedingHeal || shouldAttemptRetry,
               let url = targetURL,
               let scheme = url.scheme?.lowercased(),
               scheme == "http" || scheme == "https" else {
@@ -608,7 +618,7 @@ public extension ReaderPodAppStore {
             }()
             let currentChars = updated.blocks.reduce(0) { $0 + $1.plainText.count }
             let decision = BodyCompletenessPolicy.evaluateUpdate(
-                currentCompleteness: updated.bodyCompleteness,
+                currentCompleteness: effectiveBodyCompleteness,
                 currentBlockCount: updated.blocks.count,
                 currentCharCount: currentChars,
                 currentContentVersion: updated.contentVersion,
@@ -711,15 +721,32 @@ public extension ReaderPodAppStore {
                 )
             }
         case .success:
+            guard !Self.hasReadableArticleBody(updated) else {
+                return updated
+            }
             updated.accessState = .fetchFailed
             updated.fallbackReason = "unreadable_content"
-            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
+            updated.bodyCompleteness = .empty
+            updated.blocks = []
             updated.importStatus = "failed"
         case .failure(let error):
-            updated.accessState = .fetchFailed
+            guard !Self.hasReadableArticleBody(updated) else {
+                return updated
+            }
+            let hasSummaryStub = updated.blocks.contains {
+                $0.locatorID == "blk_0001_summary"
+                    && !$0.plainText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
             updated.fallbackReason = error.localizedDescription
-            updated.bodyCompleteness = updated.summary.isEmpty ? .empty : .summaryOnly
             updated.importStatus = "failed"
+            if hasSummaryStub {
+                updated.accessState = .partialExtraction
+                updated.bodyCompleteness = .summaryOnly
+            } else {
+                updated.accessState = .fetchFailed
+                updated.bodyCompleteness = .empty
+                updated.blocks = []
+            }
         }
         return updated
     }
