@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar, TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = "ReaderPod-RuntimeAPI.xctestproducts"
@@ -34,7 +35,20 @@ def workflow_jobs(name):
     )
 
 
+class WorkflowStep(TypedDict, total=False):
+    id: str
+    name: str
+    run: str
+
+
+class WorkflowJob(TypedDict):
+    steps: list[WorkflowStep]
+
+
 class DiagnosticSelectionTests(unittest.TestCase):
+    ci: ClassVar[dict[str, WorkflowJob]]
+    nightly: ClassVar[dict[str, WorkflowJob]]
+
     @classmethod
     def setUpClass(cls):
         cls.ci = workflow_jobs("ios-ci")
@@ -80,13 +94,23 @@ class DiagnosticSelectionTests(unittest.TestCase):
                 esac
             }
         """
-        phone = {"name": "iPhone 16 Pro", "isAvailable": True, "udid": "preferred"}
+        phone = {"name": "iPhone 16 Pro", "isAvailable": True, "udid": "16-pro"}
         ignored = [dict(phone, isAvailable=False, udid="offline"), dict(phone, name="iPad", udid="tablet")]
         fallback = dict(phone, name="iPhone SE", udid="fallback")
-        cases = [([], None), ([fallback], "fallback"), ([phone, fallback], "preferred"), ([fallback, phone], "preferred")]
         for job in (*CONSUMERS, "ios-simulator-diagnostics"):
             jobs = self.ci if job in CONSUMERS else self.nightly
             script = next(step["run"] for step in jobs[job]["steps"] if step.get("id") == "sim")
+            cases = [([], None), ([fallback], "fallback"), ([phone, fallback], "16-pro"), ([fallback, phone], "16-pro")]
+            for pro, standard, winner in (
+                (True, True, "17-pro"), (True, False, "17-pro"), (False, True, "17"), (False, False, "16-pro"),
+            ):
+                phones = (
+                    phone,
+                    dict(phone, name="iPhone 17 Pro", udid="17-pro", isAvailable=pro),
+                    dict(phone, name="iPhone 17", udid="17", isAvailable=standard),
+                )
+                preferred = winner if job in CONSUMERS else "16-pro"
+                cases.extend((list(order), preferred) for order in itertools.permutations(phones))
             for candidates, expected in cases:
                 with self.subTest(job=job, candidates=candidates):
                     calls = self.root / "calls"
@@ -97,6 +121,46 @@ class DiagnosticSelectionTests(unittest.TestCase):
                     self.assertEqual(self.output.read_text().splitlines(), [f"udid={expected}"] if expected else [])
                     boots = [f"simctl boot {expected}"] if expected and job in CONSUMERS else []
                     self.assertEqual(calls.read_text().splitlines(), boots)
+
+    def test_markdown_benchmark_requires_one_executed_release_test(self):
+        steps = self.ci["swift-package-tests"]["steps"]
+        script = next(s["run"] for s in steps if s.get("name", "").startswith("Measure Markdown latency"))
+        tools = r"""
+            swift() {
+                printf '%s\n' "$@" > args
+                while (( $# > 1 )); do
+                    if [[ "$1" == --xunit-output ]]; then
+                        printf '%s' "$REPORT" > "$2"
+                        return "$STATUS"
+                    fi
+                    shift
+                done
+                return 64
+            }
+            # Evaluate the workflow's XPath even on runners without xmllint.
+            xmllint() {
+                [[ "$1" == --xpath && $# == 3 ]] || return 64
+                ruby -rrexml/document -e '
+                    report = REXML::Document.new(File.read(ARGV[1]))
+                    puts REXML::XPath.first(report, ARGV[0])
+                ' "$2" "$3"
+            }
+        """
+        selector = "MarkdownBlockProjectorTests/coldAndWarmParseLatencyMeetsLongFormAndNewsletterBudgets"
+        for executed, skipped, status in itertools.product(range(3), range(2), (0, 1)):
+            with self.subTest(executed=executed, skipped=skipped, status=status):
+                cases = "<testcase/>" * executed + "<testcase><skipped/></testcase>" * skipped
+                result = self.shell(
+                    tools + script, RUNNER_TEMP=str(self.root), STATUS=str(status),
+                    REPORT=f"<testsuite>{cases}</testsuite>",
+                )
+                self.assertEqual(result.returncode == 0, status == 0 and executed == 1, result.stderr)
+                args = (self.root / "args").read_text().splitlines()
+                self.assertEqual(args[0], "test")
+                self.assertEqual(args[args.index("-c") + 1], "release")
+                self.assertEqual(args[args.index("--filter") + 1], selector)
+                self.assertIn("--disable-xctest", args)
+                self.assertFalse(any(arg.startswith("--sanitize") for arg in args))
 
     def test_effective_settings_require_a_valid_share_target_invocation(self):
         # A standalone Xcode target rejects -derivedDataPath.
