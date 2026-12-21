@@ -90,6 +90,50 @@ test("publisher and independent writer converge in both save orders with the wri
   }
 });
 
+for (const phase of ["pre-write", "post-write"]) {
+  test(phase + " publisher lookup merges matching person keys without a bare pointer", async () => {
+    for (const reverse of phase === "post-write" ? [false, true] : [false]) {
+      const { writer, publisher } = pair();
+      const extra = {
+        ...publisher.articles[0], substack_user_id: "4202",
+        url: "https://publisher.example/essays/unique-post-3", title: "An essay about software number 3",
+      };
+      publisher.articles.push(extra);
+      publisher.article_count = publisher.articles.length;
+      publisher.cross_platform_evidence[0].recall_work_count = publisher.article_count;
+      const bucket = memory();
+      const save = record => saveAuthorRegistryRecord({ CONTENT_BUCKET: bucket }, record);
+      if (phase === "pre-write") {
+        await save(writer);
+        await save(publisher);
+      } else {
+        // The lower ID wins a race. Make both bindings visible before either save reads back.
+        [writer.author_id, publisher.author_id] = [publisherId, writerId];
+        const ready = Promise.withResolvers();
+        const put = bucket.put;
+        let bindings = 0;
+        bucket.put = async (key, value) => {
+          await put(key, value);
+          if (!key.startsWith(binding + "__pk_")) return;
+          if (++bindings === 2) ready.resolve();
+          await ready.promise;
+        };
+        await Promise.all((reverse ? [publisher, writer] : [writer, publisher]).map(save));
+      }
+      assert.equal(bucket.data.has(binding + ".json"), false);
+      assert.equal(bucket.data.get(byId(publisher.author_id)).alias_of, writer.author_id);
+      const saved = bucket.data.get(byId(writer.author_id));
+      const indexed = bucket.data.get("authors/by-key/publisher.example::test-writer.json");
+      assert.equal(indexed.author_id, writer.author_id);
+      const expected = [...writer.articles, extra].map(a => a.url).sort();
+      for (const record of [saved, indexed]) {
+        assert.equal(record.article_count, 4);
+        assert.deepEqual(record.articles.map(a => a.url).sort(), expected);
+      }
+    }
+  });
+}
+
 test("sweep resolves a corroborated publisher race exactly once", async () => {
   const env = simultaneous(pair());
   assert.equal((await reconcilePublisherEdgeDuplicateIdentities(env)).merged_groups, 1);
@@ -146,7 +190,13 @@ test("independent and publication histories retain the union through permuted sa
       publisher.article_count = publisher.articles.length;
       publisher.cross_platform_evidence[0].recall_work_count = publisher.articles.length;
       if (reverse) publisher.articles.reverse();
+      writer.works_reconcile_revision = reverse ? 3 : 8;
+      publisher.works_reconcile_revision = reverse ? 8 : 3;
       const expected = new Set([...writer.articles, ...publisher.articles].map(a => a.url));
+      const direct = await saveAuthorRegistryRecord({ CONTENT_BUCKET: memory() }, {
+        ...writer, articles: [...extra, ...writer.articles], article_count: expected.size,
+      });
+      assert.ok(direct.works_snapshot_hash);
       for (const mode of ["writer-first", "publisher-first", "concurrent"]) {
         const snapshots = structuredClone(records);
         const env = mode === "concurrent" ? simultaneous(snapshots) : { CONTENT_BUCKET: memory() };
@@ -162,10 +212,58 @@ test("independent and publication histories retain the union through permuted sa
           assert.equal(canonical.article_count, expected.size);
           assert.equal(canonical.articles.length, expected.size);
           assert.deepEqual(new Set(canonical.articles.map(a => a.url)), expected);
+          assert.equal(canonical.works_snapshot_hash, direct.works_snapshot_hash, mode);
+          assert.equal(canonical.works_reconcile_revision, 8, mode);
           assert.deepEqual(canonical.next_archive_urls, writer.next_archive_urls);
           assert.equal(canonical.bibliography_exhausted, false);
         }
       }
+    }
+  }
+});
+
+test("a replacement advances the saved revision only once, even after a stale replay", async () => {
+  for (const removed of [1, 2]) {
+    const env = { CONTENT_BUCKET: memory() };
+    const { writer } = pair();
+    const original = await saveAuthorRegistryRecord(env, { ...writer, works_reconcile_revision: 7 });
+    const articles = writer.articles.slice(removed);
+    const replacement = { ...writer, articles, article_count: articles.length, works_reconcile_revision: 2 };
+    const changed = await saveAuthorRegistryRecord(env, replacement);
+    assert.notEqual(changed.works_snapshot_hash, original.works_snapshot_hash);
+    assert.equal(changed.works_reconcile_revision, 8);
+    for (const rows of [articles.toReversed(), articles]) {
+      await saveAuthorRegistryRecord(env, { ...replacement, articles: rows });
+      const saved = env.CONTENT_BUCKET.data.get(byId(writerId));
+      assert.equal(saved.works_snapshot_hash, changed.works_snapshot_hash);
+      assert.equal(saved.works_reconcile_revision, 8);
+      assert.deepEqual(saved.articles.map(row => row.url).sort(), articles.map(row => row.url).sort());
+    }
+  }
+});
+
+test("reconciliation supersedes only matching cursors and never reopens exhausted sources", async () => {
+  const deep = (domain, cursor) => `deepwalk://adapter/${domain}?cursor=${cursor}`;
+  const x = (uid, cursor) => `x-articles://id:${uid}/articles?cursor=${cursor}`;
+  for (const xClosed of [true, false]) {
+    for (const reverse of [true, false]) {
+      const { writer, publisher } = pair();
+      const independent = [deep("weekly.example", "first")];
+      writer.next_archive_urls = [deep("journal.example", "new%2B")];
+      if (xClosed) {
+        writer.cross_platform_evidence.push({ publisher_domain: "x.com", x_user_id: "42", recall_exhausted: true });
+      } else {
+        writer.next_archive_urls.push(x(42, "new%3D"));
+        independent.push(x(421, "next"));
+      }
+      publisher.next_archive_urls = [deep("journal.example", "old"), x(42, "old"), deep(publisher.domain, "done"), ...independent];
+      if (reverse) publisher.next_archive_urls.reverse();
+      const expected = [...writer.next_archive_urls, ...independent];
+      const env = simultaneous({ writer, publisher });
+      assert.equal((await reconcilePublisherEdgeDuplicateIdentities(env)).merged_groups, 1);
+      const saved = env.CONTENT_BUCKET.data.get(byId(writerId));
+      assert.deepEqual(saved.next_archive_urls.toSorted(), expected.toSorted());
+      assert.equal(saved.bibliography_exhausted, false);
     }
   }
 });
