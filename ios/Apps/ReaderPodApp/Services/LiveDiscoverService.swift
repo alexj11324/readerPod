@@ -35,7 +35,10 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
     public let sectionKey: String
     public let title: String
     public let subtitle: String?
+    public let hasMore: Bool?
     public let cards: [LiveDiscoverCard]
+
+    private struct SkippedCardElement: Decodable {}
 
     enum CodingKeys: String, CodingKey {
         case sectionKey = "section_key"
@@ -44,6 +47,7 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         case id
         case title
         case subtitle
+        case hasMore = "has_more"
         case cards
         case items
     }
@@ -52,11 +56,13 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         sectionKey: String,
         title: String,
         subtitle: String? = nil,
+        hasMore: Bool? = nil,
         cards: [LiveDiscoverCard]
     ) {
         self.sectionKey = sectionKey
         self.title = title
         self.subtitle = subtitle
+        self.hasMore = hasMore
         self.cards = cards
     }
 
@@ -66,13 +72,42 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         self.sectionKey = resolvedKey
         self.title = Self.firstString(in: container, keys: [.title]) ?? Self.defaultTitle(for: resolvedKey)
         self.subtitle = Self.firstString(in: container, keys: [.subtitle])
-        if let decodedCards = try? container.decodeIfPresent([LiveDiscoverCard].self, forKey: .cards) {
+        self.hasMore = try? container.decodeIfPresent(Bool.self, forKey: .hasMore)
+        if let decodedCards = Self.decodeLossyCards(in: container, forKey: .cards, sectionKey: resolvedKey) {
             self.cards = decodedCards
-        } else if let decodedItems = try? container.decodeIfPresent([LiveDiscoverCard].self, forKey: .items) {
+        } else if let decodedItems = Self.decodeLossyCards(in: container, forKey: .items, sectionKey: resolvedKey) {
             self.cards = decodedItems
         } else {
             self.cards = []
         }
+    }
+
+    private static func decodeLossyCards(
+        in container: KeyedDecodingContainer<CodingKeys>,
+        forKey key: CodingKeys,
+        sectionKey: String
+    ) -> [LiveDiscoverCard]? {
+        guard container.contains(key) else { return nil }
+        guard var arrayContainer = try? container.nestedUnkeyedContainer(forKey: key) else {
+            return nil
+        }
+        var decoded: [LiveDiscoverCard] = []
+        var skippedCount = 0
+        while !arrayContainer.isAtEnd {
+            do {
+                let card = try arrayContainer.decode(LiveDiscoverCard.self)
+                decoded.append(card)
+            } catch {
+                skippedCount += 1
+                _ = try? arrayContainer.decode(SkippedCardElement.self)
+            }
+        }
+        if skippedCount > 0 {
+            LiveDiscoverService.logger.warning(
+                "Skipped \(skippedCount) malformed card(s) in Discover section '\(sectionKey, privacy: .public)' while preserving \(decoded.count) valid card(s)"
+            )
+        }
+        return decoded
     }
 
     private static func firstString(
@@ -92,6 +127,7 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         try container.encode(sectionKey, forKey: .sectionKey)
         try container.encode(title, forKey: .title)
         try container.encodeIfPresent(subtitle, forKey: .subtitle)
+        try container.encodeIfPresent(hasMore, forKey: .hasMore)
         try container.encode(cards, forKey: .cards)
     }
 
@@ -120,6 +156,29 @@ public struct LiveDiscoverSection: Codable, Equatable, Sendable, Identifiable {
         default:
             return .topPicks
         }
+    }
+
+    public static let knownLocalizedSlugs: Set<String> = [
+        "top_picks",
+        "for_you",
+        "deep_reads",
+        "five_min_reads",
+        "rising",
+        "topics",
+        "because_you_read",
+        "trending",
+        "favorite_authors",
+        "timeless_classics"
+    ]
+
+    /// Returns the localized title for known Discover section slugs instead of showing raw
+    /// English server titles on non-English devices, falling back to `serverTitle` for custom slugs.
+    public static func localizedTitle(for key: String, serverTitle: String? = nil) -> String {
+        if knownLocalizedSlugs.contains(key) {
+            return defaultTitle(for: key)
+        }
+        let trimmed = serverTitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return trimmed.isEmpty ? defaultTitle(for: key) : trimmed
     }
 
     public static func defaultTitle(for key: String) -> String {
@@ -536,6 +595,7 @@ public struct LiveDiscoverSectionModel: Identifiable, Equatable, Sendable {
     public let title: String
     public let subtitle: String?
     public let isPersonalized: Bool
+    public let hasMore: Bool
     public let items: [DiscoverCardItem]
 
     public init(
@@ -543,12 +603,14 @@ public struct LiveDiscoverSectionModel: Identifiable, Equatable, Sendable {
         title: String,
         subtitle: String? = nil,
         isPersonalized: Bool = false,
+        hasMore: Bool = false,
         items: [DiscoverCardItem]
     ) {
         self.slug = slug
         self.title = title
         self.subtitle = subtitle
         self.isPersonalized = isPersonalized
+        self.hasMore = hasMore
         self.items = items
     }
 }
@@ -677,7 +739,7 @@ private final class DiscoverFeedCacheStore: Sendable {
             guard !markedStaleWithoutEnvelope,
                   !envelope.isStale,
                   now.timeIntervalSince(envelope.cachedAt) <= ttlSeconds,
-                  !envelope.response.sections.isEmpty else {
+                  envelope.response.sections.contains(where: { !$0.cards.isEmpty }) else {
                 return nil
             }
         }
@@ -692,7 +754,7 @@ private final class DiscoverFeedCacheStore: Sendable {
               !envelope.isStale,
               envelope.topicsKey == topicsKey,
               now.timeIntervalSince(envelope.cachedAt) <= ttlSeconds,
-              !envelope.response.sections.isEmpty else {
+              envelope.response.sections.contains(where: { !$0.cards.isEmpty }) else {
             return nil
         }
         return envelope.response
@@ -731,11 +793,15 @@ private final class DiscoverFeedCacheStore: Sendable {
     }
 
     func pruneInMemory(
+        expectedGeneration: UInt64? = nil,
         matching shouldRemove: @Sendable (LiveDiscoverCard) -> Bool,
         markStale: Bool = true
     ) -> (previous: LiveDiscoverFeedResponse?, updated: CachedDiscoverFeedEnvelope?) {
         ensureLoadedFromDiskIfNeeded()
         return state.withLock { state in
+            if let expectedGeneration, state.mutationGeneration != expectedGeneration {
+                return (nil, nil)
+            }
             state.mutationGeneration &+= 1
             guard let existing = state.envelope else {
                 if markStale {
@@ -750,6 +816,7 @@ private final class DiscoverFeedCacheStore: Sendable {
                     sectionKey: section.sectionKey,
                     title: section.title,
                     subtitle: section.subtitle,
+                    hasMore: section.hasMore,
                     cards: remaining
                 )
             }
@@ -902,13 +969,30 @@ public actor LiveDiscoverService {
     public static let cacheTTLSeconds: TimeInterval = 10 * 60
     public static let maxCacheBytes: Int = 2 * 1024 * 1024
 
-    private static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveDiscoverService")
+    /// Resilient pull-to-refresh client for Discover: allows 1 short jittered retry on transient
+    /// 502/503/504 responses within a 15s request budget instead of failing immediately on a single blip.
+    public static let defaultInteractiveHTTPClient = ResilientHTTPClient(
+        configuration: ResilientHTTPClientConfiguration(
+            defaultTimeout: 15,
+            maxRetries: 1,
+            baseBackoffSeconds: 0.35,
+            maxBackoffSeconds: 1.5,
+            jitterFactor: 0.25,
+            retryableStatusCodes: [429, 502, 503, 504],
+            circuitBreakerFailureThreshold: 5,
+            circuitBreakerCooldownSeconds: 30.0
+        ),
+        transport: ReaderPodURLSessions.api,
+        streamingSession: ReaderPodURLSessions.api
+    )
+
+    fileprivate static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveDiscoverService")
     private let httpClient: ResilientHTTPClient
     private let interactiveHTTPClient: ResilientHTTPClient
     private nonisolated let cacheStore: DiscoverFeedCacheStore
     private let apiBaseURLProvider: @Sendable () -> URL
     private let userIDProvider: @Sendable () async -> String?
-    private let authTokenProvider: @Sendable () async -> String?
+    private let authTokenProvider: @Sendable () async throws -> String?
     private let nowProvider: @Sendable () -> Date
 
     public init(
@@ -917,12 +1001,12 @@ public actor LiveDiscoverService {
         cacheFileURL: URL? = LiveDiscoverService.cacheFileURL,
         apiBaseURLProvider: @escaping @Sendable () -> URL = { LiveServicesManager.apiBaseURL },
         userIDProvider: @escaping @Sendable () async -> String? = { await MainActor.run { LiveServicesManager.currentUserID } },
-        authTokenProvider: @escaping @Sendable () async -> String? = { try? await ClerkAuthTokenProvider().bearerToken() },
+        authTokenProvider: @escaping @Sendable () async throws -> String? = { try await ClerkAuthTokenProvider().bearerToken() },
         nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.httpClient = httpClient
         self.interactiveHTTPClient = interactiveHTTPClient
-            ?? (httpClient === ResilientHTTPClient.shared ? .interactive : httpClient)
+            ?? (httpClient === ResilientHTTPClient.shared ? Self.defaultInteractiveHTTPClient : httpClient)
         self.apiBaseURLProvider = apiBaseURLProvider
         self.userIDProvider = userIDProvider
         self.authTokenProvider = authTokenProvider
@@ -964,6 +1048,12 @@ public actor LiveDiscoverService {
         return cacheStore.isStaleOrExpired(topicsKey: topicsKey, ttlSeconds: Self.cacheTTLSeconds)
     }
 
+    /// Monotonic generation counter for local cache mutations (prune/restore/stale/clear)
+    /// used to prevent stale in-flight actor calls from re-pruning a card restored by Undo.
+    public nonisolated func currentCacheGeneration() -> UInt64 {
+        cacheStore.currentGeneration()
+    }
+
     /// Synchronously marks the in-memory cache stale without deleting the cached snapshot payload
     /// or performing main-thread disk I/O. Follow up with `markFeedCacheStale()` or `persistCurrentCacheEnvelope()`
     /// to persist the staleness flag to disk.
@@ -999,7 +1089,10 @@ public actor LiveDiscoverService {
     }
 
     /// Persists the current in-memory cache envelope atomically to disk off the main thread.
-    public func persistCurrentCacheEnvelope() {
+    public func persistCurrentCacheEnvelope(expectedGeneration: UInt64? = nil) {
+        if let expectedGeneration, cacheStore.currentGeneration() != expectedGeneration {
+            return
+        }
         if let envelope = cacheStore.currentEnvelopeForPersistence() {
             cacheStore.persistToDisk(envelope)
         }
@@ -1007,13 +1100,20 @@ public actor LiveDiscoverService {
 
     /// Removes cards matching `itemURL` (or any ID in `matchingIDs`) from every section in the
     /// cached snapshot, marks the cache stale, and persists the updated snapshot to disk.
-    public func pruneCachedFeed(removingURL itemURL: String, matchingIDs: Set<String> = []) {
+    public func pruneCachedFeed(
+        removingURL itemURL: String,
+        matchingIDs: Set<String> = [],
+        expectedGeneration: UInt64? = nil
+    ) {
         let normalizedTargetURL = Self.normalizedCanonicalURLKey(itemURL)
         guard !normalizedTargetURL.isEmpty || !matchingIDs.isEmpty else {
-            markFeedCacheStale()
+            if expectedGeneration == nil || cacheStore.currentGeneration() == expectedGeneration {
+                markFeedCacheStale()
+            }
             return
         }
         let (_, updated) = cacheStore.pruneInMemory(
+            expectedGeneration: expectedGeneration,
             matching: { card in
                 if !matchingIDs.isEmpty && (matchingIDs.contains(card.catalogItemID) || matchingIDs.contains(card.articleID)) {
                     return true
@@ -1078,10 +1178,18 @@ public actor LiveDiscoverService {
         // once a network refresh is triggered (forceRefresh, stale, or expired), bypass URLCache
         // so server-side rotation is never replayed from an older HTTP cache entry.
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = forceRefresh ? 10 : 15
+        request.timeoutInterval = 15
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = await authTokenProvider(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            if let token = try await authTokenProvider(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+        } catch {
+            let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
+            if category.shouldPresentToUser {
+                Self.logger.warning("Live discover auth token resolution failed (\(String(describing: category), privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            }
+            return .failure(category)
         }
 
         guard !Task.isCancelled else {
@@ -1114,15 +1222,18 @@ public actor LiveDiscoverService {
                 Self.logger.warning("Live discover feed decode failed: \(error.localizedDescription, privacy: .public)")
                 return .failure(.decodeFailed)
             }
-            guard !decoded.sections.isEmpty else {
-                return .failure(.serverUnavailable(statusCode: nil))
+            // Never poison discover_feed_v1.json with an empty-cards payload, and treat a valid
+            // HTTP 200 OK with empty sections honestly instead of reporting a fake 5xx outage.
+            if decoded.sections.contains(where: { !$0.cards.isEmpty }) {
+                let envelope = cacheStore.storeFreshInMemory(
+                    response: decoded,
+                    topicsKey: topicsKey,
+                    expectedGeneration: startGeneration
+                )
+                cacheStore.persistToDisk(envelope)
+            } else {
+                Self.logger.info("Live discover feed returned HTTP 200 with zero cards; preserving existing disk cache")
             }
-            let envelope = cacheStore.storeFreshInMemory(
-                response: decoded,
-                topicsKey: topicsKey,
-                expectedGeneration: startGeneration
-            )
-            cacheStore.persistToDisk(envelope)
             return .success(decoded)
         } catch {
             let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
@@ -1158,12 +1269,19 @@ public actor LiveDiscoverService {
         itemURL: String,
         section: String? = nil,
         topics: [String] = [],
-        sourceDomain: String? = nil
+        sourceDomain: String? = nil,
+        expectedCacheGeneration: UInt64? = nil
     ) async {
         let trimmedURL = itemURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedURL.isEmpty else { return }
 
-        if signal.removesItemFromFeedCache {
+        if let expectedCacheGeneration {
+            // Immediate in-memory mutation already ran on @MainActor; only persist if no newer
+            // mutation (such as Undo restoring the dismissed card) superseded this generation.
+            if cacheStore.currentGeneration() == expectedCacheGeneration {
+                persistCurrentCacheEnvelope(expectedGeneration: expectedCacheGeneration)
+            }
+        } else if signal.removesItemFromFeedCache {
             pruneCachedFeed(removingURL: trimmedURL)
         } else if signal.invalidatesFeedFreshness {
             markFeedCacheStale()
@@ -1239,8 +1357,13 @@ public actor LiveDiscoverService {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = await authTokenProvider(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            if let token = try await authTokenProvider(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+        } catch {
+            Self.logger.warning("Discover signal '\(signal, privacy: .public)' auth token failed: \(error.localizedDescription, privacy: .public)")
+            return
         }
 
         do {
@@ -1266,8 +1389,15 @@ public actor LiveDiscoverService {
             )
         ).sorted()
 
-        guard let token = await authTokenProvider(), !token.isEmpty else {
-            Self.logger.debug("Skipping server Discover topic sync: no active bearer token")
+        let token: String
+        do {
+            guard let resolved = try await authTokenProvider(), !resolved.isEmpty else {
+                Self.logger.debug("Skipping server Discover topic sync: no active bearer token")
+                return false
+            }
+            token = resolved
+        } catch {
+            Self.logger.warning("Skipping server Discover topic sync: auth token error \(error.localizedDescription, privacy: .public)")
             return false
         }
 
@@ -1307,8 +1437,15 @@ public actor LiveDiscoverService {
     /// Returns `true` when the backend confirms the reset (HTTP 2xx).
     @discardableResult
     public func resetHiddenPreferences(scope: String = "dismissals") async -> Bool {
-        guard let token = await authTokenProvider(), !token.isEmpty else {
-            Self.logger.debug("Skipping server Discover preference reset: no active bearer token")
+        let token: String
+        do {
+            guard let resolved = try await authTokenProvider(), !resolved.isEmpty else {
+                Self.logger.debug("Skipping server Discover preference reset: no active bearer token")
+                return false
+            }
+            token = resolved
+        } catch {
+            Self.logger.warning("Skipping server Discover preference reset: auth token error \(error.localizedDescription, privacy: .public)")
             return false
         }
 
@@ -1367,8 +1504,13 @@ public actor LiveDiscoverService {
         request.httpMethod = "GET"
         request.timeoutInterval = 12
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        if let token = await authTokenProvider(), !token.isEmpty {
-            request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        do {
+            if let token = try await authTokenProvider(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+        } catch {
+            Self.logger.warning("Discover related auth token resolution failed: \(error.localizedDescription, privacy: .public)")
+            return []
         }
 
         do {
@@ -1403,15 +1545,17 @@ public actor LiveDiscoverService {
         for (sectionIndex, section) in response.sections.enumerated() {
             let cards = section.cards.enumerated().compactMap { idx, card -> DiscoverCardItem? in
                 let item = card.toDiscoverCardItem(index: sectionIndex * 7 + idx, sectionKey: section.sectionKey)
-                return section.sectionKey == "five_min_reads" && !item.qualifiesForFiveMinuteReads ? nil : item
+                // Only exclude articles with a known reading time > 5 min; unknown (0 min) items remain eligible.
+                return section.sectionKey == "five_min_reads" && item.readingTimeMinutes > 5 ? nil : item
             }
             guard !cards.isEmpty else { continue }
             liveSections.append(
                 LiveDiscoverSectionModel(
                     slug: section.sectionKey,
-                    title: section.title,
+                    title: LiveDiscoverSection.localizedTitle(for: section.sectionKey, serverTitle: section.title),
                     subtitle: section.subtitle,
                     isPersonalized: section.isPersonalized,
+                    hasMore: section.hasMore ?? false,
                     items: cards
                 )
             )

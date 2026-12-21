@@ -631,4 +631,413 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(service.loadCachedFeedSnapshot(allowExpired: false) == nil)
         #expect(service.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.id == "legacy-1")
     }
+
+    // MARK: - 7. Pull-to-refresh resilience, empty-cards cache guard & lossy card decoding
+
+    @Test("Interactive pull-to-refresh config allows 1 retry on transient 502/503 within 15s timeout")
+    func interactivePullToRefreshConfigAllowsSingleRetryAnd15sTimeout() async throws {
+        let config = LiveDiscoverService.defaultInteractiveHTTPClient.configuration
+        #expect(config.defaultTimeout == 15)
+        #expect(config.maxRetries == 1)
+        #expect(config.retryableStatusCodes.contains(502))
+        #expect(config.retryableStatusCodes.contains(503))
+
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let feed = makeMultiSectionFeed(
+            topCard: makeCard(id: "r1", url: "https://example.com/r1", title: "Recovered Story"),
+            secondCard: makeCard(id: "r2", url: "https://example.com/r2", title: "Second"),
+            thirdCard: makeCard(id: "r3", url: "https://example.com/r3", title: "Third")
+        )
+        try transport.enqueueFeedResponse(LiveDiscoverFeedResponse(sections: []), statusCode: 503)
+        try transport.enqueueFeedResponse(feed, statusCode: 200)
+
+        let resilientInteractive = ResilientHTTPClient(
+            configuration: LiveDiscoverService.defaultInteractiveHTTPClient.configuration,
+            transport: transport,
+            sleeper: { _ in },
+            nowProvider: { clock.now() }
+        )
+        let service = LiveDiscoverService(
+            httpClient: resilientInteractive,
+            interactiveHTTPClient: resilientInteractive,
+            cacheFileURL: cacheURL,
+            apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+            userIDProvider: { "user-retry-test" },
+            authTokenProvider: { "tok-retry" },
+            nowProvider: { clock.now() }
+        )
+
+        let result = await service.fetchFeedResult(forceRefresh: true)
+        guard case .success(let recovered) = result else {
+            Issue.record("Expected transient 503 to recover via 1 interactive retry")
+            return
+        }
+        #expect(recovered.sections.first?.cards.first?.id == "r1")
+        #expect(transport.feedRequests().count == 2)
+    }
+
+    @Test("HTTP 200 OK with empty sections or zero cards does not poison cached feed and does not report fake serverUnavailable")
+    func emptyCards200DoesNotPoisonCacheOrReportServerUnavailable() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let populated = makeMultiSectionFeed(
+            topCard: makeCard(id: "good-1", url: "https://example.com/good-1", title: "Valid Story"),
+            secondCard: makeCard(id: "good-2", url: "https://example.com/good-2", title: "Second Story"),
+            thirdCard: makeCard(id: "good-3", url: "https://example.com/good-3", title: "Third Story")
+        )
+        let emptySections = LiveDiscoverFeedResponse(sections: [])
+        let emptyCardsSection = LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "top_picks", title: "Top Stories", hasMore: false, cards: [])
+        ])
+
+        try transport.enqueueFeedResponse(populated, statusCode: 200)
+        try transport.enqueueFeedResponse(emptySections, statusCode: 200)
+        try transport.enqueueFeedResponse(emptyCardsSection, statusCode: 200)
+
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let initial = await service.fetchFeedResult(forceRefresh: false)
+        guard case .success = initial else {
+            Issue.record("Expected initial populated fetch to succeed")
+            return
+        }
+
+        // Empty sections 200 OK returns .success (never fake .serverUnavailable) and preserves cached feed!
+        let emptyResult1 = await service.fetchFeedResult(forceRefresh: true)
+        guard case .success(let emptyResp1) = emptyResult1 else {
+            Issue.record("Expected HTTP 200 empty sections to return .success, not .serverUnavailable")
+            return
+        }
+        #expect(emptyResp1.sections.isEmpty)
+
+        // Section with empty cards array also returns .success and does not poison disk cache!
+        let emptyResult2 = await service.fetchFeedResult(forceRefresh: true)
+        guard case .success = emptyResult2 else {
+            Issue.record("Expected HTTP 200 empty-cards section to return .success")
+            return
+        }
+
+        let reloaded = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let cached = try #require(reloaded.loadCachedFeedSnapshot(allowExpired: true))
+        #expect(cached.sections.first?.cards.first?.id == "good-1")
+    }
+
+    @Test("Single malformed card in a Discover section is skipped safely without wiping valid cards, and has_more decodes")
+    func malformedSingleCardDoesNotWipeSectionAndHasMoreDecodes() throws {
+        let json = """
+        {
+          "section_key": "top_picks",
+          "title": "Top Stories",
+          "has_more": true,
+          "cards": [
+            {
+              "catalog_item_id": "valid-1",
+              "canonical_url": "https://example.com/valid-1",
+              "title": "Valid First Story",
+              "source_domain": "example.com"
+            },
+            "not-a-card-object",
+            42,
+            {
+              "catalog_item_id": "valid-2",
+              "canonical_url": "https://example.com/valid-2",
+              "title": "Valid Second Story",
+              "source_domain": "example.com"
+            }
+          ]
+        }
+        """
+        let section = try JSONDecoder().decode(LiveDiscoverSection.self, from: Data(json.utf8))
+        #expect(section.hasMore == true)
+        #expect(section.cards.map(\.catalogItemID) == ["valid-1", "valid-2"])
+
+        let mapped = LiveDiscoverService.mapSections(
+            from: LiveDiscoverFeedResponse(sections: [section])
+        )
+        #expect(mapped.liveSections.first?.hasMore == true)
+        #expect(mapped.liveSections.first?.items.map(\.id) == ["valid-1", "valid-2"])
+    }
+
+    @Test("authTokenProvider errors propagate honestly instead of being swallowed by try?")
+    func authTokenProviderErrorsPropagateHonestly() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
+            transport: transport,
+            sleeper: { _ in },
+            nowProvider: { clock.now() }
+        )
+        let service = LiveDiscoverService(
+            httpClient: client,
+            interactiveHTTPClient: client,
+            cacheFileURL: cacheURL,
+            apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+            userIDProvider: { "user-auth-fail" },
+            authTokenProvider: { throw URLError(.userAuthenticationRequired) },
+            nowProvider: { clock.now() }
+        )
+
+        let result = await service.fetchFeedResult(forceRefresh: true)
+        guard case .failure(let category) = result else {
+            Issue.record("Expected auth token failure to return .failure(.unauthorized)")
+            return
+        }
+        #expect(category == .unauthorized)
+        #expect(transport.feedRequests().isEmpty)
+    }
+
+    // MARK: - 8. Layout-aware coverless routing, top_picks partition, five_min_reads & localized titles
+
+    @Test("Coverless articles are retained and routed to full-width .editorialText rows while visual cards keep photo slots")
+    func coverlessArticlesRouteToEditorialTextAndRemainVisible() {
+        let visualHero = makeCard(id: "vis-1", url: "https://example.com/v1", title: "Visual Hero").toDiscoverCardItem(index: 0)
+        let visualTileA = makeCard(id: "vis-2", url: "https://example.com/v2", title: "Visual Tile A").toDiscoverCardItem(index: 1)
+        let visualTileB = makeCard(id: "vis-3", url: "https://example.com/v3", title: "Visual Tile B").toDiscoverCardItem(index: 2)
+        let coverless = LiveDiscoverCard(
+            catalogItemID: "text-1",
+            articleID: "art-text-1",
+            canonicalURL: "https://example.com/no-cover",
+            title: "Long-Form Text-Only Essay",
+            summary: "A deeply reported essay without a hero image.",
+            authors: ["Editorial Writer"],
+            sourceName: "Text Journal",
+            sourceDomain: "textjournal.example.com",
+            coverImageURL: nil,
+            readingTimeMinutes: 9
+        ).toDiscoverCardItem(index: 3)
+
+        let rows = DiscoverAdaptiveLayoutPlanner.planRows(
+            cards: [coverless, visualHero, visualTileA, visualTileB],
+            sectionSlug: "top_picks",
+            isRegularWidth: false
+        )
+
+        // Lead hero MUST be a visual card, photo pair contains only visual cards, coverless routes to .editorialText.
+        #expect(rows.count == 3)
+        if case .wideFeature(let hero, _, let isLead) = rows[0] {
+            #expect(isLead)
+            #expect(hero.id == "vis-1")
+            #expect(hero.hasValidCoverImageURL)
+        } else {
+            Issue.record("Expected first row to be visual lead hero")
+        }
+        if case .editorialPair(let left, let right, _) = rows[1] {
+            #expect(left.id == "vis-2")
+            #expect(right.id == "vis-3")
+        } else {
+            Issue.record("Expected second row to be visual editorialPair")
+        }
+        if case .editorialText(let textCard) = rows[2] {
+            #expect(textCard.id == "text-1")
+            #expect(!textCard.hasValidCoverImageURL)
+        } else {
+            Issue.record("Expected third row to be full-width .editorialText for coverless card")
+        }
+    }
+
+    @Test("Absent or empty top_picks does NOT swallow secondary sections into visibleTopPicks")
+    func absentTopPicksDoesNotCollapseSecondarySections() {
+        let deepCard = makeCard(id: "d1", url: "https://example.com/d1", title: "Deep Essay").toDiscoverCardItem(index: 0)
+        let risingCard = makeCard(id: "r1", url: "https://example.com/r1", title: "Rising Essay").toDiscoverCardItem(index: 1)
+        let sections = [
+            LiveDiscoverSectionModel(slug: "deep_reads", title: "Deep Reads", items: [deepCard]),
+            LiveDiscoverSectionModel(slug: "rising", title: "Rising", items: [risingCard])
+        ]
+
+        let partitioned = DiscoverView.partitionSections(
+            from: sections,
+            isCardDismissed: { _ in false },
+            becauseYouReadTitle: "Inspired by Your Queue"
+        )
+
+        #expect(partitioned.topPicks.isEmpty)
+        #expect(partitioned.secondarySections.map(\.slug) == ["deep_reads", "rising"])
+        #expect(partitioned.secondarySections.flatMap(\.items).map(\.id) == ["d1", "r1"])
+    }
+
+    @Test("five_min_reads preserves unknown readingTimeMinutes == 0 and excludes known > 5 min")
+    func fiveMinReadsRetainsUnknownReadingTimeAndExcludesLongReads() {
+        let unknownDuration = LiveDiscoverCard(
+            catalogItemID: "zero-min",
+            articleID: "art-zero",
+            canonicalURL: "https://example.com/zero",
+            title: "Unknown Duration Piece",
+            summary: "",
+            sourceName: "Example",
+            sourceDomain: "example.com",
+            readingTimeMinutes: 0
+        )
+        let shortRead = LiveDiscoverCard(
+            catalogItemID: "four-min",
+            articleID: "art-four",
+            canonicalURL: "https://example.com/four",
+            title: "Four Min Piece",
+            summary: "",
+            sourceName: "Example",
+            sourceDomain: "example.com",
+            readingTimeMinutes: 4
+        )
+        let longRead = LiveDiscoverCard(
+            catalogItemID: "ten-min",
+            articleID: "art-ten",
+            canonicalURL: "https://example.com/ten",
+            title: "Ten Min Piece",
+            summary: "",
+            sourceName: "Example",
+            sourceDomain: "example.com",
+            readingTimeMinutes: 10
+        )
+
+        let mapped = LiveDiscoverService.mapSections(
+            from: LiveDiscoverFeedResponse(sections: [
+                LiveDiscoverSection(
+                    sectionKey: "five_min_reads",
+                    title: "5-Min Reads",
+                    cards: [unknownDuration, shortRead, longRead]
+                )
+            ])
+        )
+        let ids = mapped.liveSections.first?.items.map(\.id) ?? []
+        #expect(ids == ["zero-min", "four-min"])
+    }
+
+    @Test("Known Discover section slugs resolve through localizedTitle instead of leaking raw custom server strings")
+    func knownSectionSlugsUseLocalizedTitles() {
+        for slug in LiveDiscoverSection.knownLocalizedSlugs {
+            let resolved = LiveDiscoverSection.localizedTitle(for: slug, serverTitle: "RAW_ENGLISH_SERVER_TITLE")
+            #expect(resolved == LiveDiscoverSection.defaultTitle(for: slug))
+            #expect(resolved != "RAW_ENGLISH_SERVER_TITLE")
+        }
+        #expect(
+            LiveDiscoverSection.localizedTitle(for: "custom_curated", serverTitle: "Weekend Special") == "Weekend Special"
+        )
+    }
+
+    // MARK: - 9. Undo-vs-in-flight dismiss race, cachedNotice guard, resetPersonalization & signOut cleanup
+
+    @Test("Stale in-flight dismiss actor call cannot re-prune a card restored by Undo, and Undo sends server signal for source/author")
+    func undoVsInFlightDismissRaceAndSourceAuthorUndoSignal() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let card1 = makeCard(id: "race-1", url: "https://www.noisy.example.com/a", title: "Race Story", domain: "www.noisy.example.com")
+        let card2 = makeCard(id: "race-2", url: "https://signal.example.org/b", title: "Keeper Story", domain: "signal.example.org")
+        let card3 = makeCard(id: "race-3", url: "https://third.example.org/c", title: "Third Story", domain: "third.example.org")
+        try transport.enqueueFeedResponse(makeMultiSectionFeed(topCard: card1, secondCard: card2, thirdCard: card3))
+
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+        await store.fetchDiscoverFromCloud(forceRefresh: false)
+
+        // Simulate dismiss -> capture stale generation -> Undo immediately restores cache -> stale actor call arrives late.
+        let dismissedCard = try #require(store.liveDiscoverSections.first?.items.first)
+        let previousSnapshot = try #require(service.loadCachedFeedSnapshot(allowExpired: true))
+        _ = service.pruneCachedFeedImmediately { $0.catalogItemID == dismissedCard.id }
+        let staleGeneration = service.currentCacheGeneration()
+
+        // User taps Undo before in-flight actor call runs.
+        service.restoreCachedFeedImmediately(previousSnapshot)
+        await service.persistCurrentCacheEnvelope()
+
+        // Late in-flight dismiss arrives with staleGeneration -> MUST NOT re-prune restored card!
+        await service.recordSignal(
+            .thumbsDown,
+            itemURL: dismissedCard.canonicalURL,
+            section: "top_picks",
+            expectedCacheGeneration: staleGeneration
+        )
+        let afterLateCall = try #require(service.loadCachedFeedSnapshot(allowExpired: true))
+        #expect(afterLateCall.sections.flatMap(\.cards).contains(where: { $0.catalogItemID == "race-1" }))
+
+        // Undo for .source and .author must also fire undo_not_interested to server.
+        store.markNotInterested(.source("noisy.example.com"), card: dismissedCard, section: "top_picks")
+        #expect(store.isCardDismissed(dismissedCard), "Domain normalization must match www.noisy.example.com against noisy.example.com")
+        store.undoLastNotInterested()
+        await store.waitForPendingDiscoverSignals()
+
+        let signals = try transport.signalRequests().compactMap { req -> String? in
+            guard let data = req.bodyData,
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+            return obj["signal"] as? String
+        }
+        #expect(signals.contains("undo_not_interested"))
+    }
+
+    @Test("resetPersonalization re-enables personalizationEnabled, onboarding preferredTopics take precedence, cachedNotice guards empty visible cards, and signOut cleans up defaults")
+    func personalizationResetOnboardingTopicsCachedNoticeAndSignOutCleanup() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let defaults = UserDefaults.standard
+        let priorTopics = defaults.object(forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey)
+        let priorPersonalization = defaults.object(forKey: "readerpod.discover.personalizationEnabled")
+        defer {
+            if let priorTopics {
+                defaults.set(priorTopics, forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey)
+            }
+            if let priorPersonalization {
+                defaults.set(priorPersonalization, forKey: "readerpod.discover.personalizationEnabled")
+            } else {
+                defaults.removeObject(forKey: "readerpod.discover.personalizationEnabled")
+            }
+            defaults.removeObject(forKey: "readerpod.discover.feedback.legacy-card-1")
+        }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let onlyCard = makeCard(id: "only-1", url: "https://example.com/only", title: "Only Personalized Story")
+        try transport.enqueueFeedResponse(LiveDiscoverFeedResponse(sections: [
+            LiveDiscoverSection(sectionKey: "for_you", title: "For You", cards: [onlyCard])
+        ]))
+        transport.enqueueFeedError(URLError(.timedOut))
+
+        let service = makeService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        // Onboarding preferred topics take precedence over Library tags.
+        defaults.set(["Systems", "AI", "systems"], forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey)
+        #expect(store.preferredDiscoverTopics() == ["systems", "ai"])
+
+        await store.fetchDiscoverFromCloud(forceRefresh: false)
+        #expect(store.visibleLiveDiscoverSections.count == 1)
+
+        // Disable personalization -> visibleLiveDiscoverSections is now empty, so a failed forceRefresh
+        // MUST NOT emit cachedNotice ("Showing cached feed") when zero cards are visible!
+        store.personalizationEnabled = false
+        #expect(store.visibleLiveDiscoverSections.isEmpty)
+        await store.fetchDiscoverFromCloud(forceRefresh: true)
+        #expect(store.discoverErrorMessage == AppNetworkErrorCategory.timedOut.presentation(context: .discover).message)
+        #expect(store.discoverErrorMessage != AppNetworkErrorCategory.timedOut.presentation(context: .discover).cachedNotice)
+
+        // resetPersonalization() must re-enable personalizationEnabled = true and clear stale error.
+        store.dismissedDiscoverTargets = [.source("example.com")]
+        store.resetPersonalization()
+        #expect(store.personalizationEnabled == true)
+        #expect(store.dismissedDiscoverTargets.isEmpty)
+        #expect(store.discoverErrorMessage == nil)
+
+        // signOut() clears preferredTopics, personalizationEnabled, and legacy feedback keys.
+        defaults.set(["history"], forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey)
+        defaults.set("like", forKey: "readerpod.discover.feedback.legacy-card-1")
+        store.personalizationEnabled = false
+        await store.signOut()
+        #expect(defaults.object(forKey: ReaderPodAppStore.preferredDiscoverTopicsDefaultsKey) == nil)
+        #expect(defaults.object(forKey: "readerpod.discover.personalizationEnabled") == nil)
+        #expect(defaults.object(forKey: "readerpod.discover.feedback.legacy-card-1") == nil)
+        #expect(store.personalizationEnabled == true)
+    }
 }
