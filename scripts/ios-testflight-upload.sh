@@ -65,7 +65,7 @@ EOF
 }
 
 log_info() {
-  printf '[testflight] %s\n' "$*"
+  printf '[testflight] %s\n' "$*" >&2
 }
 
 log_warn() {
@@ -1127,6 +1127,8 @@ main() {
     -derivedDataPath "$derived_data" \
     -archivePath "$archive_path" \
     -allowProvisioningUpdates \
+    CODE_SIGN_STYLE=Automatic \
+    CODE_SIGN_IDENTITY="Apple Development" \
     DEVELOPMENT_TEAM="$TEAM_ID" \
     MARKETING_VERSION="$version" \
     CURRENT_PROJECT_VERSION="$build_number"
