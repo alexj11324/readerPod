@@ -1,13 +1,12 @@
 import ReaderPodCore
 import SwiftUI
 
-/// Discover feed with layouts based on cover aspect ratio:
+/// Discover feed with layout-aware mixed editorial routing:
 /// - Clean top-right Profile button
-/// - Strict visual quality gate (only displays articles with valid high-res artwork)
-/// - Dynamic layout per section: wide panoramic covers (e.g. X Articles 2.5:1) get full-width wide cards,
-///   while square & standard covers flow in crisp 2-column (iPhone) / 3-column (iPad) editorial grids
+/// - Visual cards with cover artwork flow into lead hero & 2-up (iPhone) / 3-up (iPad) editorial grids
+/// - Coverless articles route cleanly to full-width editorial text rows (zero fake image boxes, never dropped)
+/// - Runtime image failures stay visible with a restrained publisher fallback and auto-retry on reconnect
 /// - Unobstructed artwork above typography (zero muddy gradient text overlays)
-/// - Daily Cap footer ("Everything in moderation!")
 public struct DiscoverView: View {
     @Bindable var store: ReaderPodAppStore
     public let usesSplitDetailSelection: Bool
@@ -30,12 +29,59 @@ public struct DiscoverView: View {
         return trimmedSummary
     }
 
+    static func partitionSections(
+        from sections: [LiveDiscoverSectionModel],
+        isCardDismissed: (DiscoverCardItem) -> Bool,
+        becauseYouReadTitle: String
+    ) -> (topPicks: [DiscoverCardItem], secondarySections: [LiveDiscoverSectionModel]) {
+        let rawTopPicks = sections.first(where: { $0.slug == "top_picks" })?.items ?? []
+        let topPicks = rawTopPicks.filter { !isCardDismissed($0) }
+        var excludedIDs = Set(topPicks.map(\.id))
+
+        let secondarySections = sections.compactMap { section -> LiveDiscoverSectionModel? in
+            guard section.slug != "top_picks" else { return nil }
+            let filtered = section.items.filter { !excludedIDs.contains($0.id) && !isCardDismissed($0) }
+            guard !filtered.isEmpty else { return nil }
+            for item in filtered { excludedIDs.insert(item.id) }
+            let resolvedTitle = section.slug == "because_you_read"
+                ? becauseYouReadTitle
+                : LiveDiscoverSection.localizedTitle(for: section.slug, serverTitle: section.title)
+            return LiveDiscoverSectionModel(
+                slug: section.slug,
+                title: resolvedTitle,
+                subtitle: section.subtitle,
+                isPersonalized: section.isPersonalized,
+                hasMore: section.hasMore,
+                items: filtered
+            )
+        }
+        return (topPicks, secondarySections)
+    }
+
+    private struct DiscoverToastState: Equatable {
+        enum Action: Equatable {
+            case retry
+            case signIn
+        }
+
+        let id = UUID()
+        let message: String
+        let systemImage: String
+        let isError: Bool
+        let action: Action?
+    }
+
+    /// Track cards whose remote cover failed ONLY so we can auto-retry them when coming back online
+    /// (never used to hide or delete cards from the feed).
     @State private var failedCoverCardIDs: Set<String> = []
+    @State private var coverRetryEpochs: [String: Int] = [:]
+    @State private var coverRetryGeneration: Int = 0
     @State private var isRestoringHiddenPicks: Bool = false
+    @State private var isLoadingMoreRefresh: Bool = false
     @State private var pushedArticle: LibraryItemViewModel? = nil
     @State private var similarArticlesSeed: DiscoverCardItem? = nil
-    @State private var feedbackToastMessage: String? = nil
-    @State private var feedbackToastIsError: Bool = false
+    @State private var activeToast: DiscoverToastState? = nil
+    @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
     @State private var isDiscoverVisible: Bool = false
 
@@ -56,42 +102,33 @@ public struct DiscoverView: View {
     private var surfaceBackground: Color { ReaderPodPalette.surfaceBackground(for: colorScheme) }
     private var isRegularWidth: Bool { horizontalSizeClass == .regular }
 
-    private func isQualifiedVisualCard(_ card: DiscoverCardItem) -> Bool {
-        card.hasValidCoverImageURL && !failedCoverCardIDs.contains(card.id)
-    }
-
     private var visibleLiveSections: [LiveDiscoverSectionModel] { store.visibleLiveDiscoverSections }
+
+    private var sectionedFeed: (topPicks: [DiscoverCardItem], secondarySections: [LiveDiscoverSectionModel]) {
+        Self.partitionSections(
+            from: visibleLiveSections,
+            isCardDismissed: { store.isCardDismissed($0) },
+            becauseYouReadTitle: becauseYouReadTitle
+        )
+    }
 
     private var allVisibleCards: [DiscoverCardItem] {
         var seen: Set<String> = []
         return visibleLiveSections
             .flatMap(\.items)
-            .filter { isQualifiedVisualCard($0) && seen.insert($0.id).inserted }
+            .filter { !store.isCardDismissed($0) && seen.insert($0.id).inserted }
     }
 
     private var visibleTopPicks: [DiscoverCardItem] {
-        let raw = visibleLiveSections.first(where: { $0.slug == "top_picks" })?.items ?? allVisibleCards
-        return raw.filter { isQualifiedVisualCard($0) && !store.isCardDismissed($0) }
+        sectionedFeed.topPicks
     }
 
     private var visibleSecondarySections: [LiveDiscoverSectionModel] {
-        var excludedIDs = Set(visibleTopPicks.map(\.id))
-        return visibleLiveSections.compactMap { section in
-            guard section.slug != "top_picks" else { return nil }
-            let filtered = section.items.filter {
-                isQualifiedVisualCard($0) && !excludedIDs.contains($0.id) && !store.isCardDismissed($0)
-            }
-            guard !filtered.isEmpty else { return nil }
-            for item in filtered { excludedIDs.insert(item.id) }
-            let resolvedTitle = section.slug == "because_you_read" ? becauseYouReadTitle : section.title
-            return LiveDiscoverSectionModel(
-                slug: section.slug,
-                title: resolvedTitle,
-                subtitle: section.subtitle,
-                isPersonalized: section.isPersonalized,
-                items: filtered
-            )
-        }
+        sectionedFeed.secondarySections
+    }
+
+    private var hasMoreSectionsAvailable: Bool {
+        visibleLiveSections.contains(where: \.hasMore)
     }
 
     private var becauseYouReadTitle: String {
@@ -111,158 +148,181 @@ public struct DiscoverView: View {
     }
 
     public var body: some View {
-        ZStack(alignment: .bottom) {
-            surfaceBackground.ignoresSafeArea()
-
-            ScrollView(.vertical) {
-                LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
-                    if store.isLoadingDiscover && allVisibleCards.isEmpty {
-                        discoverLoadingSkeleton
-                    } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
-                        let presentation = store.discoverErrorCategory?.presentation(context: .discover)
-                        ContentUnavailableView {
-                            Label(
-                                presentation?.title ?? String(localized: "Unable to Load Discover"),
-                                systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
-                            )
-                        } description: {
-                            Text(errorMessage)
-                        } actions: {
+        let hasBottomToast = activeToast != nil || store.lastDismissedTarget != nil
+        ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: DesignTokens.Spacing.xxxl) {
+                if store.isLoadingDiscover && allVisibleCards.isEmpty {
+                    discoverLoadingSkeleton
+                } else if let errorMessage = store.discoverErrorMessage, allVisibleCards.isEmpty {
+                    let presentation = store.discoverErrorCategory?.presentation(context: .discover)
+                    ContentUnavailableView {
+                        Label(
+                            presentation?.title ?? String(localized: "Unable to Load Discover"),
+                            systemImage: presentation?.systemImage ?? "exclamationmark.icloud"
+                        )
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        if presentation?.requiresSignIn == true {
+                            primaryCapsuleButton("Sign In") {
+                                presentSignInFlow()
+                            }
+                            .accessibilityIdentifier("discover.error.signIn")
+                        } else {
+                            primaryCapsuleButton("Try Again") {
+                                Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
+                            }
+                            .accessibilityIdentifier("discover.error.tryAgain")
+                        }
+                    }
+                    .padding(.top, 48)
+                } else if allVisibleCards.isEmpty {
+                    let hasHiddenPicks = !store.dismissedDiscoverTargets.isEmpty
+                    ContentUnavailableView {
+                        Label(
+                            hasHiddenPicks
+                                ? String(localized: "You've Seen Today's Picks")
+                                : String(localized: "Nothing New Right Now"),
+                            systemImage: "safari"
+                        )
+                    } description: {
+                        Text(
+                            hasHiddenPicks
+                                ? String(localized: "You've hidden all of today's recommendations.")
+                                : String(localized: "Check back soon for fresh picks.")
+                        )
+                    } actions: {
+                        if hasHiddenPicks {
+                            primaryCapsuleButton(isRestoringHiddenPicks ? "Restoring…" : "Restore Hidden Picks") {
+                                Task { await restoreHiddenPicks() }
+                            }
+                            .disabled(isRestoringHiddenPicks)
+                        } else {
                             primaryCapsuleButton("Try Again") {
                                 Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
                             }
                         }
-                        .padding(.top, 48)
-                    } else if allVisibleCards.isEmpty {
-                        let hasHiddenPicks = !store.dismissedDiscoverTargets.isEmpty
-                        ContentUnavailableView {
-                            Label(
-                                hasHiddenPicks
-                                    ? String(localized: "You've Seen Today's Picks")
-                                    : String(localized: "Nothing New Right Now"),
-                                systemImage: "safari"
-                            )
-                        } description: {
-                            Text(
-                                hasHiddenPicks
-                                    ? String(localized: "You've hidden all of today's recommendations.")
-                                    : String(localized: "Check back soon for fresh picks.")
-                            )
-                        } actions: {
-                            if hasHiddenPicks {
-                                primaryCapsuleButton(isRestoringHiddenPicks ? "Restoring…" : "Restore Hidden Picks") {
-                                    Task { await restoreHiddenPicks() }
-                                }
-                                .disabled(isRestoringHiddenPicks)
-                            } else {
-                                primaryCapsuleButton("Try Again") {
-                                    Task { await store.fetchDiscoverFromCloud(forceRefresh: true) }
-                                }
-                            }
-                        }
-                        .padding(.top, 48)
-                    } else {
-                        // 1. Top Stories (Lead wide feature + adaptive 2-up / wide mix)
-                        if !visibleTopPicks.isEmpty {
-                            adaptiveSectionView(
-                                title: String(localized: "Top Stories"),
-                                sectionSlug: "top_picks",
-                                cards: visibleTopPicks
-                            )
-                        }
+                    }
+                    .padding(.top, 48)
+                } else {
+                    // 1. Top Stories (Lead wide feature + adaptive 2-up / wide / editorial text mix)
+                    if !visibleTopPicks.isEmpty {
+                        adaptiveSectionView(
+                            title: LiveDiscoverSection.localizedTitle(for: "top_picks"),
+                            sectionSlug: "top_picks",
+                            cards: visibleTopPicks
+                        )
+                    }
 
-                        // 2. Live Recommendation Sections (For You, Deep Reads, 5-Min Reads, Rising, Topics)
-                        ForEach(visibleSecondarySections) { section in
-                            adaptiveSectionView(
-                                title: section.title,
-                                sectionSlug: section.slug,
-                                cards: section.items
-                            )
-                        }
+                    // 2. Live Recommendation Sections (For You, Deep Reads, 5-Min Reads, Rising, Topics)
+                    ForEach(visibleSecondarySections) { section in
+                        adaptiveSectionView(
+                            title: section.title,
+                            sectionSlug: section.slug,
+                            cards: section.items
+                        )
+                    }
 
-                        // 3. Daily Cap Footer (Figma 03A)
-                        dailyCapFooterView
+                    // 3. Footer (Load More / Refresh when has_more is true; Daily Cap only when genuinely exhausted)
+                    discoverFeedFooterView
+                }
+            }
+            .padding(.top, DesignTokens.Spacing.sm)
+            .padding(.bottom, DesignTokens.Spacing.xxl)
+        }
+        .background(surfaceBackground.ignoresSafeArea())
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if hasBottomToast {
+                VStack(spacing: DesignTokens.Spacing.sm) {
+                    if let toast = activeToast {
+                        let actionLabel: String? = switch toast.action {
+                        case .retry: String(localized: "Retry")
+                        case .signIn: String(localized: "Sign In")
+                        case nil: nil
+                        }
+                        DiscoverDarkToastBar(
+                            systemImage: toast.systemImage,
+                            message: toast.message,
+                            undoTitle: actionLabel,
+                            onUndo: toast.action.map { action in
+                                {
+                                    dismissActiveToast()
+                                    switch action {
+                                    case .retry:
+                                        Task { await performInteractiveRefresh() }
+                                    case .signIn:
+                                        presentSignInFlow()
+                                    }
+                                }
+                            },
+                            onDismiss: { dismissActiveToast() }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                    } else if let dismissed = store.lastDismissedTarget {
+                        UndoToastBar(
+                            message: dismissedToastMessage(for: dismissed),
+                            onUndo: { store.undoLastNotInterested() },
+                            onDismiss: { store.dismissNotInterestedToast() }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
-                .padding(.top, DesignTokens.Spacing.sm)
-                .padding(.bottom, 112)
-            }
-            .task {
-                if !isDiscoverLocked {
-                    await store.refreshDiscoverIfStale()
-                }
-                imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
-            }
-            .onAppear {
-                isDiscoverVisible = true
-                triggerStaleRefreshIfNeeded()
-            }
-            .onChange(of: allVisibleCards.count) { _, _ in
-                imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
-            }
-            .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active && isDiscoverVisible {
-                    triggerStaleRefreshIfNeeded()
-                }
-            }
-            .onChange(of: store.selectedPrimaryTab) { _, newTab in
-                if newTab == .discover {
-                    triggerStaleRefreshIfNeeded()
-                }
-            }
-            .onChange(of: store.selectedSidebarDestination) { _, newDestination in
-                if newDestination == .primary(.discover) {
-                    triggerStaleRefreshIfNeeded()
-                }
-            }
-            .onChange(of: store.discoverTabReselectionRevision) { _, _ in
-                if store.selectedPrimaryTab == .discover {
-                    triggerStaleRefreshIfNeeded()
-                }
-            }
-            .onChange(of: store.isOfflineMode) { wasOffline, isNowOffline in
-                if wasOffline && !isNowOffline && isDiscoverVisible {
-                    triggerStaleRefreshIfNeeded()
-                }
-            }
-            .onDisappear {
-                isDiscoverVisible = false
-                imagePrefetchCoordinator.reset()
-            }
-            .refreshable {
-                failedCoverCardIDs.removeAll()
-                await store.fetchDiscoverFromCloud(forceRefresh: true)
-                guard !Task.isCancelled else { return }
-                if let errorMessage = store.discoverErrorMessage,
-                   !errorMessage.isEmpty,
-                   store.discoverErrorCategory?.shouldPresentToUser != false {
-                    showFeedbackToast(errorMessage, isError: true)
-                }
-            }
-            .readerPodSoftScrollEdges()
-
-            let toastBottomClearance: CGFloat = store.audioPlayer.hasActiveSession ? 84 : 16
-            if let message = feedbackToastMessage {
-                let errorSymbol = store.discoverErrorCategory?.systemImage
-                let resolvedErrorSymbol = (errorSymbol?.isEmpty == false ? errorSymbol! : "exclamationmark.triangle.fill")
-                DiscoverDarkToastBar(
-                    systemImage: feedbackToastIsError ? resolvedErrorSymbol : "checkmark.circle.fill",
-                    message: message
-                )
                 .padding(.horizontal, DesignTokens.Spacing.lg)
-                .padding(.bottom, toastBottomClearance)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            } else if let dismissed = store.lastDismissedTarget {
-                UndoToastBar(
-                    message: dismissedToastMessage(for: dismissed),
-                    onUndo: { store.undoLastNotInterested() },
-                    onDismiss: { store.dismissNotInterestedToast() }
-                )
-                .padding(.horizontal, DesignTokens.Spacing.lg)
-                .padding(.bottom, toastBottomClearance)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                .padding(.bottom, DesignTokens.Spacing.sm)
+                .animation(.snappy, value: activeToast?.id)
             }
         }
+        .task {
+            if !isDiscoverLocked {
+                await store.refreshDiscoverIfStale()
+            }
+            imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
+        }
+        .onAppear {
+            isDiscoverVisible = true
+            triggerStaleRefreshIfNeeded()
+        }
+        .onChange(of: allVisibleCards.count) { _, _ in
+            imagePrefetchCoordinator.scheduleDiscoverLookahead(cards: allVisibleCards, lookaheadCount: 12)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .active && isDiscoverVisible {
+                triggerStaleRefreshIfNeeded()
+            }
+        }
+        .onChange(of: store.selectedPrimaryTab) { _, newTab in
+            if newTab == .discover {
+                triggerStaleRefreshIfNeeded()
+            }
+        }
+        .onChange(of: store.selectedSidebarDestination) { _, newDestination in
+            if newDestination == .primary(.discover) {
+                triggerStaleRefreshIfNeeded()
+            }
+        }
+        .onChange(of: store.discoverTabReselectionRevision) { _, _ in
+            if store.selectedPrimaryTab == .discover {
+                triggerStaleRefreshIfNeeded()
+            }
+        }
+        .onChange(of: store.isOfflineMode) { wasOffline, isNowOffline in
+            if wasOffline && !isNowOffline {
+                retryFailedCoverImages()
+                if isDiscoverVisible {
+                    triggerStaleRefreshIfNeeded()
+                }
+            }
+        }
+        .onDisappear {
+            isDiscoverVisible = false
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
+            imagePrefetchCoordinator.reset()
+        }
+        .refreshable {
+            await performInteractiveRefresh()
+        }
+        .readerPodSoftScrollEdges()
         .proFeatureGate(
             isLocked: isDiscoverLocked,
             title: String(localized: "Discover requires Plus or Pro"),
@@ -326,7 +386,7 @@ public struct DiscoverView: View {
             sourceName: "Publication", sourceDomain: "", authors: [],
             title: "Article title goes here", summary: "Article description will appear here.",
             detectedLanguage: "en", translatedTitle: nil, translatedSummary: nil,
-            readingTimeMinutes: 0, coverImageURL: nil, editorialTone: .slate,
+            readingTimeMinutes: 0, coverImageURL: "https://placeholder.readerpod.invalid/cover-\(index).jpg", editorialTone: .slate,
             topics: [], reasonKind: .editorialPick, reasonLabel: "",
             publishedAt: .distantPast, blocks: []
         )
@@ -396,6 +456,14 @@ public struct DiscoverView: View {
                                 sectionSlug: sectionSlug, isLoading: isLoading
                             )
                         }
+
+                    case .editorialText(let card):
+                        cardView(
+                            for: card,
+                            style: .editorialText,
+                            sectionSlug: sectionSlug,
+                            isLoading: isLoading
+                        )
                     }
                 }
             }
@@ -422,7 +490,7 @@ public struct DiscoverView: View {
             onLike: { recordPositiveFeedback(for: card, section: sectionSlug) },
             onShowSimilar: { similarArticlesSeed = card },
             onNotInterested: { target in
-                feedbackToastMessage = nil
+                dismissActiveToast()
                 withAnimation(.snappy) {
                     store.markNotInterested(target, card: card, section: sectionSlug)
                 }
@@ -430,6 +498,7 @@ public struct DiscoverView: View {
             onCoverFailed: {
                 failedCoverCardIDs.insert(card.id)
             },
+            coverRetryEpoch: coverRetryEpochs[card.id] ?? 0,
             isLoading: isLoading
         )
         .onAppear {
@@ -438,7 +507,39 @@ public struct DiscoverView: View {
         }
     }
 
-    // MARK: - Daily Cap Footer (Figma 03A)
+    // MARK: - Feed Footer (Load More / Refresh vs. Exhausted Daily Cap)
+
+    @ViewBuilder
+    private var discoverFeedFooterView: some View {
+        if hasMoreSectionsAvailable {
+            VStack(spacing: DesignTokens.Spacing.sm) {
+                Text("More picks are ready.")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                primaryCapsuleButton(isLoadingMoreRefresh ? "Refreshing…" : "Refresh") {
+                    Task {
+                        guard !isLoadingMoreRefresh else { return }
+                        isLoadingMoreRefresh = true
+                        defer { isLoadingMoreRefresh = false }
+                        await performInteractiveRefresh()
+                    }
+                }
+                .disabled(isLoadingMoreRefresh)
+                .accessibilityIdentifier("discover.footer.refresh")
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, DesignTokens.Spacing.xl)
+            .padding(.horizontal, DesignTokens.Spacing.xl)
+            .background(
+                DesignTokens.Colors.groupedSurface.opacity(0.65),
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous)
+            )
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+        } else {
+            dailyCapFooterView
+        }
+    }
 
     private var dailyCapFooterView: some View {
         VStack(spacing: 6) {
@@ -468,8 +569,6 @@ public struct DiscoverView: View {
 
     // MARK: - Helpers & Actions
 
-    private static func feedbackPreferenceKey(for cardID: String) -> String { "readerpod.discover.feedback.\(cardID)" }
-
     private func dismissedToastMessage(for target: NotInterestedTarget) -> String {
         switch target {
         case .article: return String(localized: "Hid article")
@@ -486,25 +585,84 @@ public struct DiscoverView: View {
         }
     }
 
+    private func retryFailedCoverImages() {
+        guard !failedCoverCardIDs.isEmpty else { return }
+        coverRetryGeneration &+= 1
+        for cardID in failedCoverCardIDs {
+            coverRetryEpochs[cardID] = coverRetryGeneration
+        }
+        failedCoverCardIDs.removeAll()
+    }
+
+    private func performInteractiveRefresh() async {
+        retryFailedCoverImages()
+        await store.fetchDiscoverFromCloud(forceRefresh: true)
+        guard !Task.isCancelled else { return }
+        if !allVisibleCards.isEmpty,
+           let errorMessage = store.discoverErrorMessage,
+           !errorMessage.isEmpty,
+           store.discoverErrorCategory?.shouldPresentToUser != false {
+            let category = store.discoverErrorCategory
+            let presentation = category?.presentation(context: .discover)
+            let symbol = (category?.systemImage.isEmpty == false ? category?.systemImage : nil) ?? "exclamationmark.triangle.fill"
+            let action: DiscoverToastState.Action? = {
+                if presentation?.requiresSignIn == true { return .signIn }
+                if presentation?.isRetryable == true { return .retry }
+                return nil
+            }()
+            showFeedbackToast(errorMessage, systemImage: symbol, isError: true, action: action)
+        }
+    }
+
+    private func presentSignInFlow() {
+        NotificationCenter.default.post(
+            name: Notification.Name("app.readerpod.presentSignIn"),
+            object: nil
+        )
+    }
+
     private func recordPositiveFeedback(for card: DiscoverCardItem, section: String) {
-        UserDefaults.standard.set("like", forKey: Self.feedbackPreferenceKey(for: card.id))
         store.recordDiscoverSignal(.thumbsUp, card: card, section: section)
         showFeedbackToast(String(localized: "We'll show more like this"))
     }
 
-    private func showFeedbackToast(_ message: String, isError: Bool = false) {
+    private func dismissActiveToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
         withAnimation(.snappy) {
-            feedbackToastIsError = isError
-            feedbackToastMessage = message
+            activeToast = nil
         }
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(2.5))
-            if feedbackToastMessage == message {
-                withAnimation(.snappy) {
-                    feedbackToastMessage = nil
-                    feedbackToastIsError = false
-                }
+    }
+
+    private func showFeedbackToast(
+        _ message: String,
+        systemImage: String? = nil,
+        isError: Bool = false,
+        action: DiscoverToastState.Action? = nil
+    ) {
+        toastDismissTask?.cancel()
+        let resolvedSymbol = systemImage ?? (isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+        let toast = DiscoverToastState(
+            message: message,
+            systemImage: resolvedSymbol,
+            isError: isError,
+            action: action
+        )
+        withAnimation(.snappy) {
+            activeToast = toast
+        }
+        #if canImport(UIKit)
+        UIAccessibility.post(notification: .announcement, argument: message)
+        #endif
+        let dwellSeconds: Double = isError ? 5.5 : 2.5
+        let toastID = toast.id
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(dwellSeconds))
+            guard !Task.isCancelled, activeToast?.id == toastID else { return }
+            withAnimation(.snappy) {
+                activeToast = nil
             }
+            toastDismissTask = nil
         }
     }
 
@@ -513,15 +671,23 @@ public struct DiscoverView: View {
         isRestoringHiddenPicks = true
         defer { isRestoringHiddenPicks = false }
 
-        failedCoverCardIDs.removeAll()
+        retryFailedCoverImages()
         store.resetPersonalization()
         store.bannerMessage = nil
 
         let resetSucceeded = await store.resetDiscoverHiddenPreferences()
         await store.fetchDiscoverFromCloud(forceRefresh: true)
 
-        if let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
-            showFeedbackToast(errorMessage, isError: true)
+        if !allVisibleCards.isEmpty, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
+            let category = store.discoverErrorCategory
+            let presentation = category?.presentation(context: .discover)
+            let symbol = (category?.systemImage.isEmpty == false ? category?.systemImage : nil) ?? "exclamationmark.triangle.fill"
+            let action: DiscoverToastState.Action? = {
+                if presentation?.requiresSignIn == true { return .signIn }
+                if presentation?.isRetryable == true { return .retry }
+                return nil
+            }()
+            showFeedbackToast(errorMessage, systemImage: symbol, isError: true, action: action)
         } else if resetSucceeded {
             showFeedbackToast(String(localized: "Restored hidden picks"))
         } else {
@@ -560,7 +726,7 @@ public struct SimilarArticlesSheet: View {
     @State private var liveCandidates: [DiscoverCardItem]?
 
     private var activeCandidates: [DiscoverCardItem] {
-        (liveCandidates ?? candidates).filter { $0.hasValidCoverImageURL && !store.isCardDismissed($0) }
+        (liveCandidates ?? candidates).filter { !store.isCardDismissed($0) }
     }
 
     private func displayedSummary(for card: DiscoverCardItem) -> String {
@@ -657,35 +823,41 @@ private struct SimilarArticleTileButton: View {
     var body: some View {
         Button(action: onOpen) {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-                FixedAspectImage(
-                    url: card.coverImageURL.flatMap(URL.init(string:)),
-                    refererURL: ImageRefererPolicy.originReferer(forArticleURLString: card.canonicalURL),
-                    aspectRatio: tileAspectRatio,
-                    cornerRadius: DesignTokens.Radius.md,
-                    contentMode: .fill,
-                    placeholder: {
-                        DiscoverImageSkeletonView()
-                    },
-                    failure: {
-                        DesignTokens.Colors.groupedSurface
-                    }
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
-                        .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
-                )
+                if card.hasValidCoverImageURL {
+                    FixedAspectImage(
+                        url: card.coverImageURL.flatMap(URL.init(string:)),
+                        refererURL: ImageRefererPolicy.originReferer(forArticleURLString: card.canonicalURL),
+                        aspectRatio: tileAspectRatio,
+                        cornerRadius: DesignTokens.Radius.md,
+                        contentMode: .fill,
+                        placeholder: {
+                            DiscoverImageSkeletonView()
+                        },
+                        failure: {
+                            DiscoverRuntimeCoverFallbackView(
+                                card: card,
+                                sourceLabel: DiscoverEditorialCardView.compactSourceLabel(for: card),
+                                isWide: false
+                            )
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous)
+                            .strokeBorder(DesignTokens.Colors.hairlineBorder(for: colorScheme), lineWidth: DesignTokens.Border.hairline)
+                    )
+                }
 
                 Text(title)
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(card.hasValidCoverImageURL ? 2 : 3)
                     .multilineTextAlignment(.leading)
 
                 if !summary.isEmpty {
                     Text(summary)
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .lineLimit(card.hasValidCoverImageURL ? 2 : 4)
                         .multilineTextAlignment(.leading)
                 }
 
@@ -755,37 +927,61 @@ public struct DiscoverDarkToastBar: View {
     public let message: String
     public let undoTitle: String?
     public let onUndo: (() -> Void)?
+    public let onDismiss: (() -> Void)?
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(systemImage: String? = "checkmark.circle.fill", message: String, undoTitle: String? = nil, onUndo: (() -> Void)? = nil) {
-        self.systemImage = systemImage; self.message = message; self.undoTitle = undoTitle; self.onUndo = onUndo
+    public init(
+        systemImage: String? = "checkmark.circle.fill",
+        message: String,
+        undoTitle: String? = nil,
+        onUndo: (() -> Void)? = nil,
+        onDismiss: (() -> Void)? = nil
+    ) {
+        self.systemImage = systemImage
+        self.message = message
+        self.undoTitle = undoTitle
+        self.onUndo = onUndo
+        self.onDismiss = onDismiss
     }
 
     public var body: some View {
+        let hasAction = (undoTitle != nil && onUndo != nil)
         HStack(spacing: 10) {
             if let systemImage {
                 Image(systemName: systemImage)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
+                    .accessibilityHidden(true)
             }
 
-            Text(message)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white)
-                .lineLimit(1)
+            if hasAction, let undoTitle, let onUndo {
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
 
-            if let undoTitle, let onUndo {
                 Button(action: onUndo) {
                     Text(undoTitle)
                         .font(.subheadline.weight(.bold))
                         .foregroundStyle(DesignTokens.Colors.toastAction)
+                        .fixedSize()
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .padding(.vertical, -10)
+            } else {
+                Text(message)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(.horizontal, 16)
@@ -796,6 +992,12 @@ public struct DiscoverDarkToastBar: View {
                 .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
         )
         .shadow(color: Color.black.opacity(0.24), radius: 12, y: 4)
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            onDismiss?()
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("discover.toast.bar")
     }
 }
 

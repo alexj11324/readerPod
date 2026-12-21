@@ -8802,52 +8802,6 @@
         }
       }
     },
-    "Connection interrupted — showing cached Discover feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connection interrupted — showing cached Discover feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conexión interrumpida: mostrando el feed de Explorar en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connexion interrompue — affichage du flux Discover en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "接続が中断されました。キャッシュ済みの Discover を表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "연결이 중단되어 캐시된 Discover 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "连接中断，正在显示已缓存的探索内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "連線中斷，正在顯示已快取的探索內容。"
-          }
-        }
-      }
-    },
     "Couldn't Load Articles": {
       "localizations": {
         "en": {
@@ -9028,52 +8982,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "無法連線至 Gmail"
-          }
-        }
-      }
-    },
-    "Couldn't refresh Discover — showing cached feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn't refresh Discover — showing cached feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo actualizar Explorar: mostrando el feed en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible d’actualiser Discover — affichage du flux en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover を更新できませんでした。キャッシュ済みのフィードを表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover를 새로고침하지 못해 캐시된 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法刷新探索内容，正在显示已缓存内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法重新整理探索內容，正在顯示已快取內容。"
           }
         }
       }
@@ -9354,52 +9262,6 @@
         }
       }
     },
-    "Discover timed out — showing cached feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover timed out — showing cached feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Se agotó el tiempo de Explorar: mostrando el feed en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Délai de Discover dépassé — affichage du flux en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover がタイムアウトしました。キャッシュ済みのフィードを表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover 응답 시간이 초과되어 캐시된 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索响应超时，正在显示已缓存内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索回應逾時，正在顯示已快取內容。"
-          }
-        }
-      }
-    },
     "Discover took too long to respond. Pull down or tap Try Again.": {
       "localizations": {
         "en": {
@@ -9442,52 +9304,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "探索服務回應逾時，請下拉重新整理或點一下重試。"
-          }
-        }
-      }
-    },
-    "Discover unavailable — showing cached feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover unavailable — showing cached feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Explorar no disponible: mostrando el feed en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover indisponible — affichage du flux en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover を利用できません。キャッシュ済みのフィードを表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover를 사용할 수 없어 캐시된 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索暂不可用，正在显示已缓存内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索暫時無法使用，正在顯示已快取內容。"
           }
         }
       }
@@ -9860,52 +9676,6 @@
         }
       }
     },
-    "Membership check unavailable · Showing saved content": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Membership check unavailable · Showing saved content"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verificación de membresía no disponible · Mostrando contenido guardado"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vérification d’abonnement indisponible · Contenu enregistré affiché"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "メンバーシップを確認できません · 保存済みコンテンツを表示中"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "멤버십 확인 불가 · 저장된 콘텐츠 표시 중"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "会员状态暂不可验证 · 正在显示已保存内容"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "會員狀態暫無法驗證 · 正在顯示已儲存內容"
-          }
-        }
-      }
-    },
     "Offline · Showing saved content": {
       "localizations": {
         "en": {
@@ -9994,98 +9764,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "離線 · 正在顯示已儲存來源"
-          }
-        }
-      }
-    },
-    "Offline — showing cached Discover feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Offline — showing cached Discover feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sin conexión: mostrando el feed de Explorar en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Hors ligne — affichage du flux Discover en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "オフラインです。キャッシュ済みの Discover を表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "오프라인 상태입니다. 캐시된 Discover 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当前离线，正在显示已缓存的探索内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "目前離線，正在顯示已快取的探索內容。"
-          }
-        }
-      }
-    },
-    "Rate limited — showing cached Discover feed.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rate limited — showing cached Discover feed."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Límite de solicitudes alcanzado: mostrando Explorar en caché."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Limite de requêtes atteinte — affichage du flux Discover en cache."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リクエスト制限中です。キャッシュ済みの Discover を表示しています。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "요청 한도에 도달하여 캐시된 Discover 피드를 표시하고 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请求过于频繁，正在显示已缓存的探索内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "請求過於頻繁，正在顯示已快取的探索內容。"
           }
         }
       }
@@ -10454,52 +10132,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "登入已過期 · 請登入以重新整理"
-          }
-        }
-      }
-    },
-    "Session expired — sign in to refresh Discover.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Session expired — sign in to refresh Discover."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "La sesión ha caducado: inicia sesión para actualizar Explorar."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Session expirée — connectez-vous pour actualiser Discover."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "セッションの有効期限が切れました。Discover を更新するにはサインインしてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "세션이 만료되었습니다. Discover를 새로고침하려면 로그인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登录已过期，请重新登录以刷新探索内容。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登入已過期，請重新登入以重新整理探索內容。"
           }
         }
       }
@@ -11236,6 +10868,335 @@
           "stringUnit": {
             "state": "translated",
             "value": "登入狀態已過期，請重新登入以繼續。"
+          }
+        }
+      }
+    },
+    "Offline · Showing cached feed": {
+      "comment": "Toast notice when offline while viewing cached Discover feed",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Offline · Showing cached feed"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sin conexión · Feed en caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hors ligne · Flux en cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "オフライン・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "오프라인 · 캐시된 피드 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已离线 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已離線 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "Timed out · Showing cached feed": {
+      "comment": "Toast notice when Discover refresh times out with cached items visible",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Timed out · Showing cached feed"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tiempo agotado · Feed en caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Délai dépassé · Flux en cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "タイムアウト・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "시간 초과 · 캐시된 피드 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求超时 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請求逾時 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "Membership unavailable · Showing saved": {
+      "comment": "Banner notice when membership verification is temporarily unavailable",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Membership unavailable · Showing saved"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Membresía no disponible · Guardado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abonnement indisponible · Contenu enregistré"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会員確認不可・保存済みを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "멤버십 확인 불가 · 저장된 항목 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "会员验证暂不可用 · 显示已保存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "會員驗證暫時無法使用 · 顯示已儲存內容"
+          }
+        }
+      }
+    },
+    "Rate limited · Showing cached feed": {
+      "comment": "Toast notice when Discover refresh is rate limited",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rate limited · Showing cached feed"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Límite alcanzado · Feed en caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Trop de requêtes · Flux en cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "制限中・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "요청 제한됨 · 캐시된 피드 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请求过于频繁 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "請求過於頻繁 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "Discover unavailable · Showing cached": {
+      "comment": "Toast notice when Discover server is unavailable while cached feed is visible",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover unavailable · Showing cached"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Explorar no disponible · En caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover indisponible · En cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索不可・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색 불가 · 캐시 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索暂不可用 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索暫時無法使用 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "Couldn't refresh · Showing cached": {
+      "comment": "Toast notice when Discover response decoding fails with cached feed visible",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn't refresh · Showing cached"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No se pudo actualizar · En caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Échec d'actualisation · En cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更新失敗・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "새로고침 실패 · 캐시 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "刷新失败 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重新整理失敗 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "Connection lost · Showing cached feed": {
+      "comment": "Toast notice when Discover connection is interrupted with cached feed visible",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection lost · Showing cached feed"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conexión perdida · Feed en caché"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connexion perdue · Flux en cache"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "接続中断・キャッシュを表示中"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "연결 끊김 · 캐시된 피드 표시 중"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "连接中断 · 显示缓存内容"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "連線中斷 · 顯示快取內容"
           }
         }
       }
