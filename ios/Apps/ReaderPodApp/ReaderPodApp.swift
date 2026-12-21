@@ -73,6 +73,14 @@ struct ReaderPodApp: App {
         assert(database != nil, "UI tests need a fresh in-memory library")
         return ReaderPodAppStore(database: database, apiBaseURL: nil, overrideOnboardingCompleted: true)
     }
+
+    static func bilingualAcceptanceArticle() -> LibraryItemViewModel? {
+        // Keep the web article's source. A file import would require a private document
+        // in the signed-in account before the reader could open.
+        guard var article = ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }) else { return nil }
+        article.bodyCompleteness = .full
+        return article
+    }
     #endif
     init() {
         LiveServicesManager.configureIfNeeded()
@@ -94,13 +102,8 @@ struct ReaderPodApp: App {
             initialStore = Self.localAcceptanceStore()
             ReaderContinuityAcceptanceSeed.prepareFreshLaunch(in: initialStore)
         } else if acceptanceScreen == "reader_bilingual", launchArguments.contains("--local-bilingual-article") {
-            // Exercise the complete reader with a saved file. Refreshing a live preview can
-            // leave a translated heading above an error and remove the reading controls.
             initialStore = Self.localAcceptanceStore()
-            if LiveServicesManager.productReadLease == nil,
-               var article = ReaderPodAppStore.sampleItems.first(where: { $0.id == "item-queue-4" }) {
-                article.savedVia = .fileImport
-                article.bodyCompleteness = .full
+            if LiveServicesManager.productReadLease == nil, let article = Self.bilingualAcceptanceArticle() {
                 initialStore.items = [article]
                 // A paused session lets the test read the transcript before requesting narration.
                 initialStore.audioPlayer.activeItem = article

@@ -896,6 +896,31 @@ final class ReaderPodSnapshotTests: XCTestCase {
         for (key, value) in legacyValues { XCTAssertEqual(defaults.string(forKey: key), value) }
     }
 
+    #if DEBUG
+    func testBilingualReaderSampleOpensWithoutAPrivateFileOrRefetch() throws {
+        let article = try XCTUnwrap(ReaderPodApp.bilingualAcceptanceArticle())
+        XCTAssertEqual(article.sourceType, .web)
+        XCTAssertNotEqual(article.savedVia, .fileImport)
+        let blocks = ArticleReaderView.computeDisplayBlocks(for: article)
+        let paragraphs = blocks.filter { $0.blockType == "paragraph" }
+        let action = BodyCompletenessPolicy.decideReaderOpenAction(
+            accessState: article.accessState,
+            bodyCompleteness: article.bodyCompleteness,
+            importStatus: article.importStatus,
+            proseBlockCount: paragraphs.count,
+            isTranscriptOrMedia: article.isTranscriptItem
+        )
+        XCTAssertEqual(action, .renderCachedFull)
+        XCTAssertTrue(ArticleReaderView.canRunFullArticleFeatures(for: article, blocks: blocks))
+        XCTAssertFalse(paragraphs.isEmpty)
+        for block in paragraphs {
+            let translation = ArticleTranslationHelper.translatedText(for: block, targetLanguage: .zhHans)
+            XCTAssertFalse(translation.isEmpty)
+            XCTAssertNotEqual(translation, block.plainText)
+        }
+    }
+    #endif
+
     func testAudioControlsRejectRepeatAfterKnownVoiceRefusal() {
         let controller = AudioPlayerController()
         controller.activeItem = makeSampleLibraryItem(
