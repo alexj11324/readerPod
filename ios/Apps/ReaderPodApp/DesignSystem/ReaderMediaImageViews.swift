@@ -15,12 +15,60 @@ extension EnvironmentValues {
     }
 }
 
+/// Reserves exact Frame-0 natural-fit height `min(maxHeight, contentWidth * h / w)` from
+/// `ImageAspectRatioCache` when pixel dimensions are known (falling back to `fallbackHeight` only
+/// on cold first-ever encounter of an uncached URL) without `GeometryReader` or async state hops.
+struct NaturalFitReservedFrameLayout: Layout {
+    let url: URL
+    let maxHeight: CGFloat
+    let fallbackHeight: CGFloat
+    var aspectRatioCache: ImageAspectRatioCache = .shared
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout ()
+    ) -> CGSize {
+        let width = proposal.width ?? subviews.first?.sizeThatFits(proposal).width ?? 0
+        let resolvedFallback = min(maxHeight, fallbackHeight)
+        let height: CGFloat
+        if width > 0,
+           let fitted = aspectRatioCache.fittedHeight(
+               for: url,
+               contentWidth: width,
+               maxHeight: maxHeight
+           ) {
+            height = fitted
+        } else {
+            height = resolvedFallback
+        }
+        return CGSize(width: width, height: height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal _: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout ()
+    ) {
+        let exactProposal = ProposedViewSize(width: bounds.width, height: bounds.height)
+        for subview in subviews {
+            subview.place(
+                at: CGPoint(x: bounds.midX, y: bounds.midY),
+                anchor: .center,
+                proposal: exactProposal
+            )
+        }
+    }
+}
+
 /// Uncropped natural-aspect remote image for editorial charts, diagrams, inline article figures,
 /// and embedded tweet photos (Issue #49).
 ///
 /// Guarantees:
 /// - Passes signal-driven article-origin `refererURL` (fixes CDN hotlink HTTP 403 without publisher whitelists).
-/// - Reserves consistent geometry (`200pt`) across loading and failure states to avoid layout jumps.
+/// - Computes exact fitted height `min(maxHeight, contentWidth * h / w)` on Frame 0 from
+///   `ImageAspectRatioCache` (falling back to `200pt` only when dimensions have never been seen).
 /// - Reports honest failure categories (shows "Image unavailable offline" ONLY when truly offline) with a
 ///   per-image Retry button that reloads ONLY this image without triggering an article refetch.
 public struct NaturalFitRemoteImage: View {
@@ -31,6 +79,7 @@ public struct NaturalFitRemoteImage: View {
     public var maxHeight: CGFloat = 440
     public var surfaceColor: Color = Color.secondary.opacity(0.12)
     public var onOpenFullScreen: ((URL) -> Void)? = nil
+    var aspectRatioCache: ImageAspectRatioCache = .shared
 
     @State private var isShowingFullScreen: Bool = false
     @State private var retryNonce: Int = 0
@@ -47,7 +96,8 @@ public struct NaturalFitRemoteImage: View {
         cornerRadius: CGFloat = 10,
         maxHeight: CGFloat = 440,
         surfaceColor: Color = Color.secondary.opacity(0.12),
-        onOpenFullScreen: ((URL) -> Void)? = nil
+        onOpenFullScreen: ((URL) -> Void)? = nil,
+        aspectRatioCache: ImageAspectRatioCache = .shared
     ) {
         self.url = url
         self.refererURL = refererURL
@@ -56,6 +106,7 @@ public struct NaturalFitRemoteImage: View {
         self.maxHeight = maxHeight
         self.surfaceColor = surfaceColor
         self.onOpenFullScreen = onOpenFullScreen
+        self.aspectRatioCache = aspectRatioCache
     }
 
     private var failureDisplayMessage: String {
@@ -101,43 +152,53 @@ public struct NaturalFitRemoteImage: View {
                     }
             },
             placeholder: {
-                ZStack {
-                    surfaceColor
-                    DelayedInlineImageProgress()
+                NaturalFitReservedFrameLayout(
+                    url: url,
+                    maxHeight: maxHeight,
+                    fallbackHeight: reservedPlaceholderHeight,
+                    aspectRatioCache: aspectRatioCache
+                ) {
+                    ZStack {
+                        surfaceColor
+                        DelayedInlineImageProgress()
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: reservedPlaceholderHeight)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             },
             failure: {
-                ZStack {
-                    surfaceColor
-                    VStack(spacing: DesignTokens.Spacing.sm) {
-                        Label(failureDisplayMessage, systemImage: failureIconName)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
+                NaturalFitReservedFrameLayout(
+                    url: url,
+                    maxHeight: maxHeight,
+                    fallbackHeight: reservedPlaceholderHeight,
+                    aspectRatioCache: aspectRatioCache
+                ) {
+                    ZStack {
+                        surfaceColor
+                        VStack(spacing: DesignTokens.Spacing.sm) {
+                            Label(failureDisplayMessage, systemImage: failureIconName)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
 
-                        Button {
-                            retryNonce += 1
-                        } label: {
-                            Label("Retry Image", systemImage: "arrow.clockwise")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.primary)
-                                .padding(.horizontal, 14)
-                                .frame(minHeight: 34)
-                                .background(Color(.tertiarySystemFill), in: Capsule())
-                                .frame(minHeight: 44)
-                                .contentShape(Rectangle())
+                            Button {
+                                retryNonce += 1
+                            } label: {
+                                Label("Retry Image", systemImage: "arrow.clockwise")
+                                    .font(.footnote.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 34)
+                                    .background(Color(.tertiarySystemFill), in: Capsule())
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("reader.inlineImage.retryButton")
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("reader.inlineImage.retryButton")
+                        .padding(.horizontal, 16)
                     }
-                    .padding(.horizontal, 16)
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: reservedPlaceholderHeight)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             }
         )
 

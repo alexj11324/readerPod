@@ -1431,6 +1431,22 @@ public final class ArticleDocumentProjectionCache {
 
 // MARK: - 003 Live Cloud LLM Translation Cache
 
+/// Per-locator `@Observable` leaf slot isolating SwiftUI view invalidations to the single block
+/// (or title) whose streaming delta or committed translation actually changed.
+@Observable
+@MainActor
+public final class BlockTranslationSlot {
+    public fileprivate(set) var text: String?
+    public fileprivate(set) var committedText: String?
+    public fileprivate(set) var isStreaming: Bool
+
+    init(text: String? = nil, committedText: String? = nil, isStreaming: Bool = false) {
+        self.text = text
+        self.committedText = committedText
+        self.isStreaming = isStreaming
+    }
+}
+
 @Observable
 @MainActor
 public final class LiveTranslationCache {
@@ -1438,13 +1454,97 @@ public final class LiveTranslationCache {
 
     private static let legacyStorageKey = "readerpod.liveTranslationCache.v1"
     private static let maxCachedArticles = 100
+    public nonisolated static let defaultPersistenceDebounce: Duration = .milliseconds(1500)
+    public nonisolated static let titleDeferralAnchorThreshold = 3
     private nonisolated static let maxArticleContextChars = 2000
     private nonisolated static let noTranslationNeededSentinel = "NO_TRANSLATION_NEEDED"
     private nonisolated static let maxRateLimitRetriesPerBatch = 2
-    private nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
+    fileprivate nonisolated static let logger = Logger(subsystem: "app.readerpod.ios", category: "LiveTranslationCache")
 
-    private struct ArticleTranslationBucket: Codable { var lastAccessedAt: Date; var blocks: [String: String] }
-    private struct DiskTranslationEnvelope: Codable { var schemaVersion: Int; var articles: [String: ArticleTranslationBucket] }
+    fileprivate struct ArticleTranslationBucket: Codable, Sendable {
+        var lastAccessedAt: Date
+        var blocks: [String: String]
+    }
+
+    fileprivate struct DiskTranslationEnvelope: Codable, Sendable {
+        var schemaVersion: Int
+        var articles: [String: ArticleTranslationBucket]
+    }
+
+    private actor TranslationDiskPersistenceActor {
+        private let fileURL: URL
+        private let debounceDuration: Duration
+        private var pendingBuckets: [String: ArticleTranslationBucket]?
+        private var latestScheduledGeneration: UInt64 = 0
+        private var writtenGeneration: UInt64 = 0
+        private var debounceTask: Task<Void, Never>?
+        private(set) var writeCount: Int = 0
+        private(set) var lastWriteWasOffMainThread: Bool = false
+
+        init(fileURL: URL, debounceDuration: Duration) {
+            self.fileURL = fileURL
+            self.debounceDuration = debounceDuration
+        }
+
+        func scheduleWrite(_ buckets: [String: ArticleTranslationBucket], generation: UInt64) {
+            guard generation > writtenGeneration, generation >= latestScheduledGeneration else { return }
+            latestScheduledGeneration = generation
+            pendingBuckets = buckets
+            debounceTask?.cancel()
+            let delay = debounceDuration
+            debounceTask = Task {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled else { return }
+                self.writePendingNow()
+            }
+        }
+
+        func flushNow(_ latestBuckets: [String: ArticleTranslationBucket]?, generation: UInt64) {
+            if let latestBuckets, generation >= latestScheduledGeneration {
+                latestScheduledGeneration = generation
+                pendingBuckets = latestBuckets
+            }
+            debounceTask?.cancel()
+            debounceTask = nil
+            writePendingNow()
+        }
+
+        func discardAndDeleteFile(generation: UInt64) {
+            latestScheduledGeneration = generation
+            writtenGeneration = generation
+            pendingBuckets = nil
+            debounceTask?.cancel()
+            debounceTask = nil
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+
+        func testingMetrics() -> (writes: Int, lastWriteOffMain: Bool) {
+            (writeCount, lastWriteWasOffMainThread)
+        }
+
+        private func writePendingNow() {
+            guard let buckets = pendingBuckets else { return }
+            pendingBuckets = nil
+            writtenGeneration = max(writtenGeneration, latestScheduledGeneration)
+            lastWriteWasOffMainThread = (pthread_main_np() == 0)
+            do {
+                try FileManager.default.createDirectory(
+                    at: fileURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                let data = try JSONEncoder().encode(
+                    DiskTranslationEnvelope(schemaVersion: 1, articles: buckets)
+                )
+                try data.write(to: fileURL, options: .atomic)
+                writeCount += 1
+            } catch {
+                LiveTranslationCache.logger.error(
+                    "Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
     private struct PendingTranslationRequest: Equatable, Sendable {
         let blocks: [ContentBlock]
         let articleTitle: String
@@ -1452,6 +1552,7 @@ public final class LiveTranslationCache {
         let sourceLanguage: ArticleLanguageCode?
     }
     private struct ViewportExecutionPlan {
+        let anchorIndex: Int
         let viewportPlan: TranslationViewportPlan
         let untranslatedBlocks: [ContentBlock]
         let trimmedTitle: String
@@ -1459,7 +1560,7 @@ public final class LiveTranslationCache {
         let needsTitleTranslation: Bool
     }
 
-    private struct EdgeBlockInputDTO: Encodable, Sendable {
+    struct EdgeBlockInputDTO: Encodable, Equatable, Sendable {
         let locator_id: String
         let text: String
     }
@@ -1505,18 +1606,23 @@ public final class LiveTranslationCache {
         let rateLimitRetryAfter: TimeInterval?
     }
 
-    public private(set) var translations: [String: String]
-    public private(set) var streamingTranslations: [String: String] = [:]
+    @ObservationIgnored public private(set) var translations: [String: String]
+    @ObservationIgnored public private(set) var streamingTranslations: [String: String] = [:]
     public private(set) var inFlightArticleKeys: Set<String> = []
     public private(set) var failedArticleKeys: Set<String> = []
-    private var activeRequestByFlightKey: [String: PendingTranslationRequest] = [:]
-    private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
-    private var activeTasksByFlightKey: [String: Task<Void, Never>] = [:]
-    private var activeTaskTokensByFlightKey: [String: UUID] = [:]
-    private var streamingKeysByFlightKey: [String: Set<String>] = [:]
-    private var articleBuckets: [String: ArticleTranslationBucket] = [:]
+    @ObservationIgnored private var slotsByKey: [String: BlockTranslationSlot] = [:]
+    @ObservationIgnored private var activeRequestByFlightKey: [String: PendingTranslationRequest] = [:]
+    @ObservationIgnored private var pendingRequestByFlightKey: [String: PendingTranslationRequest] = [:]
+    @ObservationIgnored private var activeTasksByFlightKey: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var activeTaskTokensByFlightKey: [String: UUID] = [:]
+    @ObservationIgnored private var streamingKeysByFlightKey: [String: Set<String>] = [:]
+    @ObservationIgnored private var articleBuckets: [String: ArticleTranslationBucket] = [:]
+    @ObservationIgnored private var hasDirtyPersistence: Bool = false
+    @ObservationIgnored private var persistenceGeneration: UInt64 = 0
+    @ObservationIgnored private let cacheFileURL: URL
+    @ObservationIgnored private let persistenceActor: TranslationDiskPersistenceActor
 
-    private static var cacheFileURL: URL {
+    private static var defaultCacheFileURL: URL {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first ?? FileManager.default.temporaryDirectory
         return base.appendingPathComponent("ReaderPod", isDirectory: true).appendingPathComponent("translations_v1.json", isDirectory: false)
     }
@@ -1539,17 +1645,27 @@ public final class LiveTranslationCache {
         return (cleaned, didModify)
     }
 
-    public init() {
-        let fileURL = Self.cacheFileURL
+    public init(
+        cacheFileURL: URL? = nil,
+        persistenceDebounce: Duration = LiveTranslationCache.defaultPersistenceDebounce,
+        migrateLegacyUserDefaults: Bool = true
+    ) {
+        let fileURL = cacheFileURL ?? Self.defaultCacheFileURL
+        self.cacheFileURL = fileURL
+        self.persistenceActor = TranslationDiskPersistenceActor(
+            fileURL: fileURL,
+            debounceDuration: persistenceDebounce
+        )
         if let data = try? Data(contentsOf: fileURL),
            let envelope = try? JSONDecoder().decode(DiskTranslationEnvelope.self, from: data) {
             let scrubbed = Self.scrubPoisonedLegacyLocators(in: Self.pruneBuckets(envelope.articles))
             self.articleBuckets = scrubbed.buckets
             self.translations = Self.flattenBuckets(scrubbed.buckets)
             if scrubbed.didModify {
-                Self.persistBuckets(scrubbed.buckets)
+                scheduleDebouncedPersistence()
             }
-        } else if let saved = UserDefaults.standard.dictionary(forKey: Self.legacyStorageKey) as? [String: String],
+        } else if migrateLegacyUserDefaults,
+                  let saved = UserDefaults.standard.dictionary(forKey: Self.legacyStorageKey) as? [String: String],
                   !saved.isEmpty {
             let cleanSaved = saved.filter { !$0.key.hasSuffix("::blk_0001_summary") }
             let migrated: [String: ArticleTranslationBucket] = [
@@ -1557,7 +1673,7 @@ public final class LiveTranslationCache {
             ]
             self.articleBuckets = migrated
             self.translations = cleanSaved
-            Self.persistBuckets(migrated)
+            scheduleDebouncedPersistence()
             UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
         } else {
             self.articleBuckets = [:]
@@ -1577,15 +1693,43 @@ public final class LiveTranslationCache {
         }
     }
 
-    private static func persistBuckets(_ buckets: [String: ArticleTranslationBucket]) {
-        let fileURL = cacheFileURL
-        do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder().encode(DiskTranslationEnvelope(schemaVersion: 1, articles: buckets))
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            logger.error("Failed to save LiveTranslationCache disk cache: \(error.localizedDescription, privacy: .public)")
+    private func scheduleDebouncedPersistence() {
+        hasDirtyPersistence = true
+        persistenceGeneration &+= 1
+        let generation = persistenceGeneration
+        let snapshot = articleBuckets
+        let actor = persistenceActor
+        Task {
+            await actor.scheduleWrite(snapshot, generation: generation)
         }
+    }
+
+    /// Immediately flushes any pending debounced translation cache writes off-MainActor.
+    /// Called on stream completion and safe to call when transitioning to app background.
+    public func flushPendingPersistence() async {
+        let latest: [String: ArticleTranslationBucket]?
+        let generation: UInt64
+        if hasDirtyPersistence {
+            hasDirtyPersistence = false
+            persistenceGeneration &+= 1
+            generation = persistenceGeneration
+            latest = articleBuckets
+        } else {
+            generation = persistenceGeneration
+            latest = nil
+        }
+        await persistenceActor.flushNow(latest, generation: generation)
+    }
+
+    /// Non-blocking fire-and-forget wrapper for synchronous lifecycle callbacks (e.g. scene backgrounding).
+    public func scheduleFlushPendingPersistence() {
+        Task { @MainActor [weak self] in
+            await self?.flushPendingPersistence()
+        }
+    }
+
+    func persistedWriteMetricsForTesting() async -> (writes: Int, lastWriteOffMain: Bool) {
+        await persistenceActor.testingMetrics()
     }
 
     public static func isTranslatableBlock(_ block: ContentBlock) -> Bool {
@@ -1604,31 +1748,69 @@ public final class LiveTranslationCache {
         TranslationViewportPlanner.titleCacheLocatorID(articleID: articleID, originalTitle: originalTitle)
     }
 
+    /// Returns the isolated per-locator observable slot for `(locatorID, targetLanguage)`.
+    /// Reading `slot.text` inside a SwiftUI view subscribes ONLY to mutations of this specific locator.
+    public func slot(forKey key: String) -> BlockTranslationSlot {
+        if let existing = slotsByKey[key] {
+            return existing
+        }
+        let committed = translations[key]
+        let streaming = streamingTranslations[key]
+        let created = BlockTranslationSlot(
+            text: committed ?? streaming,
+            committedText: committed,
+            isStreaming: committed == nil && streaming != nil
+        )
+        slotsByKey[key] = created
+        return created
+    }
+
+    public func slot(locatorID: String, targetLanguage: SupportedLanguage) -> BlockTranslationSlot {
+        slot(forKey: cacheKey(locatorID: locatorID, targetLanguage: targetLanguage))
+    }
+
+    private func syncSlot(forKey key: String) {
+        guard let existing = slotsByKey[key] else { return }
+        let committed = translations[key]
+        let streaming = streamingTranslations[key]
+        let nextText = committed ?? streaming
+        let nextStreaming = (committed == nil && streaming != nil)
+        if existing.committedText != committed {
+            existing.committedText = committed
+        }
+        if existing.text != nextText {
+            existing.text = nextText
+        }
+        if existing.isStreaming != nextStreaming {
+            existing.isStreaming = nextStreaming
+        }
+    }
+
     public func translatedTitle(
         for articleID: String,
         originalTitle: String? = nil,
         targetLanguage: SupportedLanguage
     ) -> String? {
         let key = cacheKey(locatorID: titleLocatorID(for: articleID, originalTitle: originalTitle), targetLanguage: targetLanguage)
-        return translations[key] ?? streamingTranslations[key]
+        return slot(forKey: key).text
     }
 
     public func translatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
         if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
         let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
-        return translations[key] ?? streamingTranslations[key]
+        return slot(forKey: key).text
     }
 
     /// Returns only finalized, committed translations (never partial streaming deltas),
     /// suitable for TTS playback and persisted lookups.
     public func committedTranslatedText(for block: ContentBlock, targetLanguage: SupportedLanguage) -> String? {
         if block.blockType == "code" || block.blockType == "table" || block.blockType == "formula" || block.blockType == "divider" { return nil }
-        return translations[cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)]
+        return slot(forKey: cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)).committedText
     }
 
     public func isStreaming(block: ContentBlock, targetLanguage: SupportedLanguage) -> Bool {
         let key = cacheKey(locatorID: block.locatorID, targetLanguage: targetLanguage)
-        return translations[key] == nil && streamingTranslations[key] != nil
+        return slot(forKey: key).isStreaming
     }
 
     public func viewportDescriptors(
@@ -1659,11 +1841,10 @@ public final class LiveTranslationCache {
 
     private func clearStreamingKeys(for flightKey: String) {
         guard let keys = streamingKeysByFlightKey.removeValue(forKey: flightKey), !keys.isEmpty else { return }
-        var next = streamingTranslations
         for key in keys {
-            next.removeValue(forKey: key)
+            streamingTranslations.removeValue(forKey: key)
+            syncSlot(forKey: key)
         }
-        streamingTranslations = next
     }
 
     /// Immediately cancels any in-flight or queued translation work for this article so turning off
@@ -1686,8 +1867,12 @@ public final class LiveTranslationCache {
             activeTaskTokensByFlightKey.removeValue(forKey: key)
             activeRequestByFlightKey.removeValue(forKey: key)
             pendingRequestByFlightKey.removeValue(forKey: key)
-            inFlightArticleKeys.remove(key)
-            failedArticleKeys.remove(key)
+            if inFlightArticleKeys.contains(key) {
+                inFlightArticleKeys.remove(key)
+            }
+            if failedArticleKeys.contains(key) {
+                failedArticleKeys.remove(key)
+            }
             clearStreamingKeys(for: key)
         }
     }
@@ -1704,9 +1889,22 @@ public final class LiveTranslationCache {
         translations = [:]
         streamingTranslations = [:]
         articleBuckets = [:]
-        inFlightArticleKeys = []
-        failedArticleKeys = []
-        try? FileManager.default.removeItem(at: Self.cacheFileURL)
+        hasDirtyPersistence = false
+        persistenceGeneration &+= 1
+        let clearGeneration = persistenceGeneration
+        for existingSlot in slotsByKey.values {
+            if existingSlot.committedText != nil { existingSlot.committedText = nil }
+            if existingSlot.text != nil { existingSlot.text = nil }
+            if existingSlot.isStreaming { existingSlot.isStreaming = false }
+        }
+        slotsByKey = [:]
+        if !inFlightArticleKeys.isEmpty { inFlightArticleKeys = [] }
+        if !failedArticleKeys.isEmpty { failedArticleKeys = [] }
+        try? FileManager.default.removeItem(at: cacheFileURL)
+        let actor = persistenceActor
+        Task {
+            await actor.discardAndDeleteFile(generation: clearGeneration)
+        }
         UserDefaults.standard.removeObject(forKey: Self.legacyStorageKey)
     }
 
@@ -1735,6 +1933,7 @@ public final class LiveTranslationCache {
             && translations[titleKey] == nil
             && ArticleTranslationHelper.translatedTitle(trimmedTitle, targetLanguage: targetLanguage) == trimmedTitle
         return ViewportExecutionPlan(
+            anchorIndex: anchorIdx,
             viewportPlan: viewportPlan,
             untranslatedBlocks: Array(untranslatedBlocks),
             trimmedTitle: trimmedTitle,
@@ -1782,12 +1981,18 @@ public final class LiveTranslationCache {
         let initialPlan = buildExecutionPlan(articleID: articleID, request: request, targetLanguage: targetLanguage)
         guard !Task.isCancelled else { return }
         guard !initialPlan.untranslatedBlocks.isEmpty || initialPlan.needsTitleTranslation else {
-            failedArticleKeys.remove(flightKey)
+            if failedArticleKeys.contains(flightKey) {
+                failedArticleKeys.remove(flightKey)
+            }
             return
         }
 
-        failedArticleKeys.remove(flightKey)
-        inFlightArticleKeys.insert(flightKey)
+        if failedArticleKeys.contains(flightKey) {
+            failedArticleKeys.remove(flightKey)
+        }
+        if !inFlightArticleKeys.contains(flightKey) {
+            inFlightArticleKeys.insert(flightKey)
+        }
 
         // Own the worker task inside LiveTranslationCache so transient SwiftUI .task cancellations
         // (e.g. bookmarking a preview item) never strand queued viewport updates, while explicit
@@ -1835,8 +2040,10 @@ public final class LiveTranslationCache {
         guard !Task.isCancelled, activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
         let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
         guard translations[key] == nil else { return }
+        guard streamingTranslations[key] != rawText else { return }
         streamingTranslations[key] = rawText
         streamingKeysByFlightKey[flightKey, default: []].insert(key)
+        syncSlot(forKey: key)
     }
 
     private func clearStreamingKeys(
@@ -1847,17 +2054,13 @@ public final class LiveTranslationCache {
     ) {
         guard activeTaskTokensByFlightKey[flightKey] == workerToken else { return }
         guard !locatorIDs.isEmpty else { return }
-        var next = streamingTranslations
-        var didRemove = false
         for locatorID in locatorIDs {
             let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-            if next.removeValue(forKey: key) != nil {
-                didRemove = true
-            }
+            let didRemove = streamingTranslations.removeValue(forKey: key) != nil
             streamingKeysByFlightKey[flightKey]?.remove(key)
-        }
-        if didRemove {
-            streamingTranslations = next
+            if didRemove {
+                syncSlot(forKey: key)
+            }
         }
     }
 
@@ -1866,46 +2069,124 @@ public final class LiveTranslationCache {
         targetLanguage: SupportedLanguage,
         flightKey: String,
         workerToken: UUID,
-        persistNow: Bool
+        schedulePersistence: Bool
     ) -> Bool {
         guard !Task.isCancelled,
               activeTaskTokensByFlightKey[flightKey] == workerToken,
               !pairs.isEmpty else {
             return false
         }
-        var updated = translations
         var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
         var didAdd = false
-        var keysToClearFromStreaming: [String] = []
+        var touchedKeys: [String] = []
+        touchedKeys.reserveCapacity(pairs.count)
         for (locatorID, rawText) in pairs {
             let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
-            if streamingTranslations[key] != nil {
-                keysToClearFromStreaming.append(key)
+            let hadStreaming = streamingTranslations.removeValue(forKey: key) != nil
+            if hadStreaming {
+                streamingKeysByFlightKey[flightKey]?.remove(key)
             }
-            if updated[key] != rawText {
-                updated[key] = rawText
+            if translations[key] != rawText {
+                translations[key] = rawText
                 didAdd = true
+                touchedKeys.append(key)
+            } else if hadStreaming {
+                touchedKeys.append(key)
             }
             bucket.blocks[key] = rawText
         }
         bucket.lastAccessedAt = Date()
         articleBuckets[flightKey] = bucket
-        // Commit finalized translations BEFORE clearing streaming entries so readers never observe a nil gap.
-        if didAdd {
-            translations = updated
-            if persistNow {
-                Self.persistBuckets(articleBuckets)
-            }
+        for key in touchedKeys {
+            syncSlot(forKey: key)
         }
-        if !keysToClearFromStreaming.isEmpty {
-            var nextStreaming = streamingTranslations
-            for key in keysToClearFromStreaming {
-                nextStreaming.removeValue(forKey: key)
-                streamingKeysByFlightKey[flightKey]?.remove(key)
-            }
-            streamingTranslations = nextStreaming
+        if didAdd && schedulePersistence {
+            scheduleDebouncedPersistence()
         }
         return didAdd
+    }
+
+    func recordStreamingDeltaForTesting(
+        locatorID: String,
+        text: String,
+        targetLanguage: SupportedLanguage,
+        articleID: String = "test-article"
+    ) {
+        let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+        guard translations[key] == nil else { return }
+        guard streamingTranslations[key] != text else { return }
+        streamingTranslations[key] = text
+        streamingKeysByFlightKey[flightKey, default: []].insert(key)
+        syncSlot(forKey: key)
+    }
+
+    func commitTranslationForTesting(
+        locatorID: String,
+        text: String,
+        targetLanguage: SupportedLanguage,
+        articleID: String = "test-article"
+    ) {
+        let flightKey = "\(targetLanguage.rawValue)::\(articleID)"
+        let key = cacheKey(locatorID: locatorID, targetLanguage: targetLanguage)
+        streamingTranslations.removeValue(forKey: key)
+        streamingKeysByFlightKey[flightKey]?.remove(key)
+        let didChange = translations[key] != text
+        translations[key] = text
+        var bucket = articleBuckets[flightKey] ?? ArticleTranslationBucket(lastAccessedAt: Date(), blocks: [:])
+        bucket.blocks[key] = text
+        bucket.lastAccessedAt = Date()
+        articleBuckets[flightKey] = bucket
+        syncSlot(forKey: key)
+        if didChange {
+            scheduleDebouncedPersistence()
+        }
+    }
+
+    static func makeTranslationBatches(
+        untranslatedBlocks: [ContentBlock],
+        needsTitleTranslation: Bool,
+        titleLocatorID: String,
+        trimmedTitle: String,
+        anchorIndex: Int,
+        batchBlockCap: Int = 4,
+        batchCharCap: Int = 1000
+    ) -> [[EdgeBlockInputDTO]] {
+        let deferTitleToTrailing = needsTitleTranslation
+            && anchorIndex > titleDeferralAnchorThreshold
+            && !untranslatedBlocks.isEmpty
+        let prependTitle = needsTitleTranslation && !deferTitleToTrailing
+
+        var batches: [[EdgeBlockInputDTO]] = []
+        var currentBatch: [EdgeBlockInputDTO] = []
+        var currentChars = 0
+
+        if prependTitle {
+            currentBatch.append(EdgeBlockInputDTO(locator_id: titleLocatorID, text: trimmedTitle))
+            currentChars += trimmedTitle.count
+        }
+
+        for block in untranslatedBlocks {
+            let len = block.plainText.count
+            let hasOnlyTitle = prependTitle && batches.isEmpty && currentBatch.count == 1
+            if !hasOnlyTitle
+                && !currentBatch.isEmpty
+                && (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
+                batches.append(currentBatch)
+                currentBatch = []
+                currentChars = 0
+            }
+            currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
+            currentChars += len
+        }
+
+        if !currentBatch.isEmpty {
+            batches.append(currentBatch)
+        }
+        if deferTitleToTrailing {
+            batches.append([EdgeBlockInputDTO(locator_id: titleLocatorID, text: trimmedTitle)])
+        }
+        return batches
     }
 
     private func buildArticleContext(articleID: String, blocks: [ContentBlock]) -> String {
@@ -2098,7 +2379,7 @@ public final class LiveTranslationCache {
                     targetLanguage: config.targetLanguage,
                     flightKey: config.flightKey,
                     workerToken: config.workerToken,
-                    persistNow: true
+                    schedulePersistence: true
                 )
                 if committed { didModify = true }
             }
@@ -2174,7 +2455,7 @@ public final class LiveTranslationCache {
                         targetLanguage: config.targetLanguage,
                         flightKey: config.flightKey,
                         workerToken: config.workerToken,
-                        persistNow: true
+                        schedulePersistence: true
                     )
                     if committed { didModify = true }
                 }
@@ -2228,25 +2509,15 @@ public final class LiveTranslationCache {
 
         // Read Frog small-batch sizing (`<=4` paragraphs, `<=1000` chars per batch) so first-paragraph
         // SSE streaming renders in ~1.5-3s instead of stalling 10-20s on giant monolithic JSON batches.
-        let batchBlockCap = 4
-        let batchCharCap = 1000
-        var batches: [[EdgeBlockInputDTO]] = []
-        var currentBatch: [EdgeBlockInputDTO] = []
-        var currentChars = 0
-        if plan.needsTitleTranslation {
-            currentBatch.append(EdgeBlockInputDTO(locator_id: plan.titleLocatorID, text: plan.trimmedTitle))
-            currentChars += plan.trimmedTitle.count
-        }
-        for block in plan.untranslatedBlocks {
-            let len = block.plainText.count
-            let hasOnlyTitle = plan.needsTitleTranslation && batches.isEmpty && currentBatch.count == 1
-            if !hasOnlyTitle && !currentBatch.isEmpty && (currentBatch.count >= batchBlockCap || currentChars + len > batchCharCap) {
-                batches.append(currentBatch); currentBatch = []; currentChars = 0
-            }
-            currentBatch.append(EdgeBlockInputDTO(locator_id: block.locatorID, text: block.plainText))
-            currentChars += len
-        }
-        if !currentBatch.isEmpty { batches.append(currentBatch) }
+        // When opened/scrolled deep in the article (`anchorIndex > 3`), defer off-screen masthead title
+        // translation to a trailing batch so Batch 0 immediately serves the user's visible paragraph.
+        let batches = Self.makeTranslationBatches(
+            untranslatedBlocks: plan.untranslatedBlocks,
+            needsTitleTranslation: plan.needsTitleTranslation,
+            titleLocatorID: plan.titleLocatorID,
+            trimmedTitle: plan.trimmedTitle,
+            anchorIndex: plan.anchorIndex
+        )
 
         let config = BatchStreamConfig(
             streamURL: streamURL,
@@ -2322,8 +2593,10 @@ public final class LiveTranslationCache {
         if isCurrentWorker {
             clearStreamingKeys(for: flightKey)
             if anyBatchFailed {
-                failedArticleKeys.insert(flightKey)
-            } else {
+                if !failedArticleKeys.contains(flightKey) {
+                    failedArticleKeys.insert(flightKey)
+                }
+            } else if failedArticleKeys.contains(flightKey) {
                 failedArticleKeys.remove(flightKey)
             }
         }
@@ -2331,10 +2604,16 @@ public final class LiveTranslationCache {
         if didModifyAny {
             let pruned = Self.pruneBuckets(articleBuckets)
             if pruned.count != articleBuckets.count {
+                let nextFlat = Self.flattenBuckets(pruned)
+                let evictedKeys = Set(translations.keys).subtracting(nextFlat.keys)
                 articleBuckets = pruned
-                translations = Self.flattenBuckets(pruned)
+                translations = nextFlat
+                hasDirtyPersistence = true
+                for evictedKey in evictedKeys {
+                    syncSlot(forKey: evictedKey)
+                }
             }
-            Self.persistBuckets(articleBuckets)
+            await flushPendingPersistence()
         }
     }
 }

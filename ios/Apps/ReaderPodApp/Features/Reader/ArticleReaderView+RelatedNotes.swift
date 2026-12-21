@@ -41,10 +41,12 @@ extension ArticleReaderView {
         if !relatedNoteMatches.isEmpty,
            !isRelatedNotesDismissed,
            !isAwaitingExtraction,
+           !isScrolledPastMasthead,
            hnStore.readerMode == .article,
            !findController.isNavigatorVisible {
-            let baseTopPadding: CGFloat = showBrandMasthead && !isScrolledPastMasthead ? 74 : 8
-            let topPadding: CGFloat = baseTopPadding + (hnStore.hasDiscussion ? 48 : 0)
+            // HN switcher is now a floating overlay (not a safeAreaInset), so avoid double +48pt offsets
+            // and never hover over reading prose once the user has scrolled past the masthead.
+            let topPadding: CGFloat = max(showBrandMasthead ? 74 : 8, hnStore.hasDiscussion ? 52 : 8)
             RelatedNotesPillView(
                 matchCount: relatedNoteMatches.count,
                 onOpen: { activeSheet = .relatedNotes },
@@ -215,8 +217,8 @@ extension ArticleReaderView {
     private func jumpToRelatedNoteMatch(_ match: NotebookRecallMatch) {
         guard let targetItem = resolvedItem(for: match) else { return }
         store.pendingJumpLocatorID = match.highlight.locatorID
+        pendingPushArticleAfterDismiss = targetItem
         activeSheet = nil
-        pushedReaderArticle = targetItem
     }
 
     private func compareRelatedNoteMatchInFolio(_ match: NotebookRecallMatch) {
