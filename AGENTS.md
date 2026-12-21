@@ -125,6 +125,7 @@ Every coding agent, subagent, and contributor MUST follow these 10-domain standa
    - **Test observable behavior.** Give each bug fix a failing example and a property over relevant input variations. Prefer the delivered text, saved state, visible geometry or other observable result. Use precise equality for a documented constant, preserved data or a wire format. Avoid comparing two implementation details or matching source text when a behavioral check is possible. Keep platform and configuration checks distinct from product tests.
    - **Check affected tests before opening a PR.** Search the existing tests for changed public properties and run the affected cases, including old ones. For Swift run `python3 scripts/reader-test-impact.py --base origin/main`. On a Mac add `--destination 'platform=iOS Simulator,name=iPhone 17'` or an available destination. Inspect indirect callers too. The full suites remain required. See [reader regression checks](docs/testing/reader-regressions.md).
    - **Keep acceptance changes reviewable.** When retiring an expectation, replace its coverage and explain the reader-visible change in the PR. Never remove, skip, weaken or re-record a failing check simply to get a passing run. Intentional baseline updates require explicit recording and separate before and after evidence.
+   - **Keep [historical checks](docs/testing/historical-properties.md) traceable.** If you move, rename or replace a linked check, update its references and run `python3 scripts/verify-regression-history.py --strict-labels` with full Git history. Confirm the replacement still catches the original failure or protects the deliberately revised requirement.
 8. **D8 — UI Craft, Apple iOS 26 HIG Compliance & Anti-AI-Slop Gates**:
    - Use canonical `DesignTokens` for colors, typography, spacing (4pt/8pt grid), and radii — zero new raw `Color(red:/#)` literals or unscaled `.font(.system(size:))` outside tokens.
    - Enforce strict iOS 26 Liquid Glass layer segregation: `.readerPodGlass*` is reserved for **floating navigation & control chrome only** — NEVER on content-layer cards, list rows, or document bodies — and MUST honor `accessibilityReduceTransparency`.
@@ -149,6 +150,7 @@ Run every command applicable to the domains you touched (all non-interactive) an
 ```bash
 # Enterprise CI workflow, Ruleset & Mergify governance guard
 bash scripts/ci-governance-guard.sh
+ruby scripts/__tests__/test_ci_queue_rules.rb
 
 # iOS static architecture, Swift AST, HIG, Native-First & Anti-AI-Slop guard (69 rules)
 bash scripts/ios-architecture-guard.sh
