@@ -101,8 +101,8 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         app.launch()
         waitForForeground()
 
-        let scrollView = app.scrollViews.firstMatch
-        XCTAssertTrue(scrollView.waitForExistence(timeout: 6), "Reader ScrollView must exist.")
+        let scrollView = resolveReaderScrollContainer(in: app)
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 6), "Reader scroll container must exist.")
         try app.assertSummaryStartsCollapsed()
 
         // 1. Tab Bar must NEVER leak into ArticleReaderView
@@ -160,8 +160,8 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         XCTAssertTrue(openButton.waitForExistence(timeout: 8), "Continuity harness open button must appear.")
         openButton.tap()
 
-        let scrollView = app.scrollViews.firstMatch
-        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "ArticleReaderView ScrollView must appear.")
+        let scrollView = resolveReaderScrollContainer(in: app)
+        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "ArticleReaderView scroll container must appear.")
         XCTAssertTrue(
             app.textViews.firstMatch.waitForExistence(timeout: 8),
             "TextKit 2 prose paragraphs must render."
@@ -212,7 +212,8 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
 
         // Reopen the EXACT SAME article.
         openButton.tap()
-        XCTAssertTrue(scrollView.waitForExistence(timeout: 8), "ArticleReaderView ScrollView must appear on reopen.")
+        let reopenedScrollView = resolveReaderScrollContainer(in: app)
+        XCTAssertTrue(reopenedScrollView.waitForExistence(timeout: 8), "ArticleReaderView scroll container must appear on reopen.")
 
         // Verify deep mid-article paragraph restored cleanly (NOT snapped back to top [P00]) and Bilingual mode persisted.
         let restoredMidPredicate = NSPredicate { _, _ in
@@ -301,6 +302,19 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
         )
 
         attachScreenshot(named: "reader-exit-reopen-first-swipe")
+    }
+
+    @MainActor
+    private func resolveReaderScrollContainer(in app: XCUIApplication) -> XCUIElement {
+        let collectionView = app.collectionViews["reader.articleCollectionView"].firstMatch
+        if collectionView.waitForExistence(timeout: 3) {
+            return collectionView
+        }
+        let anyCollectionView = app.collectionViews.firstMatch
+        if anyCollectionView.waitForExistence(timeout: 2) {
+            return anyCollectionView
+        }
+        return app.scrollViews.firstMatch
     }
 
     @MainActor

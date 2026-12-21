@@ -405,40 +405,6 @@ final class ReaderBlockHeightEngine {
     }
 }
 
-struct ReaderViewportScrollSnapshot: Equatable {
-    let isNearEnd: Bool
-    let overscroll: CGFloat
-    let isScrolledPastTop: Bool
-    let viewportHeight: CGFloat
-    let containerWidth: CGFloat
-}
-
-/// Non-observable reference holder for iOS 18 `ScrollPosition` and viewport container width so
-/// SwiftUI's `.scrollPosition(...)` binding updates silently during 120Hz scrolling without
-/// triggering `ArticleReaderView.body` invalidations, while still enabling exact Frame-0 restore.
-@MainActor
-final class ReaderScrollPositionBox {
-    var position: ScrollPosition
-    var containerWidth: CGFloat
-
-    init(initialLocatorID: String? = nil, containerWidth: CGFloat = 0) {
-        if let initialLocatorID, !initialLocatorID.isEmpty {
-            self.position = ScrollPosition(id: initialLocatorID, anchor: .center)
-        } else {
-            self.position = ScrollPosition(idType: String.self)
-        }
-        self.containerWidth = containerWidth
-    }
-
-    func reset(initialLocatorID: String? = nil) {
-        if let initialLocatorID, !initialLocatorID.isEmpty {
-            self.position = ScrollPosition(id: initialLocatorID, anchor: .center)
-        } else {
-            self.position = ScrollPosition(idType: String.self)
-        }
-    }
-}
-
 #if DEBUG
 @MainActor
 enum ReaderContinuityAcceptanceSeed {

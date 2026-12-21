@@ -52,6 +52,7 @@
 		2E9ACB214A542AD62F344428 /* fish_en_max.png in Resources */ = {isa = PBXBuildFile; fileRef = 2606A9FC928A2CEA1E7831BB /* fish_en_max.png */; };
 		2F20B5B270918B1E8B6A5EFC /* StableSpokenText.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21A3F85310C0A5203BF629A8 /* StableSpokenText.swift */; };
 		302E7F0A3A629CABF19F0685 /* fish_haoran.png in Resources */ = {isa = PBXBuildFile; fileRef = 4AA27D4A368D244A79960130 /* fish_haoran.png */; };
+		3046BD17AA5A12519B2402CA /* DiscoverReadingTime.json in Resources */ = {isa = PBXBuildFile; fileRef = 38C3B1DFD8AC9099BDF512AF /* DiscoverReadingTime.json */; };
 		304E2EB4FD5D6CFE26636EF3 /* ReaderPodAppStore+Spotlight.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9850DDFAE290BF67EFBAEE4 /* ReaderPodAppStore+Spotlight.swift */; };
 		308A463089B8D677415DA9DD /* edge_ja_keita.png in Resources */ = {isa = PBXBuildFile; fileRef = 8B15FE42B6CA5647DEB30E60 /* edge_ja_keita.png */; };
 		30F3D8B773EBBA3392B2F791 /* mimo_en_milo.png in Resources */ = {isa = PBXBuildFile; fileRef = 6E4036E5C61543B2C09A1142 /* mimo_en_milo.png */; };
@@ -81,6 +82,7 @@
 		4799D77195E9A57AD5C12B68 /* fish_en_paula.png in Resources */ = {isa = PBXBuildFile; fileRef = 3DC04DD6B3D459458B960C57 /* fish_en_paula.png */; };
 		48057CAA58AD76D1FDD2BC96 /* MarkdownUI in Frameworks */ = {isa = PBXBuildFile; productRef = A901261765DEE5D2980AF739 /* MarkdownUI */; };
 		4AFBE24BB6119AE91C5CB9DB /* fish_yutong.png in Resources */ = {isa = PBXBuildFile; fileRef = 78CF6EBD1B49DCDD103D7560 /* fish_yutong.png */; };
+		4D285FB9BBD7BBE12A51270C /* ReaderArticleCollectionHostView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8513D299DE316080FBFD3748 /* ReaderArticleCollectionHostView.swift */; };
 		4E38AFE7361D12AAA15A4B52 /* MainTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97E83D8A4BB286E4181A0740 /* MainTabView.swift */; };
 		4E89A73F9154D59822AB2177 /* fish_en_aria.png in Resources */ = {isa = PBXBuildFile; fileRef = 1EB36051DCFF232BD76A86FB /* fish_en_aria.png */; };
 		4EF55912690896A39F5126AF /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 4DC610230C07539598BD6119 /* PrivacyInfo.xcprivacy */; };
@@ -159,6 +161,7 @@
 		98F59FD207791720D19EDBB9 /* ReaderPodApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 533EA47316440A6CCA390070 /* ReaderPodApp.swift */; };
 		990B2EC138F2AE4413663071 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = CD3A82D0E21B07327A390607 /* ZIPFoundation */; };
 		9954F91298D0C7D378E3C708 /* NativeVideoPlayerViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 296064438AF41ED1582C3E65 /* NativeVideoPlayerViews.swift */; };
+		9C0F00D3BB9F590DEA68E75A /* ReaderArticleCollectionLayout.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3B607E3D9C1B32BFCB859D8A /* ReaderArticleCollectionLayout.swift */; };
 		9E1EF1BA5001A50680CD3AAF /* TextKit2NativeReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF5FB505A39AFAF565BBB2C8 /* TextKit2NativeReaderTests.swift */; };
 		A1AAA9A911D94A8DA370034E /* AuthorEssayRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52364CD93BCC1D261D259F3C /* AuthorEssayRowView.swift */; };
 		A3C40A0425CADB274C25126F /* mimo_zh_suda.png in Resources */ = {isa = PBXBuildFile; fileRef = B7B74074BACE5F99D39FCFAB /* mimo_zh_suda.png */; };
@@ -197,6 +200,7 @@
 		C640117F2D85E12881FDD337 /* edge_zh_xiaoxiao.png in Resources */ = {isa = PBXBuildFile; fileRef = 04B4C18C920D845135C11B48 /* edge_zh_xiaoxiao.png */; };
 		C77E4A2178EE5A683D99D568 /* ProfileNotificationsAndExportView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 77956712DE0D7C8220129318 /* ProfileNotificationsAndExportView.swift */; };
 		C9F6630B552C1826E756C40A /* FolioMemoryAndMCPTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8196772A3CC3A0D52592ABD5 /* FolioMemoryAndMCPTests.swift */; };
+		C9FF51056AC41C047EB1E52F /* ReaderParagraphCollectionCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3AB1BA600159D3142D17377B /* ReaderParagraphCollectionCell.swift */; };
 		CA72C7464F1D4684604F2A15 /* LibraryModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 71DBABBC4A45E65E9D33326E /* LibraryModels.swift */; };
 		CA74EF39DD8A382F5581A6D4 /* ProfileAPIAndCLISettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 765096D8FBD8F68C3F0E1142 /* ProfileAPIAndCLISettingsView.swift */; };
 		CDB28E5BA11B8F7A01B2D586 /* FeedLanguagesPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 774E7795D31C378313FA20E8 /* FeedLanguagesPickerSheet.swift */; };
@@ -215,6 +219,7 @@
 		E058A3D52EEF78B183D168D2 /* mimo_zh_moli.png in Resources */ = {isa = PBXBuildFile; fileRef = 356803DC4D6D4BD882FDE992 /* mimo_zh_moli.png */; };
 		E15495A9F22E8511E6011A97 /* FeedDetailSupport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 722DB7C603B6E27C36D0920F /* FeedDetailSupport.swift */; };
 		E1737226D20F2A8DFED67D7B /* FeedDirectoryTestHTTPStub.swift in Sources */ = {isa = PBXBuildFile; fileRef = A45F1932284320AE34DB2007 /* FeedDirectoryTestHTTPStub.swift */; };
+		E1DADD3120188833FF279649 /* ReaderCollectionEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E594A6927BA200CA3770EB9 /* ReaderCollectionEngineTests.swift */; };
 		E1E6A158AB0BA8C478E7A137 /* edge_fr_henri.png in Resources */ = {isa = PBXBuildFile; fileRef = DBB6AC85E27111DC2303EFD1 /* edge_fr_henri.png */; };
 		E40FDBDBBDF0EA037573736C /* AppearanceSheetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CAF1AE841242EA283199228E /* AppearanceSheetView.swift */; };
 		E51748540AE16BB5917D1ED0 /* edge_en_andrew.png in Resources */ = {isa = PBXBuildFile; fileRef = 846C6219F92F77A4E381D67F /* edge_en_andrew.png */; };
@@ -222,6 +227,7 @@
 		E68D65ABB580104A4FD54441 /* edge_zh_yunxi.png in Resources */ = {isa = PBXBuildFile; fileRef = 8066A6A1BA723D44252367D5 /* edge_zh_yunxi.png */; };
 		E6CA73BF249BD2C44AB14B1C /* ReaderPodNativeReaderUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F0FDF6A2581236649740EAC /* ReaderPodNativeReaderUITests.swift */; };
 		E87002FEC28A82B70ECA43F6 /* fish_en_nova.png in Resources */ = {isa = PBXBuildFile; fileRef = 573C73AD31CA49B7C4C2FF31 /* fish_en_nova.png */; };
+		E94613AED95EC74CC043B788 /* ReaderArticleCollectionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9CCC5D4CFEA3BF37C3BE902D /* ReaderArticleCollectionCoordinator.swift */; };
 		EB9D7D1DE23D81E94DE95844 /* ArticleReaderView+HackerNews.swift in Sources */ = {isa = PBXBuildFile; fileRef = D19B4128A668D923BC83C957 /* ArticleReaderView+HackerNews.swift */; };
 		EBF0BC6580CD8ED30543D664 /* CoreSpotlightIndexServiceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17691E62F26A8A630BFB56AE /* CoreSpotlightIndexServiceTests.swift */; };
 		EC517D66893E48E43671A5CF /* feed-directory-config.json in Resources */ = {isa = PBXBuildFile; fileRef = A371FBE4CCD8EEE3EBC52379 /* feed-directory-config.json */; };
@@ -342,12 +348,16 @@
 		339EA137AD00D9519A10461B /* PDFVisionOCRService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PDFVisionOCRService.swift; sourceTree = "<group>"; };
 		356803DC4D6D4BD882FDE992 /* mimo_zh_moli.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = mimo_zh_moli.png; sourceTree = "<group>"; };
 		3699E2763EC57BD365A31C03 /* HackerNewsDiscussionStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HackerNewsDiscussionStoreTests.swift; sourceTree = "<group>"; };
+		38C3B1DFD8AC9099BDF512AF /* DiscoverReadingTime.json */ = {isa = PBXFileReference; lastKnownFileType = text.json; path = DiscoverReadingTime.json; sourceTree = "<group>"; };
 		39D22123FF73BA159049CD0C /* FolioSheetView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolioSheetView.swift; sourceTree = "<group>"; };
 		3A6ECDB12D5AC169C1746795 /* ReaderPodSpotlightSettingsUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderPodSpotlightSettingsUITests.swift; sourceTree = "<group>"; };
+		3AB1BA600159D3142D17377B /* ReaderParagraphCollectionCell.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderParagraphCollectionCell.swift; sourceTree = "<group>"; };
 		3B288259F3B82FD3D7F70BE2 /* fish_bohan.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_bohan.png; sourceTree = "<group>"; };
 		3B2CE92F860BE919FD43472B /* FolioMemorySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolioMemorySettingsView.swift; sourceTree = "<group>"; };
+		3B607E3D9C1B32BFCB859D8A /* ReaderArticleCollectionLayout.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderArticleCollectionLayout.swift; sourceTree = "<group>"; };
 		3C01E764CF5EE29EC35B0B30 /* SourceSerif4-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "SourceSerif4-Regular.ttf"; sourceTree = "<group>"; };
 		3DC04DD6B3D459458B960C57 /* fish_en_paula.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = fish_en_paula.png; sourceTree = "<group>"; };
+		3E594A6927BA200CA3770EB9 /* ReaderCollectionEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderCollectionEngineTests.swift; sourceTree = "<group>"; };
 		3E9909F3E6A7B7D66120B612 /* ProPaywallComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProPaywallComponents.swift; sourceTree = "<group>"; };
 		3EFC27479EC7A6B9DC7D3379 /* iPadRootSplitView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = iPadRootSplitView.swift; sourceTree = "<group>"; };
 		3F7C63B72212825C6699A586 /* EdgeCanonicalFeedClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EdgeCanonicalFeedClient.swift; sourceTree = "<group>"; };
@@ -427,6 +437,7 @@
 		8232293D9FB6B11EBD31206E /* LiveServicesManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveServicesManager.swift; sourceTree = "<group>"; };
 		82E9AA79CCA6859253D810E0 /* RSSFeedFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RSSFeedFetcher.swift; sourceTree = "<group>"; };
 		846C6219F92F77A4E381D67F /* edge_en_andrew.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_en_andrew.png; sourceTree = "<group>"; };
+		8513D299DE316080FBFD3748 /* ReaderArticleCollectionHostView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderArticleCollectionHostView.swift; sourceTree = "<group>"; };
 		87B2B2F255FC8B4E052A1CC4 /* EntityLeadingArtworkView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EntityLeadingArtworkView.swift; sourceTree = "<group>"; };
 		88AD9D274B42D81C7D07BFC0 /* HonestErrorsAndFastRefreshTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HonestErrorsAndFastRefreshTests.swift; sourceTree = "<group>"; };
 		8979F2E6A6C3BF1672398312 /* IntegrationsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IntegrationsService.swift; sourceTree = "<group>"; };
@@ -449,6 +460,7 @@
 		97E83D8A4BB286E4181A0740 /* MainTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainTabView.swift; sourceTree = "<group>"; };
 		97E8DDB0A29F419092067196 /* LanguagePreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanguagePreferences.swift; sourceTree = "<group>"; };
 		9A03D642982FC7C7A175DA9A /* ArticleHeroVideoBannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArticleHeroVideoBannerView.swift; sourceTree = "<group>"; };
+		9CCC5D4CFEA3BF37C3BE902D /* ReaderArticleCollectionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReaderArticleCollectionCoordinator.swift; sourceTree = "<group>"; };
 		A08DE6039DF736B0F5FA7989 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		A145F3375D611286B68389FC /* edge_es_alvaro.png */ = {isa = PBXFileReference; lastKnownFileType = image.png; path = edge_es_alvaro.png; sourceTree = "<group>"; };
 		A2AB9981961091474A722084 /* FeedReaderReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FeedReaderReliabilityTests.swift; sourceTree = "<group>"; };
@@ -611,6 +623,7 @@
 				C111F57F9FAB447E3F39730C /* AuthorIdentityAndIATests.swift */,
 				17691E62F26A8A630BFB56AE /* CoreSpotlightIndexServiceTests.swift */,
 				943DBDF37491BB3E7175E107 /* DiscoverFreshnessAndSignalHygieneTests.swift */,
+				38C3B1DFD8AC9099BDF512AF /* DiscoverReadingTime.json */,
 				A2AB9981961091474A722084 /* FeedReaderReliabilityTests.swift */,
 				8C0D70F967784270ED4CDC61 /* FileImportEPUBAndHTMLTests.swift */,
 				8196772A3CC3A0D52592ABD5 /* FolioMemoryAndMCPTests.swift */,
@@ -621,6 +634,7 @@
 				17CB6654F88E9D72ECF412D8 /* MigrationPropertyTests.swift */,
 				7131729C04886044696066AC /* NotebookReviewAndRelatedNotesTests.swift */,
 				0965012C0E548A164BF349D8 /* PDFVisionOCRAndOriginalViewTests.swift */,
+				3E594A6927BA200CA3770EB9 /* ReaderCollectionEngineTests.swift */,
 				E576251205C4831F81AB2FD1 /* ReaderParagraphSizingTests.swift */,
 				B35BC86557E469E5E8FDAEE4 /* ReaderPodSnapshotTests.swift */,
 				959ADDDDDCB501EF75712F41 /* ReaderTranslationContinuityTests.swift */,
@@ -973,11 +987,15 @@
 				296064438AF41ED1582C3E65 /* NativeVideoPlayerViews.swift */,
 				AF71F6DE591EA58EA76045CC /* PDFOriginalDocumentView.swift */,
 				BD60D9FCF9AB08130D811A31 /* PrivateDocumentReaderView.swift */,
+				9CCC5D4CFEA3BF37C3BE902D /* ReaderArticleCollectionCoordinator.swift */,
+				8513D299DE316080FBFD3748 /* ReaderArticleCollectionHostView.swift */,
+				3B607E3D9C1B32BFCB859D8A /* ReaderArticleCollectionLayout.swift */,
 				D7EF886D5D7056F06DF7EF31 /* ReaderBlockHeightEngine.swift */,
 				7BF72A48AFE8B6468993E046 /* ReaderContentBlockView.swift */,
 				9568B82411DEA711EB5641C6 /* ReaderFindBarView.swift */,
 				F9BBABA0F38DEC75B7CCADC9 /* ReaderModels.swift */,
 				AD9D78AD2AE61C7E815CBB2A /* ReaderNativeFindHost.swift */,
+				3AB1BA600159D3142D17377B /* ReaderParagraphCollectionCell.swift */,
 				CF78FFB51E2FE95B63EAAE85 /* ReaderSheets.swift */,
 				4D8296AD3914E1EFA782F6F5 /* ReaderSupportViews.swift */,
 				7C6617D2AE41B81CD7874626 /* ReaderTranslateToolbarButton.swift */,
@@ -1133,6 +1151,7 @@
 			buildConfigurationList = 9B1F87C73B3C3E49ADACDE0E /* Build configuration list for PBXNativeTarget "ReaderPodAppTests" */;
 			buildPhases = (
 				46F2C61B486FF57584026615 /* Sources */,
+				10299A305525966D95F6C0CB /* Resources */,
 				27E9149F46C8359BB8742A58 /* Frameworks */,
 			);
 			buildRules = (
@@ -1208,6 +1227,14 @@
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		10299A305525966D95F6C0CB /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3046BD17AA5A12519B2402CA /* DiscoverReadingTime.json in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		19B10C17294944515A146049 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -1367,6 +1394,7 @@
 				83C6BEB123F03FD25D11D70F /* MigrationPropertyTests.swift in Sources */,
 				77E90D907356BFDDD5880610 /* NotebookReviewAndRelatedNotesTests.swift in Sources */,
 				BD521835FC111F9B2680C769 /* PDFVisionOCRAndOriginalViewTests.swift in Sources */,
+				E1DADD3120188833FF279649 /* ReaderCollectionEngineTests.swift in Sources */,
 				6450013D84132DBEB6D56C05 /* ReaderParagraphSizingTests.swift in Sources */,
 				EDDE12BD4A013A650B1F2414 /* ReaderPodSnapshotTests.swift in Sources */,
 				0617C4596FA4275A95420344 /* ReaderTranslationContinuityTests.swift in Sources */,
@@ -1477,12 +1505,16 @@
 				B227FDBC3FB9C8C77F69A5A0 /* QueueToolbarsAndArchiveView.swift in Sources */,
 				7439796E1EC2C2564F8B4F33 /* RSSFeedFetcher.swift in Sources */,
 				12D5D2DA1B0E64A9767DAD4E /* RSSHubRouteBuilderSheet.swift in Sources */,
+				E94613AED95EC74CC043B788 /* ReaderArticleCollectionCoordinator.swift in Sources */,
+				4D285FB9BBD7BBE12A51270C /* ReaderArticleCollectionHostView.swift in Sources */,
+				9C0F00D3BB9F590DEA68E75A /* ReaderArticleCollectionLayout.swift in Sources */,
 				F04B3918B5C909288961E906 /* ReaderBlockHeightEngine.swift in Sources */,
 				541C4EA00276DF79887B831A /* ReaderContentBlockView.swift in Sources */,
 				46F1EBAF1940FC2838ACF486 /* ReaderFindBarView.swift in Sources */,
 				250F739E8EBB847D07025902 /* ReaderMediaImageViews.swift in Sources */,
 				7CBCD798525A61F8416E21D2 /* ReaderModels.swift in Sources */,
 				7E3ACCF53A961C332B10A752 /* ReaderNativeFindHost.swift in Sources */,
+				C9FF51056AC41C047EB1E52F /* ReaderParagraphCollectionCell.swift in Sources */,
 				98F59FD207791720D19EDBB9 /* ReaderPodApp.swift in Sources */,
 				FB01B537FB892346639CF827 /* ReaderPodAppStore+Features.swift in Sources */,
 				546F6869724726DE624A3D48 /* ReaderPodAppStore+HighlightGRDB.swift in Sources */,

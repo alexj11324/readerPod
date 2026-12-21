@@ -1100,29 +1100,29 @@ extension ArticleReaderView {
         )
     }
 
-    func audioPlayerSheet(in proxy: ScrollViewProxy) -> some View {
+    func audioPlayerSheet() -> some View {
         FullAudioPlayerSheet(
             controller: store.audioPlayer,
             onSelectLocator: { locatorID in
                 guard let playing = store.audioPlayer.activeItem else { return }
                 if matchesAudioArticle(playing) {
-                    jumpAndFlash(locatorID: locatorID, proxy: proxy)
+                    jumpAndFlash(locatorID: locatorID)
                 } else {
                     store.pendingJumpLocatorID = locatorID
                     openArticleFromPlayer(playing)
                 }
             },
             onOpenArticle: { playing in
-                openArticleFromPlayer(playing, proxy: proxy)
+                openArticleFromPlayer(playing)
             }
         )
     }
 
-    func openArticleFromPlayer(_ playing: LibraryItemViewModel, proxy: ScrollViewProxy? = nil) {
+    func openArticleFromPlayer(_ playing: LibraryItemViewModel) {
         if matchesAudioArticle(playing) {
             activeSheet = nil
-            if let proxy, let activeID = activeAudioLocatorID {
-                jumpToPlayingBlock(activeID, proxy: proxy)
+            if let activeID = activeAudioLocatorID {
+                jumpToPlayingBlock(activeID)
             }
             return
         }
