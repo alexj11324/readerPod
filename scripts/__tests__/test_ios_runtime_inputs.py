@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar, TypedDict
 
 ROOT = Path(__file__).resolve().parents[2]
 PRODUCT = "ReaderPod-RuntimeAPI.xctestproducts"
@@ -34,7 +35,20 @@ def workflow_jobs(name):
     )
 
 
+class WorkflowStep(TypedDict, total=False):
+    id: str
+    name: str
+    run: str
+
+
+class WorkflowJob(TypedDict):
+    steps: list[WorkflowStep]
+
+
 class DiagnosticSelectionTests(unittest.TestCase):
+    ci: ClassVar[dict[str, WorkflowJob]]
+    nightly: ClassVar[dict[str, WorkflowJob]]
+
     @classmethod
     def setUpClass(cls):
         cls.ci = workflow_jobs("ios-ci")
@@ -90,13 +104,13 @@ class DiagnosticSelectionTests(unittest.TestCase):
             for pro, standard, winner in (
                 (True, True, "17-pro"), (True, False, "17-pro"), (False, True, "17"), (False, False, "16-pro"),
             ):
-                devices = (
+                phones = (
                     phone,
                     dict(phone, name="iPhone 17 Pro", udid="17-pro", isAvailable=pro),
                     dict(phone, name="iPhone 17", udid="17", isAvailable=standard),
                 )
-                expected = winner if job in CONSUMERS else "16-pro"
-                cases.extend((order, expected) for order in itertools.permutations(devices))
+                preferred = winner if job in CONSUMERS else "16-pro"
+                cases.extend((list(order), preferred) for order in itertools.permutations(phones))
             for candidates, expected in cases:
                 with self.subTest(job=job, candidates=candidates):
                     calls = self.root / "calls"
