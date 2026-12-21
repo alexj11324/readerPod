@@ -259,6 +259,9 @@ public final class ResilientHTTPClient: HTTPTransport, Sendable {
         if segments[1] == "reader-audio", segments.count >= 4, segments[2] == "audio" {
             return "\(host)/\(segments[0])/\(segments[1])/\(segments[3])"
         }
+        if segments[1] == "discover", segments.count >= 3 {
+            return "\(host)/\(segments[0])/\(segments[1])/\(segments[2])"
+        }
         return "\(host)/\(segments[0])/\(segments[1])"
     }
 

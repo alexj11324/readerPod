@@ -52,7 +52,7 @@ struct LocalizationTests {
             ("Connection Interrupted", "Connection Interrupted"),
             ("Membership Verification Unavailable", "Membership Verification Unavailable"),
             ("Directory unavailable · Showing saved sources", "Directory unavailable · Showing saved sources"),
-            ("Discover unavailable — showing cached feed.", "Discover unavailable — showing cached feed.")
+            ("Discover unavailable · Showing cached", "Discover unavailable · Showing cached")
         ]
 
         for probe in probeKeys {
