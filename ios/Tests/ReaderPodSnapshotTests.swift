@@ -1959,7 +1959,7 @@ extension ReaderPodSnapshotTests {
 extension ReaderPodSnapshotTests {
     func testMixedScriptAppearancePreservesCharactersAndUsesLegibleSizes() {
         let passages = ["History 历史", "Café\u{301} 你好 👩🏽‍💻", "https://journal.example/日本語", "0123 简体 繁體"]
-        var previousChineseLineSpacing: CGFloat = 0
+        var previousChineseLineHeight: Double = 0
         var previousParagraphSpacing: CGFloat = 0
 
         let defaultSettings = ReaderAppearanceSettings()
@@ -1973,10 +1973,11 @@ extension ReaderPodSnapshotTests {
         XCTAssertGreaterThanOrEqual(defaultCJKRatio, 1.55)
         XCTAssertLessThanOrEqual(defaultCJKRatio, 1.75)
 
+        // Keep spacing fixed. The additional gap can shrink as a font grows, even
+        // when each line has more room. Small sizes can share a minimum height.
         for size in stride(from: 12.0, through: 36.0, by: 1.5) {
             var settings = ReaderAppearanceSettings()
             settings.fontSize = size
-            settings.lineSpacing = size / 3
             let cjkIntrinsic = Double(settings.opticalChineseBodySize) * 1.44
             let cjkMetrics = ReaderTypographyMetrics.lineMetrics(
                 fontSize: settings.fontSize,
@@ -1988,14 +1989,14 @@ extension ReaderPodSnapshotTests {
 
             XCTAssertGreaterThanOrEqual(settings.opticalChineseBodySize, 13.5)
             XCTAssertGreaterThan(settings.opticalChineseLineSpacing, 0)
-            XCTAssertGreaterThan(settings.opticalChineseLineSpacing, previousChineseLineSpacing)
+            XCTAssertGreaterThanOrEqual(cjkMetrics.targetLineHeight, previousChineseLineHeight)
             XCTAssertGreaterThanOrEqual(cjkMetrics.targetLineHeight, cjkIntrinsic)
             XCTAssertGreaterThanOrEqual(cjkParagraphGap, 24.0)
             XCTAssertGreaterThanOrEqual(Double(cjkParagraphGap), cjkMetrics.estimatedInterLineGap * 1.75)
             if size > 14.0 {
                 XCTAssertGreaterThan(cjkParagraphGap, previousParagraphSpacing)
             }
-            previousChineseLineSpacing = settings.opticalChineseLineSpacing
+            previousChineseLineHeight = cjkMetrics.targetLineHeight
             previousParagraphSpacing = cjkParagraphGap
 
             for passage in passages {
@@ -2008,6 +2009,74 @@ extension ReaderPodSnapshotTests {
                     let font: Font? = run.font
                     XCTAssertNotNil(font)
                 }
+            }
+        }
+    }
+
+    func testLineSpacingRespondsIndependentlyAtEveryReaderTextSize() {
+        // Moving both controls together can hide a disconnected spacing control.
+        for size in 14...28 {
+            let steps = (2...16).map { spacing in
+                var settings = ReaderAppearanceSettings()
+                settings.fontSize = Double(size)
+                settings.lineSpacing = Double(spacing)
+                return settings
+            }
+            func check(_ surface: String, _ measure: (ReaderAppearanceSettings) -> CGFloat) {
+                let values = steps.map(measure)
+                let context = "\(surface) at \(size)pt"
+                XCTAssertTrue(values.allSatisfy { $0.isFinite && $0 >= 0 }, context)
+                for index in values.indices.dropFirst() {
+                    XCTAssertGreaterThanOrEqual(
+                        values[index], values[index - 1], "\(context), spacing \(steps[index].lineSpacing)"
+                    )
+                }
+                XCTAssertGreaterThan(values[values.count - 1], values[0], context)
+            }
+            XCTAssertEqual(Set(steps.map(\.opticalChineseBodySize)).count, 1)
+            check("Bilingual translation") { $0.opticalChineseLineSpacing }
+            check("Chinese preview") { $0.effectiveSwiftUILineSpacing(for: "阅读与写作") }
+            check("Latin preview") { $0.effectiveSwiftUILineSpacing(for: "Reading and writing") }
+            check("Chinese paragraphs") { $0.paragraphSpacing(isCJKDominant: true) }
+            check("Latin paragraphs") { $0.paragraphSpacing(isCJKDominant: false) }
+        }
+    }
+
+    func testWiderLineSpacingGivesWrappedProseAndBilingualHeadingsMoreRoom() {
+        let text = String(repeating: "清晨穿过竹林，远处的风拂过山谷。", count: 5)
+        func height(size: Double, spacing: Double, bilingual: Bool) -> CGFloat {
+            var settings = ReaderAppearanceSettings()
+            settings.fontSize = size
+            settings.lineSpacing = spacing
+            let block = ContentBlock(
+                locatorID: "spacing", position: 0, blockType: bilingual ? "heading" : "paragraph",
+                plainText: bilingual ? "Morning" : text
+            )
+            // A fixed spoken translation exercises the actual bilingual view without a live cache or network.
+            let tick = AudioPlaybackTickState()
+            tick.spokenTrack = .translation
+            tick.spokenText = text
+            let view = ReaderContentBlockView(
+                block: block, languageMode: bilingual ? .bilingual : .original, targetLanguage: .zhHans,
+                appearance: settings, annotation: nil, isAudioPlayingBlock: bilingual, isPlayingAudio: bilingual,
+                audioTickState: bilingual ? tick : nil, isCenteredAudioPreview: false, isCitationFlash: false,
+                onQuickHighlight: { _, _, _ in }, onEditNote: { _, _ in }, onCopyText: {}, onAskFolio: { _ in },
+                onRemoveHighlight: {}, onListenFromHere: {}
+            )
+            let host = UIHostingController(rootView: view.environment(\.dynamicTypeSize, .large))
+            host.view.frame = CGRect(x: 0, y: 0, width: 280, height: 900)
+            host.view.layoutIfNeeded()
+            return host.sizeThatFits(in: CGSize(width: 280, height: UIView.layoutFittingExpandedSize.height)).height
+        }
+        for size in [14.0, 19.0, 28.0] {
+            for bilingual in [false, true] {
+                let context = "\(bilingual ? "Bilingual heading" : "Paragraph") at \(size)pt"
+                let compact = height(size: size, spacing: 2, bilingual: bilingual)
+                let normal = height(size: size, spacing: 8, bilingual: bilingual)
+                let spacious = height(size: size, spacing: 16, bilingual: bilingual)
+                XCTAssertGreaterThan(compact, 0, context)
+                XCTAssertGreaterThan(normal, compact, context)
+                XCTAssertGreaterThan(spacious, normal, context)
             }
         }
     }
