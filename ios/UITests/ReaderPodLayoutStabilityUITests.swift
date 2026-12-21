@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 /// Big-tech programmatic UI & layout-stability regression gates (Meta/Uber/Airbnb/Apple pattern):
@@ -39,17 +40,210 @@ final class ReaderPodLayoutStabilityUITests: XCTestCase {
     }
 
     @MainActor
-    private func attachScreenshot(named name: String) {
-        let screenshot = XCUIScreen.main.screenshot()
-        XCTAssertGreaterThan(
-            screenshot.pngRepresentation.count,
-            12_000,
-            "Screenshot '\(name)' appears blank or corrupted (< 12 KB PNG)."
-        )
-        let attachment = XCTAttachment(screenshot: screenshot)
-        attachment.name = name
-        attachment.lifetime = .keepAlways
-        add(attachment)
+    func testAppleNewsPreviewOffersBothTheSharedStoryAndThePublisher() throws {
+        try checkHandoff(screen: "reader_paywall_wsj_cta_light", expectsAppleNews: true)
+    }
+
+    @MainActor
+    func testPublisherPreviewOffersOnlySafari() throws {
+        try checkHandoff(screen: "reader_paywall_wsj_cta_safari", expectsAppleNews: false)
+    }
+
+    @MainActor
+    private func checkHandoff(screen: String, expectsAppleNews: Bool) throws {
+        app.launchArguments = ["--acceptance-screen", screen]
+        app.launch()
+        let news = app.buttons["reader.paywall.openAppleNews"]
+        let publisher = app.buttons["reader.paywall.openPublisherWeb"]
+        let safari = app.buttons["reader.paywall.openSafari"]
+        let primary = expectsAppleNews ? news : safari
+        XCTAssertTrue(primary.waitForExistence(timeout: 8))
+        let last = expectsAppleNews ? publisher : safari
+        for _ in 0..<3 {
+            if last.exists && last.isHittable && app.frame.contains(last.frame) { break }
+            app.swipeUp(velocity: .slow)
+        }
+        XCTAssertTrue(primary.isHittable)
+        XCTAssertEqual(primary.label, expectsAppleNews ? "Open in Apple News" : "Open in Safari")
+        XCTAssertTrue(app.frame.contains(primary.frame))
+        XCTAssertGreaterThanOrEqual(primary.frame.height, 44)
+        XCTAssertEqual(news.exists, expectsAppleNews)
+        XCTAssertEqual(publisher.exists, expectsAppleNews)
+        XCTAssertEqual(safari.exists, !expectsAppleNews)
+        if expectsAppleNews {
+            XCTAssertTrue(publisher.isHittable)
+            XCTAssertTrue(app.frame.contains(publisher.frame))
+            XCTAssertEqual(publisher.label, "Open on wsj.com")
+            XCTAssertLessThanOrEqual(news.frame.maxY, publisher.frame.minY)
+        }
+        try app.performAccessibilityAudit(for: .trait)
+        attachScreenshot(named: screen)
+    }
+
+    @MainActor
+    func testSignInSheetKeepsTheEmailActionReachableWithAndWithoutTheKeyboard() throws {
+        try checkSignInActions(dark: false)
+        // With no address yet, Continue must focus the field without requesting an email.
+        let keyboard = app.keyboards.firstMatch
+        let email = app.textFields["signin.emailField"]
+        let submit = app.buttons["signin.emailSubmit"]
+        XCTAssertFalse(keyboard.exists)
+        XCTAssertTrue(submit.isEnabled)
+        submit.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(email.isHittable)
+        XCTAssertTrue(submit.isHittable)
+        XCTAssertLessThanOrEqual(submit.frame.maxY, keyboard.frame.minY)
+        XCTAssertFalse(app.textFields["signin.otpField"].exists)
+        XCTAssertFalse(app.alerts.firstMatch.exists)
+        attachScreenshot(named: "signin_keyboard")
+    }
+
+    @MainActor
+    func testSignInSheetInDarkModeKeepsTheProviderActionsLegible() throws {
+        try checkSignInActions(dark: true)
+    }
+
+    @MainActor
+    private func checkSignInActions(dark: Bool) throws {
+        let theme = dark ? "dark" : "light"
+        app.launchArguments = ["--acceptance-screen", "account", "-readerpod.appearance.appTheme", theme]
+        app.launch()
+        let signIn = app.buttons["Sign In"].firstMatch
+        XCTAssertTrue(signIn.waitForExistence(timeout: 6))
+        signIn.tap()
+        let submit = app.buttons["signin.emailSubmit"]
+        XCTAssertTrue(submit.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        attachScreenshot(named: "signin_\(theme)")
+        for (id, title) in [
+            ("signin.apple", "Continue with Apple"),
+            ("signin.google", "Continue with Google"),
+            ("signin.emailSubmit", "Continue with Email")
+        ] {
+            let button = app.buttons[id]
+            let text = button.staticTexts[title].firstMatch
+            XCTAssertTrue(button.isHittable, id)
+            XCTAssertGreaterThanOrEqual(button.frame.height, 44, id)
+            XCTAssertTrue(app.frame.contains(button.frame), id)
+            XCTAssertTrue(text.exists, title)
+            XCTAssertTrue(button.frame.contains(text.frame), title)
+            XCTAssertGreaterThan(text.frame.width, 0, title)
+            // Sign in with Apple uses the inverse ink/fill polarity of the other actions.
+            let lightInk = id == "signin.apple" ? !dark : dark
+            let ratio = try labelContrast(XCTUnwrap(text.screenshot().image.cgImage), lightInk: lightInk)
+            XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(id) in \(theme) mode")
+        }
+        try app.performAccessibilityAudit(for: .trait)
+    }
+
+    // Measure the rendered label alone so the icon, capsule border and system sheet chrome
+    // cannot supply contrast. Linear gray encodes luminance; the median is the flat fill.
+    @MainActor
+    private func labelContrast(_ image: CGImage, lightInk: Bool) throws -> Double {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.linearGray))
+        var samples = [UInt8](repeating: 0, count: image.width * image.height)
+        try samples.withUnsafeMutableBytes { buffer in
+            let context = try XCTUnwrap(CGContext(
+                data: buffer.baseAddress, width: image.width, height: image.height, bitsPerComponent: 8,
+                bytesPerRow: image.width, space: space, bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        }
+        samples.sort()
+        // Require solid glyph strokes over at least 5% of this text crop, not a lone pixel.
+        let fill = Double(samples[samples.count / 2]) / 255
+        let ink = Double(samples[samples.count * (lightInk ? 95 : 5) / 100]) / 255
+        return lightInk ? (ink + 0.05) / (fill + 0.05) : (fill + 0.05) / (ink + 0.05)
+    }
+
+    @MainActor
+    func testEmptyQueueLinkActionInLightMode() throws {
+        try checkEmptyAction(inDiscover: false, dark: false)
+    }
+
+    @MainActor
+    func testEmptyQueueLinkActionInDarkMode() throws {
+        try checkEmptyAction(inDiscover: false, dark: true)
+    }
+
+    @MainActor
+    func testDiscoverRetryActionInLightMode() throws {
+        try checkEmptyAction(inDiscover: true, dark: false)
+    }
+
+    @MainActor
+    func testDiscoverRetryActionInDarkMode() throws {
+        try checkEmptyAction(inDiscover: true, dark: true)
+    }
+
+    @MainActor
+    private func checkEmptyAction(inDiscover: Bool, dark: Bool) throws {
+        let theme = dark ? "dark" : "light"
+        let screen = inDiscover ? "discover" : "queue_share_setup"
+        app.launchArguments = ["--acceptance-screen", screen, "-readerpod.appearance.appTheme", theme]
+        if inDiscover {
+            app.launchEnvironment["READERPOD_UI_DISCOVER_FEED"] = "{" // Isolated, malformed response.
+        } else {
+            app.launchArguments.append("--empty-queue")
+        }
+        app.launch()
+        let title = inDiscover ? "Try Again" : "Enter or paste a link"
+        let button = app.buttons[inDiscover ? "discover.error.tryAgain" : title].firstMatch
+        XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 8))
+        XCTAssertEqual(button.label, title)
+        XCTAssertTrue(button.isEnabled)
+        XCTAssertTrue(app.frame.contains(button.frame))
+        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        attachScreenshot(named: "\(screen)_action_\(theme)")
+        // Exclude the rounded ends and the surrounding page, especially on a white-on-white regression.
+        let image = try XCTUnwrap(button.screenshot().image.cgImage)
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let interior = bounds.insetBy(dx: bounds.width * 0.2, dy: bounds.height * 0.25)
+        let label = try XCTUnwrap(image.cropping(to: interior))
+        XCTAssertGreaterThanOrEqual(try labelContrast(label, lightInk: !dark), 4.5, "\(title) in \(theme) mode")
+        try app.performAccessibilityAudit(for: .trait)
+        button.tap()
+        if inDiscover {
+            XCTAssertTrue(button.wait(for: \.isHittable, toEqual: true, timeout: 5))
+            XCTAssertFalse(app.buttons["discover.error.signIn"].exists)
+        } else {
+            XCTAssertTrue(app.textFields["queue.saveLink.url"].wait(for: \.isHittable, toEqual: true, timeout: 5))
+        }
+    }
+
+    @MainActor
+    func testShareInstructionsAndActionsFitAtDefaultSize() throws {
+        try checkShareInstructions(category: "UICTContentSizeCategoryL")
+    }
+
+    @MainActor
+    func testShareInstructionsAndActionsFitAtAccessibilitySize() throws {
+        try checkShareInstructions(category: "UICTContentSizeCategoryAccessibilityXL")
+    }
+
+    @MainActor
+    private func checkShareInstructions(category: String) throws {
+        app.launchArguments = ["--acceptance-screen", "onboarding_share", "-UIPreferredContentSizeCategoryName", category]
+        app.launch()
+        let title = app.staticTexts["onboarding.share.title"]
+        XCTAssertTrue(title.waitForExistence(timeout: 6))
+        let guide = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@", "Share Sheet", "articles")
+        ).firstMatch
+        XCTAssertTrue(guide.exists)
+        let share = app.buttons["onboarding.share.openMenu"]
+        let skip = app.buttons["onboarding.share.notNow"]
+        XCTAssertTrue(share.isHittable)
+        XCTAssertEqual(share.label, "Open Share Sheet")
+        XCTAssertTrue(skip.isHittable)
+        XCTAssertEqual(skip.label, "Not Now")
+        XCTAssertLessThanOrEqual(share.frame.maxY, skip.frame.minY)
+        XCTAssertGreaterThanOrEqual(skip.frame.height, 44)
+        try app.performAccessibilityAudit(for: .textClipped)
+        attachScreenshot(named: "onboarding_share_\(category)")
+        skip.tap()
+        XCTAssertTrue(app.staticTexts["onboarding.notifications.title"].waitForExistence(timeout: 5))
+        XCTAssertFalse(share.exists)
     }
 
     /// Guard 1: Queue title must never truncate to `Q...` and bottom `Unread | Read` pill must remain visible above Tab Bar.
@@ -370,5 +564,21 @@ extension XCUIApplication {
             file: file, line: line
         )
         try performAccessibilityAudit(for: .sufficientElementDescription)
+    }
+}
+
+extension XCTestCase {
+    @MainActor
+    func attachScreenshot(named name: String) {
+        let screenshot = XCUIScreen.main.screenshot()
+        XCTAssertGreaterThan(
+            screenshot.pngRepresentation.count,
+            12_000,
+            "Screenshot '\(name)' appears blank or corrupted (< 12 KB PNG)."
+        )
+        let attachment = XCTAttachment(screenshot: screenshot)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 }

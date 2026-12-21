@@ -176,6 +176,16 @@ final class ReaderPodAuthorIdentityAndIAUITests: XCTestCase {
         XCTAssertTrue(authorHeading.waitForExistence(timeout: 6), "Tapping a writer card must show the author profile heading")
         XCTAssertEqual(authorHeading.label, FeedDirectoryTestHTTPStub.sampleWriterName, "The selected card must open the canonical writer")
 
+        let subtitle = app.staticTexts["author.header.subtitle"].firstMatch
+        XCTAssertTrue(subtitle.wait(for: \.label, toEqual: "Published on ada.example.org", timeout: 6))
+        try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
+
+        app.navigationBars.buttons.firstMatch.tap()
+        let grace = app.buttons["addSources.writerCard.22222222-3333-5444-8555-666666666666"].firstMatch
+        XCTAssertTrue(grace.wait(for: \.isHittable, toEqual: true, timeout: 6))
+        grace.tap()
+        XCTAssertTrue(authorHeading.wait(for: \.label, toEqual: "Grace Example", timeout: 6))
+        XCTAssertTrue(subtitle.wait(for: \.label, toEqual: "Published on grace.example.org", timeout: 6))
         try app.performAccessibilityAudit(for: Self.deterministicAuditTypes)
     }
 

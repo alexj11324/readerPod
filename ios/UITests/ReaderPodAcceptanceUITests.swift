@@ -73,17 +73,31 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(submit.isEnabled)
         field.tap()
         field.typeText("https://")
+        XCTAssertTrue(submit.isEnabled)
         submit.tap()
         XCTAssertTrue(app.staticTexts["queue.saveLink.error"].waitForExistence(timeout: 4))
         XCTAssertEqual(field.value as? String, "https://")
 
+        for (suffix, edited) in [("example", "https://example"), (".", "https://example.")] {
+            field.tap()
+            field.typeText(suffix)
+            XCTAssertTrue(submit.isEnabled)
+            XCTAssertFalse(app.staticTexts["queue.saveLink.error"].exists)
+            submit.tap()
+            XCTAssertTrue(app.staticTexts["queue.saveLink.error"].waitForExistence(timeout: 4))
+            XCTAssertEqual(field.value as? String, edited)
+            XCTAssertTrue(field.isHittable)
+        }
         field.tap()
-        field.typeText("example.org/readerpod-save")
+        field.typeText("org/readerpod-save")
         XCTAssertFalse(app.staticTexts["queue.saveLink.error"].exists)
+        XCTAssertEqual(field.value as? String, "https://example.org/readerpod-save")
+        XCTAssertTrue(submit.isEnabled)
         snap("05_candidate_entry_typed")
         submit.tap()
         XCTAssertEqual(waitForElementToDisappear(field), .completed)
         XCTAssertTrue(app.descendants(matching: .any)["queue.article.row"].firstMatch.waitForExistence(timeout: 6))
+        try app.performAccessibilityAudit(for: .trait)
     }
 
     // MARK: - Page 2: Queue -> Import a Library
@@ -334,15 +348,15 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         snap("p05_search_results")
 
         field.typeText("9")
-        XCTAssertEqual(field.value as? String, "Why Books9")
         let empty = app.staticTexts["No Results"].firstMatch
         XCTAssertTrue(empty.waitForExistence(timeout: 6), "Nothing in the fixture matches the extra digit")
         XCTAssertEqual(waitForElementToDisappear(match), .completed)
+        XCTAssertEqual(field.value as? String, "Why Books9")
 
         field.typeText(XCUIKeyboardKey.delete.rawValue)
-        XCTAssertEqual(field.value as? String, "Why Books")
         XCTAssertTrue(match.waitForExistence(timeout: 6), "Correcting the query should restore the article")
         XCTAssertEqual(waitForElementToDisappear(empty), .completed)
+        XCTAssertEqual(field.value as? String, "Why Books")
         match.tap()
         XCTAssertTrue(app.buttons["More reading options"].waitForExistence(timeout: 6), "The result should open the reader")
     }
@@ -417,6 +431,22 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
     // MARK: - Page 7: Profile -> Settings -> Dynamic StoreKit Paywall
 
     @MainActor
+    private func checkSignedOutRedemption() throws {
+        let redeem = app.buttons["paywall_redeem_code_button"]
+        XCTAssertTrue(redeem.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        redeem.tap()
+        let alert = app.alerts["Sign In Required"]
+        XCTAssertTrue(alert.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.staticTexts["Sign in to your ReaderPod account before redeeming an offer code."].exists)
+        XCTAssertTrue(alert.frame.contains(CGPoint(x: app.frame.midX, y: app.frame.midY)))
+        snap("paywall_signed_out_redemption")
+        try app.performAccessibilityAudit(for: .textClipped)
+        alert.buttons["OK"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
+        XCTAssertEqual(redeem.label, "Redeem Code")
+    }
+
+    @MainActor
     func testPage07_Profile_And_DynamicPaywall() throws {
         app.launchArguments = ["--acceptance-screen", "profile"]
         app.launch()
@@ -437,6 +467,19 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
 
         XCTAssertFalse(app.staticTexts["$7.49"].exists, "Hardcoded $7.49 must NEVER appear")
         XCTAssertFalse(app.staticTexts["$89.98 billed annually"].exists, "Hardcoded $89.98 must NEVER appear")
+        for tier in ["Plus", "Pro"] {
+            let choice = app.buttons["paywall_tier_\(tier.lowercased())"]
+            XCTAssertTrue(choice.isHittable)
+            choice.tap()
+            XCTAssertTrue(choice.wait(for: \.isSelected, toEqual: true, timeout: 4))
+            XCTAssertTrue(app.staticTexts["Unlock ReaderPod \(tier)"].exists)
+            XCTAssertTrue(restorePurchases.isHittable)
+            XCTAssertTrue(app.staticTexts["paywall.renewal_disclosure"].isHittable)
+            let vendors = NSPredicate(format: "label MATCHES[c] %@", ".*(Fish Audio|MiMo|OpenAI|Gemini|RevenueCat).*")
+            XCTAssertFalse(app.staticTexts.matching(vendors).firstMatch.exists)
+        }
+        try checkSignedOutRedemption()
+        XCTAssertTrue(app.buttons["paywall_redeem_code_button"].isHittable)
 
         let closeButton = app.buttons["paywall.close_button"].firstMatch
         XCTAssertTrue(closeButton.waitForExistence(timeout: 4), "Paywall close button must exist")
@@ -453,7 +496,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         let stub = try FeedDirectoryTestHTTPStub()
         defer { stub.stop() }
         stub.configure(app: app)
-        app.launchArguments = ["--acceptance-screen", "add_sources"]
+        app.launchArguments = ["--acceptance-screen", "add_sources", "-readerpod.feeds.discoveryShowAllLanguages.v1", "YES"]
         app.launch()
 
         let languageButton = app.buttons["add_sources.language_picker"].firstMatch
@@ -471,6 +514,7 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["Follow by Platform Handle"].exists, "Cluttered platform handle strip must not appear")
         XCTAssertFalse(app.staticTexts["Rank 1"].exists, "Fake rank badges must never appear in Add Sources")
         XCTAssertFalse(app.otherElements["addSources.starterPacks"].exists, "Starter Packs carousel must not appear in Add Sources")
+        app.checkDirectoryRows(stacked: false)
         snap("add_sources_popular")
 
         languageButton.tap()
@@ -572,6 +616,16 @@ final class ReaderPodAcceptanceUITests: XCTestCase {
         XCTAssertGreaterThanOrEqual(restore.frame.height, 44)
         try app.performAccessibilityAudit(for: .textClipped)
         snap("paywall_restore_accessibility")
+        let redeem = app.buttons["paywall_redeem_code_button"]
+        reveal(redeem)
+        try checkSignedOutRedemption()
+        // Returning from the system alert can restore the scroll view to its top.
+        reveal(redeem)
+        XCTAssertTrue(redeem.isHittable)
+        let close = app.buttons["paywall.close_button"]
+        XCTAssertTrue(close.isHittable)
+        close.tap()
+        XCTAssertTrue(disclosure.waitForNonExistence(timeout: 5))
     }
 
 }

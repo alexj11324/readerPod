@@ -219,7 +219,64 @@ final class ReaderPodSnapshotTests: XCTestCase {
         )
     }
 
+    func testPortraitAndPanoramicArtworkFillTheHeroWithoutPaintingIntoItsMargins() throws {
+        let margin: CGFloat = 20
+        for size in [CGSize(width: 180, height: 600), CGSize(width: 900, height: 160)] {
+            let url = try XCTUnwrap(URL(string: "https://cdn.readerpod.test/hero-\(Int(size.width)).png"))
+            RemoteImageCache.shared.seedMemoryCache(makeDeterministicHeroImage(size: size), for: url)
+            for trait in multiTraitMatrix {
+                let banner = ArticleHeroBannerView(url: url, caption: nil, theme: trait.readerTheme, horizontalPadding: margin)
+                    .padding(margin)
+                    .background(Color.black)
+                    .frame(width: trait.size.width)
+                    .environment(\.colorScheme, trait.colorScheme)
+                    .environment(\.dynamicTypeSize, trait.dynamicTypeSize)
+                    .environment(\.horizontalSizeClass, trait.horizontalSizeClass)
+                let renderer = ImageRenderer(content: banner)
+                renderer.scale = snapshotScale
+                let pixels = try XCTUnwrap(renderer.cgImage)
+                let bytes = try rgbaBytes(for: pixels)
+                let middleX = pixels.width / 2
+                let middleY = pixels.height / 2
+                let inset = Int(margin * snapshotScale)
+                let context = "\(size) at \(trait.suffix)"
+                let attachment = XCTAttachment(image: UIImage(cgImage: pixels))
+                attachment.name = "hero_\(Int(size.width))_\(trait.suffix)"
+                attachment.lifetime = .keepAlways
+                add(attachment)
+                guard min(middleX, middleY) > inset * 2 else {
+                    return XCTFail("Hero collapsed at \(context)")
+                }
+                // Probe both axes away from rounded corners. The synthetic photograph has no black pixels.
+                for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let edge = dx == 0 ? middleY : middleX
+                    for distance in [inset / 2, inset + inset / 2] {
+                        let x = middleX + dx * (edge - distance)
+                        let y = middleY + dy * (edge - distance)
+                        let offset = (y * pixels.width + x) * 4
+                        let rgb = bytes[offset..<(offset + 3)]
+                        XCTAssertEqual(rgb.contains { $0 > 5 }, distance > inset, "\(context), pixel \(x),\(y)")
+                    }
+                }
+            }
+        }
+    }
+
     // MARK: - 4. FolioMarkdownNormalizer + MarkdownUI CJK Bold
+
+    func testFolioPreservesLiteralLocatorExamplesBesideChineseEmphasis() throws {
+        // ADR-0107 moves marker validation upstream. Quoted documentation must survive client rendering.
+        for token in ["blk_v1_00025_b494f877", "seg_v1_00002_abcd1234", "BLK_V2_43"] {
+            for literal in [token, "(\(token))", "\u{60}\(token)\u{60}"] {
+                let markdown = "示例 **「标识符」** \(literal) 仅用于文档。"
+                let normalized = FolioMarkdownNormalizer.normalizeCJKMarkdownEmphasis(markdown)
+                let rendered = try AttributedString(markdown: normalized)
+                let text = String(rendered.characters).replacingOccurrences(of: "\u{200B}", with: "")
+                let example = literal.replacingOccurrences(of: "\u{60}", with: "")
+                XCTAssertEqual(text, "示例 「标识符」 \(example) 仅用于文档。")
+            }
+        }
+    }
 
     func testFolioMarkdownNormalizerCJKBoldSnapshot() throws {
         let raw = "让**“Roof Koreans”**成为洛杉矶历史记忆中的关键符号，同时**「城堡法」**也引发讨论。"
@@ -1772,6 +1829,33 @@ extension ReaderPodSnapshotTests {
             let expected = ids.filter { $0 != ids[start] } + [ids[start]]
             XCTAssertTrue(UserDefaults.standard.bool(forKey: key))
             XCTAssertEqual(store.items.sorted { $0.queueOrder < $1.queueOrder }.map(\.id), expected)
+        }
+    }
+
+    func testPaywallHandoffPreservesTheExactAppleNewsLinkAndSeparatePublisher() {
+        let publisher = "https://history.example/article?id=7"
+        let webOnly = [publisher, "https://notapple.news/story", "https://apple.news.example/story"]
+        for wrapper in ["apple.news", "WWW.APPLE.NEWS", "edition.apple.news"] {
+            let story = "https://\(wrapper)/A_Story-7?edition=2#section"
+            let alternate = "https://apple.news/B_other"
+            var item = historyItem(1)
+            item.accessState = .paywallPreview
+            item.originalURL = story
+            item.sourceDomain = wrapper
+            item.canonicalURL = publisher
+            XCTAssertEqual(item.appleNewsURL?.absoluteString, story)
+            XCTAssertEqual(item.effectivePublisherDomain, "history.example")
+            item.canonicalURL = alternate
+            XCTAssertEqual(item.appleNewsURL?.absoluteString, story, "Keep the link that was actually shared")
+            for original in webOnly + [""] {
+                item.originalURL = original.isEmpty ? nil : original
+                item.canonicalURL = story
+                XCTAssertEqual(item.appleNewsURL?.absoluteString, story)
+                for canonical in webOnly {
+                    item.canonicalURL = canonical
+                    XCTAssertNil(item.appleNewsURL, "A wrapper hint alone cannot supply an Apple News destination")
+                }
+            }
         }
     }
 
