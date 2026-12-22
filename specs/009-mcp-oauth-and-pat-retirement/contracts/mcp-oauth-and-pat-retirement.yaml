@@ -138,6 +138,8 @@ paths:
           description: Session acknowledged closed
         "401":
           $ref: "#/components/responses/McpOAuthUnauthorized"
+        "503":
+          description: Existing-owner admission authority unavailable
 
   /v1/integrations/tokens:
     get:

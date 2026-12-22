@@ -40,7 +40,7 @@ Read-only verification of Clerk Production instance `ins_3NUJH1sR5gQUqisOOfy2ndu
 
 ### In Scope
 - Cloudflare Edge Worker (`infra/workers/index.ts`, `infra/workers/mcp-server.ts`, `infra/workers/integrations.ts`, `infra/workers/folio-memory.ts`, `infra/workers/product-access.ts`, `infra/workers/legal-pages.ts`, new `infra/workers/mcp-oauth.ts`).
-- Django Backend (`backend/apps/accounts/auth.py` and tests).
+- Django Backend (`backend/apps/accounts/auth.py`, `backend/apps/sync/api.py`, and tests).
 - iOS / iPadOS App & Core Package (`ios/Apps/ReaderPodApp/Features/Profile/`, `ios/Apps/ReaderPodApp/Services/`, `ios/Apps/ReaderPodApp/ReaderPodApp.swift`, `ios/Packages/ReaderPodCore/`, `ios/project.yml`, `Localizable.xcstrings`, tests).
 - Contracts & Governance (`specs/009-mcp-oauth-and-pat-retirement/contracts/`, `scripts/contract-check.sh`, `docs/testing/historical-properties.md`).
 
@@ -68,7 +68,7 @@ Read-only verification of Clerk Production instance `ins_3NUJH1sR5gQUqisOOfy2ndu
 - **FR-004 (Django PAT Defense-in-Depth & Internal Bridge Scoping)**:
   - In `backend/apps/accounts/auth.py`, `ClerkBearerAuth` MUST explicitly reject (`return None` → `401`) any request whose `Authorization` header carries a retired static token prefix (`rp_live_*` or `rp_pat_*`), even if `X-Worker-Secret` and `X-ReaderPod-Api-User-Id` are also supplied.
   - Retain `_verified_worker_subject` strictly as an **internal Edge-to-Django Container bridge** for verified JWT/service contexts (Discover reading events, Discover catalog sync, RevenueCat membership projection, Folio Memory backend fetches, and Edge-verified OAuth 2.1 MCP tool subrequests). External client-supplied `X-Worker-Secret` and `X-ReaderPod-Api-User-Id` headers MUST continue to be stripped by `buildContainerForwardRequest` and rejected by `ClerkEnrollmentIdentityAuth` (`/v1/users/session/initialize`) and service-only endpoints (`_verify_email_worker_auth`, Discover operating policy/catalog).
-  - Never allow `X-ReaderPod-Api-User-Id` to trigger `POST /v1/sync/account/erasure-requests` (which requires a direct Clerk session token) or `POST /v1/users/session/initialize`.
+  - Update `POST /v1/sync/account/erasure-requests` (`backend/apps/sync/api.py:481-483`) from `ExistingClerkBearerAuth()` to a direct-Clerk-session-only auth class (`DirectClerkSessionBearerAuth`, rejecting `X-Worker-Secret` and `X-ReaderPod-Api-User-Id` even for an active existing owner) so neither `/v1/sync/account/erasure-requests` nor `/v1/users/session/initialize` ever accepts bridged worker headers or non-session tokens.
 - **FR-005 (Historical R2 Token Store Retirement)**: Code MUST perform zero reads and zero writes to `integrations/tokens/*` and `integrations/token-index/*`. After production deployment of the code retirement, a separate operator-approved maintenance action (Change ID gated) will purge legacy objects under those two R2 prefixes.
 
 ### B. OAuth 2.1–Only MCP Server (`https://getreaderpod.app/v1/mcp`)
@@ -107,7 +107,7 @@ Read-only verification of Clerk Production instance `ins_3NUJH1sR5gQUqisOOfy2ndu
 - **FR-009 (Existing-Owner Admission & Audience Isolation)**:
   - After JWT verification on `/v1/mcp`, Edge MUST verify existing active owner status against private Django `GET /v1/internal/accounts/product-session` using `X-Worker-Secret` + `X-ReaderPod-Api-User-Id: <verified_oauth_sub>` (NOT forwarding the OAuth `Authorization` header).
   - Unprovisioned subjects or accounts under `ErasureRequest` hold MUST receive `401 Unauthorized` (with RFC 9728 `WWW-Authenticate`); MCP MUST NEVER auto-provision a `UserProfile`. If Django admission is unreachable, fail closed with `503 Service Unavailable`.
-  - **Audience Isolation on Non-MCP Routes**: Ordinary `/v1/*` product routes MUST reject any JWT whose `aud` is scoped exclusively to the MCP resource URI (`https://getreaderpod.app/v1/mcp`) with `401 Unauthorized`, preventing MCP OAuth tokens from calling non-MCP product APIs (account deletion, onboarding, billing, Gmail, Readwise, etc.).
+  - **Audience Isolation on Non-MCP Routes (Fail-Closed by Default)**: `verifyClerkJWT` MUST reject any JWT whose `aud` is scoped exclusively to the canonical MCP resource URI (`https://getreaderpod.app/v1/mcp`) **by default** unless `requiredAudience` is explicitly requested (only on `/v1/mcp`). This automatically fails closed (`401 Unauthorized`) across every Edge auth call site — `verifyOptionalEdgeAuth`, `initializeNativeProductAccount` (`/v1/users/session/initialize`), `handleForwardingInbox` (`/v1/integrations/forwarding/inbox` and `/v1/extended/newsletters/inbox`), `handleFolioMemoryRoute` (`/v1/folio/memory*`), and `resolveDiscoverSignalUserId` (Discover reading events) — preventing MCP OAuth tokens from calling any non-MCP product API.
 - **FR-010 (Full Preservation of All 7 MCP Tools & 3 MCP Resources)**:
   - Under verified OAuth 2.1 authentication, all 7 existing tools MUST work cleanly and strictly scoped to the verified `sub`:
     1. `search_library`

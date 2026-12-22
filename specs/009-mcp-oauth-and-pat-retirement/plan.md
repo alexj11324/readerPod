@@ -65,9 +65,9 @@ Retired Surfaces (Fail-Closed, Zero R2 Token Lookups):
      - Enforces mandatory `env.CLERK_ISSUER` match (fails closed if unset), exact `aud` match against `resolveCanonicalMcpResourceUrl(env)` (string or string-array `aud`), `exp`, `nbf`, and `validateFolioMemoryUserId(sub)`.
 
 2. **`infra/workers/integrations.ts`**:
-   - Extend `verifyClerkJWT(token, env, options?)` to parse and return `aud?: string | string[]` and support:
-     - `requiredAudience?: string`: require `aud` to match `requiredAudience` (used by `/v1/mcp`).
-     - `rejectExclusiveAudience?: string`: reject tokens whose `aud` is exclusively `rejectExclusiveAudience` (used by non-MCP `/v1/*` routes for audience isolation).
+   - Extend `verifyClerkJWT(token, env, options?)` to parse and return `aud?: string | string[]` and enforce **fail-closed default MCP-audience isolation**:
+     - `requiredAudience?: string`: when explicitly passed (only by `/v1/mcp` via `verifyMcpOAuthJwt`), require `aud` (string or array) to match `requiredAudience`.
+     - **Default when `requiredAudience` is omitted**: automatically reject any JWT whose `aud` is exclusively the canonical MCP resource URI (`resolveCanonicalMcpResourceUrl(env)`, i.e. `https://getreaderpod.app/v1/mcp`, returning `{ ok: false, reason: "mcp_audience_not_allowed" }`). This single-source-of-truth default guarantees all non-MCP Edge call sites fail closed automatically — including `verifyOptionalEdgeAuth` (`infra/workers/index.ts:697`) and all 4 direct call sites: `initializeNativeProductAccount` (`index.ts:509`), `handleForwardingInbox` (`integrations.ts:1550`), `handleFolioMemoryRoute` (`folio-memory.ts:988`), and `resolveDiscoverSignalUserId` (`index.ts:845`).
      - `requireConfiguredIssuer?: boolean`: fail closed if `env.CLERK_ISSUER` is unset (used by `/v1/mcp`).
    - Delete all PAT primitives & storage code: `StoredApiTokenRecord`, `PublicApiToken`, `StoredTokenIndexEntry`, `PersonalApiTokenVerificationResult`, `AuthenticatedTokenOwnerResult`, `TOKEN_INDEX_R2_PREFIX`, `isPersonalApiTokenValue`, `extractPersonalApiToken`, `verifyPersonalApiToken`, `resolveAuthenticatedTokenOwner`, `readUserTokens`, `writeUserTokens`, `handleListApiTokens`, `handleCreateApiToken`, `handleRevokeApiToken`, `MAX_ACTIVE_TOKENS_PER_USER`, `ACTIVE_TOKEN_SCOPES`, `MAX_REVOKED_HISTORY_PER_USER`.
    - Add `retiredApiTokensResponse(status: 404 | 410)` returning `{"ok": false, "code": "API_TOKENS_RETIRED", "error_code": "API_TOKENS_RETIRED", "message": "Personal API tokens have been retired. Connect AI agents via OAuth 2.1 at /v1/mcp."}` with `Cache-Control: private, no-store`, `Vary: Authorization`.
@@ -81,15 +81,17 @@ Retired Surfaces (Fail-Closed, Zero R2 Token Lookups):
 4. **`infra/workers/index.ts`**:
    - Before `isBackendReservedPath` / `/v1/` routing, match `/.well-known/oauth-protected-resource` and `/.well-known/oauth-protected-resource/v1/mcp` and delegate to `handleOAuthProtectedResourceMetadata(request, env)`.
    - Delete top-level `extractPersonalApiToken` / `verifyPersonalApiToken` pre-check (lines 5612-5630) and all `verifiedApiUserId` PAT wiring across `verifyOptionalEdgeAuth`, `resolveDiscoverSignalUserId`, `activeExportDirectory`, `handleLibraryImportWithEdgeSSOT`, `handleLibraryItemReextract`, `handleFolioMemoryRoute`, and `/v1/discover/related`.
-   - In `verifyOptionalEdgeAuth`: pass `{ rejectExclusiveAudience: resolveCanonicalMcpResourceUrl(env) }` to `verifyClerkJWT` so MCP OAuth tokens cannot authenticate non-MCP `/v1/*` routes, and reject any non-JWT token (including `rp_live_*` and `rp_pat_*`) with `401`.
+   - In `verifyOptionalEdgeAuth`: rely on `verifyClerkJWT`'s default fail-closed MCP-audience rejection (so MCP OAuth tokens cannot authenticate non-MCP `/v1/*` routes across both `verifyOptionalEdgeAuth` and the 4 direct `verifyClerkJWT` call sites), and reject any non-JWT token (including `rp_live_*` and `rp_pat_*`) with `401`.
    - **Dedicated `/v1/mcp` route branch (before generic `isSignedProductRoute` gate)**:
      1. Rate-limit via `checkEdgeRateLimit(request, env, "mcp")`.
      2. Authenticate via `verifyMcpOAuthJwt` (returns `401` + RFC 9728 `WWW-Authenticate` on missing/invalid/expired/wrong-aud/PAT token).
      3. Verify existing active owner via `checkExistingProductOwner(request, env, oauthUserId)` with `X-Worker-Secret` + `X-ReaderPod-Api-User-Id: oauthUserId` (and **without** forwarding the OAuth `Authorization` header); on `"denied"` return `401` + RFC 9728 `WWW-Authenticate`, on `"unavailable"` return `503`.
      4. Construct internal `fetchBackend` and `importUrl` callbacks that forward `X-Worker-Secret` + `X-ReaderPod-Api-User-Id: oauthUserId` and strip inbound `Authorization` so Django sees only the verified internal Worker identity.
      5. Invoke `handleMcpRequest(request, env, { authenticatedUserId: oauthUserId, fetchBackend, importUrl })`.
-   - Retire `GET /v1/library` (lines 5711-5749): authenticated callers receive `410 Gone` (`code: "CLI_API_RETIRED"`, `Cache-Control: private, no-store`); unauthenticated callers already receive `401` from `isSignedProductRoute`.
-   - Add `/v1/integrations/tokens` (`GET` → `404`, `POST` → `410`) and `/v1/integrations/tokens/*` (`DELETE` → `410`) to the static retirement paths so authenticated callers receive deterministic retirement responses with zero Django or R2 side effects (while unauthenticated callers receive `401`).
+   - Add `GET /v1/library` (normalized `endpointPath === "/v1/library"`), `/v1/integrations/tokens` (`GET` → `404`, `POST` → `410`), and `/v1/integrations/tokens/*` (`DELETE` → `410`) to `isStaticRetirement` (`infra/workers/index.ts:5663`) so `isSignedProductRoute` still rejects unauthenticated callers with `401` while authenticated callers bypass `checkExistingProductOwner` and receive deterministic static retirement responses with **zero Django Container calls** and **zero R2 I/O**:
+     - Authenticated `GET /v1/library` → `410 Gone` (`code: "CLI_API_RETIRED"`, `Cache-Control: private, no-store`).
+     - Authenticated `GET /v1/integrations/tokens` → `404 Not Found` (`code: "API_TOKENS_RETIRED"`, `Cache-Control: private, no-store`).
+     - Authenticated `POST /v1/integrations/tokens` & `DELETE /v1/integrations/tokens/:id` → `410 Gone` (`code: "API_TOKENS_RETIRED"`, `Cache-Control: private, no-store`).
 
 5. **`infra/workers/mcp-server.ts` & `infra/workers/folio-memory.ts`**:
    - Remove all `personal_api_token`, `isPersonalApiTokenValue`, `verifyPersonalApiToken`, and `tokenScopes` / `hasScope` code paths.
@@ -104,11 +106,14 @@ Retired Surfaces (Fail-Closed, Zero R2 Token Lookups):
 - **`backend/apps/accounts/auth.py`**:
   - Add an explicit fail-closed guard in `ClerkBearerAuth.__call__` and `authenticate`: if the inbound `Authorization` header carries `Bearer rp_live_*` or `Bearer rp_pat_*` (case-insensitive), immediately return `None` (`401`), even when `X-Worker-Secret` + `X-ReaderPod-Api-User-Id` are present.
   - Keep `_verified_worker_subject` strictly for internal Edge-to-Django Container calls (`X-Worker-Secret` + `X-ReaderPod-Api-User-Id`) used by Discover reading events, Discover catalog sync, RevenueCat membership projection, Folio Memory backend fetches, and Edge-verified OAuth 2.1 MCP tool subrequests. Update docstrings/comments to make clear PATs are retired.
-  - Confirm `ClerkEnrollmentIdentityAuth` (`/v1/users/session/initialize`) and `POST /v1/sync/account/erasure-requests` never accept `X-ReaderPod-Api-User-Id` or non-session tokens.
-- **`backend/apps/accounts/tests/test_api_token_auth.py`**:
-  - Replace/rename PAT forwarding assertions to assert:
+  - Add `DirectClerkSessionBearerAuth(HttpBearer)` in `backend/apps/accounts/auth.py` that explicitly rejects any request carrying `X-Worker-Secret` or `X-ReaderPod-Api-User-Id` (even for an active existing owner), verifies a direct interactive Clerk session JWT via `_clerk_identity(token, enrollment=True)`, and resolves `active_product_profile(identity[0])`.
+- **`backend/apps/sync/api.py`**:
+  - Update `POST /v1/sync/account/erasure-requests` (`backend/apps/sync/api.py:481-483`) from `auth=ExistingClerkBearerAuth()` to `auth=DirectClerkSessionBearerAuth()` so account erasure requires a direct Clerk session JWT and rejects `X-Worker-Secret` / `X-ReaderPod-Api-User-Id` even for an active existing owner (matching `ClerkEnrollmentIdentityAuth` on `/v1/users/session/initialize`).
+- **`backend/apps/accounts/tests/test_api_token_auth.py` & `backend/apps/sync/tests/test_sync_and_portability.py`**:
+  - Replace/rename PAT forwarding assertions in `test_api_token_auth.py` to assert:
     1. `rp_live_*` and `rp_pat_*` are ALWAYS rejected (`401`) even with valid `X-Worker-Secret` + `X-ReaderPod-Api-User-Id`.
     2. Internal Edge-verified subject forwarding (`X-Worker-Secret` + `X-ReaderPod-Api-User-Id`, without PAT `Authorization`) still authenticates existing active owners and fails closed for unprovisioned/held owners and bad/missing secrets.
+  - Add an explicit active-owner regression test in `backend/apps/sync/tests/test_sync_and_portability.py` proving `POST /v1/sync/account/erasure-requests` rejects `X-Worker-Secret` + `X-ReaderPod-Api-User-Id` with `401` even when the target `UserProfile` exists and is active.
 
 ### 2.3 iOS / iPadOS App & `ReaderPodCore` (`ios/`)
 - **`ios/Packages/ReaderPodCore/Sources/ReaderPodCore/FolioMemoryModels.swift`**:
