@@ -4,10 +4,13 @@ import json
 import os
 import re
 import secrets
+import threading
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from itertools import batched
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -15,10 +18,12 @@ from xml.sax.saxutils import escape as xml_escape
 
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Max
+from django.db.models import Max, Q
+from django.db.models.functions import Lower
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
+from apps.extraction.markdown_content import CONTENT_FORMAT_MARKDOWN_V1
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
 from apps.library.import_processing import delete_library_item_records
@@ -31,6 +36,7 @@ from apps.library.storage import (
     assert_can_read_article,
     content_store,
     effective_article_metadata,
+    is_failed_fetch,
 )
 from apps.sync.models import (
     EntitlementEvent,
@@ -76,6 +82,9 @@ class ExportArchiveStore:
 
     def __init__(self) -> None:
         self._memory: dict[str, bytes] = {}
+        self._client_lock = threading.Lock()
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[str, str, str] | None = None
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -85,15 +94,33 @@ class ExportArchiveStore:
         )
 
     def _client(self) -> Any:
-        import boto3
-
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
-            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
-            region_name="auto",
+        key = (
+            str(settings.CLOUDFLARE_R2_ENDPOINT or ""),
+            str(settings.CLOUDFLARE_R2_ACCESS_KEY_ID or ""),
+            str(settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY or ""),
         )
+        if self._cached_client is not None and self._cached_client_key == key:
+            return self._cached_client
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_client_key == key:
+                return self._cached_client
+            import boto3
+            from botocore.config import Config
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=key[0],
+                aws_access_key_id=key[1],
+                aws_secret_access_key=key[2],
+                region_name="auto",
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=60,
+                    max_pool_connections=16,
+                ),
+            )
+            self._cached_client_key = key
+            return self._cached_client
 
     def put_bytes(
         self, key: str, data: bytes, content_type: str = "application/octet-stream"
@@ -135,9 +162,16 @@ class ExportArchiveStore:
             return 0
         if self._r2_enabled():
             client = self._client()
-            for key in keys:
-                client.delete_object(Bucket=settings.CLOUDFLARE_R2_BUCKET, Key=key)
-            return len(keys)
+            deleted = 0
+            for chunk in batched(keys, 1000):
+                response = client.delete_objects(
+                    Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                    Delete={"Objects": [{"Key": key} for key in chunk], "Quiet": True},
+                )
+                if response and response.get("Errors"):
+                    raise RuntimeError("R2 could not delete all export archive objects.")
+                deleted += len(chunk)
+            return deleted
         for key in keys:
             self._memory.pop(key, None)
         return len(keys)
@@ -273,6 +307,107 @@ def compute_min_valid_cursor(user: UserProfile) -> int:
     return int(oldest_expired or 0)
 
 
+@dataclass
+class _PushBatchContext:
+    """Pre-fetched entities and staged writes for a single atomic push_sync_mutations batch."""
+
+    library_items: dict[UUID, LibraryItem] = field(default_factory=dict)
+    highlights: dict[UUID, Highlight] = field(default_factory=dict)
+    notes: dict[UUID, Note] = field(default_factory=dict)
+    listening: dict[UUID, ListeningProgress] = field(default_factory=dict)
+    new_highlights: list[Highlight] = field(default_factory=list)
+    new_highlight_ids: set[UUID] = field(default_factory=set)
+    dirty_highlights: dict[UUID, Highlight] = field(default_factory=dict)
+    new_notes: list[Note] = field(default_factory=list)
+    new_note_ids: set[UUID] = field(default_factory=set)
+    dirty_notes: dict[UUID, Note] = field(default_factory=dict)
+    new_listening: list[ListeningProgress] = field(default_factory=list)
+    new_listening_ids: set[UUID] = field(default_factory=set)
+    dirty_listening: dict[UUID, ListeningProgress] = field(default_factory=dict)
+    dirty_library_items: dict[UUID, tuple[LibraryItem, set[str]]] = field(default_factory=dict)
+
+
+def _try_uuid(raw: Any) -> UUID | None:
+    if isinstance(raw, UUID):
+        return raw
+    if not raw:
+        return None
+    try:
+        return UUID(str(raw))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def _flush_push_batch_entities(ctx: _PushBatchContext) -> None:
+    """Flush staged entity creates/updates in FK-safe order with bulk SQL statements."""
+    if ctx.dirty_library_items:
+        items_to_update: list[LibraryItem] = []
+        update_field_set: set[str] = set()
+        for item, fields in ctx.dirty_library_items.values():
+            items_to_update.append(item)
+            update_field_set.update(fields)
+        if items_to_update and update_field_set:
+            LibraryItem.objects.bulk_update(
+                items_to_update, sorted(update_field_set), batch_size=500
+            )
+        ctx.dirty_library_items.clear()
+
+    if ctx.new_highlights:
+        Highlight.objects.bulk_create(ctx.new_highlights, batch_size=500)
+        ctx.new_highlights.clear()
+        ctx.new_highlight_ids.clear()
+
+    if ctx.dirty_highlights:
+        Highlight.objects.bulk_update(
+            list(ctx.dirty_highlights.values()),
+            ["color", "quoted_text", "start_offset", "end_offset", "deleted_at", "version", "updated_at"],
+            batch_size=500,
+        )
+        ctx.dirty_highlights.clear()
+
+    if ctx.new_notes:
+        Note.objects.bulk_create(ctx.new_notes, batch_size=500)
+        ctx.new_notes.clear()
+        ctx.new_note_ids.clear()
+
+    if ctx.dirty_notes:
+        Note.objects.bulk_update(
+            list(ctx.dirty_notes.values()),
+            [
+                "body",
+                "deleted_at",
+                "locator_id",
+                "has_conflict",
+                "conflict_merged_at",
+                "version",
+                "updated_at",
+            ],
+            batch_size=500,
+        )
+        ctx.dirty_notes.clear()
+
+    if ctx.new_listening:
+        ListeningProgress.objects.bulk_create(ctx.new_listening, batch_size=500)
+        ctx.new_listening.clear()
+        ctx.new_listening_ids.clear()
+
+    if ctx.dirty_listening:
+        ListeningProgress.objects.bulk_update(
+            list(ctx.dirty_listening.values()),
+            [
+                "audio_position_ms",
+                "locator_id",
+                "audio_language",
+                "playback_rate",
+                "is_explicit_seek",
+                "version",
+                "updated_at",
+            ],
+            batch_size=500,
+        )
+        ctx.dirty_listening.clear()
+
+
 def _apply_highlight_mutation(
     *,
     user: UserProfile,
@@ -280,8 +415,14 @@ def _apply_highlight_mutation(
     operation: str,
     base_version: int | None,
     payload: dict[str, Any],
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    existing = Highlight.objects.filter(id=entity_id, user=user).first()
+    existing = (
+        batch_ctx.highlights.get(entity_id)
+        if batch_ctx is not None
+        else Highlight.objects.filter(id=entity_id, user=user).first()
+    )
+    now = timezone.now()
     if operation == SyncChangeLog.Operation.DELETE:
         if existing is None:
             return "rejected", 0, {}, "highlight_not_found"
@@ -289,11 +430,21 @@ def _apply_highlight_mutation(
             # Never discard a newer highlight edit on stale delete.
             existing.deleted_at = None
             existing.version += 1
-            existing.save(update_fields=["deleted_at", "version", "updated_at"])
+            existing.updated_at = now
+            if batch_ctx is not None:
+                if existing.id not in batch_ctx.new_highlight_ids:
+                    batch_ctx.dirty_highlights[existing.id] = existing
+            else:
+                existing.save(update_fields=["deleted_at", "version", "updated_at"])
             return "conflict_merged", existing.version, _serialize_highlight(existing), None
-        existing.deleted_at = timezone.now()
+        existing.deleted_at = now
         existing.version += 1
-        existing.save(update_fields=["deleted_at", "version", "updated_at"])
+        existing.updated_at = now
+        if batch_ctx is not None:
+            if existing.id not in batch_ctx.new_highlight_ids:
+                batch_ctx.dirty_highlights[existing.id] = existing
+        else:
+            existing.save(update_fields=["deleted_at", "version", "updated_at"])
         return "applied", existing.version, _serialize_highlight(existing), None
 
     # Upsert: additive by client UUID; overlapping ranges coexist.
@@ -306,7 +457,12 @@ def _apply_highlight_mutation(
                 existing.color = str(payload["color"])
             existing.deleted_at = None
             existing.version += 1
-            existing.save(update_fields=["color", "deleted_at", "version", "updated_at"])
+            existing.updated_at = now
+            if batch_ctx is not None:
+                if existing.id not in batch_ctx.new_highlight_ids:
+                    batch_ctx.dirty_highlights[existing.id] = existing
+            else:
+                existing.save(update_fields=["color", "deleted_at", "version", "updated_at"])
             status = "conflict_merged"
         else:
             if payload.get("color"):
@@ -321,25 +477,38 @@ def _apply_highlight_mutation(
                     existing.end_offset = end
             existing.deleted_at = None
             existing.version += 1
-            existing.save(
-                update_fields=[
-                    "color",
-                    "quoted_text",
-                    "start_offset",
-                    "end_offset",
-                    "deleted_at",
-                    "version",
-                    "updated_at",
-                ]
-            )
+            existing.updated_at = now
+            if batch_ctx is not None:
+                if existing.id not in batch_ctx.new_highlight_ids:
+                    batch_ctx.dirty_highlights[existing.id] = existing
+            else:
+                existing.save(
+                    update_fields=[
+                        "color",
+                        "quoted_text",
+                        "start_offset",
+                        "end_offset",
+                        "deleted_at",
+                        "version",
+                        "updated_at",
+                    ]
+                )
         return status, existing.version, _serialize_highlight(existing), None
 
     library_item_id = payload.get("library_item_id")
     if not library_item_id:
         return "rejected", 0, {}, "missing_library_item_id"
-    item = LibraryItem.objects.select_related("article").filter(
-        id=library_item_id, user=user
-    ).first()
+    item_uuid = _try_uuid(library_item_id)
+    if item_uuid is None:
+        return "rejected", 0, {}, "library_item_not_found"
+    item = (
+        batch_ctx.library_items.get(item_uuid)
+        if batch_ctx is not None
+        else LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(id=item_uuid, user=user)
+        .first()
+    )
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
@@ -348,18 +517,37 @@ def _apply_highlight_mutation(
     if start_offset < 0 or end_offset <= start_offset:
         return "rejected", 0, {}, "invalid_highlight_offsets"
 
-    highlight = Highlight.objects.create(
-        id=entity_id,
-        user=user,
-        library_item=item,
-        article=item.article,
-        locator_id=str(payload.get("locator_id", "")),
-        start_offset=start_offset,
-        end_offset=end_offset,
-        quoted_text=str(payload.get("quoted_text", "")),
-        color=str(payload.get("color", Highlight.Color.YELLOW)),
-        version=1,
-    )
+    if batch_ctx is not None:
+        highlight = Highlight(
+            id=entity_id,
+            user=user,
+            library_item=item,
+            article=item.article,
+            locator_id=str(payload.get("locator_id", "")),
+            start_offset=start_offset,
+            end_offset=end_offset,
+            quoted_text=str(payload.get("quoted_text", "")),
+            color=str(payload.get("color", Highlight.Color.YELLOW)),
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        batch_ctx.highlights[entity_id] = highlight
+        batch_ctx.new_highlights.append(highlight)
+        batch_ctx.new_highlight_ids.add(entity_id)
+    else:
+        highlight = Highlight.objects.create(
+            id=entity_id,
+            user=user,
+            library_item=item,
+            article=item.article,
+            locator_id=str(payload.get("locator_id", "")),
+            start_offset=start_offset,
+            end_offset=end_offset,
+            quoted_text=str(payload.get("quoted_text", "")),
+            color=str(payload.get("color", Highlight.Color.YELLOW)),
+            version=1,
+        )
     return "applied", highlight.version, _serialize_highlight(highlight), None
 
 
@@ -371,8 +559,14 @@ def _apply_note_mutation(
     base_version: int | None,
     payload: dict[str, Any],
     device_label: str,
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    existing = Note.objects.filter(id=entity_id, user=user).first()
+    existing = (
+        batch_ctx.notes.get(entity_id)
+        if batch_ctx is not None
+        else Note.objects.filter(id=entity_id, user=user).first()
+    )
+    now = timezone.now()
     if operation == SyncChangeLog.Operation.DELETE:
         if existing is None:
             return "rejected", 0, {}, "note_not_found"
@@ -380,21 +574,31 @@ def _apply_note_mutation(
             # Never discard a newer concurrent note edit on stale delete.
             existing.deleted_at = None
             existing.has_conflict = True
-            existing.conflict_merged_at = timezone.now()
+            existing.conflict_merged_at = now
             existing.version += 1
-            existing.save(
-                update_fields=[
-                    "deleted_at",
-                    "has_conflict",
-                    "conflict_merged_at",
-                    "version",
-                    "updated_at",
-                ]
-            )
+            existing.updated_at = now
+            if batch_ctx is not None:
+                if existing.id not in batch_ctx.new_note_ids:
+                    batch_ctx.dirty_notes[existing.id] = existing
+            else:
+                existing.save(
+                    update_fields=[
+                        "deleted_at",
+                        "has_conflict",
+                        "conflict_merged_at",
+                        "version",
+                        "updated_at",
+                    ]
+                )
             return "conflict_merged", existing.version, _serialize_note(existing), None
-        existing.deleted_at = timezone.now()
+        existing.deleted_at = now
         existing.version += 1
-        existing.save(update_fields=["deleted_at", "version", "updated_at"])
+        existing.updated_at = now
+        if batch_ctx is not None:
+            if existing.id not in batch_ctx.new_note_ids:
+                batch_ctx.dirty_notes[existing.id] = existing
+        else:
+            existing.save(update_fields=["deleted_at", "version", "updated_at"])
         return "applied", existing.version, _serialize_note(existing), None
 
     incoming_body = str(payload.get("body", ""))
@@ -408,19 +612,24 @@ def _apply_note_mutation(
             divider = f"\n\n---\n[Conflict merged from {device_label}]\n"
             existing.body = f"{existing.body}{divider}{incoming_body}"
             existing.has_conflict = True
-            existing.conflict_merged_at = timezone.now()
+            existing.conflict_merged_at = now
             existing.deleted_at = None
             existing.version += 1
-            existing.save(
-                update_fields=[
-                    "body",
-                    "has_conflict",
-                    "conflict_merged_at",
-                    "deleted_at",
-                    "version",
-                    "updated_at",
-                ]
-            )
+            existing.updated_at = now
+            if batch_ctx is not None:
+                if existing.id not in batch_ctx.new_note_ids:
+                    batch_ctx.dirty_notes[existing.id] = existing
+            else:
+                existing.save(
+                    update_fields=[
+                        "body",
+                        "has_conflict",
+                        "conflict_merged_at",
+                        "deleted_at",
+                        "version",
+                        "updated_at",
+                    ]
+                )
             return "conflict_merged", existing.version, _serialize_note(existing), None
 
         existing.body = incoming_body
@@ -428,31 +637,66 @@ def _apply_note_mutation(
         if "locator_id" in payload:
             existing.locator_id = payload.get("locator_id")
         existing.version += 1
-        existing.save(update_fields=["body", "deleted_at", "locator_id", "version", "updated_at"])
+        existing.updated_at = now
+        if batch_ctx is not None:
+            if existing.id not in batch_ctx.new_note_ids:
+                batch_ctx.dirty_notes[existing.id] = existing
+        else:
+            existing.save(update_fields=["body", "deleted_at", "locator_id", "version", "updated_at"])
         return "applied", existing.version, _serialize_note(existing), None
 
     library_item_id = payload.get("library_item_id")
     if not library_item_id:
         return "rejected", 0, {}, "missing_library_item_id"
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    item_uuid = _try_uuid(library_item_id)
+    if item_uuid is None:
+        return "rejected", 0, {}, "library_item_not_found"
+    item = (
+        batch_ctx.library_items.get(item_uuid)
+        if batch_ctx is not None
+        else LibraryItem.objects.filter(id=item_uuid, user=user).first()
+    )
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
     highlight_obj: Highlight | None = None
     highlight_id = payload.get("highlight_id")
     if highlight_id:
-        highlight_obj = Highlight.objects.filter(id=highlight_id, user=user).first()
+        hl_uuid = _try_uuid(highlight_id)
+        if hl_uuid is not None:
+            highlight_obj = (
+                batch_ctx.highlights.get(hl_uuid)
+                if batch_ctx is not None
+                else Highlight.objects.filter(id=hl_uuid, user=user).first()
+            )
 
-    note = Note.objects.create(
-        id=entity_id,
-        user=user,
-        library_item=item,
-        highlight=highlight_obj,
-        locator_id=payload.get("locator_id")
-        or (highlight_obj.locator_id if highlight_obj else None),
-        body=incoming_body,
-        version=1,
-    )
+    if batch_ctx is not None:
+        note = Note(
+            id=entity_id,
+            user=user,
+            library_item=item,
+            highlight=highlight_obj,
+            locator_id=payload.get("locator_id")
+            or (highlight_obj.locator_id if highlight_obj else None),
+            body=incoming_body,
+            version=1,
+            created_at=now,
+            updated_at=now,
+        )
+        batch_ctx.notes[entity_id] = note
+        batch_ctx.new_notes.append(note)
+        batch_ctx.new_note_ids.add(entity_id)
+    else:
+        note = Note.objects.create(
+            id=entity_id,
+            user=user,
+            library_item=item,
+            highlight=highlight_obj,
+            locator_id=payload.get("locator_id")
+            or (highlight_obj.locator_id if highlight_obj else None),
+            body=incoming_body,
+            version=1,
+        )
     return "applied", note.version, _serialize_note(note), None
 
 
@@ -506,23 +750,47 @@ def _apply_library_item_mutation(
     base_version: int | None,
     payload: dict[str, Any],
     device_label: str,
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    items = LibraryItem.objects.filter(id=entity_id, user=user)
-    item = (items.select_related("article") if operation == SyncChangeLog.Operation.DELETE else items.select_for_update()).first()
+    if batch_ctx is not None:
+        item = batch_ctx.library_items.get(entity_id)
+    else:
+        items = LibraryItem.objects.filter(id=entity_id, user=user)
+        item = (
+            items.select_related("article").defer("article__content_json")
+            if operation == SyncChangeLog.Operation.DELETE
+            else items.select_for_update()
+        ).first()
     if item is None:
         if operation == SyncChangeLog.Operation.DELETE and retry_private_deletion(user, entity_id, pending=pending):
             return "applied", 1, {"id": str(entity_id)}, None
         return "rejected", 0, {}, "library_item_not_found"
 
     if operation == SyncChangeLog.Operation.DELETE:
+        if batch_ctx is not None:
+            _flush_push_batch_entities(batch_ctx)
         snapshot = _serialize_library_item_sync(item)
         related = delete_library_item_records(item, user, pending=pending)
+        if batch_ctx is not None:
+            batch_ctx.library_items.pop(entity_id, None)
+            for hl_id in [k for k, v in batch_ctx.highlights.items() if v.library_item_id == entity_id]:
+                batch_ctx.highlights.pop(hl_id, None)
+            for note_id in [k for k, v in batch_ctx.notes.items() if v.library_item_id == entity_id]:
+                batch_ctx.notes.pop(note_id, None)
+            batch_ctx.listening.pop(entity_id, None)
         if related is not None:
             snapshot[_PRIVATE_PURGE] = related
         return "applied", 1, snapshot, None
 
+    # Validate & apply reading progress FIRST so a rejected ProgressConflict can NEVER
+    # leave partially mutated non-progress fields on a shared batch_ctx LibraryItem instance.
+    try:
+        reading_fields = apply_reading_change(item, payload, client_ts=client_ts, sync=True)
+    except ProgressConflict as exc:
+        return "rejected", 0, {}, str(exc)
+
     status = "applied"
-    update_fields: list[str] = []
+    update_fields: list[str] = list(reading_fields)
 
     if "state" in payload and payload["state"] in {
         LibraryItem.State.INBOX,
@@ -575,13 +843,14 @@ def _apply_library_item_mutation(
             item.note = incoming_note
         update_fields.append("note")
 
-    try:
-        update_fields.extend(apply_reading_change(item, payload, client_ts=client_ts, sync=True))
-    except ProgressConflict as exc:
-        return "rejected", 0, {}, str(exc)
-
     if update_fields:
-        item.save(update_fields=list(dict.fromkeys(update_fields)))
+        if batch_ctx is not None:
+            existing_entry = batch_ctx.dirty_library_items.get(item.id)
+            field_set = existing_entry[1] if existing_entry is not None else set()
+            field_set.update(update_fields)
+            batch_ctx.dirty_library_items[item.id] = (item, field_set)
+        else:
+            item.save(update_fields=list(dict.fromkeys(update_fields)))
 
     version = (base_version or 0) + 1
     return status, version, _serialize_library_item_sync(item), None
@@ -593,9 +862,16 @@ def _apply_reading_progress_mutation(
     entity_id: UUID,
     payload: dict[str, Any],
     client_ts: datetime | None,
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    library_item_id = payload.get("library_item_id") or entity_id
-    item = LibraryItem.objects.select_for_update().filter(id=library_item_id, user=user).first()
+    library_item_id = _try_uuid(payload.get("library_item_id") or entity_id)
+    if library_item_id is None:
+        return "rejected", 0, {}, "library_item_not_found"
+    item = (
+        batch_ctx.library_items.get(library_item_id)
+        if batch_ctx is not None
+        else LibraryItem.objects.select_for_update().filter(id=library_item_id, user=user).first()
+    )
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
@@ -605,7 +881,13 @@ def _apply_reading_progress_mutation(
         return "rejected", 0, {}, str(exc)
     if not fields:
         return "rejected", 0, {}, "missing_progress"
-    item.save(update_fields=fields)
+    if batch_ctx is not None:
+        existing_entry = batch_ctx.dirty_library_items.get(item.id)
+        field_set = existing_entry[1] if existing_entry is not None else set()
+        field_set.update(fields)
+        batch_ctx.dirty_library_items[item.id] = (item, field_set)
+    else:
+        item.save(update_fields=fields)
 
     return (
         "applied",
@@ -620,9 +902,16 @@ def _apply_listening_progress_mutation(
     user: UserProfile,
     entity_id: UUID,
     payload: dict[str, Any],
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    library_item_id = payload.get("library_item_id") or entity_id
-    item = LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    library_item_id = _try_uuid(payload.get("library_item_id") or entity_id)
+    if library_item_id is None:
+        return "rejected", 0, {}, "library_item_not_found"
+    item = (
+        batch_ctx.library_items.get(library_item_id)
+        if batch_ctx is not None
+        else LibraryItem.objects.filter(id=library_item_id, user=user).first()
+    )
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
 
@@ -632,19 +921,41 @@ def _apply_listening_progress_mutation(
     audio_lang = str(payload.get("audio_language", "en"))
     playback_rate = float(payload.get("playback_rate", 1.0))
 
-    existing = ListeningProgress.objects.filter(user=user, library_item=item).first()
+    existing = (
+        batch_ctx.listening.get(item.id)
+        if batch_ctx is not None
+        else ListeningProgress.objects.filter(user=user, library_item=item).first()
+    )
+    now = timezone.now()
     if existing is None:
-        lp = ListeningProgress.objects.create(
-            id=entity_id,
-            user=user,
-            library_item=item,
-            locator_id=locator_id,
-            audio_language=audio_lang,
-            audio_position_ms=pos_ms,
-            playback_rate=playback_rate,
-            is_explicit_seek=is_explicit_seek,
-            version=1,
-        )
+        if batch_ctx is not None:
+            lp = ListeningProgress(
+                id=entity_id,
+                user=user,
+                library_item=item,
+                locator_id=locator_id,
+                audio_language=audio_lang,
+                audio_position_ms=pos_ms,
+                playback_rate=playback_rate,
+                is_explicit_seek=is_explicit_seek,
+                version=1,
+                updated_at=now,
+            )
+            batch_ctx.listening[item.id] = lp
+            batch_ctx.new_listening.append(lp)
+            batch_ctx.new_listening_ids.add(entity_id)
+        else:
+            lp = ListeningProgress.objects.create(
+                id=entity_id,
+                user=user,
+                library_item=item,
+                locator_id=locator_id,
+                audio_language=audio_lang,
+                audio_position_ms=pos_ms,
+                playback_rate=playback_rate,
+                is_explicit_seek=is_explicit_seek,
+                version=1,
+            )
         return "applied", lp.version, _serialize_listening_progress(lp), None
 
     if is_explicit_seek or pos_ms >= existing.audio_position_ms:
@@ -654,17 +965,22 @@ def _apply_listening_progress_mutation(
         existing.playback_rate = playback_rate
         existing.is_explicit_seek = is_explicit_seek
         existing.version += 1
-        existing.save(
-            update_fields=[
-                "audio_position_ms",
-                "locator_id",
-                "audio_language",
-                "playback_rate",
-                "is_explicit_seek",
-                "version",
-                "updated_at",
-            ]
-        )
+        existing.updated_at = now
+        if batch_ctx is not None:
+            if existing.id not in batch_ctx.new_listening_ids:
+                batch_ctx.dirty_listening[existing.id] = existing
+        else:
+            existing.save(
+                update_fields=[
+                    "audio_position_ms",
+                    "locator_id",
+                    "audio_language",
+                    "playback_rate",
+                    "is_explicit_seek",
+                    "version",
+                    "updated_at",
+                ]
+            )
     return "applied", existing.version, _serialize_listening_progress(existing), None
 
 
@@ -796,6 +1112,7 @@ def _apply_history_event_mutation(
     user: UserProfile,
     entity_id: UUID,
     payload: dict[str, Any],
+    batch_ctx: _PushBatchContext | None = None,
 ) -> tuple[str, int, dict[str, Any], str | None]:
     library_item_id = payload.get("library_item_id")
     if not library_item_id:
@@ -804,9 +1121,15 @@ def _apply_history_event_mutation(
         library_item_id = UUID(str(library_item_id))
     except ValueError:
         return "rejected", 0, {}, "library_item_not_found"
-    item = LibraryItem.objects.select_for_update().select_related("article").filter(
-        id=library_item_id, user=user,
-    ).first()
+    item = (
+        batch_ctx.library_items.get(library_item_id)
+        if batch_ctx is not None
+        else LibraryItem.objects.select_for_update()
+        .select_related("article")
+        .defer("article__content_json")
+        .filter(id=library_item_id, user=user)
+        .first()
+    )
     if item is None:
         return "rejected", 0, {}, "library_item_not_found"
     if "reading_evidence" in payload:
@@ -876,6 +1199,19 @@ def push_sync_mutations(
     device_label = device_name or device_id
     results: list[dict[str, Any]] = []
 
+    parsed_mutations = [
+        {
+            "mutation_id": UUID(str(mut["mutation_id"])),
+            "entity_type": str(mut["entity_type"]),
+            "entity_id": UUID(str(mut["entity_id"])),
+            "operation": str(mut["operation"]),
+            "base_version": mut.get("base_version"),
+            "payload": dict(mut.get("payload") or {}),
+            "client_ts": mut.get("client_ts"),
+        }
+        for mut in mutations
+    ]
+
     with transaction.atomic(), article_deletions_on_commit() as pending:
         lock_change_stream(user)
         cursor_obj, _ = SyncCursor.objects.update_or_create(
@@ -888,23 +1224,122 @@ def push_sync_mutations(
             },
         )
 
-        for mut in mutations:
-            mutation_id = UUID(str(mut["mutation_id"]))
-            entity_type = str(mut["entity_type"])
-            entity_id = UUID(str(mut["entity_id"]))
-            operation = str(mut["operation"])
-            base_version = mut.get("base_version")
-            payload = dict(mut.get("payload") or {})
+        # Bulk pre-fetch existing SyncChangeLog entries for idempotency checks.
+        all_mutation_ids = [m["mutation_id"] for m in parsed_mutations]
+        existing_logs: dict[UUID, SyncChangeLog] = (
+            {
+                log.mutation_id: log
+                for log in SyncChangeLog.objects.filter(user=user, mutation_id__in=all_mutation_ids)
+            }
+            if all_mutation_ids
+            else {}
+        )
 
-            existing_log = SyncChangeLog.objects.filter(
-                user=user, mutation_id=mutation_id
-            ).first()
+        # Collect entity IDs referenced by non-duplicate mutations for bulk pre-fetching.
+        library_item_ids: set[UUID] = set()
+        highlight_ids: set[UUID] = set()
+        note_ids: set[UUID] = set()
+        listening_item_ids: set[UUID] = set()
+        lock_library_items = False
+
+        for m in parsed_mutations:
+            if m["mutation_id"] in existing_logs:
+                continue
+            et = m["entity_type"]
+            eid = m["entity_id"]
+            pl = m["payload"]
+            if et == SyncChangeLog.EntityType.HIGHLIGHT:
+                highlight_ids.add(eid)
+                li_id = _try_uuid(pl.get("library_item_id"))
+                if li_id is not None:
+                    library_item_ids.add(li_id)
+            elif et == SyncChangeLog.EntityType.NOTE:
+                note_ids.add(eid)
+                li_id = _try_uuid(pl.get("library_item_id"))
+                if li_id is not None:
+                    library_item_ids.add(li_id)
+                hl_id = _try_uuid(pl.get("highlight_id"))
+                if hl_id is not None:
+                    highlight_ids.add(hl_id)
+            elif et == SyncChangeLog.EntityType.LIBRARY_ITEM:
+                library_item_ids.add(eid)
+                if m["operation"] != SyncChangeLog.Operation.DELETE:
+                    lock_library_items = True
+            elif et == SyncChangeLog.EntityType.READING_PROGRESS:
+                li_id = _try_uuid(pl.get("library_item_id") or eid)
+                if li_id is not None:
+                    library_item_ids.add(li_id)
+                lock_library_items = True
+            elif et == SyncChangeLog.EntityType.LISTENING_PROGRESS:
+                li_id = _try_uuid(pl.get("library_item_id") or eid)
+                if li_id is not None:
+                    library_item_ids.add(li_id)
+                    listening_item_ids.add(li_id)
+            elif et == SyncChangeLog.EntityType.HISTORY_EVENT and m["operation"] == "upsert":
+                li_id = _try_uuid(pl.get("library_item_id"))
+                if li_id is not None:
+                    library_item_ids.add(li_id)
+                lock_library_items = True
+
+        batch_ctx = _PushBatchContext()
+        if library_item_ids:
+            li_qs = (
+                LibraryItem.objects.select_related("article")
+                .defer("article__content_json")
+                .filter(user=user, id__in=library_item_ids)
+            )
+            if lock_library_items:
+                li_qs = li_qs.select_for_update(of=("self",))
+            batch_ctx.library_items = {obj.id: obj for obj in li_qs}
+        if highlight_ids:
+            batch_ctx.highlights = {
+                obj.id: obj for obj in Highlight.objects.filter(user=user, id__in=highlight_ids)
+            }
+        if note_ids:
+            batch_ctx.notes = {
+                obj.id: obj for obj in Note.objects.filter(user=user, id__in=note_ids)
+            }
+        if listening_item_ids:
+            batch_ctx.listening = {
+                obj.library_item_id: obj
+                for obj in ListeningProgress.objects.filter(
+                    user=user, library_item_id__in=listening_item_ids
+                )
+            }
+
+        pending_logs: list[SyncChangeLog] = []
+        pending_log_results: list[tuple[dict[str, Any], SyncChangeLog]] = []
+        batch_logs_by_mut_id: dict[UUID, SyncChangeLog] = {}
+
+        def _flush_pending_logs() -> None:
+            if not pending_logs:
+                return
+            SyncChangeLog.objects.bulk_create(pending_logs, batch_size=500)
+            for res_dict, log_obj in pending_log_results:
+                res_dict["server_seq"] = log_obj.seq
+            for log_obj in pending_logs:
+                existing_logs[log_obj.mutation_id] = log_obj
+            pending_logs.clear()
+            pending_log_results.clear()
+            batch_logs_by_mut_id.clear()
+
+        for m in parsed_mutations:
+            mutation_id = m["mutation_id"]
+            entity_type = m["entity_type"]
+            entity_id = m["entity_id"]
+            operation = m["operation"]
+            base_version = m["base_version"]
+            payload = m["payload"]
+
+            existing_log = existing_logs.get(mutation_id) or batch_logs_by_mut_id.get(mutation_id)
             if existing_log is not None:
                 if (
                     entity_type == existing_log.entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM
                     and operation == existing_log.operation == SyncChangeLog.Operation.DELETE
                     and entity_id == existing_log.entity_id
                 ):
+                    if existing_log.seq is None:
+                        _flush_pending_logs()
                     retry_private_deletion(user, entity_id, pending=pending)
                 if _saved_observation_conflict(existing_log, entity_type, entity_id, operation, payload):
                     results.append({
@@ -913,16 +1348,17 @@ def push_sync_mutations(
                         "server_seq": None, "entity_version": None,
                     })
                     continue
-                results.append(
-                    {
-                        "mutation_id": mutation_id,
-                        "status": "duplicate_ignored",
-                        "server_seq": existing_log.seq,
-                        "entity_version": existing_log.entity_version,
-                        "merged_payload": _client_change_payload(existing_log.payload_json),
-                        "error_code": None,
-                    }
-                )
+                dup_res = {
+                    "mutation_id": mutation_id,
+                    "status": "duplicate_ignored",
+                    "server_seq": existing_log.seq,
+                    "entity_version": existing_log.entity_version,
+                    "merged_payload": _client_change_payload(existing_log.payload_json),
+                    "error_code": None,
+                }
+                results.append(dup_res)
+                if existing_log.seq is None:
+                    pending_log_results.append((dup_res, existing_log))
                 continue
 
             if entity_type == SyncChangeLog.EntityType.HIGHLIGHT:
@@ -932,6 +1368,7 @@ def push_sync_mutations(
                     operation=operation,
                     base_version=base_version,
                     payload=payload,
+                    batch_ctx=batch_ctx,
                 )
             elif entity_type == SyncChangeLog.EntityType.NOTE:
                 status, ver, snap, err = _apply_note_mutation(
@@ -941,36 +1378,43 @@ def push_sync_mutations(
                     base_version=base_version,
                     payload=payload,
                     device_label=device_label,
+                    batch_ctx=batch_ctx,
                 )
             elif entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM:
+                if operation == SyncChangeLog.Operation.DELETE and entity_id not in batch_ctx.library_items:
+                    _flush_pending_logs()
                 status, ver, snap, err = _apply_library_item_mutation(
                     pending=pending,
-                    client_ts=mut.get("client_ts"),
+                    client_ts=m["client_ts"],
                     user=user,
                     entity_id=entity_id,
                     operation=operation,
                     base_version=base_version,
                     payload=payload,
                     device_label=device_label,
+                    batch_ctx=batch_ctx,
                 )
             elif entity_type == SyncChangeLog.EntityType.READING_PROGRESS:
                 status, ver, snap, err = _apply_reading_progress_mutation(
-                    client_ts=mut.get("client_ts"),
+                    client_ts=m["client_ts"],
                     user=user,
                     entity_id=entity_id,
                     payload=payload,
+                    batch_ctx=batch_ctx,
                 )
             elif entity_type == SyncChangeLog.EntityType.LISTENING_PROGRESS:
                 status, ver, snap, err = _apply_listening_progress_mutation(
                     user=user,
                     entity_id=entity_id,
                     payload=payload,
+                    batch_ctx=batch_ctx,
                 )
             elif entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and operation == "upsert":
                 status, ver, snap, err = _apply_history_event_mutation(
                     user=user,
                     entity_id=entity_id,
                     payload=payload,
+                    batch_ctx=batch_ctx,
                 )
             else:
                 status, ver, snap, err = "rejected", 0, {}, "unsupported_entity_type"
@@ -988,7 +1432,7 @@ def push_sync_mutations(
                 )
                 continue
 
-            log_entry = SyncChangeLog.objects.create(
+            log_entry = SyncChangeLog(
                 user=user,
                 entity_type=entity_type,
                 entity_id=entity_id,
@@ -998,23 +1442,34 @@ def push_sync_mutations(
                 origin_device_id=device_id,
                 mutation_id=mutation_id,
             )
-            results.append(
-                {
-                    "mutation_id": mutation_id,
-                    "status": status,
-                    "server_seq": log_entry.seq,
-                    "entity_version": ver,
-                    "merged_payload": _client_change_payload(snap) if (
-                        status == "conflict_merged"
-                        or (entity_type == SyncChangeLog.EntityType.READING_PROGRESS)
-                        or (entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and payload.get("read_action"))
-                        or (entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and snap.get("reading_evidence"))
-                    ) else None,
-                    "error_code": None,
-                }
-            )
+            pending_logs.append(log_entry)
+            batch_logs_by_mut_id[mutation_id] = log_entry
+            res_dict: dict[str, Any] = {
+                "mutation_id": mutation_id,
+                "status": status,
+                "server_seq": None,
+                "entity_version": ver,
+                "merged_payload": _client_change_payload(snap) if (
+                    status == "conflict_merged"
+                    or (entity_type == SyncChangeLog.EntityType.READING_PROGRESS)
+                    or (entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and payload.get("read_action"))
+                    or (entity_type == SyncChangeLog.EntityType.HISTORY_EVENT and snap.get("reading_evidence"))
+                ) else None,
+                "error_code": None,
+            }
+            results.append(res_dict)
+            pending_log_results.append((res_dict, log_entry))
 
-        server_cursor = get_current_server_cursor(user)
+        _flush_push_batch_entities(batch_ctx)
+        last_created_seq: int | None = None
+        if pending_logs:
+            last_entry = pending_logs[-1]
+            _flush_pending_logs()
+            last_created_seq = int(last_entry.seq)
+
+        server_cursor = (
+            last_created_seq if last_created_seq is not None else get_current_server_cursor(user)
+        )
         if server_cursor > cursor_obj.last_synced_cursor:
             cursor_obj.last_synced_cursor = server_cursor
             cursor_obj.save(update_fields=["last_synced_cursor", "last_seen_at"])
@@ -1047,11 +1502,24 @@ def pull_sync_deltas(
     page = rows[:limit]
     next_cursor = page[-1].seq if page else cursor
 
-    SyncCursor.objects.update_or_create(
-        user=user,
-        device_id=device_id,
-        defaults={"last_synced_cursor": next_cursor},
-    )
+    if not page:
+        existing_cursor = (
+            SyncCursor.objects.filter(user=user, device_id=device_id)
+            .only("id", "last_synced_cursor")
+            .first()
+        )
+        if existing_cursor is None or existing_cursor.last_synced_cursor < cursor:
+            SyncCursor.objects.update_or_create(
+                user=user,
+                device_id=device_id,
+                defaults={"last_synced_cursor": next_cursor},
+            )
+    else:
+        SyncCursor.objects.update_or_create(
+            user=user,
+            device_id=device_id,
+            defaults={"last_synced_cursor": next_cursor},
+        )
 
     changes = [
         {
@@ -1079,6 +1547,22 @@ class RecentHistoryChanged(Exception):
     """A private history continuation must restart at the current first page."""
 
 
+def _failed_article_json_ids(articles: list[CanonicalArticle]) -> set[UUID]:
+    candidates = [
+        a.pk
+        for a in articles
+        if is_failed_fetch(a.access_state, a.fallback_reason)
+        and not (a.r2_markdown_key or a.r2_content_key)
+    ]
+    if not candidates:
+        return set()
+    return set(
+        CanonicalArticle.objects.filter(
+            pk__in=candidates, content_json__isnull=False
+        ).values_list("pk", flat=True)
+    )
+
+
 def _recent_read_snapshot(
     *, user: UserProfile, snapshot_cursor: int, page_token: str | None, limit: int,
 ) -> dict[str, Any]:
@@ -1104,7 +1588,7 @@ def _recent_read_snapshot(
         ReadingHistoryEvent.objects.filter(
             user=user, verified_article__isnull=False,
             event_type__in=[ReadingHistoryEvent.EventType.READ_SESSION, ReadingHistoryEvent.EventType.COMPLETED],
-        ).select_related("verified_article").annotate(
+        ).select_related("verified_article").defer("verified_article__content_json").annotate(
             per_work=Window(
                 expression=RowNumber(), partition_by=[F("verified_article_id")],
                 order_by=[F("occurred_at").desc(), F("id").desc()],
@@ -1129,6 +1613,7 @@ def _recent_read_snapshot(
             article__access_state__in=["public_full", "metadata_only"],
         )
     }
+    failed_json_ids = _failed_article_json_ids([event.verified_article for event in page])
     entries = []
     for event in page:
         article = event.verified_article
@@ -1139,11 +1624,17 @@ def _recent_read_snapshot(
             "library_item_id": None, "title": None, "canonical_url": None,
         }
         if saved_id and article.owner_user_id in (None, user.pk):
-            entry.update(library_item_id=str(saved_id), title=effective_article_metadata(article).title)
+            entry.update(
+                library_item_id=str(saved_id),
+                title=effective_article_metadata(article, json_ids=failed_json_ids).title,
+            )
         elif published and published.url_hash == article.url_hash and published.canonical_url == article.canonical_url:
             # Metadata for a deliberate visit to the original publisher only.
             # No cached body, private title, article entitlement or implicit navigation.
-            entry.update(title=effective_article_metadata(article).title, canonical_url=published.canonical_url)
+            entry.update(
+                title=effective_article_metadata(article, json_ids=failed_json_ids).title,
+                canonical_url=published.canonical_url,
+            )
         entries.append(entry)
 
     if get_current_server_cursor(user) != snapshot_cursor:
@@ -1218,6 +1709,53 @@ def _make_snippet(text: str, query_lower: str, radius: int = 60) -> str:
     return f"{prefix}{text[start:end]}{suffix}"
 
 
+def _search_r2_article_body_fast(
+    *,
+    visibility_zone: str,
+    owner_user_id: UUID | None,
+    access_state: str | None,
+    fallback_reason: str | None,
+    content_format: str | None,
+    r2_markdown_key: str | None,
+    r2_content_key: str | None,
+    requesting_user_id: UUID,
+    query_lower: str,
+) -> tuple[str | None, str | None]:
+    """Search R2 article body text directly without markdown-it-py AST parsing or DB access."""
+    try:
+        assert_can_read_article(
+            visibility_zone=visibility_zone,
+            owner_user_id=owner_user_id,
+            requesting_user_id=requesting_user_id,
+        )
+    except TenantIsolationError:
+        return None, None
+
+    if access_state == "metadata_only" or is_failed_fetch(access_state, fallback_reason):
+        return None, None
+
+    prefer_markdown = bool(getattr(settings, "CONTENT_READ_PREFER_MARKDOWN", True))
+    if prefer_markdown and content_format == CONTENT_FORMAT_MARKDOWN_V1 and r2_markdown_key:
+        md_text = content_store.get_text(r2_markdown_key)
+        if md_text is not None:
+            if query_lower in md_text.lower():
+                return md_text, None
+            return None, None
+
+    if r2_content_key:
+        raw_payload = content_store.get_json(r2_content_key)
+        if isinstance(raw_payload, dict):
+            for blk in raw_payload.get("blocks", []):
+                if not isinstance(blk, dict):
+                    continue
+                text = str(blk.get("plain_text", ""))
+                if query_lower in text.lower():
+                    return text, blk.get("locator_id")
+            return None, None
+
+    return None, None
+
+
 def search_user_library(
     *,
     user: UserProfile,
@@ -1228,17 +1766,99 @@ def search_user_library(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Strict tenant-scoped full-text search across user's Zone B + authorized Zone C content."""
-    query_lower = q.strip().lower()
-    hits: list[dict[str, Any]] = []
+    query_clean = q.strip()
+    query_lower = query_clean.lower()
+    if not query_clean:
+        return {"query": q, "total": 0, "hits": []}
 
-    item_qs = LibraryItem.objects.select_related("article").filter(user=user)
-    if state:
-        item_qs = item_qs.filter(state=state)
-    items = list(item_qs)
-    item_by_id = {item.id: item for item in items}
+    hits: list[dict[str, Any]] = []
+    matched_item_ids: set[UUID] = set()
+
+    if scope in {"all", "highlights"}:
+        hl_qs = (
+            Highlight.objects.select_related("library_item__article")
+            .defer("library_item__article__content_json")
+            .filter(
+                user=user,
+                deleted_at__isnull=True,
+                library_item__user=user,
+                quoted_text__icontains=query_clean,
+            )
+        )
+        if state:
+            hl_qs = hl_qs.filter(library_item__state=state)
+        hl_rows = list(hl_qs)
+        hl_json_ids = _failed_article_json_ids([hl.library_item.article for hl in hl_rows])
+        for hl in hl_rows:
+            metadata = effective_article_metadata(hl.library_item.article, json_ids=hl_json_ids)
+            authors = [
+                a if isinstance(a, str) else str(a.get("name", ""))
+                for a in (metadata.authors or [])
+            ]
+            hits.append(
+                {
+                    "hit_type": "highlight",
+                    "library_item_id": hl.library_item_id,
+                    "article_id": hl.article_id,
+                    "locator_id": hl.locator_id,
+                    "title": metadata.title,
+                    "authors": authors,
+                    "state": hl.library_item.state,
+                    "snippet": _make_snippet(hl.quoted_text, query_lower),
+                    "score": 8.0,
+                }
+            )
+
+    if scope in {"all", "notes"}:
+        note_qs = (
+            Note.objects.select_related("library_item__article")
+            .defer("library_item__article__content_json")
+            .filter(
+                user=user,
+                deleted_at__isnull=True,
+                library_item__user=user,
+                body__icontains=query_clean,
+            )
+        )
+        if state:
+            note_qs = note_qs.filter(library_item__state=state)
+        note_rows = list(note_qs)
+        note_json_ids = _failed_article_json_ids([n.library_item.article for n in note_rows])
+        for note in note_rows:
+            metadata = effective_article_metadata(note.library_item.article, json_ids=note_json_ids)
+            authors = [
+                a if isinstance(a, str) else str(a.get("name", ""))
+                for a in (metadata.authors or [])
+            ]
+            hits.append(
+                {
+                    "hit_type": "note",
+                    "library_item_id": note.library_item_id,
+                    "article_id": note.library_item.article_id,
+                    "locator_id": note.locator_id,
+                    "title": metadata.title,
+                    "authors": authors,
+                    "state": note.library_item.state,
+                    "snippet": _make_snippet(note.body, query_lower),
+                    "score": 7.5,
+                }
+            )
 
     if scope in {"all", "articles"}:
-        for item in items:
+        item_base_qs = (
+            LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
+            .filter(user=user)
+        )
+        if state:
+            item_base_qs = item_base_qs.filter(state=state)
+
+        # Match titles in SQL first before touching any R2 objects.
+        title_items = list(
+            item_base_qs.filter(article__title__icontains=query_clean).order_by("article__title", "id")
+        )
+        title_json_ids = _failed_article_json_ids([it.article for it in title_items])
+        for item in title_items:
             article = item.article
             try:
                 assert_can_read_article(
@@ -1249,90 +1869,178 @@ def search_user_library(
             except TenantIsolationError:
                 continue
 
-            metadata = effective_article_metadata(article)
-            authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
-            if query_lower in (metadata.title or "").lower():
-                hits.append(
-                    {
-                        "hit_type": "article",
-                        "library_item_id": item.id,
-                        "article_id": article.id,
-                        "locator_id": None,
-                        "title": metadata.title,
-                        "authors": authors,
-                        "state": item.state,
-                        "snippet": _make_snippet(metadata.title, query_lower),
-                        "score": 10.0,
-                    }
+            metadata = effective_article_metadata(article, json_ids=title_json_ids)
+            if query_lower not in (metadata.title or "").lower():
+                continue
+            authors = [
+                a if isinstance(a, str) else str(a.get("name", ""))
+                for a in (metadata.authors or [])
+            ]
+            matched_item_ids.add(item.id)
+            hits.append(
+                {
+                    "hit_type": "article",
+                    "library_item_id": item.id,
+                    "article_id": article.id,
+                    "locator_id": None,
+                    "title": metadata.title,
+                    "authors": authors,
+                    "state": item.state,
+                    "snippet": _make_snippet(metadata.title, query_lower),
+                    "score": 10.0,
+                }
+            )
+
+        # Body hits have score 6.0 (strictly below title=10.0, highlight=8.0, note=7.5).
+        # Scan a single unified candidate list ordered by the EXACT final sort key
+        # (Lower("article__title"), "id"), stopping at offset + limit + 1 so:
+        #   - every page slice is 100% deterministic, disjoint, and alphabetically ordered,
+        #   - total > offset + len(hits) truthfully signals whether a next page exists, and
+        #   - large libraries still early-exit without downloading hundreds of R2 articles.
+        target_hits = offset + limit + 1
+        remaining_needed = target_hits - len(hits)
+        if remaining_needed > 0:
+            candidate_qs = (
+                item_base_qs.exclude(id__in=matched_item_ids)
+                .exclude(
+                    article__access_state__in=[
+                        CanonicalArticle.AccessState.METADATA_ONLY,
+                        CanonicalArticle.AccessState.FETCH_FAILED,
+                    ]
                 )
-            else:
-                raw = article_content_repo.read_article_content(
-                    article, requesting_user_id=user.id
+                .filter(
+                    Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+                    | Q(
+                        article__visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                        article__owner_user=user,
+                    )
                 )
-                if raw:
-                    for blk in raw.get("blocks", []):
-                        text = str(blk.get("plain_text", ""))
-                        if query_lower in text.lower():
+                .order_by(Lower("article__title"), "id")
+            )
+            candidates = list(candidate_qs)
+            body_hits_found = 0
+            if candidates:
+                chunk_size = min(max(remaining_needed, 8), 16)
+                with ThreadPoolExecutor(max_workers=min(8, len(candidates))) as pool:
+                    for chunk in batched(candidates, chunk_size):
+                        # Fetch any legacy PG-only content_json payloads for this chunk on the
+                        # main thread (never share Django DB connections across worker threads).
+                        pg_only_ids = [
+                            it.article_id
+                            for it in chunk
+                            if not (it.article.r2_markdown_key or it.article.r2_content_key)
+                        ]
+                        pg_payloads: dict[UUID, Any] = (
+                            dict(
+                                CanonicalArticle.objects.filter(
+                                    id__in=pg_only_ids, content_json__isnull=False
+                                ).values_list("id", "content_json")
+                            )
+                            if pg_only_ids
+                            else {}
+                        )
+                        pg_json_ids = set(pg_payloads.keys())
+
+                        r2_positions: list[int] = []
+                        r2_specs: list[tuple[Any, ...]] = []
+                        for pos, it in enumerate(chunk):
+                            if it.article.r2_markdown_key or it.article.r2_content_key:
+                                r2_positions.append(pos)
+                                r2_specs.append(
+                                    (
+                                        it.article.visibility_zone,
+                                        it.article.owner_user_id,
+                                        it.article.access_state,
+                                        it.article.fallback_reason,
+                                        it.article.content_format,
+                                        it.article.r2_markdown_key,
+                                        it.article.r2_content_key,
+                                    )
+                                )
+
+                        chunk_matches: list[tuple[str | None, str | None]] = [
+                            (None, None) for _ in chunk
+                        ]
+                        if r2_specs:
+                            r2_results = list(
+                                pool.map(
+                                    lambda spec: _search_r2_article_body_fast(
+                                        visibility_zone=spec[0],
+                                        owner_user_id=spec[1],
+                                        access_state=spec[2],
+                                        fallback_reason=spec[3],
+                                        content_format=spec[4],
+                                        r2_markdown_key=spec[5],
+                                        r2_content_key=spec[6],
+                                        requesting_user_id=user.id,
+                                        query_lower=query_lower,
+                                    ),
+                                    r2_specs,
+                                )
+                            )
+                            for pos, match in zip(r2_positions, r2_results, strict=True):
+                                chunk_matches[pos] = match
+
+                        # Evaluate PG-only entries in this chunk on the main thread in exact order.
+                        for pos, it in enumerate(chunk):
+                            if it.article.r2_markdown_key or it.article.r2_content_key:
+                                continue
+                            article = it.article
+                            try:
+                                assert_can_read_article(
+                                    visibility_zone=article.visibility_zone,
+                                    owner_user_id=article.owner_user_id,
+                                    requesting_user_id=user.id,
+                                )
+                            except TenantIsolationError:
+                                continue
+                            if is_failed_fetch(article.access_state, article.fallback_reason):
+                                continue
+                            raw_payload = pg_payloads.get(article.id)
+                            if not isinstance(raw_payload, dict):
+                                continue
+                            for blk in raw_payload.get("blocks", []):
+                                if not isinstance(blk, dict):
+                                    continue
+                                text = str(blk.get("plain_text", ""))
+                                if query_lower in text.lower():
+                                    chunk_matches[pos] = (text, blk.get("locator_id"))
+                                    break
+
+                        for item, (matched_text, locator_id) in zip(
+                            chunk, chunk_matches, strict=True
+                        ):
+                            if matched_text is None:
+                                continue
+                            article = item.article
+                            metadata = effective_article_metadata(
+                                article,
+                                json_ids=pg_json_ids if article.id in pg_json_ids else set(),
+                            )
+                            authors = [
+                                a if isinstance(a, str) else str(a.get("name", ""))
+                                for a in (metadata.authors or [])
+                            ]
                             hits.append(
                                 {
                                     "hit_type": "article",
                                     "library_item_id": item.id,
                                     "article_id": article.id,
-                                    "locator_id": blk.get("locator_id"),
+                                    "locator_id": locator_id,
                                     "title": metadata.title,
                                     "authors": authors,
                                     "state": item.state,
-                                    "snippet": _make_snippet(text, query_lower),
+                                    "snippet": _make_snippet(matched_text, query_lower),
                                     "score": 6.0,
                                 }
                             )
+                            body_hits_found += 1
+                            if body_hits_found >= remaining_needed:
+                                break
+                        if body_hits_found >= remaining_needed:
                             break
 
-    if scope in {"all", "highlights"}:
-        hl_qs = Highlight.objects.select_related("library_item__article").filter(
-            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
-        )
-        for hl in hl_qs:
-            if query_lower in (hl.quoted_text or "").lower():
-                metadata = effective_article_metadata(hl.library_item.article)
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
-                hits.append(
-                    {
-                        "hit_type": "highlight",
-                        "library_item_id": hl.library_item_id,
-                        "article_id": hl.article_id,
-                        "locator_id": hl.locator_id,
-                        "title": metadata.title,
-                        "authors": authors,
-                        "state": hl.library_item.state,
-                        "snippet": _make_snippet(hl.quoted_text, query_lower),
-                        "score": 8.0,
-                    }
-                )
-
-    if scope in {"all", "notes"}:
-        note_qs = Note.objects.select_related("library_item__article").filter(
-            user=user, deleted_at__isnull=True, library_item_id__in=item_by_id.keys()
-        )
-        for note in note_qs:
-            if query_lower in (note.body or "").lower():
-                metadata = effective_article_metadata(note.library_item.article)
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
-                hits.append(
-                    {
-                        "hit_type": "note",
-                        "library_item_id": note.library_item_id,
-                        "article_id": note.library_item.article_id,
-                        "locator_id": note.locator_id,
-                        "title": metadata.title,
-                        "authors": authors,
-                        "state": note.library_item.state,
-                        "snippet": _make_snippet(note.body, query_lower),
-                        "score": 7.5,
-                    }
-                )
-
-    hits.sort(key=lambda h: (-h["score"], h["title"].lower()))
+    hits.sort(key=lambda h: (-h["score"], h["title"].lower(), str(h["library_item_id"])))
     total = len(hits)
     return {"query": q, "total": total, "hits": hits[offset : offset + limit]}
 
@@ -1613,7 +2321,10 @@ def create_and_build_export(
     )
 
     items = list(
-        LibraryItem.objects.select_related("article").filter(user=user).order_by("saved_at")
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(user=user)
+        .order_by("saved_at")
     )
     highlights = list(
         Highlight.objects.filter(user=user, deleted_at__isnull=True).order_by("created_at")
@@ -1645,7 +2356,11 @@ def create_and_build_export(
         }
         zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
 
-        metadata = {item.id: effective_article_metadata(item.article) for item in items}
+        export_failed_json_ids = _failed_article_json_ids([item.article for item in items])
+        metadata = {
+            item.id: effective_article_metadata(item.article, json_ids=export_failed_json_ids)
+            for item in items
+        }
         library_payload = [
             {
                 **_serialize_library_item_sync(item),
@@ -1743,35 +2458,46 @@ def serialize_export_job(job: ExportJob) -> dict[str, Any]:
     }
 
 
+def _stores_share_r2_bucket() -> bool:
+    """True when content_store and export_archive_store target the exact same live R2 bucket."""
+    return bool(content_store.is_r2_enabled and export_archive_store._r2_enabled())
+
+
 def _purge_r2_prefixes_for_user(user_id: UUID) -> tuple[list[str], int, bool]:
     from apps.audio.service import audio_store
     from apps.extended.service import document_binary_store
 
     prefixes = [f"private/{user_id}/", f"exports/{user_id}/"]
     total_deleted = 0
+    shared_r2 = _stores_share_r2_bucket()
 
     for prefix in prefixes:
-        # Purge all content_store objects (.json, .md, .sidecar.json, transcripts, translations)
-        # across live R2, LOCAL_R2_DIR, and in-memory fallback.
-        total_deleted += content_store.delete_prefix(prefix)
-
-        # Purge binary export_archive_store. Real document/audio binaries share the same R2
-        # bucket swept above; only the separate local in-memory fallbacks need extra passes.
-        total_deleted += export_archive_store.delete_prefix(prefix)
-        total_deleted += document_binary_store.delete_local_prefix(prefix)
-        total_deleted += audio_store.delete_local_prefix(prefix)
+        if shared_r2:
+            # All stores share one live R2 bucket; sweep each prefix ONCE using batched
+            # S3 delete_objects (chunks of 1,000) instead of sweeping the same bucket twice.
+            total_deleted += export_archive_store.delete_prefix(prefix)
+        else:
+            # Local/in-memory fallback stores keep separate dictionaries/directories.
+            total_deleted += content_store.delete_prefix(prefix)
+            total_deleted += export_archive_store.delete_prefix(prefix)
+            total_deleted += document_binary_store.delete_local_prefix(prefix)
+            total_deleted += audio_store.delete_local_prefix(prefix)
 
     # Verify 0 objects remain under user's Zone C / export prefixes.
     verified_empty = True
     for prefix in prefixes:
-        if export_archive_store.list_prefix(prefix):
-            verified_empty = False
-        if (
-            content_store.list_prefix(prefix)
-            or document_binary_store.list_local_prefix(prefix)
-            or audio_store.list_local_prefix(prefix)
-        ):
-            verified_empty = False
+        if shared_r2:
+            if export_archive_store.list_prefix(prefix):
+                verified_empty = False
+        else:
+            if export_archive_store.list_prefix(prefix):
+                verified_empty = False
+            if (
+                content_store.list_prefix(prefix)
+                or document_binary_store.list_local_prefix(prefix)
+                or audio_store.list_local_prefix(prefix)
+            ):
+                verified_empty = False
 
     return prefixes, total_deleted, verified_empty
 
@@ -1793,7 +2519,7 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
     except ImportError:
         return deleted
 
-    for label, model, field in (
+    for label, model, owner_field in (
         ("extended_delivery_log", ExportDeliveryLog, "integration__user_id"),
         ("extended_export_integration", ExportIntegration, "user_id"),
         ("extended_ai_podcast", AiPodcastEpisode, "user_id"),
@@ -1803,7 +2529,7 @@ def _purge_extended_app_rows_if_present(user_id: UUID) -> dict[str, int]:
         ("extended_newsletter_alias", NewsletterAlias, "user_id"),
     ):
         if model._meta.db_table in existing_tables:
-            count, _ = model.objects.filter(**{field: user_id}).delete()
+            count, _ = model.objects.filter(**{owner_field: user_id}).delete()
             if count:
                 deleted[label] = count
     return deleted
@@ -1817,78 +2543,84 @@ class OwnerStoragePurgeResult:
     r2_verified_empty: bool
 
 
-def _purge_owner_application_storage(*, user: UserProfile) -> OwnerStoragePurgeResult:
-    """Atomically purge ONLY the target owner's Zone B/C PG rows and private/export R2 prefixes.
+def _purge_owner_pg_rows(user_id: UUID) -> dict[str, int]:
+    """Delete ONLY the target owner's Zone B/C Postgres rows inside an active transaction."""
+    pg_deleted: dict[str, int] = {}
+    for label, qs in (
+        ("notes", Note.objects.filter(user_id=user_id)),
+        ("highlights", Highlight.objects.filter(user_id=user_id)),
+        ("listening_progress", ListeningProgress.objects.filter(user_id=user_id)),
+        ("reading_history", ReadingHistoryEvent.objects.filter(user_id=user_id)),
+        ("sync_change_log", SyncChangeLog.objects.filter(user_id=user_id)),
+        ("sync_cursor", SyncCursor.objects.filter(user_id=user_id)),
+        ("export_jobs", ExportJob.objects.filter(user_id=user_id)),
+        ("entitlement_events", EntitlementEvent.objects.filter(user_id=user_id)),
+        ("user_entitlement", UserEntitlement.objects.filter(user_id=user_id)),
+        ("feed_subscriptions", FeedSubscription.objects.filter(user_id=user_id)),
+        ("import_jobs", ImportJob.objects.filter(user_id=user_id)),
+        ("library_items", LibraryItem.objects.filter(user_id=user_id)),
+        ("translation_jobs", TranslationJob.objects.filter(user_id=user_id)),
+        ("translation_quota_ledgers", TranslationQuotaLedger.objects.filter(user_id=user_id)),
+        ("user_language_preferences", UserLanguagePreference.objects.filter(user_id=user_id)),
+        (
+            "private_translation_segments",
+            TranslationSegment.objects.filter(
+                artifact__visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                artifact__owner_user_id=user_id,
+            ),
+        ),
+        (
+            "private_translations",
+            TranslationArtifact.objects.filter(
+                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                owner_user_id=user_id,
+            ),
+        ),
+        (
+            "private_transcripts",
+            TranscriptDocument.objects.filter(
+                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                owner_user_id=user_id,
+            ),
+        ),
+        (
+            "private_articles",
+            CanonicalArticle.objects.filter(
+                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                owner_user_id=user_id,
+            ),
+        ),
+        (
+            "content_migration_ledger",
+            ContentMigrationLedger.objects.filter(owner_user_id=user_id),
+        ),
+    ):
+        count, _ = qs.delete()
+        pg_deleted[label] = count
 
-    Fails closed (rolling back PG deletion) if any owner storage key cannot be verified empty.
+    pg_deleted.update(_purge_extended_app_rows_if_present(user_id))
+
+    # Delete UserProfile itself (Zone B identity; cascades any remaining FK-owned rows).
+    user_count, _ = UserProfile.objects.filter(id=user_id).delete()
+    pg_deleted["user_profile"] = user_count
+    return pg_deleted
+
+
+def _purge_owner_application_storage(*, user: UserProfile) -> OwnerStoragePurgeResult:
+    """Purge ONLY the target owner's private/export R2 prefixes and Zone B/C PG rows.
+
+    Runs R2 deletion & empty verification OUTSIDE transaction.atomic() so no DB locks are
+    held during network storage I/O. Fails closed before touching Postgres if any owner
+    storage key cannot be verified empty, preserving retryability with zero partial PG deletion.
     Never creates fabricated ErasureAuditReceipt rows or claims Clerk/Apple/processor erasure.
     """
     user_id = user.id
+    deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(user_id)
+    if not r2_verified_empty:
+        raise RuntimeError("Owner storage could not be verified empty.")
+
     with transaction.atomic():
-        pg_deleted: dict[str, int] = {}
-        for label, qs in (
-            ("notes", Note.objects.filter(user_id=user_id)),
-            ("highlights", Highlight.objects.filter(user_id=user_id)),
-            ("listening_progress", ListeningProgress.objects.filter(user_id=user_id)),
-            ("reading_history", ReadingHistoryEvent.objects.filter(user_id=user_id)),
-            ("sync_change_log", SyncChangeLog.objects.filter(user_id=user_id)),
-            ("sync_cursor", SyncCursor.objects.filter(user_id=user_id)),
-            ("export_jobs", ExportJob.objects.filter(user_id=user_id)),
-            ("entitlement_events", EntitlementEvent.objects.filter(user_id=user_id)),
-            ("user_entitlement", UserEntitlement.objects.filter(user_id=user_id)),
-            ("feed_subscriptions", FeedSubscription.objects.filter(user_id=user_id)),
-            ("import_jobs", ImportJob.objects.filter(user_id=user_id)),
-            ("library_items", LibraryItem.objects.filter(user_id=user_id)),
-            ("translation_jobs", TranslationJob.objects.filter(user_id=user_id)),
-            ("translation_quota_ledgers", TranslationQuotaLedger.objects.filter(user_id=user_id)),
-            ("user_language_preferences", UserLanguagePreference.objects.filter(user_id=user_id)),
-            (
-                "private_translation_segments",
-                TranslationSegment.objects.filter(
-                    artifact__visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    artifact__owner_user_id=user_id,
-                ),
-            ),
-            (
-                "private_translations",
-                TranslationArtifact.objects.filter(
-                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    owner_user_id=user_id,
-                ),
-            ),
-            (
-                "private_transcripts",
-                TranscriptDocument.objects.filter(
-                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    owner_user_id=user_id,
-                ),
-            ),
-            (
-                "private_articles",
-                CanonicalArticle.objects.filter(
-                    visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-                    owner_user_id=user_id,
-                ),
-            ),
-            (
-                "content_migration_ledger",
-                ContentMigrationLedger.objects.filter(owner_user_id=user_id),
-            ),
-        ):
-            count, _ = qs.delete()
-            pg_deleted[label] = count
-
-        pg_deleted.update(_purge_extended_app_rows_if_present(user_id))
-
-        # Delete UserProfile itself (Zone B identity; cascades any remaining FK-owned rows).
-        user_count, _ = UserProfile.objects.filter(id=user_id).delete()
-        pg_deleted["user_profile"] = user_count
-
-        deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(
-            user_id
-        )
-        if not r2_verified_empty:
-            raise RuntimeError("Owner storage could not be verified empty.")
+        pg_deleted = _purge_owner_pg_rows(user_id)
 
     return OwnerStoragePurgeResult(
         pg_rows_deleted=pg_deleted,
@@ -2016,7 +2748,29 @@ def execute_verified_account_erasure(
         http_client=http_client,
     )
 
-    # Step 2: Atomically purge Zone B/C Postgres rows & R2 objects, then persist request + receipt.
+    # Step 2: Check idempotency/existence before touching R2, then purge R2 OUTSIDE any DB tx.
+    existing_req = ErasureRequest.objects.filter(user_id=user_id).first()
+    if existing_req is not None:
+        existing_receipt = ErasureAuditReceipt.objects.filter(
+            erasure_request_id=existing_req.id
+        ).first()
+        if (
+            existing_req.status == ErasureRequest.Status.COMPLETED
+            and existing_receipt is not None
+        ):
+            return existing_req, existing_receipt
+        raise RuntimeError("An incomplete erasure request already exists for this account.")
+
+    if not UserProfile.objects.filter(id=user_id).exists():
+        raise RuntimeError("Account profile no longer exists for erasure.")
+
+    # Purge & verify R2 prefixes completely OUTSIDE transaction.atomic() so no DB locks
+    # are held during storage I/O. Fails closed before touching PG if any key remains.
+    deleted_prefixes, r2_deleted_count, r2_verified_empty = _purge_r2_prefixes_for_user(user_id)
+    if not r2_verified_empty:
+        raise RuntimeError("Owner storage could not be verified empty.")
+
+    # Step 3: Short pure-Postgres transaction to purge Zone B/C rows and persist request + receipt.
     user_id_sha256 = hashlib.sha256(f"readerpod-erasure:{user_id}".encode()).hexdigest()
 
     with transaction.atomic():
@@ -2036,7 +2790,7 @@ def execute_verified_account_erasure(
         if locked_user is None:
             raise RuntimeError("Account profile no longer exists for erasure.")
 
-        purge_result = _purge_owner_application_storage(user=locked_user)
+        pg_deleted = _purge_owner_pg_rows(user_id)
 
         erasure_req = ErasureRequest.objects.create(
             user_id=user_id,
@@ -2048,10 +2802,10 @@ def execute_verified_account_erasure(
         receipt = ErasureAuditReceipt.objects.create(
             erasure_request_id=erasure_req.id,
             user_id_sha256=user_id_sha256,
-            pg_rows_deleted_json=purge_result.pg_rows_deleted,
-            r2_deleted_prefixes_json=purge_result.deleted_r2_prefixes,
-            r2_objects_deleted=purge_result.r2_objects_deleted,
-            r2_verified_empty=purge_result.r2_verified_empty,
+            pg_rows_deleted_json=pg_deleted,
+            r2_deleted_prefixes_json=deleted_prefixes,
+            r2_objects_deleted=r2_deleted_count,
+            r2_verified_empty=r2_verified_empty,
             clerk_deleted=True,
         )
 
