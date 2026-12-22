@@ -6894,8 +6894,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         this.handleFetch(request, effectiveEnv, ctx, observation)
       );
       let productPath = "";
-      try { productPath = decodeURIComponent(new URL(request.url).pathname).replace(/\/+$/, ""); }
-      catch { /* Malformed paths have already been rejected. */ }
+      try {
+        productPath = decodeURIComponent(new URL(request.url).pathname)
+          .replace(/\/{2,}/g, "/")
+          .replace(/\/+$/, "");
+      } catch { /* Malformed paths have already been rejected. */ }
       if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
         response = hideSignedProductFromSharedCaches(response, productPath);
       }
@@ -6922,8 +6925,11 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     // This Django service route is reached through the internal adapter only.
     let endpointPath: string;
-    try { endpointPath = decodeURIComponent(url.pathname).replace(/\/+$/, ""); }
-    catch { return Response.json({code: "invalid_path"}, {status: 400}); }
+    try {
+      endpointPath = decodeURIComponent(url.pathname)
+        .replace(/\/{2,}/g, "/")
+        .replace(/\/+$/, "");
+    } catch { return Response.json({code: "invalid_path"}, {status: 400}); }
     if (
       endpointPath === "/v1/internal/release-ready" ||
       endpointPath === OWNER_SESSION_PATH ||
@@ -6979,7 +6985,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
 
     let verifiedApiUserId: string | undefined;
     let verifiedApiTokenScopes: string[] | undefined;
-    if (url.pathname.startsWith("/v1/") && extractPersonalApiToken(request)) {
+    if (endpointPath.startsWith("/v1/") && extractPersonalApiToken(request)) {
       const verified = await verifyPersonalApiToken(request, env);
       if (!verified.ok || !verified.userId) {
         return Response.json(
@@ -7025,10 +7031,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
 
     let productSubject: string | undefined;
-    const collapsedEndpointPath = endpointPath.replace(/\/{2,}/g, "/");
     const manualFeedRefreshMatch =
       request.method === "POST" && endpointPath.startsWith("/v1/")
-        ? FEED_SUBSCRIPTION_REFRESH_PATH_RE.exec(collapsedEndpointPath)
+        ? FEED_SUBSCRIPTION_REFRESH_PATH_RE.exec(endpointPath)
         : null;
     const retiredIntegrationPath = RETIRED_EXPORT.test(endpointPath) ||
       endpointPath === "/v1/integrations/kindle/send" || endpointPath === "/v1/integrations/sync/notion" ||

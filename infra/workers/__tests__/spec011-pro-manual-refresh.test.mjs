@@ -424,6 +424,23 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
       message: "Manual source refresh is currently disabled.",
     });
 
+    // 6. Admitted active owner with double leading slash (POST //v1/...) when disabled -> 404 FEATURE_DISABLED (never forwarded to Django!)
+    const doubleSlashAuthedDisabled = await worker.fetch(
+      new Request(`https://api.getreaderpod.app//v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PRO_USER_A}` },
+      }),
+      envFalse,
+      { waitUntil() {} }
+    );
+    assert.equal(doubleSlashAuthedDisabled.status, 404);
+    assert.equal(doubleSlashAuthedDisabled.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(doubleSlashAuthedDisabled.headers.get("Vary"), "Authorization");
+    assert.deepEqual(await doubleSlashAuthedDisabled.json(), {
+      code: "FEATURE_DISABLED",
+      message: "Manual source refresh is currently disabled.",
+    });
+
     assert.equal(doHarness.requests.length, 0, "Disabled flag must make 0 DO calls");
     assert.equal(
       djangoCalls.some((c) => c.pathname !== OWNER_SESSION_PATH),
@@ -432,6 +449,50 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     );
     assert.equal(queueMessages.length, 0, "Disabled flag must enqueue 0 RSS_QUEUE messages");
     assert.equal(rcCalls.length, 0, "Disabled flag must make 0 RevenueCat calls");
+  });
+
+  it("blocks double-leading-slash internal blocklist probes at Edge (404, 0 Django calls) and routes enabled //v1/... refresh to 202", async (t) => {
+    const { baseEnv, djangoCalls, queueMessages } = setupPhase4Fixture(t);
+
+    // 1. Unauthenticated //v1/... probes against Edge-blocklisted internal routes MUST return 404 with 0 Django calls
+    const blockedProbes = [
+      ["GET", "//v1/internal/accounts/product-session"],
+      ["GET", "//v1/internal/release-ready"],
+      ["POST", "//v1/extended/internal/newsletters/inbound"],
+      ["GET", "//v1/library/imports/existing-readable"],
+    ];
+    for (const [method, path] of blockedProbes) {
+      const resp = await worker.fetch(
+        new Request(`https://api.getreaderpod.app${path}`, { method }),
+        baseEnv,
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 404, `${method} ${path} must be blocked at Edge with 404`);
+      assert.deepEqual(await resp.json(), { code: "not_found" });
+    }
+    assert.equal(djangoCalls.length, 0, "Double-slash internal probes must make 0 Django calls");
+    assert.equal(queueMessages.length, 0);
+
+    // 2. Authenticated POST //v1/feeds/subscriptions/{id}/refresh when enabled -> handled by Edge refresh -> 202 Accepted
+    const enabledDoubleSlash = await worker.fetch(
+      new Request(`https://api.getreaderpod.app//v1/feeds/subscriptions/${SUB_A_SHARED}/refresh`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${PRO_USER_A}` },
+      }),
+      baseEnv,
+      { waitUntil() {} }
+    );
+    assert.equal(enabledDoubleSlash.status, 202);
+    const body = await enabledDoubleSlash.json();
+    assert.equal(body.status, "queued");
+    assert.equal(body.subscription_id, SUB_A_SHARED);
+    assert.equal(body.feed_source_id, FEED_SOURCE_SHARED);
+    assert.equal(queueMessages.length, 1);
+    assert.equal(
+      djangoCalls.some((c) => c.pathname.endsWith("/refresh")),
+      false,
+      "Authenticated //v1/.../refresh must never fall through to Django proxy"
+    );
   });
 
   it("fails closed with 401 on unauthenticated, invalid-token, and held accounts", async (t) => {
@@ -941,7 +1002,7 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     assert.equal(recoveredBody.allowed, true);
     assert.equal(recoveredBody.triggered_at_ms, t0 + 900_000);
 
-    // 3. Compare-and-delete release refuses mismatched user_id or timestamp, and deletes exact match
+    // 3. Compare-and-delete release refuses mismatched user_id OR mismatched last_triggered_at_ms, and deletes exact match
     const wrongUserRelease = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -953,6 +1014,26 @@ describe("Spec 011 Phase 4 (T021) — Pro Single-Source Manual Refresh With 15-M
     });
     assert.equal(wrongUserRelease.status, 200);
     assert.deepEqual(await wrongUserRelease.json(), { released: false });
+
+    const wrongTimestampRelease = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        feed_source_id: FEED_SOURCE_SHARED,
+        user_id: PRO_USER_B,
+        last_triggered_at_ms: t0 + 899_000,
+      }),
+    });
+    assert.equal(wrongTimestampRelease.status, 200);
+    assert.deepEqual(await wrongTimestampRelease.json(), { released: false });
+    assert.equal(
+      doHarness
+        .getInstance(gateKey)
+        .db.prepare("SELECT COUNT(*) AS cnt FROM source_refresh_cooldown WHERE feed_source_id = ?")
+        .get(FEED_SOURCE_SHARED).cnt,
+      1,
+      "Mismatched last_triggered_at_ms with matching user_id must leave cooldown row intact"
+    );
 
     const exactRelease = await stub.fetch(`https://quota-do.internal${FEED_REFRESH_COOLDOWN_RELEASE_PATH}`, {
       method: "POST",
