@@ -20,6 +20,7 @@ import {
   exportNotebookMarkdown,
   formatPublishDate,
 } from '../lib/format';
+import { sanitizeLinkHref } from '../lib/highlightRenderer';
 import { useTheme } from '../lib/theme';
 import { useToast } from '../lib/toast';
 import { computeSelectionAnchor, type SelectionAnchor } from '../lib/utf16';
@@ -623,16 +624,18 @@ export function ReaderPage() {
               />
             </button>
 
-            <a
-              href={item.article.canonical_url}
-              target="_blank"
-              rel="noopener noreferrer"
-              aria-label="Open original article"
-              title="Open original"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <ExternalLink className="h-4 w-4" />
-            </a>
+            {sanitizeLinkHref(item.article.canonical_url) && (
+              <a
+                href={sanitizeLinkHref(item.article.canonical_url)!}
+                target="_blank"
+                rel="noopener noreferrer"
+                aria-label="Open original article"
+                title="Open original"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ExternalLink className="h-4 w-4" />
+              </a>
+            )}
 
             <div className="relative">
               <button

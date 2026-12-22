@@ -1048,6 +1048,10 @@ def create_browser_extension_highlight_endpoint(
             dom_html=payload.dom_html,
             idempotency_key=idempotency_key.strip(),
         )
+    except InvalidExtensionKeyError as exc:
+        return _private_json({"error_code": "invalid_idempotency_key", "message": str(exc)}, status=400)
+    except InvalidAuthorizedCaptureError as exc:
+        return _private_json({"error_code": "content_not_ready", "message": str(exc)}, status=400)
     except ExtensionPayloadTooLargeError as exc:
         return _private_json({"error_code": "payload_too_large", "message": str(exc)}, status=413)
     except ExtractionPolicyBlockedError as exc:

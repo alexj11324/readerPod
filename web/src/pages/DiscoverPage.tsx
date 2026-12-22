@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Bookmark, Check, ExternalLink } from 'lucide-react';
 import { AppShell } from '../components/AppShell';
+import { sanitizeLinkHref } from '../lib/highlightRenderer';
 import { useApi } from '../lib/useApi';
 import { useToast } from '../lib/toast';
 import type { DiscoverCard, DiscoverSection } from '../types/api';
@@ -143,15 +144,17 @@ export function DiscoverPage() {
                           {authorNames || card.reason.label}
                         </span>
                         <div className="flex shrink-0 items-center gap-1.5">
-                          <a
-                            href={card.canonical_url}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            aria-label={`Open ${card.title}`}
-                            className="rounded-full p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                          >
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </a>
+                          {sanitizeLinkHref(card.canonical_url) && (
+                            <a
+                              href={sanitizeLinkHref(card.canonical_url)!}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              aria-label={`Open ${card.title}`}
+                              className="rounded-full p-1.5 text-[var(--text-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                            >
+                              <ExternalLink className="h-3.5 w-3.5" />
+                            </a>
+                          )}
                           <button
                             type="button"
                             onClick={() => void handleSaveCard(card)}

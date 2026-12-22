@@ -304,7 +304,19 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     };
 
     const forwardedBodies = [];
+    const meChecks = [];
     setContainerFetchForTests(async (req) => {
+      const reqPath = new URL(req.url).pathname;
+      if (req.method === "GET" && reqPath === "/v1/extended/extensions/me") {
+        meChecks.push(req.headers.get("Authorization"));
+        return Response.json(
+          {
+            user_id: SAMPLE_UUID,
+            scopes: ["import:write", "highlights:read", "highlights:write"],
+          },
+          { status: 200 }
+        );
+      }
       forwardedBodies.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         auth: req.headers.get("Authorization"),
@@ -423,11 +435,148 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     assert.equal(forwardedBodies[1].body.pre_extracted.title, "Public Edge Essay");
     assert.equal(forwardedBodies[1].body.pre_extracted.access_state, "public_full");
     assert.equal(forwardedBodies[1].body.pre_extracted.content_format, "markdown_v1");
+    assert.equal(meChecks.length, 2, "Each non-trusted import must verify extension token before Edge extraction");
+  });
+
+  it("fails closed before Edge origin fetch or R2 work when extension Bearer token is invalid (401), lacks import:write scope (403), or auth verification fails (503/504)", async (t) => {
+    resetEdgeRateLimitStoreForTests();
+    const r2Ops = [];
+    const bucket = {
+      async get(key) {
+        r2Ops.push({ op: "get", key });
+        return null;
+      },
+      async head(key) {
+        r2Ops.push({ op: "head", key });
+        return null;
+      },
+      async put(key) {
+        r2Ops.push({ op: "put", key });
+        return { key };
+      },
+      async delete(key) {
+        r2Ops.push({ op: "delete", key });
+      },
+      async list() {
+        return { objects: [], truncated: false };
+      },
+    };
+
+    const originalFetch = globalThis.fetch;
+    let originFetches = 0;
+    globalThis.fetch = async () => {
+      originFetches += 1;
+      throw new Error("Origin fetch MUST NOT happen when extension token fails pre-verification");
+    };
+
+    let importForwards = 0;
+    let meMode = "unauthorized";
+    setContainerFetchForTests(async (req) => {
+      const reqPath = new URL(req.url).pathname;
+      if (req.method === "GET" && reqPath === "/v1/extended/extensions/me") {
+        if (meMode === "unauthorized") {
+          return Response.json({ error_code: "unauthorized" }, { status: 401 });
+        }
+        if (meMode === "read_only") {
+          return Response.json({ scopes: ["highlights:read"] }, { status: 200 });
+        }
+        if (meMode === "error") {
+          return Response.json({ error_code: "internal_error" }, { status: 500 });
+        }
+        if (meMode === "timeout") {
+          const err = new Error("auth check timed out");
+          err.name = "TimeoutError";
+          throw err;
+        }
+      }
+      importForwards += 1;
+      return Response.json({ ok: true }, { status: 201 });
+    });
+    t.after(() => {
+      resetEdgeRateLimitStoreForTests();
+      globalThis.fetch = originalFetch;
+      setContainerFetchForTests(null);
+    });
+
+    const env = {
+      WORKER_SHARED_SECRET: "ext-edge-ssot-secret",
+      CONTENT_BUCKET: bucket,
+    };
+    const extOrigin = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+    const sendImport = (body, ipSuffix) =>
+      worker.fetch(
+        new Request("https://getreaderpod.app/v1/extended/extensions/imports", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer rp_ext_forged_or_revoked_001",
+            "Content-Type": "application/json",
+            "Idempotency-Key": `ext-fail-closed-${ipSuffix}`,
+            "CF-Connecting-IP": `198.51.100.${ipSuffix}`,
+            Origin: extOrigin,
+          },
+          body: JSON.stringify(body),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+
+    // 1. Invalid/revoked token (401) blocks BOTH url_only and authorized_dom with 0 origin/R2/import calls
+    meMode = "unauthorized";
+    for (const payload of [
+      { url: "https://open-journal.example.org/essays/blocked-1", capture_mode: "url_only" },
+      {
+        url: "https://members-only.example.org/blocked-2",
+        capture_mode: "authorized_dom",
+        dom_html: "<article><h1>Secret</h1><p>Should not be parsed for an invalid token.</p></article>",
+      },
+    ]) {
+      const resp = await sendImport(payload, "41");
+      assert.equal(resp.status, 401);
+      assert.equal((await resp.json()).error_code, "unauthorized");
+      assert.equal(resp.headers.get("Cache-Control"), "private, no-store");
+      assert.equal(resp.headers.get("Access-Control-Allow-Origin"), extOrigin);
+    }
+
+    // 2. Token without import:write scope fails closed with 403 insufficient_scope
+    meMode = "read_only";
+    const forbidden = await sendImport(
+      { url: "https://open-journal.example.org/essays/blocked-3", capture_mode: "url_only" },
+      "42"
+    );
+    assert.equal(forbidden.status, 403);
+    assert.equal((await forbidden.json()).error_code, "insufficient_scope");
+    assert.equal(forbidden.headers.get("Cache-Control"), "private, no-store");
+
+    // 3. Upstream Django 500 during auth check fails closed with 503
+    meMode = "error";
+    const unavailable = await sendImport(
+      { url: "https://open-journal.example.org/essays/blocked-4", capture_mode: "url_only" },
+      "43"
+    );
+    assert.equal(unavailable.status, 503);
+    assert.equal((await unavailable.json()).error_code, "auth_verification_unavailable");
+
+    // 4. Upstream Django timeout during auth check fails closed with 504
+    meMode = "timeout";
+    const timedOut = await sendImport(
+      { url: "https://open-journal.example.org/essays/blocked-5", capture_mode: "url_only" },
+      "44"
+    );
+    assert.equal(timedOut.status, 504);
+    assert.equal((await timedOut.json()).error_code, "upstream_timeout");
+
+    assert.equal(originFetches, 0, "Zero origin fetches permitted for failed/unauthorized tokens");
+    assert.equal(r2Ops.length, 0, "Zero R2 reads or writes permitted for failed/unauthorized tokens");
+    assert.equal(importForwards, 0, "Django /imports must never be invoked when pre-check fails");
   });
 
   it("returns 504 upstream_timeout instead of uncaught 500 when Django container times out on extension imports", async (t) => {
     resetEdgeRateLimitStoreForTests();
-    setContainerFetchForTests(async () => {
+    setContainerFetchForTests(async (req) => {
+      if (req.method === "GET" && new URL(req.url).pathname === "/v1/extended/extensions/me") {
+        return Response.json({ scopes: ["import:write"] }, { status: 200 });
+      }
       const err = new Error("upstream timed out");
       err.name = "TimeoutError";
       throw err;

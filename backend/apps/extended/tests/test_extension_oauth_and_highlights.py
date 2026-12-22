@@ -1218,3 +1218,187 @@ def test_oauth_redirect_uri_strict_environment_isolation_and_browser_neutral_lab
     assert is_allowed_oauth_redirect_uri(local_cb) is True
     assert is_allowed_oauth_redirect_uri(staging_cb) is False
     assert is_allowed_oauth_redirect_uri(evil_workers_cb) is False
+
+
+@pytest.mark.django_db
+def test_authorized_dom_preextracted_replaces_failed_stored_edition_and_emits_sync_deltas(
+    unified_client, ext_users, settings
+):
+    """Regression test for Findings #2, #3, #4:
+    1) Trusted Edge pre_extracted replaces an existing failed stored private edition (content_version 1 -> 2).
+    2) authorized_dom create, public->private upgrade (including re-pointed Highlight), emit SyncChangeLog deltas.
+    3) POST /extensions/highlights auto-save with unreadable media-only dom_html returns HTTP 400 (never 500).
+    """
+    from apps.extraction.markdown_content import sha256_text
+    from apps.extraction.security import canonicalize_url
+
+    settings.WORKER_SHARED_SECRET = "edge-regression-secret"
+    alice = ext_users["alice"]
+    alice_ext = _issue_full_oauth_token(unified_client, "clerk-alice")["access_token"]
+
+    # 1. Seed a failed stored private v1 edition (stored=True, access_state=FETCH_FAILED)
+    target_url = "https://private-briefing.example.org/issue-42"
+    canonical_url, url_hash = canonicalize_url(target_url)
+    article = CanonicalArticle.objects.create(
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner_user=alice,
+        url_hash=url_hash,
+        canonical_url=canonical_url,
+        source_domain="private-briefing.example.org",
+        source_type=CanonicalArticle.SourceType.WEB,
+        title="Broken Placeholder",
+        access_state=CanonicalArticle.AccessState.FETCH_FAILED,
+        fallback_reason="http_403",
+        content_version=1,
+    )
+    article_content_repo.write_article_content(
+        article,
+        markdown_body="# Old broken stub\n",
+        sidecar={"schema_version": 1, "blocks": []},
+        detected_language="en",
+        save_article=True,
+    )
+    existing_item = LibraryItem.objects.create(
+        user=alice,
+        article=article,
+        state=LibraryItem.State.QUEUE,
+        saved_via=LibraryItem.SavedVia.BROWSER_EXTENSION,
+        import_status=LibraryItem.ImportStatus.FAILED,
+        idempotency_key="seed-failed-priv-01",
+    )
+
+    fresh_md = "# Recovered Subscriber Issue\n\nFull member-only analysis captured from the browser.\n"
+    replace_resp = unified_client.post(
+        "/extended/extensions/imports",
+        json={
+            "url": target_url,
+            "capture_mode": "authorized_dom",
+            "page_title": "Recovered Subscriber Issue",
+            "tags": ["briefing"],
+            "pre_extracted": {
+                "canonical_url": canonical_url,
+                "title": "Recovered Subscriber Issue",
+                "authors": ["Elena Rostova"],
+                "detected_language": "en",
+                "word_count": 12,
+                "access_state": "public_full",
+                "content_format": "markdown_v1",
+                "markdown_body": fresh_md,
+                "content_sha256": sha256_text(fresh_md),
+                "extractor_provider": "edge_defuddle",
+                "blocks": [
+                    {
+                        "locator_id": "blk_v1_0000_00000001",
+                        "block_type": "heading",
+                        "plain_text": "Recovered Subscriber Issue",
+                        "level": 1,
+                    },
+                    {
+                        "locator_id": "blk_v1_0001_00000002",
+                        "block_type": "paragraph",
+                        "plain_text": "Full member-only analysis captured from the browser.",
+                    },
+                ],
+            },
+        },
+        headers={
+            "Authorization": f"Bearer {alice_ext}",
+            "Idempotency-Key": "replace-failed-priv-02",
+            "X-Worker-Secret": "edge-regression-secret",
+        },
+    )
+    assert replace_resp.status_code == 200, replace_resp.content
+    assert replace_resp.json()["import_status"] == "ready"
+    assert replace_resp.json()["visibility_zone"] == "private"
+    article.refresh_from_db()
+    existing_item.refresh_from_db()
+    assert article.content_version == 2
+    assert article.access_state == CanonicalArticle.AccessState.AUTHORIZED_FULL
+    assert article.fallback_reason is None
+    assert article.title == "Recovered Subscriber Issue"
+    assert article.authors == ["Elena Rostova"]
+    assert existing_item.import_status == LibraryItem.ImportStatus.READY
+    stored_v2 = article_content_repo.read_article_content(article, requesting_user_id=alice.id)
+    assert stored_v2 is not None
+    assert any(
+        "Full member-only analysis captured from the browser." in str(b.get("plain_text", ""))
+        for b in stored_v2["blocks"]
+    )
+    assert SyncChangeLog.objects.filter(
+        user=alice,
+        entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+        entity_id=existing_item.id,
+        operation=SyncChangeLog.Operation.UPSERT,
+    ).exists()
+
+    # 2. Public url_only save + highlight -> authorized_dom upgrade emits SyncChangeLog for item AND re-pointed highlight
+    upgrade_url = "https://hybrid-journal.example.org/deep-dive"
+    pub_resp = unified_client.post(
+        "/extended/extensions/imports",
+        json={"url": upgrade_url, "capture_mode": "url_only", "page_title": "Hybrid Essay"},
+        headers={"Authorization": f"Bearer {alice_ext}", "Idempotency-Key": "hybrid-pub-01"},
+    )
+    assert pub_resp.status_code == 201
+    pub_item_id = pub_resp.json()["library_item_id"]
+    pub_article_id = pub_resp.json()["article_id"]
+
+    hl_resp = unified_client.post(
+        "/extended/extensions/highlights",
+        json={
+            "library_item_id": pub_item_id,
+            "quoted_text": "Important thesis from the public preview.",
+            "color": "blue",
+        },
+        headers={"Authorization": f"Bearer {alice_ext}", "Idempotency-Key": "hybrid-hl-01"},
+    )
+    assert hl_resp.status_code == 201
+    hl_id = hl_resp.json()["highlight"]["id"]
+
+    before_upgrade_seq = (
+        SyncChangeLog.objects.filter(user=alice).order_by("-seq").values_list("seq", flat=True).first()
+        or 0
+    )
+    upgrade_resp = unified_client.post(
+        "/extended/extensions/imports",
+        json={
+            "url": upgrade_url,
+            "capture_mode": "authorized_dom",
+            "page_title": "Hybrid Essay",
+            "dom_html": "<article><h1>Hybrid Essay</h1><p>Important thesis from the public preview. Full subscriber body follows.</p></article>",
+        },
+        headers={"Authorization": f"Bearer {alice_ext}", "Idempotency-Key": "hybrid-priv-02"},
+    )
+    assert upgrade_resp.status_code == 200, upgrade_resp.content
+    priv_article_id = upgrade_resp.json()["article_id"]
+    assert priv_article_id != pub_article_id
+
+    post_upgrade_changes = list(
+        SyncChangeLog.objects.filter(user=alice, seq__gt=before_upgrade_seq).order_by("seq")
+    )
+    assert any(
+        c.entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM
+        and str(c.entity_id) == pub_item_id
+        and c.payload_json.get("article_id") == priv_article_id
+        for c in post_upgrade_changes
+    ), "Upgraded authorized_dom library_item must emit SyncChangeLog with new private article_id"
+    assert any(
+        c.entity_type == SyncChangeLog.EntityType.HIGHLIGHT
+        and str(c.entity_id) == hl_id
+        and c.payload_json.get("article_id") == priv_article_id
+        for c in post_upgrade_changes
+    ), "Re-pointed highlight must emit SyncChangeLog with new private article_id"
+
+    # 3. POST /extensions/highlights auto-save with media-only unreadable dom_html returns 400 (never 500)
+    bad_hl_resp = unified_client.post(
+        "/extended/extensions/highlights",
+        json={
+            "url": "https://media-only.example.org/gallery-9",
+            "page_title": "Gallery",
+            "quoted_text": "Caption text",
+            "dom_html": "<div><img src='https://media-only.example.org/photo.jpg' alt='' /></div>",
+        },
+        headers={"Authorization": f"Bearer {alice_ext}", "Idempotency-Key": "media-only-hl-01"},
+    )
+    assert bad_hl_resp.status_code == 400, bad_hl_resp.content
+    assert bad_hl_resp.json()["error_code"] == "content_not_ready"
+    assert bad_hl_resp["Cache-Control"] == "private, no-store"

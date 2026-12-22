@@ -45,8 +45,17 @@ from apps.extended.models import (
     GmailConnection,
     NewsletterAlias,
 )
+from apps.extraction.locators import (
+    ALLOWED_BLOCK_TYPES,
+    LOCATOR_ANY_RE,
+    LOCATOR_BLOCK_RE,
+    build_content_blocks,
+)
 from apps.extraction.markdown_content import (
+    CONTENT_FORMAT_MARKDOWN_V1,
     html_to_canonical_markdown,
+    parse_markdown_to_canonical_document,
+    sha256_text,
     verify_text_quote_selector,
 )
 from apps.extraction.models import ImportJob
@@ -57,6 +66,7 @@ from apps.extraction.security import (
 )
 from apps.library.import_processing import (
     ARTICLE_EXTRACTION_UPDATE_FIELDS,
+    _normalize_article_authors,
     article_has_stored_content,
     compute_word_count_from_blocks,
     finish_unreadable_web_import,
@@ -73,9 +83,14 @@ from apps.library.storage import (
     build_r2_content_key,
     content_store,
     effective_article_metadata,
+    is_failed_fetch,
 )
 from apps.sync.models import SyncChangeLog
-from apps.sync.service import append_library_item_change, lock_change_stream
+from apps.sync.service import (
+    append_highlight_change,
+    append_library_item_change,
+    lock_change_stream,
+)
 
 PDF_MAX_BYTES = 50 * 1024 * 1024
 EPUB_MAX_BYTES = 100 * 1024 * 1024
@@ -1224,95 +1239,78 @@ def _merge_resaved_library_item(
     return False
 
 
-def _persist_authorized_dom_content(
-    *,
-    article: CanonicalArticle,
-    item: LibraryItem,
-    dom_html: str | None,
-    canonical_url: str,
-    page_title: str | None,
-    pre_extracted: Any | None,
-    job: ImportJob | None,
-) -> None:
-    from apps.library.api import _apply_preextracted_content
+def _prepare_preextracted_authorized_dom(
+    pre_extracted: Any,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]] | None, list[dict[str, Any]]]:
+    """Parse Edge pre-extracted content outside the DB lock for private authorized_dom saves."""
+    if is_failed_fetch(
+        getattr(pre_extracted, "access_state", None),
+        getattr(pre_extracted, "fallback_reason", None),
+    ):
+        return None, None, []
 
-    if pre_extracted is not None and job is not None:
-        # Ensure Zone C authorized DOM imports always persist with authorized_full when readable
-        if pre_extracted.access_state == CanonicalArticle.AccessState.PUBLIC_FULL:
-            pre_extracted = pre_extracted.model_copy(
-                update={"access_state": CanonicalArticle.AccessState.AUTHORIZED_FULL}
-            )
-        applied = _apply_preextracted_content(
-            article=article,
-            item=item,
-            job=job,
-            preextracted=pre_extracted,
+    use_markdown = (
+        getattr(pre_extracted, "content_format", None) == CONTENT_FORMAT_MARKDOWN_V1
+        and getattr(pre_extracted, "markdown_body", None) is not None
+        and bool(str(pre_extracted.markdown_body).strip())
+    )
+    if use_markdown and getattr(pre_extracted, "content_sha256", None):
+        normalized_md = str(pre_extracted.markdown_body).replace("\r\n", "\n").replace("\r", "\n")
+        if sha256_text(normalized_md) != str(pre_extracted.content_sha256).strip().lower():
+            use_markdown = False
+
+    if use_markdown:
+        parsed_doc = parse_markdown_to_canonical_document(
+            str(pre_extracted.markdown_body or ""),
+            sidecar=getattr(pre_extracted, "sidecar", None),
         )
-        if applied:
-            if page_title and page_title.strip() and (
-                not article.title or article.title == canonical_url
-            ):
-                article.title = page_title.strip()
-                article.save(update_fields=["title", "updated_at"])
-            return
+        blocks = list(parsed_doc.get("blocks") or [])
+        return parsed_doc, None, blocks
 
-    if not dom_html or not dom_html.strip():
-        return
+    raw_pre_blocks = list(getattr(pre_extracted, "blocks", None) or [])
+    raw_blocks: list[dict[str, Any]] = []
+    valid_incoming_locators: list[str | None] = []
+    for blk in raw_pre_blocks:
+        block_type = blk.block_type if hasattr(blk, "block_type") else blk.get("block_type")
+        if block_type not in ALLOWED_BLOCK_TYPES:
+            continue
+        rich_spans = getattr(blk, "rich_spans", None) if hasattr(blk, "rich_spans") else blk.get("rich_spans")
+        raw_entry: dict[str, Any] = {
+            "block_type": block_type,
+            "plain_text": getattr(blk, "plain_text", "") if hasattr(blk, "plain_text") else blk.get("plain_text", ""),
+            "level": getattr(blk, "level", None) if hasattr(blk, "level") else blk.get("level"),
+            "media_ref": getattr(blk, "media_ref", None) if hasattr(blk, "media_ref") else blk.get("media_ref"),
+            "rich_spans": [
+                sp.model_dump() if hasattr(sp, "model_dump") else dict(sp)
+                for sp in (rich_spans or [])
+            ],
+        }
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            val = getattr(blk, meta_key, None) if hasattr(blk, meta_key) else (blk.get(meta_key) if isinstance(blk, dict) else None)
+            if val is not None:
+                raw_entry[meta_key] = val
+        raw_blocks.append(raw_entry)
+        loc = getattr(blk, "locator_id", None) if hasattr(blk, "locator_id") else (blk.get("locator_id") if isinstance(blk, dict) else None)
+        valid_incoming_locators.append(str(loc) if loc else None)
 
-    doc = html_to_canonical_markdown(dom_html, base_url=canonical_url)
-    blocks = list(doc.get("blocks") or [])
-    resolved_title = (page_title or "").strip()
-    if not resolved_title:
-        for blk in blocks:
-            if blk.get("block_type") == "heading" and str(blk.get("plain_text") or "").strip():
-                resolved_title = str(blk["plain_text"]).strip()
-                break
-    detected_language = infer_language_from_blocks(blocks, resolved_title or article.title)
-    word_count = compute_word_count_from_blocks(blocks)
-    article_content_repo.write_article_content(
-        article,
-        markdown_body=doc["markdown_body"],
-        sidecar=doc["sidecar"],
-        detected_language=detected_language,
-        save_article=False,
-    )
-    if resolved_title:
-        article.title = resolved_title
-    article.word_count = word_count
-    article.detected_language = detected_language
-    article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
-    article.fallback_reason = None
-    article.save(
-        update_fields=[
-            "title",
-            "word_count",
-            "detected_language",
-            "access_state",
-            "fallback_reason",
-            "r2_content_key",
-            "content_json",
-            "content_format",
-            "r2_markdown_key",
-            "r2_sidecar_key",
-            "content_sha256",
-            "updated_at",
-        ]
-    )
-    item.import_status = (
-        LibraryItem.ImportStatus.READY
-        if has_readable_text_blocks(blocks)
-        else LibraryItem.ImportStatus.FALLBACK
-    )
-    item.save(update_fields=["import_status"])
-    if job is not None:
-        job.status = (
-            ImportJob.Status.COMPLETED
-            if item.import_status == LibraryItem.ImportStatus.READY
-            else ImportJob.Status.FALLBACK
-        )
-        job.provider_used = "django_authorized_dom"
-        job.completed_at = timezone.now()
-        job.save(update_fields=["status", "provider_used", "completed_at"])
+    if not raw_blocks:
+        return None, None, []
+
+    built_blocks = build_content_blocks(raw_blocks)
+    serialized_blocks: list[dict[str, Any]] = []
+    for idx, built in enumerate(built_blocks):
+        block_dict = built.to_dict()
+        incoming_locator = valid_incoming_locators[idx] if idx < len(valid_incoming_locators) else None
+        if incoming_locator and (
+            LOCATOR_BLOCK_RE.match(incoming_locator) or LOCATOR_ANY_RE.match(incoming_locator)
+        ):
+            block_dict["locator_id"] = incoming_locator
+        for meta_key in ("video_url", "embed_url", "duration_seconds", "provider", "type"):
+            if meta_key in raw_blocks[idx]:
+                block_dict[meta_key] = raw_blocks[idx][meta_key]
+        serialized_blocks.append(block_dict)
+
+    return None, serialized_blocks, serialized_blocks
 
 
 def import_from_browser_extension(
@@ -1358,18 +1356,20 @@ def import_from_browser_extension(
     matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
 
     # Pre-parse candidate blocks for authorized_dom outside the DB lock.
+    pre_parsed_doc: dict[str, Any] | None = None
+    pre_serialized_blocks: list[dict[str, Any]] | None = None
     candidate_doc: dict[str, Any] | None = None
     candidate_blocks: list[dict[str, Any]] = []
     if is_private:
         if pre_extracted is not None:
-            raw_pre_blocks = getattr(pre_extracted, "blocks", None) or []
-            candidate_blocks = [
-                blk.model_dump() if hasattr(blk, "model_dump") else dict(blk)
-                for blk in raw_pre_blocks
-            ]
-        elif effective_dom_html and effective_dom_html.strip():
+            pre_parsed_doc, pre_serialized_blocks, candidate_blocks = (
+                _prepare_preextracted_authorized_dom(pre_extracted)
+            )
+        if not has_readable_text_blocks(candidate_blocks) and effective_dom_html and effective_dom_html.strip():
             candidate_doc = html_to_canonical_markdown(effective_dom_html, base_url=canonical_url)
             candidate_blocks = list(candidate_doc.get("blocks") or [])
+            pre_parsed_doc = None
+            pre_serialized_blocks = None
 
     with transaction.atomic(), ExitStack() as unpublished:
         # The unique (user, key) row serializes retries, including requests for different URLs/modes.
@@ -1454,26 +1454,53 @@ def import_from_browser_extension(
                 )
                 .first()
             )
+            item_mutated = False
+            repointed_highlights: list[Highlight] = []
             if existing_private is not None:
                 deduplicated = True
                 item = existing_private
                 if item.article_id != article.id:
                     item.article = article
                     item.save(update_fields=["article"])
-                    Highlight.objects.filter(user=user, library_item=item).update(article=article)
-                _merge_resaved_library_item(
+                    now = timezone.now()
+                    repointed_highlights = list(
+                        Highlight.objects.filter(
+                            user=user, library_item=item, deleted_at__isnull=True
+                        )
+                    )
+                    Highlight.objects.filter(user=user, library_item=item).update(
+                        article=article, updated_at=now
+                    )
+                    for hl in repointed_highlights:
+                        hl.article = article
+                        hl.updated_at = now
+                    item_mutated = True
+                if _merge_resaved_library_item(
                     item,
                     tags=normalized_tags,
                     note=note,
                     state=target_state,
                     explicit_state=explicit_state,
-                )
+                ):
+                    item_mutated = True
             elif existing_ext_public is not None:
                 deduplicated = True
                 item = existing_ext_public
                 item.article = article
                 item.save(update_fields=["article"])
-                Highlight.objects.filter(user=user, library_item=item).update(article=article)
+                now = timezone.now()
+                repointed_highlights = list(
+                    Highlight.objects.filter(
+                        user=user, library_item=item, deleted_at__isnull=True
+                    )
+                )
+                Highlight.objects.filter(user=user, library_item=item).update(
+                    article=article, updated_at=now
+                )
+                for hl in repointed_highlights:
+                    hl.article = article
+                    hl.updated_at = now
+                item_mutated = True
                 _merge_resaved_library_item(
                     item,
                     tags=normalized_tags,
@@ -1497,6 +1524,7 @@ def import_from_browser_extension(
                     import_status=LibraryItem.ImportStatus.READY,
                     idempotency_key=idempotency_key,
                 )
+                item_mutated = True
             item.article = article
 
             accepted = article.access_state in {
@@ -1508,23 +1536,50 @@ def import_from_browser_extension(
                 if article_has_stored_content(article):
                     article.content_version += 1
                 unpublished.callback(article_content_repo.discard_unpublished_edition, article)
-                if pre_extracted is not None:
-                    pre_for_private = pre_extracted
-                    if pre_for_private.access_state == CanonicalArticle.AccessState.PUBLIC_FULL:
-                        pre_for_private = pre_for_private.model_copy(
-                            update={"access_state": CanonicalArticle.AccessState.AUTHORIZED_FULL}
-                        )
-                    applied = _apply_preextracted_content(
-                        article=article,
-                        item=item,
-                        job=receipt,
-                        preextracted=pre_for_private,
+                if pre_extracted is not None and (
+                    pre_parsed_doc is not None or pre_serialized_blocks is not None
+                ):
+                    raw_pre_title = (getattr(pre_extracted, "title", None) or "").strip()
+                    raw_page_title = (page_title or "").strip()
+                    resolved_title = raw_pre_title or raw_page_title or previous.title
+                    if raw_page_title and resolved_title == canonical_url:
+                        resolved_title = raw_page_title
+                    pre_lang = (getattr(pre_extracted, "detected_language", None) or "").strip()
+                    detected_language = (
+                        pre_lang
+                        or infer_language_from_blocks(candidate_blocks, resolved_title)
+                        or previous.detected_language
                     )
-                    if applied and page_title and page_title.strip() and (
-                        not article.title or article.title == canonical_url
-                    ):
-                        article.title = page_title.strip()
-                        article.save(update_fields=["title", "updated_at"])
+                    if pre_parsed_doc is not None:
+                        written = article_content_repo.write_article_content(
+                            article,
+                            parsed_doc=pre_parsed_doc,
+                            detected_language=detected_language,
+                            save_article=False,
+                        )
+                    else:
+                        assert pre_serialized_blocks is not None
+                        written = article_content_repo.write_article_content(
+                            article,
+                            blocks=pre_serialized_blocks,
+                            detected_language=detected_language,
+                            save_article=False,
+                        )
+                    written_blocks = list(written.get("blocks") or candidate_blocks)
+                    pre_authors = _normalize_article_authors(getattr(pre_extracted, "authors", None))
+                    pre_published_at = getattr(pre_extracted, "published_at", None)
+                    pre_word_count = getattr(pre_extracted, "word_count", None)
+                    article.title = resolved_title
+                    article.authors = pre_authors or previous.authors
+                    article.published_at = (
+                        pre_published_at if pre_published_at is not None else previous.published_at
+                    )
+                    article.detected_language = detected_language
+                    article.word_count = (
+                        int(pre_word_count)
+                        if pre_word_count is not None and pre_word_count >= 0
+                        else compute_word_count_from_blocks(written_blocks)
+                    )
                 else:
                     assert candidate_doc is not None
                     resolved_title = (page_title or "").strip() or previous.title
@@ -1544,18 +1599,32 @@ def import_from_browser_extension(
                         detected_language=detected_language,
                         save_article=False,
                     )
-                    article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
-                    article.fallback_reason = None
-                    article.save(
-                        update_fields=[
-                            *ARTICLE_EXTRACTION_UPDATE_FIELDS,
-                            "content_version",
-                            "published_at",
-                        ]
-                    )
+                article.access_state = CanonicalArticle.AccessState.AUTHORIZED_FULL
+                article.fallback_reason = None
+                article.save(
+                    update_fields=[
+                        *ARTICLE_EXTRACTION_UPDATE_FIELDS,
+                        "content_version",
+                        "published_at",
+                    ]
+                )
                 if item.import_status != LibraryItem.ImportStatus.READY:
                     item.import_status = LibraryItem.ImportStatus.READY
                     item.save(update_fields=["import_status"])
+                item_mutated = True
+
+            if item_mutated:
+                append_library_item_change(
+                    item,
+                    operation=SyncChangeLog.Operation.UPSERT,
+                    origin_device_id="server:extension",
+                )
+            for repointed in repointed_highlights:
+                append_highlight_change(
+                    repointed,
+                    operation=SyncChangeLog.Operation.UPSERT,
+                    origin_device_id="server:extension",
+                )
 
             receipt.provider_used = capture_mode
             receipt.status = ImportJob.Status.COMPLETED
