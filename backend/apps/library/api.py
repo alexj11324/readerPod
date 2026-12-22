@@ -94,7 +94,15 @@ SourceTypeLiteral = Literal[
 ]
 LibraryStateLiteral = Literal["inbox", "queue", "archive"]
 SavedViaRequestLiteral = Literal["manual", "share_extension", "authorized_web"]
-SavedViaLiteral = Literal["manual", "share_extension", "authorized_web", "rss", "file_import"]
+SavedViaLiteral = Literal[
+    "manual",
+    "share_extension",
+    "authorized_web",
+    "rss",
+    "file_import",
+    "browser_extension",
+    "newsletter_forwarding",
+]
 ImportStatusLiteral = Literal["queued", "processing", "ready", "fallback", "failed"]
 ImportJobStatusLiteral = Literal["queued", "fetching", "parsing", "completed", "fallback", "failed"]
 AccessStateLiteral = Literal[
@@ -196,6 +204,7 @@ class PreextractedBlockSchema(Schema):
 
 
 class PreextractedContentSchema(Schema):
+    canonical_url: str | None = None
     title: str | None = None
     authors: list[str] = Field(default_factory=list)
     published_at: datetime | None = None
@@ -246,6 +255,15 @@ class ImportJobSchema(Schema):
 class LibraryItemListResponseSchema(Schema):
     items: list[LibraryItemSchema]
     next_cursor: str | None = None
+
+
+class LibraryTagCountSchema(Schema):
+    name: str
+    count: int
+
+
+class LibraryTagListResponseSchema(Schema):
+    tags: list[LibraryTagCountSchema]
 
 
 class UpdateLibraryItemRequestSchema(Schema):
@@ -986,6 +1004,33 @@ def get_import_job_status(request: Any, job_id: UUID):
     if job is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Import job not found."))
     return Status(200, _serialize_import_job(job))
+
+
+@router.get(
+    "/tags",
+    response={200: LibraryTagListResponseSchema},
+    operation_id="listLibraryTags",
+)
+def list_library_tags(request: Any):
+    user = _get_current_user(request)
+    qs = LibraryItem.objects.filter(
+        Q(article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        | Q(article__owner_user=user),
+        user=user,
+    ).values_list("tags", flat=True)
+    counts: dict[str, int] = {}
+    for raw_tags in qs:
+        if not isinstance(raw_tags, list):
+            continue
+        for tag in _normalize_tags([str(t) for t in raw_tags if t is not None]):
+            counts[tag] = counts.get(tag, 0) + 1
+    ordered = sorted(counts.items(), key=lambda entry: (-entry[1], entry[0]))
+    return Status(
+        200,
+        LibraryTagListResponseSchema(
+            tags=[LibraryTagCountSchema(name=name, count=count) for name, count in ordered]
+        ),
+    )
 
 
 @router.get(

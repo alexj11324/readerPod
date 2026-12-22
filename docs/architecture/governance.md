@@ -8,7 +8,7 @@ ReaderPod strictly separates **locked architectural decisions** from **unverifie
 
 | Layer | Decided Baseline (Enforced Now) | Unverified Candidates (Require ADR + Verification) | Explicitly Prohibited |
 | :--- | :--- | :--- | :--- |
-| **Client Platform** | Native iOS & iPadOS in one shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass) | macOS native client (post-MVP spec only) | Flutter, React Native, KMP, full-app WebView shells, Android/Windows/Linux/standalone Web readers |
+| **Client Platform** | Native iOS & iPadOS in one shared Swift project (`SwiftUI` default + selective `UIKit`/`WebKit`/`TextKit`, restrained Liquid Glass); first-party **ReaderPod Web App** (`web/`, Cloudflare Workers Static Assets on `app.getreaderpod.app` via Service Binding to `readerpod-edge-gateway`) and **Chromium MV3 extension** (`extensions/readerpod-chromium/`, pure OAuth 2.0 PKCE + URL/authorized-DOM import + open-web `CSS.highlights` highlighting) | macOS native client (post-MVP spec only); Safari & Firefox Web Extension targets (deferred from `010`) | Flutter, React Native, KMP, full-app iOS/iPadOS WebView shells, Android/Windows/Linux native clients; manual API token paste in extension UI |
 | **Client Local Storage** | Offline-capable local persistence with strict user-data isolation and export/delete support | Local-only Realm Swift (maintained fork/edition) vs. SwiftData vs. GRDB/SQLite | Unmaintained Realm Sync cloud assumptions; blocking offline reading on network state |
 | **Backend Runtime** | Python + Django REST API (DRF where needed) | Async task granularity between Django endpoints and CF Workers/Workflows | Disabling Django async safety checks; warping ORM onto D1/SQLite (`django-cf`) |
 | **Primary Database** | PostgreSQL (`pgvector` evaluated as needed) | Non-AWS managed PostgreSQL host (e.g., Neon, Supabase, Crunchy, Aiven, etc. — verify latency to CF, pricing, backups) | AWS RDS / Aurora; treating Cloudflare Hyperdrive as a hosted database |
@@ -33,6 +33,15 @@ ReaderPod strictly separates **locked architectural decisions** from **unverifie
   - `iPhone/`: Native 4-entrypoint tab navigation (`Discover`, `Feeds`, `Queue`, `Search`), compact reader chrome, Share Extension, Spotlight/system search integration.
   - `iPad/`: Responsive `NavigationSplitView` / multi-column sidebar, Split View & Stage Manager ergonomics, keyboard shortcut commands.
   - `SharedUI/`: Design tokens, typography controls, Dynamic Type / VoiceOver / Reduce Motion primitives, Liquid Glass surfaces.
+
+### First-Party Web App (`web/`)
+- Deployed on **Cloudflare Workers Static Assets** in strictly isolated environments (Production `app.getreaderpod.app` / `readerpod-web` -> `readerpod-edge-gateway`; Staging `readerpod-web-staging.orvilo-preview.workers.dev` / `readerpod-web-staging` -> `readerpod-staging`; zero `*.workers.dev` wildcards) with a Cloudflare Service Binding (`API_GATEWAY`) proxying `/v1/*` same-origin and `run_worker_first: ["/v1/*", "/oauth/*"]` enforcing strict `/oauth/*` security headers.
+- Owns the 4-entrypoint top-bar Web library shell (`Discover`, `Feeds`, `Queue`, `Search` + Search Library Directory for `Favorites`, `Highlights`, `Archive`, `Tags`), distraction-free editorial `markdown_v1` reader (`data-locator-id` + exact UTF-16 offset & 3-way highlight/underline/dotted-note parity with `ADR-0047`), docked/responsive `Notebook` panel, Issue `#961` `@clerk/react` Core 3 + `ProductAccountGate`, and browser-neutral `/oauth/authorize` + `/oauth/callback` pure OAuth 2.0 PKCE consent flow.
+- **Rule**: Original ReaderPod visual tokens (zero single-app trade-dress imitation), 100% browser-neutral copy, 100% permissive OSS dependencies (MIT / Apache-2.0 / BSD / ISC; scanned by `scripts/supply-chain-and-release-guard.sh`), zero manual API token paste UI, and zero direct R2/database access bypassing `/v1/*`.
+
+### Chromium MV3 Extension (`extensions/readerpod-chromium/`)
+- Built with WXT + Preact + `@wxt-dev/browser`/`storage` + `@webext-core/messaging` + `DOMPurify` (Apache-2.0) targeting Chromium MV3 (`Chrome`, `Brave`, `Edge`, `Arc`).
+- Enforces least-privilege MV3 manifest (`activeTab`, `scripting`, `storage`, `contextMenus`, `alarms`; `optional_host_permissions` only for opt-in highlight restoration), `TRUSTED_CONTEXTS` token storage isolation, Service-Worker-only backend fetches, pure OAuth 2.0 PKCE (`S256`) auth, explicit user-triggered `authorized_dom` capture (≤ 2 MB UTF-8 -> Zone C), and zero-DOM-mutation `CSS.highlights` open-web highlighting with W3C `TextQuoteSelector` anchoring.
 
 ### Backend (`backend/`)
 Each Django app owns its tables, domain services, and serializers. Cross-app access MUST go through explicit service functions or events, never direct foreign-table mutations:

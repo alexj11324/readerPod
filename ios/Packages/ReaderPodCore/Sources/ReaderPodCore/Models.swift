@@ -33,6 +33,14 @@ public enum SavedVia: String, Codable, CaseIterable, Sendable {
     case authorizedWeb = "authorized_web"
     case rss
     case fileImport = "file_import"
+    case browserExtension = "browser_extension"
+    case newsletterForwarding = "newsletter_forwarding"
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        self = SavedVia(rawValue: rawValue) ?? .manual
+    }
 }
 
 public enum XSaveMode: String, Codable, CaseIterable, Sendable {

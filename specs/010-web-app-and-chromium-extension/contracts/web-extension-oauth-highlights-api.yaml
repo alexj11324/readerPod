@@ -1,0 +1,1502 @@
+openapi: 3.1.0
+info:
+  title: ReaderPod Web App, Chromium Extension Pure OAuth 2.0 PKCE & Unified Highlights API
+  version: 0.1.0
+  description: >
+    Authoritative OpenAPI 3.1 contract for Spec 010 (`010-web-app-and-chromium-extension`).
+    Covers Pure OAuth 2.0 + PKCE (`S256`) Chromium browser extension authentication (zero manual
+    token paste fallback; browser-neutral `"ReaderPod Browser Extension"` default label),
+    explicit Issue #961 `ProductAccountGate` prerequisites (`GET /v1/users/me/onboarding` +
+    `POST /v1/users/session/initialize`), strictly environment-isolated Staging/Production
+    callbacks and CORS (zero `*.workers.dev` wildcards, zero cross-environment binding),
+    extension URL/authorized-DOM imports, explicit metadata replacement (`PATCH /items/{item_id}`),
+    lookup, scoped open-web highlight CRUD, unified `ADR-0047` + W3C `TextQuoteSelector` reader
+    annotations and Notebook feed, and Web App tag aggregation. All product responses enforce
+    `Cache-Control: private, no-store`, Zone A/B/C tenant isolation, and `ADR-0307` signed-in
+    owner admission.
+servers:
+  - url: https://getreaderpod.app/v1
+    description: Production Cloudflare Workers Edge Gateway (used by Production Chromium MV3 Extension Service Worker with prod-isolated CORS)
+  - url: https://app.getreaderpod.app/v1
+    description: Production First-Party ReaderPod Web App same-origin proxy via Cloudflare Service Binding API_GATEWAY -> readerpod-edge-gateway
+  - url: https://readerpod-staging.orvilo-preview.workers.dev/v1
+    description: Staging Cloudflare Workers Edge Gateway (used by Staging Chromium MV3 Extension build `WXT_STAGING_MODE=1` with staging-isolated CORS; never accepts production origins)
+  - url: https://readerpod-web-staging.orvilo-preview.workers.dev/v1
+    description: Staging First-Party ReaderPod Web App same-origin proxy via Cloudflare Service Binding API_GATEWAY -> readerpod-staging (never accepts production callbacks)
+
+paths:
+  /extended/extensions/oauth/authorize:
+    post:
+      operationId: authorizeExtensionOAuth
+      tags: [extension-oauth]
+      summary: Mint a single-use 120-second OAuth 2.0 PKCE (S256) authorization code for the Chromium extension
+      description: >
+        Called exclusively by the authenticated first-party Web App (`/oauth/authorize`) after the
+        user completes Issue #961 `ProductAccountGate` admission (`GET /v1/users/me/onboarding`
+        and, if uninitialized, explicit `POST /v1/users/session/initialize` verifying
+        `Cache-Control: private, no-store`, `Vary: Authorization`, and
+        `{policy: "readerpod-account-v1", ready: true}`) and approves the requested scopes.
+        Strictly gated by `ClerkBearerAuth` and `ADR-0307` existing-owner admission. Validates
+        `client_id == "readerpod-chromium"`, strictly environment-isolated exact `redirect_uri`
+        (Production: `app.getreaderpod.app` / `getreaderpod.app`; Staging: exact
+        `readerpod-web-staging.orvilo-preview.workers.dev`; zero `*.workers.dev` wildcards; zero
+        cross-environment binding), `code_challenge_method == "S256"`, and allowlisted scopes.
+      security:
+        - ClerkBearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionOAuthAuthorizeRequest'
+      responses:
+        '201':
+          description: Single-use PKCE authorization code minted (TTL 120s)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionOAuthAuthorizeResponse'
+        '400':
+          description: Invalid client_id, redirect_uri, PKCE challenge/method, or scopes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Missing or invalid Clerk session or uninitialized/erased owner
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Owner account held or forbidden
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/oauth/token:
+    post:
+      operationId: exchangeExtensionOAuthToken
+      tags: [extension-oauth]
+      summary: Atomically exchange a single-use PKCE (S256) authorization code for a scoped revocable extension bearer token
+      description: >
+        Called by the Chromium extension Background Service Worker after verifying `sender.origin`
+        and constant-time `state` from `/oauth/callback`. Runs inside `transaction.atomic()` +
+        `select_for_update()`, verifying `code_hash`, `consumed_at IS NULL`, `expires_at > now`,
+        `client_id`, `redirect_uri`, `BASE64URL_NO_PAD(SHA256(code_verifier)) == code_challenge`,
+        and active owner status before issuing a revocable `rp_ext_*` `BrowserExtensionToken`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionOAuthTokenRequest'
+      responses:
+        '200':
+          description: Scoped revocable extension bearer token issued
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionOAuthTokenResponse'
+        '400':
+          description: Invalid, expired, already-consumed code, PKCE verifier mismatch, or mismatched client/redirect_uri (`invalid_grant`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Edge rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/oauth/revoke:
+    post:
+      operationId: revokeCurrentExtensionOAuthToken
+      tags: [extension-oauth]
+      summary: Immediately revoke the calling extension bearer token on sign-out
+      security:
+        - ExtensionImportAuth: []
+      responses:
+        '204':
+          description: Token revoked (`revoked_at` set immediately)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+        '401':
+          description: Invalid or already-revoked extension bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/me:
+    get:
+      operationId: getExtensionSessionInfo
+      tags: [extension-oauth]
+      summary: Inspect current authenticated extension token metadata, scopes, and owner email
+      security:
+        - ExtensionImportAuth: []
+      responses:
+        '200':
+          description: Active extension token metadata and owner identity
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionMeResponse'
+        '401':
+          description: Invalid, revoked, or expired extension bearer token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/imports:
+    post:
+      operationId: importFromChromiumExtension
+      tags: [extension-imports]
+      summary: Save a URL (`url_only`) or explicit user-authorized active-tab DOM snapshot (`authorized_dom`) into Queue or Archive
+      description: >
+        Requires `import:write` scope on `ExtensionImportAuth` and `Idempotency-Key` header
+        (8-128 chars). Intercepted by Cloudflare Edge Gateway for ADR-0019/ADR-0033 Defuddle SSOT
+        extraction (`url_only` -> Zone A; `authorized_dom` -> Zone C private bypassing Zone A R2
+        cache, capped at 2,097,152 bytes UTF-8). Enforces `evaluate_extraction_policy` (SSRF +
+        ADR-0301 owner paywall list), sets `queue_order`, performs non-destructive additive merge
+        for non-empty `tags`/`note` on re-save, and appends a `SyncChangeLog` (`library_item`)
+        entry. For explicit metadata replacement (including clearing `tags` to `[]` or `note` to
+        `""`) without triggering origin re-extraction, call
+        `PATCH /v1/extended/extensions/items/{item_id}`.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionImportRequest'
+      responses:
+        '201':
+          description: New library item created and extracted/queued
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionImportResponse'
+        '200':
+          description: "Existing item returned idempotently (`deduplicated: true`) with merged tags/note/state"
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionImportResponse'
+        '400':
+          description: Invalid URL, blocked/unsafe URL, invalid Idempotency-Key, or missing dom_html for authorized_dom (`missing_dom_html`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `import:write` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Sanitized dom_html exceeds 2 MB UTF-8 limit (`payload_too_large`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Edge rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/items/{item_id}:
+    patch:
+      operationId: updateExtensionLibraryItem
+      tags: [extension-imports]
+      summary: Explicitly replace tags, note, and/or queue/archive state on a saved library item without re-fetching origin
+      description: >
+        Requires `import:write` scope on `ExtensionImportAuth`. Scoped strictly to the
+        authenticated owner (`404` otherwise). Uses explicit presence semantics
+        (`model_fields_set`): omitted fields are preserved unchanged, while explicitly provided
+        `tags: []` clears all tags and `note: ""` clears the article note. Appends a
+        `SyncChangeLog` (`library_item`, `upsert`) entry and NEVER triggers public origin
+        extraction (safe for Zone C `authorized_dom` items).
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          description: Library item UUID owned by the authenticated user
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionItemUpdateRequest'
+      responses:
+        '200':
+          description: Library item metadata updated
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionItemUpdateResponse'
+        '400':
+          description: Invalid payload (e.g., invalid state or note exceeding 4000 characters)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `import:write` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Library item not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Edge rate limit exceeded
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/lookup:
+    get:
+      operationId: lookupExtensionUrl
+      tags: [extension-imports]
+      summary: Look up normalized URL save status, metadata, and existing highlights for the active tab
+      description: >
+        Requires `highlights:read` scope on `ExtensionImportAuth`. Strips tracking query parameters
+        (`utm_*`, `fbclid`, `gclid`, `mc_cid`, `mc_eid`, `ref`, `ref_src`) before lookup and
+        returns both open-web (`source_context="web"`) and Reader (`source_context="reader"`)
+        highlights for bidirectional live-web restoration via `CSS.highlights`.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - name: url
+          in: query
+          required: true
+          description: Active tab HTTP(S) URL to normalize and look up
+          schema:
+            type: string
+            format: uri
+      responses:
+        '200':
+          description: Lookup result for normalized URL
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionLookupResponse'
+        '400':
+          description: Missing or invalid URL query parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `highlights:read` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/highlights:
+    get:
+      operationId: listExtensionHighlights
+      tags: [extension-highlights]
+      summary: List active highlights for a normalized webpage URL or library item
+      description: Requires `highlights:read` scope on `ExtensionImportAuth`. Supply either `url` or `library_item_id`.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - name: url
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uri
+        - name: library_item_id
+          in: query
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Active non-deleted highlights belonging to the authenticated user
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionHighlightListResponse'
+        '400':
+          description: Missing both `url` and `library_item_id` (`missing_filter`), or invalid parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `highlights:read` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createExtensionHighlight
+      tags: [extension-highlights]
+      summary: Create an open-web highlight (auto-saving the article if not yet saved) and sync to Web Reader & iOS
+      description: >
+        Requires `highlights:write` scope on `ExtensionImportAuth` and `Idempotency-Key` header.
+        Auto-saves the URL into the user's `queue` if absent, runs fail-closed
+        `verify_text_quote_selector` across canonical `markdown_v1` blocks to resolve exact
+        `(start_locator_id, start_offset, end_offset)` when uniquely matched (or stores
+        `start_locator_id=""` + `web_selector` gracefully when unresolved), persists to canonical
+        `library_annotation`, and appends a `SyncChangeLog` entry.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExtensionHighlightCreateRequest'
+      responses:
+        '201':
+          description: Open-web highlight created
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionHighlightCreateResponse'
+        '200':
+          description: Existing highlight returned idempotently
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionHighlightCreateResponse'
+        '400':
+          description: Missing both `url` and `library_item_id` (`missing_target`), empty quoted_text, or invalid Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `highlights:write` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Optional dom_html exceeds 2 MB UTF-8 limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /extended/extensions/highlights/{highlight_id}:
+    patch:
+      operationId: updateExtensionHighlight
+      tags: [extension-highlights]
+      summary: Update note_body, color, or presentation_style on an owned highlight from the open-web popover
+      description: Requires `highlights:write` scope on `ExtensionImportAuth`; scoped strictly to owning user and emits `SyncChangeLog`.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - name: highlight_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnotationUpdateRequest'
+      responses:
+        '200':
+          description: Updated highlight
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExtensionHighlightSingleResponse'
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `highlights:write` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Highlight not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      operationId: deleteExtensionHighlight
+      tags: [extension-highlights]
+      summary: Soft-delete an owned highlight from the open-web popover and emit `SyncChangeLog` delete entry
+      description: Requires `highlights:write` scope on `ExtensionImportAuth`.
+      security:
+        - ExtensionImportAuth: []
+      parameters:
+        - name: highlight_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Highlight soft-deleted (`deleted_at` set, `SyncChangeLog` appended)
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                const: private, no-store
+        '401':
+          description: Invalid or revoked extension token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Missing `highlights:write` scope
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Highlight not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /reader-audio/library/items/{item_id}/annotations:
+    get:
+      operationId: listItemAnnotations
+      tags: [reader-annotations]
+      summary: List unified ADR-0047 + W3C annotations (highlights, notes, bookmarks) for a library item
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: kind
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/AnnotationKind'
+      responses:
+        '200':
+          description: Ordered list of active annotations for the item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnnotationListResponse'
+        '404':
+          description: Library item not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+    post:
+      operationId: createItemAnnotation
+      tags: [reader-annotations]
+      summary: Create or idempotently upsert a Reader or Web highlight with ADR-0047 UTF-16 & W3C selector metadata
+      description: >
+        Persists to unified `library_annotation` (`audio.Highlight`) and appends a `SyncChangeLog`
+        (`highlight`, `upsert`) entry. Enforces valid `LOCATOR_ANY_RE` block membership when
+        `source_context == "reader"`.
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/IdempotencyKeyHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnotationCreateRequest'
+      responses:
+        '201':
+          description: Annotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '200':
+          description: Annotation returned/updated idempotently
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '400':
+          description: Invalid Idempotency-Key, locator, or offset bounds
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+        '404':
+          description: Library item not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+
+  /reader-audio/library/items/{item_id}/annotations/{annotation_id}:
+    patch:
+      operationId: updateItemAnnotation
+      tags: [reader-annotations]
+      summary: Update note_body, color, or presentation_style on an item annotation and emit `SyncChangeLog`
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: annotation_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnnotationUpdateRequest'
+      responses:
+        '200':
+          description: Updated annotation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Annotation'
+        '404':
+          description: Annotation not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+    delete:
+      operationId: deleteItemAnnotation
+      tags: [reader-annotations]
+      summary: Soft-delete an item annotation and emit `SyncChangeLog` delete entry
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: item_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: annotation_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: Annotation soft-deleted
+        '404':
+          description: Annotation not found for authenticated user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+
+  /reader-audio/notebook/annotations:
+    get:
+      operationId: listNotebookAnnotations
+      tags: [reader-annotations]
+      summary: List paginated Notebook highlights across all saved articles with rich article metadata
+      description: >
+        Powers the Web App `/highlights` index and iOS Notebook view without N+1 queries by
+        returning `article_title`, `article_url`, `article_domain`, `source_domain`, and `tags`
+        alongside each unified `ADR-0047` + W3C `Annotation`.
+      security:
+        - ClerkBearerAuth: []
+      parameters:
+        - name: q
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: kind
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/AnnotationKind'
+        - name: color
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/HighlightColor'
+        - name: tag
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated Notebook entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NotebookListResponse'
+        '400':
+          description: Invalid pagination cursor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+
+  /library/tags:
+    get:
+      operationId: listLibraryTags
+      tags: [library]
+      summary: List all distinct user library tags with item counts for the Web App sidebar
+      security:
+        - ClerkBearerAuth: []
+      responses:
+        '200':
+          description: Aggregated per-user library tags ordered by count descending then name ascending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LibraryTagsResponse'
+        '401':
+          description: Missing or invalid Clerk session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AudioErrorResponse'
+
+components:
+  securitySchemes:
+    ClerkBearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Clerk RS256 session JWT verified against `https://clerk.getreaderpod.app/.well-known/jwks.json` and ADR-0307 existing-owner admission
+    ExtensionImportAuth:
+      type: http
+      scheme: bearer
+      description: >
+        Revocable opaque bearer token (`rp_ext_*`) minted by `POST /v1/extended/extensions/oauth/token`
+        (PKCE S256). Carries explicit least-privilege scopes (`import:write`, `highlights:read`,
+        `highlights:write`) enforced server-side.
+
+  parameters:
+    IdempotencyKeyHeader:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Stable client-generated idempotency key (8-128 characters, e.g., `ext_<uuid>`)
+      schema:
+        type: string
+        minLength: 8
+        maxLength: 128
+
+  schemas:
+    ExtensionScope:
+      type: string
+      enum: [import:write, highlights:read, highlights:write]
+
+    AnnotationKind:
+      type: string
+      enum: [highlight, note, bookmark]
+
+    HighlightColor:
+      type: string
+      enum: [yellow, blue, green, pink, purple]
+
+    ViewMode:
+      type: string
+      enum: [original, translated, bilingual]
+
+    HighlightTrack:
+      type: string
+      enum: [original, translation]
+
+    PresentationStyle:
+      type: string
+      enum: [highlight, underline]
+
+    SourceContext:
+      type: string
+      enum: [reader, web]
+
+    ExtensionUserSummary:
+      type: object
+      required: [email]
+      properties:
+        email:
+          type: string
+
+    BrowserExtensionTokenInfo:
+      type: object
+      required: [id, browser, label, scopes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        browser:
+          type: string
+          enum: [safari, chrome, firefox]
+        label:
+          type: string
+          maxLength: 128
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtensionScope'
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+
+    ExtensionOAuthAuthorizeRequest:
+      type: object
+      required: [client_id, redirect_uri, code_challenge, code_challenge_method, scopes]
+      properties:
+        client_id:
+          type: string
+          const: readerpod-chromium
+        redirect_uri:
+          type: string
+          format: uri
+          maxLength: 512
+        code_challenge:
+          type: string
+          minLength: 43
+          maxLength: 128
+          description: Base64url(SHA-256(code_verifier)) without padding
+        code_challenge_method:
+          type: string
+          const: S256
+        scopes:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ExtensionScope'
+        browser:
+          type: string
+          enum: [chrome, safari, firefox]
+          default: chrome
+        label:
+          type: string
+          maxLength: 128
+          default: ReaderPod Browser Extension
+
+    ExtensionOAuthAuthorizeResponse:
+      type: object
+      required: [code, expires_in, scopes]
+      properties:
+        code:
+          type: string
+          description: Single-use opaque authorization code (`rp_code_*`)
+        expires_in:
+          type: integer
+          const: 120
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtensionScope'
+
+    ExtensionOAuthTokenRequest:
+      type: object
+      required: [grant_type, client_id, code, code_verifier, redirect_uri]
+      properties:
+        grant_type:
+          type: string
+          const: authorization_code
+        client_id:
+          type: string
+          const: readerpod-chromium
+        code:
+          type: string
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+        redirect_uri:
+          type: string
+          format: uri
+          maxLength: 512
+
+    ExtensionOAuthTokenResponse:
+      type: object
+      required: [access_token, token_type, scopes, token_info, user]
+      properties:
+        access_token:
+          type: string
+          description: Revocable opaque bearer token (`rp_ext_*`, returned once)
+        token_type:
+          type: string
+          const: Bearer
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ExtensionScope'
+        token_info:
+          $ref: '#/components/schemas/BrowserExtensionTokenInfo'
+        user:
+          $ref: '#/components/schemas/ExtensionUserSummary'
+
+    ExtensionMeResponse:
+      type: object
+      required: [token_info, user]
+      properties:
+        token_info:
+          $ref: '#/components/schemas/BrowserExtensionTokenInfo'
+        user:
+          $ref: '#/components/schemas/ExtensionUserSummary'
+
+    ExtensionImportRequest:
+      type: object
+      required: [url, capture_mode]
+      properties:
+        url:
+          type: string
+          format: uri
+        capture_mode:
+          type: string
+          enum: [url_only, authorized_dom]
+        state:
+          type: string
+          enum: [queue, archive]
+          default: queue
+        page_title:
+          type: string
+          nullable: true
+        dom_html:
+          type: string
+          nullable: true
+          description: "Sanitized active-tab DOM snapshot (<= 2,097,152 bytes UTF-8) supplied only when capture_mode == authorized_dom; stored strictly in Zone C"
+        tags:
+          type: array
+          items:
+            type: string
+          default: []
+        note:
+          type: string
+          maxLength: 4000
+          default: ''
+
+    ExtensionImportResponse:
+      type: object
+      required: [library_item_id, article_id, import_status, visibility_zone, state, deduplicated]
+      properties:
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        import_status:
+          type: string
+          enum: [queued, processing, ready, fallback, failed]
+        visibility_zone:
+          type: string
+          enum: [public, private]
+        state:
+          type: string
+          enum: [inbox, queue, archive]
+        deduplicated:
+          type: boolean
+
+    ExtensionItemUpdateRequest:
+      type: object
+      description: >
+        Explicit metadata replacement payload for `PATCH /v1/extended/extensions/items/{item_id}`.
+        Omitted fields remain unchanged; explicit `tags: []` clears all tags and `note: ""` clears
+        the note.
+      properties:
+        tags:
+          type: array
+          items:
+            type: string
+          nullable: true
+        note:
+          type: string
+          maxLength: 4000
+          nullable: true
+        state:
+          type: string
+          enum: [queue, archive]
+          nullable: true
+
+    ExtensionItemUpdateResponse:
+      type: object
+      required: [library_item_id, article_id, state, tags, note, updated_at]
+      properties:
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum: [inbox, queue, archive]
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+
+    WebSelector:
+      type: object
+      description: W3C Web Annotation TextQuoteSelector with optional TextPositionSelector and page_url
+      properties:
+        type:
+          type: string
+          default: TextQuoteSelector
+        exact:
+          type: string
+        prefix:
+          type: string
+          maxLength: 128
+        suffix:
+          type: string
+          maxLength: 128
+        start_pos:
+          type: integer
+          minimum: 0
+          nullable: true
+        end_pos:
+          type: integer
+          minimum: 0
+          nullable: true
+        position:
+          type: object
+          nullable: true
+          properties:
+            type:
+              type: string
+              default: TextPositionSelector
+            start:
+              type: integer
+              minimum: 0
+            end:
+              type: integer
+              minimum: 0
+        page_url:
+          type: string
+          format: uri
+          nullable: true
+      additionalProperties: true
+
+    Annotation:
+      type: object
+      required:
+        - id
+        - library_item_id
+        - article_id
+        - content_version
+        - kind
+        - start_locator_id
+        - end_locator_id
+        - start_offset
+        - end_offset
+        - quoted_text
+        - note_body
+        - color
+        - view_language
+        - view_mode
+        - prefix_context
+        - suffix_context
+        - track
+        - presentation_style
+        - source_context
+        - web_selector
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+        content_version:
+          type: integer
+          minimum: 1
+        kind:
+          $ref: '#/components/schemas/AnnotationKind'
+        start_locator_id:
+          type: string
+          description: Canonical locator ID (blk_v1_*, etc.) or empty string "" ONLY when source_context == "web" and unresolved
+        end_locator_id:
+          type: string
+          description: Canonical locator ID or empty string "" ONLY when source_context == "web" and unresolved
+        start_offset:
+          type: integer
+          minimum: 0
+          description: Exact UTF-16 start code-unit offset within start_locator_id block
+        end_offset:
+          type: integer
+          minimum: 0
+          description: Exact UTF-16 end code-unit offset within end_locator_id block
+        quoted_text:
+          type: string
+        note_body:
+          type: string
+        color:
+          $ref: '#/components/schemas/HighlightColor'
+        view_language:
+          type: string
+        view_mode:
+          $ref: '#/components/schemas/ViewMode'
+        prefix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        suffix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        track:
+          $ref: '#/components/schemas/HighlightTrack'
+          default: original
+        presentation_style:
+          $ref: '#/components/schemas/PresentationStyle'
+          default: highlight
+        source_context:
+          $ref: '#/components/schemas/SourceContext'
+          default: reader
+        web_selector:
+          $ref: '#/components/schemas/WebSelector'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    AnnotationCreateRequest:
+      type: object
+      required:
+        - id
+        - kind
+        - content_version
+        - start_locator_id
+        - end_locator_id
+        - start_offset
+        - end_offset
+        - view_language
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/AnnotationKind'
+        content_version:
+          type: integer
+          minimum: 1
+        start_locator_id:
+          type: string
+        end_locator_id:
+          type: string
+        start_offset:
+          type: integer
+          minimum: 0
+        end_offset:
+          type: integer
+          minimum: 0
+        quoted_text:
+          type: string
+          maxLength: 8000
+          default: ''
+        note_body:
+          type: string
+          maxLength: 16000
+          default: ''
+        color:
+          $ref: '#/components/schemas/HighlightColor'
+          default: yellow
+        view_language:
+          type: string
+        view_mode:
+          $ref: '#/components/schemas/ViewMode'
+          default: original
+        prefix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        suffix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        track:
+          $ref: '#/components/schemas/HighlightTrack'
+          default: original
+        presentation_style:
+          $ref: '#/components/schemas/PresentationStyle'
+          default: highlight
+        source_context:
+          $ref: '#/components/schemas/SourceContext'
+          default: reader
+        web_selector:
+          $ref: '#/components/schemas/WebSelector'
+
+    AnnotationUpdateRequest:
+      type: object
+      properties:
+        note_body:
+          type: string
+          maxLength: 16000
+          nullable: true
+        color:
+          $ref: '#/components/schemas/HighlightColor'
+          nullable: true
+        presentation_style:
+          $ref: '#/components/schemas/PresentationStyle'
+          nullable: true
+
+    AnnotationListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Annotation'
+
+    NotebookEntry:
+      type: object
+      required: [annotation, article_title, article_url, article_domain, source_domain, tags]
+      properties:
+        annotation:
+          $ref: '#/components/schemas/Annotation'
+        article_title:
+          type: string
+        article_url:
+          type: string
+          format: uri
+        article_domain:
+          type: string
+        source_domain:
+          type: string
+        tags:
+          type: array
+          items:
+            type: string
+
+    NotebookListResponse:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/NotebookEntry'
+        next_cursor:
+          type: string
+          nullable: true
+
+    ExtensionLookupResponse:
+      type: object
+      required: [saved, normalized_url, tags, note, highlights]
+      properties:
+        saved:
+          type: boolean
+        normalized_url:
+          type: string
+          format: uri
+        library_item_id:
+          type: string
+          format: uuid
+          nullable: true
+        article_id:
+          type: string
+          format: uuid
+          nullable: true
+        state:
+          type: string
+          enum: [inbox, queue, archive]
+          nullable: true
+        tags:
+          type: array
+          items:
+            type: string
+        note:
+          type: string
+        highlights:
+          type: array
+          items:
+            $ref: '#/components/schemas/Annotation'
+
+    ExtensionHighlightListResponse:
+      type: object
+      required: [highlights]
+      properties:
+        highlights:
+          type: array
+          items:
+            $ref: '#/components/schemas/Annotation'
+
+    ExtensionHighlightCreateRequest:
+      type: object
+      required: [quoted_text]
+      properties:
+        url:
+          type: string
+          format: uri
+          nullable: true
+          description: Active webpage URL (required unless library_item_id is provided)
+        page_title:
+          type: string
+          nullable: true
+        library_item_id:
+          type: string
+          format: uuid
+          nullable: true
+        quoted_text:
+          type: string
+          minLength: 1
+          maxLength: 8000
+        prefix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        suffix_context:
+          type: string
+          maxLength: 128
+          default: ''
+        note_body:
+          type: string
+          maxLength: 16000
+          default: ''
+        color:
+          $ref: '#/components/schemas/HighlightColor'
+          default: yellow
+        presentation_style:
+          $ref: '#/components/schemas/PresentationStyle'
+          default: highlight
+        web_selector:
+          $ref: '#/components/schemas/WebSelector'
+        dom_html:
+          type: string
+          nullable: true
+          description: Optional sanitized active-tab DOM (<= 2 MB UTF-8) if auto-saving a private page
+
+    ExtensionHighlightCreateResponse:
+      type: object
+      required: [highlight, library_item_id, article_id]
+      properties:
+        highlight:
+          $ref: '#/components/schemas/Annotation'
+        library_item_id:
+          type: string
+          format: uuid
+        article_id:
+          type: string
+          format: uuid
+
+    ExtensionHighlightSingleResponse:
+      type: object
+      required: [highlight]
+      properties:
+        highlight:
+          $ref: '#/components/schemas/Annotation'
+
+    LibraryTagCount:
+      type: object
+      required: [name, count]
+      properties:
+        name:
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    LibraryTagsResponse:
+      type: object
+      required: [tags]
+      properties:
+        tags:
+          type: array
+          items:
+            $ref: '#/components/schemas/LibraryTagCount'
+
+    ErrorResponse:
+      type: object
+      required: [error_code, message]
+      properties:
+        error_code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+          nullable: true
+
+    AudioErrorResponse:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+        request_id:
+          type: string
+          nullable: true

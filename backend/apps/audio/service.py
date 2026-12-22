@@ -47,7 +47,13 @@ from apps.library.storage import (
     content_store,
     is_failed_fetch,
 )
-from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
+from apps.sync.models import SyncChangeLog
+from apps.sync.service import (
+    append_direct_progress,
+    append_highlight_change,
+    lock_change_stream,
+    reading_projection,
+)
 
 NON_SPOKEN_BLOCK_TYPES = frozenset({"cover", "video", "image", "divider"})
 
@@ -1241,12 +1247,30 @@ def create_or_upsert_highlight(
     view_language: str,
     view_mode: str,
     idempotency_key: str,
+    prefix_context: str = "",
+    suffix_context: str = "",
+    track: str = Highlight.Track.ORIGINAL,
+    presentation_style: str = Highlight.PresentationStyle.HIGHLIGHT,
+    source_context: str = Highlight.SourceContext.READER,
+    web_selector: dict[str, Any] | None = None,
+    origin_device_id: str = "server:annotations",
 ) -> tuple[Highlight, bool]:
-    validate_locator_id(start_locator_id)
-    validate_locator_id(end_locator_id)
+    is_web_unanchored = (
+        source_context == Highlight.SourceContext.WEB
+        and not start_locator_id
+        and not end_locator_id
+    )
+    if not is_web_unanchored:
+        validate_locator_id(start_locator_id)
+        validate_locator_id(end_locator_id)
     if start_offset < 0 or end_offset < 0:
         raise AudioValidationError("Offsets must be non-negative.")
-    if start_locator_id == end_locator_id and kind != Highlight.Kind.BOOKMARK and end_offset < start_offset:
+    if (
+        not is_web_unanchored
+        and start_locator_id == end_locator_id
+        and kind != Highlight.Kind.BOOKMARK
+        and end_offset < start_offset
+    ):
         raise AudioValidationError("end_offset must be >= start_offset within the same block.")
 
     item = (
@@ -1258,17 +1282,19 @@ def create_or_upsert_highlight(
     if item is None:
         raise AudioNotFoundError("Library item not found.")
 
-    valid_locators = get_valid_article_locators(
-        item.article,
-        user,
-        requested_locators=(start_locator_id, end_locator_id),
-    )
-    if valid_locators and (
-        start_locator_id not in valid_locators or end_locator_id not in valid_locators
-    ):
-        raise AudioValidationError("Locator ID does not belong to the target article.")
+    if not is_web_unanchored:
+        valid_locators = get_valid_article_locators(
+            item.article,
+            user,
+            requested_locators=(start_locator_id, end_locator_id),
+        )
+        if valid_locators and (
+            start_locator_id not in valid_locators or end_locator_id not in valid_locators
+        ):
+            raise AudioValidationError("Locator ID does not belong to the target article.")
 
     with transaction.atomic():
+        lock_change_stream(user)
         existing = Highlight.objects.filter(
             user=user, idempotency_key=idempotency_key, deleted_at__isnull=True
         ).first()
@@ -1291,10 +1317,16 @@ def create_or_upsert_highlight(
             start_offset=start_offset,
             end_offset=end_offset,
             quoted_text=quoted_text,
+            prefix_context=(prefix_context or "")[:128],
+            suffix_context=(suffix_context or "")[:128],
             note_body=note_body,
             color=color,
             view_language=view_language,
             view_mode=view_mode,
+            track=track or Highlight.Track.ORIGINAL,
+            presentation_style=presentation_style or Highlight.PresentationStyle.HIGHLIGHT,
+            source_context=source_context or Highlight.SourceContext.READER,
+            web_selector_json=dict(web_selector) if isinstance(web_selector, dict) else {},
             idempotency_key=idempotency_key,
         )
         if note_body.strip() or kind == Highlight.Kind.NOTE:
@@ -1304,6 +1336,11 @@ def create_or_upsert_highlight(
                 library_item=item,
                 body=note_body,
             )
+        append_highlight_change(
+            highlight,
+            operation=SyncChangeLog.Operation.UPSERT,
+            origin_device_id=origin_device_id,
+        )
     return highlight, True
 
 
@@ -1314,56 +1351,84 @@ def update_highlight(
     annotation_id: UUID,
     note_body: str | None = None,
     color: str | None = None,
+    presentation_style: str | None = None,
+    origin_device_id: str = "server:annotations",
 ) -> Highlight:
-    highlight = Highlight.objects.filter(
-        id=annotation_id,
-        library_item_id=library_item_id,
-        user=user,
-        deleted_at__isnull=True,
-    ).first()
-    if highlight is None:
-        raise AudioNotFoundError("Annotation not found.")
+    with transaction.atomic():
+        lock_change_stream(user)
+        highlight = Highlight.objects.filter(
+            id=annotation_id,
+            library_item_id=library_item_id,
+            user=user,
+            deleted_at__isnull=True,
+        ).first()
+        if highlight is None:
+            raise AudioNotFoundError("Annotation not found.")
 
-    update_fields: list[str] = []
-    if note_body is not None:
-        highlight.note_body = note_body
-        update_fields.append("note_body")
-        note = highlight.notes.filter(deleted_at__isnull=True).order_by("-created_at").first()
-        if note is not None:
-            note.body = note_body
-            note.save(update_fields=["body", "updated_at"])
-        else:
-            AnnotationNote.objects.create(
-                highlight=highlight,
-                user=user,
-                library_item_id=library_item_id,
-                body=note_body,
+        update_fields: list[str] = []
+        if note_body is not None:
+            highlight.note_body = note_body
+            update_fields.append("note_body")
+            note = highlight.notes.filter(deleted_at__isnull=True).order_by("-created_at").first()
+            if note is not None:
+                note.body = note_body
+                note.save(update_fields=["body", "updated_at"])
+            else:
+                AnnotationNote.objects.create(
+                    highlight=highlight,
+                    user=user,
+                    library_item_id=library_item_id,
+                    body=note_body,
+                )
+        if color is not None:
+            highlight.color = color
+            update_fields.append("color")
+        if presentation_style is not None:
+            if presentation_style not in {
+                Highlight.PresentationStyle.HIGHLIGHT,
+                Highlight.PresentationStyle.UNDERLINE,
+            }:
+                raise AudioValidationError("Unsupported presentation_style.")
+            highlight.presentation_style = presentation_style
+            update_fields.append("presentation_style")
+
+        if update_fields:
+            update_fields.append("updated_at")
+            highlight.save(update_fields=update_fields)
+            append_highlight_change(
+                highlight,
+                operation=SyncChangeLog.Operation.UPSERT,
+                origin_device_id=origin_device_id,
             )
-    if color is not None:
-        highlight.color = color
-        update_fields.append("color")
-
-    if update_fields:
-        update_fields.append("updated_at")
-        highlight.save(update_fields=update_fields)
-    return highlight
+        return highlight
 
 
 def soft_delete_highlight(
-    *, user: UserProfile, library_item_id: UUID, annotation_id: UUID
+    *,
+    user: UserProfile,
+    library_item_id: UUID,
+    annotation_id: UUID,
+    origin_device_id: str = "server:annotations",
 ) -> None:
-    highlight = Highlight.objects.filter(
-        id=annotation_id,
-        library_item_id=library_item_id,
-        user=user,
-        deleted_at__isnull=True,
-    ).first()
-    if highlight is None:
-        raise AudioNotFoundError("Annotation not found.")
-    now = timezone.now()
-    highlight.deleted_at = now
-    highlight.save(update_fields=["deleted_at", "updated_at"])
-    highlight.notes.filter(deleted_at__isnull=True).update(deleted_at=now, updated_at=now)
+    with transaction.atomic():
+        lock_change_stream(user)
+        highlight = Highlight.objects.filter(
+            id=annotation_id,
+            library_item_id=library_item_id,
+            user=user,
+            deleted_at__isnull=True,
+        ).first()
+        if highlight is None:
+            raise AudioNotFoundError("Annotation not found.")
+        now = timezone.now()
+        highlight.deleted_at = now
+        highlight.save(update_fields=["deleted_at", "updated_at"])
+        highlight.notes.filter(deleted_at__isnull=True).update(deleted_at=now, updated_at=now)
+        append_highlight_change(
+            highlight,
+            operation=SyncChangeLog.Operation.DELETE,
+            origin_device_id=origin_device_id,
+        )
 
 
 def encode_cursor(offset: int) -> str:

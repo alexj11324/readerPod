@@ -1,0 +1,83 @@
+import React from 'react';
+import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
+import { Loader2 } from 'lucide-react';
+import { ProductAccountGate } from './lib/ProductAccountGate';
+import { ReaderPodAuthProvider, useReaderPodAuth } from './lib/auth';
+import { ThemeProvider } from './lib/theme';
+import { ToastProvider } from './lib/toast';
+import { DiscoverPage } from './pages/DiscoverPage';
+import { HighlightsPage } from './pages/HighlightsPage';
+import { LibraryListPage } from './pages/LibraryListPage';
+import { OAuthAuthorizePage } from './pages/OAuthAuthorizePage';
+import { OAuthCallbackPage } from './pages/OAuthCallbackPage';
+import { ReaderPage } from './pages/ReaderPage';
+import { SearchPage } from './pages/SearchPage';
+import { SignInPage } from './pages/SignInPage';
+
+function RequireAuth({ children }: { children: React.ReactNode }) {
+  const { isLoaded, isSignedIn } = useReaderPodAuth();
+  const location = useLocation();
+
+  if (!isLoaded) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--bg-canvas)]">
+        <Loader2 className="h-5 w-5 animate-spin text-[var(--text-muted)]" />
+      </div>
+    );
+  }
+
+  if (!isSignedIn) {
+    return <SignInPage redirectUrl={`${location.pathname}${location.search}`} />;
+  }
+
+  return <ProductAccountGate>{children}</ProductAccountGate>;
+}
+
+export function AppRoutes() {
+  return (
+    <Routes>
+      {/* Pure OAuth 2.0 + PKCE routes */}
+      <Route path="/oauth/authorize" element={<OAuthAuthorizePage />} />
+      <Route path="/oauth/callback" element={<OAuthCallbackPage />} />
+
+      {/* Authenticated Product Routes (guarded by Clerk + ProductAccountGate) */}
+      <Route
+        element={
+          <RequireAuth>
+            <Outlet />
+          </RequireAuth>
+        }
+      >
+        <Route path="/" element={<Navigate to="/queue" replace />} />
+        <Route path="/discover" element={<DiscoverPage />} />
+        <Route path="/feeds" element={<LibraryListPage view="feeds" />} />
+        <Route path="/queue" element={<LibraryListPage view="queue" />} />
+        <Route path="/search" element={<SearchPage />} />
+        <Route path="/all" element={<LibraryListPage view="all" />} />
+        <Route path="/favorites" element={<LibraryListPage view="favorites" />} />
+        <Route path="/highlights" element={<HighlightsPage />} />
+        <Route path="/archive" element={<LibraryListPage view="archive" />} />
+        <Route path="/tag/:tag" element={<LibraryListPage view="tag" />} />
+        <Route path="/source/:domain" element={<LibraryListPage view="source" />} />
+        <Route path="/format/:format" element={<LibraryListPage view="format" />} />
+        <Route path="/item/:id" element={<ReaderPage />} />
+      </Route>
+
+      <Route path="*" element={<Navigate to="/queue" replace />} />
+    </Routes>
+  );
+}
+
+export default function App() {
+  return (
+    <ThemeProvider>
+      <ReaderPodAuthProvider>
+        <ToastProvider>
+          <BrowserRouter>
+            <AppRoutes />
+          </BrowserRouter>
+        </ToastProvider>
+      </ReaderPodAuthProvider>
+    </ThemeProvider>
+  );
+}
