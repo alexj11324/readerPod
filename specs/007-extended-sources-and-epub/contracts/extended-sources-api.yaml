@@ -1,17 +1,23 @@
 openapi: 3.1.0
 info:
   title: ReaderPod Extended Ingestion Sources, Podcasts, Exports & EPUB API (P1)
-  version: 0.1.0
+  version: 0.2.0
   description: >
     Django Ninja OpenAPI 3.1 contract for P1 post-MVP feature 007-extended-sources-and-epub.
+    All paths in this router are mounted under `/v1/extended` (see `backend/readerpod/api.py`).
     Covers Cloudflare Email Routing newsletter forwarding, optional Gmail OAuth sync,
-    import-only desktop browser extensions (Safari/Chrome/Firefox), DRM-free PDF & EPUB
-    document ingestion with CFI/locator bridges, PKM exports (Notion/Readwise/Obsidian/Kindle),
-    native podcast offset sync, and optional Pro-gated AI dual-host podcasts distinct from
-    faithful TTS (004).
+    desktop browser extension token management and imports (`/v1/extended/extensions/*`),
+    DRM-free PDF & EPUB document ingestion with CFI/locator bridges, PKM exports
+    (Readwise/Obsidian; Notion/Kindle retired per #408), native podcast offset sync, and
+    optional Pro-gated AI dual-host podcasts distinct from faithful TTS (004).
+    For Chromium Pure OAuth 2.0 PKCE (`oauth/authorize`, `oauth/token`, `oauth/revoke`, `me`),
+    URL lookup (`lookup`), scoped extension highlights (`/v1/extended/extensions/highlights*`),
+    unified `ADR-0047` + W3C annotations (`/v1/reader-audio/.../annotations`), and Web App tags
+    (`/v1/library/tags`), see the authoritative Spec 010 contract at
+    `specs/010-web-app-and-chromium-extension/contracts/web-extension-oauth-highlights-api.yaml`.
 servers:
-  - url: https://api.readerpod.example/v1
-    description: Cloudflare Workers Edge Gateway -> Django Container Runtime (PlanetScale Postgres)
+  - url: https://getreaderpod.app/v1/extended
+    description: Cloudflare Workers Edge Gateway -> Django Container Runtime mounted at /v1/extended (PlanetScale Postgres)
 security:
   - clerkBearerAuth: []
 
@@ -145,7 +151,11 @@ paths:
   /extensions/tokens:
     get:
       operationId: listBrowserExtensionTokens
-      summary: List active import-only desktop browser extension tokens
+      summary: List active desktop browser extension tokens (mounted at GET /v1/extended/extensions/tokens)
+      description: >
+        Full path: `GET /v1/extended/extensions/tokens`. For Chromium Pure OAuth 2.0 PKCE
+        authorization, code exchange, session inspection, and self-revocation, see
+        `specs/010-web-app-and-chromium-extension/contracts/web-extension-oauth-highlights-api.yaml`.
       responses:
         '200':
           description: Active browser extension tokens
@@ -161,7 +171,13 @@ paths:
                       $ref: '#/components/schemas/BrowserExtensionTokenInfo'
     post:
       operationId: issueBrowserExtensionToken
-      summary: Issue an import-only token for Safari, Chrome, or Firefox browser extension
+      summary: Legacy token issuance endpoint (mounted at POST /v1/extended/extensions/tokens; Chromium extension uses Spec 010 Pure OAuth 2.0 PKCE exclusively)
+      description: >
+        Full path: `POST /v1/extended/extensions/tokens`. Retained for backend backward compatibility
+        and future Safari/Firefox work. Per Spec 010 (`specs/010-web-app-and-chromium-extension/`),
+        the Chromium extension authenticates exclusively via OAuth 2.0 + PKCE (`S256`) at
+        `/v1/extended/extensions/oauth/authorize` and `/v1/extended/extensions/oauth/token` with
+        zero manual token paste UI.
       requestBody:
         required: true
         content:
@@ -178,7 +194,7 @@ paths:
                   maxLength: 128
       responses:
         '201':
-          description: Newly issued import-only token (plaintext returned once)
+          description: Newly issued extension token (plaintext returned once)
           content:
             application/json:
               schema:
@@ -193,7 +209,7 @@ paths:
   /extensions/tokens/{token_id}:
     delete:
       operationId: revokeBrowserExtensionToken
-      summary: Immediately revoke a browser extension token
+      summary: Immediately revoke a browser extension token (mounted at DELETE /v1/extended/extensions/tokens/{token_id})
       parameters:
         - name: token_id
           in: path
@@ -208,7 +224,15 @@ paths:
   /extensions/imports:
     post:
       operationId: importFromBrowserExtension
-      summary: Import a URL or explicit user-authorized active-tab DOM snapshot from Safari/Chrome/Firefox
+      summary: Import a URL or explicit user-authorized active-tab DOM snapshot (mounted at POST /v1/extended/extensions/imports)
+      description: >
+        Full path: `POST /v1/extended/extensions/imports`. Requires `import:write` scope on
+        `ExtensionImportAuth`. Intercepted by Cloudflare Edge Gateway for ADR-0019/ADR-0033
+        Defuddle SSOT extraction (`url_only` -> Zone A; `authorized_dom` -> Zone C private
+        bypassing Zone A cache, capped at 2 MB UTF-8). See
+        `specs/010-web-app-and-chromium-extension/contracts/web-extension-oauth-highlights-api.yaml`
+        for full OAuth 2.0 PKCE, URL lookup (`/v1/extended/extensions/lookup`), and open-web
+        highlighting (`/v1/extended/extensions/highlights*`) contracts.
       security:
         - extensionImportAuth: []
       parameters:
@@ -227,17 +251,29 @@ paths:
               $ref: '#/components/schemas/BrowserExtensionImportRequest'
       responses:
         '201':
-          description: Item queued/extracted into user's Queue (Zone C if DOM snapshot supplied)
+          description: Item queued/extracted into user's Queue or Archive (Zone C if DOM snapshot supplied)
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/DocumentImportResponse'
         '200':
-          description: Existing item returned idempotently
+          description: "Existing item returned idempotently (`deduplicated: true`)"
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/DocumentImportResponse'
+        '400':
+          description: Invalid URL, unsafe URL, invalid Idempotency-Key, or missing dom_html for authorized_dom
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '413':
+          description: Sanitized dom_html exceeds 2 MB UTF-8 limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 
   /documents/uploads:
     post:
@@ -348,7 +384,7 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Intact owner-scoped PDF or EPUB bytes (`Cache-Control: private, no-store`)
+          description: "Intact owner-scoped PDF or EPUB bytes (`Cache-Control: private, no-store`)"
           content:
             application/pdf:
               schema:
@@ -551,7 +587,11 @@ components:
     extensionImportAuth:
       type: http
       scheme: bearer
-      description: Import-only opaque bearer token issued by /v1/extensions/tokens
+      description: >
+        Scoped opaque bearer token (`rp_ext_*`) issued via OAuth 2.0 PKCE
+        (`POST /v1/extended/extensions/oauth/token`, see Spec 010) or legacy
+        `POST /v1/extended/extensions/tokens`. Scopes: `import:write`,
+        `highlights:read`, `highlights:write`.
     emailWorkerSecretAuth:
       type: http
       scheme: bearer
@@ -672,13 +712,18 @@ components:
         capture_mode:
           type: string
           enum: [url_only, authorized_dom]
+        state:
+          type: string
+          enum: [queue, archive]
+          default: queue
+          description: Target library state on save (defaults to queue)
         page_title:
           type: string
           nullable: true
         dom_html:
           type: string
           nullable: true
-          description: Sanitized active-tab DOM supplied only when user explicitly selects authorized_dom; stored strictly in Zone C
+          description: Sanitized active-tab DOM (<= 2 MB UTF-8) supplied only when user explicitly selects authorized_dom; stored strictly in Zone C
         tags:
           type: array
           items:
@@ -703,6 +748,11 @@ components:
         visibility_zone:
           type: string
           enum: [public, private]
+        state:
+          type: string
+          enum: [inbox, queue, archive]
+        deduplicated:
+          type: boolean
 
     DocumentUploadSession:
       type: object

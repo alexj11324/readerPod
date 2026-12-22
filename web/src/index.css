@@ -1,0 +1,269 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * ReaderPod Web App Design Tokens
+ * Grounded in ReaderPod iOS DesignTokens.swift, ReaderPodPalette, and ADR-0047.
+ */
+:root {
+  --bg-canvas: #F3F3F5;
+  --bg-card: #FFFFFF;
+  --bg-elevated: #F8F8FA;
+  --bg-control: #EBEBEF;
+  --bg-subtle: #F4F4F6;
+  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-active: #FFFFFF;
+  --bg-popover: #FFFFFF;
+  --bg-topbar: rgba(243, 243, 245, 0.88);
+  --border-hairline: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.16);
+
+  --text-primary: #141416;
+  --text-secondary: #4B4B52;
+  --text-muted: #6E6E77;
+  --text-faint: #8E8E96;
+  --accent-ink: #141416;
+  --accent-link: #0052AD;
+  --accent-link-bg: rgba(0, 82, 173, 0.09);
+
+  --toast-bg: #1C1C1E;
+  --toast-fg: #FAFAFA;
+  --toast-action: #6BB8FF;
+
+  /* Editorial paper sheet tokens (Craft-inspired card on grouped canvas) */
+  --reader-canvas: #F3F3F5;
+  --reader-paper: #FFFFFF;
+  --reader-ink: #1C1B19;
+  --reader-muted: #6D6A66;
+
+  /* ReaderPod ADR-0047 4-color native highlight palette */
+  --hl-yellow-bg: rgba(255, 204, 0, 0.26);
+  --hl-yellow-line: #C99600;
+  --hl-yellow-dot: #EAB308;
+
+  --hl-blue-bg: rgba(0, 122, 255, 0.20);
+  --hl-blue-line: #007AFF;
+  --hl-blue-dot: #007AFF;
+
+  --hl-green-bg: rgba(52, 199, 89, 0.21);
+  --hl-green-line: #248A3D;
+  --hl-green-dot: #34C759;
+
+  --hl-pink-bg: rgba(255, 45, 85, 0.18);
+  --hl-pink-line: #D70040;
+  --hl-pink-dot: #FF2D55;
+
+  --hl-purple-bg: rgba(175, 82, 222, 0.20);
+  --hl-purple-line: #8944AB;
+  --hl-purple-dot: #AF52DE;
+
+  --badge-hl-bg: rgba(234, 179, 8, 0.15);
+  --badge-hl-fg: #855800;
+
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Hiragino Sans GB', 'Helvetica Neue', sans-serif;
+  --font-serif: 'Newsreader', 'Charter', 'Georgia', 'Songti SC', 'STSong', 'Noto Serif SC', 'PingFang SC', serif;
+  --font-mono: 'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.dark {
+  --bg-canvas: #0B0B0D;
+  --bg-card: #1C1C1E;
+  --bg-elevated: #242427;
+  --bg-control: #2C2C2E;
+  --bg-subtle: #232326;
+  --bg-hover: rgba(255, 255, 255, 0.065);
+  --bg-active: #2C2C2E;
+  --bg-popover: #1C1C1E;
+  --bg-topbar: rgba(11, 11, 13, 0.88);
+  --border-hairline: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.20);
+
+  --text-primary: #F5F5F7;
+  --text-secondary: #B8B8C0;
+  --text-muted: #8E8E96;
+  --text-faint: #686870;
+  --accent-ink: #FAFAFA;
+  --accent-link: #6BB8FF;
+  --accent-link-bg: rgba(107, 184, 255, 0.14);
+
+  --toast-bg: #2C2C2E;
+  --toast-fg: #FAFAFA;
+  --toast-action: #6BB8FF;
+
+  --reader-canvas: #0B0B0D;
+  --reader-paper: #161618;
+  --reader-ink: #ECECE9;
+  --reader-muted: #9898A0;
+
+  --hl-yellow-bg: rgba(255, 214, 10, 0.30);
+  --hl-yellow-line: #FFD60A;
+  --hl-yellow-dot: #FFD60A;
+
+  --hl-blue-bg: rgba(10, 132, 255, 0.28);
+  --hl-blue-line: #64D2FF;
+  --hl-blue-dot: #0A84FF;
+
+  --hl-green-bg: rgba(48, 209, 88, 0.26);
+  --hl-green-line: #30D158;
+  --hl-green-dot: #30D158;
+
+  --hl-pink-bg: rgba(255, 55, 95, 0.26);
+  --hl-pink-line: #FF6482;
+  --hl-pink-dot: #FF375F;
+
+  --hl-purple-bg: rgba(191, 90, 242, 0.28);
+  --hl-purple-line: #DA8FFF;
+  --hl-purple-dot: #BF5AF2;
+
+  --badge-hl-bg: rgba(255, 214, 10, 0.18);
+  --badge-hl-fg: #FFE15D;
+}
+
+.reader-surface-sepia {
+  --reader-canvas: #EDE5D5;
+  --reader-paper: #F8F3E8;
+  --reader-ink: #2C241B;
+  --reader-muted: #766859;
+  --bg-canvas: #EDE5D5;
+  --bg-card: #F8F3E8;
+  --bg-topbar: rgba(237, 229, 213, 0.90);
+}
+
+.reader-surface-paper {
+  --reader-canvas: #F3F3F5;
+  --reader-paper: #FFFFFF;
+  --reader-ink: #1C1B19;
+  --reader-muted: #6D6A66;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-sans);
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: var(--font-serif);
+  font-optical-sizing: auto;
+}
+
+.font-ui {
+  font-family: var(--font-sans);
+}
+
+.font-code {
+  font-family: var(--font-mono);
+}
+
+/* ReaderPod grouped card surface matching DesignTokens.swift */
+.rp-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  border-radius: 16px;
+}
+
+/*
+ * ADR-0047 3-Way Semantic Highlight Separation:
+ * 1. Plain highlight (style='highlight', no note): backdrop tint ONLY, zero underline
+ * 2. Explicit underline (style='underline'): solid colored underline ONLY, zero fill
+ * 3. Noted highlight (style='highlight', hasNote): backdrop tint + dotted colored underline
+ */
+.rp-highlight {
+  border-radius: 3px;
+  padding: 0.05em 0.06em;
+  cursor: pointer;
+  color: inherit;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: filter 120ms ease;
+}
+
+.rp-highlight:hover {
+  filter: brightness(0.95);
+}
+
+.dark .rp-highlight:hover {
+  filter: brightness(1.12);
+}
+
+/* Plain highlight fills (ZERO underline) */
+.rp-highlight-style-highlight.rp-highlight-yellow { background-color: var(--hl-yellow-bg); }
+.rp-highlight-style-highlight.rp-highlight-blue { background-color: var(--hl-blue-bg); }
+.rp-highlight-style-highlight.rp-highlight-green { background-color: var(--hl-green-bg); }
+.rp-highlight-style-highlight.rp-highlight-pink { background-color: var(--hl-pink-bg); }
+.rp-highlight-style-highlight.rp-highlight-purple { background-color: var(--hl-purple-bg); }
+
+/* Noted highlight: backdrop tint + dotted colored underline (ADR-0047 .patternDot) */
+.rp-highlight-style-highlight.rp-highlight-noted {
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
+}
+.rp-highlight-style-highlight.rp-highlight-noted.rp-highlight-yellow { text-decoration-color: var(--hl-yellow-line); }
+.rp-highlight-style-highlight.rp-highlight-noted.rp-highlight-blue { text-decoration-color: var(--hl-blue-line); }
+.rp-highlight-style-highlight.rp-highlight-noted.rp-highlight-green { text-decoration-color: var(--hl-green-line); }
+.rp-highlight-style-highlight.rp-highlight-noted.rp-highlight-pink { text-decoration-color: var(--hl-pink-line); }
+.rp-highlight-style-highlight.rp-highlight-noted.rp-highlight-purple { text-decoration-color: var(--hl-purple-line); }
+
+/* Explicit underline: ZERO background fill, solid colored underline only */
+.rp-highlight-style-underline {
+  background-color: transparent;
+  text-decoration-line: underline;
+  text-decoration-style: solid;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-decoration-skip-ink: none;
+}
+.rp-highlight-style-underline.rp-highlight-yellow { text-decoration-color: var(--hl-yellow-line); }
+.rp-highlight-style-underline.rp-highlight-blue { text-decoration-color: var(--hl-blue-line); }
+.rp-highlight-style-underline.rp-highlight-green { text-decoration-color: var(--hl-green-line); }
+.rp-highlight-style-underline.rp-highlight-pink { text-decoration-color: var(--hl-pink-line); }
+.rp-highlight-style-underline.rp-highlight-purple { text-decoration-color: var(--hl-purple-line); }
+
+@keyframes rp-highlight-flash {
+  0% {
+    box-shadow: 0 0 0 3px rgba(0, 82, 173, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(0, 82, 173, 0.16);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(0, 82, 173, 0);
+  }
+}
+
+.rp-highlight-flash {
+  animation: rp-highlight-flash 1.1s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rp-highlight-flash {
+    animation: none;
+    outline: 2px solid var(--accent-link);
+    outline-offset: 2px;
+  }
+  * {
+    scroll-behavior: auto !important;
+  }
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 136, 0.25);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 136, 0.42);
+}

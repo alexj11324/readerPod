@@ -241,6 +241,39 @@ if infra_lock_data and isinstance(infra_lock_data.get("packages"), dict):
                 f"Prohibited copyleft production dependency '{pkg_path}' has license '{lic_label}' (GPL/AGPL/LGPL forbidden in Edge Workers).",
             )
 
+# 2a-ext. Optional Web App & Chromium Extension npm production dependencies (zero GPL/AGPL/LGPL permitted)
+for opt_rel, opt_label in (
+    ("web/package-lock.json", "ReaderPod Web App"),
+    ("extensions/readerpod-chromium/package-lock.json", "ReaderPod Chromium Extension"),
+):
+    opt_lock_path = os.path.join(root_dir, *opt_rel.split("/"))
+    if not os.path.exists(opt_lock_path):
+        continue
+    try:
+        with open(opt_lock_path, encoding="utf-8") as f:
+            opt_lock_data = json.load(f)
+        if not isinstance(opt_lock_data, dict) or opt_lock_data.get("lockfileVersion", 0) < 2:
+            fail("SUPPLY_CHAIN_LOCKFILES_VALID", opt_rel, "lockfileVersion must be >= 2")
+            continue
+        opt_pkgs = opt_lock_data.get("packages")
+        if not isinstance(opt_pkgs, dict) or not opt_pkgs:
+            fail("SUPPLY_CHAIN_LOCKFILES_VALID", opt_rel, "packages map is missing or empty")
+            continue
+        for pkg_path, meta in sorted(opt_pkgs.items()):
+            if pkg_path == "" or not isinstance(meta, dict):
+                continue
+            if meta.get("dev") is True:
+                continue
+            bad, lic_label = is_prohibited_spdx_copyleft(meta.get("license"), allow_lgpl=False)
+            if bad:
+                fail(
+                    "SUPPLY_CHAIN_NO_PROHIBITED_COPYLEFT",
+                    opt_rel,
+                    f"Prohibited copyleft production dependency '{pkg_path}' has license '{lic_label}' (GPL/AGPL/LGPL forbidden in {opt_label}).",
+                )
+    except Exception as exc:
+        fail("SUPPLY_CHAIN_LOCKFILES_VALID", opt_rel, f"Invalid JSON: {exc}")
+
 # 2b. Django backend Python dependencies (zero GPL/AGPL; zero unapproved LGPL)
 KNOWN_PROHIBITED_PY_STRONG_COPYLEFT = {
     "pymupdf": "AGPL-3.0",
