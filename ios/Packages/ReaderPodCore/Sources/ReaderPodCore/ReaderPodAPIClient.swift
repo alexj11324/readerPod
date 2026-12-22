@@ -470,10 +470,15 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
             }
         case 429:
             let payload = try? decoder.decode(ManualRefreshErrorPayload.self, from: data)
-            let headerRetryAfter = http.value(forHTTPHeaderField: "Retry-After")
-                .flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            let retryAfter = max(1, payload?.retryAfterSeconds ?? headerRetryAfter ?? 900)
-            let nextAllowedAt = payload?.nextAllowedAt ?? Date().addingTimeInterval(TimeInterval(retryAfter))
+            let now = Date()
+            let parsedHeader = Self.parseRetryAfterHeader(
+                http.value(forHTTPHeaderField: "Retry-After"),
+                now: now
+            )
+            let retryAfter = max(1, payload?.retryAfterSeconds ?? parsedHeader?.seconds ?? 900)
+            let nextAllowedAt = payload?.nextAllowedAt
+                ?? parsedHeader?.targetDate
+                ?? now.addingTimeInterval(TimeInterval(retryAfter))
             let message = payload?.message?.trimmingCharacters(in: .whitespacesAndNewlines)
                 ?? "This source was refreshed recently. Please try again later."
             return .rateLimited(
@@ -746,6 +751,67 @@ public final class ReaderPodAPIClient: ImportSubmitting, Sendable {
 
     private static func escapePathComponent(_ value: String) -> String {
         value.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? value
+    }
+
+    /// Parses an RFC 9110 `Retry-After` HTTP header supporting both integer delay-seconds
+    /// and HTTP-date values (IMF-fixdate, RFC 850, and ANSI C `asctime`).
+    /// Clamps non-positive deltas safely to `1` second.
+    public static func parseRetryAfterHeader(
+        _ rawHeader: String?,
+        now: Date = Date()
+    ) -> (seconds: Int, targetDate: Date?)? {
+        guard let trimmed = rawHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        if let delaySeconds = Int(trimmed) {
+            let clamped = max(1, delaySeconds)
+            return (clamped, now.addingTimeInterval(TimeInterval(clamped)))
+        }
+        let posixLocale = Locale(identifier: "en_US_POSIX")
+        let utc = TimeZone(secondsFromGMT: 0) ?? .gmt
+        let normalizedSpaces = trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        let strategies: [Date.ParseStrategy] = [
+            // IMF-fixdate (RFC 9110): "Tue, 22 Dec 2026 12:15:00 GMT"
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .defaultDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated), \(day: .twoDigits) \(month: .abbreviated) \(year: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .iso8601(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            // Obsolete RFC 850: "Tuesday, 22-Dec-26 12:15:00 GMT"
+            Date.ParseStrategy(
+                format: "\(weekday: .wide), \(day: .twoDigits)-\(month: .abbreviated)-\(year: .twoDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(timeZone: .specificName(.short))",
+                locale: posixLocale,
+                timeZone: utc
+            ),
+            // ANSI C asctime(): "Tue Dec 22 12:15:00 2026" (also handles double-space single-digit days via normalizedSpaces)
+            Date.ParseStrategy(
+                format: "\(weekday: .abbreviated) \(month: .abbreviated) \(day: .defaultDigits) \(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased)):\(minute: .twoDigits):\(second: .twoDigits) \(year: .defaultDigits)",
+                locale: posixLocale,
+                timeZone: utc
+            )
+        ]
+        for candidate in [trimmed, normalizedSpaces] {
+            for strategy in strategies {
+                if let date = try? strategy.parse(candidate) {
+                    let delta = date.timeIntervalSince(now)
+                    let clampedSeconds = delta > 0 ? max(1, Int(ceil(delta))) : 1
+                    let resolvedDate = delta > 0 ? date : now.addingTimeInterval(TimeInterval(clampedSeconds))
+                    return (clampedSeconds, resolvedDate)
+                }
+            }
+        }
+        return nil
     }
 
     public static func makeEncoder() -> JSONEncoder {

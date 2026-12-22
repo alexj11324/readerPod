@@ -489,7 +489,7 @@ struct FeedDetailView: View {
     @State var localToastUndoAction: (() -> Void)?
     @State var localToastDismissTask: Task<Void, Never>?
     @State private var feedState = FeedStaleWhileRevalidateState<RSSFeedEntry>()
-    @State private var isRetryingFeed: Bool = false
+    @State var isRetryingFeed: Bool = false
     @State private var resolvedFeedURL: String?
     @State private var resolvedFeedTitle: String?
     @State private var isResolvingFollow: Bool = false
@@ -499,6 +499,8 @@ struct FeedDetailView: View {
     @State var isLoadingCloudArticles: Bool = false
     @State var isTriggeringManualRefresh: Bool = false
     @State var manualRefreshNextAllowedAt: Date? = nil
+    @State var manualRefreshTask: Task<Void, Never>? = nil
+    @State var retryFeedTask: Task<Void, Never>? = nil
 
     private struct DerivedFeedKey: Equatable {
         let feedURL: String
@@ -893,7 +895,8 @@ struct FeedDetailView: View {
                             isTriggeringManualRefresh: isTriggeringManualRefresh,
                             manualRefreshNextAllowedAt: manualRefreshNextAllowedAt,
                             onTriggerManualRefresh: {
-                                Task { @MainActor in await handleProManualRefresh(for: sub) }
+                                manualRefreshTask?.cancel()
+                                manualRefreshTask = Task { @MainActor in await handleProManualRefresh(for: sub) }
                             }
                         )
                     }
@@ -903,7 +906,8 @@ struct FeedDetailView: View {
                             message: feedError,
                             isRetrying: isRetryingFeed || isLoadingPreview
                         ) {
-                            Task {
+                            retryFeedTask?.cancel()
+                            retryFeedTask = Task { @MainActor in
                                 isRetryingFeed = true
                                 defer { isRetryingFeed = false }
                                 if usesCloudSyncForFollowedFeed, let sub = activeSubscription {
@@ -1023,6 +1027,7 @@ struct FeedDetailView: View {
             }
         }
         .onAppear { rebuildDerivedSnapshotIfNeeded() }
+        .onDisappear { cancelPendingFeedDetailTasks() }
         .onChange(of: currentDerivedKey) { _, _ in rebuildDerivedSnapshotIfNeeded() }
         .task(id: target.feedURL) {
             if let directoryItem, directoryItem.resolvedFollowedSourceKind == .writer {

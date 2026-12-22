@@ -10,6 +10,41 @@ internal struct CloudFeedSessionAdmission: Sendable {
     let isStillAdmitted: @MainActor () -> Bool
 }
 
+/// Structured outcome returned by `ReaderPodAppStore.syncFeedsFromCloudDetailed(trigger:)` so
+/// UI surfaces distinguish genuine "Up to date" from offline, unauthenticated, or server errors.
+public struct CloudFeedSyncResult: Equatable, Sendable {
+    public let newItemsCount: Int
+    public let subscriptionsSucceeded: Bool
+    public let inboxSucceeded: Bool
+    public let isOffline: Bool
+    public let isUnauthenticated: Bool
+    public let didSkipBecauseBusy: Bool
+
+    public var succeeded: Bool {
+        subscriptionsSucceeded && inboxSucceeded
+    }
+
+    public var failed: Bool {
+        !succeeded && !isOffline && !didSkipBecauseBusy
+    }
+
+    public init(
+        newItemsCount: Int = 0,
+        subscriptionsSucceeded: Bool = false,
+        inboxSucceeded: Bool = false,
+        isOffline: Bool = false,
+        isUnauthenticated: Bool = false,
+        didSkipBecauseBusy: Bool = false
+    ) {
+        self.newItemsCount = newItemsCount
+        self.subscriptionsSucceeded = subscriptionsSucceeded
+        self.inboxSucceeded = inboxSucceeded
+        self.isOffline = isOffline
+        self.isUnauthenticated = isUnauthenticated
+        self.didSkipBecauseBusy = didSkipBecauseBusy
+    }
+}
+
 private let subscriptionSyncLogger = Logger(
     subsystem: "app.readerpod.ios",
     category: "SubscriptionSync"
@@ -335,17 +370,23 @@ public extension ReaderPodAppStore {
     /// making **0** calls to `refreshAllRSSFeeds()` or `POST /v1/feeds/fetch`.
     @discardableResult
     func syncFeedsFromCloud(trigger: String = "pull_to_refresh") async -> Int {
+        await syncFeedsFromCloudDetailed(trigger: trigger).newItemsCount
+    }
+
+    /// Detailed variant returning explicit success/failure/offline state so UI surfaces never mask
+    /// failed syncs as "Up to date" and never advance `lastFeedsCloudSyncedAt` on partial/inbox failure.
+    func syncFeedsFromCloudDetailed(trigger: String = "pull_to_refresh") async -> CloudFeedSyncResult {
         guard !isOfflineMode else {
-            return 0
+            return CloudFeedSyncResult(isOffline: true)
         }
         guard !isRefreshingFeeds else {
-            return 0
+            return CloudFeedSyncResult(didSkipBecauseBusy: true)
         }
         guard let admission = await resolveCloudFeedSessionAdmission() else {
-            return 0
+            return CloudFeedSyncResult(isUnauthenticated: true)
         }
         guard let client = resolvedCloudFeedAPIClient(interactive: true) else {
-            return 0
+            return CloudFeedSyncResult(isUnauthenticated: true)
         }
 
         isRefreshingFeeds = true
@@ -355,7 +396,7 @@ public extension ReaderPodAppStore {
         let activeSubCount = subscriptions.filter { $0.status != .paused }.count
 
         async let subsSuccessTask: Bool = hydrateCloudFeedSubscriptionsWithResult(force: true)
-        async let inboxResultTask: Result<[LibraryItemDTO], Error> = fetchCloudInboxItems(
+        async let inboxResultTask: Result<CloudInboxFetchOutcome, Error> = fetchCloudInboxItems(
             using: client,
             admission: admission
         )
@@ -365,7 +406,10 @@ public extension ReaderPodAppStore {
 
         // Fail-closed: verify user did not sign out or switch accounts while in flight.
         guard !Task.isCancelled, !isOfflineMode, admission.isStillAdmitted() else {
-            return 0
+            return CloudFeedSyncResult(
+                isOffline: isOfflineMode,
+                isUnauthenticated: !isOfflineMode
+            )
         }
 
         var newlyAddedCount = 0
@@ -373,12 +417,15 @@ public extension ReaderPodAppStore {
         var errorCategory: ReliabilityErrorCategory = .none
 
         switch inboxResult {
-        case .success(let remoteInboxDTOs):
+        case .success(let outcome):
             inboxSucceeded = true
-            newlyAddedCount = mergeCloudInboxItems(remoteInboxDTOs)
+            newlyAddedCount = mergeCloudInboxItems(outcome.items)
+            if let cursorToSave = outcome.cursorToPersist {
+                try? cloudFeedDatabase?.saveSyncCursor(cursorToSave)
+            }
         case .failure(let error):
             if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
-                return 0
+                return CloudFeedSyncResult()
             }
             errorCategory = ReliabilityErrorCategory.fromFeedCategory(
                 FeedRefreshErrorCategory.classify(error, isDeviceOffline: isOfflineMode)
@@ -388,8 +435,9 @@ public extension ReaderPodAppStore {
             )
         }
 
-        let overallSucceeded = subsSucceeded || inboxSucceeded
-        if overallSucceeded {
+        // Only advance `lastFeedsCloudSyncedAt` when BOTH subscription health and cloud inbox sync succeeded;
+        // never claim "Last synced just now" if inbox fetch failed.
+        if subsSucceeded && inboxSucceeded {
             lastFeedsCloudSyncedAt = Date()
         }
 
@@ -405,7 +453,7 @@ public extension ReaderPodAppStore {
             errorCategory: errorCategory,
             durationMS: timer.elapsedMilliseconds(),
             feedCount: max(activeSubCount, subscriptions.count),
-            failedCount: overallSucceeded ? 0 : 1,
+            failedCount: (subsSucceeded && inboxSucceeded) ? 0 : 1,
             itemsAdded: newlyAddedCount,
             cacheHit: .network,
             networkState: ReliabilityNetworkState(isOffline: isOfflineMode),
@@ -413,7 +461,11 @@ public extension ReaderPodAppStore {
             syncMode: "cloud_sync",
             trigger: trigger
         )
-        return newlyAddedCount
+        return CloudFeedSyncResult(
+            newItemsCount: newlyAddedCount,
+            subscriptionsSucceeded: subsSucceeded,
+            inboxSucceeded: inboxSucceeded
+        )
     }
 
     /// Fetches authoritative articles attributed to a followed subscription via server-side
@@ -608,56 +660,108 @@ public extension ReaderPodAppStore {
         return SubscriptionCloudSyncTransport.makeAPIClient(interactive: interactive)
     }
 
+    private struct CloudInboxFetchOutcome: Sendable {
+        let items: [LibraryItemDTO]
+        let cursorToPersist: LocalSyncCursorRecord?
+    }
+
     private func fetchCloudInboxItems(
         using client: ReaderPodAPIClient,
         admission: CloudFeedSessionAdmission
-    ) async -> Result<[LibraryItemDTO], Error> {
+    ) async -> Result<CloudInboxFetchOutcome, Error> {
         do {
-            // Check incremental /v1/sync/pull cursor first when initialized so unchanged cycles
-            // skip full inbox pagination cleanly; fetch /v1/library/items?state=inbox when cold,
-            // resyncRequired, or when library_item deltas arrived.
+            // Drain `/v1/sync/pull` cleanly across cold start (`cursor: 0`), multi-page `hasMore`,
+            // and `resyncRequired` recovery (resetting to `cursor: 0` so we converge to the true
+            // server head instead of getting stuck below `min_valid_cursor`).
             let storedCursor = try? cloudFeedDatabase?.fetchSyncCursor()
             let deviceID = storedCursor?.deviceID ?? Self.cloudSyncDeviceID()
-            var shouldFetchInboxPages = (storedCursor == nil || storedCursor?.resyncRequired == true || (storedCursor?.lastSyncedCursor ?? 0) <= 0)
-            var latestCursorRecord = storedCursor
+            let isColdOrMarkedResync = (storedCursor == nil || storedCursor?.resyncRequired == true)
+            var currentCursor: Int64 = isColdOrMarkedResync ? 0 : max(0, storedCursor?.lastSyncedCursor ?? 0)
+            var shouldFetchInboxPages = isColdOrMarkedResync
+            var latestCursorRecord: LocalSyncCursorRecord? = nil
 
-            if let existingCursor = storedCursor,
-               existingCursor.lastSyncedCursor > 0,
-               !existingCursor.resyncRequired {
-                do {
+            do {
+                let maxPullPages = 10
+                var pagesPulled = 0
+                var didResetFromResync = false
+                var latestMinValid: Int64 = storedCursor?.minValidCursor ?? 0
+
+                while pagesPulled < maxPullPages {
+                    try Task.checkCancellation()
                     let pullResp = try await client.pullSyncChanges(
-                        cursor: existingCursor.lastSyncedCursor,
+                        cursor: currentCursor,
                         deviceID: deviceID,
                         limit: 200
                     )
                     guard !Task.isCancelled, admission.isStillAdmitted() else {
                         throw CancellationError()
                     }
-                    let hasLibraryDeltas = pullResp.resyncRequired
-                        || pullResp.changes.contains { $0.entityType == .libraryItem }
-                    shouldFetchInboxPages = hasLibraryDeltas
-                    latestCursorRecord = LocalSyncCursorRecord(
-                        id: "singleton",
-                        deviceID: deviceID,
-                        lastSyncedCursor: max(existingCursor.lastSyncedCursor, pullResp.nextCursor),
-                        minValidCursor: pullResp.minValidCursor,
-                        resyncRequired: false,
-                        lastSyncedAt: Date(),
-                        updatedAt: Date()
-                    )
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    // Fall back cleanly to direct inbox pagination if delta endpoint is unavailable.
-                    shouldFetchInboxPages = true
+                    pagesPulled += 1
+                    latestMinValid = max(latestMinValid, pullResp.minValidCursor)
+
+                    if pullResp.resyncRequired {
+                        shouldFetchInboxPages = true
+                        if !didResetFromResync && currentCursor > 0 {
+                            didResetFromResync = true
+                            currentCursor = 0
+                            continue
+                        }
+                        // Cannot recover head cleanly if cursor=0 still returns resyncRequired.
+                        latestCursorRecord = nil
+                        break
+                    }
+
+                    if pullResp.changes.contains(where: { $0.entityType == .libraryItem }) {
+                        shouldFetchInboxPages = true
+                    }
+
+                    let advanced = max(currentCursor, pullResp.nextCursor)
+                    if pullResp.hasMore && advanced <= currentCursor {
+                        // Guard against non-advancing pagination loop.
+                        shouldFetchInboxPages = true
+                        latestCursorRecord = nil
+                        break
+                    }
+                    currentCursor = advanced
+
+                    if !pullResp.hasMore {
+                        latestCursorRecord = LocalSyncCursorRecord(
+                            id: "singleton",
+                            deviceID: deviceID,
+                            lastSyncedCursor: currentCursor,
+                            minValidCursor: latestMinValid,
+                            resyncRequired: false,
+                            lastSyncedAt: Date(),
+                            updatedAt: Date()
+                        )
+                        break
+                    }
+
+                    if pagesPulled >= maxPullPages {
+                        // Bounded drain reached cap while more pages remain: refresh inbox and
+                        // persist the highest drained seq so the next sync continues seamlessly.
+                        shouldFetchInboxPages = true
+                        latestCursorRecord = LocalSyncCursorRecord(
+                            id: "singleton",
+                            deviceID: deviceID,
+                            lastSyncedCursor: currentCursor,
+                            minValidCursor: latestMinValid,
+                            resyncRequired: false,
+                            lastSyncedAt: Date(),
+                            updatedAt: Date()
+                        )
+                    }
                 }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fall back cleanly to direct inbox pagination without overwriting stored cursor.
+                shouldFetchInboxPages = true
+                latestCursorRecord = nil
             }
 
             guard shouldFetchInboxPages else {
-                if let latestCursorRecord {
-                    try? cloudFeedDatabase?.saveSyncCursor(latestCursorRecord)
-                }
-                return .success([])
+                return .success(CloudInboxFetchOutcome(items: [], cursorToPersist: latestCursorRecord))
             }
 
             var collected: [LibraryItemDTO] = []
@@ -691,10 +795,7 @@ public extension ReaderPodAppStore {
                 nextCursor = cursor
             }
 
-            if let latestCursorRecord {
-                try? cloudFeedDatabase?.saveSyncCursor(latestCursorRecord)
-            }
-            return .success(collected)
+            return .success(CloudInboxFetchOutcome(items: collected, cursorToPersist: latestCursorRecord))
         } catch {
             return .failure(error)
         }

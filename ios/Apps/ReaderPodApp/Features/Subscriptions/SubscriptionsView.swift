@@ -595,12 +595,18 @@ public struct SubscriptionsView: View {
                 showToast(String(localized: "You're offline · Showing saved sources"))
                 return
             }
-            let added = await store.syncFeedsFromCloud(trigger: "following_pull_to_refresh")
+            let outcome = await store.syncFeedsFromCloudDetailed(trigger: "following_pull_to_refresh")
             guard !Task.isCancelled else { return }
-            if added > 0 {
-                showToast(String(localized: "\(added) new articles added"))
-            } else {
+            if outcome.isOffline {
+                showToast(String(localized: "You're offline · Showing saved sources"))
+            } else if outcome.didSkipBecauseBusy {
+                showToast(String(localized: "Already refreshing feeds…"))
+            } else if outcome.newItemsCount > 0 {
+                showToast(String(localized: "\(outcome.newItemsCount) new articles added"))
+            } else if outcome.succeeded {
                 showToast(String(localized: "Up to date"))
+            } else {
+                showToast(String(localized: "Couldn't sync feeds right now"))
             }
             return
         }

@@ -982,4 +982,63 @@ struct MigrationPropertyTests {
         #expect(abs((reloaded.lastPolledAt?.timeIntervalSince1970 ?? 0) - polledAt.timeIntervalSince1970) < 1)
         #expect(abs((reloaded.nextPollAt?.timeIntervalSince1970 ?? 0) - nextPollAt.timeIntervalSince1970) < 1)
     }
+
+    @Test("Migrating legacy UserDefaults subscriptions into GRDB clears UserDefaults so unfollowing the last feed NEVER resurrects on relaunch (D3)")
+    @MainActor
+    func legacyUserDefaultsMigrationPreventsZombieResurrectionOnRelaunch() throws {
+        let key = "readerpod.persisted.subscriptions.v1"
+        let defaults = UserDefaults.standard
+        let priorValue = defaults.object(forKey: key)
+        defer {
+            if let priorValue {
+                defaults.set(priorValue, forKey: key)
+            } else {
+                defaults.removeObject(forKey: key)
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-zombie-sub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dbURL = tempDir.appendingPathComponent("readerpod.sqlite")
+
+        // 1. Seed legacy UserDefaults payload (pre-GRDB upgrade) and an empty GRDB database.
+        let legacyJSON = """
+        [
+          {
+            "id": "sub-legacy-zombie-1",
+            "feedURL": "https://sspai.com/feed",
+            "title": "少数派",
+            "siteDomain": "sspai.com",
+            "statusRaw": "active",
+            "lastErrorCode": null,
+            "consecutiveFailures": 0,
+            "unreadInboxCount": 3,
+            "sourceKindRaw": "feed",
+            "authorID": null,
+            "feedID": "feed:sspai",
+            "authorAvatarURL": null
+          }
+        ]
+        """
+        defaults.set(Data(legacyJSON.utf8), forKey: key)
+
+        // 2. First launch migrates the legacy subscription into GRDB and clears UserDefaults.
+        let db1 = try ReaderPodDatabase.atPath(dbURL.path)
+        let store1 = ReaderPodAppStore(database: db1, apiBaseURL: nil)
+        #expect(store1.subscriptions.count == 1)
+        #expect(store1.subscriptions.first?.id == "sub-legacy-zombie-1")
+        #expect(defaults.data(forKey: key) == nil, "Legacy UserDefaults key must be removed immediately after GRDB migration")
+
+        // 3. User unfollows their last remaining subscription.
+        store1.unsubscribeFeed("sub-legacy-zombie-1")
+        #expect(store1.subscriptions.isEmpty)
+        #expect(try db1.fetchFeedSubscriptions().isEmpty)
+
+        // 4. Relaunch against the same on-disk GRDB database: deleted subscription MUST NOT resurrect.
+        let db2 = try ReaderPodDatabase.atPath(dbURL.path)
+        let store2 = ReaderPodAppStore(database: db2, apiBaseURL: nil)
+        #expect(store2.subscriptions.isEmpty, "Unfollowed last subscription must stay empty across relaunch")
+    }
 }

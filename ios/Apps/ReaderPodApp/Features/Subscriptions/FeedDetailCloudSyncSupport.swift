@@ -37,6 +37,12 @@ enum CloudFeedSyncCopy {
         }
         return String(localized: "Refresh in \(remaining)s")
     }
+
+    /// Returns the optimal refresh tick interval (1s during active cooldown so seconds count down
+    /// smoothly and the button re-enables immediately upon expiry; 30s otherwise for "Last synced").
+    static func timelineTickInterval(nextAllowedAt: Date?, now: Date = Date()) -> TimeInterval {
+        isInCooldown(nextAllowedAt: nextAllowedAt, now: now) ? 1.0 : 30.0
+    }
 }
 
 enum FeedDetailCloudArticlesConverter {
@@ -152,8 +158,12 @@ struct FeedDetailCloudSyncControlsView: View {
     let manualRefreshNextAllowedAt: Date?
     let onTriggerManualRefresh: () -> Void
 
+    private var activeTickInterval: TimeInterval {
+        CloudFeedSyncCopy.timelineTickInterval(nextAllowedAt: manualRefreshNextAllowedAt)
+    }
+
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 30)) { context in
+        TimelineView(.periodic(from: .now, by: activeTickInterval)) { context in
             let now = context.date
             let syncedText = CloudFeedSyncCopy.lastSyncedLabel(date: lastSyncedDate, now: now)
             let cooldownLabel = CloudFeedSyncCopy.manualRefreshCooldownLabel(
@@ -208,16 +218,32 @@ struct FeedDetailCloudSyncControlsView: View {
 
 extension FeedDetailView {
     @MainActor
+    func cancelPendingFeedDetailTasks() {
+        localToastDismissTask?.cancel()
+        localToastDismissTask = nil
+        manualRefreshTask?.cancel()
+        manualRefreshTask = nil
+        retryFeedTask?.cancel()
+        retryFeedTask = nil
+        isTriggeringManualRefresh = false
+        isRetryingFeed = false
+    }
+
+    @MainActor
     func syncFollowedFeedFromCloud(subscription: FeedSubscriptionItem, trigger: String) async {
         guard !store.isOfflineMode else {
             showLocalToast(String(localized: "You're offline · Showing saved articles"))
             return
         }
-        async let syncTask: Int = store.syncFeedsFromCloud(trigger: trigger)
+        async let syncTask: CloudFeedSyncResult = store.syncFeedsFromCloudDetailed(trigger: trigger)
         async let articlesTask: Void = loadCloudFeedSubscriptionArticles(for: subscription)
-        let (added, _) = await (syncTask, articlesTask)
+        let (outcome, _) = await (syncTask, articlesTask)
         guard !Task.isCancelled else { return }
-        if added > 0 { showLocalToast(String(localized: "\(added) new articles added")) }
+        if outcome.newItemsCount > 0 {
+            showLocalToast(String(localized: "\(outcome.newItemsCount) new articles added"))
+        } else if outcome.failed {
+            showLocalToast(String(localized: "Couldn't sync feeds right now"))
+        }
     }
 
     @MainActor

@@ -2011,6 +2011,8 @@ final class FeedReaderReliabilityTests: XCTestCase {
             let body: String
             if path.hasSuffix("/feeds/subscriptions") {
                 body = subscriptionsJSON
+            } else if path.hasSuffix("/sync/pull") {
+                body = #"{"resync_required":false,"min_valid_cursor":1,"next_cursor":1,"has_more":false,"changes":[]}"#
             } else if path.hasSuffix("/library/items") {
                 body = inboxJSON
             } else {
@@ -2251,6 +2253,8 @@ final class FeedReaderReliabilityTests: XCTestCase {
                 payload = articlesData
             } else if path.hasSuffix("/feeds/subscriptions") {
                 payload = subsData
+            } else if path.hasSuffix("/sync/pull") {
+                payload = Data(#"{"resync_required":false,"min_valid_cursor":1,"next_cursor":10,"has_more":false,"changes":[]}"#.utf8)
             } else if path.hasSuffix("/library/items") {
                 payload = itemsData
             } else {
@@ -2373,5 +2377,281 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertEqual(retryAfter, 840)
         XCTAssertNotNil(nextAllowed)
         XCTAssertTrue(CloudFeedSyncCopy.isInCooldown(nextAllowedAt: nextAllowed, now: now))
+        XCTAssertEqual(CloudFeedSyncCopy.timelineTickInterval(nextAllowedAt: nextAllowed, now: now), 1.0)
+        XCTAssertEqual(CloudFeedSyncCopy.timelineTickInterval(nextAllowedAt: now.addingTimeInterval(-1), now: now), 30.0)
+    }
+
+    func testSyncPullCursorColdStartBootstrapMultiPageHasMoreDrainAndResyncRecovery() async throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: true)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+
+        let encoder = ReaderPodAPIClient.makeEncoder()
+        let emptySubsData = try encoder.encode(FeedSubscriptionListResponseDTO(subscriptions: []))
+        let baseDate = Date(timeIntervalSince1970: 1_766_200_000)
+
+        func makeInboxPayload(articleNum: Int) throws -> Data {
+            let item = LibraryItemDTO(
+                id: "30000000-0000-0000-0000-0000000000\(String(format: "%02d", articleNum))",
+                articleID: "40000000-0000-0000-0000-0000000000\(String(format: "%02d", articleNum))",
+                state: .inbox,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                progressLocatorID: nil,
+                progressRatio: 0,
+                savedVia: .rss,
+                importStatus: .ready,
+                savedAt: baseDate,
+                article: ArticleSummaryDTO(
+                    id: "40000000-0000-0000-0000-0000000000\(String(format: "%02d", articleNum))",
+                    sourceType: .web,
+                    canonicalURL: "https://sspai.com/post/cursor-\(articleNum)",
+                    sourceDomain: "sspai.com",
+                    title: "Cursor Sync Article \(articleNum)",
+                    authors: ["Matrix机器人"],
+                    publishedAt: baseDate,
+                    detectedLanguage: "zh-Hans",
+                    accessState: .publicFull,
+                    wordCount: 900,
+                    contentVersion: 1
+                )
+            )
+            return try encoder.encode(LibraryItemListResponseDTO(items: [item], nextCursor: nil))
+        }
+
+        // Scenario state:
+        // Phase 1 (Cold start): cursor=0 -> next_cursor=10, has_more=false; inbox returns article 1 -> persists cursor 10.
+        // Phase 2 (No-op warm pull): cursor=10 -> empty changes, has_more=false -> 0 calls to /library/items!
+        // Phase 3 (Multi-page hasMore): cursor=10 -> page1 (highlight only, next_cursor=11, has_more=true),
+        //          page2 (library_item, next_cursor=12, has_more=false) -> fetches inbox (article 2), persists cursor 12!
+        // Phase 4 (resyncRequired recovery): stale cursor=2 (< min_valid=50) -> resync_required=true, next_cursor=2;
+        //          client resets to cursor=0 -> drains to next_cursor=55 -> fetches inbox (article 3), persists cursor 55!
+        let scenario = OSAllocatedUnfairLock<Int>(initialState: 1)
+        let inboxData1 = try makeInboxPayload(articleNum: 1)
+        let inboxData2 = try makeInboxPayload(articleNum: 2)
+        let inboxData3 = try makeInboxPayload(articleNum: 3)
+
+        let transport = Spec011StubTransport { request in
+            let path = request.url?.path ?? ""
+            let phase = scenario.withLock { $0 }
+            let queryItems = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems ?? []
+            let cursorParam = Int64(queryItems.first(where: { $0.name == "cursor" })?.value ?? "0") ?? 0
+
+            let payload: Data
+            if path.hasSuffix("/feeds/subscriptions") {
+                payload = emptySubsData
+            } else if path.hasSuffix("/sync/pull") {
+                let pullResp: SyncPullResponseDTO
+                switch phase {
+                case 1:
+                    pullResp = SyncPullResponseDTO(
+                        resyncRequired: false,
+                        minValidCursor: 1,
+                        nextCursor: 10,
+                        hasMore: false,
+                        changes: []
+                    )
+                case 2:
+                    pullResp = SyncPullResponseDTO(
+                        resyncRequired: false,
+                        minValidCursor: 1,
+                        nextCursor: 10,
+                        hasMore: false,
+                        changes: []
+                    )
+                case 3:
+                    if cursorParam == 10 {
+                        pullResp = SyncPullResponseDTO(
+                            resyncRequired: false,
+                            minValidCursor: 1,
+                            nextCursor: 11,
+                            hasMore: true,
+                            changes: [
+                                SyncPullChangeDTO(
+                                    seq: 11,
+                                    entityType: .highlight,
+                                    entityID: "hl-11",
+                                    operation: .upsert,
+                                    entityVersion: 1,
+                                    originDeviceID: "other-device"
+                                )
+                            ]
+                        )
+                    } else {
+                        pullResp = SyncPullResponseDTO(
+                            resyncRequired: false,
+                            minValidCursor: 1,
+                            nextCursor: 12,
+                            hasMore: false,
+                            changes: [
+                                SyncPullChangeDTO(
+                                    seq: 12,
+                                    entityType: .libraryItem,
+                                    entityID: "item-12",
+                                    operation: .upsert,
+                                    entityVersion: 1,
+                                    originDeviceID: "cloud-rss-poller"
+                                )
+                            ]
+                        )
+                    }
+                default:
+                    if cursorParam > 0 && cursorParam < 50 {
+                        pullResp = SyncPullResponseDTO(
+                            resyncRequired: true,
+                            minValidCursor: 50,
+                            nextCursor: cursorParam,
+                            hasMore: false,
+                            changes: []
+                        )
+                    } else {
+                        pullResp = SyncPullResponseDTO(
+                            resyncRequired: false,
+                            minValidCursor: 50,
+                            nextCursor: 55,
+                            hasMore: false,
+                            changes: [
+                                SyncPullChangeDTO(
+                                    seq: 55,
+                                    entityType: .libraryItem,
+                                    entityID: "item-55",
+                                    operation: .upsert,
+                                    entityVersion: 1,
+                                    originDeviceID: "cloud-rss-poller"
+                                )
+                            ]
+                        )
+                    }
+                }
+                payload = try encoder.encode(pullResp)
+            } else if path.hasSuffix("/library/items") {
+                switch phase {
+                case 1: payload = inboxData1
+                case 3: payload = inboxData2
+                default: payload = inboxData3
+                }
+            } else {
+                XCTFail("Unexpected endpoint: \(path)")
+                payload = Data("{}".utf8)
+            }
+
+            let resp = HTTPURLResponse(
+                url: request.url!,
+                statusCode: 200,
+                httpVersion: nil,
+                headerFields: ["Content-Type": "application/json"]
+            )!
+            return (payload, resp)
+        }
+
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, apiBaseURL: nil)
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "valid-token"),
+            transport: transport
+        )
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "user_cursor", isStillAdmitted: { true })
+        }
+
+        // Phase 1: Cold start bootstraps cursor to 10 and fetches initial inbox item.
+        let r1 = await store.syncFeedsFromCloudDetailed(trigger: "cold_start")
+        XCTAssertTrue(r1.succeeded)
+        XCTAssertEqual(r1.newItemsCount, 1)
+        XCTAssertEqual(try db.fetchSyncCursor()?.lastSyncedCursor, 10)
+        let inboxCallsAfterPhase1 = transport.requests.filter { ($0.url?.path ?? "").hasSuffix("/library/items") }.count
+        XCTAssertEqual(inboxCallsAfterPhase1, 1)
+
+        // Phase 2: Warm pull with 0 changes skips /library/items completely.
+        scenario.withLock { $0 = 2 }
+        let r2 = await store.syncFeedsFromCloudDetailed(trigger: "warm_noop")
+        XCTAssertTrue(r2.succeeded)
+        XCTAssertEqual(r2.newItemsCount, 0)
+        let inboxCallsAfterPhase2 = transport.requests.filter { ($0.url?.path ?? "").hasSuffix("/library/items") }.count
+        XCTAssertEqual(inboxCallsAfterPhase2, 1, "Unchanged /v1/sync/pull must skip re-paginating /v1/library/items")
+
+        // Phase 3: Multi-page hasMore drain finds library_item delta on page 2 and advances cursor to 12.
+        scenario.withLock { $0 = 3 }
+        let r3 = await store.syncFeedsFromCloudDetailed(trigger: "has_more_drain")
+        XCTAssertTrue(r3.succeeded)
+        XCTAssertEqual(r3.newItemsCount, 1)
+        XCTAssertEqual(try db.fetchSyncCursor()?.lastSyncedCursor, 12)
+        XCTAssertEqual(store.items.count, 2)
+
+        // Phase 4: Stale cursor (< min_valid_cursor=50) triggers resyncRequired -> resets to cursor=0 -> converges to 55.
+        try db.saveSyncCursor(
+            LocalSyncCursorRecord(id: "singleton", deviceID: "ios-test-device-1234", lastSyncedCursor: 2, minValidCursor: 1)
+        )
+        scenario.withLock { $0 = 4 }
+        let r4 = await store.syncFeedsFromCloudDetailed(trigger: "resync_recovery")
+        XCTAssertTrue(r4.succeeded)
+        XCTAssertEqual(r4.newItemsCount, 1)
+        let recovered = try XCTUnwrap(try db.fetchSyncCursor())
+        XCTAssertEqual(recovered.lastSyncedCursor, 55, "Cursor must advance past min_valid_cursor instead of looping on stale cursor")
+        XCTAssertEqual(recovered.minValidCursor, 50)
+        XCTAssertFalse(recovered.resyncRequired)
+    }
+
+    func testSyncFeedsFromCloudDetailedReportsFailureAndNeverAdvancesLastSyncedAtOnInboxFailure() async throws {
+        LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: true)
+        defer { LiveServicesManager.setFeatureFlagOverride(.feedsCloudSyncOnly, value: nil) }
+
+        let encoder = ReaderPodAPIClient.makeEncoder()
+        let subsData = try encoder.encode(FeedSubscriptionListResponseDTO(subscriptions: []))
+        let pullData = try encoder.encode(
+            SyncPullResponseDTO(
+                resyncRequired: false,
+                minValidCursor: 1,
+                nextCursor: 99,
+                hasMore: false,
+                changes: [
+                    SyncPullChangeDTO(
+                        seq: 99,
+                        entityType: .libraryItem,
+                        entityID: "item-99",
+                        operation: .upsert,
+                        entityVersion: 1,
+                        originDeviceID: "cloud-rss-poller"
+                    )
+                ]
+            )
+        )
+
+        // Subscriptions succeeds (200) and /sync/pull succeeds (200), but /library/items fails (500).
+        let transport = Spec011StubTransport { request in
+            let path = request.url?.path ?? ""
+            if path.hasSuffix("/feeds/subscriptions") {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (subsData, resp)
+            }
+            if path.hasSuffix("/sync/pull") {
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (pullData, resp)
+            }
+            let resp = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: nil)!
+            return (Data(#"{"code":"internal_error","message":"boom"}"#.utf8), resp)
+        }
+
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, apiBaseURL: nil)
+        store.cloudFeedAPIClientOverride = ReaderPodAPIClient(
+            baseURL: URL(string: "https://api.example.test/v1")!,
+            tokenProvider: StaticAuthTokenProvider(token: "valid-token"),
+            transport: transport
+        )
+        store.cloudFeedSessionAdmissionOverride = {
+            CloudFeedSessionAdmission(userID: "user_fail", isStillAdmitted: { true })
+        }
+
+        let outcome = await store.syncFeedsFromCloudDetailed(trigger: "inbox_500")
+        XCTAssertTrue(outcome.subscriptionsSucceeded)
+        XCTAssertFalse(outcome.inboxSucceeded)
+        XCTAssertFalse(outcome.succeeded)
+        XCTAssertTrue(outcome.failed, "Partial inbox failure must report failed so UI never claims 'Up to date'")
+        XCTAssertNil(store.lastFeedsCloudSyncedAt, "lastFeedsCloudSyncedAt MUST NOT advance when inbox fetch fails")
+        XCTAssertNil(try db.fetchSyncCursor(), "Sync cursor MUST NOT be persisted when inbox fetch fails")
     }
 }

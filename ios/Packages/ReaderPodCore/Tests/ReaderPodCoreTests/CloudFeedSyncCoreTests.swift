@@ -273,6 +273,65 @@ struct CloudFeedSyncCoreTests {
         )
         let disabledResult = try await disabledClient.triggerManualFeedRefresh(subscriptionID: subID)
         #expect(disabledResult == .featureDisabled(message: "Manual source refresh is currently disabled."))
+
+        // 429 RATE_LIMITED with RFC 9110 HTTP-date Retry-After header and NO JSON retry_after_seconds
+        let futureDate = Date().addingTimeInterval(300)
+        let httpDateFormatter = DateFormatter()
+        httpDateFormatter.locale = Locale(identifier: "en_US_POSIX")
+        httpDateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+        httpDateFormatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let httpDateHeader = httpDateFormatter.string(from: futureDate)
+        let httpDateClient = makeClient(
+            status: 429,
+            headers: ["Retry-After": httpDateHeader],
+            body: #"{"code":"RATE_LIMITED","message":"Cooldown via HTTP-date"}"#
+        )
+        let httpDateResult = try await httpDateClient.triggerManualFeedRefresh(subscriptionID: subID)
+        guard case .rateLimited(let parsedSecs, let parsedNextAt, let parsedMsg) = httpDateResult else {
+            Issue.record("Expected .rateLimited for HTTP-date Retry-After, got \(httpDateResult)")
+            return
+        }
+        #expect(parsedSecs >= 280 && parsedSecs <= 305)
+        #expect(parsedNextAt != nil)
+        #expect(parsedMsg == "Cooldown via HTTP-date")
+    }
+
+    @Test("parseRetryAfterHeader handles delay-seconds, IMF-fixdate, RFC 850, and clamps non-positive deltas safely")
+    func parsesRetryAfterDelaySecondsAndHTTPDates() throws {
+        let now = try Date("2026-12-22T20:00:00Z", strategy: .iso8601)
+
+        // Integer delay-seconds
+        let delay = try #require(ReaderPodAPIClient.parseRetryAfterHeader("420", now: now))
+        #expect(delay.seconds == 420)
+
+        // Zero / negative delay clamps safely to 1
+        let zeroDelay = try #require(ReaderPodAPIClient.parseRetryAfterHeader("0", now: now))
+        #expect(zeroDelay.seconds == 1)
+        let negDelay = try #require(ReaderPodAPIClient.parseRetryAfterHeader("-15", now: now))
+        #expect(negDelay.seconds == 1)
+
+        // RFC 9110 IMF-fixdate (+15 minutes)
+        let imf = try #require(
+            ReaderPodAPIClient.parseRetryAfterHeader("Tue, 22 Dec 2026 20:15:00 GMT", now: now)
+        )
+        #expect(imf.seconds == 900)
+        #expect(abs((imf.targetDate?.timeIntervalSince(now) ?? 0) - 900) < 1)
+
+        // Obsolete RFC 850 date (+10 minutes)
+        let rfc850 = try #require(
+            ReaderPodAPIClient.parseRetryAfterHeader("Tuesday, 22-Dec-26 20:10:00 GMT", now: now)
+        )
+        #expect(rfc850.seconds == 600)
+
+        // Past HTTP-date clamps safely to 1s
+        let past = try #require(
+            ReaderPodAPIClient.parseRetryAfterHeader("Tue, 22 Dec 2026 19:50:00 GMT", now: now)
+        )
+        #expect(past.seconds == 1)
+
+        // Invalid / empty returns nil
+        #expect(ReaderPodAPIClient.parseRetryAfterHeader("", now: now) == nil)
+        #expect(ReaderPodAPIClient.parseRetryAfterHeader("not-a-date", now: now) == nil)
     }
 
     // MARK: - Deterministic Cloud-vs-Local Inbox Deduplication

@@ -4934,7 +4934,14 @@ public final class ReaderPodAppStore {
 
     private func persistSubscriptions() {
         if let libraryStore {
-            try? libraryStore.replaceAllFeedSubscriptions(subscriptions.map { $0.toRecord() })
+            do {
+                try libraryStore.replaceAllFeedSubscriptions(subscriptions.map { $0.toRecord() })
+                // Clear any legacy UserDefaults copy once GRDB owns subscriptions so unfollowing
+                // the last feed can never resurrect stale rows on relaunch (D3).
+                UserDefaults.standard.removeObject(forKey: Self.subscriptionsDefaultsKey)
+            } catch {
+                // Keep fallback untouched if GRDB write fails.
+            }
             return
         }
         let dtos = subscriptions.map(PersistedSubscriptionDTO.init(from:))
@@ -4947,6 +4954,7 @@ public final class ReaderPodAppStore {
         if let libraryStore,
            let grdbRecords = try? libraryStore.fetchFeedSubscriptions(),
            !grdbRecords.isEmpty {
+            UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
             return grdbRecords.map(FeedSubscriptionItem.init(record:))
         }
         guard let data = UserDefaults.standard.data(forKey: subscriptionsDefaultsKey),
@@ -4954,8 +4962,14 @@ public final class ReaderPodAppStore {
             return []
         }
         let migrated = dtos.map { $0.toModel() }
-        if let libraryStore, !migrated.isEmpty {
-            try? libraryStore.replaceAllFeedSubscriptions(migrated.map { $0.toRecord() })
+        if let libraryStore {
+            if migrated.isEmpty {
+                UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
+            } else if (try? libraryStore.replaceAllFeedSubscriptions(migrated.map { $0.toRecord() })) != nil {
+                // Remove legacy UserDefaults key immediately after lossless GRDB migration so
+                // subsequent unfollow-all + relaunch stays empty instead of resurrecting deleted feeds.
+                UserDefaults.standard.removeObject(forKey: subscriptionsDefaultsKey)
+            }
         }
         return migrated
     }
