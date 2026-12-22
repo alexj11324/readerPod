@@ -1,5 +1,6 @@
 import { INDEX_AUDIT } from "./publication-index";
 import { PUBLISHER_FEED_AUDIT } from "./publisher-feeds";
+import { INDEPENDENT_BLOGS_PROVENANCE } from "./independent-blogs";
 import type { DiscoverSourceDef } from "./discover";
 
 export type DiscoverSourceEntranceType =
@@ -117,9 +118,11 @@ export function buildDiscoverSourceAccessRegistry(
     // endpoint just because it shares a roster or publisher with a proven one.
     const checks = new Set(["techcrunch", "time-magazine", "al-jazeera", "new-republic",
       "guardian-technology", "index-cnbc", "index-national-geographic"]);
+    const independentValidated = source.validationProvenance === INDEPENDENT_BLOGS_PROVENANCE;
     const validated = ((indexed || publisherAudit) && checks.has(source.slug)) ||
       VALIDATED_2026_12_10.has(source.slug) ||
-      source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10";
+      source.validationProvenance === "feedsbar_signal500_ccby40_live_validated_2026-12-10" ||
+      independentValidated;
     return {
       slug: source.slug,
       entrance_url: source.feedUrl,
@@ -144,7 +147,7 @@ export function buildDiscoverSourceAccessRegistry(
           : validated
             ? "active_validated_free_public"
             : "active_legacy_unrevalidated",
-      last_verified_at: validated && source.isActive !== false ? indexed ? "2026-12-13" : (publisherAudit ? "2026-12-12" : "2026-12-10") : null,
+      last_verified_at: validated && source.isActive !== false ? independentValidated ? "2026-12-22" : (indexed ? "2026-12-13" : (publisherAudit ? "2026-12-12" : "2026-12-10")) : null,
       failure_reason:
         source.isActive === false
           ? "live entrance failed machine-readable sustainability validation; inactive pending replacement"

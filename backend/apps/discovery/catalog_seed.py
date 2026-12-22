@@ -12,8 +12,10 @@ Paywall tiers align with ADR 0004 (`apps/extraction/policy.py`):
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 SourceKind = Literal["publisher", "author", "newsletter"]
 PaywallTier = Literal["open", "allowlisted_paywall", "handoff_paywall"]
@@ -72,7 +74,7 @@ class CuratedSource:
     source_category: CuratedSourceCategory | None = None
 
 
-CURATED_SOURCES: tuple[CuratedSource, ...] = (
+_BASE_CURATED_SOURCES: tuple[CuratedSource, ...] = (
     # =========================================================================
     # 1. Classic Longform, Culture, Philosophy & Psychology Flagships
     # =========================================================================
@@ -2081,6 +2083,40 @@ CURATED_SOURCES: tuple[CuratedSource, ...] = (
         author_name="Ryan Holiday",
     ),
 )
+
+INDEPENDENT_BLOGS_CATALOG_PATH = Path(__file__).with_name("independent_blogs_catalog.json")
+
+
+def load_independent_blogs_catalog() -> dict[str, Any]:
+    """Load the single-source live-validated independent blog registry."""
+    return json.loads(INDEPENDENT_BLOGS_CATALOG_PATH.read_text(encoding="utf-8"))
+
+
+def _build_independent_blog_curated_sources() -> tuple[CuratedSource, ...]:
+    catalog = load_independent_blogs_catalog()
+    out: list[CuratedSource] = []
+    for entry in catalog.get("blogs", ()):
+        if not entry.get("discover_eligible"):
+            continue
+        out.append(
+            CuratedSource(
+                slug=str(entry["slug"]),
+                name=str(entry["name"]),
+                domain=str(entry["domain"]),
+                feed_url=str(entry["feed_url"]),
+                kind="publisher",
+                topics=tuple(str(t) for t in entry.get("topics", ())),
+                language=str(entry.get("language") or "en"),
+                paywall_tier="open",
+                quality_weight=0.86,
+                source_category="independent_blog",
+            )
+        )
+    return tuple(out)
+
+
+INDEPENDENT_BLOG_CURATED_SOURCES: tuple[CuratedSource, ...] = _build_independent_blog_curated_sources()
+CURATED_SOURCES: tuple[CuratedSource, ...] = _BASE_CURATED_SOURCES + INDEPENDENT_BLOG_CURATED_SOURCES
 
 # Paywall tiers describe generic reader extraction only. Exact-feed validation
 # and current directory state govern ordinary Discover metadata enrollment.

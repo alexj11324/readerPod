@@ -25,6 +25,11 @@ import {
   stripHtmlToPlainText,
   stripUnsafeXmlDeclarations,
 } from "./feed-parser";
+import {
+  INDEPENDENT_BLOGS_CATALOG,
+  INDEPENDENT_BLOGS_PROVENANCE,
+  mapIndependentBlogTopicsToDirectoryCategories,
+} from "./independent-blogs";
 import { fetchFromRssHubContainer, stopRssHubContainer } from "./rsshub-container";
 import {
   READERPOD_FEED_UA,
@@ -269,6 +274,7 @@ const THIRD_PARTY_PROXY_HOST_PATTERNS: readonly RegExp[] = [
   /(?:^|\.)wechat2rss\./i,
   /(?:^|\.)wewe-rss\./i,
   /(?:^|\.)werss\./i,
+  /(?:^|\.)rss\.qiaomu\.ai$/i,
   /(?:^|\.)feedx\.net$/i,
   /^rss\.lilydjwg\.me$/i,
   /(?:^|\.)feed43\.com$/i,
@@ -4440,6 +4446,39 @@ export function buildSearchIndexSnapshot(
   };
 }
 
+export function buildIndependentBlogDirectoryCandidates(): DirectoryCandidate[] {
+  const out: DirectoryCandidate[] = [];
+  for (const blog of INDEPENDENT_BLOGS_CATALOG.blogs) {
+    if (!isSafePublicHttpUrl(blog.feed_url) || isThirdPartyFeedProxyUrl(blog.feed_url)) {
+      continue;
+    }
+    const title = cleanText(blog.name, 120);
+    if (!title || isDirtyDirectoryTitle(title)) {
+      continue;
+    }
+    const domain = normalizeDomain(blog.domain);
+    if (!domain) continue;
+    const siteUrl = isSafePublicHttpUrl(blog.site_url) ? blog.site_url : `https://${domain}`;
+    out.push({
+      title,
+      subtitle: cleanText(blog.subtitle, 160),
+      feed_url: blog.feed_url,
+      fallback_feed_url: null,
+      site_url: siteUrl,
+      site_domain: domain,
+      language: normalizeLanguageCode(blog.language) || "en",
+      categories: mapIndependentBlogTopicsToDirectoryCategories(blog.topics),
+      source_kind: "writer",
+      transport: "direct_rss",
+      provenance: INDEPENDENT_BLOGS_PROVENANCE,
+      last_published_at: blog.last_published_at,
+      verified_at: INDEPENDENT_BLOGS_CATALOG.validated_at,
+      is_writer_entry: true,
+    });
+  }
+  return out;
+}
+
 export async function readLiveSearchIndex(
   env: DirectorySyncEnv | undefined
 ): Promise<LiveSearchIndexEntry[]> {
@@ -4652,9 +4691,9 @@ async function refreshOpenRegistries(
     }
   }
 
-  // Insert curated multi-language open registries BEFORE `kagisearch/smallweb` so smallweb's
-  // >20,000 English indie blogs never crowd out curated multi-language entries when bounded to
-  // `MAX_DOMAIN_INDEX_ENTRIES`.
+  // Insert curated multi-language open registries and live-validated independent blogs BEFORE
+  // `kagisearch/smallweb` so smallweb's >20,000 English indie blogs never crowd out curated
+  // multi-language entries when bounded to `MAX_DOMAIN_INDEX_ENTRIES`.
   const domainIndex = new Map<string, string>();
   const allCandidates: DirectoryCandidate[] = [];
   for (const id of registryIds) {
@@ -4666,6 +4705,15 @@ async function refreshOpenRegistries(
       if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
         domainIndex.set(host, cand.feed_url);
       }
+    }
+  }
+  const independentBlogCandidates = buildIndependentBlogDirectoryCandidates();
+  sourceStats.live_validated_independent_blogs = independentBlogCandidates.length;
+  for (const cand of independentBlogCandidates) {
+    allCandidates.push(cand);
+    const host = normalizeDomain(cand.site_domain);
+    if (host && cand.transport === "direct_rss" && !domainIndex.has(host)) {
+      domainIndex.set(host, cand.feed_url);
     }
   }
   for (const [host, feedUrl] of smallwebDomainMap.entries()) {

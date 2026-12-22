@@ -23,6 +23,7 @@ import {
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
+import { INDEPENDENT_DISCOVER_SOURCES } from "./independent-blogs";
 import type { PublisherObserver } from "./publisher-observations";
 import { ROOT as DAILY_READING_ROOT } from "./reading-store";
 import { canonicalizeUrl, directoryFeedKey } from "./article-identity";
@@ -2665,6 +2666,7 @@ const sourceDirectory: readonly DiscoverSourceDef[] = [
   },
   ...PUBLISHER_FEEDS,
   ...PUBLICATION_INDEXES,
+  ...INDEPENDENT_DISCOVER_SOURCES,
 ];
 
 // Lifecycle is exact-feed data from the current directory, not a domain
