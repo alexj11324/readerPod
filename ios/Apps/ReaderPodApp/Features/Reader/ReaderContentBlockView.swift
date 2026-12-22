@@ -474,10 +474,9 @@ struct ReaderContentBlockView: View {
 
         case "video":
             if let mediaRef = block.mediaRef, let videoURL = URL(string: mediaRef) {
-                let resolvedPosterURL: URL? = HeroVideoBlockMetadata.decode(from: block.plainText)?
-                    .posterURL
-                    .flatMap(URL.init(string:))
-                    ?? URL(string: block.plainText.trimmingCharacters(in: .whitespacesAndNewlines))
+                let resolvedPosterURL: URL? = InlineVideoPlaybackHandoffState.sanitizedPosterURL(
+                    from: HeroVideoBlockMetadata.decode(from: block.plainText)?.posterURL
+                ) ?? InlineVideoPlaybackHandoffState.sanitizedPosterURL(from: block.plainText)
                 InlineVideoBlockView(
                     videoURL: videoURL,
                     posterURL: resolvedPosterURL,
@@ -1078,8 +1077,8 @@ struct ReaderJumpToPlayingButton: View {
 }
 
 /// Inline video block renderer (e.g. X Article embedded AmplifyVideo MP4s).
-/// Uses Apple's gapless `AVQueuePlayer` + `AVPlayerLooper` on `AVPlayerLayer` (zero overlapping
-/// transport chrome), auto-plays muted while visible, and expands into native `AVPlayerViewController` on tap.
+/// Layers `AVPlayerLayer` ABOVE the poster + theme-matched surface and reveals video only once
+/// `AVPlayerLayer.isReadyForDisplay == true`, eliminating white flashes on scroll and autoplay.
 struct InlineVideoBlockView: View {
     let videoURL: URL
     let posterURL: URL?
@@ -1087,41 +1086,49 @@ struct InlineVideoBlockView: View {
     let surfaceColor: Color
     var height: CGFloat = 220
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var queuePlayer: AVQueuePlayer?
     @State private var playerLooper: AVPlayerLooper?
+    @State private var handoffState: InlineVideoPlaybackHandoffState
     @State private var isMuted: Bool = true
-    @State private var isShowingFullScreen: Bool = false
-    @State private var isVisible: Bool = false
+
+    init(videoURL: URL, posterURL: URL?, refererURL: URL? = nil, surfaceColor: Color, height: CGFloat = 220) {
+        self.videoURL = videoURL; self.posterURL = posterURL; self.refererURL = refererURL
+        self.surfaceColor = surfaceColor; self.height = height
+        self._handoffState = State(initialValue: InlineVideoPlaybackHandoffState(activeVideoURL: videoURL))
+    }
 
     var body: some View {
         ZStack(alignment: .bottomTrailing) {
-            Group {
-                if let queuePlayer {
-                    #if canImport(UIKit)
-                    NativePlayerLayerView(player: queuePlayer, videoGravity: .resizeAspectFill)
-                        .frame(height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    #else
-                    VideoPlayer(player: queuePlayer)
-                        .frame(height: height)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    #endif
-                } else if let posterURL {
+            ZStack {
+                RoundedRectangle(cornerRadius: 12, style: .continuous).fill(surfaceColor).frame(height: height)
+                if let posterURL {
                     FixedAspectImage(
                         url: posterURL,
                         refererURL: refererURL ?? ImageRefererPolicy.originReferer(forArticleURL: videoURL),
-                        height: height,
-                        cornerRadius: 12,
-                        contentMode: .fill,
-                        placeholder: { ZStack { surfaceColor; ProgressView() } },
+                        height: height, cornerRadius: 12, contentMode: .fill,
+                        placeholder: { ZStack { surfaceColor; DelayedInlineImageProgress() } },
                         failure: { surfaceColor }
                     )
-                } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(surfaceColor).frame(height: height)
+                }
+                if let queuePlayer, handoffState.activeVideoURL == videoURL {
+                    #if canImport(UIKit)
+                    NativePlayerLayerView(player: queuePlayer, videoGravity: .resizeAspectFill) { isReady in
+                        handoffState.updateLayerReadyForDisplay(isReady, for: videoURL)
+                    }
+                    .frame(height: height)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .opacity(handoffState.showsVideoLayer ? 1 : 0)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: handoffState.showsVideoLayer)
+                    #else
+                    VideoPlayer(player: queuePlayer).frame(height: height)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    #endif
                 }
             }
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onTapGesture { queuePlayer?.pause(); pauseReaderAudioIfPlaying(); isShowingFullScreen = true }
+            .onTapGesture { queuePlayer?.pause(); pauseReaderAudioIfPlaying(); handoffState.isShowingFullScreen = true }
 
             Button {
                 isMuted.toggle()
@@ -1129,28 +1136,28 @@ struct InlineVideoBlockView: View {
                 if !isMuted { pauseReaderAudioIfPlaying() }
             } label: {
                 Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .font(.caption.weight(.semibold)).foregroundStyle(.white)
                     .frame(width: 32, height: 32)
                     .background(Color.black.opacity(0.62), in: Circle())
                     .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
-                    .frame(minWidth: 44, minHeight: 44)
-                    .contentShape(Rectangle())
+                    .frame(minWidth: 44, minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .padding(4)
             .accessibilityLabel(isMuted ? "Unmute video" : "Mute video")
         }
-        .fullScreenCover(isPresented: $isShowingFullScreen, onDismiss: {
-            if isVisible { pauseReaderAudioIfPlaying(); queuePlayer?.play() }
+        .fullScreenCover(isPresented: $handoffState.isShowingFullScreen, onDismiss: {
+            if handoffState.isVisible { pauseReaderAudioIfPlaying(); queuePlayer?.play() }
         }) { DirectVideoPlayerSheet(videoURL: videoURL, canonicalURL: refererURL) }
-        .onAppear { isVisible = true }
-        .onDisappear { isVisible = false; queuePlayer?.pause() }
+        .onAppear { handoffState.isVisible = true }
+        .onDisappear { handoffState.isVisible = false; queuePlayer?.pause() }
+        .onChange(of: videoURL) { _, newURL in if handoffState.prepareForVideoURL(newURL) { tearDownPlayer() } }
         .task(id: videoURL) {
+            if handoffState.prepareForVideoURL(videoURL) { tearDownPlayer() }
             try? await Task.sleep(for: .milliseconds(240))
-            guard !Task.isCancelled, isVisible else { return }
+            guard !Task.isCancelled, handoffState.shouldAutoPlay else { return }
             await Self.waitForScrollIdleRunLoop()
-            guard !Task.isCancelled, isVisible, !isShowingFullScreen else { return }
+            guard !Task.isCancelled, handoffState.shouldAutoPlay else { return }
             startAutoPlayIfNeeded()
         }
     }
@@ -1167,19 +1174,26 @@ struct InlineVideoBlockView: View {
         }
     }
 
+    private func tearDownPlayer() {
+        queuePlayer?.pause(); playerLooper?.disableLooping(); playerLooper = nil
+        queuePlayer?.removeAllItems(); queuePlayer = nil; handoffState.markPlayerTornDown()
+    }
+
     private func startAutoPlayIfNeeded() {
         pauseReaderAudioIfPlaying()
-        if let existing = queuePlayer {
+        if let existing = queuePlayer, handoffState.activeVideoURL == videoURL {
             existing.isMuted = isMuted
             existing.play()
             return
         }
+        tearDownPlayer()
         let templateItem = AVPlayerItem(url: videoURL)
         let player = AVQueuePlayer()
         player.isMuted = isMuted
         let looper = AVPlayerLooper(player: player, templateItem: templateItem)
         queuePlayer = player
         playerLooper = looper
+        handoffState.markPlayerAttached(for: videoURL, initiallyReady: false)
         player.play()
     }
 }

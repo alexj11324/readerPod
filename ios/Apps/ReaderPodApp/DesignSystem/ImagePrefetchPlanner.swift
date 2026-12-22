@@ -58,6 +58,20 @@ public enum ImagePrefetchPlanner {
                     if let videoPoster = payload.videoPosterURL {
                         appendURL(URL(string: videoPoster), locatorID: block.locatorID)
                     }
+                    if let quoted = payload.quotedTweet {
+                        if let quotedAvatar = quoted.avatarURL {
+                            appendURL(URL(string: quotedAvatar), locatorID: block.locatorID)
+                        }
+                        if let quotedCover = quoted.articleCoverURL {
+                            appendURL(URL(string: quotedCover), locatorID: block.locatorID)
+                        }
+                        for quotedMedia in quoted.imageURLs {
+                            appendURL(URL(string: quotedMedia), locatorID: block.locatorID)
+                        }
+                        if let quotedPoster = quoted.videoPosterURL {
+                            appendURL(URL(string: quotedPoster), locatorID: block.locatorID)
+                        }
+                    }
                 }
             default:
                 break
@@ -191,27 +205,88 @@ public enum ImagePrefetchPlanner {
 }
 
 /// Non-observable, cancellation-aware lookahead prefetch scheduler.
-/// Deduplicates requests already warm in `RemoteImageCache` and never invalidates SwiftUI view bodies.
+/// Preserves in-flight tasks whose URLs stay inside the sliding lookahead window (preventing
+/// scroll ticks from repeatedly cancelling and restarting downloads) and cancels only requests
+/// that have moved out of window. Never invalidates SwiftUI view bodies.
 @MainActor
 public final class ImagePrefetchCoordinator {
-    private var activeTask: Task<Void, Never>?
-    private var lastSignature: String = ""
+    public typealias PrefetchExecutor = @Sendable (RemoteImagePrefetchRequest) async -> Void
 
-    public init() {}
+    private var inFlightByKey: [String: Task<Void, Never>] = [:]
+    private var queuedRequests: [RemoteImagePrefetchRequest] = []
+    private var activeMaxConcurrent: Int = 3
+    private let executor: PrefetchExecutor
+
+    public init(executor: PrefetchExecutor? = nil) {
+        self.executor = executor ?? { request in
+            _ = await RemoteImageCache.shared.loadImageOutcome(
+                for: request.url,
+                refererURL: request.refererURL,
+                maxPixelSize: request.maxPixelSize,
+                bypassCache: false
+            )
+        }
+    }
+
+    private static func requestKey(for request: RemoteImagePrefetchRequest) -> String {
+        "\(request.url.absoluteString)@\(request.maxPixelSize)"
+    }
 
     public func schedule(requests: [RemoteImagePrefetchRequest], maxConcurrent: Int = 3) {
-        let pending = requests.filter {
-            !LiveServicesManager.isFirstPartyAPILocation($0.url)
-                && RemoteImageCache.shared.memoryImage(for: $0.url, maxPixelSize: $0.maxPixelSize) == nil
+        let adaptiveLimit = ProcessInfo.processInfo.isLowPowerModeEnabled ? min(maxConcurrent, 2) : maxConcurrent
+        activeMaxConcurrent = max(1, adaptiveLimit)
+
+        var seenKeys: Set<String> = []
+        var desired: [RemoteImagePrefetchRequest] = []
+        desired.reserveCapacity(requests.count)
+        for request in requests {
+            guard !LiveServicesManager.isFirstPartyAPILocation(request.url) else { continue }
+            guard RemoteImageCache.shared.memoryImage(for: request.url, maxPixelSize: request.maxPixelSize) == nil else {
+                continue
+            }
+            let key = Self.requestKey(for: request)
+            if seenKeys.insert(key).inserted {
+                desired.append(request)
+            }
         }
-        guard !pending.isEmpty else { return }
-        let signature = pending.map { "\($0.url.absoluteString)@\($0.maxPixelSize)" }.joined(separator: "|")
-        guard signature != lastSignature else { return }
-        lastSignature = signature
-        activeTask?.cancel()
-        activeTask = Task(priority: .utility) {
-            await RemoteImageCache.shared.prefetch(pending, maxConcurrent: maxConcurrent)
+
+        // Cancel only in-flight requests that have fallen outside the active lookahead window.
+        for (key, task) in inFlightByKey where !seenKeys.contains(key) {
+            task.cancel()
+            inFlightByKey.removeValue(forKey: key)
         }
+
+        // Queue newly entered requests while leaving already in-flight requests undisturbed.
+        queuedRequests = desired.filter { inFlightByKey[Self.requestKey(for: $0)] == nil }
+        drainQueueIfNeeded()
+    }
+
+    private func drainQueueIfNeeded() {
+        while inFlightByKey.count < activeMaxConcurrent, !queuedRequests.isEmpty {
+            let next = queuedRequests.removeFirst()
+            let key = Self.requestKey(for: next)
+            guard inFlightByKey[key] == nil else { continue }
+            if RemoteImageCache.shared.memoryImage(for: next.url, maxPixelSize: next.maxPixelSize) != nil {
+                continue
+            }
+            let runRequest = executor
+            let task = Task(priority: .utility) { [weak self] in
+                await runRequest(next)
+                await MainActor.run { [weak self] in
+                    self?.completeInFlight(key: key)
+                }
+            }
+            inFlightByKey[key] = task
+        }
+    }
+
+    private func completeInFlight(key: String) {
+        inFlightByKey.removeValue(forKey: key)
+        drainQueueIfNeeded()
+    }
+
+    var inFlightKeysForTesting: Set<String> {
+        Set(inFlightByKey.keys)
     }
 
     public func scheduleLibraryLookahead(
@@ -253,8 +328,10 @@ public final class ImagePrefetchCoordinator {
     }
 
     public func reset() {
-        activeTask?.cancel()
-        activeTask = nil
-        lastSignature = ""
+        for task in inFlightByKey.values {
+            task.cancel()
+        }
+        inFlightByKey.removeAll()
+        queuedRequests.removeAll()
     }
 }

@@ -385,6 +385,7 @@ extension ReaderArticleCollectionCoordinator {
 
         cell.contentConfiguration = UIHostingConfiguration {
             makeHostedSwiftUIView(for: item, snap: snap, cbs: cbs)
+                .id(item.id)
                 .environment(\.colorScheme, snap.effectiveThemeColorScheme)
                 .environment(\.readerMediaZoomNamespace, snap.mediaZoomNamespace)
                 .environment(\.openURL, openURLAction)
@@ -400,7 +401,8 @@ extension ReaderArticleCollectionCoordinator {
         case .loadingSkeleton:
             return "loading|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|\(snapshot.showBrandMasthead)"
         case .header:
-            return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
+            let profileSig = "\(snapshot.resolvedAuthorProfile?.displayName ?? "")|\(snapshot.resolvedAuthorProfile?.avatarURL ?? "")"
+            return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|prof:\(profileSig)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
         case .summary:
             return "summary|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)"
         case .hero:
@@ -416,6 +418,16 @@ extension ReaderArticleCollectionCoordinator {
         case .block(let block):
             let isAudio = snapshot.resolvedAudioLocator == block.locatorID
             let isFlash = snapshot.citationFlashLocatorID == block.locatorID
+            if block.blockType == "video" {
+                return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|au:\(isAudio)|fl:\(isFlash)"
+            }
+            if block.blockType == "image" {
+                let blockAnnotationCount = snapshot.annotationsByLocator[block.locatorID]?.count ?? 0
+                let hasFindHit = !snapshot.findController.matchRanges(for: block.locatorID, track: .original).isEmpty
+                    || !snapshot.findController.matchRanges(for: block.locatorID, track: .translation).isEmpty
+                let findSig = hasFindHit ? snapshot.findHighlightSignature : "none"
+                return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|a:\(blockAnnotationCount)|f:\(findSig)|au:\(isAudio)|fl:\(isFlash)|off:\(snapshot.isDeviceOffline)"
+            }
             return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|a:\(snapshot.annotationsRevision)|f:\(snapshot.findHighlightSignature)|au:\(isAudio)|fl:\(isFlash)|off:\(snapshot.isDeviceOffline)"
         }
     }
