@@ -683,4 +683,462 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertLessThan(ZoomableImageMath.backdropOpacity(forDragOffsetY: 200), 1.0, "Substantial drag must visibly fade backdrop")
         XCTAssertLessThan(ZoomableImageMath.dismissDragScale(forDragOffsetY: 200), 1.0, "Substantial drag must visibly scale preview")
     }
+
+    // MARK: - RSSHub Timeout Budget, Transient Error Alignment & Cross-Feed Deduplication
+
+    func testEdgeCanonicalFeedClientUses32sTimeoutForRssHub15sForStandardAndClassifiesTimeoutHonestly() throws {
+        let endpoint = try XCTUnwrap(URL(string: "https://getreaderpod.app/v1/feeds/fetch"))
+
+        XCTAssertEqual(EdgeCanonicalFeedClient.requestTimeoutInterval(forFeedURL: "rsshub://sspai/index"), 32)
+        XCTAssertEqual(EdgeCanonicalFeedClient.requestTimeoutInterval(forFeedURL: "RSSHUB://github/trending/daily"), 32)
+        XCTAssertEqual(EdgeCanonicalFeedClient.requestTimeoutInterval(forFeedURL: "https://sspai.com/feed"), 15)
+        XCTAssertEqual(EdgeCanonicalFeedClient.requestTimeoutInterval(forFeedURL: "http://example.com/rss.xml"), 15)
+
+        let (rssHubRequest, _) = try EdgeCanonicalFeedClient.makeEdgeFetchRequest(
+            endpoint: endpoint,
+            feedURL: "rsshub://sspai/index",
+            maxEntries: 15,
+            etag: nil,
+            lastModified: nil,
+            discover: true,
+            operationID: "op-rsshub-1"
+        )
+        XCTAssertEqual(rssHubRequest.timeoutInterval, 32)
+
+        let (standardRequest, _) = try EdgeCanonicalFeedClient.makeEdgeFetchRequest(
+            endpoint: endpoint,
+            feedURL: "https://sspai.com/feed",
+            maxEntries: 15,
+            etag: nil,
+            lastModified: nil,
+            discover: true,
+            operationID: "op-std-1"
+        )
+        XCTAssertEqual(standardRequest.timeoutInterval, 15)
+
+        // URLError(.timedOut) must classify as `.timeout` with nil upstreamStatus (NEVER fabricated HTTP 503).
+        let timeoutErr = EdgeCanonicalFeedClient.categorizedTransportError(
+            for: URLError(.timedOut),
+            requestID: "req_timeout_1"
+        )
+        XCTAssertEqual(timeoutErr.errorCategory, .timeout)
+        XCTAssertNil(timeoutErr.upstreamStatus)
+
+        // Unreachable host errors still classify as `.http5xx` (503).
+        let unreachableErr = EdgeCanonicalFeedClient.categorizedTransportError(
+            for: URLError(.cannotConnectToHost),
+            requestID: "req_down_1"
+        )
+        XCTAssertEqual(unreachableErr.errorCategory, .http5xx)
+        XCTAssertEqual(unreachableErr.upstreamStatus, 503)
+
+        // Interactive pull-to-refresh deadline adapts to 32s when any active subscription is rsshub://.
+        let standardSubs = [
+            FeedSubscriptionItem(feedURL: "https://sspai.com/feed", title: "少数派", siteDomain: "sspai.com"),
+        ]
+        let mixedSubs = standardSubs + [
+            FeedSubscriptionItem(feedURL: "rsshub://sspai/index", title: "少数派 RSSHub", siteDomain: "sspai.com"),
+        ]
+        XCTAssertEqual(ReaderPodAppStore.refreshDeadlineSeconds(for: standardSubs), 15)
+        XCTAssertEqual(ReaderPodAppStore.refreshDeadlineSeconds(for: mixedSubs), 32)
+    }
+
+    func testSubscriptionTransientFailureStaysQuietWhilePersistentOrPermanentErrorSurfacesIssueBadge() throws {
+        let singleTransientSub = FeedSubscriptionItem(
+            feedURL: "rsshub://sspai/index",
+            title: "少数派",
+            siteDomain: "sspai.com",
+            status: .active,
+            lastErrorCode: "This feed took too long to respond.",
+            consecutiveFailures: 1
+        )
+        XCTAssertFalse(singleTransientSub.hasVisibleRefreshIssue)
+        XCTAssertFalse(FollowingFeedLinkContent(subscription: singleTransientSub, subtitle: "", unreadCount: 0).hasFeedError)
+        let singleSubtitle = SubscriptionsView.subtitleText(for: singleTransientSub, latestItemDate: nil)
+        XCTAssertFalse(singleSubtitle.contains("Couldn't refresh"), "Single transient failure must not show Couldn't refresh: \(singleSubtitle)")
+
+        var twoFailuresSub = singleTransientSub
+        twoFailuresSub.consecutiveFailures = 2
+        XCTAssertFalse(twoFailuresSub.hasVisibleRefreshIssue)
+
+        var persistentSub = singleTransientSub
+        persistentSub.consecutiveFailures = 3
+        XCTAssertTrue(persistentSub.hasVisibleRefreshIssue)
+        XCTAssertTrue(FollowingFeedLinkContent(subscription: persistentSub, subtitle: "", unreadCount: 0).hasFeedError)
+        XCTAssertTrue(SubscriptionsView.subtitleText(for: persistentSub, latestItemDate: nil).contains("Couldn't refresh"))
+
+        let erroredSub = FeedSubscriptionItem(
+            feedURL: "https://gone.example.com/feed",
+            title: "Gone Blog",
+            siteDomain: "gone.example.com",
+            status: .error,
+            lastErrorCode: "This feed address wasn't found on the publisher's site (HTTP 404).",
+            consecutiveFailures: 1
+        )
+        XCTAssertTrue(erroredSub.hasVisibleRefreshIssue)
+        XCTAssertTrue(SubscriptionsView.subtitleText(for: erroredSub, latestItemDate: nil).contains("Couldn't refresh"))
+
+        // Verify store failure recording semantics: cancellation & single transient timeout never trigger Issue.
+        let rssHubSub = FeedSubscriptionItem(
+            feedURL: "rsshub://sspai/index",
+            title: "少数派",
+            siteDomain: "sspai.com"
+        )
+        let store = ReaderPodAppStore(
+            database: try ReaderPodDatabase.inMemory(),
+            subscriptions: [rssHubSub],
+            apiBaseURL: nil
+        )
+
+        // 1. Cancellation never increments failures.
+        store.recordFeedRefreshFailure(subscriptionID: rssHubSub.id, error: CancellationError())
+        store.recordFeedRefreshFailure(subscriptionID: rssHubSub.id, error: URLError(.cancelled))
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 0)
+        XCTAssertEqual(store.subscriptions[0].status, .active)
+        XCTAssertFalse(store.subscriptions[0].hasVisibleRefreshIssue)
+
+        // 2. Single transient timeout never increments consecutiveFailures or triggers Issue.
+        store.recordFeedRefreshFailure(
+            subscriptionID: rssHubSub.id,
+            error: RSSFeedFetcherError.categorized(category: .timeout, upstreamStatus: nil, retryAfterSeconds: nil, requestID: "req_t1")
+        )
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 0)
+        XCTAssertEqual(store.subscriptions[0].status, .active)
+        XCTAssertFalse(store.subscriptions[0].hasVisibleRefreshIssue)
+
+        // 3. Repeated transient 503 failures stay quiet at 1 and 2, then surface `.error` at 3.
+        let transient503 = RSSFeedFetcherError.categorized(category: .http5xx, upstreamStatus: 503, retryAfterSeconds: nil, requestID: "req_503")
+        store.recordFeedRefreshFailure(subscriptionID: rssHubSub.id, error: transient503)
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 1)
+        XCTAssertFalse(store.subscriptions[0].hasVisibleRefreshIssue)
+        store.recordFeedRefreshFailure(subscriptionID: rssHubSub.id, error: transient503)
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 2)
+        XCTAssertFalse(store.subscriptions[0].hasVisibleRefreshIssue)
+        store.recordFeedRefreshFailure(subscriptionID: rssHubSub.id, error: transient503)
+        XCTAssertEqual(store.subscriptions[0].consecutiveFailures, 3)
+        XCTAssertEqual(store.subscriptions[0].status, .error)
+        XCTAssertTrue(store.subscriptions[0].hasVisibleRefreshIssue)
+
+        // 4. Permanent HTTP 404 surfaces `.error` immediately on first hit.
+        let deadSub = FeedSubscriptionItem(
+            feedURL: "https://dead.example.com/rss",
+            title: "Dead Feed",
+            siteDomain: "dead.example.com"
+        )
+        store.subscriptions.append(deadSub)
+        store.recordFeedRefreshFailure(
+            subscriptionID: deadSub.id,
+            error: RSSFeedFetcherError.categorized(category: .http404, upstreamStatus: 404, retryAfterSeconds: nil, requestID: "req_404")
+        )
+        let updatedDead = try XCTUnwrap(store.subscriptions.first(where: { $0.id == deadSub.id }))
+        XCTAssertEqual(updatedDead.status, .error)
+        XCTAssertTrue(updatedDead.hasVisibleRefreshIssue)
+    }
+
+    func testOverlappingSspaiFeedAndRssHubIngestDeduplicatesUpgradesInPlaceAndPreservesProgress() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let directSub = FeedSubscriptionItem(
+            feedURL: "https://sspai.com/feed",
+            title: "少数派",
+            siteDomain: "sspai.com"
+        )
+        let rssHubSub = FeedSubscriptionItem(
+            feedURL: "rsshub://sspai/index",
+            title: "少数派 RSSHub",
+            siteDomain: "sspai.com"
+        )
+        let store = ReaderPodAppStore(
+            database: db,
+            subscriptions: [directSub, rssHubSub],
+            apiBaseURL: nil
+        )
+
+        let articleTitle = "大公司怎么用 Mac？聊聊我们在 Apple at Work 看到的新玩法"
+        let published = Date(timeIntervalSince1970: 1_766_000_000)
+
+        // 1. Direct RSS feed delivers a summary-only entry with http://, trailing slash, and tracking params.
+        let summaryFeed = ParsedRSSFeed(
+            feedTitle: "少数派",
+            siteURL: "https://sspai.com",
+            entries: [
+                RSSFeedEntry(
+                    title: articleTitle,
+                    link: "http://sspai.com/post/120244/?utm_source=rss&spm=1.2",
+                    summary: "在近期举行的一场 Apple at Work 活动上，我们聊了大公司如何部署 Mac…",
+                    paragraphs: [],
+                    blocks: [],
+                    author: "waychane",
+                    publishedAt: published,
+                    bodyCompleteness: .summaryOnly,
+                    contentVersion: 1
+                ),
+            ]
+        )
+        let firstInserted = store.ingestAlreadyParsedFeed(summaryFeed, subscriptionID: directSub.id)
+        XCTAssertEqual(firstInserted, 1)
+        XCTAssertEqual(store.items.count, 1)
+
+        // Simulate user saving to Queue, favoriting, tagging, adding a note, and reading partway (e.g. 21 min left).
+        let originalItemID = try XCTUnwrap(store.items.first?.id)
+        store.moveItem(originalItemID, to: .queue)
+        store.toggleFavorite(originalItemID)
+        store.setTags(["apple", "workflow"], for: originalItemID)
+        store.updateNote("Great enterprise Mac insights", for: originalItemID)
+        store.updateReadingProgress(itemID: originalItemID, locatorID: "blk_3", ratio: 0.22)
+        if let idx = store.items.firstIndex(where: { $0.id == originalItemID }) {
+            store.items[idx].estimatedMinutes = 2
+        }
+
+        // 2. RSSHub feed delivers the SAME article with https://www., different tracking params, and verified full 8-min body.
+        let longParagraph = Array(repeating: "word", count: 350).joined(separator: " ")
+        let fullBlocks = (0..<5).map { idx in
+            RSSFeedBlock(blockType: "paragraph", plainText: "Section \(idx + 1): \(longParagraph)")
+        }
+        let rssHubFeed = ParsedRSSFeed(
+            feedTitle: "少数派",
+            siteURL: "https://sspai.com",
+            entries: [
+                RSSFeedEntry(
+                    title: articleTitle,
+                    link: "https://www.sspai.com/post/120244?si=share99&ref=rsshub",
+                    summary: "完整长文摘要",
+                    paragraphs: fullBlocks.map(\.plainText),
+                    blocks: fullBlocks,
+                    author: "waychane",
+                    publishedAt: published,
+                    coverImageURL: "https://cdnfile.sspai.com/2026/12/20/mac-cover.jpg",
+                    bodyCompleteness: .full,
+                    contentVersion: 2
+                ),
+            ]
+        )
+        let secondInserted = store.ingestAlreadyParsedFeed(rssHubFeed, subscriptionID: rssHubSub.id)
+        XCTAssertEqual(secondInserted, 0, "Overlapping RSSHub entry must upgrade existing item in place, not insert a duplicate")
+        XCTAssertEqual(store.items.count, 1, "Library must contain exactly 1 deduplicated item")
+
+        let upgraded = try XCTUnwrap(store.items.first)
+        XCTAssertEqual(upgraded.id, originalItemID)
+        XCTAssertEqual(upgraded.bodyCompleteness, .full)
+        XCTAssertEqual(upgraded.importStatus, "ready")
+        XCTAssertEqual(upgraded.blocks.count, 5)
+        XCTAssertGreaterThanOrEqual(upgraded.estimatedMinutes, 8)
+        XCTAssertEqual(upgraded.state, .queue)
+        XCTAssertTrue(upgraded.isFavorite)
+        XCTAssertEqual(upgraded.tags, ["apple", "workflow"])
+        XCTAssertEqual(upgraded.note, "Great enterprise Mac insights")
+        XCTAssertEqual(upgraded.progressRatio, 0.22, accuracy: 0.001)
+        XCTAssertEqual(upgraded.progressLocatorID, "blk_3")
+        XCTAssertTrue(upgraded.canonicalURL.hasPrefix("https://"))
+
+        // 3. Re-ingesting the summary-only feed afterwards must NEVER downgrade or duplicate the upgraded full item.
+        let thirdInserted = store.ingestAlreadyParsedFeed(summaryFeed, subscriptionID: directSub.id)
+        XCTAssertEqual(thirdInserted, 0)
+        XCTAssertEqual(store.items.count, 1)
+        XCTAssertEqual(store.items.first?.bodyCompleteness, .full)
+        XCTAssertEqual(store.items.first?.blocks.count, 5)
+
+        // 4. Reloading from GRDB confirms single persisted row with full content blocks.
+        let reloaded = ReaderPodAppStore(database: db, subscriptions: [directSub, rssHubSub], apiBaseURL: nil)
+        XCTAssertEqual(reloaded.items.count, 1)
+        XCTAssertEqual(reloaded.items.first?.blocks.count, 5)
+        XCTAssertEqual(reloaded.items.first?.progressRatio ?? 0, 0.22, accuracy: 0.001)
+    }
+
+    func testDeduplicateLibraryItemsCollapsesSchemeWwwAndDomainTitleDuplicatesAndDeletesLosersFromGRDB() throws {
+        let db = try ReaderPodDatabase.inMemory()
+        let store = ReaderPodAppStore(database: db, subscriptions: [], apiBaseURL: nil)
+
+        let fullBlocks = (0..<6).map { idx in
+            ContentBlock(
+                locatorID: "full-blk-\(idx)",
+                position: idx,
+                blockType: "paragraph",
+                plainText: String(repeating: "Full content paragraph \(idx) ", count: 20)
+            )
+        }
+
+        // Pair A: Same URL differing only by http:// vs https://www. + trailing slash + tracking params.
+        let summaryItemA = LibraryItemViewModel(
+            id: "rss-summary-a",
+            articleID: "art-summary-a",
+            sourceType: .web,
+            canonicalURL: "http://sspai.com/post/99901/?utm_source=rss&spm=1.2",
+            sourceDomain: "sspai.com",
+            title: "如何用自动化提升 Mac 日常效率",
+            authors: ["sspai.com"],
+            summary: "短摘要",
+            state: .queue,
+            queueOrder: 100,
+            isPinned: false,
+            isFavorite: true,
+            tags: ["mac"],
+            note: "Must finish reading",
+            accessState: .partialExtraction,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 2,
+            publishedAt: Date(timeIntervalSince1970: 1_766_100_000),
+            savedAt: Date(timeIntervalSince1970: 1_766_100_100),
+            progressLocatorID: "blk_2",
+            progressRatio: 0.45,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .summaryOnly
+        )
+        let fullItemA = LibraryItemViewModel(
+            id: "rss-full-a",
+            articleID: "art-full-a",
+            sourceType: .web,
+            canonicalURL: "https://www.sspai.com/post/99901?si=xyz",
+            sourceDomain: "sspai.com",
+            title: "如何用自动化提升 Mac 日常效率",
+            authors: ["少数派编辑部"],
+            summary: "完整正文",
+            state: .inbox,
+            queueOrder: 200,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["automation"],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 9,
+            publishedAt: Date(timeIntervalSince1970: 1_766_100_000),
+            savedAt: Date(timeIntervalSince1970: 1_766_100_200),
+            progressLocatorID: nil,
+            progressRatio: 0.0,
+            blocks: fullBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+
+        // Pair B: Different URLs on the same domain with identical normalized title.
+        let summaryItemB = LibraryItemViewModel(
+            id: "rss-summary-b",
+            articleID: "art-summary-b",
+            sourceType: .web,
+            canonicalURL: "https://sspai.com/post/88801",
+            sourceDomain: "sspai.com",
+            title: "少数派年度效率工具深度评测",
+            authors: ["Author B"],
+            summary: "Teaser",
+            state: .inbox,
+            queueOrder: 300,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .partialExtraction,
+            fallbackReason: nil,
+            importStatus: "queued",
+            estimatedMinutes: 0,
+            publishedAt: Date(timeIntervalSince1970: 1_766_200_000),
+            savedAt: Date(timeIntervalSince1970: 1_766_200_100),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .summaryOnly
+        )
+        let fullItemB = LibraryItemViewModel(
+            id: "rss-full-b",
+            articleID: "art-full-b",
+            sourceType: .web,
+            canonicalURL: "https://sspai.com/matrix/post/88801",
+            sourceDomain: "sspai.com",
+            title: "  少数派年度效率工具深度评测  ",
+            authors: ["Author B"],
+            summary: "Full summary",
+            state: .inbox,
+            queueOrder: 400,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 11,
+            publishedAt: Date(timeIntervalSince1970: 1_766_200_000),
+            savedAt: Date(timeIntervalSince1970: 1_766_200_200),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: fullBlocks,
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+
+        store.items = [summaryItemA, fullItemA, summaryItemB, fullItemB]
+        for item in store.items {
+            try db.saveLibraryEdition(item.toLocalRecord, blocks: item.blocks, document: nil)
+        }
+
+        store.deduplicateLibraryItems()
+        XCTAssertEqual(store.items.count, 2, "Both URL-variant and domain+title duplicate pairs must collapse cleanly")
+
+        let mergedA = try XCTUnwrap(store.items.first(where: { $0.id == "rss-full-a" }))
+        XCTAssertEqual(mergedA.bodyCompleteness, .full)
+        XCTAssertEqual(mergedA.blocks.count, 6)
+        XCTAssertEqual(mergedA.state, .queue, "User-curated Queue state must survive dedup against Inbox copy")
+        XCTAssertTrue(mergedA.isFavorite)
+        XCTAssertEqual(mergedA.note, "Must finish reading")
+        XCTAssertEqual(mergedA.progressRatio, 0.45, accuracy: 0.001)
+        XCTAssertEqual(mergedA.progressLocatorID, "blk_2")
+        XCTAssertEqual(Set(mergedA.tags), Set(["mac", "automation"]))
+
+        let mergedB = try XCTUnwrap(store.items.first(where: { $0.id == "rss-full-b" }))
+        XCTAssertEqual(mergedB.bodyCompleteness, .full)
+        XCTAssertEqual(mergedB.blocks.count, 6)
+
+        // Confirm losers were deleted from GRDB and winners remain persisted with content.
+        let persistedRecords = try LibraryStore(database: db).fetchItems(sort: .manual)
+        XCTAssertEqual(Set(persistedRecords.map(\.id)), Set(["rss-full-a", "rss-full-b"]))
+
+        // Also verify FeedDetailView's defensive dedup collapses stale duplicates before rendering.
+        let detailMatched = FeedURLMatcher.deduplicatedMatchingItems([summaryItemA, fullItemA, summaryItemB, fullItemB])
+        XCTAssertEqual(detailMatched.map(\.id), ["rss-full-a", "rss-full-b"])
+
+        let overlappingPreviews = [
+            RSSFeedEntry(
+                title: "如何用自动化提升 Mac 日常效率",
+                link: "http://www.sspai.com/post/99901/?utm_campaign=weekly",
+                summary: "Preview copy",
+                paragraphs: [],
+                author: "少数派",
+                publishedAt: nil
+            ),
+            RSSFeedEntry(
+                title: "全新未收录文章标题测试",
+                link: "https://sspai.com/post/77777/",
+                summary: "Brand new",
+                paragraphs: [],
+                author: "少数派",
+                publishedAt: nil
+            ),
+            RSSFeedEntry(
+                title: "全新未收录文章标题测试",
+                link: "http://www.sspai.com/post/77777?utm_source=dup",
+                summary: "Duplicate preview",
+                paragraphs: [],
+                author: "少数派",
+                publishedAt: nil
+            ),
+        ]
+        let filteredPreviews = FeedURLMatcher.deduplicatedPreviewEntries(
+            overlappingPreviews,
+            excluding: detailMatched,
+            targetDomain: "sspai.com"
+        )
+        XCTAssertEqual(filteredPreviews.count, 1)
+        XCTAssertEqual(filteredPreviews.first?.title, "全新未收录文章标题测试")
+    }
 }

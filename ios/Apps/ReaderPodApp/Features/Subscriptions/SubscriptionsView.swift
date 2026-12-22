@@ -84,6 +84,20 @@ public struct SubscriptionsView: View {
             .joined(separator: "|")
     }
 
+    internal static func subtitleText(
+        for subscription: FeedSubscriptionItem,
+        latestItemDate: Date?
+    ) -> String {
+        let kind = subscription.sourceKind
+        if subscription.hasVisibleRefreshIssue {
+            return String(localized: "\(kind.singularLabel) · Couldn't refresh")
+        } else if let latestItemDate {
+            return "\(kind.singularLabel) · \(EditorialDateFormatter.shortLabel(for: latestItemDate))"
+        } else {
+            return "\(kind.singularLabel) · \(subscription.siteDomain)"
+        }
+    }
+
     private func computeMetrics(for subscriptions: [FeedSubscriptionItem]) -> [String: SubscriptionMetrics] {
         var result: [String: SubscriptionMetrics] = [:]
         result.reserveCapacity(subscriptions.count)
@@ -92,14 +106,7 @@ public struct SubscriptionsView: View {
             let latest = matches.map { $0.publishedAt ?? $0.savedAt }.max()
             let unread = matches.filter { $0.progressRatio < 0.95 && $0.state != .archive }.count
             let kind = sub.sourceKind
-            let subtitle: String
-            if sub.status == .error || sub.consecutiveFailures > 0 {
-                subtitle = String(localized: "\(kind.singularLabel) · Couldn't refresh")
-            } else if let latest {
-                subtitle = "\(kind.singularLabel) · \(EditorialDateFormatter.shortLabel(for: latest))"
-            } else {
-                subtitle = "\(kind.singularLabel) · \(sub.siteDomain)"
-            }
+            let subtitle = Self.subtitleText(for: sub, latestItemDate: latest)
             result[sub.id] = SubscriptionMetrics(
                 kind: kind,
                 latestItemDate: latest,
@@ -565,6 +572,7 @@ public struct SubscriptionsView: View {
 
         let newlyFailed = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+                && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
         }
         if added > 0 {
             showToast(String(localized: "\(added) new articles added"))
@@ -712,8 +720,8 @@ struct FollowingFeedLinkContent: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private var hasFeedError: Bool {
-        subscription.status == .error || subscription.consecutiveFailures > 0
+    internal var hasFeedError: Bool {
+        subscription.hasVisibleRefreshIssue
     }
 
     var body: some View {

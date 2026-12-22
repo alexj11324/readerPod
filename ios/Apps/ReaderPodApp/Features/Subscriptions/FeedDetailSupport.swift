@@ -29,13 +29,97 @@ struct SoftBlueFollowPill: View {
 
 enum FeedURLMatcher {
     static func normalize(_ urlString: String) -> String {
-        var normalized = urlString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
+        CanonicalURLNormalizer.normalizedKey(urlString)
+    }
+
+    /// Defensively collapses duplicate library items sharing the same canonical URL key
+    /// or `(domain, normalizedTitle)` key so `FeedDetailView` never renders side-by-side duplicates
+    /// even if stale cache existed prior to store-level deduplication.
+    static func deduplicatedMatchingItems(_ items: [LibraryItemViewModel]) -> [LibraryItemViewModel] {
+        guard items.count > 1 else { return items }
+
+        func richness(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Double, TimeInterval) {
+            let isVerifiedFull = (item.bodyCompleteness == .full && !item.blocks.isEmpty) ? 1 : 0
+            let totalChars = item.blocks.reduce(0) { $0 + $1.plainText.count }
+            return (
+                isVerifiedFull,
+                item.blocks.count,
+                totalChars,
+                item.estimatedMinutes,
+                item.progressRatio,
+                (item.publishedAt ?? item.savedAt).timeIntervalSince1970
+            )
         }
-        return normalized
+
+        var kept: [LibraryItemViewModel] = []
+        kept.reserveCapacity(items.count)
+        var urlIndex: [String: Int] = [:]
+        var titleIndex: [String: Int] = [:]
+
+        for candidate in items {
+            let urlKey = CanonicalURLNormalizer.normalizedKey(candidate.canonicalURL)
+            let titleKey = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: candidate.title,
+                domain: candidate.sourceDomain,
+                sourceType: candidate.sourceType
+            )
+            let existingIdx = (!urlKey.isEmpty ? urlIndex[urlKey] : nil) ?? titleKey.flatMap { titleIndex[$0] }
+            if let idx = existingIdx {
+                if richness(candidate) > richness(kept[idx]) {
+                    kept[idx] = candidate
+                }
+                if !urlKey.isEmpty { urlIndex[urlKey] = idx }
+                if let titleKey { titleIndex[titleKey] = idx }
+            } else {
+                let newIdx = kept.count
+                kept.append(candidate)
+                if !urlKey.isEmpty { urlIndex[urlKey] = newIdx }
+                if let titleKey { titleIndex[titleKey] = newIdx }
+            }
+        }
+        return kept
+    }
+
+    static func deduplicatedPreviewEntries(
+        _ previewEntries: [RSSFeedEntry],
+        excluding matched: [LibraryItemViewModel],
+        targetDomain: String
+    ) -> [RSSFeedEntry] {
+        var seenURLs = Set(matched.map { CanonicalURLNormalizer.normalizedKey($0.canonicalURL) }.filter { !$0.isEmpty })
+        var seenTitles = Set(matched.compactMap { item -> String? in
+            if let key = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: item.title,
+                domain: item.sourceDomain,
+                sourceType: item.sourceType
+            ) {
+                return key
+            }
+            let t = item.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return t.isEmpty ? nil : t
+        })
+
+        let sorted = previewEntries.sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+        var result: [RSSFeedEntry] = []
+        result.reserveCapacity(sorted.count)
+        for entry in sorted {
+            let normLink = CanonicalURLNormalizer.normalizedKey(entry.link)
+            let entryDomain = URL(string: entry.link)?.host.map(FeedURLMatcher.normalizeDomain) ?? targetDomain
+            let normTitleKey = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: entry.title,
+                domain: entryDomain,
+                sourceType: .web
+            )
+            let rawTitleLower = entry.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normLink.isEmpty && seenURLs.contains(normLink) { continue }
+            if let normTitleKey, seenTitles.contains(normTitleKey) { continue }
+            if !rawTitleLower.isEmpty && seenTitles.contains(rawTitleLower) { continue }
+
+            if !normLink.isEmpty { seenURLs.insert(normLink) }
+            if let normTitleKey { seenTitles.insert(normTitleKey) }
+            if !rawTitleLower.isEmpty { seenTitles.insert(rawTitleLower) }
+            result.append(entry)
+        }
+        return result
     }
 
     static func normalizeDomain(_ domain: String) -> String {

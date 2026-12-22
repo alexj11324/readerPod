@@ -354,6 +354,12 @@ public enum LiveServicesManager {
         streamingSession: ReaderPodURLSessions.api
     )
 
+    static let extendedFeedProductHTTP = ResilientHTTPClient(
+        configuration: .init(defaultTimeout: 32, maxRetries: 0),
+        transport: ReaderPodURLSessions.extendedFeed,
+        streamingSession: ReaderPodURLSessions.extendedFeed
+    )
+
     static func hasProductAdmission(_ lease: ProductReadLease) -> Bool {
         productReadLease == lease && preparedProductLease == lease
     }
@@ -399,7 +405,8 @@ public enum LiveServicesManager {
         _ original: URLRequest, purpose: ReaderPodProductRequest.Purpose, expectedLease: ProductReadLease? = nil
     ) async throws -> (Data, URLResponse) {
         let (request, lease) = try await signedProductRequest(original, purpose: purpose, expectedLease: expectedLease)
-        let result = try await productHTTP.data(for: request)
+        let httpClient = (purpose == .feed && request.timeoutInterval > 15) ? extendedFeedProductHTTP : productHTTP
+        let result = try await httpClient.data(for: request)
         guard hasProductAdmission(lease), result.1.url == request.url, !Task.isCancelled else {
             throw CancellationError()
         }

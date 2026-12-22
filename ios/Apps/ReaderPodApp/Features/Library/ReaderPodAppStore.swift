@@ -237,6 +237,7 @@ public final class ReaderPodAppStore {
     @ObservationIgnored internal var itemIndexByCanonicalURLKey: [String: Int] = [:]
     @ObservationIgnored internal var itemIndexByArticleID: [String: Int] = [:]
     @ObservationIgnored internal var itemIDsByArticleID: [String: [String]] = [:]
+    @ObservationIgnored private var transientTimeoutSubscriptionIDs: Set<String> = []
 
     public var items: [LibraryItemViewModel] {
         didSet {
@@ -1164,7 +1165,10 @@ public final class ReaderPodAppStore {
             existingByURL.reserveCapacity(items.count)
             for existing in items {
                 existingByID[existing.id] = existing
-                existingByURL[existing.canonicalURL.lowercased()] = existing
+                let urlKey = Self.normalizedCanonicalURLKey(existing.canonicalURL)
+                if !urlKey.isEmpty {
+                    existingByURL[urlKey] = existing
+                }
             }
 
             var hydrated: [LibraryItemViewModel] = []
@@ -1174,7 +1178,8 @@ public final class ReaderPodAppStore {
                 guard !Task.isCancelled else { return }
                 // Owned file records use their independently authenticated typed pages.
                 if dto.savedVia == .fileImport || dto.article.sourceType == .pdf || dto.article.sourceType == .epub { continue }
-                let existing = existingByID[dto.id] ?? existingByURL[dto.article.canonicalURL.lowercased()]
+                let dtoURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
+                let existing = existingByID[dto.id] ?? (dtoURLKey.isEmpty ? nil : existingByURL[dtoURLKey])
                 let existingHasHydratedBlocks: Bool = {
                     if dto.article.sourceType == .web {
                         guard let existing else { return false }
@@ -1207,8 +1212,11 @@ public final class ReaderPodAppStore {
                     if Self.isPoisonedGmailLoginItem(remote) {
                         continue
                     }
-                    let remoteURL = remote.canonicalURL.lowercased()
-                    if let idx = merged.firstIndex(where: { $0.id == remote.id || $0.canonicalURL.lowercased() == remoteURL }) {
+                    let remoteURLKey = Self.normalizedCanonicalURLKey(remote.canonicalURL)
+                    if let idx = merged.firstIndex(where: {
+                        $0.id == remote.id
+                            || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
+                    }) {
                         let existing = merged[idx]
                         let isDirtyRemoteX = (remote.sourceDomain.contains("x.com") || remote.sourceDomain.contains("twitter.com"))
                             && (remote.title.hasSuffix(" / X")
@@ -2061,12 +2069,15 @@ public final class ReaderPodAppStore {
         }
 
         let normalizedURL = canonicalizeURLString(parsed)
+        let normalizedURLKey = Self.normalizedCanonicalURLKey(normalizedURL)
         let cleanTags = tags
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
             .filter { !$0.isEmpty }
         let cleanNote = note.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        if let existingIndex = items.firstIndex(where: { $0.canonicalURL == normalizedURL }) {
+        if let existingIndex = items.firstIndex(where: {
+            !normalizedURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == normalizedURLKey
+        }) {
             var updated = items[existingIndex]
             let wasInQueue = updated.state == .queue
             var changed = false
@@ -2209,7 +2220,12 @@ public final class ReaderPodAppStore {
                         backendBlocks = []
                     }
                     let backendTextCount = backendBlocks.filter { $0.blockType != "image" }.count
-                    let existingIdx = self.items.firstIndex(where: { $0.id == localID || $0.id == dto.id })
+                    let remoteURLKey = Self.normalizedCanonicalURLKey(dto.article.canonicalURL)
+                    let existingIdx = self.items.firstIndex(where: {
+                        $0.id == localID
+                            || $0.id == dto.id
+                            || (!remoteURLKey.isEmpty && Self.normalizedCanonicalURLKey($0.canonicalURL) == remoteURLKey)
+                    })
                     let existingItem = existingIdx.map { self.items[$0] }
                     let oldArticleID = existingItem?.articleID ?? newItem.articleID
                     var synced = self.makeViewModel(
@@ -2328,57 +2344,61 @@ public final class ReaderPodAppStore {
     /// Automatically re-extracts an item when opened in Reader if it is still holding a queued placeholder,
     /// an empty/stub block list (e.g. tapped from AuthorDetailView index), or a truncated preview snippet,
     /// and resolves raw-domain authors (like `oliverburkeman.com`) via Cloudflare Edge `/v1/entities/resolve`.
+    /// Shared normalized `(domain, title)` deduplication key used across `ingestParsedFeed`,
+    /// `deduplicateLibraryItems`, and `FeedDetailView` so overlapping feeds never create side-by-side duplicates.
+    public nonisolated static func normalizedTitleDedupKey(
+        title raw: String,
+        domain: String,
+        sourceType: SourceType
+    ) -> String? {
+        let collapsed = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .components(separatedBy: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let containsCJK = collapsed.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0x3040...0x30FF).contains(scalar.value)
+                || (0xAC00...0xD7AF).contains(scalar.value)
+        }
+        let minLength = containsCJK ? 6 : 10
+        guard collapsed.count >= minLength else { return nil }
+        if collapsed.hasPrefix("id"), collapsed.dropFirst(2).allSatisfy(\.isNumber) {
+            return nil
+        }
+        if sourceType == .podcast {
+            return "podcast::\(collapsed)"
+        }
+        let normDomain = AuthorDirectory.normalizedDomain(from: domain)
+        guard !normDomain.isEmpty else { return nil }
+        return "\(normDomain)::\(collapsed)"
+    }
+
     @MainActor
     /// Removes duplicate items that share the same normalized canonical URL or (when non-empty
-    /// and non-numeric) the same normalized title — keeping the richest version (most blocks,
-    /// real author over generic host domain, longest duration, newest save) and merging flags/tags.
+    /// and non-numeric) the same normalized title — keeping the richest version (verified full body,
+    /// most blocks, real author over generic host domain, longest duration, newest save) and merging
+    /// reading progress, curated state, flags, notes, and tags cleanly.
     public func deduplicateLibraryItems(
         trigger: String = "deduplicate_library_items",
         telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
     ) {
         guard items.count > 1 else { return }
 
-        func normalizeURLKey(_ raw: String) -> String {
-            guard var components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-                return raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
-            if let queryItems = components.queryItems {
-                let filtered = queryItems.filter {
-                    let name = $0.name.lowercased()
-                    return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
-                }
-                components.queryItems = filtered.isEmpty ? nil : filtered
-            }
-            let normalized = (components.string ?? raw).lowercased()
-            return normalized.hasSuffix("/") ? String(normalized.dropLast()) : normalized
-        }
-
-        func normalizeTitleKey(_ raw: String, domain: String, sourceType: SourceType) -> String? {
-            let collapsed = raw
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .lowercased()
-                .components(separatedBy: .whitespacesAndNewlines)
-                .filter { !$0.isEmpty }
-                .joined(separator: " ")
-            guard collapsed.count >= 10 else { return nil }
-            if collapsed.hasPrefix("id"), collapsed.dropFirst(2).allSatisfy(\.isNumber) {
-                return nil
-            }
-            if sourceType == .podcast {
-                return "podcast::\(collapsed)"
-            }
-            let normDomain = AuthorDirectory.normalizedDomain(from: domain)
-            guard !normDomain.isEmpty else { return nil }
-            return "\(normDomain)::\(collapsed)"
-        }
-
         func richnessScore(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Int, TimeInterval) {
-            let hasSubstantialBlocks = item.blocks.count > 3 ? 1 : 0
+            let bodyTier: Int = {
+                if item.bodyCompleteness == .full && !item.blocks.isEmpty {
+                    return item.blocks.count > 3 ? 3 : 2
+                }
+                return item.blocks.count > 3 ? 1 : 0
+            }()
             let totalChars = item.blocks.reduce(0) { $0 + $1.plainText.count }
             let authorClean = item.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
             let hasRealAuthor = (!authorClean.isEmpty && !authorClean.contains(".")) ? 1 : 0
             return (
-                hasSubstantialBlocks,
+                bodyTier,
                 item.blocks.count,
                 hasRealAuthor,
                 totalChars,
@@ -2394,13 +2414,13 @@ public final class ReaderPodAppStore {
         var modifiedWinnerIDs: Set<String> = []
 
         for candidate in items {
-            let urlKey = normalizeURLKey(candidate.canonicalURL)
-            let titleKey = normalizeTitleKey(
-                candidate.title,
+            let urlKey = Self.normalizedCanonicalURLKey(candidate.canonicalURL)
+            let titleKey = Self.normalizedTitleDedupKey(
+                title: candidate.title,
                 domain: candidate.sourceDomain,
                 sourceType: candidate.sourceType
             )
-            let existingIdx = urlIndex[urlKey] ?? (titleKey.flatMap { titleIndex[$0] })
+            let existingIdx = (!urlKey.isEmpty ? urlIndex[urlKey] : nil) ?? (titleKey.flatMap { titleIndex[$0] })
 
             if let idx = existingIdx {
                 let existing = kept[idx]
@@ -2414,11 +2434,24 @@ public final class ReaderPodAppStore {
                     loser = candidate
                 }
                 var merged = winner
+                // Preserve user-curated state (`.queue` / `.archive`) over uncurated `.inbox` feed intake.
+                if winner.state == .inbox && loser.state != .inbox {
+                    merged.state = loser.state
+                    merged.queueOrder = loser.queueOrder
+                }
                 merged.isPinned = winner.isPinned || loser.isPinned
                 merged.isFavorite = winner.isFavorite || loser.isFavorite
-                merged.progressRatio = max(winner.progressRatio, loser.progressRatio)
-                if merged.progressLocatorID == nil { merged.progressLocatorID = loser.progressLocatorID }
+                if loser.progressRatio > winner.progressRatio {
+                    merged.progressRatio = loser.progressRatio
+                    if let loserLocator = loser.progressLocatorID, !loserLocator.isEmpty {
+                        merged.progressLocatorID = loserLocator
+                    }
+                } else if merged.progressLocatorID == nil {
+                    merged.progressLocatorID = loser.progressLocatorID
+                }
                 if merged.note.isEmpty && !loser.note.isEmpty { merged.note = loser.note }
+                if merged.discoveryCoverURL == nil { merged.discoveryCoverURL = loser.discoveryCoverURL }
+                if merged.publishedAt == nil { merged.publishedAt = loser.publishedAt }
                 if !loser.tags.isEmpty {
                     var seen = Set<String>()
                     let combined = (winner.tags + loser.tags).filter { seen.insert($0).inserted }
@@ -2442,11 +2475,12 @@ public final class ReaderPodAppStore {
                 kept[idx] = merged
                 modifiedWinnerIDs.insert(merged.id)
                 deletedIDs.append(loser.id)
-                urlIndex[urlKey] = idx
-                urlIndex[normalizeURLKey(merged.canonicalURL)] = idx
+                if !urlKey.isEmpty { urlIndex[urlKey] = idx }
+                let mergedURLKey = Self.normalizedCanonicalURLKey(merged.canonicalURL)
+                if !mergedURLKey.isEmpty { urlIndex[mergedURLKey] = idx }
                 if let t = titleKey { titleIndex[t] = idx }
-                if let mt = normalizeTitleKey(
-                    merged.title,
+                if let mt = Self.normalizedTitleDedupKey(
+                    title: merged.title,
                     domain: merged.sourceDomain,
                     sourceType: merged.sourceType
                 ) {
@@ -2455,7 +2489,7 @@ public final class ReaderPodAppStore {
             } else {
                 let newIdx = kept.count
                 kept.append(candidate)
-                urlIndex[urlKey] = newIdx
+                if !urlKey.isEmpty { urlIndex[urlKey] = newIdx }
                 if let t = titleKey { titleIndex[t] = newIdx }
             }
         }
@@ -2483,7 +2517,7 @@ public final class ReaderPodAppStore {
             scheduleSpotlightDelete(canonicalIDs: loserSpotlightIDs)
         }
         for winner in kept where modifiedWinnerIDs.contains(winner.id) {
-            persist(winner, includeContent: false)
+            persist(winner, includeContent: !winner.blocks.isEmpty)
         }
     }
 
@@ -3937,6 +3971,7 @@ public final class ReaderPodAppStore {
                 subscriptions[idx].status = .active
                 subscriptions[idx].consecutiveFailures = 0
                 subscriptions[idx].lastErrorCode = nil
+                transientTimeoutSubscriptionIDs.remove(subscriptions[idx].id)
                 subscription = subscriptions[idx]
             } else {
                 let newSub = FeedSubscriptionItem(
@@ -4020,15 +4055,11 @@ public final class ReaderPodAppStore {
             }
             return nil
         } catch {
-            let friendly = Self.friendlyFeedErrorMessage(for: error)
-            if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
-                subscriptions[idx].consecutiveFailures += 1
-                subscriptions[idx].lastErrorCode = friendly
-                if subscriptions[idx].consecutiveFailures >= 3 {
-                    subscriptions[idx].status = .error
-                }
+            if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
+                return nil
             }
-            return friendly
+            recordFeedRefreshFailure(subscriptionID: sub.id, error: error)
+            return Self.friendlyFeedErrorMessage(for: error, isDeviceOffline: isOfflineMode)
         }
     }
 
@@ -4150,10 +4181,59 @@ public final class ReaderPodAppStore {
         case deadlineReached
     }
 
-    /// Pull-to-refresh entry point that fetches live RSS/Atom entries from all active subscriptions
-    /// with bounded concurrency (`maxConcurrency = 6`) and a 12-second refresh deadline,
-    /// inserting deduplicated articles into Feeds (persisted to GRDB).
-    /// Cancellation (user pull cancel or deadline cancel) NEVER increments `consecutiveFailures`.
+    /// Interactive pull-to-refresh deadline: gives `rsshub://` subscriptions 32s (past Edge's 28s
+    /// container budget) and standard HTTP(S) subscriptions 15s.
+    public nonisolated static func refreshDeadlineSeconds(for subscriptions: [FeedSubscriptionItem]) -> TimeInterval {
+        let hasRssHub = subscriptions.contains { FeedURLValidator.isRssHubScheme($0.feedURL) }
+        return hasRssHub ? EdgeCanonicalFeedClient.rssHubRequestTimeout : EdgeCanonicalFeedClient.standardRequestTimeout
+    }
+
+    /// Deterministic permanent feed errors that should surface `status = .error` immediately.
+    public nonisolated static func isPermanentFeedRefreshError(_ category: FeedRefreshErrorCategory) -> Bool {
+        switch category {
+        case .http404, .invalidURL, .unsafeURL, .noFeedFound:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Single source of truth for recording feed refresh failures across `refreshAllRSSFeeds()`,
+    /// `refreshRSSFeed(id:)`, and `fetchAndIngestFeed(...)`:
+    /// - Cancellation NEVER increments `consecutiveFailures` or mutates `status`.
+    /// - A single transient timeout NEVER falsely increments `consecutiveFailures` or triggers `⚠️ Issue`.
+    /// - Permanent feed errors (404/410, invalidURL, unsafeURL, noFeedFound) surface `.error` immediately.
+    /// - Repeated transient failures transition `status = .error` at `visibleIssueFailureThreshold` (3).
+    internal func recordFeedRefreshFailure(subscriptionID: String, error: Error) {
+        let category: FeedRefreshErrorCategory = (error as? RSSFeedFetcherError)?.errorCategory
+            ?? FeedRefreshErrorCategory.classify(error, isDeviceOffline: isOfflineMode)
+        if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled || category == .cancelled {
+            return
+        }
+        guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
+
+        if category == .timeout && !transientTimeoutSubscriptionIDs.contains(subscriptionID) {
+            transientTimeoutSubscriptionIDs.insert(subscriptionID)
+            return
+        }
+
+        subscriptions[idx].consecutiveFailures += 1
+        subscriptions[idx].lastErrorCode = Self.friendlyFeedErrorMessage(
+            for: error,
+            isDeviceOffline: isOfflineMode
+        )
+        if Self.isPermanentFeedRefreshError(category)
+            || subscriptions[idx].consecutiveFailures >= FeedSubscriptionItem.visibleIssueFailureThreshold {
+            subscriptions[idx].status = .error
+        }
+    }
+
+    /// Pull-to-refresh entry point that fetches live RSS/Atom/RSSHub entries from all active subscriptions
+    /// with bounded concurrency (`maxConcurrency = 6`) and an adaptive refresh deadline (`32s` when any
+    /// active subscription is `rsshub://`, `15s` otherwise), inserting deduplicated articles into Feeds
+    /// (persisted to GRDB).
+    /// Cancellation (user pull cancel or deadline cancel) and single transient timeouts NEVER falsely
+    /// increment `consecutiveFailures` or trigger `⚠️ Issue`.
     @discardableResult
     public func refreshAllRSSFeeds() async -> Int {
         guard !isRefreshingFeeds else { return 0 }
@@ -4164,13 +4244,13 @@ public final class ReaderPodAppStore {
         guard !activeSubs.isEmpty else { return 0 }
 
         let maxConcurrency = 6
+        let deadlineSeconds = Self.refreshDeadlineSeconds(for: activeSubs)
         var fetchedResults: [(FeedSubscriptionItem, Result<ParsedRSSFeed, Error>)] = []
         fetchedResults.reserveCapacity(activeSubs.count)
 
         await withTaskGroup(of: FeedRefreshGroupEvent.self) { group in
-            // 12-second interactive refresh deadline so slow third-party feeds never hang pull-to-refresh.
             group.addTask {
-                try? await Task.sleep(for: .seconds(12))
+                try? await Task.sleep(for: .seconds(deadlineSeconds))
                 return .deadlineReached
             }
 
@@ -4190,16 +4270,22 @@ public final class ReaderPodAppStore {
             }
 
             var completedFeeds = 0
+            var didHitDeadline = false
             for await event in group {
                 switch event {
                 case .deadlineReached:
+                    didHitDeadline = true
                     group.cancelAll()
                 case .fetched(let sub, let result):
-                    fetchedResults.append((sub, result))
+                    if case .failure = result, didHitDeadline {
+                        // In-flight fetches aborted by the interactive deadline must never count as feed errors.
+                    } else {
+                        fetchedResults.append((sub, result))
+                    }
                     completedFeeds += 1
                     if completedFeeds >= activeSubs.count {
                         group.cancelAll()
-                    } else if nextIndex < activeSubs.count && !Task.isCancelled {
+                    } else if !didHitDeadline && nextIndex < activeSubs.count && !Task.isCancelled {
                         let nextSub = activeSubs[nextIndex]
                         nextIndex += 1
                         group.addTask {
@@ -4228,19 +4314,7 @@ public final class ReaderPodAppStore {
                 )
                 totalInserted += inserted
             case .failure(let error):
-                if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
-                    continue
-                }
-                if let idx = subscriptions.firstIndex(where: { $0.id == sub.id }) {
-                    subscriptions[idx].consecutiveFailures += 1
-                    subscriptions[idx].lastErrorCode = Self.friendlyFeedErrorMessage(
-                        for: error,
-                        isDeviceOffline: isOfflineMode
-                    )
-                    if subscriptions[idx].consecutiveFailures >= 3 {
-                        subscriptions[idx].status = .error
-                    }
-                }
+                recordFeedRefreshFailure(subscriptionID: sub.id, error: error)
             }
         }
 
@@ -4279,16 +4353,14 @@ public final class ReaderPodAppStore {
             if AppNetworkErrorCategory.isCancellation(error) || Task.isCancelled {
                 return
             }
+            recordFeedRefreshFailure(subscriptionID: subscriptionID, error: error)
             let friendly = Self.friendlyFeedErrorMessage(for: error, isDeviceOffline: isOfflineMode)
-            if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
-                subscriptions[idx].consecutiveFailures += 1
-                subscriptions[idx].lastErrorCode = friendly
-            }
             bannerMessage = friendly
         }
     }
 
     public func clearSubscriptionFeedError(id subscriptionID: String) {
+        transientTimeoutSubscriptionIDs.remove(subscriptionID)
         guard let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) else { return }
         subscriptions[idx].status = .active
         subscriptions[idx].consecutiveFailures = 0
@@ -4330,7 +4402,23 @@ public final class ReaderPodAppStore {
         guard subscriptions.contains(where: { $0.id == subscriptionID }) else {
             return 0
         }
-        var existingCanonicalURLs = Set(items.map { $0.canonicalURL.lowercased() })
+        var existingIDByURLKey: [String: String] = [:]
+        var existingIDByTitleKey: [String: String] = [:]
+        existingIDByURLKey.reserveCapacity(items.count)
+        existingIDByTitleKey.reserveCapacity(items.count)
+        for existing in items {
+            let urlKey = Self.normalizedCanonicalURLKey(existing.canonicalURL)
+            if !urlKey.isEmpty, existingIDByURLKey[urlKey] == nil {
+                existingIDByURLKey[urlKey] = existing.id
+            }
+            if let titleKey = Self.normalizedTitleDedupKey(
+                title: existing.title,
+                domain: existing.sourceDomain,
+                sourceType: existing.sourceType
+            ), existingIDByTitleKey[titleKey] == nil {
+                existingIDByTitleKey[titleKey] = existing.id
+            }
+        }
         let existingDedupCandidates: [InboxDedupCandidate] = items.map { existing in
             InboxDedupCandidate(
                 id: existing.id,
@@ -4349,29 +4437,15 @@ public final class ReaderPodAppStore {
         for entry in parsed.entries {
             guard let entryURL = URL(string: entry.link) else { continue }
             let canonical = canonicalizeURLString(entryURL)
-            guard !existingCanonicalURLs.contains(canonical.lowercased()) else { continue }
-
+            let urlKey = Self.normalizedCanonicalURLKey(canonical)
             let entryDomain = (entryURL.host?.lowercased().replacingOccurrences(of: "www.", with: "")) ?? fallbackDomain
-            let authorName = entry.author ?? feedDisplayName
-            let incomingCandidate = InboxDedupCandidate(
-                id: canonical,
+            let titleKey = Self.normalizedTitleDedupKey(
                 title: entry.title,
-                sourceDomain: entryDomain,
-                authors: [authorName],
-                publishedAt: entry.publishedAt ?? Date(),
-                isAuthorizedNewsletter: false,
-                isUnreadInboxOnly: true
+                domain: entryDomain,
+                sourceType: .web
             )
-            // Zone B/C private dedup: if user already owns an authorized email newsletter for this exact issue, skip duplicate RSS copy.
-            if InboxNewsletterDeduplicator.shouldSkipPublicFeedEntry(incomingCandidate, existingItems: existingDedupCandidates) {
-                continue
-            }
-            existingCanonicalURLs.insert(canonical.lowercased())
-            let stableID = "rss-\(UUID().uuidString.prefix(12))"
+            let authorName = entry.author ?? feedDisplayName
             let isVerifiedFull = entry.bodyCompleteness == .full
-            let blocks = isVerifiedFull ? entry.contentBlocks(idPrefix: stableID) : []
-            let estimatedMinutes = entry.estimatedReadingMinutes
-
             let coverURL: URL? = {
                 let raw = entry.coverImageURL?.trimmingCharacters(in: .whitespacesAndNewlines)
                 if let raw, !raw.isEmpty, let url = URL(string: raw),
@@ -4385,6 +4459,104 @@ public final class ReaderPodAppStore {
                 }
                 return nil
             }()
+
+            let matchedExistingID = (!urlKey.isEmpty ? existingIDByURLKey[urlKey] : nil)
+                ?? titleKey.flatMap { existingIDByTitleKey[$0] }
+            if let existingID = matchedExistingID,
+               let existingIdx = items.firstIndex(where: { $0.id == existingID }) {
+                let existing = items[existingIdx]
+                // Never overwrite or downgrade an authorized email newsletter with a public RSS entry.
+                if Self.isEmailNewsletterItem(existing) {
+                    continue
+                }
+                let incomingBlocks = isVerifiedFull ? entry.contentBlocks(idPrefix: existing.id) : []
+                let existingChars = existing.blocks.reduce(0) { $0 + $1.plainText.count }
+                let incomingChars = incomingBlocks.reduce(0) { $0 + $1.plainText.count }
+                let incomingIsStrictlyRicher = isVerifiedFull
+                    && !incomingBlocks.isEmpty
+                    && (
+                        existing.bodyCompleteness != .full
+                            || existing.blocks.isEmpty
+                            || (incomingBlocks.count > existing.blocks.count && incomingChars > existingChars)
+                    )
+                if incomingIsStrictlyRicher {
+                    var upgraded = existing
+                    upgraded.blocks = incomingBlocks
+                    upgraded.bodyCompleteness = .full
+                    upgraded.accessState = .publicFull
+                    upgraded.fallbackReason = nil
+                    upgraded.importStatus = "ready"
+                    if existing.bodyCompleteness != .full {
+                        upgraded.estimatedMinutes = entry.estimatedReadingMinutes > 0
+                            ? entry.estimatedReadingMinutes
+                            : existing.estimatedMinutes
+                    } else {
+                        upgraded.estimatedMinutes = max(existing.estimatedMinutes, entry.estimatedReadingMinutes)
+                    }
+                    upgraded.contentVersion = max(existing.contentVersion, entry.contentVersion)
+                    if upgraded.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !entry.summary.isEmpty {
+                        upgraded.summary = entry.summary
+                    }
+                    if upgraded.publishedAt == nil {
+                        upgraded.publishedAt = entry.publishedAt
+                    }
+                    let existingAuthorClean = upgraded.authorsDisplay.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let incomingAuthorClean = authorName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if (existingAuthorClean.isEmpty || existingAuthorClean.contains(".")),
+                       !incomingAuthorClean.isEmpty && !incomingAuthorClean.contains(".") {
+                        upgraded.authors = [incomingAuthorClean]
+                        upgraded = normalizeAuthors(for: upgraded)
+                    }
+                    if upgraded.canonicalURL.lowercased().hasPrefix("http://") && canonical.lowercased().hasPrefix("https://") {
+                        upgraded.canonicalURL = canonical
+                    }
+                    if upgraded.discoveryCoverURL == nil, let coverURL {
+                        upgraded.discoveryCoverURL = coverURL
+                    }
+                    if let coverURL {
+                        PodcastArtworkCache.store(
+                            url: coverURL,
+                            itemID: upgraded.id,
+                            canonicalURL: upgraded.canonicalURL,
+                            title: upgraded.title
+                        )
+                    }
+                    syncReadingStateAndProgress(from: existing, into: &upgraded)
+                    items[existingIdx] = upgraded
+                    persist(upgraded, includeContent: true)
+                    if !urlKey.isEmpty { existingIDByURLKey[urlKey] = upgraded.id }
+                    if let titleKey { existingIDByTitleKey[titleKey] = upgraded.id }
+                } else if existing.discoveryCoverURL == nil, let coverURL {
+                    var enriched = existing
+                    enriched.discoveryCoverURL = coverURL
+                    PodcastArtworkCache.store(
+                        url: coverURL,
+                        itemID: enriched.id,
+                        canonicalURL: enriched.canonicalURL,
+                        title: enriched.title
+                    )
+                    items[existingIdx] = enriched
+                    persist(enriched, includeContent: false)
+                }
+                continue
+            }
+
+            let incomingCandidate = InboxDedupCandidate(
+                id: canonical,
+                title: entry.title,
+                sourceDomain: entryDomain,
+                authors: [authorName],
+                publishedAt: entry.publishedAt ?? Date(),
+                isAuthorizedNewsletter: false,
+                isUnreadInboxOnly: true
+            )
+            // Zone B/C private dedup: if user already owns an authorized email newsletter for this exact issue, skip duplicate RSS copy.
+            if InboxNewsletterDeduplicator.shouldSkipPublicFeedEntry(incomingCandidate, existingItems: existingDedupCandidates) {
+                continue
+            }
+            let stableID = "rss-\(UUID().uuidString.prefix(12))"
+            let blocks = isVerifiedFull ? entry.contentBlocks(idPrefix: stableID) : []
+            let estimatedMinutes = entry.estimatedReadingMinutes
 
             let newItem = normalizeAuthors(for: LibraryItemViewModel(
                 id: stableID,
@@ -4425,11 +4597,16 @@ public final class ReaderPodAppStore {
                     title: newItem.title
                 )
             }
+            if !urlKey.isEmpty { existingIDByURLKey[urlKey] = newItem.id }
+            if let titleKey { existingIDByTitleKey[titleKey] = newItem.id }
             nextInboxOrder -= 10.0
             items.insert(newItem, at: 0)
             persist(newItem, includeContent: isVerifiedFull && !blocks.isEmpty)
             insertedCount += 1
         }
+
+        deduplicateLibraryItems()
+        transientTimeoutSubscriptionIDs.remove(subscriptionID)
 
         if let idx = subscriptions.firstIndex(where: { $0.id == subscriptionID }) {
             if allowTitleUpdate, let realTitle = parsed.feedTitle, !realTitle.isEmpty {
@@ -4537,6 +4714,7 @@ public final class ReaderPodAppStore {
             return LibraryItemViewModel(from: record, blocks: blocks, transcriptSegments: segments)
         }
         normalizePersistedAuthors()
+        deduplicateLibraryItems()
     }
 
     private func hydrateBlocksFromLocalStore(store: LibraryStore, articleID: String) -> [ContentBlock] {
@@ -4831,24 +5009,7 @@ public final class ReaderPodAppStore {
     }
 
     private func canonicalizeURLString(_ url: URL) -> String {
-        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
-            return url.absoluteString
-        }
-        components.scheme = components.scheme?.lowercased()
-        components.host = components.host?.lowercased()
-        while components.path.count > 1 && components.path.hasSuffix("/") {
-            components.path.removeLast()
-        }
-        if components.path == "/" {
-            components.path = ""
-        }
-        let trackingKeys: Set<String> = ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "ref", "fbclid", "gclid"]
-        if let queryItems = components.queryItems {
-            let filtered = queryItems.filter { !trackingKeys.contains($0.name.lowercased()) }
-            components.queryItems = filtered.isEmpty ? nil : filtered
-        }
-        components.fragment = nil
-        return components.string ?? url.absoluteString
+        CanonicalURLNormalizer.canonicalizedFetchURLString(url)
     }
 
     private func detectSourceType(host: String, path: String, xSaveMode: XSaveMode?) -> SourceType {

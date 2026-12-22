@@ -10,6 +10,68 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
     public static let shared = EdgeCanonicalFeedClient()
     private static let logger = Logger(subsystem: "app.readerpod.ios", category: "EdgeCanonicalFeedClient")
 
+    /// Edge Worker allocates `RSSHUB_FETCH_TIMEOUT_MS = 28_000` for `RSSHUB_CONTAINER` cold start + upstream fetch,
+    /// so iOS must wait past 28s for `rsshub://` routes instead of self-canceling early.
+    public static let rssHubRequestTimeout: TimeInterval = 32
+    /// Edge Worker allocates `FEED_FETCH_TIMEOUT_MS = 12_000` for standard HTTP(S) feeds.
+    public static let standardRequestTimeout: TimeInterval = 15
+
+    public static func requestTimeoutInterval(forFeedURL feedURL: String) -> TimeInterval {
+        FeedURLValidator.isRssHubScheme(feedURL) ? rssHubRequestTimeout : standardRequestTimeout
+    }
+
+    internal static func makeEdgeFetchRequest(
+        endpoint: URL,
+        feedURL: String,
+        maxEntries: Int,
+        etag: String?,
+        lastModified: String?,
+        discover: Bool,
+        operationID: String?
+    ) throws -> (request: URLRequest, requestID: String) {
+        let timeoutInterval = requestTimeoutInterval(forFeedURL: feedURL)
+        var request = URLRequest(
+            url: endpoint,
+            cachePolicy: .reloadIgnoringLocalCacheData,
+            timeoutInterval: timeoutInterval
+        )
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let reqID = ReliabilityPrivacySanitizer.sanitizeRequestID(operationID) ?? UUID().uuidString.lowercased()
+        request.setValue(reqID, forHTTPHeaderField: "X-Request-Id")
+
+        let payload = EdgeFeedFetchRequestDTO(
+            url: feedURL,
+            maxEntries: maxEntries,
+            etag: etag,
+            lastModified: lastModified,
+            discover: discover
+        )
+        request.httpBody = try JSONEncoder().encode(payload)
+        return (request, reqID)
+    }
+
+    internal static func categorizedTransportError(
+        for urlError: URLError,
+        requestID: String
+    ) -> RSSFeedFetcherError {
+        if urlError.code == .timedOut {
+            return .categorized(
+                category: .timeout,
+                upstreamStatus: nil,
+                retryAfterSeconds: nil,
+                requestID: requestID
+            )
+        }
+        return .categorized(
+            category: .http5xx,
+            upstreamStatus: 503,
+            retryAfterSeconds: nil,
+            requestID: requestID
+        )
+    }
+
     public struct CanonicalFeedResult: Sendable {
         public let feed: ParsedRSSFeed
         public let resolvedFeedURL: URL
@@ -166,21 +228,15 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
         guard let edgeEndpoint = LiveServicesManager.v1Endpoint("feeds/fetch") else {
             throw RSSFeedFetcherError.invalidURL
         }
-        var request = URLRequest(url: edgeEndpoint, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let reqID = ReliabilityPrivacySanitizer.sanitizeRequestID(operationID) ?? UUID().uuidString.lowercased()
-        request.setValue(reqID, forHTTPHeaderField: "X-Request-Id")
-
-        let payload = EdgeFeedFetchRequestDTO(
-            url: feedURL,
+        let (request, reqID) = try Self.makeEdgeFetchRequest(
+            endpoint: edgeEndpoint,
+            feedURL: feedURL,
             maxEntries: maxEntries,
             etag: etag,
             lastModified: lastModified,
-            discover: discover
+            discover: discover,
+            operationID: operationID
         )
-        request.httpBody = try JSONEncoder().encode(payload)
 
         let data: Data
         let response: URLResponse
@@ -200,12 +256,7 @@ public final class EdgeCanonicalFeedClient: @unchecked Sendable {
                 if let fallbackFeedURL, !FeedURLValidator.isRssHubScheme(fallbackFeedURL) {
                     return try await admittedFallback(lease: lease, urlString: fallbackFeedURL, maxEntries: maxEntries, discover: discover)
                 }
-                throw RSSFeedFetcherError.categorized(
-                    category: .http5xx,
-                    upstreamStatus: 503,
-                    retryAfterSeconds: nil,
-                    requestID: reqID
-                )
+                throw Self.categorizedTransportError(for: urlError, requestID: reqID)
             }
             return try await admittedFallback(lease: lease, urlString: feedURL, maxEntries: maxEntries, discover: discover)
         }

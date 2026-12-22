@@ -193,7 +193,7 @@ public struct iPadRootSplitView: View {
             guard !domain.contains("example-broken-blog") && !url.contains("example-broken-blog") else {
                 return false
             }
-            return sub.status == .error || sub.consecutiveFailures > 0
+            return sub.hasVisibleRefreshIssue
         }.count
     }
 
