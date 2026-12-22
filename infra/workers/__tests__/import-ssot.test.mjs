@@ -211,6 +211,76 @@ describe("ADR-0019 Edge-to-Django SSOT Import Pipeline (POST /v1/library/imports
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("preserves structured non-2xx terminal states (451 blocklist, 403 paywall, 422 MIME, 404 fetch_failed) on POST /v1/library/imports", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("paywall-403.example.org")) return new Response("Forbidden", { status: 403 });
+      if (target.includes("missing-404.example.org")) return new Response("Not Found", { status: 404 });
+      if (target.includes("binary-422.example.org")) {
+        return new Response("%PDF-1.7", { status: 200, headers: { "Content-Type": "application/pdf" } });
+      }
+      throw new Error(`Unexpected upstream fetch: ${target}`);
+    };
+
+    const captured = new Map();
+    setClerkJwtVerifierForTests(async (token) => ({ ok: token === "clerk-user-jwt", sub: "fixture-import-owner" }));
+    setContainerFetchForTests(async (req) => {
+      const receipt = existingOwnerReceipt(req, "Bearer clerk-user-jwt");
+      if (receipt) return receipt;
+      if (new URL(req.url).pathname.endsWith("/imports/existing-readable")) {
+        return Response.json({ code: "not_found" }, { status: 404, headers: { "X-ReaderPod-Import-Lookup": "miss" } });
+      }
+      const body = JSON.parse(await req.text());
+      captured.set(body.url, { workerSecret: req.headers.get("X-Worker-Secret"), body });
+      return Response.json({ deduplicated: false }, { status: 201 });
+    });
+
+    try {
+      const env = {
+        WORKER_SHARED_SECRET: "real-edge-secret-999",
+        EXTRACTION_DOMAIN_BLOCKLIST: "blocked-pub.example.org",
+      };
+      const urls = [
+        "https://blocked-pub.example.org/story",
+        "https://paywall-403.example.org/story",
+        "https://binary-422.example.org/doc",
+        "https://missing-404.example.org/gone",
+      ];
+      for (const [idx, url] of urls.entries()) {
+        const req = new Request("https://api.getreaderpod.app/v1/library/imports", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer clerk-user-jwt",
+            "Idempotency-Key": `idem-non2xx-${idx}`,
+          },
+          body: JSON.stringify({ url, saved_via: "manual" }),
+        });
+        const resp = await worker.fetch(req, env, { waitUntil() {} });
+        assert.equal(resp.status, 201);
+      }
+
+      assert.equal(captured.get(urls[0]).workerSecret, "real-edge-secret-999");
+      assert.equal(captured.get(urls[0]).body.preextracted_content.access_state, "paywall_preview");
+      assert.equal(captured.get(urls[0]).body.preextracted_content.fallback_reason, "domain_blocklisted");
+      assert.equal(captured.get(urls[0]).body.preextracted_content.extractor_provider, "domain_blocklist");
+
+      assert.equal(captured.get(urls[1]).body.preextracted_content.access_state, "paywall_preview");
+      assert.equal(captured.get(urls[1]).body.preextracted_content.fallback_reason, "http_403");
+
+      assert.equal(captured.get(urls[2]).body.preextracted_content.access_state, "unsupported_format");
+      assert.equal(captured.get(urls[2]).body.preextracted_content.fallback_reason, "unsupported_mime");
+
+      assert.equal(captured.get(urls[3]).body.preextracted_content.access_state, "fetch_failed");
+      assert.equal(captured.get(urls[3]).body.preextracted_content.fallback_reason, "http_404");
+    } finally {
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
 
 

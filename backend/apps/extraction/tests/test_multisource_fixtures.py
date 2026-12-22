@@ -1029,3 +1029,213 @@ def test_django_html_parser_promotes_dom_verified_cover_and_responsive_picture_s
     assert covers[0].plain_text == "Lead photo caption"
     assert len(images) == 1
     assert "width=880" in (images[0].media_ref or "")
+
+
+def test_semantic_html_parser_strips_hidden_popovers_placeholders_avatars_duplicate_h1_and_image_captions():
+    url = "https://example-digest.org/post/121051"
+    html = """<!doctype html>
+    <html lang="zh-Hans">
+      <head>
+        <meta charset="utf-8" />
+        <title>回顾 2026 这一年，我的远程工作与开源 - 示例社区</title>
+        <meta property="og:title" content="回顾 2026 这一年，我的远程工作与开源 - 示例社区" />
+        <meta property="og:image" content="https://rssfile.example-digest.org/2026/12/19/0b3f591f672a710eee075e3577386bc4.jpeg?imageMogr2/auto-orient/ignore-error/1" />
+      </head>
+      <body>
+        <main>
+          <article class="normal-article">
+            <div class="article__header">
+              <div class="article__header__content">
+                <div class="article__header__meta">
+                  <span class="article__header__tag">
+                    <img class="article__header__tag__icon" src="https://cdn-static.example-digest.org/ui/img-placeholder.png" alt="精选" />
+                  </span>
+                </div>
+                <h1>回顾 2026 这一年，我的远程工作与开源</h1>
+                <div class="el-popover author-popover" role="tooltip" aria-hidden="true" style="display:none;">
+                  <div class="author-item">
+                    <img src="https://cdnfile.example-digest.org/2022/04/09/9f95c026becfa98a89156fea4a0f4b29.jpeg?thumbnail/!72x72r" alt="AuthorOne" />
+                    <p>Hidden tooltip bio text that must never appear.</p>
+                  </div>
+                </div>
+                <div class="comp__user__card__popover" role="tooltip" aria-hidden="true" style="visibility: hidden;">
+                  <img class="user__avatar" width="40" height="40" src="https://cdnfile.example-digest.org/2022/04/09/9f95c026becfa98a89156fea4a0f4b29.jpeg?thumbnail/!100x100r" />
+                </div>
+                <div hidden>
+                  <p>HTML hidden attribute content that must be stripped.</p>
+                </div>
+                <div class="article__authors__popover__reference">
+                  <div class="portrait avatar" style="--size:36px;">
+                    <a href="/u/author-one" class="portrait__link">
+                      <img src="https://cdnfile.example-digest.org/2022/04/09/9f95c026becfa98a89156fea4a0f4b29.jpeg?thumbnail/!72x72r" alt="AuthorOne" />
+                    </a>
+                  </div>
+                </div>
+              </div>
+              <div class="article__header__banner">
+                <img class="article__header__banner__image" src="https://cdnfile.example-digest.org/2026/12/19/0b3f591f672a710eee075e3577386bc4.jpeg?imageMogr2/auto-orient/thumbnail/!1374x/gravity/center/crop/1374x/ignore-error/1" alt="回顾 2026 这一年，我的远程工作与开源" />
+              </div>
+            </div>
+            <div class="article-body">
+              <p>这是文章正文第一段，详细记录了远程工作、开源项目演进以及独立商业化实践中的真实复盘与经验总结。</p>
+              <figure class="image">
+                <img src="https://cdnfile.example-digest.org/2026/12/19/0c8325de5b40feb78c37cc47f78d7184.jpg?imageView2/2/w/1120/q/90" />
+              </figure>
+              <figure class="image">
+                <img src="https://cdnfile.example-digest.org/2026/12/19/0c8325de5b40feb78c37cc47f78d7184.jpg?imageView2/2/w/640/q/80" />
+              </figure>
+              <figure class="photo-portrait">
+                <img src="https://cdnfile.example-digest.org/2026/12/19/editorial-portrait.jpg" width="1000" height="1400" alt="Workspace portrait" />
+                <figcaption>Editorial studio desk portrait</figcaption>
+              </figure>
+              <p>这是文章正文第二段，进一步说明了产品架构设计与跨平台同步体验的迭代细节，确保正文内容完整可读。</p>
+              <div class="comment__list__wrapper">
+                <div class="common__comment__brief">
+                  <div class="portrait-box" style="--size:16px;">
+                    <img src="https://cdnfile.example-digest.org/2026/04/07/4a11a42aa777c1e896697e534417d202.png" alt="CommenterOne" />
+                  </div>
+                  <p>Leaked inline reader comment that must be stripped.</p>
+                </div>
+              </div>
+            </div>
+          </article>
+        </main>
+      </body>
+    </html>"""
+    primary = StubFetcher(
+        responses={
+            url: FetchedDocument(
+                url=url,
+                canonical_url=url,
+                source_domain="example-digest.org",
+                status_code=200,
+                html=html,
+                provider_used="defuddle",
+            )
+        }
+    )
+    result = ContentExtractionService(primary_fetcher=primary).extract(url)
+
+    assert result.access_state == "public_full"
+    assert result.title == "回顾 2026 这一年，我的远程工作与开源"
+    assert result.blocks[0].block_type == "cover"
+    assert "rssfile.example-digest.org" in (result.blocks[0].media_ref or "")
+
+    media_blocks = [b for b in result.blocks if b.block_type in {"image", "cover"}]
+    assert all(b.plain_text != "Image" for b in media_blocks)
+    assert all("img-placeholder" not in (b.media_ref or "") for b in media_blocks)
+    assert all("9f95c026becfa98a89156fea4a0f4b29" not in (b.media_ref or "") for b in media_blocks)
+    assert all("4a11a42aa777c1e896697e534417d202" not in (b.media_ref or "") for b in media_blocks)
+    assert sum(1 for b in result.blocks if b.block_type == "heading" and b.level == 1) == 0
+
+    all_text = " ".join(b.plain_text for b in result.blocks)
+    assert "Hidden tooltip bio text" not in all_text
+    assert "HTML hidden attribute content" not in all_text
+    assert "Leaked inline reader comment" not in all_text
+    assert "AuthorOne" not in all_text
+
+    # Duplicate editorial image URL (different resize query params) collapsed to 1;
+    # editorial photo-portrait figure preserved; captionless image has "" (not "Image").
+    inline_images = [b for b in result.blocks if b.block_type == "image"]
+    assert len(inline_images) == 2
+    assert inline_images[0].plain_text == ""
+    assert "0c8325de5b40feb78c37cc47f78d7184.jpg" in (inline_images[0].media_ref or "")
+    assert "editorial-portrait.jpg" in (inline_images[1].media_ref or "")
+
+
+def test_semantic_html_parser_preserves_clean_og_image_fallback_and_skips_logo_og_image():
+    from apps.extraction.service import SemanticHTMLParser
+
+    parser = SemanticHTMLParser()
+    clean_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Fallback Cover Essay</title>
+        <meta property="og:image" content="https://cdn.example-essay.org/2026/12/cover-photo.jpg" />
+      </head>
+      <body>
+        <article>
+          <h1>Fallback Cover Essay</h1>
+          <p>First editorial paragraph with rich analysis and concrete supporting evidence for readers.</p>
+          <p>Second editorial paragraph expanding the argument without an inline hero image element.</p>
+        </article>
+      </body>
+    </html>"""
+    clean_doc = parser.parse(html=clean_html, base_url="https://example-essay.org/posts/1")
+    assert clean_doc.blocks[0].block_type == "cover"
+    assert clean_doc.blocks[0].media_ref == "https://cdn.example-essay.org/2026/12/cover-photo.jpg"
+    assert clean_doc.blocks[0].plain_text == ""
+
+    logo_html = """<!doctype html>
+    <html>
+      <head>
+        <title>Logo Only OG Image Essay</title>
+        <meta property="og:image" content="https://example-essay.org/assets/site-logo.png" />
+      </head>
+      <body>
+        <article>
+          <h1>Logo Only OG Image Essay</h1>
+          <p>First editorial paragraph where og:image is only a generic site-wide brand logo.</p>
+          <p>Second editorial paragraph confirming logos are never promoted as article covers.</p>
+        </article>
+      </body>
+    </html>"""
+    logo_doc = parser.parse(html=logo_html, base_url="https://example-essay.org/posts/2")
+    assert all(b.block_type != "cover" for b in logo_doc.blocks)
+
+
+def test_semantic_html_parser_avoids_false_positives_on_portraits_css_vars_query_images_watermarks_and_role_banner():
+    from apps.extraction.service import SemanticHTMLParser
+
+    parser = SemanticHTMLParser()
+    html = """<!doctype html>
+    <html lang="en">
+      <head>
+        <title>Visual Journalism Edge Cases</title>
+        <meta property="og:image" content="https://cdn.example-journal.org/social/lead.jpg?width=1200&overlay-base64=abc" />
+      </head>
+      <body>
+        <main>
+          <article>
+            <header role="banner">
+              <h1>Visual Journalism Edge Cases</h1>
+              <p>Important lede paragraph inside an article header banner that must stay intact.</p>
+            </header>
+            <div class="article-body" style="--size:16px;">
+              <p>Outer body containers often declare base typographic CSS variables such as --size:16px without making nested editorial photos tiny avatars.</p>
+              <p><img src="https://cdn.example-journal.org/photos/wide-feature.jpg" width="1200" height="800" alt="Wide feature photo" /></p>
+              <div class="photo-portrait">
+                <a href="https://cdn.example-journal.org/photos/gallery-vertical-full.jpg">
+                  <img src="https://cdn.example-journal.org/photos/gallery-vertical-preview.jpg" width="1000" height="1400" alt="Clickable editorial portrait" />
+                </a>
+              </div>
+              <figure>
+                <img src="https://cdn.example-journal.org/render?file=chart-a.png&w=1200" alt="Chart A" />
+              </figure>
+              <figure>
+                <img src="https://cdn.example-journal.org/render?file=chart-b.png&w=1200" alt="Chart B" />
+              </figure>
+              <figure>
+                <img src="https://cdn.example-journal.org/render?file=chart-a.png&w=640" alt="Chart A duplicate rendition" />
+              </figure>
+            </div>
+          </article>
+        </main>
+      </body>
+    </html>"""
+
+    doc = parser.parse(html=html, base_url="https://example-journal.org/stories/edge-cases")
+    all_text = " ".join(b.plain_text for b in doc.blocks)
+    assert "Important lede paragraph inside an article header banner" in all_text
+
+    # Unverified social-watermarked og:image must NOT be promoted as a cover block
+    assert all(b.block_type != "cover" for b in doc.blocks)
+
+    image_urls = [b.media_ref for b in doc.blocks if b.block_type == "image"]
+    assert "https://cdn.example-journal.org/photos/wide-feature.jpg" in image_urls
+    assert "https://cdn.example-journal.org/photos/gallery-vertical-preview.jpg" in image_urls
+    assert any("file=chart-a.png" in (u or "") for u in image_urls)
+    assert any("file=chart-b.png" in (u or "") for u in image_urls)
+    # Only the resize-only duplicate of chart-a.png is collapsed; distinct chart-b.png survives!
+    assert sum(1 for u in image_urls if "file=chart-a.png" in (u or "")) == 1
+    assert len(image_urls) == 4

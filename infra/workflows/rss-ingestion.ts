@@ -118,7 +118,7 @@ class NonRetryableIngestionError extends Error {
   }
 }
 
-class RetryableIngestionError extends Error {
+export class RetryableIngestionError extends Error {
   readonly httpStatus?: number;
 
   constructor(message: string, httpStatus?: number) {
@@ -297,14 +297,33 @@ async function processRssPollMessage(
   }
 }
 
+export interface IngestionQueueOptions {
+  preextractImportJob?: (
+    payload: ImportJobQueueMessage
+  ) => Promise<Record<string, unknown> | null>;
+}
+
 async function processImportJobMessage(
   message: Message<ImportJobQueueMessage>,
   env: IngestionEnv,
-  idempotencyKey: string
+  idempotencyKey: string,
+  options?: IngestionQueueOptions
 ): Promise<void> {
   const payload = message.body;
   if (!payload || payload.kind !== "import_job" || !payload.jobId || !payload.url) {
     throw new NonRetryableIngestionError("Invalid import job queue payload");
+  }
+
+  let preextractedContent: Record<string, unknown> | null = null;
+  if (options?.preextractImportJob) {
+    try {
+      preextractedContent = await options.preextractImportJob(payload);
+    } catch (error) {
+      if (error instanceof RetryableIngestionError) {
+        throw error;
+      }
+      preextractedContent = null;
+    }
   }
 
   await postBackendJson(
@@ -316,6 +335,7 @@ async function processImportJobMessage(
       user_id: payload.userId,
       source_type: payload.sourceType,
       idempotency_key: idempotencyKey,
+      ...(preextractedContent ? { preextracted_content: preextractedContent } : {}),
     },
     idempotencyKey
   );
@@ -329,7 +349,8 @@ async function processImportJobMessage(
 export async function handleIngestionQueue(
   batch: MessageBatch<IngestionQueueMessage>,
   env: IngestionEnv,
-  _ctx: ExecutionContext
+  _ctx: ExecutionContext,
+  options?: IngestionQueueOptions
 ): Promise<void> {
   for (const message of batch.messages) {
     const idempotencyKey = resolveIdempotencyKey(batch.queue, message);
@@ -345,7 +366,8 @@ export async function handleIngestionQueue(
         await processImportJobMessage(
           message as Message<ImportJobQueueMessage>,
           env,
-          idempotencyKey
+          idempotencyKey,
+          options
         );
       } else {
         throw new NonRetryableIngestionError(`Unsupported queue binding: ${batch.queue}`);

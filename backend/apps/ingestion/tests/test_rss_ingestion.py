@@ -1392,3 +1392,815 @@ def test_ingest_parsed_entries_scales_in_constant_queries_across_entries_and_sub
     assert len(second_sql) <= 8, (
         f"Expected O(1) bulk queries on idempotent re-poll, got {len(second_sql)}"
     )
+
+
+@pytest.mark.django_db
+def test_internal_import_process_with_preextracted_content_persists_edge_markdown_and_skips_bs4_scraper(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.markdown_content import (
+        CONTENT_FORMAT_MARKDOWN_V1,
+        convert_v1_blocks_to_markdown,
+    )
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.models import CanonicalArticle
+    from apps.library.storage import article_content_repo
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-ssot-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+
+    def fail_if_bs4_called(*args, **kwargs):
+        raise AssertionError("ContentExtractionService.extract MUST NOT run when Edge preextracted_content is provided")
+
+    monkeypatch.setattr(ContentExtractionService, "extract", fail_if_bs4_called)
+
+    user = users["alice"]
+    url = "https://example-digest.org/post/121051"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user=None,
+        source_domain="example-digest.org",
+        title="Raw Feed Title",
+        detected_language="en",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-ssot-edge-job",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    blocks_in = [
+        {
+            "locator_id": "blk_0001",
+            "position": 0,
+            "block_type": "cover",
+            "plain_text": "",
+            "media_ref": "https://rssfile.example-digest.org/2026/12/19/cover.jpeg",
+        },
+        {
+            "locator_id": "blk_0002",
+            "position": 1,
+            "block_type": "paragraph",
+            "plain_text": "First clean paragraph extracted by Cloudflare Edge Defuddle without any hidden tooltips or avatars.",
+        },
+        {
+            "locator_id": "blk_0003",
+            "position": 2,
+            "block_type": "paragraph",
+            "plain_text": "Second clean paragraph confirming full markdown_v1 persistence via internal queue processing.",
+        },
+    ]
+    md_doc = convert_v1_blocks_to_markdown(blocks_in)
+    payload = {
+        "job_id": str(job.id),
+        "url": url,
+        "user_id": str(user.id),
+        "source_type": "web",
+        "idempotency_key": "rss-import:ssot-test",
+        "preextracted_content": {
+            "title": "Clean Edge Extracted Title",
+            "authors": ["Ada Lovelace"],
+            "detected_language": "en",
+            "access_state": "public_full",
+            "word_count": 29,
+            "hero_image_url": "https://rssfile.example-digest.org/2026/12/19/cover.jpeg",
+            "extractor_provider": "dom_defuddle",
+            "content_format": CONTENT_FORMAT_MARKDOWN_V1,
+            "markdown_body": md_doc["markdown_body"],
+            "content_sha256": md_doc["content_sha256"],
+            "sidecar": md_doc["sidecar"],
+            "blocks": blocks_in,
+        },
+    }
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(payload),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-ssot-secret",
+    )
+    assert resp.status_code == 200, resp.content
+    body = resp.json()
+    assert body["status"] == ImportJob.Status.COMPLETED
+    assert body["deduplicated"] is False
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert article.title == "Clean Edge Extracted Title"
+    assert article.authors == ["Ada Lovelace"]
+    assert article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+    assert article.content_format == CONTENT_FORMAT_MARKDOWN_V1
+    assert item.import_status == LibraryItem.ImportStatus.READY
+    assert job.status == ImportJob.Status.COMPLETED
+    assert job.provider_used == "dom_defuddle"
+
+    stored = article_content_repo.read_article_content(article, requesting_user_id=user.id)
+    assert stored is not None
+    assert stored["blocks"][0]["block_type"] == "cover"
+    assert stored["blocks"][0]["media_ref"] == "https://rssfile.example-digest.org/2026/12/19/cover.jpeg"
+    assert any("Cloudflare Edge Defuddle" in b["plain_text"] for b in stored["blocks"])
+
+
+@pytest.mark.django_db
+def test_internal_import_process_seals_off_public_web_bs4_scraping_when_disabled(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-seal-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+
+    def fail_if_bs4_called(*args, **kwargs):
+        raise AssertionError("Production Django must NEVER scrape public web HTML directly when sealed")
+
+    monkeypatch.setattr(ContentExtractionService, "extract", fail_if_bs4_called)
+
+    user = users["alice"]
+    url = "https://example-digest.org/post/unextracted-999"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        owner_user=None,
+        source_domain="example-digest.org",
+        title="Unextracted RSS Entry",
+        detected_language="en",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-seal-test-job",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(
+            {
+                "job_id": str(job.id),
+                "url": url,
+                "user_id": str(user.id),
+                "source_type": "web",
+                "idempotency_key": "rss-seal-test-job",
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-seal-secret",
+    )
+    assert resp.status_code == 200, resp.content
+    assert resp.json()["status"] == ImportJob.Status.FAILED
+    assert resp.json()["error_category"] == "edge_preextraction_required"
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert article.access_state == CanonicalArticle.AccessState.FETCH_FAILED
+    assert article.fallback_reason == "edge_preextraction_required"
+    assert item.import_status == LibraryItem.ImportStatus.FAILED
+    assert job.provider_used == "edge_ssot_required"
+
+
+@pytest.mark.django_db
+def test_internal_import_process_enforces_blocklist_and_unsupported_mime_before_edge_seal(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-policy-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", "blocked-pub.example.org")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run")),
+    )
+
+    user = users["alice"]
+
+    # 1. Blocklisted domain without preextracted_content -> PAYWALL_PREVIEW / domain_blocklisted (NOT edge_preextraction_required)
+    blocked_url, blocked_hash = canonicalize_url("https://blocked-pub.example.org/article/1")
+    blocked_art = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=blocked_url,
+        url_hash=blocked_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="blocked-pub.example.org",
+        title="Blocked Story",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    blocked_item = LibraryItem.objects.create(
+        user=user,
+        article=blocked_art,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    blocked_job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-policy-blocked",
+        submitted_url=blocked_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+    r1 = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps({"job_id": str(blocked_job.id), "url": blocked_url, "user_id": str(user.id), "source_type": "web"}),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-policy-secret",
+    )
+    assert r1.status_code == 200
+    assert r1.json()["status"] == ImportJob.Status.FALLBACK
+    assert r1.json()["error_category"] == "domain_blocklisted"
+    blocked_art.refresh_from_db()
+    blocked_item.refresh_from_db()
+    blocked_job.refresh_from_db()
+    assert blocked_art.access_state == CanonicalArticle.AccessState.PAYWALL_PREVIEW
+    assert blocked_art.fallback_reason == "domain_blocklisted"
+    assert blocked_item.import_status == LibraryItem.ImportStatus.FALLBACK
+    assert blocked_job.provider_used == "domain_blocklist"
+
+    # 2. Unsupported file URL without preextracted_content -> UNSUPPORTED_FORMAT (NOT edge_preextraction_required)
+    pdf_url, pdf_hash = canonicalize_url("https://docs.example.org/report.pdf")
+    pdf_art = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=pdf_url,
+        url_hash=pdf_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="docs.example.org",
+        title="PDF Report",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    pdf_item = LibraryItem.objects.create(
+        user=user,
+        article=pdf_art,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    pdf_job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-policy-pdf",
+        submitted_url=pdf_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+    r2 = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps({"job_id": str(pdf_job.id), "url": pdf_url, "user_id": str(user.id), "source_type": "web"}),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-policy-secret",
+    )
+    assert r2.status_code == 200
+    assert r2.json()["status"] == ImportJob.Status.FAILED
+    assert r2.json()["error_category"] == "unsupported_format"
+    pdf_art.refresh_from_db()
+    pdf_item.refresh_from_db()
+    assert pdf_art.access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
+    assert pdf_item.import_status == LibraryItem.ImportStatus.FAILED
+
+
+@pytest.mark.django_db
+def test_internal_import_process_returns_503_and_releases_lease_on_r2_write_failure(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.models import CanonicalArticle
+    from apps.library.storage import article_content_repo
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-r2-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run on R2 write failure")),
+    )
+    monkeypatch.setattr(
+        article_content_repo,
+        "write_article_content",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("R2 PutObject transient 503")),
+    )
+
+    user = users["alice"]
+    url = "https://example-digest.org/post/r2-outage-1"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example-digest.org",
+        title="R2 Outage Test",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-r2-outage-job",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(
+            {
+                "job_id": str(job.id),
+                "url": url,
+                "user_id": str(user.id),
+                "source_type": "web",
+                "preextracted_content": {
+                    "title": "Clean Edge Article",
+                    "access_state": "public_full",
+                    "extractor_provider": "dom_defuddle",
+                    "blocks": [
+                        {"locator_id": "blk_0001", "position": 0, "block_type": "paragraph", "plain_text": "Paragraph one."},
+                        {"locator_id": "blk_0002", "position": 1, "block_type": "paragraph", "plain_text": "Paragraph two."},
+                    ],
+                },
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-r2-secret",
+    )
+    assert resp.status_code == 503, resp.content
+    assert resp.json()["code"] == "storage_temporarily_unavailable"
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert article.r2_markdown_key == ""
+    assert not article.r2_content_key
+    assert item.import_status == LibraryItem.ImportStatus.QUEUED
+    assert job.status == ImportJob.Status.QUEUED
+    assert job.processing_started_at is None
+
+
+@pytest.mark.django_db
+def test_internal_import_process_persists_withheld_metadata_only_verdict_without_scraping(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.models import CanonicalArticle
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-withheld-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run for withheld verdict")),
+    )
+
+    user = users["alice"]
+    url = "https://example-digest.org/post/withheld-404"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="example-digest.org",
+        title="Withheld Article",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-withheld-verdict",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(
+            {
+                "job_id": str(job.id),
+                "url": url,
+                "user_id": str(user.id),
+                "source_type": "web",
+                "preextracted_content": {
+                    "access_state": "metadata_only",
+                    "fallback_reason": "publication_withheld",
+                    "extractor_provider": "publication_withheld",
+                    "blocks": [],
+                },
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-withheld-secret",
+    )
+    assert resp.status_code == 200, resp.content
+    assert resp.json()["status"] == ImportJob.Status.FALLBACK
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
+    assert article.fallback_reason == "publication_withheld"
+    assert item.import_status == LibraryItem.ImportStatus.FALLBACK
+    assert job.provider_used == "publication_withheld"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "slug,access_state,fallback_reason,provider",
+    [
+        ("blocklisted-451", "paywall_preview", "domain_blocklisted", "domain_blocklist"),
+        ("allowlist-handoff", "paywall_preview", "paywall_allowlist_handoff", "paywall_allowlist"),
+        ("partial-empty", "partial_extraction", "http200_incomplete", "dom_defuddle"),
+    ],
+)
+def test_internal_import_process_bodyless_paywall_and_partial_skip_r2_preserve_authors_and_404_content(
+    monkeypatch, users, auth_client, slug, access_state, fallback_reason, provider
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.import_processing import article_has_stored_content
+    from apps.library.models import CanonicalArticle
+    from apps.library.storage import article_content_repo
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-bodyless-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run")),
+    )
+    write_calls = []
+    monkeypatch.setattr(
+        article_content_repo,
+        "write_article_content",
+        lambda *a, **kw: write_calls.append((a, kw)),
+    )
+
+    user = users["alice"]
+    url = f"https://paywalled.example.org/post/{slug}"
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="paywalled.example.org",
+        title="Original RSS Headline",
+        authors=["Original RSS Author"],
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key=f"rss-bodyless-{slug}",
+        submitted_url=canonical_url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(
+            {
+                "job_id": str(job.id),
+                "url": url,
+                "user_id": str(user.id),
+                "source_type": "web",
+                "preextracted_content": {
+                    "title": None,
+                    "authors": [],
+                    "access_state": access_state,
+                    "fallback_reason": fallback_reason,
+                    "word_count": 0,
+                    "extractor_provider": provider,
+                    "blocks": [],
+                },
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-bodyless-secret",
+    )
+    assert resp.status_code == 200, resp.content
+    assert resp.json()["status"] == ImportJob.Status.FALLBACK
+    assert resp.json()["error_category"] == fallback_reason
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert write_calls == [], "Bodyless paywall/partial verdict must NEVER write empty R2 objects"
+    assert article_has_stored_content(article) is False
+    assert article.authors == ["Original RSS Author"], "Existing RSS authors must be preserved"
+    assert article.access_state == access_state
+    assert article.fallback_reason == fallback_reason
+    assert item.import_status == LibraryItem.ImportStatus.FALLBACK
+    assert job.error_category == fallback_reason
+    assert job.provider_used == provider
+
+    content_resp = auth_client.get(f"/v1/library/items/{item.id}/content", **_headers("tok-alice"))
+    assert content_resp.status_code == 404
+    assert content_resp.json()["code"] == "content_not_ready"
+
+
+@pytest.mark.django_db
+def test_library_import_r2_write_failure_marks_fetch_failed_and_recovers_on_retry(
+    monkeypatch, users, auth_client
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.import_processing import article_has_stored_content
+    from apps.library.models import CanonicalArticle
+    from apps.library.storage import article_content_repo
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-sync-r2-secret")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run")),
+    )
+
+    real_write = article_content_repo.write_article_content
+    monkeypatch.setattr(
+        article_content_repo,
+        "write_article_content",
+        lambda *a, **kw: (_ for _ in ()).throw(OSError("R2 PutObject transient 503")),
+    )
+
+    url = "https://example-journal.org/essays/r2-recovery-test"
+    preextracted = {
+        "title": "Recoverable Edge Essay",
+        "authors": ["Ada Lovelace"],
+        "detected_language": "en",
+        "access_state": "public_full",
+        "extractor_provider": "dom_defuddle",
+        "blocks": [
+            {"locator_id": "blk_0001", "position": 0, "block_type": "paragraph", "plain_text": "First paragraph stored cleanly after R2 recovers."},
+            {"locator_id": "blk_0002", "position": 1, "block_type": "paragraph", "plain_text": "Second paragraph ensuring full readable content."},
+        ],
+    }
+
+    first = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({"url": url, "saved_via": "manual", "preextracted_content": preextracted}),
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="idem-r2-fail-1",
+        HTTP_X_WORKER_SECRET="test-sync-r2-secret",
+        **_headers("tok-alice"),
+    )
+    assert first.status_code == 201, first.content
+    first_body = first.json()
+    assert first_body["library_item"]["import_status"] == LibraryItem.ImportStatus.FAILED
+    article = CanonicalArticle.objects.get(id=first_body["library_item"]["article"]["id"])
+    job = ImportJob.objects.get(id=first_body["import_job_id"])
+    assert article.access_state == CanonicalArticle.AccessState.FETCH_FAILED
+    assert article.fallback_reason == "storage_write_failed"
+    assert article_has_stored_content(article) is False
+    assert job.status == ImportJob.Status.FAILED
+    assert job.error_category == "storage_write_failed"
+
+    # Restore R2 and explicitly retry with a new Idempotency-Key -> recovers cleanly to READY!
+    monkeypatch.setattr(article_content_repo, "write_article_content", real_write)
+    retry = auth_client.post(
+        "/v1/library/imports",
+        data=json.dumps({"url": url, "saved_via": "manual", "preextracted_content": preextracted}),
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="idem-r2-retry-2",
+        HTTP_X_WORKER_SECRET="test-sync-r2-secret",
+        **_headers("tok-alice"),
+    )
+    assert retry.status_code == 200, retry.content
+    retry_body = retry.json()
+    assert retry_body["library_item"]["import_status"] == LibraryItem.ImportStatus.READY
+    article.refresh_from_db()
+    assert article.access_state == CanonicalArticle.AccessState.PUBLIC_FULL
+    assert article_has_stored_content(article) is True
+
+    content_resp = auth_client.get(
+        f"/v1/library/items/{retry_body['library_item']['id']}/content",
+        **_headers("tok-alice"),
+    )
+    assert content_resp.status_code == 200
+    assert any("after R2 recovers" in b["plain_text"] for b in content_resp.json()["blocks"])
+
+
+@pytest.mark.django_db
+def test_edge_non_web_media_extensions_parity_with_django_unsupported_extensions(
+    monkeypatch, users, auth_client
+):
+    import re
+    from pathlib import Path
+
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import UNSUPPORTED_EXTENSIONS, _is_unsupported_url_or_mime
+    from apps.library.models import CanonicalArticle
+
+    worker_src = (
+        Path(__file__).resolve().parents[4] / "infra" / "workers" / "index.ts"
+    ).read_text(encoding="utf-8")
+    m = re.search(r"const NON_WEB_MEDIA_EXT_RE\s*=\s*/\\\.\(\?:([a-z0-9|]+)\)", worker_src)
+    assert m is not None, "Could not locate NON_WEB_MEDIA_EXT_RE in infra/workers/index.ts"
+    edge_exts = [f".{ext}" for ext in m.group(1).split("|")]
+    for ext in edge_exts:
+        assert ext in UNSUPPORTED_EXTENSIONS, f"Missing Edge extension {ext} in Django UNSUPPORTED_EXTENSIONS"
+        assert _is_unsupported_url_or_mime(f"https://media.example.org/file{ext}", "") is True
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-rss-ext-parity")
+    monkeypatch.setenv("DISABLE_DJANGO_PUBLIC_WEB_SCRAPING", "true")
+    user = users["alice"]
+    url, url_hash = canonicalize_url("https://media.example.org/clip.m4a")
+    article = CanonicalArticle.objects.create(
+        source_type="web",
+        canonical_url=url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="media.example.org",
+        title="Audio Clip",
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key="rss-ext-parity-m4a",
+        submitted_url=url,
+        source_type="web",
+        status=ImportJob.Status.QUEUED,
+    )
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps({"job_id": str(job.id), "url": url, "user_id": str(user.id), "source_type": "web"}),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-rss-ext-parity",
+    )
+    assert resp.status_code == 200
+    assert resp.json()["status"] == ImportJob.Status.FAILED
+    assert resp.json()["error_category"] == "unsupported_format"
+    article.refresh_from_db()
+    assert article.access_state == CanonicalArticle.AccessState.UNSUPPORTED_FORMAT
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("source_type,url", [
+    ("wechat", "https://mp.weixin.qq.com/s/test-bodyless-123"),
+    ("x_post", "https://x.com/readerpod_test/status/1234567890"),
+])
+@pytest.mark.parametrize("access_state,fallback_reason,expected_item_status,expected_job_status", [
+    ("unsupported_format", "unsupported_mime", "failed", "failed"),
+    ("metadata_only", "publication_withheld", "fallback", "fallback"),
+])
+def test_apply_preextracted_bodyless_non_web_never_writes_empty_r2_or_marks_ready(
+    monkeypatch,
+    users,
+    auth_client,
+    source_type,
+    url,
+    access_state,
+    fallback_reason,
+    expected_item_status,
+    expected_job_status,
+):
+    from apps.extraction.models import ImportJob
+    from apps.extraction.security import canonicalize_url
+    from apps.extraction.service import ContentExtractionService
+    from apps.library.import_processing import article_has_stored_content
+    from apps.library.models import CanonicalArticle
+    from apps.library.storage import article_content_repo
+
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-nonweb-bodyless-secret")
+    monkeypatch.setattr(
+        ContentExtractionService,
+        "extract",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("BS4 scraper must not run")),
+    )
+    write_calls = []
+    monkeypatch.setattr(
+        article_content_repo,
+        "write_article_content",
+        lambda *a, **kw: write_calls.append((a, kw)),
+    )
+
+    user = users["alice"]
+    canonical_url, url_hash = canonicalize_url(url)
+    article = CanonicalArticle.objects.create(
+        source_type=source_type,
+        canonical_url=canonical_url,
+        url_hash=url_hash,
+        visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+        source_domain="mp.weixin.qq.com" if source_type == "wechat" else "x.com",
+        title="Original Non-Web Title",
+        authors=["Original Non-Web Author"],
+        access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+    )
+    item = LibraryItem.objects.create(
+        user=user,
+        article=article,
+        state=LibraryItem.State.INBOX,
+        saved_via=LibraryItem.SavedVia.RSS,
+        import_status=LibraryItem.ImportStatus.QUEUED,
+    )
+    job = ImportJob.objects.create(
+        user=user,
+        idempotency_key=f"nonweb-{source_type}-{access_state}",
+        submitted_url=canonical_url,
+        source_type=source_type,
+        status=ImportJob.Status.QUEUED,
+    )
+
+    resp = auth_client.post(
+        "/v1/internal/imports/process",
+        data=json.dumps(
+            {
+                "job_id": str(job.id),
+                "url": url,
+                "user_id": str(user.id),
+                "source_type": source_type,
+                "preextracted_content": {
+                    "access_state": access_state,
+                    "fallback_reason": fallback_reason,
+                    "extractor_provider": "edge_preextracted",
+                    "blocks": [],
+                },
+            }
+        ),
+        content_type="application/json",
+        HTTP_X_WORKER_SECRET="test-nonweb-bodyless-secret",
+    )
+    assert resp.status_code == 200, resp.content
+    assert resp.json()["status"] == expected_job_status
+
+    article.refresh_from_db()
+    item.refresh_from_db()
+    job.refresh_from_db()
+    assert write_calls == [], "Bodyless non-web verdict must NEVER write empty R2 objects"
+    assert article_has_stored_content(article) is False
+    assert article.authors == ["Original Non-Web Author"]
+    assert item.import_status == expected_item_status
+    assert item.import_status != LibraryItem.ImportStatus.READY
+    assert job.status == expected_job_status
+    assert job.status != ImportJob.Status.COMPLETED
+
+    content_resp = auth_client.get(f"/v1/library/items/{item.id}/content", **_headers("tok-alice"))
+    assert content_resp.status_code == 404
+    assert content_resp.json()["code"] == "content_not_ready"
