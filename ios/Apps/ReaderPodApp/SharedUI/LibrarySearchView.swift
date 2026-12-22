@@ -202,8 +202,13 @@ public struct LibrarySearchView: View {
                 UndoToastBar(
                     message: undo.actionLabel,
                     onUndo: { store.performUndo() },
-                    onDismiss: { store.dismissUndo() }
+                    onDismiss: {
+                        if store.undoSnapshot?.id == undo.id {
+                            store.dismissUndo()
+                        }
+                    }
                 )
+                .id(undo.id)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
                 .padding(.bottom, 12)
@@ -947,8 +952,13 @@ private struct SearchCollectionListView: View {
                 UndoToastBar(
                     message: undo.actionLabel,
                     onUndo: { store.performUndo() },
-                    onDismiss: { store.dismissUndo() }
+                    onDismiss: {
+                        if store.undoSnapshot?.id == undo.id {
+                            store.dismissUndo()
+                        }
+                    }
                 )
+                .id(undo.id)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
                 .padding(.bottom, 12)

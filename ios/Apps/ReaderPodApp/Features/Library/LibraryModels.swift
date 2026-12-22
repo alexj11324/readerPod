@@ -618,8 +618,19 @@ public struct LibraryFilterCriteria: Equatable, Sendable {
 }
 
 public struct LibraryUndoSnapshot: Sendable {
+    public let id: UUID
     public let actionLabel: String
     public let previousItems: [LibraryItemViewModel]
+
+    public init(
+        id: UUID = UUID(),
+        actionLabel: String,
+        previousItems: [LibraryItemViewModel]
+    ) {
+        self.id = id
+        self.actionLabel = actionLabel
+        self.previousItems = previousItems
+    }
 }
 
 /// Publication identity stays stable if the cached site name changes.

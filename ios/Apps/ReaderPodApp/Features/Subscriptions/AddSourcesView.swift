@@ -372,15 +372,7 @@ public struct AddSourcesView: View {
                 }
             }
             .overlay(alignment: .bottom) {
-                if let statusBanner {
-                    DiscoverDarkToastBar(
-                        systemImage: "checkmark.circle.fill",
-                        message: statusBanner
-                    )
-                    .padding(.horizontal, DesignTokens.Spacing.lg)
-                    .padding(.bottom, DesignTokens.Spacing.lg)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
+                statusBannerOverlay
             }
             .animation(.snappy, value: statusBanner)
         }
@@ -1141,6 +1133,26 @@ public struct AddSourcesView: View {
                 alertAction = .retryForwardingCheck
             }
         }
+    }
+
+    @ViewBuilder
+    private var statusBannerOverlay: some View {
+        if let message = statusBanner {
+            DiscoverDarkToastBar(
+                systemImage: "checkmark.circle.fill",
+                message: message,
+                onDismiss: dismissStatusBanner
+            )
+            .padding(.horizontal, DesignTokens.Spacing.lg)
+            .padding(.bottom, DesignTokens.Spacing.lg)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+    }
+
+    private func dismissStatusBanner() {
+        statusBannerTask?.cancel()
+        statusBannerTask = nil
+        withAnimation(.snappy) { statusBanner = nil }
     }
 
     private func showStatusBanner(_ message: String) {

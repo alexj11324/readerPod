@@ -399,7 +399,12 @@ public struct TranscriptReaderView: View {
                             withAnimation(.snappy) {
                                 toastState = nil
                             }
-                        } : nil
+                        } : nil,
+                        onDismiss: {
+                            withAnimation(.snappy) {
+                                toastState = nil
+                            }
+                        }
                     )
                     .padding(.horizontal, 16)
                     .transition(.move(edge: .bottom).combined(with: .opacity))

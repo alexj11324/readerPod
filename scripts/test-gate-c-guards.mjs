@@ -1197,6 +1197,148 @@ let curatedSeeds: [String: String] = [:]
   });
 });
 
+// 12b. Rule 73: Whole-Family Toast Swipe-Down-to-Dismiss Guard
+runCase("gate-c:toast-must-support-swipe-dismiss", "Rule 73 blocks toastSurface & *Toast* views missing .toastSwipeToDismiss and allows wired or loading-annotated toasts", () => {
+  // Negative 1: toastSurface without .toastSwipeToDismiss
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/BadToastSurfaceView.swift",
+      `import SwiftUI
+
+struct BadBannerOverlay: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Text(message)
+            .padding()
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+            .contentShape(Capsule())
+            .onTapGesture { onDismiss() }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for toastSurface without .toastSwipeToDismiss");
+    assert.match(res.output, /\[TOAST_MUST_SUPPORT_SWIPE_DISMISS\]/);
+  });
+
+  // Negative 2: Custom *Toast* View with tap-only dismiss and no .toastSwipeToDismiss
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/BadCustomToastBanner.swift",
+      `import SwiftUI
+
+struct CustomPromoToastBanner: View {
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Text(message)
+            .padding()
+            .background(DesignTokens.Colors.obsidianSurface, in: Capsule())
+            .contentShape(Capsule())
+            .onTapGesture { onDismiss() }
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit for *Toast* View without .toastSwipeToDismiss");
+    assert.match(res.output, /\[TOAST_MUST_SUPPORT_SWIPE_DISMISS\]/);
+  });
+
+  // Negative 3: Un-wired toastSurface struct immediately below a valid swipe-wired toast struct in the same file
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/AdjacentToastStructs.swift",
+      `import SwiftUI
+
+struct ValidFirstPill: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Text(message)
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+            .toastSwipeToDismiss(onDismiss: onDismiss)
+    }
+}
+
+struct UnwiredSecondBanner: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+
+    var body: some View {
+        Text(message)
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit when second struct uses toastSurface without .toastSwipeToDismiss right below a valid toast struct");
+    assert.match(res.output, /\[TOAST_MUST_SUPPORT_SWIPE_DISMISS\]/);
+  });
+
+  // Positive 1: Wired with .toastSwipeToDismiss
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/GoodSwipeToastView.swift",
+      `import SwiftUI
+
+struct GoodSwipeToastBar: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Text(message)
+            .padding()
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+            .contentShape(Capsule())
+            .onTapGesture { onDismiss() }
+            .toastSwipeToDismiss(onDismiss: onDismiss)
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected swipe-wired toast to pass:\n${res.output}`);
+  });
+
+  // Positive 2: Explicitly annotated non-dismissible loading indicator
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/GoodLoadingToastView.swift",
+      `import SwiftUI
+
+struct InFlightLoadingToast: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+
+    var body: some View {
+        // toast-non-dismissible-loading: pure in-flight progress indicator
+        Text(message)
+            .padding()
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.equal(res.status, 0, `Expected loading-annotated toast to pass:\n${res.output}`);
+  });
+});
+
 // 13. Unified Rule Registry Schema & 100% Parity Check
 runCase("gate-c:registry-schema-and-parity", "code-architecture-rule-registry.json has 100% parity with ios-architecture-guard.sh, .swiftlint.yml, & supply-chain guard", () => {
   const registryPath = path.join(REPO_ROOT, "docs", "governance", "code-architecture-rule-registry.json");

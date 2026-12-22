@@ -58,6 +58,9 @@ public struct QueueListView: View {
     @State private var bulkTagInput: String = ""
     @State private var isConfirmingBulkDelete: Bool = false
     @State private var activeReaderItem: LibraryItemViewModel? = nil
+    @State private var openedQueueSession: QueueOpenedArticleSession? = nil
+    @State private var movedToReadToastID: UUID? = nil
+    @State private var movedToReadDismissTask: Task<Void, Never>? = nil
     @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
 
     public init(store: ReaderPodAppStore, usesSplitDetailSelection: Bool = false) {
@@ -81,6 +84,11 @@ public struct QueueListView: View {
 
     private var hasActiveChips: Bool {
         store.queueSort != .manual || store.queueFilter.isActive
+    }
+
+    private var trackedSessionItem: LibraryItemViewModel? {
+        guard let session = openedQueueSession else { return nil }
+        return store.item(for: session.itemID)
     }
 
     private func highlightCount(for item: LibraryItemViewModel) -> Int {
@@ -117,10 +125,35 @@ public struct QueueListView: View {
                     UndoToastBar(
                         message: undo.actionLabel,
                         onUndo: { store.performUndo() },
-                        onDismiss: { store.dismissUndo() }
+                        onDismiss: {
+                            if store.undoSnapshot?.id == undo.id {
+                                store.dismissUndo()
+                            }
+                        }
                     )
+                    .id(undo.id)
                 } else if store.isAddingArticleToastVisible {
                     DarkStatusToast(message: String(localized: "Saving to Queue…"))
+                } else if let toastID = movedToReadToastID {
+                    DiscoverDarkToastBar(
+                        systemImage: "checkmark.circle.fill",
+                        message: String(localized: "Moved to Read"),
+                        undoTitle: String(localized: "View"),
+                        onUndo: {
+                            dismissMovedToReadToast(matching: toastID)
+                            withAnimation(.snappy(duration: 0.25)) {
+                                selectedSegment = .read
+                            }
+                        },
+                        onDismiss: {
+                            dismissMovedToReadToast(matching: toastID)
+                        },
+                        onDragChanged: { isDragging in
+                            handleMovedToReadToastDragChanged(isDragging)
+                        }
+                    )
+                    .id(toastID)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
                 if isBulkSelecting {
@@ -142,6 +175,7 @@ public struct QueueListView: View {
                     proTrialPill
                 }
             }
+            .animation(.snappy, value: movedToReadToastID)
             .padding(.horizontal, 16)
             .padding(.top, 6)
             .padding(.bottom, 12)
@@ -271,12 +305,46 @@ public struct QueueListView: View {
                 Text("Selected items will be removed from your library. You can still undo immediately afterward.")
             }
         )
+        .onChange(of: activeReaderItem) { oldValue, newValue in
+            guard !usesSplitDetailSelection, oldValue != nil, newValue == nil else { return }
+            evaluateOpenedQueueSessionIfNeeded()
+        }
+        .onChange(of: store.selectedArticleID) { oldID, newID in
+            guard usesSplitDetailSelection,
+                  let session = openedQueueSession,
+                  oldID == session.itemID,
+                  newID != session.itemID else { return }
+            evaluateOpenedQueueSessionIfNeeded()
+        }
+        .onChange(of: trackedSessionItem?.progressRatio) { _, newRatio in
+            guard usesSplitDetailSelection,
+                  openedQueueSession != nil,
+                  let newRatio,
+                  newRatio >= QueueMovedToReadDetector.readProgressThreshold else { return }
+            evaluateOpenedQueueSessionIfNeeded()
+        }
+        .onChange(of: selectedSegment) { _, newSegment in
+            if newSegment == .read {
+                dismissMovedToReadToast()
+            }
+            if newSegment != .unread {
+                openedQueueSession = nil
+            }
+        }
+        .onChange(of: store.undoSnapshot != nil) { _, hasUndo in
+            if hasUndo {
+                dismissMovedToReadToast()
+            }
+        }
         .task {
             imagePrefetchCoordinator.scheduleLibraryLookahead(items: items, lookaheadCount: 12)
             await store.backfillMissingAutoTagsIfNeeded()
         }
         .onDisappear {
             imagePrefetchCoordinator.reset()
+            movedToReadDismissTask?.cancel()
+            movedToReadDismissTask = nil
+            movedToReadToastID = nil
         }
     }
 
@@ -598,6 +666,11 @@ public struct QueueListView: View {
                     .id("\(item.id)-\(artworkRev)")
             } else {
                 Button {
+                    openedQueueSession = QueueMovedToReadDetector.beginSession(
+                        itemID: item.id,
+                        openedFromUnreadSegment: selectedSegment == .unread,
+                        initialProgressRatio: item.progressRatio
+                    )
                     store.selectedArticleID = item.id
                 } label: {
                     LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
@@ -612,6 +685,11 @@ public struct QueueListView: View {
                     .id("\(item.id)-\(artworkRev)")
             } else {
                 Button {
+                    openedQueueSession = QueueMovedToReadDetector.beginSession(
+                        itemID: item.id,
+                        openedFromUnreadSegment: selectedSegment == .unread,
+                        initialProgressRatio: item.progressRatio
+                    )
                     activeReaderItem = item
                 } label: {
                     LibraryRowView(item: item, previewStyle: store.previewStyle, highlightCount: count)
@@ -621,6 +699,60 @@ public struct QueueListView: View {
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("queue.article.row")
             }
+        }
+    }
+
+    private func evaluateOpenedQueueSessionIfNeeded() {
+        guard let session = openedQueueSession else { return }
+        openedQueueSession = nil
+        let latestItem = store.item(for: session.itemID)
+        guard QueueMovedToReadDetector.shouldShowMovedToReadToast(
+            session: session,
+            currentSegmentIsUnread: selectedSegment == .unread,
+            latestState: latestItem?.state,
+            latestProgressRatio: latestItem?.progressRatio
+        ) else { return }
+        guard store.undoSnapshot == nil else { return }
+        presentMovedToReadToast()
+    }
+
+    private func presentMovedToReadToast() {
+        movedToReadDismissTask?.cancel()
+        let token = UUID()
+        withAnimation(.snappy) {
+            movedToReadToastID = token
+        }
+        scheduleMovedToReadAutoDismiss(token: token, delay: .seconds(4.5))
+    }
+
+    private func dismissMovedToReadToast(matching token: UUID? = nil) {
+        if let token, movedToReadToastID != token { return }
+        movedToReadDismissTask?.cancel()
+        movedToReadDismissTask = nil
+        guard movedToReadToastID != nil else { return }
+        withAnimation(.snappy) {
+            movedToReadToastID = nil
+        }
+    }
+
+    private func scheduleMovedToReadAutoDismiss(token: UUID, delay: Duration) {
+        movedToReadDismissTask?.cancel()
+        movedToReadDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, movedToReadToastID == token else { return }
+            withAnimation(.snappy) {
+                movedToReadToastID = nil
+            }
+            movedToReadDismissTask = nil
+        }
+    }
+
+    private func handleMovedToReadToastDragChanged(_ isDragging: Bool) {
+        if isDragging {
+            movedToReadDismissTask?.cancel()
+            movedToReadDismissTask = nil
+        } else if let token = movedToReadToastID {
+            scheduleMovedToReadAutoDismiss(token: token, delay: .seconds(4.5))
         }
     }
 

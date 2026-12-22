@@ -2214,6 +2214,20 @@
       "owner": "@alexj11324",
       "debt_exceptions": [],
       "negative_test_id": "gate-c:no-static-feed-or-writer-directory"
+    },
+    {
+      "id": "TOAST_MUST_SUPPORT_SWIPE_DISMISS",
+      "source": "scripts/ios-architecture-guard.sh#R73",
+      "category": "static_guard",
+      "title": "Require every bottom dark toast surface and *Toast* SwiftUI View primitive to wire canonical .toastSwipeToDismiss(...) (unless explicitly marked // toast-non-dismissible-loading:)",
+      "official_reference": "Apple iOS HIG Direct Manipulation & ReaderPod Whole-Family Toast Contract",
+      "scope": "ios/Apps/ReaderPodApp",
+      "enforcement_level": "pr_blocking",
+      "command": "bash scripts/ios-architecture-guard.sh",
+      "ci_gate": "iOS Core & Build Gate (.github/workflows/ios-ci.yml)",
+      "owner": "@alexj11324",
+      "debt_exceptions": [],
+      "negative_test_id": "gate-c:toast-must-support-swipe-dismiss"
     }
   ]
 }

@@ -394,6 +394,8 @@ struct QueueSaveLinkForm: View {
 
 struct DarkStatusToast: View {
     let message: String
+    var onDismiss: (() -> Void)? = nil
+    var onDragChanged: ((Bool) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -412,6 +414,8 @@ struct DarkStatusToast: View {
                     .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.75)
             )
             .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
+            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .toastSwipeToDismiss(resetID: AnyHashable(message), onDragChanged: onDragChanged, onDismiss: onDismiss)
     }
 }
 
