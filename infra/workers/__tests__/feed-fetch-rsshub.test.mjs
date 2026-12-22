@@ -6,8 +6,12 @@ import {
   RSSHUB_CONTAINER_CACHE_SOURCE,
 } from "../author-rsshub.ts";
 import {
+  FEED_CACHE_STATUS_HEADER,
   RSSHUB_FEED_CACHE_PREFIX,
+  RSSHUB_FEED_CACHE_TTL_MS,
+  RSSHUB_FEED_STALE_TTL_MS,
   RSSHUB_FETCH_TIMEOUT_MS,
+  RSSHUB_STALE_REVALIDATE_SOFT_TIMEOUT_MS,
   buildRssHubFeedCacheKey,
   fetchRawRssHubRoute,
   handleFeedFetch,
@@ -254,6 +258,7 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     await harness.doCtx.flush();
 
     assert.equal(resp1.status, 200);
+    assert.equal(resp1.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
     const data1 = await resp1.json();
     assert.equal(data1.status, "ok");
     assert.equal(data1.feed_url, "rsshub://sspai/index");
@@ -290,6 +295,7 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     });
     const resp2 = await handleFeedFetch(req2, env);
     assert.equal(resp2.status, 200);
+    assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "HIT");
     const data2 = await resp2.json();
     assert.equal(data2.resolved_feed_url, "rsshub://sspai/index");
     assert.equal(data2.entries.length, 1);
@@ -696,5 +702,510 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+});
+
+function buildSspaiRssXml(itemTitle, postId = "121048") {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>少数派 - 首页</title>
+    <link>https://sspai.com</link>
+    <description>少数派首页精选全文</description>
+    <item>
+      <title>${itemTitle}</title>
+      <link>/post/${postId}</link>
+      <guid>https://sspai.com/post/${postId}</guid>
+      <author>少数派作者</author>
+      <pubDate>Tue, 22 Dec 2026 08:00:00 GMT</pubDate>
+      <description><![CDATA[<p>RSSHub 缓存回退与后台刷新测试正文。</p>]]></description>
+    </item>
+  </channel>
+</rss>`;
+}
+
+function createWaitUntilCtx() {
+  const pending = [];
+  return {
+    pending,
+    waitUntil(promise) {
+      pending.push(Promise.resolve(promise));
+    },
+    async flush() {
+      await Promise.all(pending);
+    },
+  };
+}
+
+async function seedRssHubCacheEntry(bucket, canonicalUrl, { ageMs, title = "旧缓存文章", postId = "100001" }) {
+  const key = await buildRssHubFeedCacheKey(canonicalUrl);
+  const payload = {
+    cached_at: Date.now() - ageMs,
+    resolved_feed_url: canonicalUrl,
+    site_url: "https://sspai.com/",
+    upstream_status: 200,
+    etag: '"cached-etag-1"',
+    last_modified: null,
+    document: {
+      parser_version: "feedsmith_v1",
+      format: "rss",
+      feed_url: canonicalUrl,
+      base_url: "https://sspai.com/",
+      site_url: "https://sspai.com/",
+      title: "少数派 - 首页",
+      description: "少数派首页精选全文",
+      avatar_url: null,
+      author_name: null,
+      distinct_authors: ["少数派作者"],
+      entries: [
+        {
+          guid: `https://sspai.com/post/${postId}`,
+          url: `https://sspai.com/post/${postId}`,
+          title,
+          published_at: "2026-12-21T08:00:00.000Z",
+          updated_at: null,
+          authors: ["少数派作者"],
+          primary_author: "少数派作者",
+          summary_text: "缓存文章摘要",
+          content_html: "<p>缓存文章正文</p>",
+          content_text: "缓存文章正文",
+          has_full_content: true,
+          body_completeness: "full",
+          source_name: "少数派 - 首页",
+          cover_image_url: null,
+          enclosures: [],
+          podcast: null,
+          categories: [],
+        },
+      ],
+    },
+  };
+  await bucket.put(key, JSON.stringify(payload), {
+    httpMetadata: { contentType: "application/json; charset=utf-8" },
+  });
+  return key;
+}
+
+describe("Edge RSSHub R2 Stale-While-Revalidate, Stale-If-Error & Single-Flight Dedup", () => {
+  it("exports 15m fresh TTL, 24h stale TTL, and 4s default soft revalidation timeout", () => {
+    assert.equal(RSSHUB_FEED_CACHE_TTL_MS, 15 * 60 * 1000);
+    assert.equal(RSSHUB_FEED_STALE_TTL_MS, 24 * 60 * 60 * 1000);
+    assert.equal(RSSHUB_STALE_REVALIDATE_SOFT_TIMEOUT_MS, 4_000);
+  });
+
+  it("1. fresh R2 cache (< 15m) returns immediately with X-ReaderPod-Feed-Cache: HIT and 0 container fetches", async () => {
+    const bucket = createMemoryR2();
+    const canonicalUrl = "rsshub://sspai/swr-fresh";
+    await seedRssHubCacheEntry(bucket, canonicalUrl, {
+      ageMs: 5 * 60 * 1000,
+      title: "新鲜缓存文章",
+      postId: "200001",
+    });
+
+    const harness = createRssHubTestHarness(async () => {
+      throw new Error("Container must NOT be called for fresh R2 cache");
+    });
+
+    const ctx = createWaitUntilCtx();
+    const resp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-fresh-1" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" },
+      ctx,
+      { staleRevalidateSoftTimeoutMs: 40 }
+    );
+    await ctx.flush();
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get(FEED_CACHE_STATUS_HEADER), "HIT");
+    assert.equal(resp.headers.get("X-Request-Id"), "req-swr-fresh-1");
+    const data = await resp.json();
+    assert.equal(data.status, "ok");
+    assert.equal(data.entries[0].title, "新鲜缓存文章");
+    assert.equal(harness.calls.length, 0);
+    assert.equal(ctx.pending.length, 0);
+  });
+
+  it("2. stale R2 cache (> 15m, < 24h) + fast live refresh (< softTimeoutMs) returns fresh live entries and updates R2", async () => {
+    const bucket = createMemoryR2();
+    const canonicalUrl = "rsshub://sspai/swr-fast-live";
+    const cacheKey = await seedRssHubCacheEntry(bucket, canonicalUrl, {
+      ageMs: 30 * 60 * 1000,
+      title: "旧缓存文章",
+      postId: "200002",
+    });
+    const beforeCached = await (await bucket.get(cacheKey)).json();
+
+    const harness = createRssHubTestHarness(async () => {
+      return new Response(buildSspaiRssXml("实时刷新文章", "200099"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8", ETag: '"live-etag-2"' },
+      });
+    });
+
+    const env = { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" };
+    const ctx = createWaitUntilCtx();
+    const resp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-fast-1" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      env,
+      ctx,
+      { staleRevalidateSoftTimeoutMs: 500 }
+    );
+    await ctx.flush();
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+    const data = await resp.json();
+    assert.equal(data.status, "ok");
+    assert.equal(data.entries[0].title, "实时刷新文章");
+    assert.equal(data.entries[0].url, "https://sspai.com/post/200099");
+    assert.equal(harness.calls.length, 1);
+
+    const afterCached = await (await bucket.get(cacheKey)).json();
+    assert.ok(afterCached.cached_at > beforeCached.cached_at, "R2 cached_at must advance after live refresh");
+    assert.equal(afterCached.document.entries[0].title, "实时刷新文章");
+
+    // Subsequent fetch hits the newly fresh R2 cache without waking the container.
+    const resp2 = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      env
+    );
+    assert.equal(resp2.status, 200);
+    assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "HIT");
+    assert.equal((await resp2.json()).entries[0].title, "实时刷新文章");
+    assert.equal(harness.calls.length, 1);
+  });
+
+  it("3. stale R2 cache (> 15m, < 24h) + slow cold-boot container (> softTimeoutMs) returns STALE promptly while ctx.waitUntil updates R2", async () => {
+    const bucket = createMemoryR2();
+    const canonicalUrl = "rsshub://sspai/swr-slow-cold-boot";
+    const cacheKey = await seedRssHubCacheEntry(bucket, canonicalUrl, {
+      ageMs: 2 * 60 * 60 * 1000,
+      title: "冷启动期间的旧缓存文章",
+      postId: "300001",
+    });
+
+    let releaseContainer;
+    const containerGate = new Promise((resolve) => {
+      releaseContainer = resolve;
+    });
+
+    const harness = createRssHubTestHarness(async () => {
+      await containerGate;
+      return new Response(buildSspaiRssXml("后台冷启动刷新后的新文章", "300002"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8", ETag: '"bg-etag-3"' },
+      });
+    });
+
+    const env = { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" };
+    const ctx = createWaitUntilCtx();
+
+    const startedAt = Date.now();
+    const resp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-slow-1" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      env,
+      ctx,
+      { staleRevalidateSoftTimeoutMs: 40 }
+    );
+    const elapsedMs = Date.now() - startedAt;
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
+    assert.equal(resp.headers.get("Cache-Control"), "no-store");
+    assert.equal(resp.headers.get("X-Request-Id"), "req-swr-slow-1");
+    assert.ok(elapsedMs < 300, `Expected prompt stale response near 40ms soft timeout, got ${elapsedMs}ms`);
+    const staleData = await resp.json();
+    assert.equal(staleData.status, "ok");
+    assert.equal(staleData.entries[0].title, "冷启动期间的旧缓存文章");
+    assert.equal(ctx.pending.length, 1, "Background refresh must be attached to ctx.waitUntil");
+    assert.equal(harness.calls.length, 1);
+
+    // Release the slow container and let ctx.waitUntil finish populating R2.
+    releaseContainer();
+    await ctx.flush();
+
+    const updated = await (await bucket.get(cacheKey)).json();
+    assert.equal(updated.document.entries[0].title, "后台冷启动刷新后的新文章");
+
+    // Next user pull immediately gets fresh HIT with the new entry and 0 container calls.
+    const nextResp = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      env
+    );
+    assert.equal(nextResp.status, 200);
+    assert.equal(nextResp.headers.get(FEED_CACHE_STATUS_HEADER), "HIT");
+    assert.equal((await nextResp.json()).entries[0].title, "后台冷启动刷新后的新文章");
+    assert.equal(harness.calls.length, 1);
+  });
+
+  it("4. stale R2 cache (> 15m, < 24h) + live 504/503/502/parse failures fall back cleanly to STALE (HTTP 200, zero user-facing 504)", async () => {
+    const originalFetch = globalThis.fetch;
+    const posthogEvents = [];
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("posthog.com/capture")) {
+        posthogEvents.push(JSON.parse(String(init?.body || "{}")));
+        return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    };
+
+    try {
+      const failureModes = [
+        {
+          name: "504 timeout",
+          route: "rsshub://sspai/swr-sie-504",
+          handler: async () => {
+            throw new DOMException("The operation was aborted.", "AbortError");
+          },
+        },
+        {
+          name: "503 unavailable",
+          route: "rsshub://sspai/swr-sie-503",
+          handler: async () => {
+            throw new Error("container connection reset");
+          },
+        },
+        {
+          name: "502 bad gateway",
+          route: "rsshub://sspai/swr-sie-502",
+          handler: async () => new Response("Bad Gateway", { status: 502 }),
+        },
+        {
+          name: "parse_failed invalid body",
+          route: "rsshub://sspai/swr-sie-parse",
+          handler: async () => new Response("<html>not xml</html>", { status: 200, headers: { "Content-Type": "text/html" } }),
+        },
+      ];
+
+      for (const mode of failureModes) {
+        const bucket = createMemoryR2();
+        await seedRssHubCacheEntry(bucket, mode.route, {
+          ageMs: 6 * 60 * 60 * 1000,
+          title: `降级缓存-${mode.name}`,
+          postId: "400001",
+        });
+        const harness = createRssHubTestHarness(mode.handler);
+        const ctx = createWaitUntilCtx();
+
+        const resp = await handleFeedFetch(
+          new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-sie-1" },
+            body: JSON.stringify({ url: mode.route, max_entries: 10 }),
+          }),
+          {
+            CONTENT_BUCKET: bucket,
+            RSSHUB_CONTAINER: harness.binding,
+            RSSHUB_BASE_URL: "",
+            POSTHOG_PROJECT_TOKEN: "phc_test_sie_token",
+          },
+          ctx,
+          { staleRevalidateSoftTimeoutMs: 500 }
+        );
+        await ctx.flush();
+
+        assert.equal(resp.status, 200, `Expected HTTP 200 stale-if-error fallback for ${mode.name}`);
+        assert.equal(resp.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
+        const data = await resp.json();
+        assert.equal(data.status, "ok");
+        assert.equal(data.entries[0].title, `降级缓存-${mode.name}`);
+      }
+
+      assert.equal(posthogEvents.length, 0, "Stale-if-error 200 fallback must not emit edge_feed_fetch_failed");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("5. expired R2 cache (> 24h) or missing cache waits full live fetch and returns honest 504/503 + edge_feed_fetch_failed telemetry", async () => {
+    const originalFetch = globalThis.fetch;
+    const posthogEvents = [];
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("posthog.com/capture")) {
+        posthogEvents.push(JSON.parse(String(init?.body || "{}")));
+        return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+      }
+      throw new Error(`Unexpected fetch: ${target}`);
+    };
+
+    try {
+      // 5a. Expired R2 cache (> 24h) + container timeout -> honest 504 + telemetry
+      const expiredBucket = createMemoryR2();
+      const expiredRoute = "rsshub://sspai/swr-expired-24h";
+      await seedRssHubCacheEntry(expiredBucket, expiredRoute, {
+        ageMs: RSSHUB_FEED_STALE_TTL_MS + 60_000,
+        title: "已超过24小时的过期缓存",
+        postId: "500001",
+      });
+      const timeoutHarness = createRssHubTestHarness(async () => {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      });
+      const ctx1 = createWaitUntilCtx();
+      const resp1 = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-expired-1" },
+          body: JSON.stringify({ url: expiredRoute }),
+        }),
+        {
+          CONTENT_BUCKET: expiredBucket,
+          RSSHUB_CONTAINER: timeoutHarness.binding,
+          RSSHUB_BASE_URL: "",
+          POSTHOG_PROJECT_TOKEN: "phc_test_expired_token",
+        },
+        ctx1,
+        { staleRevalidateSoftTimeoutMs: 40 }
+      );
+      await ctx1.flush();
+
+      assert.equal(resp1.status, 504);
+      const body1 = await resp1.json();
+      assert.equal(body1.error_category, "timeout");
+      assert.equal(timeoutHarness.calls.length, 1);
+
+      // 5b. Missing cache + container unavailable -> honest 503 + telemetry
+      const unavailHarness = createRssHubTestHarness(async () => {
+        throw new Error("container unreachable");
+      });
+      const ctx2 = createWaitUntilCtx();
+      const resp2 = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-swr-missing-2" },
+          body: JSON.stringify({ url: "rsshub://sspai/swr-cold-missing" }),
+        }),
+        {
+          CONTENT_BUCKET: createMemoryR2(),
+          RSSHUB_CONTAINER: unavailHarness.binding,
+          RSSHUB_BASE_URL: "",
+          POSTHOG_PROJECT_TOKEN: "phc_test_expired_token",
+        },
+        ctx2,
+        { staleRevalidateSoftTimeoutMs: 40 }
+      );
+      await ctx2.flush();
+
+      assert.equal(resp2.status, 503);
+      const body2 = await resp2.json();
+      assert.equal(body2.error_category, "rsshub_unavailable");
+
+      assert.equal(posthogEvents.length, 2);
+      assert.equal(posthogEvents[0].event, "edge_feed_fetch_failed");
+      assert.equal(posthogEvents[0].properties.error_code, "timeout");
+      assert.equal(posthogEvents[0].properties.http_status, 504);
+      assert.equal(posthogEvents[1].event, "edge_feed_fetch_failed");
+      assert.equal(posthogEvents[1].properties.error_code, "rsshub_unavailable");
+      assert.equal(posthogEvents[1].properties.http_status, 503);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("6. single-flight deduplication: two concurrent requests for the same stale route trigger only 1 container fetch", async () => {
+    const bucket = createMemoryR2();
+    const canonicalUrl = "rsshub://sspai/swr-single-flight";
+    const cacheKey = await seedRssHubCacheEntry(bucket, canonicalUrl, {
+      ageMs: 45 * 60 * 1000,
+      title: "并发前的旧缓存",
+      postId: "600001",
+    });
+
+    let releaseContainer;
+    const containerGate = new Promise((resolve) => {
+      releaseContainer = resolve;
+    });
+
+    const harness = createRssHubTestHarness(async () => {
+      await containerGate;
+      return new Response(buildSspaiRssXml("单飞去重刷新后的文章", "600002"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+      });
+    });
+
+    const env = { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness.binding, RSSHUB_BASE_URL: "" };
+    const ctx1 = createWaitUntilCtx();
+    const ctx2 = createWaitUntilCtx();
+
+    const req1 = new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Request-Id": "req-sf-1" },
+      body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+    });
+    const req2 = new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Request-Id": "req-sf-2" },
+      body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+    });
+
+    const [resp1, resp2] = await Promise.all([
+      handleFeedFetch(req1, env, ctx1, { staleRevalidateSoftTimeoutMs: 40 }),
+      handleFeedFetch(req2, env, ctx2, { staleRevalidateSoftTimeoutMs: 40 }),
+    ]);
+
+    assert.equal(resp1.status, 200);
+    assert.equal(resp2.status, 200);
+    assert.equal(resp1.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
+    assert.equal(resp2.headers.get(FEED_CACHE_STATUS_HEADER), "STALE");
+    assert.equal(harness.calls.length, 1, "Two concurrent stale pulls must trigger only 1 container fetch");
+
+    // Finish background refresh and verify R2 is updated cleanly and in-flight map cleaned up.
+    releaseContainer();
+    await Promise.all([ctx1.flush(), ctx2.flush()]);
+
+    const updated = await (await bucket.get(cacheKey)).json();
+    assert.equal(updated.document.entries[0].title, "单飞去重刷新后的文章");
+    assert.equal(harness.calls.length, 1);
+
+    // Re-seed stale cache and verify a new refresh can run after single-flight cleanup.
+    await seedRssHubCacheEntry(bucket, canonicalUrl, {
+      ageMs: 45 * 60 * 1000,
+      title: "第二轮过期缓存",
+      postId: "600003",
+    });
+    const harness2 = createRssHubTestHarness(async () => {
+      return new Response(buildSspaiRssXml("第二轮刷新成功", "600004"), {
+        status: 200,
+        headers: { "Content-Type": "application/rss+xml; charset=utf-8" },
+      });
+    });
+    const ctx3 = createWaitUntilCtx();
+    const resp3 = await handleFeedFetch(
+      new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: canonicalUrl, max_entries: 10 }),
+      }),
+      { CONTENT_BUCKET: bucket, RSSHUB_CONTAINER: harness2.binding, RSSHUB_BASE_URL: "" },
+      ctx3,
+      { staleRevalidateSoftTimeoutMs: 500 }
+    );
+    await ctx3.flush();
+    assert.equal(resp3.status, 200);
+    assert.equal(resp3.headers.get(FEED_CACHE_STATUS_HEADER), "MISS");
+    assert.equal((await resp3.json()).entries[0].title, "第二轮刷新成功");
+    assert.equal(harness2.calls.length, 1, "Single-flight map must be cleaned up in finally so subsequent refreshes execute");
   });
 });
