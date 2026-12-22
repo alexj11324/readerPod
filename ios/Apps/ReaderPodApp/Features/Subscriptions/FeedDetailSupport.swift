@@ -543,7 +543,7 @@ struct FeedDetailPreviewEntryRow: View {
                     leadingArtwork
                     VStack(alignment: .leading, spacing: 4) {
                         Text(entry.title)
-                            .font(.system(size: 16, weight: .semibold))
+                            .font(DesignTokens.Typography.cardTitle)
                             .foregroundStyle(.primary)
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
@@ -554,14 +554,17 @@ struct FeedDetailPreviewEntryRow: View {
                                 .lineLimit(2)
                                 .multilineTextAlignment(.leading)
                         }
-                        Text(metadataLine)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if !metadataLine.isEmpty {
+                            Text(metadataLine)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.vertical, 2)
+                .frame(minHeight: 44, alignment: .top)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -581,9 +584,13 @@ struct FeedDetailPreviewEntryRow: View {
     @ViewBuilder
     private var leadingArtwork: some View {
         if let thumbURL = FeedDetailArticleListBuilder.resolvedPreviewThumbnailURL(for: entry) {
+            // Respect 4-Class Image Separation: only `.feed` falls back to publisher favicon on image failure;
+            // `.writer` and `.newsletter` stay neutral (matching `EntityLeadingArtworkView.articleArtwork`).
+            let fallbackDomain = sourceKind == .feed ? resolvedDomain : ""
+            let fallbackTitle = sourceKind == .feed ? effectiveTitle : ""
             SourceFaviconView(
-                domain: resolvedDomain,
-                fallbackTitle: effectiveTitle,
+                domain: fallbackDomain,
+                fallbackTitle: fallbackTitle,
                 artworkURL: thumbURL,
                 artworkRefererURL: FeedDetailArticleListBuilder.previewImageRefererURL(
                     for: entry,
@@ -632,6 +639,39 @@ struct FeedDetailPreviewEntryRow: View {
                 .padding(.top, 2)
             }
         }
+    }
+}
+
+struct FeedDetailErrorBanner: View {
+    let message: String
+    let isRetrying: Bool
+    let onRetry: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onRetry) {
+                Text(isRetrying ? "Retrying…" : "Retry")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 36)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isRetrying)
+            .opacity(isRetrying ? 0.6 : 1.0)
+        }
+        .padding(12)
+        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 16)
     }
 }
 

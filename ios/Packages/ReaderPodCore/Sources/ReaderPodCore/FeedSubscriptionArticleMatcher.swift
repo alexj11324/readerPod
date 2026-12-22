@@ -253,7 +253,18 @@ public enum FeedSubscriptionArticleMatcher: Sendable {
         )
         let targetDomain = resolvedTargetDomain(for: target)
 
-        // 1. Individual writer / author-scoped feeds: delegate strictly to AuthorIdentityMatcher.
+        // 1. Private email-protocol newsletter subscriptions (`readerpod-mail://`, `mailto:`, `gmail://`):
+        //    Enforce strict Zone C isolation unconditionally regardless of `sourceKind`.
+        //    Public web articles MUST NEVER match an email-protocol target (even if present in liveEntries).
+        if isEmailProtocolFeedURL(target.feedURL) {
+            guard isEmailArticle else { return false }
+            if matchesLiveEntries(article: article, liveEntries: liveEntries) {
+                return true
+            }
+            return matchesEmailNewsletterSender(article: article, target: target)
+        }
+
+        // 2. Individual writer / author-scoped feeds: delegate strictly to AuthorIdentityMatcher.
         if target.sourceKind == .writer || AuthorIdentityMatcher.isAuthorScopedFeedURL(target.feedURL) {
             guard !isEmailArticle else { return false }
             let targetTitle = target.title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -275,15 +286,6 @@ public enum FeedSubscriptionArticleMatcher: Sendable {
                 knownTargetDomains: knownDomains,
                 requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
             )
-        }
-
-        // 2. Private email-protocol newsletter subscriptions: strict Zone C sender/newsletter identity match.
-        if target.sourceKind == .newsletter && isEmailProtocolFeedURL(target.feedURL) {
-            if matchesLiveEntries(article: article, liveEntries: liveEntries) {
-                return true
-            }
-            guard isEmailArticle else { return false }
-            return matchesEmailNewsletterSender(article: article, target: target)
         }
 
         // 3. Public publication / RSS / RSSHub / web-newsletter feeds:
@@ -367,25 +369,71 @@ public enum FeedSubscriptionArticleMatcher: Sendable {
         article: FeedMatchArticleCandidate,
         target: FeedSubscriptionMatchTarget
     ) -> Bool {
+        if let targetEmail = extractSenderEmail(from: target.feedURL) {
+            // 1. Exact sender email extracted from article canonicalURL (fail closed on explicit mismatch).
+            if let articleURLEmail = extractSenderEmail(from: article.canonicalURL) {
+                return articleURLEmail == targetEmail
+            }
+            // 2. Exact boundary-delimited email tokens extracted from author/sender strings
+            //    (prevents substring collisions like `news@example.com` vs `technews@example.com`
+            //    and fails closed when explicit sender emails differ even if display titles match).
+            var explicitCandidateEmails: Set<String> = []
+            for candidate in articleCandidateAuthorStrings(article) {
+                explicitCandidateEmails.formUnion(extractEmailAddresses(from: candidate))
+            }
+            if !explicitCandidateEmails.isEmpty {
+                return explicitCandidateEmails.contains(targetEmail)
+            }
+        }
+
         let cleanTargetID = target.authorID?.lowercased() ?? ""
         let cleanItemID = article.authorID?.lowercased() ?? ""
         if !cleanTargetID.isEmpty && !cleanItemID.isEmpty {
             return cleanTargetID == cleanItemID
         }
 
-        if let targetEmail = extractSenderEmail(from: target.feedURL) {
-            let lowerURL = article.canonicalURL.lowercased()
-            if lowerURL.contains(targetEmail) {
-                return true
+        return matchesNewsletterTitleIdentity(article: article, target: target)
+    }
+
+    /// Extracts exact lowercase email addresses bounded by non-email delimiters (whitespace, `<`, `>`, `,`, `;`, quotes, parens)
+    /// so `news@example.com` never falsely matches `technews@example.com`.
+    private static func extractEmailAddresses(from raw: String) -> Set<String> {
+        guard raw.contains("@") else { return [] }
+        var emails: Set<String> = []
+        var token = ""
+
+        func flushToken() {
+            defer { token.removeAll(keepingCapacity: true) }
+            let trimmed = token.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard trimmed.contains("@") else { return }
+            let parts = trimmed.split(separator: "@", omittingEmptySubsequences: false)
+            guard parts.count == 2,
+                  !parts[0].isEmpty,
+                  parts[1].contains("."),
+                  parts[1].count >= 3 else {
+                return
             }
-            for candidate in articleCandidateAuthorStrings(article) {
-                if candidate.lowercased().contains(targetEmail) {
-                    return true
-                }
-            }
+            emails.insert(trimmed.lowercased())
         }
 
-        return matchesNewsletterTitleIdentity(article: article, target: target)
+        for scalar in raw.unicodeScalars {
+            let isEmailChar = CharacterSet.alphanumerics.contains(scalar)
+                || scalar == "."
+                || scalar == "_"
+                || scalar == "%"
+                || scalar == "+"
+                || scalar == "-"
+                || scalar == "@"
+            if isEmailChar {
+                token.unicodeScalars.append(scalar)
+            } else if !token.isEmpty {
+                flushToken()
+            }
+        }
+        if !token.isEmpty {
+            flushToken()
+        }
+        return emails
     }
 
     private static func matchesNewsletterTitleIdentity(

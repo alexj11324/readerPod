@@ -2556,29 +2556,17 @@ public final class ReaderPodAppStore {
         }
     }
 
-    /// Returns `true` for Gmail or forwarded newsletter items that MUST NEVER be scraped
-    /// via `LiveWebArticleExtractor` (scraping `mail.google.com` redirects to `accounts.google.com`
-    /// and poisons the item with Google's "Sign in to continue to Gmail" page).
+    /// Returns `true` for Gmail or forwarded newsletter items (`gmail-`, `fwd-`, `mail.google.com`,
+    /// `accounts.google.com`, `readerpod-mail://`) that MUST NEVER be scraped via `LiveWebArticleExtractor`
+    /// (scraping `mail.google.com` redirects to `accounts.google.com` and poisons the item with Google's
+    /// "Sign in to continue to Gmail" page). Delegates to `FeedSubscriptionArticleMatcher` as single source of truth.
     public nonisolated static func isEmailNewsletterItem(_ item: LibraryItemViewModel) -> Bool {
-        let articleIDLower = item.articleID.lowercased()
-        let itemIDLower = item.id.lowercased()
-        let domainLower = item.sourceDomain.lowercased()
-        let urlLower = item.canonicalURL.lowercased()
-        return articleIDLower.hasPrefix("gmail-")
-            || articleIDLower.hasPrefix("fwd-")
-            || itemIDLower.hasPrefix("gmail-")
-            || itemIDLower.hasPrefix("fwd-")
-            || domainLower.contains("mail.google.com")
-            || domainLower.contains("accounts.google.com")
-            || urlLower.contains("mail.google.com")
-            || urlLower.contains("accounts.google.com")
-            || urlLower.hasPrefix("readerpod-mail://")
-            || FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
-                itemID: item.id,
-                articleID: item.articleID,
-                sourceDomain: item.sourceDomain,
-                canonicalURL: item.canonicalURL
-            )
+        FeedSubscriptionArticleMatcher.isEmailNewsletterItem(
+            itemID: item.id,
+            articleID: item.articleID,
+            sourceDomain: item.sourceDomain,
+            canonicalURL: item.canonicalURL
+        )
     }
 
     /// Identifies items previously poisoned by scraping an unauthenticated Gmail login wall.

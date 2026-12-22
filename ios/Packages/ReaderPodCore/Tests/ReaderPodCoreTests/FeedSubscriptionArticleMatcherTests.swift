@@ -264,4 +264,98 @@ struct FeedSubscriptionArticleMatcherTests {
         )
         #expect(!FeedSubscriptionArticleMatcher.matches(article: importedPDF, target: publicSspaiFeed))
     }
+
+    @Test("Email newsletter sender matching rejects prefix-substring collisions, conflicting explicit senders, and non-newsletter sourceKind bypass")
+    func emailNewsletterSenderStrictIsolationEdgeCases() {
+        let newsSub = FeedSubscriptionMatchTarget(
+            sourceKind: .newsletter,
+            feedURL: "readerpod-mail://news@example.com",
+            siteDomain: "example.com",
+            title: "Weekly Digest"
+        )
+
+        // 1. Prefix-substring sender collision MUST fail closed in both canonicalURL and author strings.
+        let techNewsByURL = FeedMatchArticleCandidate(
+            canonicalURL: "readerpod-mail://technews@example.com/msg-1",
+            sourceDomain: "example.com",
+            title: "Tech Issue #1",
+            authors: ["Tech News"],
+            isEmailNewsletter: true
+        )
+        let techNewsByAuthorHeader = FeedMatchArticleCandidate(
+            canonicalURL: "readerpod-mail://msg-2",
+            sourceDomain: "example.com",
+            title: "Tech Issue #2",
+            authors: ["Weekly Digest <technews@example.com>"],
+            isEmailNewsletter: true
+        )
+        let exactNewsByAuthorHeader = FeedMatchArticleCandidate(
+            canonicalURL: "readerpod-mail://msg-3",
+            sourceDomain: "example.com",
+            title: "Issue #3",
+            authors: ["Weekly Digest <news@example.com>"],
+            isEmailNewsletter: true
+        )
+        #expect(!FeedSubscriptionArticleMatcher.matches(article: techNewsByURL, target: newsSub))
+        #expect(!FeedSubscriptionArticleMatcher.matches(article: techNewsByAuthorHeader, target: newsSub))
+        #expect(FeedSubscriptionArticleMatcher.matches(article: exactNewsByAuthorHeader, target: newsSub))
+
+        // 2. Conflicting explicit sender emails MUST fail closed even when display titles are identical.
+        let conflictingSenderSameTitle = FeedMatchArticleCandidate(
+            canonicalURL: "readerpod-mail://other@example.com/msg-99",
+            sourceDomain: "example.com",
+            title: "Another Issue",
+            authors: ["Weekly Digest"],
+            isEmailNewsletter: true
+        )
+        #expect(!FeedSubscriptionArticleMatcher.matches(article: conflictingSenderSameTitle, target: newsSub))
+
+        // 3. Email-protocol URL (`readerpod-mail://`, `mailto:`, `gmail://`) enforces Zone C isolation
+        //    unconditionally even when `sourceKind` is `.feed` or `.writer`, and rejects public web articles
+        //    even if present in `liveEntries`.
+        let misclassifiedEmailTargets = [
+            FeedSubscriptionMatchTarget(
+                sourceKind: .feed,
+                feedURL: "readerpod-mail://digest@sspai.com",
+                siteDomain: "sspai.com",
+                title: "少数派会员通讯"
+            ),
+            FeedSubscriptionMatchTarget(
+                sourceKind: .writer,
+                feedURL: "mailto:digest@sspai.com",
+                siteDomain: "sspai.com",
+                title: "少数派会员通讯"
+            ),
+        ]
+        let publicWebPost = FeedMatchArticleCandidate(
+            canonicalURL: "https://sspai.com/post/90001",
+            sourceDomain: "sspai.com",
+            title: "Public Web Article",
+            authors: ["少数派会员通讯"],
+            isEmailNewsletter: false
+        )
+        let poisonedLiveEntries = LiveFeedMembershipIndex(
+            entries: [
+                LiveFeedEntryDescriptor(
+                    link: "https://sspai.com/post/90001",
+                    title: "Public Web Article",
+                    publishedAt: Date(timeIntervalSince1970: 1_766_400_000)
+                )
+            ],
+            fallbackDomain: "sspai.com"
+        )
+        let matchingPrivateEmail = FeedMatchArticleCandidate(
+            canonicalURL: "readerpod-mail://digest@sspai.com/msg-7",
+            sourceDomain: "sspai.com",
+            title: "会员通讯第 7 期",
+            authors: ["少数派会员通讯"],
+            isEmailNewsletter: true
+        )
+
+        for target in misclassifiedEmailTargets {
+            #expect(!FeedSubscriptionArticleMatcher.matches(article: publicWebPost, target: target))
+            #expect(!FeedSubscriptionArticleMatcher.matches(article: publicWebPost, target: target, liveEntries: poisonedLiveEntries))
+            #expect(FeedSubscriptionArticleMatcher.matches(article: matchingPrivateEmail, target: target))
+        }
+    }
 }

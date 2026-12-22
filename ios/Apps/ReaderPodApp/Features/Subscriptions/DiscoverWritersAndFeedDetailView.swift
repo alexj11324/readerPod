@@ -499,6 +499,8 @@ struct FeedDetailView: View {
     private struct DerivedFeedKey: Equatable {
         let feedURL: String
         let title: String
+        let sourceKind: FollowedSourceKind
+        let authorID: String?
         let itemsDigest: Int
         let previewDigest: Int
     }
@@ -621,9 +623,12 @@ struct FeedDetailView: View {
             ph.combine(entry.coverImageURL)
             ph.combine(entry.publishedAt?.timeIntervalSinceReferenceDate)
         }
+        let matchTarget = resolvedMatchTarget
         return DerivedFeedKey(
             feedURL: effectiveFeedURL,
             title: effectiveTitle,
+            sourceKind: matchTarget.sourceKind,
+            authorID: matchTarget.authorID,
             itemsDigest: ih.finalize(),
             previewDigest: ph.finalize()
         )
@@ -685,6 +690,15 @@ struct FeedDetailView: View {
                 title: effectiveTitle
             )
         }
+    }
+
+    private var resolvedPreviewDirectoryIconURL: URL? {
+        if case .subscription(let sub) = target,
+           sub.sourceKind == .writer,
+           let avatarURL = sub.authorAvatarURL.flatMap(URL.init(string:)) {
+            return avatarURL
+        }
+        return directoryItem?.resolvedIconURL
     }
 
     /// Computes a single unified, chronologically sorted article list via `FeedSubscriptionArticleMatcher`
@@ -835,33 +849,16 @@ struct FeedDetailView: View {
                     .accessibilityIdentifier("feed.detail.followButton")
 
                     if let feedError = unifiedFeedError, !isLoadingPreview {
-                        let isRetrying = isRetryingFeed || isLoadingPreview
-                        HStack(spacing: 10) {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                            Text(feedError).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-                            Button {
-                                Task {
-                                    isRetryingFeed = true
-                                    defer { isRetryingFeed = false }
-                                    await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
-                                }
-                            } label: {
-                                Text(isRetrying ? "Retrying…" : "Retry")
-                                    .font(.footnote.weight(.semibold))
-                                    .foregroundStyle(.primary)
-                                    .padding(.horizontal, 12)
-                                    .frame(minHeight: 36)
-                                    .background(Color(.tertiarySystemFill), in: Capsule())
-                                    .frame(minHeight: 44)
-                                    .contentShape(Rectangle())
+                        FeedDetailErrorBanner(
+                            message: feedError,
+                            isRetrying: isRetryingFeed || isLoadingPreview
+                        ) {
+                            Task {
+                                isRetryingFeed = true
+                                defer { isRetryingFeed = false }
+                                await loadLiveFeedPreview(trigger: "manual_retry", isRetry: true)
                             }
-                            .buttonStyle(.plain)
-                            .disabled(isRetrying)
-                            .opacity(isRetrying ? 0.6 : 1.0)
                         }
-                        .padding(12)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        .padding(.horizontal, 16)
                     }
 
                     if !unifiedRows.isEmpty {
@@ -895,7 +892,7 @@ struct FeedDetailView: View {
                                             effectiveFeedURL: effectiveFeedURL,
                                             sourceKind: resolvedMatchTarget.sourceKind,
                                             authorID: resolvedMatchTarget.authorID,
-                                            directoryIconURL: directoryItem?.resolvedIconURL,
+                                            directoryIconURL: resolvedPreviewDirectoryIconURL,
                                             metadataLine: previewMetadataLine(for: entry),
                                             isSaved: isPreviewEntrySaved(entry, index: index),
                                             onOpen: { openPreviewEntry(entry, index: index) },
