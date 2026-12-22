@@ -168,13 +168,14 @@ describe("Edge AI Handlers, Prompt Grounding, Rate Limiting & Auth Middleware", 
     setClerkJwtVerifierForTests(null);
   });
 
-  it("buildBlockTranslationSystemInstruction requires translating source blocks even when overlapping excerpt context", () => {
+  it("buildBlockTranslationSystemInstruction requires translating source blocks in exact sequential order even when overlapping excerpt context", () => {
     const instruction = buildBlockTranslationSystemInstruction({
       targetLang: "zh-Hans",
       articleTitle: "Programming existed before code",
       articleContext: "Several months ago, I discovered some intriguing doodles on my son's schoolwork.",
     });
     assert.ok(instruction.includes("ALWAYS translate EVERY block inside <source_blocks>"));
+    assert.ok(instruction.includes("EXACT same sequential order as <source_blocks>"));
     assert.equal(instruction.includes("Do NOT translate the context itself."), false);
   });
 
@@ -1908,7 +1909,8 @@ ${normalizeCacheText(sourceText)}`);
       assert.equal(capturedBody.response_format?.type, "json_schema");
       assert.equal(capturedBody.response_format?.json_schema?.name, "block_translations");
       assert.equal(capturedBody.response_format?.json_schema?.schema?.properties?.elements?.type, "array");
-      assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "3");
+      assert.equal(capturedHeaders.get("cf-aig-max-attempts"), "2");
+      assert.equal(capturedHeaders.get("cf-aig-request-timeout"), "20000");
       assert.equal(capturedHeaders.get("cf-aig-skip-cache"), "true");
       const metadata = JSON.parse(capturedHeaders.get("cf-aig-metadata") || "{}");
       assert.equal(metadata.action, "translation:blocks_structured_stream");
@@ -2228,7 +2230,8 @@ ${normalizeCacheText(cachedSrc)}`);
       assert.equal(resp.status, 200);
       const events = await parseSseEvents(resp);
       assert.equal(attemptCount, 1, "Worker must not launch duplicate regional hedge requests");
-      assert.equal(seenHeaders.get("cf-aig-max-attempts"), "3");
+      assert.equal(seenHeaders.get("cf-aig-max-attempts"), "2");
+      assert.equal(seenHeaders.get("cf-aig-request-timeout"), "20000");
       assert.equal(seenHeaders.get("cf-aig-retry-delay"), "400");
       assert.equal(seenHeaders.get("cf-aig-backoff"), "exponential");
       assert.equal(seenHeaders.get("cf-aig-skip-cache"), "true");
@@ -3341,7 +3344,7 @@ ${normalizeCacheText(cachedSrc)}`);
     });
   }
 
-  it("handleLiveBlockTranslationStream chunks >12 blocks with fast first chunk, bounded concurrency, 45s timeout, and no silent truncation", async () => {
+  it("handleLiveBlockTranslationStream chunks >12 blocks with fast first chunk, bounded concurrency, 20s timeout, strict input order, and no silent truncation", async () => {
     const originalFetch = globalThis.fetch;
     const bucket = createInMemoryR2Bucket();
     const blocks = Array.from({ length: 16 }, (_, idx) => ({
@@ -3402,8 +3405,13 @@ ${normalizeCacheText(cachedSrc)}`);
       const events = await parseSseEvents(resp);
       const blockEvents = events.filter((e) => e.type === "block");
       assert.equal(blockEvents.length, 16, "All 16 blocks must be translated without silent 12-block truncation");
+      assert.deepEqual(
+        blockEvents.map((e) => e.locator_id),
+        blocks.map((b) => b.locator_id),
+        "Concurrent chunks must emit SSE block events in strict input order"
+      );
       assert.ok(maxActiveFetches >= 2 && maxActiveFetches <= 3, `Expected bounded concurrency 2..3, got ${maxActiveFetches}`);
-      assert.ok(seenRequestTimeouts.every((t) => t === "45000"), `Expected 45000ms timeout, got ${JSON.stringify(seenRequestTimeouts)}`);
+      assert.ok(seenRequestTimeouts.every((t) => t === "20000"), `Expected 20000ms timeout, got ${JSON.stringify(seenRequestTimeouts)}`);
 
       // Repeat request hits R2 cache for all 16 blocks with 0 LLM calls
       const beforeRepeat = totalFetches;
@@ -3565,6 +3573,548 @@ ${normalizeCacheText(cachedSrc)}`);
       assert.equal(pubData.cache_hits, 1);
       assert.equal(pubData.blocks[0].translated_text, "不应被私有请求命中的共享缓存译文");
       assert.equal(upstreamCalls, 3, "Public Zone A cache hit must trigger 0 LLM calls");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream emits concurrent chunks in strict input order even when Chunk 1 finishes before Chunk 0 while persisting immediately to R2", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const blocks = Array.from({ length: 8 }, (_, idx) => ({
+      locator_id: `ord_${idx}`,
+      text: `Paragraph ${idx}: Concurrent chunks should translate in parallel without reordering client SSE events.`,
+    }));
+
+    const chunk1Done = Promise.withResolvers();
+    let chunk0StartedBeforeChunk1Done = false;
+    let chunk1PersistedBeforeChunk0Resolved = false;
+    const chunk1Keys = await Promise.all(
+      blocks.slice(4).map((b) =>
+        computeTranslationCacheKeys({
+          targetLang: "zh-Hans",
+          text: b.text,
+          articleTitle: "Ordered Concurrent Chunks",
+        })
+      )
+    );
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const userText = body.messages?.find((m) => m.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(
+        userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, "")
+      );
+      const isChunk0 = parsedBlocks[0]?.locator_id === "ord_0";
+      if (isChunk0) {
+        chunk0StartedBeforeChunk1Done = true;
+        await chunk1Done.promise;
+        // Wait a microtask/tick for Chunk 1's stream consumer to commit & persist to R2
+        for (let spin = 0; spin < 20; spin += 1) {
+          if (chunk1Keys.every((k) => bucket.store.has(k.v2Key))) {
+            chunk1PersistedBeforeChunk0Resolved = true;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      }
+      const payload = JSON.stringify({
+        elements: parsedBlocks.map((b) => ({
+          locator_id: b.locator_id,
+          translated_text: `顺序验证译文（${b.locator_id}）：并发分片完成后必须按原始顺序流式输出。`,
+        })),
+      });
+      const resp = makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 3));
+      if (!isChunk0) {
+        chunk1Done.resolve();
+      }
+      return resp;
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_title: "Ordered Concurrent Chunks",
+          blocks,
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(req, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const blockEvents = events.filter((e) => e.type === "block");
+      assert.equal(chunk0StartedBeforeChunk1Done, true, "Chunk 0 and Chunk 1 must execute concurrently");
+      assert.equal(
+        chunk1PersistedBeforeChunk0Resolved,
+        true,
+        "Chunk 1 must persist verified blocks to R2 immediately without waiting for Chunk 0 frontier"
+      );
+      assert.deepEqual(
+        blockEvents.map((e) => e.locator_id),
+        blocks.map((b) => b.locator_id),
+        "SSE block events must emit in strict 0..7 input order"
+      );
+      assert.equal(new Set(blockEvents.map((e) => e.locator_id)).size, blocks.length);
+      assert.deepEqual(events.at(-1), {
+        type: "done",
+        validated_count: 8,
+        cache_hits: 0,
+        cache_misses: 8,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream reorders out-of-order LLM elements ([b2, b0, b1]) and honors prefix vs suffix R2 cache hits", async () => {
+    const originalFetch = globalThis.fetch;
+
+    try {
+      // Case 1: Model returns [b2, b0, b1] out of order -> SSE emits strictly b0 -> b1 -> b2
+      globalThis.fetch = async () => {
+        const payload = JSON.stringify({
+          elements: [
+            { locator_id: "b2", translated_text: "第三段虽然最先从模型返回，但必须排在最后输出。" },
+            { locator_id: "b0", translated_text: "第一段作为顺序前沿的首位必须最先输出。" },
+            { locator_id: "b1", translated_text: "第二段到达后应立即紧随其后并释放第三段。" },
+          ],
+        });
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 5));
+      };
+
+      const req1 = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [
+            { locator_id: "b0", text: "First paragraph must appear first even when the model reorders output." },
+            { locator_id: "b1", text: "Second paragraph unblocks the buffered third paragraph." },
+            { locator_id: "b2", text: "Third paragraph arrived earliest from the LLM." },
+          ],
+        }),
+      });
+      const resp1 = await handleLiveBlockTranslationStream(req1, { CF_AIG_TOKEN: "test-token" });
+      const events1 = await parseSseEvents(resp1);
+      assert.deepEqual(
+        events1.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["b0", "b1", "b2"]
+      );
+
+      // Case 2: R2 cache hit at suffix [2] while [0, 1] are misses -> waits for [0, 1], then flushes 0 -> 1 -> 2
+      const suffixBucket = createInMemoryR2Bucket();
+      const suffixBlocks = [
+        { locator_id: "s0", text: "First uncached paragraph in suffix-hit test." },
+        { locator_id: "s1", text: "Second uncached paragraph in suffix-hit test." },
+        { locator_id: "s2", text: "Third paragraph pre-cached in R2." },
+      ];
+      const s2Keys = await computeTranslationCacheKeys({
+        targetLang: "zh-Hans",
+        text: suffixBlocks[2].text,
+      });
+      await suffixBucket.put(
+        s2Keys.v2Key,
+        JSON.stringify({ translated_text: "第三段已在 R2 缓存中命中。", target_lang: "zh-Hans" })
+      );
+      globalThis.fetch = async () => {
+        const payload = JSON.stringify({
+          elements: [
+            { locator_id: "s0", translated_text: "第一段实时译文。" },
+            { locator_id: "s1", translated_text: "第二段实时译文。" },
+          ],
+        });
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 3));
+      };
+      const req2 = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_lang: "zh-Hans", blocks: suffixBlocks }),
+      });
+      const resp2 = await handleLiveBlockTranslationStream(req2, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: suffixBucket,
+      });
+      const events2 = await parseSseEvents(resp2);
+      const blockEvents2 = events2.filter((e) => e.type === "block");
+      assert.deepEqual(
+        blockEvents2.map((e) => ({ locator_id: e.locator_id, cached: e.cached })),
+        [
+          { locator_id: "s0", cached: false },
+          { locator_id: "s1", cached: false },
+          { locator_id: "s2", cached: true },
+        ]
+      );
+
+      // Case 3: R2 cache hits at prefix [0, 1] flush immediately BEFORE LLM resolves for [2, 3]
+      const prefixBucket = createInMemoryR2Bucket();
+      const prefixBlocks = [
+        { locator_id: "p0", text: "Prefix cached block zero." },
+        { locator_id: "p1", text: "Prefix cached block one." },
+        { locator_id: "p2", text: "Suffix uncached block two." },
+        { locator_id: "p3", text: "Suffix uncached block three." },
+      ];
+      for (const [idx, translated] of [
+        [0, "前缀缓存段落零。"],
+        [1, "前缀缓存段落一。"],
+      ]) {
+        const keys = await computeTranslationCacheKeys({
+          targetLang: "zh-Hans",
+          text: prefixBlocks[idx].text,
+        });
+        await prefixBucket.put(
+          keys.v2Key,
+          JSON.stringify({ translated_text: translated, target_lang: "zh-Hans" })
+        );
+      }
+      const releaseMisses = Promise.withResolvers();
+      globalThis.fetch = async () => {
+        await releaseMisses.promise;
+        const payload = JSON.stringify({
+          elements: [
+            { locator_id: "p2", translated_text: "后缀实时译文段落二。" },
+            { locator_id: "p3", translated_text: "后缀实时译文段落三。" },
+          ],
+        });
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 2));
+      };
+      const req3 = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_lang: "zh-Hans", blocks: prefixBlocks }),
+      });
+      const resp3 = await handleLiveBlockTranslationStream(req3, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: prefixBucket,
+      });
+      const reader = resp3.body.getReader();
+      const decoder = new TextDecoder();
+      let prefixText = "";
+      while (!prefixText.includes('"p1"')) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        prefixText += decoder.decode(chunk.value, { stream: true });
+      }
+      assert.ok(prefixText.includes('"p0"') && prefixText.includes('"p1"'), "Prefix R2 hits must flush before LLM finishes");
+      releaseMisses.resolve();
+      let restText = prefixText;
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        restText += decoder.decode(chunk.value, { stream: true });
+      }
+      const parsedIds = restText
+        .split(/\r?\n\r?\n/)
+        .map((f) => f.trim())
+        .filter((f) => f.startsWith("data:"))
+        .map((f) => JSON.parse(f.slice(5).trim()))
+        .filter((e) => e.type === "block")
+        .map((e) => e.locator_id);
+      assert.deepEqual(parsedIds, ["p0", "p1", "p2", "p3"]);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream does not deadlock when an earlier block permanently fails validation and single-block retry", async () => {
+    const originalFetch = globalThis.fetch;
+    const retryHeaders = [];
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.stream === true) {
+        const payload = JSON.stringify({
+          elements: [
+            { locator_id: "b0", translated_text: "Untranslated English text that fails zh-Hans quality validation." },
+            { locator_id: "b1", translated_text: "第二段已成功翻译并在前沿后等待。" },
+            { locator_id: "b2", translated_text: "第三段也已成功翻译并在前沿后等待。" },
+          ],
+        });
+        return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 4));
+      }
+      retryHeaders.push(new Headers(init?.headers || {}));
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
+          { locator_id: "b0", translated_text: "Still untranslated English text failing strict retry." },
+        ],
+      });
+    };
+
+    try {
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [
+            { locator_id: "b0", text: "This opening block fails both stream and single-block retry." },
+            { locator_id: "b1", text: "Second paragraph must still flush in order once b0 settles." },
+            { locator_id: "b2", text: "Third paragraph must follow b1 without deadlocking." },
+          ],
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(req, { CF_AIG_TOKEN: "test-token" });
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const blockEvents = events.filter((e) => e.type === "block");
+      assert.deepEqual(
+        blockEvents.map((e) => e.locator_id),
+        ["b1", "b2"],
+        "Downstream blocks must flush in order once failed b0 settles"
+      );
+      assert.equal(retryHeaders.length, 1);
+      assert.equal(retryHeaders[0].get("cf-aig-request-timeout"), "12000");
+      assert.equal(retryHeaders[0].get("cf-aig-max-attempts"), "1");
+      assert.deepEqual(events.at(-1), {
+        type: "done",
+        validated_count: 2,
+        cache_hits: 0,
+        cache_misses: 3,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream first-element stall watchdog aborts a hung stream promptly and recovers via bounded 1x fresh-stream retry", async () => {
+    const originalFetch = globalThis.fetch;
+    let streamCalls = 0;
+    let singleRetryCalls = 0;
+    let firstAttemptAborted = false;
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      assert.equal(body.reasoning_effort, "low", "reasoningEffort must remain 'low'");
+      if (body.stream !== true) {
+        singleRetryCalls += 1;
+        return makeOpenAICompatibleJsonResponse({ elements: [] });
+      }
+      streamCalls += 1;
+      if (streamCalls === 1) {
+        // Simulate a Vertex hang before first token/headers
+        return await new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            firstAttemptAborted = true;
+            reject(new DOMException("Aborted by stall watchdog", "AbortError"));
+          });
+        });
+      }
+      const payload = JSON.stringify({
+        elements: [
+          { locator_id: "st0", translated_text: "首次卡顿被看门狗迅速中止， fresh stream 重试成功返回第一段。" },
+          { locator_id: "st1", translated_text: "第二段随后按严格顺序输出，无需等待 45 秒。" },
+        ],
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 3));
+    };
+
+    try {
+      const startedAt = Date.now();
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [
+            { locator_id: "st0", text: "First block should recover quickly after a first-element Vertex stall." },
+            { locator_id: "st1", text: "Second block arrives cleanly on the single chunk retry." },
+          ],
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(
+        req,
+        { CF_AIG_TOKEN: "test-token" },
+        undefined,
+        undefined,
+        {
+          firstElementStallMs: 50,
+          interElementStallMs: 50,
+          streamTimeoutMs: 500,
+          singleRetryTimeoutMs: 500,
+        }
+      );
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(firstAttemptAborted, true, "Hung first stream attempt must be aborted by watchdog");
+      assert.equal(streamCalls, 2, "Must perform exactly 1 fresh-stream chunk retry after 0-block stall");
+      assert.equal(singleRetryCalls, 0, "No single-block fallback needed when fresh-stream retry succeeds");
+      assert.ok(elapsedMs < 1500, `Expected prompt watchdog recovery, took ${elapsedMs}ms`);
+      assert.deepEqual(
+        events.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["st0", "st1"]
+      );
+      assert.deepEqual(events.at(-1), {
+        type: "done",
+        validated_count: 2,
+        cache_hits: 0,
+        cache_misses: 2,
+      });
+
+      // Verify chunk stall retry is strictly bounded to 1 retry even if the second stream ALSO stalls
+      let doubleStallStreamCalls = 0;
+      let doubleStallSingleRetries = 0;
+      globalThis.fetch = async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        if (body.stream === true) {
+          doubleStallStreamCalls += 1;
+          return await new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              reject(new DOMException("Aborted by stall watchdog", "AbortError"));
+            });
+          });
+        }
+        doubleStallSingleRetries += 1;
+        return makeOpenAICompatibleJsonResponse({
+          elements: [{ locator_id: "ds0", translated_text: "两次流式卡顿后由有界单段重试兜底成功。" }],
+        });
+      };
+      const req2 = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [{ locator_id: "ds0", text: "Double-stalled chunk falls back after one chunk retry." }],
+        }),
+      });
+      const resp2 = await handleLiveBlockTranslationStream(
+        req2,
+        { CF_AIG_TOKEN: "test-token" },
+        undefined,
+        undefined,
+        {
+          firstElementStallMs: 40,
+          interElementStallMs: 40,
+          streamTimeoutMs: 500,
+          singleRetryTimeoutMs: 500,
+        }
+      );
+      const events2 = await parseSseEvents(resp2);
+      assert.equal(doubleStallStreamCalls, 2, "Chunk stall retry must be bounded to exactly 1 retry (2 total stream attempts)");
+      assert.equal(doubleStallSingleRetries, 1);
+      assert.deepEqual(
+        events2.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["ds0"]
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream inter-element stall watchdog aborts mid-stream hang and recovers remaining blocks in order via bounded retry", async () => {
+    const originalFetch = globalThis.fetch;
+    let streamCalls = 0;
+    let streamAborted = false;
+    const retryIds = [];
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      if (body.stream === true) {
+        streamCalls += 1;
+        // Emit complete element m0 + opening of m1 so AI SDK's Output.array yields m0 immediately,
+        // then stall mid-stream before m1 completes.
+        const partialJson =
+          '{"elements":[{"locator_id":"m0","translated_text":"第一段流式到达后发生流中卡顿。"},{"locator_id":"m1","translated_text":"半截';
+        const frame = `data: ${JSON.stringify({
+          id: "chatcmpl-midstall",
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: "google-vertex-ai/google/gemini-3.8-flash",
+          choices: [{ index: 0, delta: { content: partialJson }, finish_reason: null }],
+        })}\n\n`;
+        const hangingBody = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(frame));
+            init?.signal?.addEventListener("abort", () => {
+              streamAborted = true;
+              try {
+                controller.error(new DOMException("Aborted by inter-element watchdog", "AbortError"));
+              } catch {
+                // Ignore if already closed
+              }
+            });
+          },
+        });
+        return new Response(hangingBody, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      }
+
+      const userText = body.messages?.find((m) => m.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(
+        userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, "")
+      );
+      const id = parsedBlocks[0].locator_id;
+      retryIds.push(id);
+      // Delay m1 slightly so m2 finishes first, proving ordered frontier during retry recovery too
+      if (id === "m1") {
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      return makeOpenAICompatibleJsonResponse({
+        elements: [
+          {
+            locator_id: id,
+            translated_text: id === "m1" ? "第二段经由有界单段重试恢复。" : "第三段先于第二段完成但仍按顺序输出。",
+          },
+        ],
+      });
+    };
+
+    try {
+      const startedAt = Date.now();
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          blocks: [
+            { locator_id: "m0", text: "First block streams cleanly before mid-stream stall." },
+            { locator_id: "m1", text: "Second block hangs mid-stream and recovers via single-block retry." },
+            { locator_id: "m2", text: "Third block also recovers via single-block retry in strict order." },
+          ],
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(
+        req,
+        { CF_AIG_TOKEN: "test-token" },
+        undefined,
+        undefined,
+        {
+          firstElementStallMs: 80,
+          interElementStallMs: 50,
+          streamTimeoutMs: 500,
+          singleRetryTimeoutMs: 500,
+        }
+      );
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(streamAborted, true, "Mid-stream hang must be aborted by inter-element watchdog");
+      assert.equal(
+        streamCalls,
+        1,
+        "Mid-stream stall with >=1 verified block must go straight to bounded single-block retries without re-streaming the whole chunk"
+      );
+      assert.deepEqual(retryIds.sort(), ["m1", "m2"]);
+      assert.ok(elapsedMs < 1500, `Expected prompt mid-stream recovery, took ${elapsedMs}ms`);
+      assert.deepEqual(
+        events.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["m0", "m1", "m2"],
+        "Recovered blocks must emit in strict input order with zero duplicates"
+      );
+      assert.deepEqual(events.at(-1), {
+        type: "done",
+        validated_count: 3,
+        cache_hits: 0,
+        cache_misses: 3,
+      });
     } finally {
       globalThis.fetch = originalFetch;
     }

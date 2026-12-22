@@ -25,6 +25,7 @@ export interface ReaderPodAIRequestOptions {
   metadata?: Record<string, string>;
   preAdmission?: EdgeLiveAdmissionHandle;
   requestTimeoutMs?: number;
+  maxAttempts?: number;
   omitLogPayload?: boolean;
 }
 
@@ -130,7 +131,7 @@ export function createReaderPodAIProvider(env: ReaderPodAIEnv, opts: ReaderPodAI
       ...(env.CF_AIG_BYOK_ALIAS ? { "cf-aig-byok-alias": env.CF_AIG_BYOK_ALIAS } : {}),
       "cf-aig-skip-cache": "true",
       ...(opts.omitLogPayload ? { "cf-aig-collect-log-payload": "false" } : {}),
-      "cf-aig-max-attempts": "3",
+      "cf-aig-max-attempts": String(opts.maxAttempts ?? 3),
       "cf-aig-retry-delay": "400",
       "cf-aig-backoff": "exponential",
       "cf-aig-request-timeout": String(opts.requestTimeoutMs ?? 20000),
