@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
+from django.db.models import Count
 from django.http import HttpResponse
 from ninja import Header, Router, Schema, Status
 from pydantic import Field
@@ -160,7 +161,12 @@ def _validate_idempotency_key(raw: str | None) -> str | None:
     return raw.strip()
 
 
-def _serialize_thread_summary(thread: CoReaderThread) -> CoReaderThreadSummarySchema:
+def _serialize_thread_summary(
+    thread: CoReaderThread, *, message_count: int | None = None
+) -> CoReaderThreadSummarySchema:
+    if message_count is None:
+        annotated = getattr(thread, "message_count", None)
+        message_count = int(annotated) if annotated is not None else thread.messages.count()
     return CoReaderThreadSummarySchema(
         id=thread.id,
         library_item_id=thread.library_item_id,
@@ -168,7 +174,7 @@ def _serialize_thread_summary(thread: CoReaderThread) -> CoReaderThreadSummarySc
         content_version=thread.content_version,
         title=thread.title or "",
         allow_external_context=thread.allow_external_context,
-        message_count=thread.messages.count(),
+        message_count=message_count,
         updated_at=thread.updated_at,
     )
 
@@ -201,9 +207,13 @@ def _serialize_message(msg: CoReaderMessage) -> CoReaderMessageSchema:
 )
 def list_co_reader_threads(request: Any, library_item_id: UUID):
     user = _get_current_user(request)
-    threads = CoReaderThread.objects.filter(
-        user=user, library_item_id=library_item_id, deleted_at__isnull=True
-    ).order_by("-updated_at")
+    threads = (
+        CoReaderThread.objects.filter(
+            user=user, library_item_id=library_item_id, deleted_at__isnull=True
+        )
+        .annotate(message_count=Count("messages"))
+        .order_by("-updated_at")
+    )
     return Status(
         200,
         CoReaderThreadListResponseSchema(items=[_serialize_thread_summary(t) for t in threads]),
@@ -249,7 +259,7 @@ def create_co_reader_thread(
     return Status(
         201,
         CoReaderThreadDetailSchema(
-            thread=_serialize_thread_summary(thread),
+            thread=_serialize_thread_summary(thread, message_count=len(messages)),
             messages=messages,
         ),
     )
@@ -271,7 +281,7 @@ def get_co_reader_thread(request: Any, thread_id: UUID):
     return Status(
         200,
         CoReaderThreadDetailSchema(
-            thread=_serialize_thread_summary(thread),
+            thread=_serialize_thread_summary(thread, message_count=len(messages)),
             messages=messages,
         ),
     )

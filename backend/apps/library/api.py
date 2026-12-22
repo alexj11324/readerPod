@@ -8,8 +8,8 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from django.db import transaction
-from django.db.models import Case, F, FloatField, Max, Q, Value, When
+from django.db import connection, transaction
+from django.db.models import Case, F, FloatField, Max, Q, TextField, Value, When
 from django.db.models.functions import Cast
 from django.http import HttpResponse
 from django.utils import timezone
@@ -739,12 +739,16 @@ def import_content_url(
                     bound_id = _reuse_bound_item_id(job.provider_used, reuse_provider)
                     if bound_id is not None:
                         if not is_private:
-                            bound_qs = LibraryItem.objects.select_related("article").filter(
-                                pk=bound_id,
-                                user=user,
-                                saved_at__lte=job.completed_at,
-                                article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
-                                article__owner_user=None,
+                            bound_qs = (
+                                LibraryItem.objects.select_related("article")
+                                .defer("article__content_json")
+                                .filter(
+                                    pk=bound_id,
+                                    user=user,
+                                    saved_at__lte=job.completed_at,
+                                    article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                                    article__owner_user=None,
+                                )
                             )
                             if submitted_url != canonical_url:
                                 bound_qs = bound_qs.filter(
@@ -752,19 +756,25 @@ def import_content_url(
                                 )
                             existing_item = bound_qs.first()
                     else:
-                        matching = matching_import_items(user, canonical_url, url_hash, private=is_private)
+                        matching = matching_import_items(
+                            user, canonical_url, url_hash, private=is_private
+                        ).defer("article__content_json")
                         existing_item = matching.filter(saved_at__lte=job.completed_at).first()
                 elif not job.provider_used.startswith("existing_"):
-                    bound_qs = LibraryItem.objects.select_related("article").filter(
-                        user=user,
-                        idempotency_key=idem_key,
-                        saved_via=payload.saved_via,
-                        article__visibility_zone=(
-                            CanonicalArticle.VisibilityZone.PRIVATE
-                            if is_private
-                            else CanonicalArticle.VisibilityZone.PUBLIC
-                        ),
-                        article__owner_user=user if is_private else None,
+                    bound_qs = (
+                        LibraryItem.objects.select_related("article")
+                        .defer("article__content_json")
+                        .filter(
+                            user=user,
+                            idempotency_key=idem_key,
+                            saved_via=payload.saved_via,
+                            article__visibility_zone=(
+                                CanonicalArticle.VisibilityZone.PRIVATE
+                                if is_private
+                                else CanonicalArticle.VisibilityZone.PUBLIC
+                            ),
+                            article__owner_user=user if is_private else None,
+                        )
                     )
                     if is_private or submitted_url != canonical_url:
                         bound_qs = bound_qs.filter(
@@ -777,7 +787,9 @@ def import_content_url(
                     ImportResponseSchema(
                         deduplicated=True,
                         import_job_id=None if _is_reuse_provider(job.provider_used, reuse_provider) else job.id,
-                        library_item=_serialize_library_item(existing_item),
+                        library_item=_serialize_library_item(
+                            existing_item, _failed_json_ids([existing_item])
+                        ),
                     ),
                 )
             transaction.set_rollback(True)
@@ -821,6 +833,7 @@ def import_content_url(
 
         existing_item = (
             LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
             .filter(user=user, article=article)
             .first()
         )
@@ -854,7 +867,9 @@ def import_content_url(
                     ImportResponseSchema(
                         deduplicated=True,
                         import_job_id=None,
-                        library_item=_serialize_library_item(existing_item),
+                        library_item=_serialize_library_item(
+                            existing_item, _failed_json_ids([existing_item])
+                        ),
                     ),
                 )
 
@@ -1019,84 +1034,119 @@ def list_library_items(
     elif read_status == "read":
         qs = qs.filter(completed_items())
 
+    if max_minutes is not None:
+        qs = qs.filter(
+            Q(
+                article__duration_seconds__isnull=False,
+                article__duration_seconds__lte=max_minutes * 60,
+            )
+            | Q(
+                article__duration_seconds__isnull=True,
+                article__word_count__lte=max_minutes * READING_WPM,
+            )
+        )
+
     has_tag_filter = tag is not None and bool(tag.strip())
     has_query_filter = q is not None and bool(q.strip())
-    has_python_filter = max_minutes is not None or has_tag_filter or has_query_filter
+    target_tag = ""
+    query_lower = ""
 
-    if not has_python_filter:
-        if sort == "manual":
-            ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
-        elif sort == "date_added":
-            ordered_qs = qs.order_by("-is_pinned", "-saved_at", "id")
-        elif sort == "length":
-            estimated_minutes_expr = Case(
-                When(
-                    article__duration_seconds__isnull=False,
-                    then=Cast(F("article__duration_seconds"), FloatField()) / Value(60.0),
-                ),
-                default=Cast(F("article__word_count"), FloatField()) / Value(float(READING_WPM)),
-                output_field=FloatField(),
-            )
-            ordered_qs = qs.annotate(_estimated_minutes=estimated_minutes_expr).order_by(
-                "-is_pinned", "_estimated_minutes", "-saved_at", "id"
-            )
-        elif sort == "publish_date":
-            ordered_qs = qs.order_by(
-                "-is_pinned",
-                F("article__published_at").desc(nulls_last=True),
-                "-saved_at",
-                "id",
-            )
-        else:
-            ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
+    if has_tag_filter:
+        assert tag is not None
+        target_tag = tag.strip().lower()
+        tag_json_utf8 = json.dumps(target_tag, ensure_ascii=False)
+        tag_json_ascii = json.dumps(target_tag, ensure_ascii=True)
+        qs = qs.annotate(_tags_text=Cast("tags", TextField()))
+        tag_q = Q(_tags_text__icontains=tag_json_utf8)
+        if tag_json_ascii != tag_json_utf8:
+            tag_q |= Q(_tags_text__icontains=tag_json_ascii)
+        if connection.vendor == "postgresql":
+            tag_q |= Q(tags__contains=[target_tag])
+        qs = qs.filter(tag_q)
 
+    if has_query_filter:
+        assert q is not None
+        query_clean = q.strip()
+        query_lower = query_clean.lower()
+        query_ascii = json.dumps(query_clean, ensure_ascii=True)[1:-1]
+        qs = qs.annotate(
+            _q_tags_text=Cast("tags", TextField()),
+            _q_authors_text=Cast("article__authors", TextField()),
+        )
+        text_q = (
+            Q(article__title__icontains=query_clean)
+            | Q(article__canonical_url__icontains=query_clean)
+            | Q(article__source_domain__icontains=query_clean)
+            | Q(note__icontains=query_clean)
+            | Q(_q_tags_text__icontains=query_clean)
+            | Q(_q_authors_text__icontains=query_clean)
+        )
+        if query_ascii != query_clean:
+            text_q |= Q(_q_tags_text__icontains=query_ascii) | Q(
+                _q_authors_text__icontains=query_ascii
+            )
+        qs = qs.filter(text_q)
+
+    if sort == "manual":
+        ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
+    elif sort == "date_added":
+        ordered_qs = qs.order_by("-is_pinned", "-saved_at", "id")
+    elif sort == "length":
+        estimated_minutes_expr = Case(
+            When(
+                article__duration_seconds__isnull=False,
+                then=Cast(F("article__duration_seconds"), FloatField()) / Value(60.0),
+            ),
+            default=Cast(F("article__word_count"), FloatField()) / Value(float(READING_WPM)),
+            output_field=FloatField(),
+        )
+        ordered_qs = qs.annotate(_estimated_minutes=estimated_minutes_expr).order_by(
+            "-is_pinned", "_estimated_minutes", "-saved_at", "id"
+        )
+    elif sort == "publish_date":
+        ordered_qs = qs.order_by(
+            "-is_pinned",
+            F("article__published_at").desc(nulls_last=True),
+            "-saved_at",
+            "id",
+        )
+    else:
+        ordered_qs = qs.order_by("-is_pinned", "queue_order", "-saved_at", "id")
+
+    if not has_tag_filter and not has_query_filter:
         rows = list(ordered_qs[offset : offset + limit + 1])
         page = rows[:limit]
         json_ids = _failed_json_ids(page)
         next_cursor = _encode_cursor(offset + limit) if len(rows) > limit else None
     else:
-        items = list(qs)
+        need = offset + limit + 1
+        matched: list[LibraryItem] = []
+        json_ids = set()
+        sql_offset = 0
+        batch_size = min(max(need, limit + 1), MAX_PAGE_SIZE * 2)
+        while len(matched) < need:
+            batch = list(ordered_qs[sql_offset : sql_offset + batch_size])
+            if not batch:
+                break
+            sql_offset += len(batch)
+            batch_json_ids = _failed_json_ids(batch) if has_query_filter else set()
+            for item in batch:
+                if has_tag_filter and target_tag not in [t.lower() for t in (item.tags or [])]:
+                    continue
+                if has_query_filter and not _matches_query(item, query_lower, batch_json_ids):
+                    continue
+                matched.append(item)
+                if item.article_id in batch_json_ids:
+                    json_ids.add(item.article_id)
+                if len(matched) >= need:
+                    break
+            if len(batch) < batch_size:
+                break
 
-        if max_minutes is not None:
-            items = [item for item in items if _estimated_minutes(item.article) <= float(max_minutes)]
-
-        if has_tag_filter:
-            assert tag is not None
-            target_tag = tag.strip().lower()
-            items = [item for item in items if target_tag in [t.lower() for t in (item.tags or [])]]
-
-        json_ids = _failed_json_ids(items)
-        if has_query_filter:
-            assert q is not None
-            query_lower = q.strip().lower()
-            items = [item for item in items if _matches_query(item, query_lower, json_ids)]
-
-        if sort == "manual":
-            items.sort(key=lambda i: (not i.is_pinned, i.queue_order, -i.saved_at.timestamp(), i.id))
-        elif sort == "date_added":
-            items.sort(key=lambda i: (not i.is_pinned, -i.saved_at.timestamp(), i.id))
-        elif sort == "length":
-            items.sort(
-                key=lambda i: (
-                    not i.is_pinned,
-                    _estimated_minutes(i.article),
-                    -i.saved_at.timestamp(),
-                    i.id,
-                )
-            )
-        elif sort == "publish_date":
-            items.sort(
-                key=lambda i: (
-                    not i.is_pinned,
-                    i.article.published_at is None,
-                    -(i.article.published_at.timestamp()) if i.article.published_at else 0.0,
-                    -i.saved_at.timestamp(),
-                    i.id,
-                )
-            )
-
-        page = items[offset : offset + limit]
-        next_cursor = _encode_cursor(offset + limit) if (offset + limit) < len(items) else None
+        page = matched[offset : offset + limit]
+        if not has_query_filter:
+            json_ids = _failed_json_ids(page)
+        next_cursor = _encode_cursor(offset + limit) if len(matched) > offset + limit else None
 
     return Status(
         200,
@@ -1117,40 +1167,47 @@ def bulk_update_library_items(request: Any, payload: BulkLibraryActionRequestSch
     normalized_tags = _normalize_tags(payload.tags)
 
     with transaction.atomic():
-        items = list(
-            LibraryItem.objects.select_related("article").filter(
-                user=user, id__in=payload.item_ids
-            )
-        )
-        updated_count = len(items)
-
         if payload.action == "archive":
-            now = timezone.now()
-            for item in items:
-                item.state = LibraryItem.State.ARCHIVE
-                item.archived_at = now
-                item.save(update_fields=["state", "archived_at"])
+            updated_count = LibraryItem.objects.filter(
+                user=user, id__in=payload.item_ids
+            ).update(state=LibraryItem.State.ARCHIVE, archived_at=timezone.now())
         elif payload.action == "queue":
-            for item in items:
-                item.state = LibraryItem.State.QUEUE
-                item.archived_at = None
-                item.save(update_fields=["state", "archived_at"])
+            updated_count = LibraryItem.objects.filter(
+                user=user, id__in=payload.item_ids
+            ).update(state=LibraryItem.State.QUEUE, archived_at=None)
         elif payload.action == "delete":
+            items = list(
+                LibraryItem.objects.select_related("article")
+                .defer("article__content_json")
+                .filter(user=user, id__in=payload.item_ids)
+            )
+            updated_count = len(items)
             with article_deletions_on_commit() as pending:
                 for missing_id in set(payload.item_ids) - {item.pk for item in items}:
                     retry_private_deletion(user, missing_id, pending=pending)
                 for item in items:
                     delete_item_and_orphan_private_article(item, user, pending=pending)
         elif payload.action == "add_tags":
+            items = list(
+                LibraryItem.objects.only("id", "tags").filter(user=user, id__in=payload.item_ids)
+            )
+            updated_count = len(items)
             for item in items:
-                merged = _normalize_tags(list(item.tags or []) + normalized_tags)
-                item.tags = merged
-                item.save(update_fields=["tags"])
+                item.tags = _normalize_tags(list(item.tags or []) + normalized_tags)
+            if items:
+                LibraryItem.objects.bulk_update(items, ["tags"])
         elif payload.action == "remove_tags":
+            items = list(
+                LibraryItem.objects.only("id", "tags").filter(user=user, id__in=payload.item_ids)
+            )
+            updated_count = len(items)
             remove_set = set(normalized_tags)
             for item in items:
                 item.tags = [t for t in (item.tags or []) if t.lower() not in remove_set]
-                item.save(update_fields=["tags"])
+            if items:
+                LibraryItem.objects.bulk_update(items, ["tags"])
+        else:
+            updated_count = 0
 
     return Status(200, BulkLibraryActionResponseSchema(updated_count=updated_count))
 
@@ -1194,7 +1251,10 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
         lock_change_stream(user)
     item = (
         LibraryItem.objects.select_for_update(of=("self",))
-        .select_related("article").filter(id=item_id, user=user).first()
+        .select_related("article")
+        .defer("article__content_json")
+        .filter(id=item_id, user=user)
+        .first()
     )
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
@@ -1250,7 +1310,7 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
         item.save(update_fields=update_fields)
         append_direct_progress(item, before)
 
-    return Status(200, _serialize_library_item(item))
+    return Status(200, _serialize_library_item(item, _failed_json_ids([item])))
 
 
 @router.delete(
@@ -1260,7 +1320,12 @@ def update_library_item(request: Any, item_id: UUID, payload: UpdateLibraryItemR
 )
 def delete_library_item(request: Any, item_id: UUID):
     user = _get_current_user(request)
-    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    item = (
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(id=item_id, user=user)
+        .first()
+    )
     if item is None:
         if retry_private_deletion(user, item_id):
             return Status(204, None)
@@ -1305,10 +1370,17 @@ def _build_article_content_payload(
     ]
 
     transcript_payload: TranscriptPayloadSchema | None = None
+    should_query_transcript = not (
+        article.source_type == CanonicalArticle.SourceType.WEB
+        and article.visibility_zone == CanonicalArticle.VisibilityZone.PUBLIC
+        and article.duration_seconds is None
+    )
     transcript_doc = (
         TranscriptDocument.objects.filter(article=article)
         .order_by("-created_at")
         .first()
+        if should_query_transcript
+        else None
     )
     if transcript_doc is not None:
         try:
@@ -1492,6 +1564,7 @@ def reextract_library_item(
 
     item = (
         LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
         .filter(id=item_id, user=user)
         .first()
     )
@@ -1562,6 +1635,7 @@ def reextract_library_item(
         preextracted.content_format == CONTENT_FORMAT_MARKDOWN_V1
         or preextracted.markdown_body is not None
     )
+    parsed_doc: dict[str, Any] | None = None
     parsed_blocks: list[dict[str, Any]]
     if use_markdown:
         if preextracted.markdown_body is None or not preextracted.markdown_body.strip():
@@ -1646,8 +1720,7 @@ def reextract_library_item(
             if use_markdown:
                 written = article_content_repo.write_article_content(
                     locked_article,
-                    markdown_body=preextracted.markdown_body,
-                    sidecar=preextracted.sidecar,
+                    parsed_doc=parsed_doc,
                     detected_language=detected_lang_pre,
                     save_article=False,
                 )
@@ -1786,7 +1859,12 @@ def get_article_content(
     format: str | None = Query(default=None),
 ):
     user = _get_current_user(request)
-    item = LibraryItem.objects.select_related("article").filter(id=item_id, user=user).first()
+    item = (
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(id=item_id, user=user)
+        .first()
+    )
     if item is None:
         return Status(404, ErrorResponseSchema(code="not_found", message="Library item not found."))
 

@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -5,6 +6,7 @@ import re
 import sys
 import threading
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from itertools import batched, chain
@@ -27,6 +29,24 @@ from apps.extraction.markdown_content import (
 _R2_ARTICLE_KEY_RE = re.compile(
     r"^(?:public-catalog|private/(?P<owner_id>[^/]+))/(?P<article_id>[^/]+)/v(?P<version>\d+)\.(?:md|sidecar\.json|json)$"
 )
+
+_R2_READ_EXECUTOR_LOCK = threading.Lock()
+_R2_READ_EXECUTOR: ThreadPoolExecutor | None = None
+_R2_READ_EXECUTOR_PID: int | None = None
+
+
+def _get_r2_read_executor() -> ThreadPoolExecutor:
+    """Return a fork-safe shared thread pool for parallel R2 markdown + sidecar fetches."""
+    global _R2_READ_EXECUTOR, _R2_READ_EXECUTOR_PID
+    pid = os.getpid()
+    if _R2_READ_EXECUTOR is not None and _R2_READ_EXECUTOR_PID == pid:
+        return _R2_READ_EXECUTOR
+    with _R2_READ_EXECUTOR_LOCK:
+        if _R2_READ_EXECUTOR is not None and _R2_READ_EXECUTOR_PID == pid:
+            return _R2_READ_EXECUTOR
+        _R2_READ_EXECUTOR = ThreadPoolExecutor(max_workers=16, thread_name_prefix="r2-read")
+        _R2_READ_EXECUTOR_PID = pid
+        return _R2_READ_EXECUTOR
 
 
 class TenantIsolationError(PermissionError):
@@ -297,6 +317,7 @@ class ContentStore:
             if self._cached_client is not None and self._cached_client_key == key:
                 return self._cached_client
             import boto3
+            from botocore.config import Config
 
             self._cached_client = boto3.client(
                 "s3",
@@ -304,6 +325,11 @@ class ContentStore:
                 aws_access_key_id=key[1],
                 aws_secret_access_key=key[2],
                 region_name="auto",
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=30,
+                    max_pool_connections=32,
+                ),
             )
             self._cached_client_key = key
             return self._cached_client
@@ -324,16 +350,22 @@ class ContentStore:
         key: str,
         text: str,
         content_type: str = "text/markdown; charset=utf-8",
+        *,
+        verify_checksum: bool = False,
     ) -> str:
         encoded = text.encode("utf-8")
-        digest = compute_sha256_bytes(encoded)
+        raw_digest = hashlib.sha256(encoded).digest()
+        digest = raw_digest.hex()
         if self._r2_enabled():
-            self._client().put_object(
-                Bucket=settings.CLOUDFLARE_R2_BUCKET,
-                Key=key,
-                Body=encoded,
-                ContentType=content_type,
-            )
+            put_kwargs: dict[str, Any] = {
+                "Bucket": settings.CLOUDFLARE_R2_BUCKET,
+                "Key": key,
+                "Body": encoded,
+                "ContentType": content_type,
+            }
+            if verify_checksum:
+                put_kwargs["ChecksumSHA256"] = base64.b64encode(raw_digest).decode("ascii")
+            self._client().put_object(**put_kwargs)
             return digest
         local_dir = self._local_dir()
         if local_dir is not None:
@@ -459,13 +491,24 @@ class ContentStore:
 
     def delete_prefix(self, prefix: str) -> int:
         keys = self.list_prefix(prefix)
-        for key in keys:
-            self.delete_object(key)
-        return len(keys)
+        if not keys:
+            return 0
+        return self.delete_objects(keys)
 
-    def put_json(self, key: str, payload: dict[str, Any]) -> str:
+    def put_json(
+        self,
+        key: str,
+        payload: dict[str, Any],
+        *,
+        verify_checksum: bool = False,
+    ) -> str:
         body = json.dumps(payload, ensure_ascii=False)
-        return self.put_text(key, body, content_type="application/json")
+        return self.put_text(
+            key,
+            body,
+            content_type="application/json",
+            verify_checksum=verify_checksum,
+        )
 
     def get_json(self, key: str) -> dict[str, Any] | None:
         raw = self.get_text(key)
@@ -524,6 +567,38 @@ class ArticleContentRepository:
     def _write_markdown_enabled() -> bool:
         return bool(getattr(settings, "CONTENT_WRITE_MARKDOWN", True))
 
+    def _fetch_markdown_and_sidecar(
+        self, md_key: str, sidecar_key: str
+    ) -> tuple[str | None, Any]:
+        """Fetch Markdown body and optional sidecar concurrently on R2 (or directly for local/memory)."""
+        if sidecar_key and getattr(self.store, "is_r2_enabled", False):
+            executor = _get_r2_read_executor()
+            md_fut = executor.submit(self.store.get_text, md_key)
+            sc_fut = executor.submit(self.store.get_json, sidecar_key)
+            try:
+                md_text = md_fut.result()
+            except Exception:
+                if not sc_fut.cancel():
+                    try:
+                        sc_fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+                raise
+            if md_text is None:
+                if not sc_fut.cancel():
+                    try:
+                        sc_fut.result()
+                    except Exception:  # noqa: BLE001
+                        pass
+                return None, None
+            return md_text, sc_fut.result()
+
+        md_text = self.store.get_text(md_key)
+        if md_text is None:
+            return None, None
+        sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
+        return md_text, sidecar
+
     def read_article_content(
         self,
         article: Any,
@@ -550,9 +625,8 @@ class ArticleContentRepository:
         article_format = getattr(article, "content_format", CONTENT_FORMAT_JSON_V1) or CONTENT_FORMAT_JSON_V1
 
         if use_md and article_format == CONTENT_FORMAT_MARKDOWN_V1 and md_key:
-            md_text = self.store.get_text(md_key)
+            md_text, sidecar = self._fetch_markdown_and_sidecar(md_key, sidecar_key)
             if md_text is not None:
-                sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
                 if sidecar is not None and not isinstance(sidecar, dict):
                     raise ValueError(f"Stored sidecar payload for {sidecar_key} must be a JSON object")
                 doc = parse_markdown_to_canonical_document(md_text, sidecar=sidecar)
@@ -641,6 +715,7 @@ class ArticleContentRepository:
         blocks: list[dict[str, Any]] | None = None,
         markdown_body: str | None = None,
         sidecar: dict[str, Any] | None = None,
+        parsed_doc: dict[str, Any] | None = None,
         detected_language: str | None = None,
         write_v1_fallback: bool = True,
         verify_readback: bool = True,
@@ -648,7 +723,9 @@ class ArticleContentRepository:
     ) -> dict[str, Any]:
         """Persist article content atomically as Markdown + sidecar (plus optional v1 JSON fallback)."""
         lang = detected_language or article.detected_language or "en"
-        if markdown_body is not None:
+        if parsed_doc is not None:
+            doc = parsed_doc
+        elif markdown_body is not None:
             doc = parse_markdown_to_canonical_document(markdown_body, sidecar=sidecar)
         elif blocks is not None:
             doc = convert_v1_blocks_to_markdown(blocks)
@@ -688,22 +765,40 @@ class ArticleContentRepository:
                 visibility_zone=article.visibility_zone,
                 owner_user_id=article.owner_user_id,
             )
-            written_md_sha = self.store.put_text(
-                md_key,
-                doc["markdown_body"],
-                content_type="text/markdown; charset=utf-8",
+            use_server_checksum = bool(
+                verify_readback and getattr(self.store, "is_r2_enabled", False)
             )
-            written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
-            if verify_readback:
-                readback_md = self.store.get_text(md_key)
-                if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
-                    raise OSError(f"SHA-256 read-back mismatch for Markdown object {md_key}")
-                readback_sidecar_text = self.store.get_text(sidecar_key)
-                if (
-                    readback_sidecar_text is None
-                    or compute_sha256_text(readback_sidecar_text) != written_sidecar_sha
-                ):
-                    raise OSError(f"SHA-256 read-back mismatch for sidecar object {sidecar_key}")
+            if use_server_checksum:
+                self.store.put_text(
+                    md_key,
+                    doc["markdown_body"],
+                    content_type="text/markdown; charset=utf-8",
+                    verify_checksum=True,
+                )
+                self.store.put_json(
+                    sidecar_key,
+                    doc["sidecar"],
+                    verify_checksum=True,
+                )
+            else:
+                written_md_sha = self.store.put_text(
+                    md_key,
+                    doc["markdown_body"],
+                    content_type="text/markdown; charset=utf-8",
+                )
+                written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
+                if verify_readback:
+                    readback_md = self.store.get_text(md_key)
+                    if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
+                        raise OSError(f"SHA-256 read-back mismatch for Markdown object {md_key}")
+                    readback_sidecar_text = self.store.get_text(sidecar_key)
+                    if (
+                        readback_sidecar_text is None
+                        or compute_sha256_text(readback_sidecar_text) != written_sidecar_sha
+                    ):
+                        raise OSError(
+                            f"SHA-256 read-back mismatch for sidecar object {sidecar_key}"
+                        )
 
         # Mutate in-memory article pointers only after all storage writes & readback checks succeed.
         if write_v1_fallback:
@@ -760,9 +855,8 @@ class ArticleContentRepository:
         )
 
         if use_md and artifact_format == CONTENT_FORMAT_MARKDOWN_V1 and md_key:
-            md_text = self.store.get_text(md_key)
+            md_text, sidecar = self._fetch_markdown_and_sidecar(md_key, sidecar_key)
             if md_text is not None:
-                sidecar = self.store.get_json(sidecar_key) if sidecar_key else None
                 parsed = parse_translated_markdown_document(md_text, sidecar=sidecar)
                 return {
                     **parsed,
@@ -861,21 +955,39 @@ class ArticleContentRepository:
                 visibility_zone=artifact.visibility_zone,
                 owner_user_id=artifact.owner_user_id,
             )
-            written_md_sha = self.store.put_text(
-                md_key,
-                doc["markdown_body"],
-                content_type="text/markdown; charset=utf-8",
+            use_server_checksum = bool(
+                verify_readback and getattr(self.store, "is_r2_enabled", False)
             )
-            written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
-            if verify_readback:
-                readback_md = self.store.get_text(md_key)
-                if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
-                    raise OSError(f"SHA-256 read-back mismatch for translation Markdown {md_key}")
-                readback_sc = self.store.get_text(sidecar_key)
-                if readback_sc is None or compute_sha256_text(readback_sc) != written_sidecar_sha:
-                    raise OSError(
-                        f"SHA-256 read-back mismatch for translation sidecar {sidecar_key}"
-                    )
+            if use_server_checksum:
+                self.store.put_text(
+                    md_key,
+                    doc["markdown_body"],
+                    content_type="text/markdown; charset=utf-8",
+                    verify_checksum=True,
+                )
+                self.store.put_json(
+                    sidecar_key,
+                    doc["sidecar"],
+                    verify_checksum=True,
+                )
+            else:
+                written_md_sha = self.store.put_text(
+                    md_key,
+                    doc["markdown_body"],
+                    content_type="text/markdown; charset=utf-8",
+                )
+                written_sidecar_sha = self.store.put_json(sidecar_key, doc["sidecar"])
+                if verify_readback:
+                    readback_md = self.store.get_text(md_key)
+                    if readback_md is None or compute_sha256_text(readback_md) != written_md_sha:
+                        raise OSError(
+                            f"SHA-256 read-back mismatch for translation Markdown {md_key}"
+                        )
+                    readback_sc = self.store.get_text(sidecar_key)
+                    if readback_sc is None or compute_sha256_text(readback_sc) != written_sidecar_sha:
+                        raise OSError(
+                            f"SHA-256 read-back mismatch for translation sidecar {sidecar_key}"
+                        )
 
             artifact.content_format = CONTENT_FORMAT_MARKDOWN_V1
             artifact.r2_markdown_key = md_key

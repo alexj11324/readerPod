@@ -21,6 +21,7 @@ import html
 import json
 import re
 import xml.etree.ElementTree as ET
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any, Protocol, Sequence, runtime_checkable
 from urllib.parse import urljoin, urlsplit
@@ -528,13 +529,16 @@ def _fetch_safe_public_text(
 ) -> tuple[int, str, str]:
     """SSRF-guarded bounded HTTP GET returning (status_code, content_type, decoded_text)."""
     current_url = assert_safe_public_url(url, resolve_dns=resolve_dns)
-    owns_client = client is None
-    http = client or httpx.Client(
-        timeout=timeout_seconds,
-        follow_redirects=False,
-        headers={"User-Agent": "ReaderPodBot/0.1 (+https://getreaderpod.app)"},
+    http_cm = (
+        nullcontext(client)
+        if client is not None
+        else httpx.Client(
+            timeout=timeout_seconds,
+            follow_redirects=False,
+            headers={"User-Agent": "ReaderPodBot/0.1 (+https://getreaderpod.app)"},
+        )
     )
-    try:
+    with http_cm as http:
         hops = 0
         while True:
             resp = http.get(current_url)
@@ -552,9 +556,6 @@ def _fetch_safe_public_text(
                 raise RuntimeError("Publisher transcript exceeds maximum size limit.")
             content_type = resp.headers.get("content-type", "")
             return resp.status_code, content_type, raw_bytes.decode("utf-8", errors="replace")
-    finally:
-        if owns_client:
-            http.close()
 
 
 @dataclass(frozen=True)
@@ -693,53 +694,63 @@ class PublisherPodcastTranscriptProvider:
         del external_media_id
         candidate_link: PodcastTranscriptLink | None = None
 
-        if self.transcript_url:
-            candidate_link = select_best_transcript_link(
-                [
-                    PodcastTranscriptLink(
-                        url=self.transcript_url,
-                        mime_type=self.transcript_type or "",
-                        language=audio_language_hint,
-                    )
-                ],
-                preferred_language=audio_language_hint,
-                resolve_dns=self.resolve_dns,
+        http_cm = (
+            nullcontext(self._client)
+            if self._client is not None
+            else httpx.Client(
+                timeout=self.timeout_seconds,
+                follow_redirects=False,
+                headers={"User-Agent": "ReaderPodBot/0.1 (+https://getreaderpod.app)"},
             )
+        )
+        with http_cm as http_client:
+            if self.transcript_url:
+                candidate_link = select_best_transcript_link(
+                    [
+                        PodcastTranscriptLink(
+                            url=self.transcript_url,
+                            mime_type=self.transcript_type or "",
+                            language=audio_language_hint,
+                        )
+                    ],
+                    preferred_language=audio_language_hint,
+                    resolve_dns=self.resolve_dns,
+                )
+                if candidate_link is None:
+                    raise UnsafeURLError(f"Unsafe publisher transcript URL: {self.transcript_url}")
+            elif self.rss_feed_url:
+                status, _ct, rss_xml = _fetch_safe_public_text(
+                    self.rss_feed_url,
+                    client=http_client,
+                    timeout_seconds=self.timeout_seconds,
+                    resolve_dns=self.resolve_dns,
+                )
+                if status in {404, 410}:
+                    return []
+                if status >= 400:
+                    raise RuntimeError(f"RSS feed fetch failed with HTTP {status}")
+                links = extract_rss_podcast_transcript_links(
+                    rss_xml,
+                    episode_audio_url=self.episode_audio_url or url,
+                    episode_guid=self.episode_guid,
+                    episode_title=self.episode_title,
+                    base_url=self.rss_feed_url,
+                )
+                candidate_link = select_best_transcript_link(
+                    links,
+                    preferred_language=audio_language_hint,
+                    resolve_dns=self.resolve_dns,
+                )
+
             if candidate_link is None:
-                raise UnsafeURLError(f"Unsafe publisher transcript URL: {self.transcript_url}")
-        elif self.rss_feed_url:
-            status, _ct, rss_xml = _fetch_safe_public_text(
-                self.rss_feed_url,
-                client=self._client,
+                return []
+
+            status, resp_ct, body = _fetch_safe_public_text(
+                candidate_link.url,
+                client=http_client,
                 timeout_seconds=self.timeout_seconds,
                 resolve_dns=self.resolve_dns,
             )
-            if status in {404, 410}:
-                return []
-            if status >= 400:
-                raise RuntimeError(f"RSS feed fetch failed with HTTP {status}")
-            links = extract_rss_podcast_transcript_links(
-                rss_xml,
-                episode_audio_url=self.episode_audio_url or url,
-                episode_guid=self.episode_guid,
-                episode_title=self.episode_title,
-                base_url=self.rss_feed_url,
-            )
-            candidate_link = select_best_transcript_link(
-                links,
-                preferred_language=audio_language_hint,
-                resolve_dns=self.resolve_dns,
-            )
-
-        if candidate_link is None:
-            return []
-
-        status, resp_ct, body = _fetch_safe_public_text(
-            candidate_link.url,
-            client=self._client,
-            timeout_seconds=self.timeout_seconds,
-            resolve_dns=self.resolve_dns,
-        )
         if status in {404, 410}:
             return []
         if status >= 400:

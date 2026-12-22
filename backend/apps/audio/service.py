@@ -3,7 +3,9 @@ import hashlib
 import hmac
 import json
 import re
+import threading
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -11,8 +13,9 @@ from typing import Any, Protocol
 from uuid import UUID
 
 from django.conf import settings
-from django.db import transaction
-from django.db.models import Sum
+from django.db import connection, transaction
+from django.db.models import Q, Sum, TextField
+from django.db.models.functions import Cast
 from django.utils import timezone
 
 from apps.accounts.membership import has_pro_membership
@@ -32,6 +35,8 @@ from apps.audio.tts_providers import (
     normalize_voice_language,
 )
 from apps.extraction.locators import LOCATOR_ANY_RE as LOCATOR_ID_RE
+from apps.extraction.locators import LOCATOR_TRANSCRIPT_RE
+from apps.extraction.markdown_content import CONTENT_FORMAT_MARKDOWN_V1
 from apps.extraction.models import TranscriptDocument
 from apps.library.models import CanonicalArticle, LibraryItem
 from apps.library.reading import apply_reading_change
@@ -40,6 +45,7 @@ from apps.library.storage import (
     article_content_repo,
     assert_can_read_article,
     content_store,
+    is_failed_fetch,
 )
 from apps.sync.service import append_direct_progress, lock_change_stream, reading_projection
 
@@ -277,6 +283,9 @@ class AudioBinaryStore:
 
     def __init__(self) -> None:
         self._memory: dict[str, bytes] = {}
+        self._client_lock = threading.Lock()
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[str, str, str] | None = None
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -286,15 +295,33 @@ class AudioBinaryStore:
         )
 
     def _client(self) -> Any:
-        import boto3
-
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
-            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
-            region_name="auto",
+        key = (
+            str(settings.CLOUDFLARE_R2_ENDPOINT or ""),
+            str(settings.CLOUDFLARE_R2_ACCESS_KEY_ID or ""),
+            str(settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY or ""),
         )
+        if self._cached_client is not None and self._cached_client_key == key:
+            return self._cached_client
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_client_key == key:
+                return self._cached_client
+            import boto3
+            from botocore.config import Config
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=key[0],
+                aws_access_key_id=key[1],
+                aws_secret_access_key=key[2],
+                region_name="auto",
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=30,
+                    max_pool_connections=32,
+                ),
+            )
+            self._cached_client_key = key
+            return self._cached_client
 
     def put_bytes(self, key: str, data: bytes, content_type: str = "audio/mp4") -> None:
         if self._r2_enabled():
@@ -532,8 +559,44 @@ def load_article_blocks(
     return blocks, translation_version
 
 
-def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> set[str]:
+def _extract_sidecar_locators(sidecar: dict[str, Any]) -> set[str]:
+    locators: set[str] = set()
+    for blk in sidecar.get("blocks") or []:
+        if not isinstance(blk, dict):
+            continue
+        loc = blk.get("locator_id")
+        if loc:
+            locators.add(str(loc))
+        legacy_loc = blk.get("legacy_v1_locator_id")
+        if legacy_loc:
+            locators.add(str(legacy_loc))
+    for alias_key, alias_target in (sidecar.get("locator_aliases") or {}).items():
+        if alias_key:
+            locators.add(str(alias_key))
+        if alias_target:
+            locators.add(str(alias_target))
+    return locators
+
+
+def _collect_article_block_locators(article: CanonicalArticle, user: UserProfile) -> set[str]:
     valid: set[str] = set()
+    state = getattr(article, "access_state", None)
+    if state == "metadata_only" or is_failed_fetch(state, getattr(article, "fallback_reason", None)):
+        return valid
+
+    prefer_md = bool(getattr(settings, "CONTENT_READ_PREFER_MARKDOWN", True))
+    sidecar_key = getattr(article, "r2_sidecar_key", "") or ""
+    if (
+        prefer_md
+        and getattr(article, "content_format", None) == CONTENT_FORMAT_MARKDOWN_V1
+        and sidecar_key
+    ):
+        sidecar = content_store.get_json(sidecar_key)
+        if isinstance(sidecar, dict):
+            valid.update(_extract_sidecar_locators(sidecar))
+            if valid:
+                return valid
+
     payload = article_content_repo.read_article_content(article, requesting_user_id=user.id)
     if payload:
         for blk in payload.get("blocks") or []:
@@ -545,7 +608,11 @@ def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> 
                 valid.add(str(alias_key))
             if alias_target:
                 valid.add(str(alias_target))
+    return valid
 
+
+def _collect_article_transcript_locators(article: CanonicalArticle, user: UserProfile) -> set[str]:
+    valid: set[str] = set()
     transcript_doc = (
         TranscriptDocument.objects.filter(article=article).order_by("-created_at").first()
     )
@@ -564,6 +631,38 @@ def get_valid_article_locators(article: CanonicalArticle, user: UserProfile) -> 
                         valid.add(str(loc))
         except TenantIsolationError:
             pass
+    return valid
+
+
+def get_valid_article_locators(
+    article: CanonicalArticle,
+    user: UserProfile,
+    *,
+    requested_locators: Sequence[str] | None = None,
+) -> set[str]:
+    assert_can_read_article(
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+        requesting_user_id=user.id,
+    )
+    requested = tuple(requested_locators) if requested_locators is not None else ()
+    wants_transcript = (not requested) or any(
+        LOCATOR_TRANSCRIPT_RE.match(loc) for loc in requested
+    )
+    wants_block = (not requested) or any(
+        not LOCATOR_TRANSCRIPT_RE.match(loc) for loc in requested
+    )
+
+    valid: set[str] = set()
+    if wants_block:
+        valid.update(_collect_article_block_locators(article, user))
+
+    if wants_transcript or not valid:
+        valid.update(_collect_article_transcript_locators(article, user))
+
+    if not valid and not wants_block:
+        valid.update(_collect_article_block_locators(article, user))
+
     return valid
 
 
@@ -898,6 +997,7 @@ def request_audio_track(
 
     item = (
         LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
         .filter(id=library_item_id, user=user)
         .first()
     )
@@ -1041,7 +1141,12 @@ def request_audio_track(
 
 
 def get_authorized_audio_track(user: UserProfile, track_id: UUID) -> AudioTrack:
-    track = AudioTrack.objects.select_related("article").filter(id=track_id).first()
+    track = (
+        AudioTrack.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(id=track_id)
+        .first()
+    )
     if track is None:
         raise AudioNotFoundError("Audio track not found.")
     try:
@@ -1144,13 +1249,18 @@ def create_or_upsert_highlight(
 
     item = (
         LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
         .filter(id=library_item_id, user=user)
         .first()
     )
     if item is None:
         raise AudioNotFoundError("Library item not found.")
 
-    valid_locators = get_valid_article_locators(item.article, user)
+    valid_locators = get_valid_article_locators(
+        item.article,
+        user,
+        requested_locators=(start_locator_id, end_locator_id),
+    )
     if valid_locators and (
         start_locator_id not in valid_locators or end_locator_id not in valid_locators
     ):
@@ -1286,36 +1396,62 @@ def list_notebook_entries(
     offset = decode_cursor(cursor)
     qs = (
         Highlight.objects.select_related("article", "library_item")
+        .defer("article__content_json")
         .filter(user=user, deleted_at__isnull=True)
-        .order_by("-updated_at")
+        .order_by("-updated_at", "id")
     )
     if kind:
         qs = qs.filter(kind=kind)
     if color:
         qs = qs.filter(color=color)
 
-    rows = list(qs)
-    if tag and tag.strip():
-        target_tag = tag.strip().lower()
-        rows = [
-            h
-            for h in rows
-            if target_tag in [t.lower() for t in (h.library_item.tags or [])]
-        ]
-
     if q and q.strip():
-        needle = q.strip().lower()
-        rows = [
-            h
-            for h in rows
-            if needle in (h.quoted_text or "").lower()
-            or needle in (h.note_body or "").lower()
-            or needle in (h.article.title or "").lower()
-            or needle in (h.article.source_domain or "").lower()
-        ]
+        needle = q.strip()
+        qs = qs.filter(
+            Q(quoted_text__icontains=needle)
+            | Q(note_body__icontains=needle)
+            | Q(article__title__icontains=needle)
+            | Q(article__source_domain__icontains=needle)
+        )
 
-    page = rows[offset : offset + limit]
-    next_cursor = encode_cursor(offset + limit) if (offset + limit) < len(rows) else None
+    has_tag_filter = bool(tag and tag.strip())
+    if not has_tag_filter:
+        rows = list(qs[offset : offset + limit + 1])
+        page = rows[:limit]
+        next_cursor = encode_cursor(offset + limit) if len(rows) > limit else None
+        return page, next_cursor
+
+    assert tag is not None
+    target_tag = tag.strip().lower()
+    tag_json_utf8 = json.dumps(target_tag, ensure_ascii=False)
+    tag_json_ascii = json.dumps(target_tag, ensure_ascii=True)
+    qs = qs.annotate(_item_tags_text=Cast("library_item__tags", TextField()))
+    tag_q = Q(_item_tags_text__icontains=tag_json_utf8)
+    if tag_json_ascii != tag_json_utf8:
+        tag_q |= Q(_item_tags_text__icontains=tag_json_ascii)
+    if connection.vendor == "postgresql":
+        tag_q |= Q(library_item__tags__contains=[target_tag])
+    qs = qs.filter(tag_q)
+
+    need = offset + limit + 1
+    matched: list[Highlight] = []
+    sql_offset = 0
+    batch_size = min(max(need, limit + 1), 200)
+    while len(matched) < need:
+        batch = list(qs[sql_offset : sql_offset + batch_size])
+        if not batch:
+            break
+        sql_offset += len(batch)
+        for h in batch:
+            if target_tag in [t.lower() for t in (h.library_item.tags or [])]:
+                matched.append(h)
+                if len(matched) >= need:
+                    break
+        if len(batch) < batch_size:
+            break
+
+    page = matched[offset : offset + limit]
+    next_cursor = encode_cursor(offset + limit) if len(matched) > offset + limit else None
     return page, next_cursor
 
 
@@ -1364,7 +1500,7 @@ def get_related_articles(
     *, user: UserProfile, article_id: UUID, limit: int = 5
 ) -> list[dict[str, Any]]:
     """Return honest 'More Like This' candidates backed strictly by real catalog/library items."""
-    source = CanonicalArticle.objects.filter(id=article_id).first()
+    source = CanonicalArticle.objects.defer("content_json").filter(id=article_id).first()
     if source is None:
         return []
     try:
@@ -1376,9 +1512,6 @@ def get_related_articles(
     except TenantIsolationError:
         return []
 
-    user_library_article_ids = set(
-        LibraryItem.objects.filter(user=user).values_list("article_id", flat=True)
-    )
     source_authors = {
         (a.get("name", "") if isinstance(a, dict) else str(a)).strip().lower()
         for a in (source.authors or [])
@@ -1387,12 +1520,13 @@ def get_related_articles(
     source_authors.discard("")
 
     candidates = (
-        CanonicalArticle.objects.filter(visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
+        CanonicalArticle.objects.defer("content_json")
+        .filter(visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC)
         .exclude(id=source.id)
         .order_by("-created_at")[:50]
     )
 
-    results: list[dict[str, Any]] = []
+    selected: list[tuple[CanonicalArticle, str | None, str]] = []
     for cand in candidates:
         cand_authors = {
             (a.get("name", "") if isinstance(a, dict) else str(a)).strip().lower()
@@ -1412,18 +1546,29 @@ def get_related_articles(
             if cand.authors:
                 entry = cand.authors[0]
                 first_author = entry.get("name") if isinstance(entry, dict) else str(entry)
-            results.append(
-                {
-                    "article_id": cand.id,
-                    "title": cand.title,
-                    "translated_title": None,
-                    "source_domain": cand.source_domain,
-                    "author_name": first_author,
-                    "reason_label": reason_label,
-                    "in_user_library": cand.id in user_library_article_ids,
-                }
-            )
-            if len(results) >= limit:
+            selected.append((cand, first_author, reason_label))
+            if len(selected) >= limit:
                 break
 
-    return results
+    if not selected:
+        return []
+
+    candidate_ids = [cand.id for cand, _, _ in selected]
+    user_library_article_ids = set(
+        LibraryItem.objects.filter(
+            user=user, article_id__in=candidate_ids
+        ).values_list("article_id", flat=True)
+    )
+
+    return [
+        {
+            "article_id": cand.id,
+            "title": cand.title,
+            "translated_title": None,
+            "source_domain": cand.source_domain,
+            "author_name": first_author,
+            "reason_label": reason_label,
+            "in_user_library": cand.id in user_library_article_ids,
+        }
+        for cand, first_author, reason_label in selected
+    ]

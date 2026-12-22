@@ -14,6 +14,7 @@ import json
 import os
 import re
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
@@ -290,76 +291,80 @@ class DirectHTTPFetcher:
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
 
-        owns_client = self._client is None
-        client = self._client or httpx.Client(
-            timeout=timeout_seconds,
-            follow_redirects=False,
-            headers={"User-Agent": "ReaderPodBot/0.1 (+https://readerpod.example)"},
+        client_cm = (
+            nullcontext(self._client)
+            if self._client is not None
+            else httpx.Client(
+                timeout=timeout_seconds,
+                follow_redirects=False,
+                headers={"User-Agent": "ReaderPodBot/0.1 (+https://readerpod.example)"},
+            )
         )
         try:
-            hops = 0
-            response: httpx.Response | None = None
-            while True:
-                response = client.get(current_url)
-                if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
-                    hops += 1
-                    if hops > self.max_redirects:
-                        return FetchedDocument(
-                            url=url,
-                            canonical_url=current_url,
-                            source_domain=domain,
-                            status_code=response.status_code,
-                            provider_used=self.provider_name,
-                            error_category="too_many_redirects",
-                            latency_ms=int((time.monotonic() - started) * 1000),
-                        )
-                    next_url = urljoin(current_url, response.headers["location"])
-                    current_url = assert_safe_public_url(next_url, resolve_dns=self.resolve_dns)
-                    domain = (urlsplit(current_url).hostname or "").lower()
-                    continue
-                break
+            with client_cm as client:
+                hops = 0
+                response: httpx.Response | None = None
+                while True:
+                    response = client.get(current_url)
+                    if response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location"):
+                        hops += 1
+                        if hops > self.max_redirects:
+                            return FetchedDocument(
+                                url=url,
+                                canonical_url=current_url,
+                                source_domain=domain,
+                                status_code=response.status_code,
+                                provider_used=self.provider_name,
+                                error_category="too_many_redirects",
+                                latency_ms=int((time.monotonic() - started) * 1000),
+                            )
+                        next_url = urljoin(current_url, response.headers["location"])
+                        current_url = assert_safe_public_url(next_url, resolve_dns=self.resolve_dns)
+                        domain = (urlsplit(current_url).hostname or "").lower()
+                        continue
+                    break
 
-            assert response is not None
-            canonical_url, _ = canonicalize_url(current_url)
-            domain = (urlsplit(canonical_url).hostname or "").lower()
-            content_type = response.headers.get("content-type", "text/html")
+                assert response is not None
+                canonical_url, _ = canonicalize_url(current_url)
+                domain = (urlsplit(canonical_url).hostname or "").lower()
+                content_type = response.headers.get("content-type", "text/html")
 
-            if _is_unsupported_url_or_mime(canonical_url, content_type):
+                if _is_unsupported_url_or_mime(canonical_url, content_type):
+                    return FetchedDocument(
+                        url=url,
+                        canonical_url=canonical_url,
+                        source_domain=domain,
+                        status_code=response.status_code,
+                        content_type=content_type,
+                        provider_used=self.provider_name,
+                        error_category="unsupported_mime",
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                    )
+
+                raw_bytes = response.content
+                if len(raw_bytes) > self.max_bytes:
+                    return FetchedDocument(
+                        url=url,
+                        canonical_url=canonical_url,
+                        source_domain=domain,
+                        status_code=response.status_code,
+                        content_type=content_type,
+                        provider_used=self.provider_name,
+                        error_category="response_too_large",
+                        latency_ms=int((time.monotonic() - started) * 1000),
+                    )
+
                 return FetchedDocument(
                     url=url,
                     canonical_url=canonical_url,
                     source_domain=domain,
                     status_code=response.status_code,
                     content_type=content_type,
+                    html=response.text if response.is_success else "",
                     provider_used=self.provider_name,
-                    error_category="unsupported_mime",
                     latency_ms=int((time.monotonic() - started) * 1000),
+                    cost_units=0.0,
                 )
-
-            raw_bytes = response.content
-            if len(raw_bytes) > self.max_bytes:
-                return FetchedDocument(
-                    url=url,
-                    canonical_url=canonical_url,
-                    source_domain=domain,
-                    status_code=response.status_code,
-                    content_type=content_type,
-                    provider_used=self.provider_name,
-                    error_category="response_too_large",
-                    latency_ms=int((time.monotonic() - started) * 1000),
-                )
-
-            return FetchedDocument(
-                url=url,
-                canonical_url=canonical_url,
-                source_domain=domain,
-                status_code=response.status_code,
-                content_type=content_type,
-                html=response.text if response.is_success else "",
-                provider_used=self.provider_name,
-                latency_ms=int((time.monotonic() - started) * 1000),
-                cost_units=0.0,
-            )
         except UnsafeURLError:
             raise
         except httpx.TimeoutException:
@@ -382,9 +387,6 @@ class DirectHTTPFetcher:
                 error_category="network_error",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        finally:
-            if owns_client:
-                client.close()
 
 
 class FxTwitterProvider:
@@ -451,13 +453,17 @@ class FxTwitterProvider:
 
         screen_name, status_id = parsed_ref
         api_url = f"{self.base_url}/{screen_name}/status/{status_id}"
-        owns_client = self._client is None
-        client = self._client or httpx.Client(
-            timeout=timeout_seconds,
-            headers={"User-Agent": "ReaderPod/1.0", "Accept": "application/json"},
+        client_cm = (
+            nullcontext(self._client)
+            if self._client is not None
+            else httpx.Client(
+                timeout=timeout_seconds,
+                headers={"User-Agent": "ReaderPod/1.0", "Accept": "application/json"},
+            )
         )
         try:
-            resp = client.get(api_url)
+            with client_cm as client:
+                resp = client.get(api_url)
             latency_ms = int((time.monotonic() - started) * 1000)
             if resp.status_code != 200:
                 return FetchedDocument(
@@ -648,9 +654,6 @@ class FxTwitterProvider:
                 error_category="network_error",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        finally:
-            if owns_client:
-                client.close()
 
 
 def _firecrawl_document(
@@ -733,8 +736,11 @@ class FirecrawlLocalProvider:
                 error_category="provider_unconfigured",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=timeout_seconds)
+        client_cm = (
+            nullcontext(self._client)
+            if self._client is not None
+            else httpx.Client(timeout=timeout_seconds)
+        )
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -742,11 +748,12 @@ class FirecrawlLocalProvider:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         try:
-            resp = client.post(
-                self.resolve_scrape_url(self.base_url),
-                headers=headers,
-                json={"url": canonical_url, "formats": ["html", "markdown"], "onlyMainContent": True},
-            )
+            with client_cm as client:
+                resp = client.post(
+                    self.resolve_scrape_url(self.base_url),
+                    headers=headers,
+                    json={"url": canonical_url, "formats": ["html", "markdown"], "onlyMainContent": True},
+                )
             latency_ms = int((time.monotonic() - started) * 1000)
             if not resp.is_success:
                 return FetchedDocument(
@@ -779,9 +786,6 @@ class FirecrawlLocalProvider:
                 error_category="parse_failed",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        finally:
-            if owns_client:
-                client.close()
 
 
 class CloudflareBrowserRunProvider:
@@ -824,13 +828,17 @@ class CloudflareBrowserRunProvider:
                 error_category="provider_unconfigured",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        owns_client = self._client is None
-        client = self._client or httpx.Client(timeout=timeout_seconds)
+        client_cm = (
+            nullcontext(self._client)
+            if self._client is not None
+            else httpx.Client(timeout=timeout_seconds)
+        )
         try:
             headers = {"Content-Type": "application/json"}
             if self._token:
                 headers["Authorization"] = f"Bearer {self._token}"
-            resp = client.post(self.endpoint_url, headers=headers, json={"url": canonical_url})
+            with client_cm as client:
+                resp = client.post(self.endpoint_url, headers=headers, json={"url": canonical_url})
             latency_ms = int((time.monotonic() - started) * 1000)
             if not resp.is_success:
                 return FetchedDocument(
@@ -873,9 +881,6 @@ class CloudflareBrowserRunProvider:
                 error_category="network_error",
                 latency_ms=int((time.monotonic() - started) * 1000),
             )
-        finally:
-            if owns_client:
-                client.close()
 
 
 class FirecrawlProvider:
