@@ -450,6 +450,205 @@ test("P0-4: discover-catalog-sync uses batch size 50, compact O(1) offset checkp
   assert.equal(bucket.store.has(progressKey), false);
 });
 
+test("P0-4 regression: re-ordered retry with identical items_fingerprint restarts safely from offset 0 without skipping items", async (t) => {
+  const bucket = createConditionalR2Bucket();
+  const queue = makeQueueRecorder();
+  const syncKey = "full:reordered-2026-12-22";
+  const items = Array.from({ length: 120 }, (_, i) => makeArticle(i));
+  const fingerprint = await catalogItemsFingerprint(items);
+  const outboxKey = `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
+  const progressKey = `discover/pg_sync_progress/${encodeURIComponent(syncKey)}.json`;
+
+  await bucket.put(
+    outboxKey,
+    JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-22",
+      queued_at: "2026-12-22T05:00:00.000Z",
+      items_fingerprint: fingerprint,
+      captured_items: items,
+      run: { generated_at: "2026-12-22T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    })
+  );
+
+  const postedUrls = new Set();
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    for (const item of payload.items) postedUrls.add(item.canonical_url);
+    return Response.json({
+      ok: true,
+      sync_key: payload.sync_key,
+      run_date: payload.run_date,
+      items_upserted: payload.items.length,
+      blocked_items: 0,
+      skipped_items: 0,
+    });
+  });
+
+  const env = {
+    CONTENT_BUCKET: bucket,
+    IMPORT_QUEUE: queue,
+    BACKEND_ORIGIN: "https://django.example.internal",
+    WORKER_SHARED_SECRET: "secret",
+  };
+
+  // Hop 1 yields after posting items[0..49] and saves completed_offset=50 + items_order_fingerprint
+  await handleDiscoverCatalogPgSyncQueue(
+    [{
+      body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-22", queued_at: "2026-12-22T05:00:00.000Z" },
+      attempts: 1,
+      ack() {},
+      retry() { assert.fail("unexpected retry"); },
+    }],
+    env,
+    [],
+    { maxChunksPerInvocation: 1 }
+  );
+  assert.equal(postedUrls.size, 50);
+  const savedProgress = JSON.parse(bucket.store.get(progressKey).bytes);
+  assert.equal(savedProgress.completed_offset, 50);
+  assert.match(savedProgress.items_order_fingerprint, /^[a-f0-9]{64}$/);
+
+  // Simulate re-ordered item array with the EXACT same item set (same order-invariant items_fingerprint!)
+  const reversedItems = [...items].reverse();
+  assert.equal(await catalogItemsFingerprint(reversedItems), fingerprint);
+  await bucket.put(
+    outboxKey,
+    JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-22",
+      queued_at: "2026-12-22T05:00:00.000Z",
+      items_fingerprint: fingerprint,
+      captured_items: reversedItems,
+      run: { generated_at: "2026-12-22T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    })
+  );
+
+  // Hop 2 sees mismatched items_order_fingerprint -> restarts safely from offset 0 so items[50..119] are never skipped!
+  const hop2Events = [];
+  await handleDiscoverCatalogPgSyncQueue(
+    [{
+      body: queue.sent[0].body,
+      attempts: 1,
+      ack() { hop2Events.push("ack"); },
+      retry() { hop2Events.push("retry"); },
+    }],
+    env,
+    [],
+    { maxChunksPerInvocation: 10 }
+  );
+
+  assert.deepEqual(hop2Events, ["ack"]);
+  assert.equal(postedUrls.size, 120, "100% of items must be posted even if item ordering changed across retry");
+  for (const item of items) {
+    assert.equal(postedUrls.has(item.canonical_url), true, `missing item ${item.canonical_url}`);
+  }
+  assert.equal(bucket.store.has(outboxKey), false);
+});
+
+test("P0-4 regression: legacy non-prefix completed_canonical_urls + mid-batch failure/yield never skips unposted items", async (t) => {
+  const bucket = createConditionalR2Bucket();
+  const queue = makeQueueRecorder();
+  const syncKey = "full:legacy-non-prefix-2026-12-22";
+  const items = Array.from({ length: 150 }, (_, i) => makeArticle(i));
+  const fingerprint = await catalogItemsFingerprint(items);
+  const outboxKey = `discover/pg_sync_outbox/${encodeURIComponent(syncKey)}.json`;
+  const progressKey = `discover/pg_sync_progress/${encodeURIComponent(syncKey)}.json`;
+
+  await bucket.put(
+    outboxKey,
+    JSON.stringify({
+      kind: "discover_catalog_pg_sync",
+      sync_key: syncKey,
+      run_date: "2026-12-22",
+      queued_at: "2026-12-22T05:00:00.000Z",
+      items_fingerprint: fingerprint,
+      captured_items: items,
+      run: { generated_at: "2026-12-22T05:00:00.000Z", completion_time_source: "run_completed_at" },
+    })
+  );
+
+  // Seed legacy non-prefix progress: ONLY items[100..149] are already completed (no completed_offset)
+  const legacyCompletedTail = items.slice(100, 150).map((i) => i.canonical_url);
+  await bucket.put(
+    progressKey,
+    JSON.stringify({
+      kind: "discover_catalog_pg_sync_progress",
+      sync_key: syncKey,
+      items_fingerprint: fingerprint,
+      completed_canonical_urls: legacyCompletedTail,
+      run_replicated: false,
+      updated_at: "2026-12-22T05:01:00.000Z",
+    })
+  );
+
+  const postedUrls = [];
+  let failSecondChunk = true;
+  t.mock.method(globalThis, "fetch", async (_url, init) => {
+    const payload = JSON.parse(init.body);
+    if (failSecondChunk && payload.items[0]?.canonical_url === items[50].canonical_url) {
+      throw new Error("simulated transient failure on chunk 1");
+    }
+    for (const item of payload.items) postedUrls.push(item.canonical_url);
+    return Response.json({
+      ok: true,
+      sync_key: payload.sync_key,
+      run_date: payload.run_date,
+      items_upserted: payload.items.length,
+      blocked_items: 0,
+      skipped_items: 0,
+    });
+  });
+
+  const env = {
+    CONTENT_BUCKET: bucket,
+    IMPORT_QUEUE: queue,
+    BACKEND_ORIGIN: "https://django.example.internal",
+    WORKER_SHARED_SECRET: "secret",
+  };
+
+  // Resume #1: posts items[0..49], then fails on items[50..99] -> must checkpoint completed_offset=50 AND preserve trailing legacyCompletedTail
+  const events1 = [];
+  await handleDiscoverCatalogPgSyncQueue(
+    [{
+      body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-22", queued_at: "2026-12-22T05:00:00.000Z" },
+      attempts: 1,
+      ack() { events1.push("ack"); },
+      retry() { events1.push("retry"); },
+    }],
+    env,
+    []
+  );
+  assert.deepEqual(events1, ["retry"]);
+  assert.equal(postedUrls.length, 50);
+
+  const midProgress = JSON.parse(bucket.store.get(progressKey).bytes);
+  assert.equal(midProgress.completed_offset, 50, "completed_offset must advance strictly by contiguous prefix");
+  assert.equal(midProgress.completed_canonical_urls.length, 50, "trailing legacy URLs >= completed_offset must be preserved");
+  assert.equal(midProgress.completed_canonical_urls[0], items[100].canonical_url);
+
+  // Resume #2: succeeds on items[50..99], skips legacy items[100..149] without re-posting, and completes cleanly
+  failSecondChunk = false;
+  const events2 = [];
+  await handleDiscoverCatalogPgSyncQueue(
+    [{
+      body: { kind: "discover_catalog_pg_sync", sync_key: syncKey, run_date: "2026-12-22", queued_at: "2026-12-22T05:00:00.000Z" },
+      attempts: 2,
+      ack() { events2.push("ack"); },
+      retry() { events2.push("retry"); },
+    }],
+    env,
+    []
+  );
+  assert.deepEqual(events2, ["ack"]);
+  assert.equal(postedUrls.length, 100, "must post exact unposted items[0..99] without skipping 50..99 or re-posting 100..149");
+  assert.deepEqual(postedUrls, items.slice(0, 100).map((i) => i.canonical_url));
+  assert.equal(bucket.store.has(outboxKey), false);
+  assert.equal(bucket.store.has(progressKey), false);
+});
+
 test("P0-2 & P2-2: EditionIndex is memoized per (snapshot, policy.digest), guest section caches digest, and rankRelatedArticles preFiltered avoids redundant filtering", async () => {
   resetDiscoverCacheForTests();
   const bucket = createConditionalR2Bucket();

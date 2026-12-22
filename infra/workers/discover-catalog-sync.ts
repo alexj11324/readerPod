@@ -85,9 +85,11 @@ interface DiscoverCatalogSyncProgressRecord {
   kind: "discover_catalog_pg_sync_progress";
   sync_key: string;
   items_fingerprint: string;
+  /** Order-sensitive digest of `items.map(i => i.canonical_url)` required to apply `completed_offset`. */
+  items_order_fingerprint?: string;
   /** Compact cursor offset into the deterministic point-in-time item list (O(1) R2 checkpoint). */
   completed_offset?: number;
-  /** Legacy URL list retained for backward compatibility when reading older progress records. */
+  /** Legacy URL list retained for backward compatibility when reading older or non-prefix progress records. */
   completed_canonical_urls?: string[];
   run_replicated?: boolean;
   run_fingerprint?: string;
@@ -267,6 +269,10 @@ export async function catalogItemsFingerprint(items: readonly DiscoverCatalogArt
     .map((item) => itemPayload(item))
     .sort((left, right) => String(left.canonical_url).localeCompare(String(right.canonical_url)));
   return sha256Hex(JSON.stringify(payloads));
+}
+
+export async function catalogItemOrderFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
+  return sha256Hex(JSON.stringify(items.map((item) => String(item.canonical_url || ""))));
 }
 
 export async function catalogItemIdentityFingerprint(items: readonly DiscoverCatalogArticle[]): Promise<string> {
@@ -1005,7 +1011,9 @@ async function syncCatalogItemsToPostgres(
   run?: Record<string, unknown> | null,
   options: {
     itemsFingerprint?: string;
+    itemsOrderFingerprint?: string;
     completedOffset?: number;
+    remainingLegacyCompleted?: ReadonlySet<string>;
     runReplicated?: boolean;
     runFingerprint?: string | null;
     projectionVersion?: string;
@@ -1015,8 +1023,11 @@ async function syncCatalogItemsToPostgres(
   if (!backendConfigured(env)) return "replicated";
   const sourceBySlug = new Map(sources.map((source) => [source.slug, source]));
   const facts = await rssOnlyOrigins(env.CONTENT_BUCKET);
-  const completedBeforeResume = options.completedOffset ?? 0;
-  let completedOffset = completedBeforeResume;
+  let completedOffset = options.completedOffset ?? 0;
+  const legacyCompleted = options.remainingLegacyCompleted ?? new Set<string>();
+  while (completedOffset < items.length && legacyCompleted.has(items[completedOffset].canonical_url)) {
+    completedOffset += 1;
+  }
   let runReplicated = options.runReplicated === true;
   let superseded: string | undefined;
   let firstPostedChunk = true;
@@ -1024,14 +1035,29 @@ async function syncCatalogItemsToPostgres(
   let chunksSinceFlush = 0;
   const maxChunksPerInvocation = Math.max(1, options.maxChunksPerInvocation ?? DJANGO_SYNC_MAX_CHUNKS_PER_INVOCATION);
 
+  const trailingLegacyUrls = (): string[] => {
+    if (legacyCompleted.size === 0 || completedOffset >= items.length) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (let i = completedOffset; i < items.length; i += 1) {
+      const url = items[i].canonical_url;
+      if (legacyCompleted.has(url) && !seen.has(url)) {
+        seen.add(url);
+        out.push(url);
+      }
+    }
+    return out;
+  };
+
   const writeProgress = async () => {
     if (!options.itemsFingerprint) return;
     await writeCatalogSyncProgressRecord(env, {
       kind: "discover_catalog_pg_sync_progress",
       sync_key: syncKey,
       items_fingerprint: options.itemsFingerprint,
+      items_order_fingerprint: options.itemsOrderFingerprint,
       completed_offset: completedOffset,
-      completed_canonical_urls: [],
+      completed_canonical_urls: trailingLegacyUrls(),
       run_replicated: runReplicated || undefined,
       run_fingerprint: options.runFingerprint || undefined,
       source_capture_superseded: superseded,
@@ -1060,16 +1086,27 @@ async function syncCatalogItemsToPostgres(
     }
     await writeProgress();
   };
-  if (items.length === 0) {
+  if (completedOffset >= items.length) {
     await postFinalRun();
     return superseded ? "superseded" : "replicated";
   }
-  for (let offset = 0; offset < items.length; offset += DJANGO_SYNC_BATCH_SIZE) {
+  while (completedOffset < items.length) {
+    const chunk: DiscoverCatalogArticle[] = [];
+    let nextOffset = completedOffset;
+    while (nextOffset < items.length && chunk.length < DJANGO_SYNC_BATCH_SIZE) {
+      const candidate = items[nextOffset];
+      nextOffset += 1;
+      if (legacyCompleted.has(candidate.canonical_url)) continue;
+      chunk.push(candidate);
+    }
+    if (chunk.length === 0) {
+      completedOffset = nextOffset;
+      break;
+    }
     if (chunksPostedThisInvocation >= maxChunksPerInvocation) {
       if (chunksSinceFlush > 0) await writeProgress();
       return "yielded";
     }
-    const chunk = items.slice(offset, offset + DJANGO_SYNC_BATCH_SIZE);
     const chunkSourcePayloads = (syncKey.startsWith("free-refresh:manual:") ? [] : Array.from(
       new Set(chunk.map((item) => item.source_slug))
     ))
@@ -1080,7 +1117,7 @@ async function syncCatalogItemsToPostgres(
     try {
       await postBatchToDjango(env, {
         run_date: runDate,
-        sync_key: `${syncKey}:chunk:${Math.floor((completedBeforeResume + offset) / DJANGO_SYNC_BATCH_SIZE)}`,
+        sync_key: `${syncKey}:chunk:${Math.floor(completedOffset / DJANGO_SYNC_BATCH_SIZE)}`,
         projection_version: options.projectionVersion,
         sources: chunkSourcePayloads,
         items: chunk.map(itemPayload),
@@ -1092,7 +1129,10 @@ async function syncCatalogItemsToPostgres(
       }
       throw error;
     }
-    completedOffset += chunk.length;
+    completedOffset = nextOffset;
+    while (completedOffset < items.length && legacyCompleted.has(items[completedOffset].canonical_url)) {
+      completedOffset += 1;
+    }
     runReplicated = runReplicated || includeRun;
     firstPostedChunk = false;
     chunksPostedThisInvocation += 1;
@@ -1333,41 +1373,43 @@ export async function handleDiscoverCatalogPgSyncQueue(
       }
       const progressRecord = await readCatalogSyncProgressRecord(env, body.sync_key);
       const progressApplies = progressRecord?.items_fingerprint === itemsFingerprint;
+      const itemsOrderFingerprint = await catalogItemOrderFingerprint(items);
+      const orderMatches = progressApplies && progressRecord?.items_order_fingerprint === itemsOrderFingerprint;
       const legacyCompletedUrls = new Set(
         progressApplies && Array.isArray(progressRecord.completed_canonical_urls)
           ? progressRecord.completed_canonical_urls
           : []
       );
-      let completedOffset = 0;
-      let pendingItems: DiscoverCatalogArticle[];
-      if (
-        progressApplies &&
-        typeof progressRecord.completed_offset === "number" &&
+      let completedOffset =
+        orderMatches &&
+        typeof progressRecord?.completed_offset === "number" &&
         Number.isSafeInteger(progressRecord.completed_offset) &&
         progressRecord.completed_offset >= 0 &&
         progressRecord.completed_offset <= items.length
-      ) {
-        completedOffset = progressRecord.completed_offset;
-        const remainingSlice = items.slice(completedOffset);
-        pendingItems = legacyCompletedUrls.size
-          ? remainingSlice.filter((item) => !legacyCompletedUrls.has(item.canonical_url))
-          : remainingSlice;
-      } else if (legacyCompletedUrls.size > 0) {
-        pendingItems = items.filter((item) => !legacyCompletedUrls.has(item.canonical_url));
-        completedOffset = items.length - pendingItems.length;
-      } else {
-        pendingItems = items;
+          ? progressRecord.completed_offset
+          : 0;
+      while (completedOffset < items.length && legacyCompletedUrls.has(items[completedOffset].canonical_url)) {
+        completedOffset += 1;
+      }
+      const remainingLegacyCompleted = new Set<string>();
+      if (legacyCompletedUrls.size > 0) {
+        for (let i = completedOffset; i < items.length; i += 1) {
+          const url = items[i].canonical_url;
+          if (legacyCompletedUrls.has(url)) remainingLegacyCompleted.add(url);
+        }
       }
       const result = await syncCatalogItemsToPostgres(
         env,
-        pendingItems,
+        items,
         sources,
         body.run_date,
         body.sync_key,
         replicatedRun,
         {
           itemsFingerprint,
+          itemsOrderFingerprint,
           completedOffset,
+          remainingLegacyCompleted,
           runReplicated: progressApplies
             && progressRecord?.run_replicated === true
             && progressRecord?.run_fingerprint === runFingerprint,
