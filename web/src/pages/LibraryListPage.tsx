@@ -16,6 +16,7 @@ import { ArticleRow, type RowDensity } from '../components/ArticleRow';
 import { BrowserSaveGuideModal } from '../components/BrowserSaveGuideModal';
 import { SaveUrlModal } from '../components/SaveUrlModal';
 import { useApi } from '../lib/useApi';
+import { useSidebar } from '../lib/sidebar';
 import { useToast } from '../lib/toast';
 import type {
   FeedSubscription,
@@ -100,6 +101,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
   const api = useApi();
   const navigate = useNavigate();
   const { showToast } = useToast();
+  const { queueUnreadCount: sidebarQueueUnread, setQueueUnreadCount } = useSidebar();
   const { tag: rawTag, domain: rawDomain, format: rawFormat } = useParams<{
     tag?: string;
     domain?: string;
@@ -223,9 +225,9 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
   }, [items, view, segment]);
 
   const queueUnreadCount = useMemo(() => {
-    if (view !== 'queue' || loading) return undefined;
+    if (view !== 'queue' || loading || sourceType) return undefined;
     return items.filter((i) => !i.is_completed && i.progress_ratio < 0.95).length;
-  }, [items, view, loading]);
+  }, [items, view, loading, sourceType]);
 
   const hasActiveFilter = Boolean(sourceType);
   const showBrowserSaveTip = view === 'queue' && segment === 'unread' && !tipDismissed && !hasActiveFilter;
@@ -277,6 +279,9 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           res.library_item,
           ...prev.filter((i) => i.id !== res.library_item.id),
         ]);
+        if (sourceType && typeof sidebarQueueUnread === 'number') {
+          setQueueUnreadCount(sidebarQueueUnread + 1);
+        }
       }
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Unable to save link');
@@ -739,8 +744,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
         onClose={() => setSaveModalOpen(false)}
         onSaved={(savedItem, deduplicated) => {
           showToast(deduplicated ? 'Already in your library' : 'Saved to Queue');
-          if (!deduplicated && (view === 'queue' || !queryState)) {
-            setItems((prev) => [savedItem, ...prev.filter((i) => i.id !== savedItem.id)]);
+          if (!deduplicated) {
+            if (view === 'queue' || !queryState) {
+              setItems((prev) => [savedItem, ...prev.filter((i) => i.id !== savedItem.id)]);
+            }
+            if ((view !== 'queue' || sourceType) && typeof sidebarQueueUnread === 'number') {
+              setQueueUnreadCount(sidebarQueueUnread + 1);
+            }
           }
         }}
       />

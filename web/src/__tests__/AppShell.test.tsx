@@ -1,8 +1,9 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { AppShell } from '../components/AppShell';
+import { LibraryListPage } from '../pages/LibraryListPage';
 import { ReaderPage } from '../pages/ReaderPage';
 import { SidebarProvider } from '../lib/sidebar';
 import { ThemeProvider } from '../lib/theme';
@@ -239,9 +240,169 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
 
     await user.click(screen.getByTestId('sidebar-mobile-backdrop'));
     expect(screen.queryByTestId('app-sidebar')).not.toBeInTheDocument();
+
+    // Reopen and verify Escape closes the mobile slide-over drawer
+    await user.click(screen.getByTestId('mobile-menu-button'));
+    expect(screen.getByTestId('app-sidebar')).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByTestId('app-sidebar')).not.toBeInTheDocument();
   });
 
-  it('ReaderPage defaults with sidebar collapsed and toggles Left Sidebar cleanly alongside `< Queue` and Notebook', async () => {
+  it('handles `/` and Cmd/Ctrl+K shortcuts outside editable fields without hijacking input, textarea, or contenteditable', () => {
+    function LocationEcho() {
+      const loc = useLocation();
+      return <div data-testid="current-path">{loc.pathname}</div>;
+    }
+
+    render(
+      <ThemeProvider>
+        <SidebarProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/queue']}>
+              <Routes>
+                <Route
+                  path="/queue"
+                  element={
+                    <AppShell queueUnreadCount={2}>
+                      <LocationEcho />
+                      <input aria-label="Text input" />
+                      <textarea aria-label="Note textarea" />
+                      <div
+                        contentEditable="true"
+                        suppressContentEditableWarning
+                        data-testid="editable-div"
+                      >
+                        <span data-testid="editable-child">Draft text</span>
+                      </div>
+                    </AppShell>
+                  }
+                />
+                <Route
+                  path="/search"
+                  element={
+                    <AppShell queueUnreadCount={2}>
+                      <LocationEcho />
+                      <input data-testid="search-library-input" aria-label="Search your library" />
+                    </AppShell>
+                  }
+                />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </SidebarProvider>
+      </ThemeProvider>,
+    );
+
+    // Must NOT hijack typing inside <input>, <textarea>, or contenteditable (including child node)
+    const input = screen.getByLabelText('Text input');
+    const textarea = screen.getByLabelText('Note textarea');
+    const editableDiv = screen.getByTestId('editable-div');
+    const editableChild = screen.getByTestId('editable-child');
+
+    for (const target of [input, textarea, editableDiv, editableChild]) {
+      fireEvent.keyDown(target, { key: '/' });
+      fireEvent.keyDown(target, { key: 'k', metaKey: true });
+      fireEvent.keyDown(target, { key: 'k', ctrlKey: true });
+      expect(screen.getByTestId('current-path')).toHaveTextContent('/queue');
+    }
+
+    // Outside editable fields, `/` navigates to /search
+    fireEvent.keyDown(window, { key: '/' });
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/search');
+
+    // When already on /search, Cmd+K and Ctrl+K focus the search input
+    const searchInput = screen.getByTestId('search-library-input');
+    searchInput.blur();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(searchInput);
+
+    searchInput.blur();
+    fireEvent.keyDown(window, { key: 'k', ctrlKey: true });
+    expect(document.activeElement).toBe(searchInput);
+  });
+
+  it('navigates to /search on Cmd+K / Ctrl+K from non-search routes outside inputs', () => {
+    function LocationEcho() {
+      const loc = useLocation();
+      return <div data-testid="current-path">{loc.pathname}</div>;
+    }
+
+    render(
+      <ThemeProvider>
+        <SidebarProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/feeds']}>
+              <Routes>
+                <Route
+                  path="/feeds"
+                  element={
+                    <AppShell queueUnreadCount={1}>
+                      <LocationEcho />
+                    </AppShell>
+                  }
+                />
+                <Route
+                  path="/search"
+                  element={
+                    <AppShell queueUnreadCount={1}>
+                      <LocationEcho />
+                    </AppShell>
+                  }
+                />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </SidebarProvider>
+      </ThemeProvider>,
+    );
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(screen.getByTestId('current-path')).toHaveTextContent('/search');
+  });
+
+  it('preserves global sidebar Queue unread badge when filtering Queue by sourceType', async () => {
+    const user = userEvent.setup();
+    const secondItem: LibraryItem = {
+      ...SAMPLE_ITEM,
+      id: 'item-2',
+      article_id: 'art-2',
+      article: {
+        ...SAMPLE_ITEM.article,
+        id: 'art-2',
+        title: 'Second Unread Essay',
+      },
+    };
+
+    globalThis.fetch = vi.fn(async (input) => {
+      const url = String(input);
+      if (url.includes('/v1/library/items')) {
+        const parsed = new URL(url, 'http://localhost');
+        const st = parsed.searchParams.get('source_type');
+        const items = st === 'pdf' ? [] : [SAMPLE_ITEM, secondItem];
+        return new Response(JSON.stringify({ items, next_cursor: null }), { status: 200 });
+      }
+      if (url.includes('/v1/reader-audio/notebook/annotations')) {
+        return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    renderWithProviders(<LibraryListPage view="queue" />, '/queue');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('nav-queue-count')).toHaveTextContent('2');
+    });
+
+    // Apply PDF content type filter (returns 0 items) — global Queue unread badge must stay 2!
+    await user.selectOptions(screen.getByLabelText('Content type filter'), 'pdf');
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-empty-state')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('nav-queue-count')).toHaveTextContent('2');
+  });
+
+  it('ReaderPage defaults with sidebar collapsed, toggles Left Sidebar, and supports `/` & Cmd+K without hijacking inputs', async () => {
     const user = userEvent.setup();
     globalThis.fetch = vi.fn(async (input) => {
       const url = String(input);
@@ -257,7 +418,20 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
       return new Response('{}', { status: 200 });
     });
 
-    renderWithProviders(<ReaderPage />, '/item/item-1');
+    render(
+      <ThemeProvider>
+        <SidebarProvider>
+          <ToastProvider>
+            <MemoryRouter initialEntries={['/item/item-1?notebook=1']}>
+              <Routes>
+                <Route path="/item/:id" element={<ReaderPage />} />
+                <Route path="/search" element={<div data-testid="search-route-reached">Search</div>} />
+              </Routes>
+            </MemoryRouter>
+          </ToastProvider>
+        </SidebarProvider>
+      </ThemeProvider>,
+    );
 
     await waitFor(() => {
       expect(screen.getByTestId('editorial-article')).toBeInTheDocument();
@@ -276,5 +450,15 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
     // Toggle sidebar closed with `[` shortcut
     fireEvent.keyDown(window, { key: '[' });
     expect(screen.queryByTestId('app-sidebar')).not.toBeInTheDocument();
+
+    // Shortcuts inside Notebook textarea must NOT navigate away
+    const noteArea = screen.getByTestId('notebook-article-note');
+    fireEvent.keyDown(noteArea, { key: '/' });
+    fireEvent.keyDown(noteArea, { key: 'k', metaKey: true });
+    expect(screen.getByTestId('editorial-article')).toBeInTheDocument();
+
+    // Outside inputs, `/` navigates cleanly to /search
+    fireEvent.keyDown(window, { key: '/' });
+    expect(screen.getByTestId('search-route-reached')).toBeInTheDocument();
   });
 });

@@ -4,7 +4,7 @@ import { ChevronRight, Menu, PanelLeftOpen, Plus } from 'lucide-react';
 import { AppSidebar } from './AppSidebar';
 import { BrandMark } from './BrandMark';
 import { SaveUrlModal } from './SaveUrlModal';
-import { useSidebar } from '../lib/sidebar';
+import { isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useToast } from '../lib/toast';
 import { useApi } from '../lib/useApi';
 import type { LibraryItem } from '../types/api';
@@ -21,17 +21,6 @@ interface AppShellProps {
   onItemSaved?: (item: LibraryItem, deduplicated: boolean) => void;
   onOpenSaveModal?: () => void;
   maxWidthClass?: string;
-}
-
-function isEditableTarget(el: EventTarget | null): boolean {
-  if (!(el instanceof HTMLElement)) return false;
-  const tag = el.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    el.isContentEditable
-  );
 }
 
 /**
@@ -104,26 +93,34 @@ export function AppShell({
 
   // Global keyboard shortcuts: `[` toggles sidebar, `/` or Cmd/Ctrl+K jumps to Search, Esc closes mobile drawer
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
-        e.preventDefault();
-        if (location.pathname === '/search') {
-          const input = document.querySelector<HTMLInputElement>(
-            '[data-testid="search-library-input"]',
-          );
-          input?.focus();
-        } else {
-          navigate('/search', { state: { focusSearch: true } });
-        }
-        return;
+    const focusOrNavigateSearch = () => {
+      if (location.pathname === '/search') {
+        const input = document.querySelector<HTMLInputElement>(
+          '[data-testid="search-library-input"]',
+        );
+        input?.focus();
+      } else {
+        navigate('/search', { state: { focusSearch: true } });
       }
+    };
 
+    const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && mobileOpen) {
         setMobileOpen(false);
         return;
       }
 
-      if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) {
+      if (e.isComposing || e.defaultPrevented || isEditableTarget(e.target)) {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        focusOrNavigateSearch();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) {
         return;
       }
 
@@ -136,14 +133,7 @@ export function AppShell({
         }
       } else if (e.key === '/') {
         e.preventDefault();
-        if (location.pathname === '/search') {
-          const input = document.querySelector<HTMLInputElement>(
-            '[data-testid="search-library-input"]',
-          );
-          input?.focus();
-        } else {
-          navigate('/search', { state: { focusSearch: true } });
-        }
+        focusOrNavigateSearch();
       }
     };
 

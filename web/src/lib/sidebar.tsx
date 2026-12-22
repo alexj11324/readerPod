@@ -2,6 +2,28 @@ import React, { createContext, useCallback, useContext, useMemo, useState } from
 
 const SIDEBAR_STORAGE_KEY = 'readerpod.sidebarOpen';
 
+/**
+ * Returns true if the event target is an editable form control or inside a
+ * contenteditable region (hardened for both real browsers and jsdom).
+ */
+export function isEditableTarget(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element
+      ? target
+      : target instanceof Node
+        ? target.parentElement
+        : null;
+  if (!el) return false;
+  const tag = el.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el instanceof HTMLElement && el.isContentEditable) return true;
+  return Boolean(
+    el.closest(
+      '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+    ),
+  );
+}
+
 export interface SidebarContextValue {
   desktopOpen: boolean;
   setDesktopOpen: (next: boolean) => void;

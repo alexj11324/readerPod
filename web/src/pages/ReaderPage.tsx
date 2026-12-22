@@ -25,7 +25,7 @@ import {
   formatPublishDate,
 } from '../lib/format';
 import { sanitizeLinkHref } from '../lib/highlightRenderer';
-import { useSidebar } from '../lib/sidebar';
+import { isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useTheme } from '../lib/theme';
 import { useToast } from '../lib/toast';
 import { computeSelectionAnchor, type SelectionAnchor } from '../lib/utf16';
@@ -70,17 +70,6 @@ function generateUuid(): string {
     const v = c === 'x' ? r : (r & 0x3) | 0x8;
     return v.toString(16);
   });
-}
-
-function isEditableElement(el: EventTarget | null): boolean {
-  if (!(el instanceof HTMLElement)) return false;
-  const tag = el.tagName;
-  return (
-    tag === 'INPUT' ||
-    tag === 'TEXTAREA' ||
-    tag === 'SELECT' ||
-    el.isContentEditable
-  );
 }
 
 /**
@@ -361,16 +350,24 @@ export function ReaderPage() {
     }
   }, []);
 
-  // Keyboard shortcuts: [ sidebar, H highlight, U underline, N highlight + note, E archive, Esc dismiss
+  // Keyboard shortcuts: [ sidebar, / & Cmd/Ctrl+K search, H highlight, U underline, N highlight + note, E archive, Esc dismiss
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (isEditableElement(e.target)) {
-        if (e.key === 'Escape') {
-          (e.target as HTMLElement).blur();
+      if (e.isComposing || e.defaultPrevented) return;
+      if (isEditableTarget(e.target)) {
+        if (e.key === 'Escape' && e.target instanceof HTMLElement) {
+          e.target.blur();
         }
         return;
       }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        navigate('/search', { state: { focusSearch: true } });
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
 
       if (e.key === 'Escape') {
         if (selectionAnchor) {
@@ -391,6 +388,12 @@ export function ReaderPage() {
       if (e.key === '[') {
         e.preventDefault();
         toggleReaderSidebar();
+        return;
+      }
+
+      if (e.key === '/') {
+        e.preventDefault();
+        navigate('/search', { state: { focusSearch: true } });
         return;
       }
 
@@ -422,6 +425,7 @@ export function ReaderPage() {
     typographyOpen,
     mobileSidebarOpen,
     notebookOpen,
+    navigate,
     toggleReaderSidebar,
     createHighlightFromAnchor,
     handleToggleArchive,
@@ -625,7 +629,7 @@ export function ReaderPage() {
                     : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                 ].join(' ')}
               >
-                {desktopSidebarOpen ? (
+                {desktopSidebarOpen || mobileSidebarOpen ? (
                   <PanelLeftClose className="h-4 w-4" />
                 ) : (
                   <PanelLeft className="h-4 w-4" />
