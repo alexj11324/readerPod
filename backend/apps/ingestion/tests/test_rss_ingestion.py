@@ -358,7 +358,9 @@ def test_etag_last_modified_incremental_poll_and_dedup(users):
     assert res_304.entries_created == 0
     assert seen_headers == [('"etag-v1"', "Mon, 07 Dec 2026 10:00:00 GMT")]
     feed.refresh_from_db()
-    assert feed.next_poll_at == t0 + timedelta(minutes=60)
+    # Spec 011 FR-005: Free-only direct RSS resolves to 360m (FEED_POLL_FREE_DIRECT_MINUTES).
+    assert feed.poll_interval_minutes == 360
+    assert feed.next_poll_at == t0 + timedelta(minutes=360)
 
     # Second poll: 200 OK with 2 entries -> creates 2 Inbox items and updates ETag
     t1 = t0 + timedelta(hours=1)
@@ -410,6 +412,10 @@ def test_etag_last_modified_incremental_poll_and_dedup(users):
 @pytest.mark.django_db
 def test_exponential_backoff_and_error_recovery(users):
     alice = users["alice"]
+    # Spec 011 FR-005: Pro direct RSS uses 60m base cadence, preserving the exact
+    # 60 -> 120 -> 240 -> 480 exponential backoff progression tested below.
+    alice.pro_entitlement_active = True
+    alice.save(update_fields=["pro_entitlement_active"])
     feed = FeedSource.objects.create(
         canonical_feed_url="https://flaky.example.com/feed.xml",
         title="Flaky Feed",
@@ -2204,3 +2210,942 @@ def test_apply_preextracted_bodyless_non_web_never_writes_empty_r2_or_marks_read
     content_resp = auth_client.get(f"/v1/library/items/{item.id}/content", **_headers("tok-alice"))
     assert content_resp.status_code == 404
     assert content_resp.json()["code"] == "content_not_ready"
+
+
+# ==============================================================================
+# Spec 011 Phase 1A — Cloud Scheduled Feeds Sync (T005, T006, T007, T010)
+# ==============================================================================
+
+
+@pytest.mark.django_db
+def test_spec011_tiered_cadence_resolution_and_env_overrides(monkeypatch, users):
+    """T005: Tiered shared cadence (Pro/Plus/Trial/Grace vs Free x Direct vs RSSHub) & clamped env overrides."""
+    from apps.ingestion.service import (
+        get_poll_interval_minutes,
+        resolve_feed_cadence,
+        resolve_feed_route_kind,
+    )
+    from apps.sync.models import UserEntitlement
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    free_user = users["alice"]
+    pro_user = users["bob"]
+    pro_user.pro_entitlement_active = True
+    pro_user.save(update_fields=["pro_entitlement_active"])
+
+    plus_user = UserProfile.objects.create(clerk_user_id="spec011_plus", email="plus@example.com")
+    UserEntitlement.objects.create(
+        user=plus_user,
+        tier="plus",
+        status=UserEntitlement.Status.ACTIVE,
+        revenuecat_app_user_id=str(plus_user.id),
+        expires_at=now + timedelta(days=30),
+    )
+    grace_user = UserProfile.objects.create(clerk_user_id="spec011_grace", email="grace@example.com")
+    UserEntitlement.objects.create(
+        user=grace_user,
+        tier=UserEntitlement.Tier.PRO,
+        status=UserEntitlement.Status.GRACE_PERIOD,
+        revenuecat_app_user_id=str(grace_user.id),
+        grace_period_expires_at=now + timedelta(days=3),
+    )
+    expired_user = UserProfile.objects.create(clerk_user_id="spec011_expired", email="exp@example.com")
+    UserEntitlement.objects.create(
+        user=expired_user,
+        tier=UserEntitlement.Tier.PRO,
+        status=UserEntitlement.Status.ACTIVE,
+        revenuecat_app_user_id=str(expired_user.id),
+        expires_at=now - timedelta(hours=1),
+    )
+
+    assert resolve_feed_route_kind("https://example.org/rss.xml") == "direct"
+    assert resolve_feed_route_kind("rsshub://sspai/index") == "rsshub"
+    assert resolve_feed_route_kind("RSSHUB://GitHub/trending/daily/any") == "rsshub"
+
+    direct_free = FeedSource.objects.create(canonical_feed_url="https://free.example.org/feed.xml")
+    rsshub_free = FeedSource.objects.create(canonical_feed_url="rsshub://sspai/index")
+    direct_pro = FeedSource.objects.create(canonical_feed_url="https://pro.example.org/feed.xml")
+    rsshub_pro = FeedSource.objects.create(canonical_feed_url="rsshub://github/trending/daily/any")
+    direct_plus = FeedSource.objects.create(canonical_feed_url="https://plus.example.org/feed.xml")
+    direct_grace = FeedSource.objects.create(canonical_feed_url="https://grace.example.org/feed.xml")
+    direct_expired = FeedSource.objects.create(canonical_feed_url="https://expired.example.org/feed.xml")
+    direct_paused_pro = FeedSource.objects.create(canonical_feed_url="https://paused-pro.example.org/feed.xml")
+    direct_error_pro = FeedSource.objects.create(canonical_feed_url="https://error-pro.example.org/feed.xml")
+
+    FeedSubscription.objects.create(user=free_user, feed=direct_free, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=free_user, feed=rsshub_free, status=FeedSubscription.Status.ACTIVE)
+    # Shared feed: both Free and Pro subscribed -> Free inherits Pro cadence at $0 extra cost.
+    FeedSubscription.objects.create(user=free_user, feed=direct_pro, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=direct_pro, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=rsshub_pro, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=plus_user, feed=direct_plus, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=grace_user, feed=direct_grace, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=expired_user, feed=direct_expired, status=FeedSubscription.Status.ACTIVE)
+    # Paused Pro sub does NOT promote a Free feed; Errored Pro sub DOES retain Pro cadence.
+    FeedSubscription.objects.create(user=free_user, feed=direct_paused_pro, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=direct_paused_pro, status=FeedSubscription.Status.PAUSED)
+    FeedSubscription.objects.create(user=pro_user, feed=direct_error_pro, status=FeedSubscription.Status.ERROR)
+
+    assert resolve_feed_cadence(direct_free, now=now) == ("free", "direct", 360)
+    assert resolve_feed_cadence(rsshub_free, now=now) == ("free", "rsshub", 720)
+    assert resolve_feed_cadence(direct_pro, now=now) == ("pro", "direct", 60)
+    assert resolve_feed_cadence(rsshub_pro, now=now) == ("pro", "rsshub", 120)
+    assert resolve_feed_cadence(direct_plus, now=now) == ("pro", "direct", 60)
+    assert resolve_feed_cadence(direct_grace, now=now) == ("pro", "direct", 60)
+    assert resolve_feed_cadence(direct_expired, now=now) == ("free", "direct", 360)
+    assert resolve_feed_cadence(direct_paused_pro, now=now) == ("free", "direct", 360)
+    assert resolve_feed_cadence(direct_error_pro, now=now) == ("pro", "direct", 60)
+
+    # Runtime env-var overrides
+    monkeypatch.setenv("FEED_POLL_PRO_DIRECT_MINUTES", "45")
+    monkeypatch.setenv("FEED_POLL_PRO_RSSHUB_MINUTES", "90")
+    monkeypatch.setenv("FEED_POLL_FREE_DIRECT_MINUTES", "480")
+    monkeypatch.setenv("FEED_POLL_FREE_RSSHUB_MINUTES", "540")
+    assert resolve_feed_cadence(direct_pro, now=now) == ("pro", "direct", 45)
+    assert resolve_feed_cadence(rsshub_pro, now=now) == ("pro", "rsshub", 90)
+    assert resolve_feed_cadence(direct_free, now=now) == ("free", "direct", 480)
+    assert resolve_feed_cadence(rsshub_free, now=now) == ("free", "rsshub", 540)
+
+    # Clamping bounds & invalid fallback
+    monkeypatch.setenv("FEED_POLL_PRO_DIRECT_MINUTES", "5")
+    monkeypatch.setenv("FEED_POLL_PRO_RSSHUB_MINUTES", "999")
+    monkeypatch.setenv("FEED_POLL_FREE_DIRECT_MINUTES", "10")
+    monkeypatch.setenv("FEED_POLL_FREE_RSSHUB_MINUTES", "not-a-number")
+    assert get_poll_interval_minutes("pro", "direct") == 30
+    assert get_poll_interval_minutes("pro", "rsshub") == 240
+    assert get_poll_interval_minutes("free", "direct") == 360
+    assert get_poll_interval_minutes("free", "rsshub") == 720
+
+
+@pytest.mark.django_db
+def test_spec011_subscribe_unsubscribe_orphan_and_revenuecat_entitlement_reconciliation(
+    monkeypatch, settings, users, django_capture_on_commit_callbacks
+):
+    """T005: Subscribe, unsubscribe (orphan deactivation), and RevenueCat promotion/demotion reconcile cadences."""
+    from apps.ingestion.service import subscribe_user_to_feed, unsubscribe_user_from_feed
+    from apps.sync.service import process_revenuecat_webhook
+
+    settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = "PRODUCTION"
+    t0 = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+    alice = users["alice"]  # Free initially
+    bob = users["bob"]  # Free initially
+    pro_peer = UserProfile.objects.create(
+        clerk_user_id="spec011_pro_peer",
+        email="peer@example.com",
+        pro_entitlement_active=True,
+    )
+
+    def ok_fetch(_url: str, _etag: str = "", _lm: str = "") -> FetchedFeedResponse:
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"v1"')
+
+    # 1. Free user subscribes to brand-new direct feed -> 360m cadence scheduled
+    alice_sub = subscribe_user_to_feed(alice, "https://paulgraham.com/rss.xml", fetcher=ok_fetch, now=t0)
+    direct_feed = alice_sub.feed
+    direct_feed.refresh_from_db()
+    assert direct_feed.poll_interval_minutes == 360
+    assert direct_feed.next_poll_at == t0 + timedelta(minutes=360)
+
+    # Also seed a Free-only rsshub:// feed and a flaky feed in backoff (failures=2)
+    rsshub_feed = FeedSource.objects.create(
+        canonical_feed_url="rsshub://sspai/index",
+        title="SSPAI",
+        poll_interval_minutes=720,
+        last_polled_at=t0 - timedelta(hours=3),
+        next_poll_at=t0 + timedelta(hours=9),
+    )
+    FeedSubscription.objects.create(user=alice, feed=rsshub_feed, status=FeedSubscription.Status.ACTIVE)
+
+    backoff_until = t0 + timedelta(hours=12)
+    flaky_feed = FeedSource.objects.create(
+        canonical_feed_url="https://flaky-recon.example.org/feed.xml",
+        poll_interval_minutes=360,
+        consecutive_failures=2,
+        last_polled_at=t0,
+        next_poll_at=backoff_until,
+    )
+    FeedSubscription.objects.create(user=alice, feed=flaky_feed, status=FeedSubscription.Status.ACTIVE)
+
+    # Shared feed also backed by pro_peer -> must remain 60m even when Alice downgrades later.
+    shared_feed = FeedSource.objects.create(
+        canonical_feed_url="https://shared-pro.example.org/feed.xml",
+        poll_interval_minutes=60,
+        last_polled_at=t0,
+        next_poll_at=t0 + timedelta(minutes=60),
+    )
+    FeedSubscription.objects.create(user=alice, feed=shared_feed, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_peer, feed=shared_feed, status=FeedSubscription.Status.ACTIVE)
+
+    # 2. RevenueCat INITIAL_PURCHASE promotes Alice Free -> Pro
+    #    - direct_feed was polled at t0 (next_poll_at=t0+360m); now=t1=t0+10m -> shortened to <= t1+60m
+    #    - rsshub_feed was polled 3h ago (overdue for 2h Pro RSSHub) -> pulled immediately to t1
+    #    - flaky_feed has consecutive_failures=2 -> interval updates to 60m, backoff next_poll_at preserved!
+    t1 = t0 + timedelta(minutes=10)
+    monkeypatch.setattr("apps.sync.service.timezone.now", lambda: t1)
+    future_ms = int((t1 + timedelta(days=30)).timestamp() * 1000)
+    with django_capture_on_commit_callbacks(execute=True):
+        res_up = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-upgrade",
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_010_000,
+                "expiration_at_ms": future_ms,
+            }
+        )
+    assert res_up["status"] == "applied"
+
+    direct_feed.refresh_from_db()
+    rsshub_feed.refresh_from_db()
+    flaky_feed.refresh_from_db()
+    assert direct_feed.poll_interval_minutes == 60
+    assert direct_feed.next_poll_at == t0 + timedelta(minutes=60)  # shortened from t0+360m
+    assert rsshub_feed.poll_interval_minutes == 120
+    assert rsshub_feed.next_poll_at == t1  # overdue under 120m -> immediately due!
+    assert flaky_feed.poll_interval_minutes == 60
+    assert flaky_feed.next_poll_at == backoff_until  # failure backoff NEVER shortened!
+
+    # 3. RevenueCat EXPIRATION demotes Alice Pro -> Free
+    t2 = t0 + timedelta(minutes=20)
+    monkeypatch.setattr("apps.sync.service.timezone.now", lambda: t2)
+    with django_capture_on_commit_callbacks(execute=True):
+        res_down = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-expire",
+                "type": "EXPIRATION",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_020_000,
+                "expiration_at_ms": int((t2 - timedelta(minutes=1)).timestamp() * 1000),
+            }
+        )
+    assert res_down["status"] == "applied"
+
+    direct_feed.refresh_from_db()
+    rsshub_feed.refresh_from_db()
+    shared_feed.refresh_from_db()
+    assert direct_feed.poll_interval_minutes == 360
+    assert direct_feed.next_poll_at == t0 + timedelta(minutes=360)  # relaxed cleanly to Free 6h
+    assert rsshub_feed.poll_interval_minutes == 720
+    assert rsshub_feed.next_poll_at == (t0 - timedelta(hours=3)) + timedelta(minutes=720)
+    # Shared feed still has pro_peer -> stays at Pro 60m!
+    assert shared_feed.poll_interval_minutes == 60
+    assert shared_feed.next_poll_at == t0 + timedelta(minutes=60)
+
+    # 4. Pro peer joins direct_feed -> upgrades to 60m; Pro peer unsubscribes leaving Bob/Alice (Free) -> 360m
+    FeedSubscription.objects.create(user=bob, feed=direct_feed, status=FeedSubscription.Status.ACTIVE)
+    peer_sub = subscribe_user_to_feed(pro_peer, "https://paulgraham.com/rss.xml", now=t2)
+    direct_feed.refresh_from_db()
+    assert direct_feed.poll_interval_minutes == 60
+    assert unsubscribe_user_from_feed(pro_peer, peer_sub.id, now=t2) is True
+    direct_feed.refresh_from_db()
+    assert direct_feed.poll_interval_minutes == 360
+    assert direct_feed.next_poll_at == t0 + timedelta(minutes=360)
+
+    # 5. All remaining subscribers unsubscribe -> orphan deactivation (next_poll_at=None)
+    bob_sub = FeedSubscription.objects.get(user=bob, feed=direct_feed)
+    assert unsubscribe_user_from_feed(bob, bob_sub.id, now=t2) is True
+    assert unsubscribe_user_from_feed(alice, alice_sub.id, now=t2) is True
+    direct_feed.refresh_from_db()
+    assert direct_feed.next_poll_at is None
+    assert direct_feed.poll_interval_minutes == 360
+
+
+@pytest.mark.django_db
+def test_spec011_free_and_rsshub_exponential_backoff_and_zero_ai_jobs(users):
+    """T005: Free & RSSHub exponential backoff caps at 24h and RSS polling enqueues zero AI/TTS/translation jobs."""
+    from apps.ai_companion.models import CoReaderMessage, CoReaderThread
+    from apps.audio.models import AudioTrack
+    from apps.translation.models import TranslationArtifact, TranslationJob
+
+    t0 = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    free_user = users["alice"]
+    pro_user = users["bob"]
+    pro_user.pro_entitlement_active = True
+    pro_user.save(update_fields=["pro_entitlement_active"])
+
+    free_direct = FeedSource.objects.create(canonical_feed_url="https://free-backoff.example.org/rss.xml")
+    FeedSubscription.objects.create(user=free_user, feed=free_direct, status=FeedSubscription.Status.ACTIVE)
+
+    # Free direct base = 360m -> fail 1 = 720m, fail 2 = 1440m (cap), fail 3 = 1440m (cap)
+    r1 = poll_feed_source(free_direct, fetcher=lambda *_: FetchedFeedResponse(status_code=502), now=t0)
+    assert r1.next_poll_at == t0 + timedelta(minutes=720)
+    r2 = poll_feed_source(free_direct, fetcher=lambda *_: FetchedFeedResponse(status_code=502), now=t0)
+    assert r2.next_poll_at == t0 + timedelta(minutes=MAX_BACKOFF_MINUTES)
+    r3 = poll_feed_source(free_direct, fetcher=lambda *_: FetchedFeedResponse(status_code=502), now=t0)
+    assert r3.next_poll_at == t0 + timedelta(minutes=MAX_BACKOFF_MINUTES)
+
+    pro_rsshub = FeedSource.objects.create(canonical_feed_url="rsshub://sspai/backoff")
+    FeedSubscription.objects.create(user=pro_user, feed=pro_rsshub, status=FeedSubscription.Status.ACTIVE)
+    # Pro RSSHub base = 120m -> fail 1 = 240m, fail 2 = 480m, fail 3 = 960m, fail 4 = 1440m (cap)
+    for expected_mins in (240, 480, 960, MAX_BACKOFF_MINUTES):
+        res = poll_feed_source(pro_rsshub, fetcher=lambda *_: FetchedFeedResponse(status_code=503), now=t0)
+        assert res.next_poll_at == t0 + timedelta(minutes=expected_mins)
+
+    # Successful 200 OK poll must create ZERO AI / translation / audio / CoReader jobs or rows!
+    ok_res = poll_feed_source(
+        pro_rsshub,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+        now=t0,
+        create_import_jobs=True,
+    )
+    assert ok_res.status == "ok"
+    assert ok_res.entries_created == 2
+    assert TranslationJob.objects.count() == 0
+    assert TranslationArtifact.objects.count() == 0
+    assert AudioTrack.objects.count() == 0
+    assert CoReaderThread.objects.count() == 0
+    assert CoReaderMessage.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_spec011_rss_ingest_emits_bulk_sync_changelog_and_converges_sync_pull(auth_client, users):
+    """T006: Cloud RSS poll emits bulk SyncChangeLog upserts so GET /v1/sync/pull converges immediately."""
+    from apps.library.models import CanonicalArticle
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    bob = users["bob"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=bob, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    # 1. Poll ingests 2 entries x 2 subscribers = 4 LibraryItems + 4 SyncChangeLog upserts
+    res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"sync-1"'),
+    )
+    assert res.status == "ok"
+    assert res.entries_created == 4
+
+    alice_logs = list(SyncChangeLog.objects.filter(user=alice).order_by("seq"))
+    bob_logs = list(SyncChangeLog.objects.filter(user=bob).order_by("seq"))
+    assert len(alice_logs) == 2
+    assert len(bob_logs) == 2
+    for log in alice_logs:
+        assert log.entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM
+        assert log.operation == SyncChangeLog.Operation.UPSERT
+        assert log.origin_device_id == "cloud-rss-poller"
+        assert log.payload_json["state"] == LibraryItem.State.INBOX
+        assert log.payload_json["saved_via"] == LibraryItem.SavedVia.RSS
+        assert log.payload_json["import_status"] == LibraryItem.ImportStatus.QUEUED
+
+    # 2. GET /v1/sync/pull converges immediately for Alice and isolates Bob's deltas
+    pull_alice = auth_client.get(
+        "/v1/sync/pull?cursor=0&device_id=ios-spec011-alice-1",
+        **_headers("tok-alice"),
+    )
+    assert pull_alice.status_code == 200, pull_alice.content
+    alice_body = pull_alice.json()
+    assert alice_body["resync_required"] is False
+    assert len(alice_body["changes"]) == 2
+    assert {c["entity_type"] for c in alice_body["changes"]} == {"library_item"}
+    assert {c["operation"] for c in alice_body["changes"]} == {"upsert"}
+    assert {c["origin_device_id"] for c in alice_body["changes"]} == {"cloud-rss-poller"}
+    alice_item_ids = set(str(i) for i in LibraryItem.objects.filter(user=alice).values_list("id", flat=True))
+    assert {c["entity_id"] for c in alice_body["changes"]} == alice_item_ids
+    cursor_after_first = alice_body["next_cursor"]
+
+    # 3. Re-polling identical feed is idempotent: zero new SyncChangeLog rows
+    res_dup = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"sync-2"'),
+    )
+    assert res_dup.entries_created == 0
+    assert SyncChangeLog.objects.filter(user=alice).count() == 2
+
+    # 4. Article becomes PUBLIC_FULL with stored content -> next poll updates import_status to READY
+    #    and emits a new SyncChangeLog upsert visible from cursor_after_first!
+    article = CanonicalArticle.objects.get(canonical_url="https://paulgraham.com/greatwork.html")
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.r2_markdown_key = "content/public/greatwork.md"
+    article.save(update_fields=["access_state", "r2_markdown_key"])
+
+    poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"sync-3"'),
+    )
+    pull_delta = auth_client.get(
+        f"/v1/sync/pull?cursor={cursor_after_first}&device_id=ios-spec011-alice-1",
+        **_headers("tok-alice"),
+    )
+    assert pull_delta.status_code == 200
+    delta_changes = pull_delta.json()["changes"]
+    assert len(delta_changes) == 1
+    assert delta_changes[0]["origin_device_id"] == "cloud-rss-poller"
+    assert delta_changes[0]["payload"]["import_status"] == LibraryItem.ImportStatus.READY
+    assert delta_changes[0]["payload"]["article_id"] == str(article.id)
+
+
+@pytest.mark.django_db
+def test_spec011_internal_due_feeds_prioritizes_pro_excludes_orphans_and_paginates(
+    monkeypatch, users, auth_client
+):
+    """T007: GET /v1/internal/feeds/due prioritizes Pro before Free, excludes orphans/paused, paginates cleanly."""
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-spec011-due-secret")
+    headers = {"HTTP_X_WORKER_SECRET": "test-spec011-due-secret"}
+
+    now = timezone.now()
+    free_user = users["alice"]
+    pro_user = users["bob"]
+    pro_user.pro_entitlement_active = True
+    pro_user.save(update_fields=["pro_entitlement_active"])
+
+    # Create feeds in mixed order to prove server ordering is deterministic:
+    # Expected order: pro_null, pro_old, pro_rsshub, free_null, free_old, free_rsshub
+    free_old = FeedSource.objects.create(
+        canonical_feed_url="https://free-old.example.org/rss.xml",
+        etag='"f-old"',
+        last_modified="Mon, 01 Dec 2026 00:00:00 GMT",
+        next_poll_at=now - timedelta(hours=5),
+    )
+    free_null = FeedSource.objects.create(
+        canonical_feed_url="https://free-null.example.org/rss.xml",
+        next_poll_at=None,
+    )
+    free_rsshub = FeedSource.objects.create(
+        canonical_feed_url="rsshub://sspai/free-route",
+        next_poll_at=now - timedelta(minutes=10),
+    )
+    pro_rsshub = FeedSource.objects.create(
+        canonical_feed_url="rsshub://sspai/pro-route",
+        etag='"p-rsshub"',
+        next_poll_at=now - timedelta(minutes=5),
+    )
+    pro_old = FeedSource.objects.create(
+        canonical_feed_url="https://pro-old.example.org/rss.xml",
+        next_poll_at=now - timedelta(hours=2),
+    )
+    pro_null = FeedSource.objects.create(
+        canonical_feed_url="https://pro-null.example.org/rss.xml",
+        next_poll_at=None,
+    )
+    # Excluded feeds: orphan (0 subs), paused-only, and future next_poll_at
+    orphan_feed = FeedSource.objects.create(
+        canonical_feed_url="https://orphan.example.org/rss.xml",
+        next_poll_at=now - timedelta(hours=10),
+    )
+    paused_only_feed = FeedSource.objects.create(
+        canonical_feed_url="https://paused.example.org/rss.xml",
+        next_poll_at=now - timedelta(hours=10),
+    )
+    future_pro_feed = FeedSource.objects.create(
+        canonical_feed_url="https://future-pro.example.org/rss.xml",
+        next_poll_at=now + timedelta(minutes=30),
+    )
+
+    FeedSubscription.objects.create(user=free_user, feed=free_old, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=free_user, feed=free_null, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=free_user, feed=free_rsshub, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=pro_rsshub, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=pro_old, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=pro_null, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=pro_user, feed=paused_only_feed, status=FeedSubscription.Status.PAUSED)
+    FeedSubscription.objects.create(user=pro_user, feed=future_pro_feed, status=FeedSubscription.Status.ACTIVE)
+
+    expected_ids = [
+        str(pro_null.id),
+        str(pro_old.id),
+        str(pro_rsshub.id),
+        str(free_null.id),
+        str(free_old.id),
+        str(free_rsshub.id),
+    ]
+
+    # 1. Full batch check
+    full_resp = auth_client.get("/v1/internal/feeds/due", **headers)
+    assert full_resp.status_code == 200, full_resp.content
+    full_body = full_resp.json()
+    assert full_body["has_more"] is False
+    assert full_body["next_cursor"] is None
+    assert [f["id"] for f in full_body["feeds"]] == expected_ids
+    excluded_ids = {str(orphan_feed.id), str(paused_only_feed.id), str(future_pro_feed.id)}
+    assert excluded_ids.isdisjoint({f["id"] for f in full_body["feeds"]})
+
+    by_id = {f["id"]: f for f in full_body["feeds"]}
+    assert by_id[str(pro_rsshub.id)]["route_kind"] == "rsshub"
+    assert by_id[str(pro_rsshub.id)]["effective_tier"] == "pro"
+    assert by_id[str(pro_rsshub.id)]["etag"] == '"p-rsshub"'
+    assert by_id[str(free_old.id)]["route_kind"] == "direct"
+    assert by_id[str(free_old.id)]["effective_tier"] == "free"
+    assert by_id[str(free_old.id)]["etag"] == '"f-old"'
+    assert by_id[str(free_old.id)]["last_modified"] == "Mon, 01 Dec 2026 00:00:00 GMT"
+    assert by_id[str(free_rsshub.id)]["route_kind"] == "rsshub"
+    assert by_id[str(free_rsshub.id)]["effective_tier"] == "free"
+
+    # 2. Paginate with limit=2 across all 3 pages -> zero skips, zero duplicates
+    collected_ids: list[str] = []
+    cursor: str | None = None
+    pages = 0
+    while True:
+        url = "/v1/internal/feeds/due?limit=2" + (f"&cursor={cursor}" if cursor else "")
+        resp = auth_client.get(url, **headers)
+        assert resp.status_code == 200, resp.content
+        body = resp.json()
+        pages += 1
+        collected_ids.extend(f["id"] for f in body["feeds"])
+        if not body["has_more"]:
+            assert body["next_cursor"] is None
+            break
+        assert body["next_cursor"]
+        cursor = body["next_cursor"]
+        assert pages <= 5
+    assert pages == 3
+    assert collected_ids == expected_ids
+
+    # 3. Keyset pagination remains safe even if page 1 feeds are polled before page 2 is fetched
+    p1 = auth_client.get("/v1/internal/feeds/due?limit=2", **headers).json()
+    assert [f["id"] for f in p1["feeds"]] == expected_ids[:2]
+    # Simulate polling page 1 (advancing their next_poll_at into the future)
+    FeedSource.objects.filter(id__in=[pro_null.id, pro_old.id]).update(
+        next_poll_at=now + timedelta(hours=1)
+    )
+    p2 = auth_client.get(f"/v1/internal/feeds/due?limit=2&cursor={p1['next_cursor']}", **headers).json()
+    assert [f["id"] for f in p2["feeds"]] == expected_ids[2:4]
+
+    # 4. Malformed cursor fails closed with 400; limit > 100 rejected with 422
+    bad_cursor = auth_client.get("/v1/internal/feeds/due?cursor=not-valid-base64!!!", **headers)
+    assert bad_cursor.status_code == 400
+    assert bad_cursor.json()["code"] == "invalid_cursor"
+
+    too_big = auth_client.get("/v1/internal/feeds/due?limit=101", **headers)
+    assert too_big.status_code == 422
+
+
+@pytest.mark.django_db
+def test_spec011_internal_due_feeds_default_batch_capped_at_100(monkeypatch, users, auth_client):
+    """T007: Default GET /v1/internal/feeds/due batch is bounded to <= 100 with has_more/next_cursor."""
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "test-spec011-cap-secret")
+    headers = {"HTTP_X_WORKER_SECRET": "test-spec011-cap-secret"}
+
+    now = timezone.now()
+    alice = users["alice"]
+    feeds = [
+        FeedSource(
+            canonical_feed_url=f"https://cap-{idx:03d}.example.org/rss.xml",
+            next_poll_at=now - timedelta(minutes=200 - idx),
+        )
+        for idx in range(105)
+    ]
+    FeedSource.objects.bulk_create(feeds)
+    FeedSubscription.objects.bulk_create(
+        [
+            FeedSubscription(user=alice, feed=f, status=FeedSubscription.Status.ACTIVE)
+            for f in feeds
+        ]
+    )
+
+    page1 = auth_client.get("/v1/internal/feeds/due", **headers)
+    assert page1.status_code == 200
+    body1 = page1.json()
+    assert len(body1["feeds"]) == 100
+    assert body1["has_more"] is True
+    assert body1["next_cursor"]
+
+    page2 = auth_client.get(f"/v1/internal/feeds/due?cursor={body1['next_cursor']}", **headers)
+    assert page2.status_code == 200
+    body2 = page2.json()
+    assert len(body2["feeds"]) == 5
+    assert body2["has_more"] is False
+    assert body2["next_cursor"] is None
+    assert len({f["id"] for f in body1["feeds"]} | {f["id"] for f in body2["feeds"]}) == 105
+
+
+@pytest.mark.django_db
+def test_spec011_subscriptions_api_additive_health_metadata_and_no_n_plus_1(auth_client, users):
+    """T007: GET /v1/feeds/subscriptions returns additive health fields in O(1) SQL queries."""
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+    free_user = users["alice"]
+    pro_user = users["bob"]
+    pro_user.pro_entitlement_active = True
+    pro_user.save(update_fields=["pro_entitlement_active"])
+
+    direct_feed = FeedSource.objects.create(
+        canonical_feed_url="https://health-direct.example.org/rss.xml",
+        title="Direct Health",
+        site_url="https://health-direct.example.org/",
+        poll_interval_minutes=360,
+        last_polled_at=now - timedelta(minutes=30),
+        next_poll_at=now + timedelta(minutes=330),
+        consecutive_failures=0,
+        last_error_code="",
+    )
+    rsshub_err_feed = FeedSource.objects.create(
+        canonical_feed_url="rsshub://sspai/health",
+        title="SSPAI Health",
+        site_url="https://sspai.com/",
+        poll_interval_minutes=120,
+        last_polled_at=now - timedelta(minutes=15),
+        next_poll_at=now + timedelta(minutes=480),
+        consecutive_failures=3,
+        last_error_code="http_503",
+    )
+    FeedSubscription.objects.create(user=free_user, feed=direct_feed, status=FeedSubscription.Status.ACTIVE)
+    FeedSubscription.objects.create(user=free_user, feed=rsshub_err_feed, status=FeedSubscription.Status.ERROR)
+    # Pro peer also subscribed to rsshub_err_feed -> Free user sees shared poll_cadence_tier="pro", 120m!
+    FeedSubscription.objects.create(user=pro_user, feed=rsshub_err_feed, status=FeedSubscription.Status.ERROR)
+
+    # Add 8 more feeds to confirm O(1) query count (zero N+1)
+    for idx in range(8):
+        extra = FeedSource.objects.create(
+            canonical_feed_url=f"https://extra-{idx}.example.org/rss.xml",
+            title=f"Extra {idx}",
+        )
+        FeedSubscription.objects.create(user=free_user, feed=extra, status=FeedSubscription.Status.ACTIVE)
+
+    with CaptureQueriesContext(connection) as ctx:
+        resp = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert resp.status_code == 200, resp.content
+    assert len(ctx.captured_queries) <= 4, f"Expected O(1) queries, got {len(ctx.captured_queries)}"
+
+    subs_by_url = {row["feed_url"]: row for row in resp.json()["subscriptions"]}
+    assert len(subs_by_url) == 10
+
+    direct_row = subs_by_url["https://health-direct.example.org/rss.xml"]
+    assert direct_row["title"] == "Direct Health"
+    assert direct_row["status"] == "active"
+    assert direct_row["last_error_code"] is None
+    assert direct_row["feed_source_id"] == str(direct_feed.id)
+    assert direct_row["site_url"] == "https://health-direct.example.org/"
+    assert direct_row["route_kind"] == "direct"
+    assert direct_row["poll_cadence_tier"] == "free"
+    assert direct_row["poll_interval_minutes"] == 360
+    assert direct_row["last_polled_at"] is not None
+    assert direct_row["next_poll_at"] is not None
+    assert direct_row["consecutive_failures"] == 0
+
+    rsshub_row = subs_by_url["rsshub://sspai/health"]
+    assert rsshub_row["title"] == "SSPAI Health"
+    assert rsshub_row["status"] == "error"
+    assert rsshub_row["last_error_code"] == "http_503"
+    assert rsshub_row["feed_source_id"] == str(rsshub_err_feed.id)
+    assert rsshub_row["site_url"] == "https://sspai.com/"
+    assert rsshub_row["route_kind"] == "rsshub"
+    assert rsshub_row["poll_cadence_tier"] == "pro"
+    assert rsshub_row["poll_interval_minutes"] == 120
+    assert rsshub_row["consecutive_failures"] == 3
+
+
+@pytest.mark.django_db
+def test_spec011_entitlements_sync_reconciles_feeds_under_verified_membership(client, settings):
+    """T005: POST /v1/sync/entitlements/sync reconciles feed cadences cleanly under verified membership."""
+    settings.WORKER_SHARED_SECRET = "test-spec011-sync-membership"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    now = timezone.now()
+    user = UserProfile.objects.create(clerk_user_id="spec011_verified_user", pro_entitlement_active=False)
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://verified-member.example.org/rss.xml",
+        poll_interval_minutes=360,
+        last_polled_at=now - timedelta(hours=2),
+        next_poll_at=now + timedelta(hours=4),
+    )
+    FeedSubscription.objects.create(user=user, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    pro_snapshot = {
+        "tier": "pro",
+        "status": "active",
+        "product_id": "app.readerpod.pro.annual",
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+        "grace_period_expires_at": None,
+    }
+    resp = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=user.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(pro_snapshot),
+    )
+    assert resp.status_code == 200, resp.content
+    feed.refresh_from_db()
+    assert feed.poll_interval_minutes == 60
+    assert feed.next_poll_at <= now + timedelta(seconds=5)
+    # Verified membership mode stays non-mutating on UserProfile
+    user.refresh_from_db()
+    assert user.pro_entitlement_active is False
+
+
+@pytest.mark.django_db
+def test_spec011_concurrent_library_item_conflict_emits_no_phantom_sync_changelog(
+    monkeypatch, users
+):
+    """Finding 1 regression: skipped bulk_create conflict MUST NOT emit a phantom SyncChangeLog."""
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    real_bulk_create = LibraryItem.objects.bulk_create
+    race_injected = {"done": False}
+
+    def racing_bulk_create(objs, *args, **kwargs):
+        # Simulate a concurrent transaction winning the insert for the first (user, article) pair
+        # with a DIFFERENT UUID right before our bulk_create(..., ignore_conflicts=True) executes.
+        if not race_injected["done"] and objs:
+            race_injected["done"] = True
+            first = objs[0]
+            LibraryItem.objects.create(
+                user_id=first.user_id,
+                article_id=first.article_id,
+                state=LibraryItem.State.INBOX,
+                saved_via=LibraryItem.SavedVia.RSS,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+            )
+        return real_bulk_create(objs, *args, **kwargs)
+
+    monkeypatch.setattr(LibraryItem.objects, "bulk_create", racing_bulk_create)
+
+    res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+    assert res.status == "ok"
+    assert res.entries_created == 1
+    assert res.entries_skipped == 1
+
+    persisted_ids = set(LibraryItem.objects.filter(user=alice).values_list("id", flat=True))
+    assert len(persisted_ids) == 2
+
+    logs = list(SyncChangeLog.objects.filter(user=alice))
+    assert len(logs) == 1
+    assert logs[0].entity_id in persisted_ids, "Phantom SyncChangeLog emitted for skipped conflict!"
+
+
+@pytest.mark.django_db
+def test_spec011_concurrent_article_and_import_job_conflicts_fall_back_to_db_requery(
+    monkeypatch, users
+):
+    """Verify _bulk_create_count_inserted falls back to DB re-query on CanonicalArticle & ImportJob conflicts."""
+    from apps.extraction.models import ImportJob
+    from apps.library.models import CanonicalArticle
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    real_article_bulk = CanonicalArticle.objects.bulk_create
+    real_job_bulk = ImportJob.objects.bulk_create
+    injected = {"article": False, "job": False}
+    winning_ids: dict[str, object] = {}
+
+    def racing_article_bulk(objs, *args, **kwargs):
+        if not injected["article"] and objs:
+            injected["article"] = True
+            first = objs[0]
+            winner = CanonicalArticle.objects.create(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                url_hash=first.url_hash,
+                source_type=first.source_type,
+                canonical_url=first.canonical_url,
+                owner_user=None,
+                source_domain=first.source_domain,
+                title="Winning Concurrent Article",
+                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+            )
+            winning_ids["article"] = winner.id
+        return real_article_bulk(objs, *args, **kwargs)
+
+    def racing_job_bulk(objs, *args, **kwargs):
+        if not injected["job"] and objs:
+            injected["job"] = True
+            first = objs[0]
+            winner = ImportJob.objects.create(
+                user_id=first.user_id,
+                idempotency_key=first.idempotency_key,
+                submitted_url=first.submitted_url,
+                source_type=first.source_type,
+                status=ImportJob.Status.QUEUED,
+            )
+            winning_ids["job"] = winner.id
+        return real_job_bulk(objs, *args, **kwargs)
+
+    monkeypatch.setattr(CanonicalArticle.objects, "bulk_create", racing_article_bulk)
+    monkeypatch.setattr(ImportJob.objects, "bulk_create", racing_job_bulk)
+
+    res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+        create_import_jobs=True,
+    )
+    assert res.status == "ok"
+    assert res.entries_created == 2
+    assert LibraryItem.objects.filter(user=alice, article_id=winning_ids["article"]).exists()
+    assert str(winning_ids["job"]) in {job["job_id"] for job in (res.new_import_jobs or [])}
+
+
+@pytest.mark.django_db
+def test_spec011_repeat_import_status_transitions_emit_every_sync_pull_delta(auth_client, users):
+    """Finding 2 regression: queued -> ready -> fallback -> ready emits every delta to /v1/sync/pull."""
+    from apps.library.models import CanonicalArticle
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    # 1. Initial ingest: queued
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    article = CanonicalArticle.objects.get(canonical_url="https://paulgraham.com/greatwork.html")
+
+    def pull_statuses(cursor: int) -> tuple[int, list[str]]:
+        r = auth_client.get(
+            f"/v1/sync/pull?cursor={cursor}&device_id=ios-spec011-transitions",
+            **_headers("tok-alice"),
+        )
+        assert r.status_code == 200
+        body = r.json()
+        statuses = [
+            c["payload"]["import_status"]
+            for c in body["changes"]
+            if c["payload"]["article_id"] == str(article.id)
+        ]
+        return body["next_cursor"], statuses
+
+    cursor, s0 = pull_statuses(0)
+    assert s0 == [LibraryItem.ImportStatus.QUEUED]
+
+    # 2. Transition queued -> ready
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.r2_markdown_key = "content/public/greatwork.md"
+    article.save(update_fields=["access_state", "r2_markdown_key"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s1 = pull_statuses(cursor)
+    assert s1 == [LibraryItem.ImportStatus.READY]
+
+    # 3. Transition ready -> fallback
+    article.access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
+    article.save(update_fields=["access_state"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s2 = pull_statuses(cursor)
+    assert s2 == [LibraryItem.ImportStatus.FALLBACK]
+
+    # 4. Repeat transition fallback -> ready (must NOT be suppressed by prior ready mutation_id!)
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.save(update_fields=["access_state"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s3 = pull_statuses(cursor)
+    assert s3 == [LibraryItem.ImportStatus.READY]
+
+    # 5. Unchanged replay emits 0 extra SyncChangeLog rows
+    count_before_replay = SyncChangeLog.objects.filter(user=alice).count()
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    assert SyncChangeLog.objects.filter(user=alice).count() == count_before_replay
+
+
+@pytest.mark.django_db
+def test_spec011_billing_webhook_and_entitlement_sync_isolate_cadence_reconcile_failures(
+    monkeypatch, settings, client, auth_client, users, django_capture_on_commit_callbacks
+):
+    """Finding 3 regression: FeedSource lock/DB errors during cadence reconcile never break billing or sync."""
+    from django.db import OperationalError
+
+    from apps.sync.models import EntitlementEvent, UserEntitlement
+    from apps.sync.service import process_revenuecat_webhook
+
+    settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = "PRODUCTION"
+    settings.WORKER_SHARED_SECRET = "test-spec011-isolation"
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://isolated.example.org/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    def boom(*_args, **_kwargs):
+        raise OperationalError("simulated FeedSource lock timeout")
+
+    monkeypatch.setattr(ingestion_service, "reconcile_feed_cadences_for_user", boom)
+
+    # 1. RevenueCat webhook commits billing changes cleanly even if on_commit reconciliation fails
+    now = timezone.now()
+    with django_capture_on_commit_callbacks(execute=True):
+        res = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-isolated-1",
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_500_000,
+                "expiration_at_ms": int((now + timedelta(days=30)).timestamp() * 1000),
+            }
+        )
+    assert res == {"status": "applied", "event_id": "spec011-evt-isolated-1"}
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+    assert UserEntitlement.objects.get(user=alice).tier == UserEntitlement.Tier.PRO
+    assert EntitlementEvent.objects.filter(event_id="spec011-evt-isolated-1").exists()
+
+    # 2. Legacy POST /v1/sync/entitlements/sync still returns 200 if reconciliation raises
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = False
+    r_legacy = auth_client.post("/v1/sync/entitlements/sync", **_headers("tok-alice"))
+    assert r_legacy.status_code == 200, r_legacy.content
+    assert r_legacy.json()["pro_entitlement_active"] is True
+
+    # 3. Verified-membership POST /v1/sync/entitlements/sync still returns 200 if reconciliation raises
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    pro_snapshot = {
+        "tier": "pro",
+        "status": "active",
+        "product_id": "app.readerpod.pro.annual",
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+        "grace_period_expires_at": None,
+    }
+    r_verified = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=alice.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(pro_snapshot),
+    )
+    assert r_verified.status_code == 200, r_verified.content
+    assert r_verified.json()["pro_entitlement_active"] is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status_kind", ["active", "grace_period"])
+def test_spec011_entitlements_sync_expired_verified_membership_does_not_promote_feeds(
+    client, settings, status_kind
+):
+    """Finding 4 regression: expired verified membership timestamps MUST NOT promote Free feeds to Pro."""
+    settings.WORKER_SHARED_SECRET = "test-spec011-expired-verified"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    now = timezone.now()
+    user = UserProfile.objects.create(
+        clerk_user_id=f"spec011_exp_verified_{status_kind}",
+        pro_entitlement_active=False,
+    )
+    feed = FeedSource.objects.create(
+        canonical_feed_url=f"https://exp-verified-{status_kind}.example.org/rss.xml",
+        poll_interval_minutes=60,
+        last_polled_at=now - timedelta(minutes=10),
+        next_poll_at=now + timedelta(minutes=50),
+    )
+    FeedSubscription.objects.create(user=user, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    expired_snapshot = {
+        "tier": "pro",
+        "status": status_kind,
+        "product_id": "app.readerpod.pro.annual",
+        "expires_at": (now - timedelta(hours=1)).isoformat() if status_kind == "active" else None,
+        "grace_period_expires_at": (
+            (now - timedelta(hours=1)).isoformat() if status_kind == "grace_period" else None
+        ),
+    }
+    resp = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=user.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(expired_snapshot),
+    )
+    assert resp.status_code == 200, resp.content
+    feed.refresh_from_db()
+    # Expired verified snapshot must resolve as Free (360m), never Pro (60m)!
+    assert feed.poll_interval_minutes == 360
+    assert feed.next_poll_at >= now + timedelta(minutes=340)

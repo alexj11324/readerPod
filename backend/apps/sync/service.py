@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -63,6 +64,8 @@ TOMBSTONE_RETENTION_DAYS = 30
 EXPORT_TTL_HOURS = 24
 REQUIRED_CONFIRMATION_PHRASE = "DELETE MY ACCOUNT"
 CLERK_API_BASE_URL = "https://api.clerk.com"
+
+logger = logging.getLogger(__name__)
 
 
 class ClerkErasureUnavailableError(RuntimeError):
@@ -2151,6 +2154,10 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             )
             return {"status": "ignored_stale", "event_id": event_id}
 
+        prev_pro_active = bool(user.pro_entitlement_active)
+        prev_tier = entitlement.tier
+        prev_status = entitlement.status
+
         expires_at = _ms_to_dt(expiration_ms)
         now = timezone.now()
 
@@ -2218,6 +2225,30 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             event_timestamp_ms=event_ts_ms,
             processed_status=EntitlementEvent.ProcessedStatus.APPLIED,
         )
+
+        if (
+            pro_active != prev_pro_active
+            or entitlement.tier != prev_tier
+            or entitlement.status != prev_status
+        ):
+            reconcile_user = user
+            reconcile_now = now
+
+            def _reconcile_feeds_after_commit() -> None:
+                try:
+                    from apps.ingestion.service import reconcile_feed_cadences_for_user
+
+                    reconcile_feed_cadences_for_user(reconcile_user, now=reconcile_now)
+                except Exception:
+                    logger.warning(
+                        "Failed to reconcile feed cadences after RevenueCat webhook "
+                        "event_id=%s user_id=%s",
+                        event_id,
+                        reconcile_user.pk,
+                        exc_info=True,
+                    )
+
+            transaction.on_commit(_reconcile_feeds_after_commit)
 
     return {"status": "applied", "event_id": event_id}
 

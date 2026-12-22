@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
-from typing import Any
+import base64
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Case, Exists, IntegerField, OuterRef, Q, Value, When
 from django.utils import timezone
-from ninja import Router, Schema, Status
+from ninja import Query, Router, Schema, Status
 from pydantic import Field
 
 from apps.discovery.author_api import worker_secret_auth
 from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url
 from apps.ingestion.models import FeedSource, FeedSubscription
-from apps.ingestion.service import poll_feed_source
+from apps.ingestion.service import (
+    ACTIVE_SUBSCRIPTION_STATUSES,
+    active_pro_subscription_q,
+    poll_feed_source,
+    resolve_feed_route_kind,
+)
 from apps.library.api import ErrorResponseSchema, PreextractedContentSchema
 from apps.library.import_processing import is_storage_write_error, mark_import_job_extracted
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -25,16 +32,94 @@ router = Router(tags=["internal-ingestion"])
 MAX_DUE_FEEDS_PER_TICK = 100
 IMPORT_PROCESSING_LEASE_TIMEOUT = timedelta(minutes=3)
 
+FeedRouteKindLiteral = Literal["direct", "rsshub"]
+FeedTierLiteral = Literal["pro", "free"]
+
 
 class InternalDueFeedSchema(Schema):
     id: UUID
     canonical_feed_url: str
+    route_kind: FeedRouteKindLiteral = "direct"
+    effective_tier: FeedTierLiteral = "free"
     etag: str = ""
     last_modified: str = ""
 
 
 class InternalDueFeedsResponseSchema(Schema):
     feeds: list[InternalDueFeedSchema] = Field(default_factory=list)
+    has_more: bool = False
+    next_cursor: str | None = None
+
+
+def _encode_due_feeds_cursor(feed: FeedSource) -> str:
+    payload = {
+        "t": int(getattr(feed, "_tier_priority", 1)),
+        "nr": int(getattr(feed, "_next_poll_null_rank", 1 if feed.next_poll_at is not None else 0)),
+        "np": feed.next_poll_at.astimezone(UTC).isoformat() if feed.next_poll_at is not None else None,
+        "ca": feed.created_at.astimezone(UTC).isoformat(),
+        "id": str(feed.id),
+    }
+    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_due_feeds_cursor(
+    raw_cursor: str,
+) -> tuple[int, int, datetime | None, datetime, UUID]:
+    padded = raw_cursor + "=" * (-len(raw_cursor) % 4)
+    try:
+        decoded = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(decoded, dict):
+            raise ValueError("Cursor payload must be a JSON object")
+        tier_priority = int(decoded["t"])
+        null_rank = int(decoded["nr"])
+        if tier_priority not in (0, 1) or null_rank not in (0, 1):
+            raise ValueError("Invalid cursor rank values")
+        raw_np = decoded.get("np")
+        if null_rank == 0:
+            if raw_np is not None:
+                raise ValueError("Null-ranked cursor must have null next_poll_at")
+            next_poll_at = None
+        else:
+            if not isinstance(raw_np, str):
+                raise ValueError("Non-null cursor missing next_poll_at")
+            next_poll_at = datetime.fromisoformat(raw_np)
+            if next_poll_at.tzinfo is None:
+                next_poll_at = next_poll_at.replace(tzinfo=UTC)
+        created_at = datetime.fromisoformat(str(decoded["ca"]))
+        if created_at.tzinfo is None:
+            created_at = created_at.replace(tzinfo=UTC)
+        feed_id = UUID(str(decoded["id"]))
+        return tier_priority, null_rank, next_poll_at, created_at, feed_id
+    except Exception as exc:
+        raise ValueError("Malformed due feeds pagination cursor") from exc
+
+
+def _due_feeds_after_cursor_q(
+    tier_priority: int,
+    null_rank: int,
+    next_poll_at: datetime | None,
+    created_at: datetime,
+    feed_id: UUID,
+) -> Q:
+    if null_rank == 0:
+        same_tier_after = Q(next_poll_at__isnull=False) | (
+            Q(next_poll_at__isnull=True)
+            & (Q(created_at__gt=created_at) | Q(created_at=created_at, id__gt=feed_id))
+        )
+    else:
+        assert next_poll_at is not None
+        same_tier_after = Q(next_poll_at__isnull=False) & (
+            Q(next_poll_at__gt=next_poll_at)
+            | Q(next_poll_at=next_poll_at, created_at__gt=created_at)
+            | Q(next_poll_at=next_poll_at, created_at=created_at, id__gt=feed_id)
+        )
+
+    if tier_priority == 0:
+        # Cursor was in Pro tier: remaining Pro rows after cursor OR all Free rows.
+        return Q(_is_pro=False) | (Q(_is_pro=True) & same_tier_after)
+    # Cursor was in Free tier: only remaining Free rows after cursor.
+    return Q(_is_pro=False) & same_tier_after
 
 
 class InternalPollFeedRequestSchema(Schema):
@@ -79,20 +164,61 @@ class InternalImportProcessResponseSchema(Schema):
 
 @router.get(
     "/feeds/due",
-    response={200: InternalDueFeedsResponseSchema},
+    response={200: InternalDueFeedsResponseSchema, 400: ErrorResponseSchema},
     auth=worker_secret_auth,
     operation_id="listDueInternalFeeds",
 )
-def list_due_feeds(request: Any):
+def list_due_feeds(
+    request: Any,
+    limit: Annotated[int, Query(ge=1, le=MAX_DUE_FEEDS_PER_TICK)] = MAX_DUE_FEEDS_PER_TICK,
+    cursor: str | None = None,
+):
     now = timezone.now()
-    due = (
-        FeedSource.objects.filter(
-            subscriptions__status__in=[FeedSubscription.Status.ACTIVE, FeedSubscription.Status.ERROR]
-        )
-        .filter(Q(next_poll_at__isnull=True) | Q(next_poll_at__lte=now))
-        .distinct()
-        .order_by("next_poll_at", "created_at")[:MAX_DUE_FEEDS_PER_TICK]
+    active_subs = FeedSubscription.objects.filter(
+        feed_id=OuterRef("pk"),
+        status__in=ACTIVE_SUBSCRIPTION_STATUSES,
     )
+    pro_subs = active_subs.filter(active_pro_subscription_q(now))
+
+    qs = (
+        FeedSource.objects.annotate(
+            _has_active_sub=Exists(active_subs),
+            _is_pro=Exists(pro_subs),
+            _tier_priority=Case(
+                When(_is_pro=True, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+            _next_poll_null_rank=Case(
+                When(next_poll_at__isnull=True, then=Value(0)),
+                default=Value(1),
+                output_field=IntegerField(),
+            ),
+        )
+        .filter(_has_active_sub=True)
+        .filter(Q(next_poll_at__isnull=True) | Q(next_poll_at__lte=now))
+    )
+
+    if cursor is not None and cursor.strip() != "":
+        try:
+            c_tier, c_null_rank, c_next_poll_at, c_created_at, c_id = _decode_due_feeds_cursor(
+                cursor.strip()
+            )
+        except ValueError as exc:
+            return Status(400, ErrorResponseSchema(code="invalid_cursor", message=str(exc)))
+        qs = qs.filter(
+            _due_feeds_after_cursor_q(c_tier, c_null_rank, c_next_poll_at, c_created_at, c_id)
+        )
+
+    rows = list(
+        qs.order_by("_tier_priority", "_next_poll_null_rank", "next_poll_at", "created_at", "id")[
+            : limit + 1
+        ]
+    )
+    has_more = len(rows) > limit
+    page = rows[:limit]
+    next_cursor = _encode_due_feeds_cursor(page[-1]) if has_more and page else None
+
     return Status(
         200,
         InternalDueFeedsResponseSchema(
@@ -100,11 +226,15 @@ def list_due_feeds(request: Any):
                 InternalDueFeedSchema(
                     id=feed.id,
                     canonical_feed_url=feed.canonical_feed_url,
+                    route_kind=resolve_feed_route_kind(feed.canonical_feed_url),
+                    effective_tier="pro" if getattr(feed, "_is_pro", False) else "free",
                     etag=feed.etag or "",
                     last_modified=feed.last_modified or "",
                 )
-                for feed in due
-            ]
+                for feed in page
+            ],
+            has_more=has_more,
+            next_cursor=next_cursor,
         ),
     )
 

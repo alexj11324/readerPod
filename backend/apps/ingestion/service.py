@@ -5,9 +5,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html import unescape as html_unescape
-from typing import Any
+from itertools import batched
+from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from django.conf import settings
@@ -29,13 +30,57 @@ from apps.ingestion.models import FeedSource, FeedSubscription
 from apps.library.api import validate_safe_public_url
 from apps.library.import_processing import article_has_stored_content
 from apps.library.models import CanonicalArticle, LibraryItem
+from apps.library.reading import completion_fields
 from apps.library.storage import content_store
+from apps.sync.models import SyncChangeLog, UserEntitlement
 
 MAX_BACKOFF_MINUTES = 24 * 60
 ERROR_STATUS_FAILURE_THRESHOLD = 3
 DEFAULT_USER_AGENT = "ReaderPod/1.0 (+https://getreaderpod.app)"
 MAX_FEED_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_FEED_REDIRECT_HOPS = 5
+
+CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID = "cloud-rss-poller"
+
+FeedRouteKind = Literal["direct", "rsshub"]
+FeedCadenceTier = Literal["free", "pro"]
+
+ACTIVE_SUBSCRIPTION_STATUSES: tuple[str, ...] = (
+    FeedSubscription.Status.ACTIVE,
+    FeedSubscription.Status.ERROR,
+)
+
+DEFAULT_FEED_POLL_PRO_DIRECT_MINUTES = 60
+DEFAULT_FEED_POLL_PRO_RSSHUB_MINUTES = 120
+DEFAULT_FEED_POLL_FREE_DIRECT_MINUTES = 360
+DEFAULT_FEED_POLL_FREE_RSSHUB_MINUTES = 720
+
+_CADENCE_CONFIG_SPECS: dict[tuple[FeedCadenceTier, FeedRouteKind], tuple[str, int, int, int]] = {
+    ("pro", "direct"): (
+        "FEED_POLL_PRO_DIRECT_MINUTES",
+        DEFAULT_FEED_POLL_PRO_DIRECT_MINUTES,
+        30,
+        120,
+    ),
+    ("pro", "rsshub"): (
+        "FEED_POLL_PRO_RSSHUB_MINUTES",
+        DEFAULT_FEED_POLL_PRO_RSSHUB_MINUTES,
+        60,
+        240,
+    ),
+    ("free", "direct"): (
+        "FEED_POLL_FREE_DIRECT_MINUTES",
+        DEFAULT_FEED_POLL_FREE_DIRECT_MINUTES,
+        360,
+        720,
+    ),
+    ("free", "rsshub"): (
+        "FEED_POLL_FREE_RSSHUB_MINUTES",
+        DEFAULT_FEED_POLL_FREE_RSSHUB_MINUTES,
+        360,
+        720,
+    ),
+}
 
 
 class InvalidFeedError(ValueError):
@@ -229,6 +274,263 @@ def compute_backoff_minutes(poll_interval_minutes: int, consecutive_failures: in
     base = max(1, poll_interval_minutes)
     exponent = max(1, consecutive_failures)
     return min(base * (2**exponent), MAX_BACKOFF_MINUTES)
+
+
+def resolve_feed_route_kind(feed_url: str | None) -> FeedRouteKind:
+    """Classify a feed URL as 'rsshub' (`rsshub://`) or 'direct' (`http(s)://`)."""
+    return "rsshub" if is_rsshub_url(feed_url) else "direct"
+
+
+def get_poll_interval_minutes(
+    effective_tier: FeedCadenceTier,
+    route_kind: FeedRouteKind,
+) -> int:
+    """Resolve runtime-configurable tiered polling cadence in minutes with safe bounds."""
+    env_key, default_val, min_val, max_val = _CADENCE_CONFIG_SPECS[(effective_tier, route_kind)]
+    raw_env = os.environ.get(env_key)
+    if raw_env is not None and raw_env.strip() != "":
+        raw: Any = raw_env
+    else:
+        raw = getattr(settings, env_key, None)
+
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        value = default_val
+    else:
+        try:
+            value = int(str(raw).strip())
+        except (TypeError, ValueError):
+            value = default_val
+    return max(min_val, min(max_val, value))
+
+
+def active_pro_subscription_q(now: datetime | None = None) -> Q:
+    """Q filter on FeedSubscription rows whose subscriber holds active Pro/Plus/Trial entitlement."""
+    current_time = now or timezone.now()
+    paid_tier = Q(user__entitlement__tier__in=("pro", "plus"))
+    active_unexpired = Q(user__entitlement__status=UserEntitlement.Status.ACTIVE) & (
+        Q(user__entitlement__expires_at__isnull=True)
+        | Q(user__entitlement__expires_at__gt=current_time)
+    )
+    grace_unexpired = Q(user__entitlement__status=UserEntitlement.Status.GRACE_PERIOD) & (
+        Q(user__entitlement__grace_period_expires_at__isnull=True)
+        | Q(user__entitlement__grace_period_expires_at__gt=current_time)
+    )
+    return Q(user__pro_entitlement_active=True) | (paid_tier & (active_unexpired | grace_unexpired))
+
+
+def _user_has_active_pro_entitlement(user: UserProfile, *, now: datetime) -> bool:
+    """In-memory equivalent of `active_pro_subscription_q` for pre-fetched UserProfile rows."""
+    if user.pro_entitlement_active:
+        return True
+    try:
+        ent = user.entitlement
+    except UserEntitlement.DoesNotExist:
+        return False
+    if ent.tier not in ("pro", "plus"):
+        return False
+    if ent.status == UserEntitlement.Status.ACTIVE:
+        return ent.expires_at is None or ent.expires_at > now
+    if ent.status == UserEntitlement.Status.GRACE_PERIOD:
+        return ent.grace_period_expires_at is None or ent.grace_period_expires_at > now
+    return False
+
+
+def resolve_feed_cadence(
+    feed: FeedSource,
+    *,
+    now: datetime | None = None,
+) -> tuple[FeedCadenceTier, FeedRouteKind, int]:
+    """Resolve `(effective_tier, route_kind, poll_interval_minutes)` for one FeedSource."""
+    current_time = now or timezone.now()
+    route_kind = resolve_feed_route_kind(feed.canonical_feed_url)
+    has_pro = (
+        FeedSubscription.objects.filter(
+            feed_id=feed.pk,
+            status__in=ACTIVE_SUBSCRIPTION_STATUSES,
+        )
+        .filter(active_pro_subscription_q(current_time))
+        .exists()
+    )
+    effective_tier: FeedCadenceTier = "pro" if has_pro else "free"
+    interval = get_poll_interval_minutes(effective_tier, route_kind)
+    return effective_tier, route_kind, interval
+
+
+def resolve_feed_cadences_by_id(
+    feeds: list[FeedSource],
+    *,
+    now: datetime | None = None,
+) -> dict[UUID, tuple[FeedCadenceTier, FeedRouteKind, int]]:
+    """Batch-resolve `(effective_tier, route_kind, poll_interval_minutes)` in one SQL query."""
+    if not feeds:
+        return {}
+    current_time = now or timezone.now()
+    feed_ids = list(dict.fromkeys(feed.pk for feed in feeds))
+    pro_feed_ids = set(
+        FeedSubscription.objects.filter(
+            feed_id__in=feed_ids,
+            status__in=ACTIVE_SUBSCRIPTION_STATUSES,
+        )
+        .filter(active_pro_subscription_q(current_time))
+        .values_list("feed_id", flat=True)
+        .distinct()
+    )
+    resolved: dict[UUID, tuple[FeedCadenceTier, FeedRouteKind, int]] = {}
+    for feed in feeds:
+        route_kind = resolve_feed_route_kind(feed.canonical_feed_url)
+        tier: FeedCadenceTier = "pro" if feed.pk in pro_feed_ids else "free"
+        interval = get_poll_interval_minutes(tier, route_kind)
+        resolved[feed.pk] = (tier, route_kind, interval)
+    return resolved
+
+
+def _compute_reconciled_next_poll_at(
+    feed: FeedSource,
+    *,
+    old_interval: int,
+    new_interval: int,
+    now: datetime,
+) -> datetime | None:
+    """Adjust next_poll_at on cadence promotion/demotion without breaking failure backoff."""
+    if feed.consecutive_failures > 0:
+        return feed.next_poll_at
+
+    max_allowed = now + timedelta(minutes=new_interval)
+    if new_interval < old_interval:
+        # Promotion (e.g. Free -> Pro): pull next_poll_at forward immediately if overdue or > new interval.
+        if feed.last_polled_at is not None:
+            target = min(max_allowed, max(now, feed.last_polled_at + timedelta(minutes=new_interval)))
+        else:
+            target = max_allowed
+        if feed.next_poll_at is not None and feed.next_poll_at > target:
+            return target
+        return feed.next_poll_at
+
+    if new_interval > old_interval:
+        # Demotion (e.g. Pro -> Free): relax future polls to Free cadence without delaying never-polled feeds.
+        if feed.last_polled_at is not None:
+            relaxed = feed.last_polled_at + timedelta(minutes=new_interval)
+            if relaxed > now and (feed.next_poll_at is None or feed.next_poll_at < relaxed):
+                return relaxed
+            return feed.next_poll_at
+        if feed.next_poll_at is not None and feed.next_poll_at > now:
+            return max(feed.next_poll_at, max_allowed)
+        return feed.next_poll_at
+
+    # Unchanged interval: still cap any stale over-long next_poll_at on healthy feeds.
+    if feed.next_poll_at is not None and feed.next_poll_at > max_allowed:
+        return max_allowed
+    return feed.next_poll_at
+
+
+def reconcile_feed_cadences_for_feeds(
+    feed_ids: list[UUID],
+    *,
+    now: datetime | None = None,
+    pro_user_overrides: dict[UUID, bool] | None = None,
+) -> int:
+    """Recompute poll_interval_minutes and next_poll_at for affected FeedSources in bulk.
+
+    Deactivates orphaned feeds (0 active/error subscribers) by clearing next_poll_at and
+    resetting poll_interval_minutes to Free cadence so they are excluded from due scheduling.
+    """
+    unique_ids = list(dict.fromkeys(feed_ids))
+    if not unique_ids:
+        return 0
+    current_time = now or timezone.now()
+
+    with transaction.atomic():
+        feeds = list(
+            FeedSource.objects.select_for_update()
+            .filter(id__in=unique_ids)
+            .order_by("id")
+        )
+        if not feeds:
+            return 0
+
+        locked_ids = [feed.pk for feed in feeds]
+        active_subs_qs = FeedSubscription.objects.filter(
+            feed_id__in=locked_ids,
+            status__in=ACTIVE_SUBSCRIPTION_STATUSES,
+        )
+        active_feed_ids = set(active_subs_qs.values_list("feed_id", flat=True).distinct())
+
+        pro_feed_ids: set[UUID] = set()
+        if active_feed_ids:
+            override_map = pro_user_overrides or {}
+            forced_pro_users = [uid for uid, is_pro in override_map.items() if is_pro]
+            forced_free_users = [uid for uid, is_pro in override_map.items() if not is_pro]
+
+            db_pro_qs = active_subs_qs.filter(feed_id__in=active_feed_ids).filter(
+                active_pro_subscription_q(current_time)
+            )
+            if forced_free_users:
+                db_pro_qs = db_pro_qs.exclude(user_id__in=forced_free_users)
+            pro_feed_ids.update(db_pro_qs.values_list("feed_id", flat=True).distinct())
+
+            if forced_pro_users:
+                pro_feed_ids.update(
+                    active_subs_qs.filter(
+                        feed_id__in=active_feed_ids,
+                        user_id__in=forced_pro_users,
+                    )
+                    .values_list("feed_id", flat=True)
+                    .distinct()
+                )
+
+        feeds_to_update: list[FeedSource] = []
+        for feed in feeds:
+            route_kind = resolve_feed_route_kind(feed.canonical_feed_url)
+            if feed.pk not in active_feed_ids:
+                # Orphan deactivation: 0 active/error subscribers.
+                orphan_interval = get_poll_interval_minutes("free", route_kind)
+                if feed.poll_interval_minutes != orphan_interval or feed.next_poll_at is not None:
+                    feed.poll_interval_minutes = orphan_interval
+                    feed.next_poll_at = None
+                    feeds_to_update.append(feed)
+                continue
+
+            effective_tier: FeedCadenceTier = "pro" if feed.pk in pro_feed_ids else "free"
+            new_interval = get_poll_interval_minutes(effective_tier, route_kind)
+            new_next_poll_at = _compute_reconciled_next_poll_at(
+                feed,
+                old_interval=feed.poll_interval_minutes,
+                new_interval=new_interval,
+                now=current_time,
+            )
+            if feed.poll_interval_minutes != new_interval or feed.next_poll_at != new_next_poll_at:
+                feed.poll_interval_minutes = new_interval
+                feed.next_poll_at = new_next_poll_at
+                feeds_to_update.append(feed)
+
+        if feeds_to_update:
+            FeedSource.objects.bulk_update(
+                feeds_to_update,
+                ["poll_interval_minutes", "next_poll_at"],
+                batch_size=_INGEST_BULK_BATCH_SIZE,
+            )
+        return len(feeds_to_update)
+
+
+def reconcile_feed_cadences_for_user(
+    user: UserProfile,
+    *,
+    now: datetime | None = None,
+    effective_user_pro: bool | None = None,
+) -> int:
+    """Reconcile shared polling cadences for every FeedSource subscribed by `user`."""
+    feed_ids = list(
+        FeedSubscription.objects.filter(
+            user=user,
+            status__in=ACTIVE_SUBSCRIPTION_STATUSES,
+        )
+        .values_list("feed_id", flat=True)
+        .distinct()
+    )
+    if not feed_ids:
+        return 0
+    overrides = {user.pk: effective_user_pro} if effective_user_pro is not None else None
+    return reconcile_feed_cadences_for_feeds(feed_ids, now=now, pro_user_overrides=overrides)
 
 
 def _parse_entry_published(entry: Any) -> datetime | None:
@@ -431,6 +733,50 @@ class _PublicArticleRef:
 _INGEST_BULK_BATCH_SIZE = 200
 
 
+def _bulk_create_count_inserted(
+    model: type[Any],
+    objs: list[Any],
+    *,
+    batch_size: int = _INGEST_BULK_BATCH_SIZE,
+) -> int:
+    """Run `bulk_create(..., ignore_conflicts=True)` and return exact inserted rowcount, or -1 if unknown."""
+    if not objs:
+        return 0
+    inserted = 0
+    matched_statements = 0
+    unknown_rowcount = False
+    conn = transaction.get_connection()
+
+    def _count_rows(
+        execute: Callable[..., Any],
+        sql: str,
+        params: Any,
+        many: bool,
+        context: dict[str, Any],
+    ) -> Any:
+        nonlocal inserted, matched_statements, unknown_rowcount
+        result = execute(sql, params, many, context)
+        upper_sql = sql.upper()
+        if "ON CONFLICT" in upper_sql or "OR IGNORE" in upper_sql:
+            matched_statements += 1
+            rc = getattr(context.get("cursor"), "rowcount", None)
+            if isinstance(rc, int) and rc >= 0:
+                inserted += rc
+            else:
+                unknown_rowcount = True
+        return result
+
+    with conn.execute_wrapper(_count_rows):
+        model.objects.bulk_create(
+            objs,
+            ignore_conflicts=True,
+            batch_size=batch_size,
+        )
+    if unknown_rowcount or matched_statements == 0:
+        return -1
+    return inserted
+
+
 def _fetch_public_article_refs(url_hashes: list[str]) -> dict[str, _PublicArticleRef]:
     """Fetch public CanonicalArticle IDs and stored-content status without transferring content_json."""
     if not url_hashes:
@@ -472,6 +818,36 @@ def _fetch_public_article_refs(url_hashes: list[str]) -> dict[str, _PublicArticl
             ),
         )
     return refs
+
+
+def _serialize_rss_library_item_sync(item: LibraryItem) -> dict[str, Any]:
+    """Serialize a public-article RSS LibraryItem for SyncChangeLog without touching item.article."""
+    saved_via = (
+        LibraryItem.SavedVia.SHARE_EXTENSION
+        if item.saved_via == "browser_extension"
+        else item.saved_via
+    )
+    return {
+        "id": str(item.id),
+        "article_id": str(item.article_id),
+        "state": item.state,
+        "queue_order": item.queue_order,
+        "is_pinned": item.is_pinned,
+        "is_favorite": item.is_favorite,
+        "tags": list(item.tags or []),
+        "note": item.note or "",
+        "progress_locator_id": item.progress_locator_id,
+        "progress_ratio": item.progress_ratio,
+        **completion_fields(item),
+        "saved_via": saved_via,
+        "import_status": item.import_status,
+        "saved_at": item.saved_at.isoformat() if item.saved_at else None,
+        "archived_at": item.archived_at.isoformat() if item.archived_at else None,
+    }
+
+
+def _rss_ingest_mutation_id(user_id: UUID, library_item_id: UUID) -> UUID:
+    return uuid5(NAMESPACE_URL, f"readerpod:rss_ingest:{user_id}:{library_item_id}")
 
 
 def _ingest_parsed_entries(
@@ -565,12 +941,19 @@ def _ingest_parsed_entries(
             for h in missing_hashes
             for entry in (unique_entries_by_hash[h],)
         ]
-        CanonicalArticle.objects.bulk_create(
+        inserted_articles = _bulk_create_count_inserted(
+            CanonicalArticle,
             new_articles,
-            ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
-        articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
+        if inserted_articles == len(new_articles):
+            for article in new_articles:
+                articles_by_hash[article.url_hash] = _PublicArticleRef(
+                    id=article.id,
+                    stored_import_status=None,
+                )
+        else:
+            articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
 
     if not subscriptions:
         return 0, 0
@@ -584,7 +967,26 @@ def _ingest_parsed_entries(
         for item in LibraryItem.objects.filter(
             user_id__in=sub_user_ids,
             article_id__in=article_ids,
-        ).only("id", "user_id", "article_id", "import_status")
+        ).only(
+            "id",
+            "user_id",
+            "article_id",
+            "state",
+            "queue_order",
+            "is_pinned",
+            "is_favorite",
+            "tags",
+            "note",
+            "progress_locator_id",
+            "progress_ratio",
+            "read_completed",
+            "read_revision",
+            "progress_observed_at",
+            "saved_via",
+            "import_status",
+            "saved_at",
+            "archived_at",
+        )
     }
 
     seen_item_keys: set[tuple[UUID, UUID]] = set(existing_items.keys())
@@ -621,16 +1023,70 @@ def _ingest_parsed_entries(
                     existing_item.import_status = stored_import_status
                     items_to_update_by_id[existing_item.id] = existing_item
 
+    inserted_ids: set[UUID] = set()
     if items_to_create:
-        LibraryItem.objects.bulk_create(
+        inserted_items = _bulk_create_count_inserted(
+            LibraryItem,
             items_to_create,
-            ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
+        if inserted_items == len(items_to_create):
+            inserted_ids = {item.id for item in items_to_create}
+        else:
+            created_ids = [item.id for item in items_to_create]
+            for id_chunk in batched(created_ids, _INGEST_BULK_BATCH_SIZE):
+                inserted_ids.update(
+                    LibraryItem.objects.filter(id__in=list(id_chunk)).values_list("id", flat=True)
+                )
+            conflict_skips = len(items_to_create) - len(inserted_ids)
+            if conflict_skips > 0:
+                entries_created -= conflict_skips
+                entries_skipped += conflict_skips
     if items_to_update_by_id:
         LibraryItem.objects.bulk_update(
             list(items_to_update_by_id.values()),
             ["import_status"],
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+
+    # 2b. Emit bulk SyncChangeLog upserts for newly created/updated subscriber LibraryItems
+    # so `/v1/sync/pull` converges incrementally with zero external I/O inside the atomic tx.
+    # Only emit creation logs for PKs actually persisted (never phantom UUIDs skipped by
+    # ignore_conflicts=True on concurrent insert). Use uuid4() for status transitions so
+    # repeat state transitions (e.g. ready -> fallback -> ready) are never dropped.
+    change_logs: list[SyncChangeLog] = []
+    for item in items_to_create:
+        if item.id not in inserted_ids:
+            continue
+        change_logs.append(
+            SyncChangeLog(
+                user_id=item.user_id,
+                entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+                entity_id=item.id,
+                operation=SyncChangeLog.Operation.UPSERT,
+                entity_version=1,
+                payload_json=_serialize_rss_library_item_sync(item),
+                origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
+                mutation_id=_rss_ingest_mutation_id(item.user_id, item.id),
+            )
+        )
+    for item in items_to_update_by_id.values():
+        change_logs.append(
+            SyncChangeLog(
+                user_id=item.user_id,
+                entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+                entity_id=item.id,
+                operation=SyncChangeLog.Operation.UPSERT,
+                entity_version=1,
+                payload_json=_serialize_rss_library_item_sync(item),
+                origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
+                mutation_id=uuid4(),
+            )
+        )
+    if change_logs:
+        SyncChangeLog.objects.bulk_create(
+            change_logs,
+            ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
 
@@ -676,17 +1132,21 @@ def _ingest_parsed_entries(
                     )
                     for user_id, idem_key in missing_job_pairs
                 ]
-                ImportJob.objects.bulk_create(
+                inserted_jobs = _bulk_create_count_inserted(
+                    ImportJob,
                     new_jobs,
-                    ignore_conflicts=True,
                     batch_size=_INGEST_BULK_BATCH_SIZE,
                 )
-                missing_idem_keys = list({idem_key for _, idem_key in missing_job_pairs})
-                for job_id, user_id, idem_key, status in ImportJob.objects.filter(
-                    user_id__in=sub_user_ids,
-                    idempotency_key__in=missing_idem_keys,
-                ).values_list("id", "user_id", "idempotency_key", "status"):
-                    existing_jobs[(user_id, idem_key)] = (job_id, status)
+                if inserted_jobs == len(new_jobs):
+                    for job in new_jobs:
+                        existing_jobs[(job.user_id, job.idempotency_key)] = (job.id, job.status)
+                else:
+                    missing_idem_keys = list({idem_key for _, idem_key in missing_job_pairs})
+                    for job_id, user_id, idem_key, status in ImportJob.objects.filter(
+                        user_id__in=sub_user_ids,
+                        idempotency_key__in=missing_idem_keys,
+                    ).values_list("id", "user_id", "idempotency_key", "status"):
+                        existing_jobs[(user_id, idem_key)] = (job_id, status)
 
             listed_job_ids = {existing["job_id"] for existing in import_jobs_out}
             for (user_id, idem_key), (canonical_url, source_type) in job_specs.items():
@@ -735,24 +1195,28 @@ def _active_import_jobs_for_feed(feed: FeedSource, now: datetime) -> list[dict[s
 
 
 def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> PollResult:
-    feed.consecutive_failures += 1
-    feed.last_error_code = error_code
-    feed.last_polled_at = now
-    backoff = compute_backoff_minutes(feed.poll_interval_minutes, feed.consecutive_failures)
-    feed.next_poll_at = now + timedelta(minutes=backoff)
-    feed.save(
-        update_fields=[
-            "consecutive_failures",
-            "last_error_code",
-            "last_polled_at",
-            "next_poll_at",
-        ]
-    )
+    with transaction.atomic():
+        _tier, _route_kind, interval = resolve_feed_cadence(feed, now=now)
+        feed.poll_interval_minutes = interval
+        feed.consecutive_failures += 1
+        feed.last_error_code = error_code
+        feed.last_polled_at = now
+        backoff = compute_backoff_minutes(interval, feed.consecutive_failures)
+        feed.next_poll_at = now + timedelta(minutes=backoff)
+        feed.save(
+            update_fields=[
+                "poll_interval_minutes",
+                "consecutive_failures",
+                "last_error_code",
+                "last_polled_at",
+                "next_poll_at",
+            ]
+        )
 
-    if feed.consecutive_failures >= ERROR_STATUS_FAILURE_THRESHOLD:
-        FeedSubscription.objects.filter(
-            feed=feed, status=FeedSubscription.Status.ACTIVE
-        ).update(status=FeedSubscription.Status.ERROR)
+        if feed.consecutive_failures >= ERROR_STATUS_FAILURE_THRESHOLD:
+            FeedSubscription.objects.filter(
+                feed=feed, status=FeedSubscription.Status.ACTIVE
+            ).update(status=FeedSubscription.Status.ERROR)
 
     return PollResult(
         status="error",
@@ -787,15 +1251,18 @@ def poll_feed_source(
 
     if response.status_code == 304:
         with transaction.atomic():
+            _tier, _route_kind, interval = resolve_feed_cadence(feed, now=current_time)
+            feed.poll_interval_minutes = interval
             feed.consecutive_failures = 0
             feed.last_error_code = ""
             feed.last_polled_at = current_time
-            feed.next_poll_at = current_time + timedelta(minutes=feed.poll_interval_minutes)
+            feed.next_poll_at = current_time + timedelta(minutes=interval)
             # A reader may have joined during the request. An older 304 cannot
             # postpone the unconditional refresh requested by that subscription.
             applied = FeedSource.objects.filter(
                 pk=feed.pk, etag=feed.etag, last_modified=feed.last_modified
             ).update(
+                poll_interval_minutes=feed.poll_interval_minutes,
                 consecutive_failures=feed.consecutive_failures,
                 last_error_code=feed.last_error_code,
                 last_polled_at=feed.last_polled_at,
@@ -833,6 +1300,26 @@ def poll_feed_source(
         return _apply_poll_failure(feed, error_code="invalid_feed", now=current_time)
 
     with transaction.atomic():
+        active_subs = list(
+            FeedSubscription.objects.select_related("user", "user__entitlement").filter(
+                feed=feed, status__in=ACTIVE_SUBSCRIPTION_STATUSES
+            )
+        )
+        if any(sub.status == FeedSubscription.Status.ERROR for sub in active_subs):
+            FeedSubscription.objects.filter(
+                feed=feed, status=FeedSubscription.Status.ERROR
+            ).update(status=FeedSubscription.Status.ACTIVE)
+            for sub in active_subs:
+                if sub.status == FeedSubscription.Status.ERROR:
+                    sub.status = FeedSubscription.Status.ACTIVE
+        route_kind = resolve_feed_route_kind(feed.canonical_feed_url)
+        effective_tier: FeedCadenceTier = (
+            "pro"
+            if any(_user_has_active_pro_entitlement(sub.user, now=current_time) for sub in active_subs)
+            else "free"
+        )
+        interval = get_poll_interval_minutes(effective_tier, route_kind)
+
         if feed_title:
             feed.title = feed_title[:255]
         site_url = (feed_meta.get("link") or "").strip()
@@ -845,16 +1332,18 @@ def poll_feed_source(
         if response.last_modified:
             feed.last_modified = response.last_modified[:255]
 
+        feed.poll_interval_minutes = interval
         feed.consecutive_failures = 0
         feed.last_error_code = ""
         feed.last_polled_at = current_time
-        feed.next_poll_at = current_time + timedelta(minutes=feed.poll_interval_minutes)
+        feed.next_poll_at = current_time + timedelta(minutes=interval)
         feed.save(
             update_fields=[
                 "title",
                 "site_url",
                 "etag",
                 "last_modified",
+                "poll_interval_minutes",
                 "consecutive_failures",
                 "last_error_code",
                 "last_polled_at",
@@ -862,15 +1351,6 @@ def poll_feed_source(
             ]
         )
 
-        FeedSubscription.objects.filter(
-            feed=feed, status=FeedSubscription.Status.ERROR
-        ).update(status=FeedSubscription.Status.ACTIVE)
-
-        active_subs = list(
-            FeedSubscription.objects.select_related("user").filter(
-                feed=feed, status=FeedSubscription.Status.ACTIVE
-            )
-        )
         import_jobs: list[dict[str, str]] = []
         created_count, skipped_count = _ingest_parsed_entries(
             feed,
@@ -959,21 +1439,69 @@ def subscribe_user_to_feed(
         )
         subscription.feed = feed
 
+        _tier, _route_kind, resolved_interval = resolve_feed_cadence(feed, now=current_time)
+
         if joined and parsed is not None:
             _ingest_parsed_entries(feed, parsed, [subscription], import_jobs_out=[])
-        if joined and not new_source:
+        if new_source:
+            feed.poll_interval_minutes = resolved_interval
+            # Initial fetch succeeded -> schedule next poll at the resolved tiered interval;
+            # cold deferred rsshub:// (response is None) stays due immediately (`current_time`).
+            feed.next_poll_at = (
+                current_time + timedelta(minutes=resolved_interval)
+                if response is not None
+                else current_time
+            )
+            feed.save(update_fields=["poll_interval_minutes", "next_poll_at"])
+        elif joined:
             # A 304 proves the source is unchanged, not that this reader received it.
             # Coalesce new readers into one full refresh, preserving any retry delay.
             feed.etag = ""
             feed.last_modified = ""
-            if not feed.consecutive_failures and feed.next_poll_at and feed.next_poll_at > current_time:
+            feed.poll_interval_minutes = resolved_interval
+            if not feed.consecutive_failures and (
+                feed.next_poll_at is None or feed.next_poll_at > current_time
+            ):
                 feed.next_poll_at = current_time
-            feed.save(update_fields=["etag", "last_modified", "next_poll_at"])
+            feed.save(update_fields=["etag", "last_modified", "poll_interval_minutes", "next_poll_at"])
+        else:
+            # Idempotent re-subscribe: still reconcile tiered cadence cleanly.
+            new_next_poll_at = _compute_reconciled_next_poll_at(
+                feed,
+                old_interval=feed.poll_interval_minutes,
+                new_interval=resolved_interval,
+                now=current_time,
+            )
+            if (
+                feed.poll_interval_minutes != resolved_interval
+                or feed.next_poll_at != new_next_poll_at
+            ):
+                feed.poll_interval_minutes = resolved_interval
+                feed.next_poll_at = new_next_poll_at
+                feed.save(update_fields=["poll_interval_minutes", "next_poll_at"])
 
     return subscription
 
 
-def unsubscribe_user_from_feed(user: UserProfile, subscription_id: UUID) -> bool:
+def unsubscribe_user_from_feed(
+    user: UserProfile,
+    subscription_id: UUID,
+    *,
+    now: datetime | None = None,
+) -> bool:
     """Unsubscribe from a feed while preserving all existing Queue/Archive/Library items."""
-    deleted_count, _ = FeedSubscription.objects.filter(id=subscription_id, user=user).delete()
-    return deleted_count > 0
+    current_time = now or timezone.now()
+    with transaction.atomic():
+        sub = (
+            FeedSubscription.objects.filter(id=subscription_id, user=user)
+            .only("id", "feed_id")
+            .first()
+        )
+        if sub is None:
+            return False
+        feed_id = sub.feed_id
+        deleted_count, _ = FeedSubscription.objects.filter(id=subscription_id, user=user).delete()
+        if deleted_count == 0:
+            return False
+        reconcile_feed_cadences_for_feeds([feed_id], now=current_time)
+    return True
