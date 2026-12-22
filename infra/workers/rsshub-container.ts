@@ -128,12 +128,27 @@ export class RssHubContainer extends Container<Env> {
     const forwardHeaders = new Headers(request.headers);
     forwardHeaders.delete(RSSHUB_KEEP_WARM_HEADER);
     const hasBody = request.method !== "GET" && request.method !== "HEAD";
+    // Link an explicit AbortController to request.signal and capture forwardRequest inside
+    // onIncomingAbort so V8 GC cannot collect forwardRequest.signal via undici's WeakRef chain.
+    const forwardController = new AbortController();
     const forwardRequest = new Request(request.url, {
       method: request.method,
       headers: forwardHeaders,
       body: hasBody ? request.body : undefined,
-      signal: request.signal,
+      signal: forwardController.signal,
     });
+    const incomingSignal = request.signal;
+    const onIncomingAbort = () => {
+      void forwardRequest.signal;
+      forwardController.abort(incomingSignal?.reason);
+    };
+    if (incomingSignal) {
+      if (incomingSignal.aborted) {
+        forwardController.abort(incomingSignal.reason);
+      } else {
+        incomingSignal.addEventListener("abort", onIncomingAbort, { once: true });
+      }
+    }
 
     this.#activeRequests += 1;
     try {
@@ -154,6 +169,10 @@ export class RssHubContainer extends Container<Env> {
       });
     } finally {
       this.#activeRequests = Math.max(0, this.#activeRequests - 1);
+      incomingSignal?.removeEventListener("abort", onIncomingAbort);
+      // Retain Request instances across the await so WeakRef-backed signals cannot be collected early.
+      void request.signal;
+      void forwardRequest.signal;
     }
   }
 }
@@ -196,26 +215,29 @@ export async function fetchFromRssHubContainerDetailed(
   }
 
   const controller = new AbortController();
+  const outboundRequest = new Request(targetUrl, {
+    method: "GET",
+    headers,
+    signal: controller.signal,
+  });
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
+    // Reference outboundRequest inside the live timer closure so V8 GC cannot collect
+    // the Request and sever undici's WeakRef-backed AbortSignal propagation chain.
+    void outboundRequest.signal;
     controller.abort();
   }, timeoutMs);
   try {
     const stub = getRssHubContainerStub(binding, options.instanceName);
-    const response = await stub.fetch(
-      new Request(targetUrl, {
-        method: "GET",
-        headers,
-        signal: controller.signal,
-      })
-    );
+    const response = await stub.fetch(outboundRequest);
     return { ok: true, response };
   } catch (err) {
     const isTimeout = timedOut || controller.signal.aborted || isTimeoutOrAbortError(err);
     return { ok: false, reason: isTimeout ? "timeout" : "unavailable" };
   } finally {
     clearTimeout(timer);
+    void outboundRequest.signal;
   }
 }
 
@@ -246,16 +268,18 @@ export async function stopRssHubContainer(
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_STOP_TIMEOUT_MS;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const stopRequest = new Request(`${RSSHUB_INTERNAL_ORIGIN}${RSSHUB_INTERNAL_STOP_PATH}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: controller.signal,
+  });
+  const timer = setTimeout(() => {
+    void stopRequest.signal;
+    controller.abort();
+  }, timeoutMs);
   try {
     const stub = getRssHubContainerStub(binding, options.instanceName);
-    const resp = await stub.fetch(
-      new Request(`${RSSHUB_INTERNAL_ORIGIN}${RSSHUB_INTERNAL_STOP_PATH}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        signal: controller.signal,
-      })
-    );
+    const resp = await stub.fetch(stopRequest);
     if (!resp.ok) {
       await resp.body?.cancel().catch(() => {});
       return false;
@@ -266,5 +290,6 @@ export async function stopRssHubContainer(
     return false;
   } finally {
     clearTimeout(timer);
+    void stopRequest.signal;
   }
 }

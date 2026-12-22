@@ -471,9 +471,17 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     const slowHarness = createRssHubTestHarness(
       (request) =>
         new Promise((_resolve, reject) => {
-          request.signal.addEventListener("abort", () => {
+          if (request.signal.aborted) {
             reject(new DOMException("The operation was aborted.", "AbortError"));
-          });
+            return;
+          }
+          request.signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            },
+            { once: true }
+          );
         })
     );
     const route = parseSafeRssHubUrl("rsshub://sspai/index");

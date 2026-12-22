@@ -329,9 +329,17 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     const slowHarness = createRssHubTestHarness(
       (request) =>
         new Promise((_resolve, reject) => {
-          request.signal.addEventListener("abort", () => {
+          if (request.signal.aborted) {
             reject(new DOMException("The operation was aborted.", "AbortError"));
-          });
+            return;
+          }
+          request.signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            },
+            { once: true }
+          );
         })
     );
     const slowEnv = { RSSHUB_CONTAINER: slowHarness.binding };
