@@ -657,6 +657,23 @@ def _recent_window_q(cutoff: datetime) -> Q:
     return Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff)
 
 
+def _healthy_subscribable_source_q(prefix: str = "source__") -> Q:
+    return (
+        Q(**{f"{prefix}is_active": True})
+        & Q(**{f"{prefix}is_withdrawn": False})
+        & Q(**{f"{prefix}consecutive_failures__lt": MAX_HEALTHY_CONSECUTIVE_FAILURES})
+        & ~Q(**{f"{prefix}source_kind__in": _NON_SUBSCRIBABLE_SOURCE_KINDS})
+        & ~Q(**{f"{prefix}discovery_method": AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD})
+    )
+
+
+def _eligible_source_join_q(prefix: str, excluded_healthy_source_ids: set[UUID]) -> Q:
+    q = _healthy_subscribable_source_q(prefix)
+    if excluded_healthy_source_ids:
+        q &= ~Q(**{f"{prefix}id__in": excluded_healthy_source_ids})
+    return q
+
+
 def _load_publisher_profiles(domains: set[str]) -> dict[str, _PublisherInfo]:
     if not domains:
         return {}
@@ -890,6 +907,7 @@ def build_directory_authority(
     # 1. Inspect all subscribable DiscoverySource rows (grouping by canonical feed key
     #    so withdrawn/inactive/failing lifecycle rows fail-closed across aliases).
     grouped_discovery: dict[str, list[DiscoverySource]] = defaultdict(list)
+    excluded_healthy_source_ids: set[UUID] = set()
     for row in (
         DiscoverySource.objects.exclude(source_kind__in=_NON_SUBSCRIBABLE_SOURCE_KINDS)
         .exclude(discovery_method=AUTHOR_BIBLIOGRAPHY_DISCOVERY_METHOD)
@@ -912,6 +930,12 @@ def build_directory_authority(
     ):
         feed_key = _canonical_feed_key(row.feed_url)
         if not feed_key:
+            if (
+                row.is_active
+                and not row.is_withdrawn
+                and row.consecutive_failures < MAX_HEALTHY_CONSECUTIVE_FAILURES
+            ):
+                excluded_healthy_source_ids.add(row.id)
             continue
         grouped_discovery[feed_key].append(row)
 
@@ -928,6 +952,13 @@ def build_directory_authority(
             for row in rows
         ):
             blocked_feed_keys.add(feed_key)
+            for row in rows:
+                if (
+                    row.is_active
+                    and not row.is_withdrawn
+                    and row.consecutive_failures < MAX_HEALTHY_CONSECUTIVE_FAILURES
+                ):
+                    excluded_healthy_source_ids.add(row.id)
             continue
 
         representative = next(
@@ -936,11 +967,13 @@ def build_directory_authority(
         )
         site_domain = _extract_domain(representative.site_domain, representative.feed_url)
         if not _is_safe_public_directory_feed_url(representative.feed_url):
+            excluded_healthy_source_ids.update(row.id for row in rows)
             continue
         if discover_owner_paywall_held(representative.feed_url) or (
             site_domain and discover_owner_paywall_held(site_domain)
         ):
             blocked_feed_keys.add(feed_key)
+            excluded_healthy_source_ids.update(row.id for row in rows)
             continue
 
         eligible_discovery_groups[feed_key] = rows
@@ -990,6 +1023,13 @@ def build_directory_authority(
     recent_30d_q = _recent_window_q(cutoff_30d)
 
     if eligible_source_ids:
+        # Use a relational join predicate on DiscoverySource instead of passing a
+        # giant `source_id IN (<500-2000 UUIDs>)` parameter list to PostgreSQL.
+        eligible_source_q = _eligible_source_join_q("source__", excluded_healthy_source_ids)
+        eligible_engagement_source_q = _eligible_source_join_q(
+            "catalog_item__source__", excluded_healthy_source_ids
+        )
+
         # Single consolidated CatalogItem scan for cadence, recency, quality,
         # dominant 30d language (+ all-time fallback), and dominant 30d content_kind.
         all_time_lang_counts: dict[str, Counter[str]] = defaultdict(Counter)
@@ -997,7 +1037,7 @@ def build_directory_authority(
         source_scored_30d_counts: dict[UUID, int] = defaultdict(int)
 
         for agg in (
-            CatalogItem.objects.filter(active_q, source_id__in=eligible_source_ids)
+            CatalogItem.objects.filter(active_q, eligible_source_q)
             .values("source_id", "detected_language", "content_kind")
             .annotate(
                 total_count=Count("id"),
@@ -1050,22 +1090,19 @@ def build_directory_authority(
             if not stat.language_counts:
                 stat.language_counts.update(fallback_langs)
 
-        recent_30d_source_ids = [
-            src_id for src_id, cnt in source_recent_30d_counts.items() if cnt > 0
-        ]
-        unscored_30d_source_ids = [
-            src_id
+        has_recent_30d_items = any(cnt > 0 for cnt in source_recent_30d_counts.values())
+        has_unscored_30d_items = any(
+            recent_cnt > source_scored_30d_counts.get(src_id, 0)
             for src_id, recent_cnt in source_recent_30d_counts.items()
-            if recent_cnt > source_scored_30d_counts.get(src_id, 0)
-        ]
+        )
 
         # Fallback latest completed ArticleDecision.composite_score for 30d active CatalogItems
         # whose CatalogItem.quality_score is NULL (skipped entirely when all 30d items are scored).
-        if unscored_30d_source_ids:
+        if has_unscored_30d_items:
             unscored_30d_items = CatalogItem.objects.filter(
                 active_q,
                 recent_30d_q,
-                source_id__in=unscored_30d_source_ids,
+                eligible_source_q,
                 quality_score__isnull=True,
             )
             seen_decision_items: set[UUID] = set()
@@ -1088,11 +1125,9 @@ def build_directory_authority(
                     stat.quality_count += 1
 
         # Recent topics from 30d active items (tightly bounded for 0.25 vCPU latency).
-        if recent_30d_source_ids:
+        if has_recent_30d_items:
             for src_id, raw_topics in (
-                CatalogItem.objects.filter(
-                    active_q, recent_30d_q, source_id__in=recent_30d_source_ids
-                )
+                CatalogItem.objects.filter(active_q, recent_30d_q, eligible_source_q)
                 .exclude(topics=[])
                 .order_by("-published_at", "-discovered_at")
                 .values_list("source_id", "topics")[:SOURCE_TOPICS_SAMPLE_LIMIT]
@@ -1105,10 +1140,10 @@ def build_directory_authority(
         # Zone A threshold-met PlatformEngagementSignal (deduplicated per catalog_item).
         for row in (
             PlatformEngagementSignal.objects.filter(
+                eligible_engagement_source_q,
                 meets_min_threshold=True,
                 decayed_score__gt=0.0,
                 computed_at__gte=cutoff_30d,
-                catalog_item__source_id__in=eligible_source_ids,
                 catalog_item__is_suppressed=False,
                 catalog_item__is_dead_link=False,
                 catalog_item__article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
