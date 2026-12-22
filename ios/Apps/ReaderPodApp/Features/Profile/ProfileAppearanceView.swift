@@ -368,6 +368,10 @@ private struct VoicePickerSettingsView: View {
         return pool.filter { TTSVoiceCatalog.isVoiceAvailable($0) }
     }
 
+    private var canUseStandardVoices: Bool {
+        store.hasStandardTTSAccess
+    }
+
     private var canUseFrontierVoices: Bool {
         store.hasFrontierTTSAccess
     }
@@ -416,7 +420,24 @@ private struct VoicePickerSettingsView: View {
 
                         Spacer(minLength: DesignTokens.Spacing.xs)
 
-                        if failed.failure.canRetry, let retryVoice = activeVoices.first(where: { $0.id == failed.voiceID }) {
+                        if failed.failure.showsUpgradeAction && store.paidSubscriptionTier != .pro {
+                            Button {
+                                store.audioPlayer.stopVoicePreview()
+                                let target: ProPaywallView.PaywallTier = failed.failure.preferredUpgradeTier == .pro ? .pro : .plus
+                                if let onRequestProPaywall {
+                                    onRequestProPaywall(target)
+                                } else {
+                                    store.openSubscriptionPaywall(preferredTier: target.subscriptionTier)
+                                }
+                            } label: {
+                                Text("Upgrade")
+                                    .font(DesignTokens.Typography.footnote.weight(.semibold))
+                                    .foregroundStyle(DesignTokens.Colors.accent)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else if failed.failure.canRetry, let retryVoice = activeVoices.first(where: { $0.id == failed.voiceID }) {
                             Button {
                                 store.audioPlayer.previewVoice(retryVoice)
                             } label: {
@@ -439,20 +460,21 @@ private struct VoicePickerSettingsView: View {
                 Section {
                     ForEach(filteredVoices) { voice in
                         let isFrontierVoice = voice.provider.tier == .premium
-                        let isFrontierLocked = isFrontierVoice && !canUseFrontierVoices
-                        let isSelected = !isFrontierLocked && preferredVoiceID == voice.id
+                        let isVoiceLocked = isFrontierVoice ? !canUseFrontierVoices : !canUseStandardVoices
+                        let isSelected = !isVoiceLocked && preferredVoiceID == voice.id
                         NarrationVoiceRow(
                             voice: voice,
                             isSelected: isSelected,
-                            isFrontierLocked: isFrontierLocked,
+                            isLocked: isVoiceLocked,
                             previewState: store.audioPlayer.previewState,
                             onSelect: {
-                                if isFrontierLocked {
+                                if isVoiceLocked {
                                     store.audioPlayer.stopVoicePreview()
+                                    let target: ProPaywallView.PaywallTier = isFrontierVoice ? .pro : .plus
                                     if let onRequestProPaywall {
-                                        onRequestProPaywall(.pro)
+                                        onRequestProPaywall(target)
                                     } else {
-                                        store.openSubscriptionPaywall(preferredTier: .pro)
+                                        store.openSubscriptionPaywall(preferredTier: target.subscriptionTier)
                                     }
                                 } else {
                                     store.audioPlayer.selectVoice(voice, forLanguageCode: languageCode)
@@ -470,7 +492,9 @@ private struct VoicePickerSettingsView: View {
                     Text(
                         canUseFrontierVoices
                             ? String(localized: "Tap play to preview a voice.")
-                            : String(localized: "Tap play to preview a voice. Frontier voices require ReaderPod Pro.")
+                            : (canUseStandardVoices
+                                ? String(localized: "Tap play to preview a voice. Frontier AI voices require ReaderPod Pro (5h/mo).")
+                                : String(localized: "AI voices require ReaderPod Plus (unlimited Standard AI voices) or Pro (Frontier AI voices)."))
                     )
                 }
             }
@@ -491,13 +515,17 @@ private struct VoicePickerSettingsView: View {
 private struct NarrationVoiceRow: View {
     let voice: TTSVoiceOption
     let isSelected: Bool
-    let isFrontierLocked: Bool
+    let isLocked: Bool
     let previewState: VoicePreviewState
     let onSelect: () -> Void
     let onTogglePreview: () -> Void
 
     private var isFrontierVoice: Bool {
         voice.provider.tier == .premium
+    }
+
+    private var badgeTitle: String {
+        isFrontierVoice ? voice.provider.badgeLabel : (isLocked ? String(localized: "PLUS") : voice.provider.badgeLabel)
     }
 
     private var isLoadingPreview: Bool {
@@ -532,7 +560,7 @@ private struct NarrationVoiceRow: View {
                         seed: voice.orbSeed,
                         isAnimating: isPlayingPreview
                     )
-                    .opacity(isFrontierLocked ? 0.65 : 1.0)
+                    .opacity(isLocked ? 0.65 : 1.0)
                     .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -544,12 +572,12 @@ private struct NarrationVoiceRow: View {
                                 .lineLimit(1)
 
                             HStack(spacing: 3) {
-                                if isFrontierLocked {
+                                if isLocked {
                                     Image(systemName: "lock.fill")
                                         .font(DesignTokens.Typography.badge)
                                         .accessibilityHidden(true)
                                 }
-                                Text(voice.provider.badgeLabel)
+                                Text(badgeTitle)
                                     .font(DesignTokens.Typography.badge)
                             }
                             .foregroundStyle(
@@ -580,11 +608,19 @@ private struct NarrationVoiceRow: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel(
-                isFrontierLocked
-                    ? String(localized: "\(voice.displayName), Pro voice, locked, \(formattedSubtitle)")
+                isLocked
+                    ? (isFrontierVoice
+                        ? String(localized: "\(voice.displayName), Pro voice, locked, \(formattedSubtitle)")
+                        : String(localized: "\(voice.displayName), Plus voice, locked, \(formattedSubtitle)"))
                     : String(localized: "\(voice.displayName), \(voice.provider.badgeLabel), \(formattedSubtitle)")
             )
-            .accessibilityHint(isFrontierLocked ? String(localized: "Opens ReaderPod Pro upgrade options") : "")
+            .accessibilityHint(
+                isLocked
+                    ? (isFrontierVoice
+                        ? String(localized: "Opens ReaderPod Pro upgrade options")
+                        : String(localized: "Opens ReaderPod Plus upgrade options"))
+                    : ""
+            )
             .accessibilityAddTraits(isSelected ? .isSelected : [])
 
             Button(action: onTogglePreview) {
@@ -603,7 +639,7 @@ private struct NarrationVoiceRow: View {
                             : String(localized: "Preview \(voice.displayName)")))
             )
 
-            if isSelected && !isFrontierLocked {
+            if isSelected && !isLocked {
                 Image(systemName: "checkmark")
                     .font(DesignTokens.Typography.subheadlineSemibold)
                     .foregroundStyle(DesignTokens.Colors.accent)

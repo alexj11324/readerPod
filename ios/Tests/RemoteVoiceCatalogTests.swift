@@ -59,6 +59,18 @@ final class RemoteVoiceCatalogTests: XCTestCase {
             prefersFrontierByDefault: false, defaults: defaults, catalog: catalog
         )
         XCTAssertEqual(try ordinarySelection.get().id, "fresh")
+
+        let freeSelection = TTSVoiceCatalog.playbackVoice(
+            forLanguageCode: "en", accountID: "synthetic-free-account", standardAllowed: false,
+            frontierAllowed: false, prefersFrontierByDefault: false, defaults: defaults, catalog: catalog
+        )
+        guard case .failure(.admission(.tierRequired(let requiredTier, let currentTier, let code, _))) = freeSelection else {
+            XCTFail("Expected Free TTS gate failure, got \(freeSelection)")
+            return
+        }
+        XCTAssertEqual(requiredTier, .plus)
+        XCTAssertEqual(currentTier, .free)
+        XCTAssertEqual(code, "STANDARD_TTS_REQUIRES_PLUS")
     }
 
     func testOnlyTheExactLanguageCanAcceptACompleteEmptyCatalog() async throws {

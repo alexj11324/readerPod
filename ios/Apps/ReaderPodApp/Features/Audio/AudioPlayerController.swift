@@ -471,6 +471,11 @@ public final class AudioPlayerController: NSObject {
             return
         }
 
+        if let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+            store.openSubscriptionPaywall(preferredTier: .plus)
+            return
+        }
+
         teardownRemoteStreamPlayer()
         recalculateDurations()
 
@@ -699,18 +704,11 @@ public final class AudioPlayerController: NSObject {
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
         guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
         if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
-            if let store = ReaderPodAppStore.current {
-                let hadRootAudioSheet = store.isPresentingRootAudioSheet
-                store.isPresentingRootAudioSheet = false
-                if hadRootAudioSheet {
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(380))
-                        store.openSubscriptionPaywall(preferredTier: .pro)
-                    }
-                } else {
-                    store.openSubscriptionPaywall(preferredTier: .pro)
-                }
-            }
+            presentTTSPaywall(preferredTier: .pro)
+            return
+        }
+        if voice.provider.tier == .enhanced, let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+            presentTTSPaywall(preferredTier: .plus)
             return
         }
         // Persist against the signed-in account when available, or fall back to local preference storage
@@ -768,6 +766,21 @@ public final class AudioPlayerController: NSObject {
         previewSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
+            if let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+                let isFrontier = voice.provider.tier == .premium
+                self.previewState = .failed(
+                    voice.id,
+                    .admission(
+                        .tierRequired(
+                            requiredTier: isFrontier ? .pro : .plus,
+                            currentTier: .free,
+                            code: isFrontier ? "FRONTIER_TTS_REQUIRES_PRO" : "STANDARD_TTS_REQUIRES_PLUS",
+                            serverMessage: nil
+                        )
+                    )
+                )
+                return
+            }
             guard let lease = LiveServicesManager.productReadLease else {
                 self.previewState = .failed(voice.id, .retryable(String(localized: "Sign in to preview this voice.")))
                 return
@@ -1746,6 +1759,15 @@ public final class AudioPlayerController: NSObject {
                             startOffset: safeStartOffset
                         )
                     case .failure(let quotaError):
+                        if self.tryFallbackToStandardVoiceAfterFrontierQuota(
+                            quotaError,
+                            requestedVoice: selectedVoice,
+                            text: text,
+                            blockIdx: blockIdx,
+                            language: activeLang
+                        ) {
+                            return
+                        }
                         self.finishCloudTTSFailure(.admission(quotaError))
                     case nil:
                         self.startStreamingBlock(
@@ -1918,6 +1940,15 @@ public final class AudioPlayerController: NSObject {
                     return
                 }
                 if let quotaError {
+                    if self.tryFallbackToStandardVoiceAfterFrontierQuota(
+                        quotaError,
+                        requestedVoice: voice,
+                        text: text,
+                        blockIdx: blockIdx,
+                        language: language
+                    ) {
+                        return
+                    }
                     self.finishCloudTTSFailure(.admission(quotaError))
                     return
                 }
@@ -2114,11 +2145,61 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
+    private func presentTTSPaywall(preferredTier: SubscriptionTier) {
+        guard let store = ReaderPodAppStore.current else { return }
+        let hadRootAudioSheet = store.isPresentingRootAudioSheet
+        store.isPresentingRootAudioSheet = false
+        if hadRootAudioSheet {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(380))
+                store.openSubscriptionPaywall(preferredTier: preferredTier)
+            }
+        } else {
+            store.openSubscriptionPaywall(preferredTier: preferredTier)
+        }
+    }
+
+    private func tryFallbackToStandardVoiceAfterFrontierQuota(
+        _ quotaError: EdgeQuotaError,
+        requestedVoice: TTSVoiceOption,
+        text: String,
+        blockIdx: Int,
+        language: String
+    ) -> Bool {
+        guard requestedVoice.provider.tier == .premium,
+              case .quotaExceeded = quotaError,
+              ReaderPodAppStore.current?.hasStandardTTSAccess == true,
+              let fallbackStandard = RemoteVoiceCatalog.shared.standardVoice(forLanguageCode: language) else {
+            return false
+        }
+        Self.logger.info(
+            "Frontier TTS quota exhausted for \(requestedVoice.id, privacy: .public); continuing with Standard voice \(fallbackStandard.id, privacy: .public)"
+        )
+        LiveServicesManager.track("tts_voice_fallback", properties: [
+            "voice_id": requestedVoice.id,
+            "requested_provider": requestedVoice.provider.rawValue,
+            "resolved_provider": fallbackStandard.provider.rawValue,
+            "reason": "frontier_quota_exhausted"
+        ])
+        activeVoice = fallbackStandard
+        selectedVoiceName = fallbackStandard.displayName
+        cancelAllPrefetches()
+        startStreamingBlock(
+            text: text,
+            blockIdx: blockIdx,
+            voice: fallbackStandard,
+            language: language,
+            attempt: 1
+        )
+        return true
+    }
+
     private func narrationVoice(for language: String) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
         let store = ReaderPodAppStore.current
         return TTSVoiceCatalog.playbackVoice(
             forLanguageCode: language,
             accountID: LiveServicesManager.productReadLease?.subject,
+            standardAllowed: store?.hasStandardTTSAccess ?? true,
             frontierAllowed: store?.hasFrontierTTSAccess == true,
             prefersFrontierByDefault: store?.paidSubscriptionTier == .pro
         )

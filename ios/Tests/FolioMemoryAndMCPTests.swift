@@ -37,14 +37,16 @@ final class FolioMemoryAndMCPTests: XCTestCase {
         }
     }
 
-    func testMCPEndpointAndSnippetsUsePlaceholderTokenOnly() throws {
+    func testMCPEndpointAndSnippetsUseOAuthOnlyWithZeroStaticTokens() throws {
         let baseURL = try XCTUnwrap(URL(string: "https://getreaderpod.app/v1"))
         let endpoint = try XCTUnwrap(MCPAgentConfigurationBuilder.mcpEndpointURL(from: baseURL))
         XCTAssertEqual(endpoint.absoluteString, "https://getreaderpod.app/v1/mcp")
 
         for client in MCPAgentClientKind.allCases {
             let snippet = MCPAgentConfigurationBuilder.configurationSnippet(for: client, endpointURL: endpoint)
-            XCTAssertTrue(snippet.contains("<YOUR_API_TOKEN>"))
+            XCTAssertTrue(snippet.contains("https://getreaderpod.app/v1/mcp"))
+            XCTAssertFalse(snippet.contains("Authorization"))
+            XCTAssertFalse(snippet.contains("Bearer"))
             XCTAssertFalse(snippet.contains("rp_live_"))
         }
     }

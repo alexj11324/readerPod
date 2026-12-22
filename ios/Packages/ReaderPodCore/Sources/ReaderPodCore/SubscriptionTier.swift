@@ -1,11 +1,13 @@
 import Foundation
 
 /// Canonical ReaderPod paid subscription tiers.
-/// - `free`: Queue, unlimited saves, offline reader mode, and tags.
-/// - `plus`: Everything in Free, plus Discover, Inbox, newsletters, feeds, side-by-side translation,
-///           Folio AI reader, Podcast & YouTube transcription, highlights & annotations,
-///           and unlimited standard text-to-speech (Edge Neural).
-/// - `pro`:  Everything in Plus, plus access to frontier TTS models (Fish Audio, MiMo, etc.).
+/// - `free`: Queue, offline reader & highlights, up to 50 RSS feeds & Following,
+///           15 bilingual translations/mo, 30 Folio AI prompts/mo, and 5 MCP requests/day (OAuth).
+/// - `plus`: Everything in Free, plus up to 500 RSS feeds, newsletter forwarding & Gmail sync,
+///           Discover editorial picks, unlimited MCP access (OAuth), 150 bilingual translations/mo,
+///           200 Folio AI prompts/mo, and unlimited Standard AI voices.
+/// - `pro`:  Everything in Plus, plus up to 2,000 RSS feeds, 500 bilingual translations/mo,
+///           600 Folio AI prompts/mo, and 5h/mo of Frontier AI voices (auto fallback to unlimited Standard voices).
 public enum SubscriptionTier: String, Codable, Equatable, Hashable, CaseIterable, Sendable, Comparable {
     case free
     case plus

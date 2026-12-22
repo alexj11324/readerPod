@@ -215,7 +215,6 @@ public enum LiveServicesManager {
     public enum AccountDeletionError: LocalizedError, Sendable {
         case missingAuthToken
         case serverErasureFailed(statusCode: Int?)
-        case tokenRevocationFailed(statusCode: Int?)
 
         public var errorDescription: String? {
             switch self {
@@ -226,11 +225,6 @@ public enum LiveServicesManager {
                     return String(localized: "ReaderPod could not confirm that your account was deleted (HTTP \(code)).")
                 }
                 return String(localized: "ReaderPod could not confirm that your account was deleted.")
-            case .tokenRevocationFailed(let code):
-                if let code {
-                    return String(localized: "Couldn't revoke your personal API tokens (HTTP \(code)). Your account was not deleted — please try again.")
-                }
-                return String(localized: "Couldn't revoke your personal API tokens. Your account was not deleted — please try again.")
             }
         }
     }
@@ -1388,14 +1382,6 @@ public enum LiveServicesManager {
         let recent_auth_token: String
     }
 
-    private struct PersonalAPITokenSummary: Decodable, Sendable {
-        let id: String
-    }
-
-    private struct PersonalAPITokenListEnvelope: Decodable, Sendable {
-        let tokens: [PersonalAPITokenSummary]?
-    }
-
     struct ErasureConfirmation: Decodable {
         struct Receipt: Decodable {
             let clerk_deleted: Bool
@@ -1423,8 +1409,6 @@ public enum LiveServicesManager {
         guard !bearerToken.isEmpty, currentUserID == accountID else {
             throw AccountDeletionError.missingAuthToken
         }
-        // The backend erases Clerk. Revoke the user's API tokens while their JWT still works.
-        try await revokeEdgePersonalAPITokens(bearerToken: bearerToken)
         try await requestBackendAccountErasure(bearerToken: bearerToken)
         return accountID
     }
@@ -1462,65 +1446,6 @@ public enum LiveServicesManager {
             throw AccountActionError.notSignedIn
         }
         throw AccountDeletionError.serverErasureFailed(statusCode: http.statusCode)
-    }
-
-    private static func revokeEdgePersonalAPITokens(bearerToken: String) async throws {
-        guard let listEndpoint = v1Endpoint("integrations/tokens") else {
-            throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
-        }
-        var listRequest = URLRequest(url: listEndpoint)
-        listRequest.httpMethod = "GET"
-        listRequest.timeoutInterval = 12
-        listRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-        listRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-
-        let (data, response) = try await ResilientHTTPClient.shared.data(for: listRequest)
-        guard let http = response as? HTTPURLResponse else {
-            throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
-        }
-        if http.statusCode == 404 {
-            return
-        }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            throw AccountActionError.notSignedIn
-        }
-        guard (200...299).contains(http.statusCode) else {
-            logger.error("Failed to list personal API tokens during account deletion: HTTP \(http.statusCode)")
-            throw AccountDeletionError.tokenRevocationFailed(statusCode: http.statusCode)
-        }
-        let tokens: [PersonalAPITokenSummary]
-        if let envelope = try? JSONDecoder().decode(PersonalAPITokenListEnvelope.self, from: data),
-           let wrapped = envelope.tokens {
-            tokens = wrapped
-        } else if let direct = try? JSONDecoder().decode([PersonalAPITokenSummary].self, from: data) {
-            tokens = direct
-        } else {
-            tokens = []
-        }
-        guard !tokens.isEmpty else { return }
-
-        for token in tokens {
-            let encodedID = token.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? token.id
-            let revokeEndpoint = listEndpoint.appendingPathComponent(encodedID)
-            var revokeRequest = URLRequest(url: revokeEndpoint)
-            revokeRequest.httpMethod = "DELETE"
-            revokeRequest.timeoutInterval = 10
-            revokeRequest.setValue("application/json", forHTTPHeaderField: "Accept")
-            revokeRequest.setValue("Bearer \(bearerToken)", forHTTPHeaderField: "Authorization")
-
-            let (_, revokeResponse) = try await ResilientHTTPClient.shared.data(for: revokeRequest)
-            guard let revokeHTTP = revokeResponse as? HTTPURLResponse else {
-                throw AccountDeletionError.tokenRevocationFailed(statusCode: nil)
-            }
-            if (200...299).contains(revokeHTTP.statusCode) || revokeHTTP.statusCode == 404 {
-                continue
-            }
-            if revokeHTTP.statusCode == 401 || revokeHTTP.statusCode == 403 {
-                throw AccountActionError.notSignedIn
-            }
-            logger.error("Failed to revoke personal API token \(token.id, privacy: .public): HTTP \(revokeHTTP.statusCode)")
-            throw AccountDeletionError.tokenRevocationFailed(statusCode: revokeHTTP.statusCode)
-        }
     }
 
     public static func requestEmailChange(to newEmail: String) async throws -> EmailAddress {

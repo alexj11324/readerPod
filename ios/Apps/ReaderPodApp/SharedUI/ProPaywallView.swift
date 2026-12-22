@@ -73,14 +73,14 @@ public struct ProPaywallView: View {
 
     private let comparisonRows: [PaywallComparisonRow] = [
         PaywallComparisonRow(feature: "Queue, offline reader & highlights", free: .included, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "RSS feeds & Following", free: .included, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Standard AI voices (unlimited)", free: .included, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "REST API access", free: .included, plus: .included, pro: .included),
+        PaywallComparisonRow(feature: "RSS feeds & Following", free: .count(50), plus: .count(500), pro: .count(2000)),
+        PaywallComparisonRow(feature: "Newsletter forwarding & Gmail sync", free: .unavailable, plus: .included, pro: .included),
         PaywallComparisonRow(feature: "Discover editorial picks", free: .unavailable, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Newsletter forwarding", free: .unavailable, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Bilingual translation", free: .limited, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Folio AI assistant", free: .limited, plus: .included, pro: .included),
-        PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .included)
+        PaywallComparisonRow(feature: "MCP access (OAuth)", free: .perDay(5), plus: .unlimited, pro: .unlimited),
+        PaywallComparisonRow(feature: "Bilingual translation", free: .perMonth(15), plus: .perMonth(150), pro: .perMonth(500)),
+        PaywallComparisonRow(feature: "Folio AI assistant", free: .perMonth(30), plus: .perMonth(200), pro: .perMonth(600)),
+        PaywallComparisonRow(feature: "Standard AI voices", free: .unavailable, plus: .unlimited, pro: .unlimited),
+        PaywallComparisonRow(feature: "Frontier AI voices", free: .unavailable, plus: .unavailable, pro: .hoursPerMonth(5))
     ]
 
     public let currentPaidTier: SubscriptionTier
@@ -143,20 +143,20 @@ public struct ProPaywallView: View {
         PaywallTierBenefit(
             id: "newsletter_forwarding",
             icon: "envelope.badge",
-            title: "Newsletter Forwarding",
-            subtitle: "Forward email newsletters straight to your Feeds."
+            title: "Newsletter Forwarding & Gmail Sync",
+            subtitle: "Forward email newsletters or connect Gmail straight to your Feeds."
         ),
         PaywallTierBenefit(
-            id: "translate",
-            icon: "globe",
-            title: "Expanded Bilingual Translation",
-            subtitle: "Higher limits for side-by-side original and translated reading."
+            id: "standard_voices",
+            icon: "waveform",
+            title: "Unlimited Standard AI Voices",
+            subtitle: "Listen to articles hands-free with unlimited Standard AI voices."
         ),
         PaywallTierBenefit(
-            id: "ai",
+            id: "ai_and_limits",
             icon: "text.alignleft",
-            title: "Expanded Folio AI Assistant",
-            subtitle: "Higher limits for summaries, cited Q&A & passage jumps."
+            title: "Higher AI, Translation & Feed Limits",
+            subtitle: "Up to 500 RSS feeds, 150 translations/mo, 200 Folio prompts/mo & unlimited MCP."
         )
     ]
 
@@ -164,26 +164,26 @@ public struct ProPaywallView: View {
         PaywallTierBenefit(
             id: "tts_frontier",
             icon: "waveform.badge.mic",
-            title: "Frontier AI Voices",
+            title: "Frontier AI Voices (5h/mo)",
             subtitle: "Lifelike frontier models for immersive long-form listening."
         ),
         PaywallTierBenefit(
             id: "discover_editorial",
             icon: "tray.full",
             title: "Everything in Plus",
-            subtitle: "Discover, newsletter forwarding, expanded AI & translation."
+            subtitle: "Discover, newsletter forwarding, Gmail sync & unlimited Standard AI voices."
         ),
         PaywallTierBenefit(
             id: "ai_and_translation",
             icon: "text.alignleft",
-            title: "Highest Folio AI & Translation Limits",
-            subtitle: "Our largest daily and monthly allowance for Folio AI & translation."
+            title: "Highest AI, Translation & Feed Limits",
+            subtitle: "Up to 2,000 RSS feeds, 500 translations/mo & 600 Folio prompts/mo."
         ),
         PaywallTierBenefit(
             id: "daily_listening",
             icon: "headphones",
-            title: "Built for Daily Listening",
-            subtitle: "Switch seamlessly between Frontier and Standard voices anytime."
+            title: "Seamless Audio Continuity",
+            subtitle: "Automatic fallback to unlimited Standard AI voices after 5h/mo of Frontier listening."
         )
     ]
 

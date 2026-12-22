@@ -114,11 +114,16 @@ public final class ReaderPodAppStore {
     public var isReverseTrialActive: Bool {
         trialDaysRemaining > 0
     }
-    /// Unlocks Plus features: Discover, newsletters, translation, Folio AI, transcripts, unlimited standard TTS (Feeds / RSS / Following are Free).
+    /// Unlocks Plus features: Discover, newsletter forwarding & Gmail sync, unlimited Standard AI voices,
+    /// and expanded feed/AI/translation/MCP limits (Queue & up to 50 RSS feeds are Free).
     public var hasPlusAccess: Bool {
         paidSubscriptionTier >= .plus || isReverseTrialActive
     }
-    /// Unlocks Frontier TTS models (Fish Audio, MiMo) — Pro tier or active 7-day complimentary trial.
+    /// Unlocks unlimited Standard AI voices — Plus, Pro, or active 7-day complimentary trial (removed on Free).
+    public var hasStandardTTSAccess: Bool {
+        hasPlusAccess
+    }
+    /// Unlocks Frontier AI voices (5h/mo with automatic fallback to unlimited Standard AI voices) — Pro or active 7-day trial.
     public var hasFrontierTTSAccess: Bool {
         paidSubscriptionTier == .pro || isReverseTrialActive
     }

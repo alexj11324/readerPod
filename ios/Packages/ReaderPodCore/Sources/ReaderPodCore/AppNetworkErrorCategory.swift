@@ -17,7 +17,6 @@ public enum AppNetworkErrorContext: String, CaseIterable, Equatable, Hashable, S
     case queue
     case audio
     case folioMemory
-    case apiTokens
     case author
     case gmail
     case hackerNews
@@ -282,7 +281,7 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
                 message = String(localized: "Connect to the internet to stream audio.", bundle: .module, comment: "Offline error description for audio playback")
             case .voices:
                 message = String(localized: "Connect to the internet to load voices.", bundle: .module, comment: "Offline error description for voice catalog")
-            case .folioMemory, .apiTokens, .author, .gmail, .hackerNews, .queue, .general:
+            case .folioMemory, .author, .gmail, .hackerNews, .queue, .general:
                 message = String(localized: "Connect to the internet and try again.", bundle: .module, comment: "Generic offline error description")
             }
 
@@ -317,8 +316,6 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
                 message = String(localized: "Refreshing took too long to respond. Please try again.", bundle: .module, comment: "Timeout error description for Feeds refresh")
             case .folioMemory:
                 message = String(localized: "Loading Folio Memory took too long to respond. Please try again.", bundle: .module, comment: "Timeout error description for Folio Memory")
-            case .apiTokens:
-                message = String(localized: "Loading API tokens took too long to respond. Please try again.", bundle: .module, comment: "Timeout error description for API tokens")
             case .gmail:
                 message = String(localized: "Gmail took too long to respond. Please try again.", bundle: .module, comment: "Timeout error description for Gmail sync")
             case .voices:
@@ -427,8 +424,6 @@ public enum AppNetworkErrorCategory: Error, Equatable, Hashable, Sendable {
                 message = String(localized: "The feed service is temporarily unavailable. Please try again shortly.", bundle: .module, comment: "Server error description for Feeds")
             case .folioMemory:
                 message = String(localized: "Folio Memory is temporarily unavailable. Please try again shortly.", bundle: .module, comment: "Server error description for Folio Memory")
-            case .apiTokens:
-                message = String(localized: "API token service is temporarily unavailable. Please try again shortly.", bundle: .module, comment: "Server error description for API tokens")
             case .gmail:
                 message = String(localized: "Gmail sync is temporarily unavailable. Please try again shortly.", bundle: .module, comment: "Server error description for Gmail sync")
             case .voices:

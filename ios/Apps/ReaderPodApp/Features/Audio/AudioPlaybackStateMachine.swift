@@ -182,6 +182,8 @@ extension AudioPlaybackFailure {
             return String(localized: "Playback Unavailable")
         case .admission(.tierRequired(.pro, _, _, _)):
             return String(localized: "ReaderPod Pro Required")
+        case .admission(.tierRequired(.plus, _, _, _)):
+            return String(localized: "ReaderPod Plus Required")
         case .admission(.tierRequired):
             return String(localized: "Subscription Required")
         case .admission(.quotaExceeded):
@@ -195,8 +197,10 @@ extension AudioPlaybackFailure {
 
     public var showsChooseVoiceAction: Bool {
         switch self {
-        case .unavailable, .retryable, .admission(.tierRequired), .admission(.membershipUnavailable):
+        case .unavailable, .retryable, .admission(.membershipUnavailable):
             return true
+        case .admission(.tierRequired(let requiredTier, let currentTier, _, _)):
+            return requiredTier == .pro && currentTier != .free
         case .admission(.quotaExceeded), .admission(.rateLimited):
             return false
         }
@@ -219,7 +223,7 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
     let isActivePresenter: Bool
     let showChooseVoiceButton: Bool
     let onChooseVoice: () -> Void
-    let onUpgrade: () -> Void
+    let onUpgrade: (SubscriptionTier) -> Void
 
     private var isPresented: Binding<Bool> {
         Binding(
@@ -242,9 +246,13 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                             controller.retryPlayback()
                         }
                     }
-                    if showChooseVoiceButton && !controller.isPlayingRemoteStream && failure.showsChooseVoiceAction {
+                    if showChooseVoiceButton
+                        && !controller.isPlayingRemoteStream
+                        && failure.showsChooseVoiceAction
+                        && (ReaderPodAppStore.current?.hasStandardTTSAccess ?? true) {
                         let label: LocalizedStringKey = {
-                            if case .admission(.tierRequired) = failure {
+                            if case .admission(.tierRequired(.pro, let currentTier, _, _)) = failure,
+                               currentTier != .free {
                                 return "Choose Standard Voice"
                             }
                             return "Choose Voice"
@@ -256,8 +264,9 @@ struct AudioPlaybackFailureAlertModifier: ViewModifier {
                     }
                     if failure.showsUpgradeAction && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
                         Button("Upgrade") {
+                            let targetTier = failure.preferredUpgradeTier
                             controller.dismissPlaybackAlert()
-                            onUpgrade()
+                            onUpgrade(targetTier)
                         }
                     }
                     Button("Cancel", role: .cancel) {
@@ -276,7 +285,7 @@ extension View {
         isActivePresenter: Bool = true,
         showChooseVoiceButton: Bool = true,
         onChooseVoice: @escaping () -> Void,
-        onUpgrade: @escaping () -> Void
+        onUpgrade: @escaping (SubscriptionTier) -> Void
     ) -> some View {
         modifier(
             AudioPlaybackFailureAlertModifier(

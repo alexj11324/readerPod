@@ -33,10 +33,10 @@ struct SubscriptionStatusView: View {
 
     private static var proHighlights: [ProHighlight] {
         [
-            ProHighlight(id: "audio", icon: "waveform", title: String(localized: "Unlimited standard TTS & access to frontier TTS models")),
-            ProHighlight(id: "translate", icon: "globe", title: String(localized: "Side-by-side translation")),
-            ProHighlight(id: "ai", icon: "text.alignleft", title: String(localized: "Folio AI reader, summaries & cited Q&A")),
-            ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: String(localized: "Discover, newsletters & transcripts"))
+            ProHighlight(id: "audio", icon: "waveform", title: String(localized: "Unlimited Standard AI voices & Pro Frontier voices (5h/mo)")),
+            ProHighlight(id: "translate", icon: "globe", title: String(localized: "Expanded bilingual translation (up to 500/mo)")),
+            ProHighlight(id: "ai", icon: "text.alignleft", title: String(localized: "Expanded Folio AI assistant (up to 600/mo)")),
+            ProHighlight(id: "discover", icon: "dot.radiowaves.up.forward", title: String(localized: "Discover picks, newsletters, Gmail sync & unlimited MCP"))
         ]
     }
 
@@ -63,10 +63,10 @@ struct SubscriptionStatusView: View {
             return verification.willRenew ? String(localized: "Renews \(date)") : String(localized: "Ends \(date)")
         }
         if store.paidSubscriptionTier == .pro {
-            return String(localized: "All Plus features and frontier TTS models are unlocked on your account.")
+            return String(localized: "All Plus features, 5h/mo of Frontier AI voices, and our highest limits are active on your account.")
         }
         if store.paidSubscriptionTier == .plus {
-            return String(localized: "ReaderPod Plus is active. Upgrade to Pro anytime for access to frontier TTS models.")
+            return String(localized: "ReaderPod Plus is active. Upgrade to Pro anytime for 5h/mo of Frontier AI voices and higher limits.")
         }
         if store.isReverseTrialActive {
             let days = store.trialDaysRemaining
@@ -77,7 +77,7 @@ struct SubscriptionStatusView: View {
             return String(localized: "Complimentary Pro trial · \(days) days left. Stops automatically with no charge.")
         }
         if store.isConfirmedFree {
-            return String(localized: "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models.")
+            return String(localized: "Current plan: Free · Upgrade to Plus for Discover, newsletters, unlimited Standard AI voices & higher limits, or Pro for Frontier AI voices.")
         }
         return store.isSubscriptionStatusUnavailable
             ? String(localized: "We couldn’t verify your subscription. Try again or restore an existing purchase.")

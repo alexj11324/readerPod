@@ -1519,9 +1519,9 @@ private struct AdaptiveRootView: View {
                     kind: .notion
                 )
             }
-        case "api_cli":
+        case "mcp_agents", "api_cli":
             NavigationStack {
-                APIAndCLISettingsView()
+                MCPAgentSettingsView()
             }
         case "language_audio":
             NavigationStack {

@@ -184,10 +184,99 @@ struct QuotaErrorMappingTests {
 
         let dto = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(fallbackJSON.utf8))
         #expect(dto.tier == .free)
+        #expect(dto.allowStandardTTS == false)
+        #expect(dto.frontierTTSAllowed == false)
         #expect(dto.trialDaysRemaining == 0)
         #expect(dto.dailyRemainingRatio == 1.0)
         #expect(dto.monthlyRemainingRatio == 0.0)
         #expect(dto.isMonthlyQuotaExhausted == true)
+    }
+
+    @Test("Decodes allow_standard_tts and additive per-feature quota counters in snake_case and camelCase")
+    func decodesAllowStandardTTSAndAdditiveFeatureCounters() throws {
+        let snakeJSON = """
+        {
+          "effective_tier": "plus",
+          "paid_tier": "plus",
+          "trial_active": false,
+          "trial_days_remaining": 0,
+          "allow_standard_tts": true,
+          "frontier_tts_allowed": false,
+          "translation_used_month": 42,
+          "translation_limit_month": 150,
+          "folio_used_month": 65,
+          "folio_limit_month": 200,
+          "mcp_used_day": 12,
+          "mcp_limit_day": 0,
+          "frontier_tts_seconds_used_month": 0,
+          "frontier_tts_seconds_limit_month": 0,
+          "period": "2026-12",
+          "reset_at": "2027-01-01T00:00:00Z"
+        }
+        """
+        let snakeDTO = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(snakeJSON.utf8))
+        #expect(snakeDTO.tier == .plus)
+        #expect(snakeDTO.allowStandardTTS == true)
+        #expect(snakeDTO.frontierTTSAllowed == false)
+        #expect(snakeDTO.translationUsedMonth == 42)
+        #expect(snakeDTO.translationLimitMonth == 150)
+        #expect(snakeDTO.folioUsedMonth == 65)
+        #expect(snakeDTO.folioLimitMonth == 200)
+        #expect(snakeDTO.mcpUsedDay == 12)
+        #expect(snakeDTO.mcpLimitDay == 0)
+        #expect(snakeDTO.frontierTTSSecondsUsedMonth == 0)
+        #expect(snakeDTO.frontierTTSSecondsLimitMonth == 0)
+
+        let encoded = try JSONEncoder().encode(snakeDTO)
+        let roundTripped = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: encoded)
+        #expect(roundTripped == snakeDTO)
+
+        let camelProJSON = """
+        {
+          "effectiveTier": "pro",
+          "paidTier": "pro",
+          "trialActive": false,
+          "trialDaysRemaining": 0,
+          "allowStandardTts": true,
+          "frontierTtsAllowed": true,
+          "translationUsedMonth": 120,
+          "translationLimitMonth": 500,
+          "folioUsedMonth": 180,
+          "folioLimitMonth": 600,
+          "mcpUsedDay": 40,
+          "mcpLimitDay": 0,
+          "frontierTtsSecondsUsedMonth": 7200,
+          "frontierTtsSecondsLimitMonth": 18000
+        }
+        """
+        let proDTO = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(camelProJSON.utf8))
+        #expect(proDTO.allowStandardTTS == true)
+        #expect(proDTO.frontierTTSAllowed == true)
+        #expect(proDTO.translationLimitMonth == 500)
+        #expect(proDTO.folioLimitMonth == 600)
+        #expect(proDTO.frontierTTSSecondsUsedMonth == 7_200)
+        #expect(proDTO.frontierTTSSecondsLimitMonth == 18_000)
+
+        let freeOverrideJSON = """
+        {
+          "effective_tier": "free",
+          "paid_tier": "free",
+          "trial_active": false,
+          "allow_standard_tts": false,
+          "translation_used_month": 5,
+          "translation_limit_month": 15,
+          "folio_used_month": 10,
+          "folio_limit_month": 30,
+          "mcp_used_day": 3,
+          "mcp_limit_day": 5
+        }
+        """
+        let freeDTO = try JSONDecoder().decode(UserQuotaStatusDTO.self, from: Data(freeOverrideJSON.utf8))
+        #expect(freeDTO.allowStandardTTS == false)
+        #expect(freeDTO.translationLimitMonth == 15)
+        #expect(freeDTO.folioLimitMonth == 30)
+        #expect(freeDTO.mcpUsedDay == 3)
+        #expect(freeDTO.mcpLimitDay == 5)
     }
 
     @Test("Rejects empty or unrelated JSON payloads instead of fabricating a quota snapshot")
@@ -247,29 +336,98 @@ struct QuotaErrorMappingTests {
         assertCalmUserCopy(proErr)
     }
 
-    @Test("Maps Edge HTTP 402 FRONTIER_TTS_REQUIRES_PRO to Pro upgrade with calm voice copy")
+    @Test("Maps Edge HTTP 402 FRONTIER_TTS_REQUIRES_PRO and STANDARD_TTS_REQUIRES_PLUS honestly for Free vs Plus")
     func maps402FrontierTTSRequiresPro() throws {
-        let json = """
+        let plusJson = """
         {
           "code": "FRONTIER_TTS_REQUIRES_PRO",
           "tier": "plus",
-          "message": "Access to frontier TTS models requires ReaderPod Pro. Unlimited standard voices remain available.",
+          "message": "Access to frontier TTS models requires ReaderPod Pro.",
           "retry_after_seconds": null
         }
         """
 
-        let error = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(json.utf8)))
-        guard case .tierRequired(let requiredTier, let currentTier, let code, _) = error else {
-            Issue.record("Expected .tierRequired, got \(error)")
+        let plusError = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(plusJson.utf8)))
+        guard case .tierRequired(let requiredTier, let currentTier, let code, _) = plusError else {
+            Issue.record("Expected .tierRequired, got \(plusError)")
             return
         }
         #expect(requiredTier == .pro)
         #expect(currentTier == .plus)
         #expect(code == "FRONTIER_TTS_REQUIRES_PRO")
-        #expect(error.primaryActionTitle == "Upgrade to Pro")
-        #expect(error.userMessage.contains("ReaderPod Pro"))
-        #expect(error.userMessage.contains("unlimited standard voices"))
-        assertCalmUserCopy(error)
+        #expect(plusError.primaryActionTitle == "Upgrade to Pro")
+        #expect(plusError.userMessage.contains("ReaderPod Pro"))
+        #expect(plusError.userMessage.contains("Standard AI voice on Plus"))
+        assertCalmUserCopy(plusError)
+
+        // Free user requesting Standard TTS gets a clear Plus/Pro prompt (NEVER free unlimited voices)
+        let freeStandardJSON = """
+        {
+          "code": "TIER_REQUIRED",
+          "reason": "STANDARD_TTS_REQUIRES_PLUS",
+          "required_tier": "plus",
+          "current_tier": "free"
+        }
+        """
+        let freeStandardErr = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(freeStandardJSON.utf8)))
+        #expect(freeStandardErr.errorCode == "STANDARD_TTS_REQUIRES_PLUS")
+        #expect(freeStandardErr.upgradeTier == .plus)
+        #expect(freeStandardErr.userMessage.contains("ReaderPod Plus or Pro"))
+        #expect(!freeStandardErr.userMessage.lowercased().contains("keep listening"))
+        assertCalmUserCopy(freeStandardErr)
+
+        // Pro user exhausting 5h/mo Frontier TTS gets structured FRONTIER_TTS_DURATION_EXCEEDED
+        let frontierDurationJSON = """
+        {
+          "code": "QUOTA_EXCEEDED",
+          "reason": "FRONTIER_TTS_DURATION_EXCEEDED",
+          "current_tier": "pro",
+          "fallback_to_standard": true,
+          "reset_at": "2027-01-01T00:00:00Z"
+        }
+        """
+        let frontierDurationErr = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(frontierDurationJSON.utf8)))
+        #expect(frontierDurationErr.errorCode == "FRONTIER_TTS_DURATION_EXCEEDED")
+        #expect(frontierDurationErr.userMessage.contains("Frontier AI voice"))
+        #expect(frontierDurationErr.userMessage.contains("Standard AI voices"))
+        assertCalmUserCopy(frontierDurationErr)
+
+        // Free user hitting 5/day MCP daily cap gets structured MCP_DAILY_LIMIT_EXCEEDED
+        let mcpDailyJSON = """
+        {
+          "code": "RATE_LIMITED",
+          "reason": "MCP_DAILY_LIMIT_EXCEEDED",
+          "current_tier": "free",
+          "retry_after_seconds": 3600
+        }
+        """
+        let mcpDailyErr = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(mcpDailyJSON.utf8)))
+        #expect(mcpDailyErr.errorCode == "MCP_DAILY_LIMIT_EXCEEDED")
+        #expect(mcpDailyErr.upgradeTier == .plus)
+        #expect(mcpDailyErr.userMessage.contains("daily allowance"))
+        #expect(!mcpDailyErr.userMessage.lowercased().contains("standard voices"))
+        assertCalmUserCopy(mcpDailyErr)
+
+        // Free user requesting Frontier TTS is NEVER told they can fall back to free standard voices
+        let freeFrontierJSON = """
+        {
+          "code": "FRONTIER_TTS_REQUIRES_PRO",
+          "required_tier": "pro",
+          "current_tier": "free"
+        }
+        """
+        let freeFrontierErr = try #require(EdgeQuotaError.parse(statusCode: 402, data: Data(freeFrontierJSON.utf8)))
+        #expect(freeFrontierErr.upgradeTier == .pro)
+        #expect(freeFrontierErr.userMessage.contains("Upgrade to Plus"))
+        #expect(!freeFrontierErr.userMessage.lowercased().contains("keep listening"))
+        assertCalmUserCopy(freeFrontierErr)
+
+        let playbackFreeFrontier = AudioPlaybackFailure.admission(freeFrontierErr)
+        #expect(playbackFreeFrontier.preferredUpgradeTier == .pro)
+        #expect(!playbackFreeFrontier.message.contains("still listen"))
+
+        let playbackFreeStandard = AudioPlaybackFailure.admission(freeStandardErr)
+        #expect(playbackFreeStandard.preferredUpgradeTier == .plus)
     }
 
     @Test("Maps HTTP 402 QUOTA_EXCEEDED with reset_at timestamp to calm limit-reached message")
@@ -301,9 +459,26 @@ struct QuotaErrorMappingTests {
         )
         #expect(message.contains("usage limit"))
         #expect(message.contains("2027"))
+        #expect(!message.lowercased().contains("unlimited standard voices"))
         #expect(error.userTitle == "Usage Limit Reached")
         #expect(error.primaryActionTitle == "Upgrade to Pro")
         assertCalmUserCopy(error)
+
+        let frontierExhaustedJSON = """
+        {
+          "code": "FRONTIER_TTS_QUOTA_EXCEEDED",
+          "current_tier": "pro",
+          "reset_at": "2027-01-01T00:00:00Z"
+        }
+        """
+        let frontierExhausted = try #require(EdgeQuotaError.parse(statusCode: 429, data: Data(frontierExhaustedJSON.utf8)))
+        let frontierMessage = frontierExhausted.formattedUserMessage(
+            locale: Locale(identifier: "en_US_POSIX"),
+            timeZone: TimeZone(secondsFromGMT: 0) ?? .gmt
+        )
+        #expect(frontierMessage.contains("Frontier AI voice"))
+        #expect(frontierMessage.contains("Standard AI voices"))
+        assertCalmUserCopy(frontierExhausted)
     }
 
     @Test("Maps HTTP 429 QUOTA_EXCEEDED from UserQuotaLedgerDO cleanly and omits upgrade CTA for Pro")
