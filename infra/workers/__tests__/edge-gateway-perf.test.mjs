@@ -9,6 +9,7 @@ import worker, {
   computeTranslationCacheKeys,
   resetClerkJwksCacheForTests,
   resetDjangoContainerPoolCursorForTests,
+  resetInFlightTranslationsForTests,
   resetProductAdmissionCacheForTests,
   selectDjangoContainerInstance,
   setClerkJwtVerifierForTests,
@@ -529,6 +530,248 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
         .map((entry) => entry.ms),
       [DJANGO_CONTAINER_INTERACTIVE_GET_TIMEOUT_MS]
     );
+  });
+
+  it("keeps product admission and block translations request-safe when leader cancels or disconnects", async (t) => {
+    const owner = "user_leader_cancel_isolation";
+    const assetKey = "c".repeat(64) + ".png";
+    const bucket = createMemoryR2([
+      [
+        `publishers/assets/${assetKey}`,
+        {
+          bytes: new Uint8Array([4, 5, 6]),
+          httpMetadata: { contentType: "image/png" },
+        },
+      ],
+    ]);
+
+    const originalFetch = globalThis.fetch;
+    let proofCalls = 0;
+    let releaseProof;
+    const proofGate = new Promise((resolve) => {
+      releaseProof = resolve;
+    });
+    const waitUntilPromises = [];
+    let firstUpstreamRelease;
+    const firstUpstreamGate = new Promise((resolve) => {
+      firstUpstreamRelease = resolve;
+    });
+    let llmCalls = 0;
+
+    setClerkJwtVerifierForTests(async (token) =>
+      token === owner ? { ok: true, sub: owner } : { ok: false }
+    );
+    setContainerFetchForTests(async (request) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === PROOF_PATH) {
+        proofCalls += 1;
+        await proofGate;
+        return existingOwnerReceipt(request, `Bearer ${owner}`);
+      }
+      return Response.json({ ok: true }, { status: 200 });
+    });
+
+    globalThis.fetch = async (_url, init) => {
+      llmCalls += 1;
+      if (llmCalls === 1) {
+        // First leader stream stalls until canceled, simulating client abort mid-flight.
+        await new Promise((resolve) => {
+          if (init?.signal?.aborted) {
+            resolve();
+            return;
+          }
+          init?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          void firstUpstreamGate.then(resolve);
+        });
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const parsedReq = JSON.parse(String(init?.body || "{}"));
+      const jsonPayload = JSON.stringify({
+        elements: [{ locator_id: "blk_1", translated_text: "这是隔离恢复后的合法中文译文，包含完整句意。" }],
+      });
+      if (parsedReq.stream) {
+        const encoder = new TextEncoder();
+        const sse = new ReadableStream({
+          start(controller) {
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: { role: "assistant", content: jsonPayload }, index: 0 }] })}\n\n`));
+            controller.enqueue(encoder.encode(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: "stop", index: 0 }] })}\n\n`));
+            controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+            controller.close();
+          },
+        });
+        return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [{ index: 0, message: { role: "assistant", content: jsonPayload }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 12, completion_tokens: 24, total_tokens: 36 },
+        }),
+        {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }
+      );
+    };
+
+    t.after(() => {
+      globalThis.fetch = originalFetch;
+      firstUpstreamRelease?.();
+      releaseProof?.();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+      resetProductAdmissionCacheForTests();
+      resetInFlightTranslationsForTests();
+    });
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      CF_AIG_TOKEN: "test-aig-token",
+      WORKER_SHARED_SECRET: "worker-secret-isolation",
+      EDGE_REVENUECAT_V2_ENABLED: "false",
+      USER_QUOTA_LEDGER: {
+        idFromName(name) {
+          return name;
+        },
+        get() {
+          return {
+            async fetch(doReq) {
+              const pathname = new URL(typeof doReq === "string" ? doReq : doReq.url).pathname;
+              if (pathname.includes("reserve")) {
+                return Response.json({
+                  allowed: true,
+                  reservationId: "res-1",
+                  effectiveTier: "trial",
+                  dailyCapMicroUsd: 1000,
+                  dailyUsedMicroUsd: 0,
+                });
+              }
+              if (pathname.includes("reconcile")) {
+                return Response.json({ updated: true, reconciled: true });
+              }
+              return Response.json({
+                effectiveTier: "trial",
+                trialActive: true,
+                trialStartedAtMs: Date.now(),
+                trialExpiresAtMs: Date.now() + 7 * 86_400_000,
+                trialDaysRemaining: 7,
+                frontierTtsAllowed: false,
+                dailyCapMicroUsd: 1000,
+                dailyUsedMicroUsd: 0,
+              });
+            },
+          };
+        },
+      },
+    };
+
+    // Phase 1: Leader request aborts client signal while Django product-session is in-flight.
+    // Concurrent followers must coalesce safely via ctx.waitUntil without throwing 500.
+    const leaderAbort = new AbortController();
+    const leaderCtx = { waitUntil: (p) => waitUntilPromises.push(p) };
+    const leaderReqPromise = worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/quota/me", {
+        headers: { Authorization: `Bearer ${owner}` },
+        signal: leaderAbort.signal,
+      }),
+      env,
+      leaderCtx
+    );
+    await new Promise((r) => setTimeout(r, 15));
+    leaderAbort.abort();
+    const leaderResp = await leaderReqPromise;
+    assert.equal(leaderResp.status, 503);
+
+    const followerPromises = [
+      worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/quota/me", {
+          headers: { Authorization: `Bearer ${owner}` },
+        }),
+        env,
+        { waitUntil: (p) => waitUntilPromises.push(p) }
+      ),
+      worker.fetch(
+        new Request(`https://api.getreaderpod.app/v1/publishers/asset/${assetKey}`, {
+          headers: { Authorization: `Bearer ${owner}` },
+        }),
+        env,
+        { waitUntil: (p) => waitUntilPromises.push(p) }
+      ),
+      worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/quota/me", {
+          headers: { Authorization: `Bearer ${owner}` },
+        }),
+        env,
+        { waitUntil: (p) => waitUntilPromises.push(p) }
+      ),
+    ];
+
+    releaseProof();
+    const followerResponses = await Promise.all(followerPromises);
+    for (const resp of followerResponses) {
+      assert.equal(resp.status, 200, `Unexpected ${resp.status} for ${resp.url}: ${await resp.clone().text()}`);
+    }
+    assert.equal(proofCalls, 1);
+    assert.ok(waitUntilPromises.length >= 1);
+
+    // Phase 2: Leader SSE stream cancels mid-translation -> concurrent stream & batch requests recover cleanly.
+    const translationBody = JSON.stringify({
+      target_lang: "zh-Hans",
+      article_key: "pub-article-cancel-test",
+      blocks: [{ locator_id: "blk_1", text: "A paragraph needing resilient single-flight fallback translation." }],
+    });
+    const stream1Resp = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${owner}`,
+          "Content-Type": "application/json",
+        },
+        body: translationBody,
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(stream1Resp.status, 200);
+
+    // Start concurrent stream & batch requests joining the same block key before stream 1 cancels.
+    const stream2Promise = worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${owner}`,
+          "Content-Type": "application/json",
+        },
+        body: translationBody,
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    const batch2Promise = worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/translations/blocks", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${owner}`,
+          "Content-Type": "application/json",
+        },
+        body: translationBody,
+      }),
+      env,
+      { waitUntil() {} }
+    );
+
+    await new Promise((r) => setTimeout(r, 15));
+    await stream1Resp.body?.cancel();
+    firstUpstreamRelease();
+
+    const [stream2Resp, batch2Resp] = await Promise.all([stream2Promise, batch2Promise]);
+    assert.equal(stream2Resp.status, 200);
+    const stream2Text = await stream2Resp.text();
+    assert.match(stream2Text, /这是隔离恢复后的合法中文译文/);
+
+    assert.equal(batch2Resp.status, 200);
+    const batch2Json = await batch2Resp.json();
+    assert.equal(batch2Json.validated_count, 1);
+    assert.match(batch2Json.blocks[0].translated_text, /这是隔离恢复后的合法中文译文/);
   });
 
   it("distributes interactive Django container requests across primary/replica-1/replica-2 while pinning health and internal probes to primary", () => {

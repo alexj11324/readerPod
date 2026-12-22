@@ -5,6 +5,8 @@
  * adding a synchronous shared-state dependency to every extraction path.
  */
 
+import { IsolateKeyMutex } from "./single-flight";
+
 interface OriginThrottleState {
   retryUntilMs: number;
   consecutiveFailures: number;
@@ -74,7 +76,7 @@ export function noteOriginHttpResult(rawUrl: string, status: number, retryAfterH
   });
 }
 
-const originQueues = new Map<string, Promise<void>>();
+const originMutex = new IsolateKeyMutex(60_000);
 
 /**
  * Serialize upstream requests per host inside this isolate. Whole-origin 429s are usually
@@ -84,21 +86,10 @@ const originQueues = new Map<string, Promise<void>>();
 export async function withOriginConcurrency<T>(rawUrl: string, operation: () => Promise<T>): Promise<T> {
   const key = originKey(rawUrl);
   if (!key) return operation();
-  const previous = originQueues.get(key) || Promise.resolve();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const current = previous.then(() => gate);
-  originQueues.set(key, current);
-  await previous;
-  if (isOriginThrottleOpen(rawUrl)) {
-    release();
-    if (originQueues.get(key) === current) originQueues.delete(key);
-    throw new Error("origin_throttle_open");
-  }
-  try {
-    return await operation();
-  } finally {
-    release();
-    if (originQueues.get(key) === current) originQueues.delete(key);
-  }
+  return originMutex.run(key, async () => {
+    if (isOriginThrottleOpen(rawUrl)) {
+      throw new Error("origin_throttle_open");
+    }
+    return operation();
+  });
 }
