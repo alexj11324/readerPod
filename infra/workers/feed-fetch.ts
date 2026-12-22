@@ -31,7 +31,7 @@ import {
   resolveRssHubTransport,
   type RssHubEnv,
 } from "./author-rsshub";
-import { fetchFromRssHubContainer } from "./rsshub-container";
+import { fetchFromRssHubContainerDetailed } from "./rsshub-container";
 import {
   READERPOD_FEED_UA,
   isRssHubUrl,
@@ -47,7 +47,7 @@ export const FEED_FETCH_CONTRACT_VERSION = 1 as const;
 export const RSSHUB_FEED_CACHE_PREFIX = "feeds/rsshub-cache/v1/";
 export const RSSHUB_FEED_CACHE_TTL_MS = 15 * 60 * 1000;
 const FEED_FETCH_TIMEOUT_MS = 12_000;
-const RSSHUB_FETCH_TIMEOUT_MS = 15_000;
+export const RSSHUB_FETCH_TIMEOUT_MS = 28_000;
 const FEED_DISCOVERY_CANDIDATE_TIMEOUT_MS = 8_000;
 const MAX_DISCOVERY_CANDIDATES = 4;
 const MAX_FEED_BODY_BYTES = 4 * 1024 * 1024;
@@ -692,13 +692,23 @@ export async function fetchRawRssHubRoute(
 
   let resp: Response | null = null;
   if (transport.kind === "container") {
-    resp = await fetchFromRssHubContainer(env, route.routePath, {
+    const containerResult = await fetchFromRssHubContainerDetailed(env, route.routePath, {
       timeoutMs,
       keepWarm: options.keepWarm,
       userAgent: READERPOD_FEED_UA,
       accept,
     });
-    if (!resp) {
+    if (!containerResult.ok) {
+      if (containerResult.reason === "timeout") {
+        return {
+          ok: false,
+          status: 504,
+          category: "timeout",
+          message: "RSSHub route request timed out.",
+          upstreamStatus: null,
+          retryAfterSeconds: null,
+        };
+      }
       return {
         ok: false,
         status: 503,
@@ -708,6 +718,7 @@ export async function fetchRawRssHubRoute(
         retryAfterSeconds: null,
       };
     }
+    resp = containerResult.response;
   } else {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);

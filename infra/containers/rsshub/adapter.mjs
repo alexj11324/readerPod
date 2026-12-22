@@ -3,6 +3,7 @@ import zlib from "node:zlib";
 
 const UPSTREAM_PORT = 1201;
 const PUBLIC_PORT = 1200;
+export const DEFAULT_UPSTREAM_WAIT_MS = 15_000;
 const NYT_AUTHOR_ROUTE_RE = /^\/nytimes\/author\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?(?:\?.*)?$/;
 
 export const NYT_AUTHOR_RADAR_RULE = Object.freeze({
@@ -28,7 +29,7 @@ function proxyToUpstream(req, res, onResponse, options = {}) {
   req.on("end", () => {
     const body = Buffer.concat(bodyChunks);
     const startedAt = Date.now();
-    const maxWaitMs = options.upstreamWaitMs ?? 5_000;
+    const maxWaitMs = options.upstreamWaitMs ?? DEFAULT_UPSTREAM_WAIT_MS;
     const retryDelayMs = options.upstreamRetryDelayMs ?? 250;
 
     const attempt = () => {

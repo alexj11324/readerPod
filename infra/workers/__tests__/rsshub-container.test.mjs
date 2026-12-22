@@ -14,16 +14,19 @@ import {
   resolveRssHubTransport,
 } from "../author-rsshub.ts";
 import {
+  DEFAULT_CONTAINER_FETCH_TIMEOUT_MS,
   RSSHUB_CONTAINER_PORT,
   RSSHUB_CONTAINER_SLEEP_AFTER,
   RSSHUB_INTERNAL_STOP_PATH,
   RSSHUB_KEEP_WARM_HEADER,
   RssHubContainer,
   fetchFromRssHubContainer,
+  fetchFromRssHubContainerDetailed,
   stopRssHubContainer,
 } from "../rsshub-container.ts";
 import worker, { RssHubContainer as ExportedRssHubContainer } from "../index.ts";
 import {
+  DEFAULT_UPSTREAM_WAIT_MS,
   NYT_AUTHOR_RADAR_RULE,
   createRssHubAdapterServer,
   mergeExtensionRadarRules,
@@ -144,42 +147,46 @@ function createRssHubTestHarness(handler) {
 }
 
 describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
-  it("configures port 1200, 15s crash-safety sleepAfter, lean envVars, and exports from worker entrypoint", () => {
+  it("configures port 1200, 60s idle sleepAfter, 24s REQUEST_TIMEOUT, 28s default fetch timeout, 15s adapter wait, and exports from worker entrypoint", () => {
     assert.equal(ExportedRssHubContainer, RssHubContainer);
 
     const doCtx = createWaitUntilCtx();
     const container = new RssHubContainer(doCtx, {});
     assert.equal(container.defaultPort, 1200);
     assert.equal(container.defaultPort, RSSHUB_CONTAINER_PORT);
-    assert.equal(container.sleepAfter, "15s");
+    assert.equal(container.sleepAfter, "60s");
     assert.equal(container.sleepAfter, RSSHUB_CONTAINER_SLEEP_AFTER);
+    assert.equal(DEFAULT_CONTAINER_FETCH_TIMEOUT_MS, 28_000);
+    assert.equal(DEFAULT_UPSTREAM_WAIT_MS, 15_000);
     assert.equal(container.envVars.NODE_ENV, "production");
     assert.equal(container.envVars.PORT, "1200");
     assert.equal(container.envVars.CACHE_TYPE, "memory");
     assert.equal(container.envVars.CACHE_EXPIRE, "300");
-    assert.equal(container.envVars.REQUEST_TIMEOUT, "12000");
+    assert.equal(container.envVars.REQUEST_TIMEOUT, "24000");
     assert.equal(container.envVars.DISALLOW_ROBOT, "true");
   });
 
-  it("buffers full streaming response body BEFORE scheduling immediate stop() on single request", async () => {
+  it("buffers full streaming response body without triggering immediate stop() so back-to-back retries reuse the warm container", async () => {
     const events = [];
     const doCtx = createWaitUntilCtx();
     const container = new RssHubContainer(doCtx, {});
+    let callCount = 0;
 
     container.containerFetch = async (request, port) => {
+      callCount += 1;
       assert.equal(port, 1200);
       assert.equal(request.headers.has(RSSHUB_KEEP_WARM_HEADER), false);
-      events.push("containerFetch:start");
-      const chunks = ["<?xml version=\"1.0\"?>", "<rss><channel><title>Feed</title></channel></rss>"];
+      events.push(`containerFetch:start:${callCount}`);
+      const chunks = ["<?xml version=\"1.0\"?>", `<rss><channel><title>Feed ${callCount}</title></channel></rss>`];
       let idx = 0;
       const stream = new ReadableStream({
         pull(controller) {
           if (idx < chunks.length) {
-            events.push(`stream:chunk:${idx}`);
+            events.push(`stream:chunk:${callCount}:${idx}`);
             controller.enqueue(new TextEncoder().encode(chunks[idx]));
             idx += 1;
           } else {
-            events.push("stream:eof");
+            events.push(`stream:eof:${callCount}`);
             controller.close();
           }
         },
@@ -194,24 +201,39 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
       events.push("container:stop");
     };
 
-    const resp = await container.fetch(
+    const resp1 = await container.fetch(
       new Request("http://rsshub.internal/example/feed", { method: "GET" })
     );
     await doCtx.flush();
 
-    assert.equal(resp.status, 200);
-    assert.equal(resp.headers.get("content-type"), "application/rss+xml; charset=utf-8");
+    assert.equal(resp1.status, 200);
+    assert.equal(resp1.headers.get("content-type"), "application/rss+xml; charset=utf-8");
     assert.equal(
-      await resp.text(),
-      '<?xml version="1.0"?><rss><channel><title>Feed</title></channel></rss>'
+      await resp1.text(),
+      '<?xml version="1.0"?><rss><channel><title>Feed 1</title></channel></rss>'
     );
-    assert.equal(doCtx.pending.length, 1, "Must schedule stop() via ctx.waitUntil");
+    assert.equal(doCtx.pending.length, 0, "Interactive single request must NOT schedule immediate stop()");
+
+    // Immediate back-to-back retry reuses the warm container without hitting a mid-shutdown race.
+    const resp2 = await container.fetch(
+      new Request("http://rsshub.internal/example/feed", { method: "GET" })
+    );
+    await doCtx.flush();
+
+    assert.equal(resp2.status, 200);
+    assert.equal(
+      await resp2.text(),
+      '<?xml version="1.0"?><rss><channel><title>Feed 2</title></channel></rss>'
+    );
     assert.deepEqual(events, [
-      "containerFetch:start",
-      "stream:chunk:0",
-      "stream:chunk:1",
-      "stream:eof",
-      "container:stop",
+      "containerFetch:start:1",
+      "stream:chunk:1:0",
+      "stream:chunk:1:1",
+      "stream:eof:1",
+      "containerFetch:start:2",
+      "stream:chunk:2:0",
+      "stream:chunk:2:1",
+      "stream:eof:2",
     ]);
   });
 
@@ -254,7 +276,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     );
   });
 
-  it("refuses to stop mid-flight while another request is active, then stops once the last request completes", async () => {
+  it("refuses POST /__internal/stop while a request is active, stays warm on completion, and stops cleanly once idle", async () => {
     const doCtx = createWaitUntilCtx();
     const container = new RssHubContainer(doCtx, {});
     let releaseFirst;
@@ -281,6 +303,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     const midStopJson = await midStopResp.json();
     assert.equal(midStopResp.status, 200);
     assert.equal(midStopJson.stopped, false);
+    assert.equal(midStopJson.reason, "active_requests");
     assert.equal(midStopJson.active_requests, 1);
     assert.equal(stopCount, 0);
 
@@ -290,7 +313,55 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
 
     assert.equal(finishedResp.status, 200);
     assert.equal(await finishedResp.text(), "<rss/>");
+    assert.equal(stopCount, 0, "Completing a single request must leave container warm until sleepAfter or explicit stop");
+
+    const idleStopResp = await container.fetch(
+      new Request(`http://rsshub.internal${RSSHUB_INTERNAL_STOP_PATH}`, { method: "POST" })
+    );
+    const idleStopJson = await idleStopResp.json();
+    assert.equal(idleStopResp.status, 200);
+    assert.equal(idleStopJson.stopped, true);
+    assert.equal(idleStopJson.active_requests, 0);
     assert.equal(stopCount, 1);
+  });
+
+  it("distinguishes timeout from general unavailability in fetchFromRssHubContainerDetailed while preserving null fallback in fetchFromRssHubContainer", async () => {
+    const slowHarness = createRssHubTestHarness(
+      (request) =>
+        new Promise((_resolve, reject) => {
+          if (request.signal.aborted) {
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+            return;
+          }
+          request.signal.addEventListener(
+            "abort",
+            () => {
+              reject(new DOMException("The operation was aborted.", "AbortError"));
+            },
+            { once: true }
+          );
+        })
+    );
+    const slowEnv = { RSSHUB_CONTAINER: slowHarness.binding };
+
+    const detailedTimeout = await fetchFromRssHubContainerDetailed(slowEnv, "/sspai/index", {
+      timeoutMs: 25,
+    });
+    assert.deepEqual(detailedTimeout, { ok: false, reason: "timeout" });
+    assert.equal(slowHarness.getStopCount(), 0, "Timed-out request must not trigger immediate container stop");
+
+    const legacyTimeout = await fetchFromRssHubContainer(slowEnv, "/sspai/index", {
+      timeoutMs: 25,
+    });
+    assert.equal(legacyTimeout, null);
+
+    const brokenHarness = createRssHubTestHarness(async () => {
+      throw new Error("container proxy failed");
+    });
+    const brokenEnv = { RSSHUB_CONTAINER: brokenHarness.binding };
+    const detailedUnavailable = await fetchFromRssHubContainerDetailed(brokenEnv, "/sspai/index");
+    assert.deepEqual(detailedUnavailable, { ok: false, reason: "unavailable" });
+    assert.equal(await fetchFromRssHubContainer(brokenEnv, "/sspai/index"), null);
   });
 
   it("avoids waking RssHubContainer on unmatched domain when Radar rules hit R2 cache", async () => {
@@ -346,7 +417,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     }
   });
 
-  it("routes Layer 1 via RSSHUB_CONTAINER when RSSHUB_BASE_URL is empty, caches Radar rules in R2, and immediately stops container", async () => {
+  it("routes Layer 1 via RSSHUB_CONTAINER when RSSHUB_BASE_URL is empty, caches Radar rules in R2, and stays warm within sleepAfter", async () => {
     const radarRules = {
       "example-journal.org": {
         _name: "Example Journal",
@@ -394,7 +465,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
     assert.equal(resolveRssHubTransport(env).kind, "container");
 
     // 1. Cold R2 Radar cache + matched route:
-    //    loads /api/radar/rules with keepWarm=1, then fetches matched route with keepWarm=false -> 1 clean stop!
+    //    loads /api/radar/rules, then fetches matched route without stopping immediately.
     const firstRes = await discoverAuthorViaLayer1(
       {
         domain: "example-journal.org",
@@ -416,9 +487,9 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
       harness.containerFetchCalls.map((c) => c.pathname),
       ["/api/radar/rules", "/example-journal/author/oliver-bullough"]
     );
-    assert.equal(harness.getStopCount(), 1, "Must stop immediately once matched feed finishes");
+    assert.equal(harness.getStopCount(), 0, "Interactive matched feed must rely on sleepAfter instead of stopping immediately");
 
-    // 2. Warm R2 Radar cache + matched route: skips /api/radar/rules completely, 1 feed call -> 1 immediate stop!
+    // 2. Warm R2 Radar cache + matched route: skips /api/radar/rules completely and reuses warm container.
     const secondRes = await discoverAuthorViaLayer1(
       {
         domain: "example-journal.org",
@@ -440,7 +511,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
         "/example-journal/author/oliver-bullough",
       ]
     );
-    assert.equal(harness.getStopCount(), 2);
+    assert.equal(harness.getStopCount(), 0);
 
     // 3. Warm R2 Radar cache via loadRssHubRadarRules directly does not touch container
     const cachedRules = await loadRssHubRadarRules(env);
