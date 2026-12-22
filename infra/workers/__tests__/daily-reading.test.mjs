@@ -2671,11 +2671,11 @@ test("known extraction handoff is not a metadata hold and cannot dispatch a body
   const f=await setup(t,["control"]);
   f.items[0].jev_triage_action="suppress_from_discover";
   await f.save();
-  const host="www.wsj.com";
+  const host="www.economist.com";
   const catalogSourceID=randomUUID();
   const item=article("metadata-policy",{
     canonical_url:"https://"+host+"/articles/synthetic-metadata-policy",
-    source_domain:"wsj.com",source_name:"Bare metadata fixture",
+    source_domain:"economist.com",source_name:"Bare metadata fixture",
     // The Django wire format uses source_id; fromRow maps it to catalog_source_id.
     source_id:catalogSourceID,published_at:aged(320),
   });

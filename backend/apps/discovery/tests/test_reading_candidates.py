@@ -648,13 +648,26 @@ def test_d_a06_empty_public_windows_advance_without_projecting_withheld_rows(cli
 
 
 def test_discover_metadata_inventory_does_not_inherit_the_extraction_roster(client):
+    from apps.discovery.metadata_policy import (
+        DISCOVER_OWNER_PAYWALL_DOMAINS,
+        discover_owner_paywall_held,
+    )
     from apps.discovery.reading_candidates import review_inventory_page
     from apps.extraction.policy import KNOWN_PAYWALLED_DOMAINS, evaluate_extraction_policy
+
+    owner_held = frozenset({"ft.com", "washingtonpost.com", "wsj.com"})
+    assert DISCOVER_OWNER_PAYWALL_DOMAINS == owner_held
+    for host in owner_held:
+        for hostname in (host, f"www.{host}", f"edition.{host}"):
+            assert discover_owner_paywall_held(hostname) is True, hostname
+    for host in ("newyorker.com", "theatlantic.com", "nytimes.com", "wired.com"):
+        for hostname in (host, f"www.{host}"):
+            assert discover_owner_paywall_held(hostname) is False, hostname
 
     domains = sorted(KNOWN_PAYWALLED_DOMAINS)
     for key, host in enumerate(domains, start=1):
         make_articles(1, host, start=key)
-    expected = [key for key, host in enumerate(domains, start=1) if host != "ft.com"]
+    expected = [key for key, host in enumerate(domains, start=1) if host not in owner_held]
     requested = [str(UUID(int=i)) for i in range(1, len(domains) + 1)]
     assert ids(page(client, "archive", purpose="metadata")) == expected
     assert ids(page(client, "verify", ids=requested, purpose="metadata")) == expected
