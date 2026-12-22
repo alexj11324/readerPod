@@ -141,6 +141,7 @@ export function isDirectDjangoProxyRoute(method: string, path: string): boolean 
     return upper === "GET";
   }
   if (normalized === "/v1/library/imports" && upper === "POST") return false;
+  if (normalized === "/v1/feeds/subscriptions" && upper === "POST") return false;
   if (upper === "POST" && LIBRARY_REEXTRACT_ROUTE_RE.test(normalized)) return false;
   if (
     normalized === "/v1/quota/me" ||

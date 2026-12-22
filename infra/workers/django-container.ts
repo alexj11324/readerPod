@@ -23,6 +23,37 @@ export function selectAuthorSyncContainerInstance(
   return DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE;
 }
 
+let workflowDjangoPoolCursor = 0;
+
+/**
+ * Selects a workflow-safe `(primaryInstance, fallbackInstance)` pair from
+ * `DJANGO_INTERACTIVE_POOL` so background workflows distribute across the Django
+ * container pool with automatic capacity fallback (pinned to `"primary"` in staging
+ * where `max_instances: 1`).
+ */
+export function selectWorkflowDjangoContainerPool(
+  env?: Pick<StagingIsolationEnv, "READERPOD_ENVIRONMENT">
+): { primaryInstance: string; fallbackInstance: string | null } {
+  if (env && isStagingEnvironment(env)) {
+    return {
+      primaryInstance: DJANGO_PRIMARY_CONTAINER_INSTANCE,
+      fallbackInstance: null,
+    };
+  }
+  const primaryInstance =
+    DJANGO_INTERACTIVE_POOL[workflowDjangoPoolCursor % DJANGO_INTERACTIVE_POOL.length];
+  workflowDjangoPoolCursor = (workflowDjangoPoolCursor + 1) % DJANGO_INTERACTIVE_POOL.length;
+  const fallbackInstance =
+    primaryInstance === DJANGO_PRIMARY_CONTAINER_INSTANCE
+      ? DJANGO_INTERACTIVE_POOL[1]
+      : DJANGO_PRIMARY_CONTAINER_INSTANCE;
+  return { primaryInstance, fallbackInstance };
+}
+
+export function resetWorkflowDjangoContainerPoolCursorForTests(): void {
+  workflowDjangoPoolCursor = 0;
+}
+
 export function isContainerCapacityText(text: string): boolean {
   return CAPACITY_ERROR_PATTERN.test(text);
 }

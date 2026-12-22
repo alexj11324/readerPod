@@ -19,12 +19,15 @@ import {
 } from "./reading-verify-observation";
 import { authorizedReleaseStage, matchesPairedDjango, nativeReleaseContainerFetch, privateReleaseProbe, releaseArrivalHeaders } from "./release-readiness";
 import {
+  buildRssHubRawCacheKey,
   handleIngestionQueue,
   RetryableIngestionError,
   RssIngestionWorkflow,
+  stageRssHubRawXmlInR2,
   type ImportJobQueueMessage,
   type IngestionEnv,
   type IngestionQueueMessage,
+  type RssPollQueueMessage,
 } from "../workflows/rss-ingestion";
 import {
   renderEmailTemplate,
@@ -59,8 +62,9 @@ import {
   type AuthorEnrichQueueMessage,
 } from "./authors";
 import { handleAuthorColdStartQueue, handleAuthorColdStartRun, type AuthorColdStartQueueMessage } from "./author-cold-start";
-import { normalizeRssHubBaseUrl } from "./author-rsshub";
+import { normalizeRssHubBaseUrl, resolveRssHubTransport } from "./author-rsshub";
 import { RssHubContainer, stopRssHubContainer } from "./rsshub-container";
+import { isRssHubUrl, parseSafeRssHubUrl } from "./rsshub-route";
 import {
   handlePublisherAssetServe,
   handlePublisherBrandEnrichPost,
@@ -77,7 +81,18 @@ import {
 } from "./extract";
 import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-owner-paywall";
 import { isPrivateOrBlockedHost } from "./url-resolver";
-import { handleFeedFetch, resolveSafeRequestId, withRequestIdHeader } from "./feed-fetch";
+import {
+  FEED_CACHE_STATUS_HEADER,
+  RSSHUB_FEED_STALE_TTL_MS,
+  fetchRawRssHubRoute,
+  handleFeedFetch,
+  parseAndWriteRssHubFeedCache,
+  readRssHubFeedCache,
+  resolveSafeRequestId,
+  serializeCanonicalFeedToRssXml,
+  withRequestIdHeader,
+  type FeedCacheStatus,
+} from "./feed-fetch";
 import { maybeRunScheduledDirectorySync } from "./directory-sync";
 import {
   handleFeedDirectoryGet,
@@ -1417,6 +1432,316 @@ async function preextractImportJobWithEdgeSSOT(
   );
   batchMemo?.set(rawUrl, promise);
   return promise;
+}
+
+export const COLD_SUBSCRIBE_RSSHUB_TIMEOUT_MS = 8_000;
+
+export interface HandleFeedSubscriptionAssistOptions {
+  verifiedApiUserId?: string;
+  workerSecret?: string;
+  coldFetchTimeoutMs?: number;
+  forwardToDjango?: (forwarded: Request) => Promise<Response>;
+}
+
+const COLD_SUBSCRIBE_TIMEOUT_SENTINEL = Symbol("cold_subscribe_rsshub_timeout");
+
+async function raceWithBoundedDeadline<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<T | typeof COLD_SUBSCRIBE_TIMEOUT_SENTINEL> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  // Swallow late rejections if the deadline fires first so no unhandled rejection escapes.
+  void promise.then(() => undefined, () => undefined);
+  const deadlinePromise = new Promise<typeof COLD_SUBSCRIBE_TIMEOUT_SENTINEL>((resolve) => {
+    timer = setTimeout(() => resolve(COLD_SUBSCRIBE_TIMEOUT_SENTINEL), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, deadlinePromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+async function hasUsableStagedRssHubRawXml(
+  bucket: R2Bucket | undefined,
+  canonicalRssHubUrl: string
+): Promise<boolean> {
+  if (!bucket) return false;
+  try {
+    const rawKey = await buildRssHubRawCacheKey(canonicalRssHubUrl);
+    const obj = await bucket.get(rawKey);
+    if (!obj) return false;
+    const fetchedAtRaw = obj.customMetadata?.fetched_at;
+    if (fetchedAtRaw) {
+      const fetchedMs = Date.parse(fetchedAtRaw);
+      if (Number.isFinite(fetchedMs)) {
+        const ageMs = Date.now() - fetchedMs;
+        if (ageMs < -60_000 || ageMs > RSSHUB_FEED_STALE_TTL_MS) {
+          await obj.body?.cancel().catch(() => {});
+          return false;
+        }
+      }
+    }
+    const text = await obj.text();
+    return text.trim().length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Spec 011 FR-006 / T009: Edge-assisted bounded initial fetch for cold `rsshub://`
+ * subscriptions on `POST /v1/feeds/subscriptions`:
+ * 1) Direct HTTP(S) subscriptions pass straight through to Django with zero overhead.
+ * 2) For `rsshub://` subscriptions, checks R2 (`feeds/rsshub-raw/v1/<sha256>.xml` and
+ *    `feeds/rsshub-cache/v1/<sha256>.json`) first for <50ms hits with 0 container wakeups
+ *    (synthesizing raw XML from the JSON SWR cache when only JSON is present).
+ * 3) On cold miss, runs ONE bounded 8s container fetch (`COLD_SUBSCRIBE_RSSHUB_TIMEOUT_MS`)
+ *    to stage both R2 keys before forwarding to Django.
+ * 4) If the bounded fetch times out or fails (or RSSHub transport is unavailable), forwards
+ *    immediately to Django (never hangs or 504s!) and dispatches an immediate `poll_feed`
+ *    (or `poll_due_feeds` on pre-1A Django) job onto `RSS_QUEUE`, returning
+ *    `initial_sync_status: "pending"`.
+ */
+export async function handleFeedSubscriptionPostWithRssHubAssist(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+  options: HandleFeedSubscriptionAssistOptions = {}
+): Promise<Response> {
+  const workerSecret = options.workerSecret ?? getConfiguredWorkerSecret(env);
+  const forward =
+    options.forwardToDjango ?? ((forwarded: Request) => fetchDjangoContainer(env, forwarded));
+  const rawBody = await request.text();
+
+  let parsedBody: Record<string, unknown> | null = null;
+  try {
+    const candidate = JSON.parse(rawBody);
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      parsedBody = candidate as Record<string, unknown>;
+    }
+  } catch {
+    parsedBody = null;
+  }
+
+  const rawFeedUrl = typeof parsedBody?.feed_url === "string" ? parsedBody.feed_url.trim() : "";
+  if (!rawFeedUrl || !isRssHubUrl(rawFeedUrl)) {
+    return forward(
+      buildContainerForwardRequest(request, {
+        verifiedApiUserId: options.verifiedApiUserId,
+        workerSecret,
+        bodyOverride: rawBody,
+      })
+    );
+  }
+
+  const parsedRoute = parseSafeRssHubUrl(rawFeedUrl);
+  if (!parsedRoute) {
+    return forward(
+      buildContainerForwardRequest(request, {
+        verifiedApiUserId: options.verifiedApiUserId,
+        workerSecret,
+        bodyOverride: rawBody,
+      })
+    );
+  }
+
+  const coldTimeoutMs =
+    typeof options.coldFetchTimeoutMs === "number" &&
+    Number.isFinite(options.coldFetchTimeoutMs) &&
+    options.coldFetchTimeoutMs >= 0
+      ? options.coldFetchTimeoutMs
+      : COLD_SUBSCRIBE_RSSHUB_TIMEOUT_MS;
+
+  let cacheStatus: FeedCacheStatus = "MISS";
+  let initialSyncMode: "cache_hit" | "staged" | "pending" = "pending";
+  let coldFetchPending = false;
+
+  // 1. Check R2 raw XML bridge and shared SWR preview cache in parallel (< 50ms, 0 container wakeups).
+  const [hasRawXml, swrCache] = await Promise.all([
+    hasUsableStagedRssHubRawXml(env.CONTENT_BUCKET, parsedRoute.canonicalUrl),
+    readRssHubFeedCache(env, parsedRoute.canonicalUrl),
+  ]);
+
+  if (hasRawXml) {
+    cacheStatus = swrCache?.freshness === "stale" ? "STALE" : "HIT";
+    initialSyncMode = "cache_hit";
+  } else if (swrCache) {
+    // Shared SWR preview cache hit: synthesize valid RSS 2.0 XML into the Django raw bridge
+    // so Django ingests initial entries immediately with ZERO RssHubContainer wakeups.
+    const synthesizedXml = serializeCanonicalFeedToRssXml(
+      swrCache.entry.document,
+      parsedRoute.canonicalUrl
+    );
+    const stagedKey = await stageRssHubRawXmlInR2(
+      env.CONTENT_BUCKET,
+      parsedRoute.canonicalUrl,
+      synthesizedXml,
+      {
+        contentType: "application/rss+xml; charset=utf-8",
+        etag: swrCache.entry.etag,
+        lastModified: swrCache.entry.last_modified,
+      }
+    ).catch(() => null);
+    cacheStatus = swrCache.freshness === "fresh" ? "HIT" : "STALE";
+    if (stagedKey) {
+      initialSyncMode = "cache_hit";
+    } else {
+      // R2 staging write failed: fall back to pending RSS_QUEUE dispatch instead of silently dropping sync.
+      coldFetchPending = true;
+      initialSyncMode = "pending";
+    }
+  } else {
+    // 2. Cold miss: bounded 8s interactive container fetch (respects interactive `sleepAfter`).
+    const transport = resolveRssHubTransport(env);
+    if (transport.kind !== "none" && coldTimeoutMs > 0) {
+      const fetchPromise = fetchRawRssHubRoute(parsedRoute, env, {
+        timeoutMs: coldTimeoutMs,
+      });
+      const raced = await raceWithBoundedDeadline(fetchPromise, coldTimeoutMs);
+      if (raced === COLD_SUBSCRIBE_TIMEOUT_SENTINEL) {
+        // Anchor the settling fetch promise in the Worker's IoContext so late abort/cleanup finishes cleanly.
+        if (typeof ctx?.waitUntil === "function") {
+          ctx.waitUntil(fetchPromise.then(() => undefined, () => undefined));
+        }
+        coldFetchPending = true;
+        cacheStatus = "MISS";
+        initialSyncMode = "pending";
+      } else if (raced.ok) {
+        const stagedKey = await stageRssHubRawXmlInR2(
+          env.CONTENT_BUCKET,
+          parsedRoute.canonicalUrl,
+          raced.body,
+          {
+            contentType: raced.contentType,
+            etag: raced.etag,
+            lastModified: raced.lastModified,
+          }
+        ).catch(() => null);
+        await parseAndWriteRssHubFeedCache(parsedRoute, raced, env).catch(() => null);
+        cacheStatus = "MISS";
+        if (stagedKey) {
+          initialSyncMode = "staged";
+        } else {
+          coldFetchPending = true;
+          initialSyncMode = "pending";
+        }
+      } else {
+        coldFetchPending = true;
+        cacheStatus = "MISS";
+        initialSyncMode = "pending";
+      }
+    } else {
+      coldFetchPending = true;
+      cacheStatus = "MISS";
+      initialSyncMode = "pending";
+    }
+  }
+
+  const djangoResp = await forward(
+    buildContainerForwardRequest(request, {
+      verifiedApiUserId: options.verifiedApiUserId,
+      workerSecret,
+      bodyOverride: rawBody,
+    })
+  );
+
+  if (!djangoResp.ok) {
+    return djangoResp;
+  }
+
+  if (coldFetchPending) {
+    // Fully consume `djangoResp.body` once to avoid leaking an unconsumed response stream in workerd.
+    const rawRespText = await djangoResp.text();
+    let djangoJson: Record<string, unknown> | null = null;
+    try {
+      const parsed = JSON.parse(rawRespText);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        djangoJson = parsed as Record<string, unknown>;
+      }
+    } catch {
+      djangoJson = null;
+    }
+
+    if (djangoJson) {
+      const alreadyPolled = Boolean(djangoJson.last_polled_at);
+      if (!alreadyPolled) {
+        if (env.RSS_QUEUE) {
+          const nowIso = new Date().toISOString();
+          const bucketMinute = nowIso.slice(0, 16);
+          const feedSourceId =
+            typeof djangoJson.feed_source_id === "string" && djangoJson.feed_source_id.trim()
+              ? djangoJson.feed_source_id.trim()
+              : null;
+          let queueMessage: RssPollQueueMessage;
+          if (feedSourceId) {
+            queueMessage = {
+              kind: "poll_feed",
+              feedId: feedSourceId,
+              feedUrl: parsedRoute.canonicalUrl,
+              triggeredAt: nowIso,
+              idempotencyKey: `cold-sub-feed-${feedSourceId}-${bucketMinute}`,
+            };
+          } else {
+            const routeHash = (await sha256Hex(parsedRoute.canonicalUrl.toLowerCase())).slice(0, 16);
+            queueMessage = {
+              kind: "poll_due_feeds",
+              triggeredAt: nowIso,
+              idempotencyKey: `cold-sub-due-${routeHash}-${bucketMinute}`,
+            };
+          }
+          await env.RSS_QUEUE.send(queueMessage, { contentType: "json" }).catch(() => {});
+        }
+        const headers = new Headers(djangoResp.headers);
+        headers.delete("content-length");
+        headers.set("Content-Type", "application/json; charset=utf-8");
+        headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
+        headers.set("X-ReaderPod-Initial-Sync", "pending");
+        return new Response(
+          JSON.stringify({
+            ...djangoJson,
+            initial_sync_status: "pending",
+          }),
+          {
+            status: djangoResp.status,
+            statusText: djangoResp.statusText,
+            headers,
+          }
+        );
+      }
+
+      const headers = new Headers(djangoResp.headers);
+      headers.delete("content-length");
+      headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
+      headers.set("X-ReaderPod-Initial-Sync", "warm");
+      return new Response(rawRespText, {
+        status: djangoResp.status,
+        statusText: djangoResp.statusText,
+        headers,
+      });
+    }
+
+    const headers = new Headers(djangoResp.headers);
+    headers.delete("content-length");
+    headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
+    headers.set("X-ReaderPod-Initial-Sync", initialSyncMode);
+    return new Response(rawRespText, {
+      status: djangoResp.status,
+      statusText: djangoResp.statusText,
+      headers,
+    });
+  }
+
+  const headers = new Headers(djangoResp.headers);
+  headers.set(FEED_CACHE_STATUS_HEADER, cacheStatus);
+  headers.set("X-ReaderPod-Initial-Sync", initialSyncMode);
+  return new Response(djangoResp.body, {
+    status: djangoResp.status,
+    statusText: djangoResp.statusText,
+    headers,
+  });
 }
 
 export async function handleLibraryImportWithEdgeSSOT(
@@ -7489,6 +7814,17 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         workerSecret,
         membership,
       }));
+    }
+
+    if (
+      request.method === "POST" &&
+      (endpointPath === "/v1/feeds/subscriptions" || url.pathname === "/v1/feeds/subscriptions/")
+    ) {
+      return handleFeedSubscriptionPostWithRssHubAssist(request, env, ctx, {
+        verifiedApiUserId: delegatedDjangoSubject,
+        workerSecret: configuredWorkerSecret,
+        forwardToDjango: forwardWithTimeoutResponse,
+      });
     }
 
     // Route /v1/* and all backend paths to the Django Cloudflare Container
