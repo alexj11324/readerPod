@@ -150,6 +150,7 @@ class UserEntitlementSchema(Schema):
     product_id: str | None = None
     expires_at: datetime | None = None
     grace_period_expires_at: datetime | None = None
+    trial_expires_at: datetime | None = None
     verified_at: datetime
 
 
@@ -160,8 +161,10 @@ class RevenueCatEventSchema(Schema):
     app_user_id: str
     product_id: str | None = None
     entitlement_ids: list[str] = Field(default_factory=list)
+    period_type: str | None = None
     expiration_at_ms: int | None = None
     grace_period_expiration_at_ms: int | None = None
+    trial_expiration_at_ms: int | None = None
     event_timestamp_ms: int
     store: str = "APP_STORE"
 
@@ -400,16 +403,25 @@ def _membership_response(request: Any, *, reconcile_feeds: bool = False):
         ))
     now = timezone.now()
     if reconcile_feeds:
-        is_paid_active = membership.tier in ("pro", "plus") and (
-            (
-                membership.status == "active"
-                and (membership.expires_at is None or membership.expires_at > now)
-            )
-            or (
-                membership.status == "grace_period"
-                and (
-                    membership.grace_period_expires_at is None
-                    or membership.grace_period_expires_at > now
+        has_active_trial = (
+            membership.trial_expires_at is not None and membership.trial_expires_at > now
+        )
+        if membership.trial_expires_at is not None and user.trial_expires_at != membership.trial_expires_at:
+            user.trial_expires_at = membership.trial_expires_at
+            user.save(update_fields=["trial_expires_at", "updated_at"])
+        is_paid_active = has_active_trial or (
+            membership.tier in ("pro", "plus")
+            and (
+                (
+                    membership.status == "active"
+                    and (membership.expires_at is None or membership.expires_at > now)
+                )
+                or (
+                    membership.status == "grace_period"
+                    and (
+                        membership.grace_period_expires_at is None
+                        or membership.grace_period_expires_at > now
+                    )
                 )
             )
         )

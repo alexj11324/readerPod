@@ -13,7 +13,7 @@ from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 import httpx
 from django.conf import settings
 from django.db import transaction
-from django.db.models import BooleanField, Case, Q, Value, When
+from django.db.models import BooleanField, Case, F, Q, Value, When
 from django.utils import timezone
 
 from apps.accounts.models import UserProfile
@@ -26,7 +26,7 @@ from apps.ingestion.feed_url import (
     resolve_rsshub_site_url,
     rsshub_raw_r2_key,
 )
-from apps.ingestion.models import FeedSource, FeedSubscription
+from apps.ingestion.models import FeedSource, FeedSourceArticle, FeedSubscription
 from apps.library.api import validate_safe_public_url
 from apps.library.import_processing import article_has_stored_content
 from apps.library.models import CanonicalArticle, LibraryItem
@@ -41,6 +41,7 @@ MAX_FEED_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_FEED_REDIRECT_HOPS = 5
 
 CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID = "cloud-rss-poller"
+WARM_BACKFILL_MAX_ITEMS = 20
 
 FeedRouteKind = Literal["direct", "rsshub"]
 FeedCadenceTier = Literal["free", "pro"]
@@ -315,12 +316,19 @@ def active_pro_subscription_q(now: datetime | None = None) -> Q:
         Q(user__entitlement__grace_period_expires_at__isnull=True)
         | Q(user__entitlement__grace_period_expires_at__gt=current_time)
     )
-    return Q(user__pro_entitlement_active=True) | (paid_tier & (active_unexpired | grace_unexpired))
+    active_trial = Q(user__trial_expires_at__gt=current_time)
+    return (
+        Q(user__pro_entitlement_active=True)
+        | active_trial
+        | (paid_tier & (active_unexpired | grace_unexpired))
+    )
 
 
 def _user_has_active_pro_entitlement(user: UserProfile, *, now: datetime) -> bool:
     """In-memory equivalent of `active_pro_subscription_q` for pre-fetched UserProfile rows."""
     if user.pro_entitlement_active:
+        return True
+    if user.trial_expires_at is not None and user.trial_expires_at > now:
         return True
     try:
         ent = user.entitlement
@@ -484,7 +492,14 @@ def reconcile_feed_cadences_for_feeds(
             if feed.pk not in active_feed_ids:
                 # Orphan deactivation: 0 active/error subscribers.
                 orphan_interval = get_poll_interval_minutes("free", route_kind)
-                if feed.poll_interval_minutes != orphan_interval or feed.next_poll_at is not None:
+                if (
+                    feed.route_kind != route_kind
+                    or feed.effective_tier != FeedSource.EffectiveTier.FREE
+                    or feed.poll_interval_minutes != orphan_interval
+                    or feed.next_poll_at is not None
+                ):
+                    feed.route_kind = route_kind
+                    feed.effective_tier = FeedSource.EffectiveTier.FREE
                     feed.poll_interval_minutes = orphan_interval
                     feed.next_poll_at = None
                     feeds_to_update.append(feed)
@@ -498,7 +513,14 @@ def reconcile_feed_cadences_for_feeds(
                 new_interval=new_interval,
                 now=current_time,
             )
-            if feed.poll_interval_minutes != new_interval or feed.next_poll_at != new_next_poll_at:
+            if (
+                feed.route_kind != route_kind
+                or feed.effective_tier != effective_tier
+                or feed.poll_interval_minutes != new_interval
+                or feed.next_poll_at != new_next_poll_at
+            ):
+                feed.route_kind = route_kind
+                feed.effective_tier = effective_tier
                 feed.poll_interval_minutes = new_interval
                 feed.next_poll_at = new_next_poll_at
                 feeds_to_update.append(feed)
@@ -506,7 +528,7 @@ def reconcile_feed_cadences_for_feeds(
         if feeds_to_update:
             FeedSource.objects.bulk_update(
                 feeds_to_update,
-                ["poll_interval_minutes", "next_poll_at"],
+                ["route_kind", "effective_tier", "poll_interval_minutes", "next_poll_at"],
                 batch_size=_INGEST_BULK_BATCH_SIZE,
             )
         return len(feeds_to_update)
@@ -820,14 +842,18 @@ def _fetch_public_article_refs(url_hashes: list[str]) -> dict[str, _PublicArticl
     return refs
 
 
-def _serialize_rss_library_item_sync(item: LibraryItem) -> dict[str, Any]:
+def _serialize_rss_library_item_sync(
+    item: LibraryItem,
+    *,
+    source_feed_id: UUID | None = None,
+) -> dict[str, Any]:
     """Serialize a public-article RSS LibraryItem for SyncChangeLog without touching item.article."""
     saved_via = (
         LibraryItem.SavedVia.SHARE_EXTENSION
         if item.saved_via == "browser_extension"
         else item.saved_via
     )
-    return {
+    payload: dict[str, Any] = {
         "id": str(item.id),
         "article_id": str(item.article_id),
         "state": item.state,
@@ -844,6 +870,9 @@ def _serialize_rss_library_item_sync(item: LibraryItem) -> dict[str, Any]:
         "saved_at": item.saved_at.isoformat() if item.saved_at else None,
         "archived_at": item.archived_at.isoformat() if item.archived_at else None,
     }
+    if source_feed_id is not None:
+        payload["source_feed_id"] = str(source_feed_id)
+    return payload
 
 
 def _rss_ingest_mutation_id(user_id: UUID, library_item_id: UUID) -> UUID:
@@ -955,6 +984,26 @@ def _ingest_parsed_entries(
         else:
             articles_by_hash.update(_fetch_public_article_refs(missing_hashes))
 
+    # 1b. Bulk-record strong `(feed, article)` attribution links for warm backfill & feed detail.
+    feed_article_links: list[FeedSourceArticle] = []
+    for url_hash, entry in unique_entries_by_hash.items():
+        article_ref = articles_by_hash.get(url_hash)
+        if article_ref is None:
+            continue
+        feed_article_links.append(
+            FeedSourceArticle(
+                feed_id=feed.pk,
+                article_id=article_ref.id,
+                published_at=entry.published_at,
+            )
+        )
+    if feed_article_links:
+        FeedSourceArticle.objects.bulk_create(
+            feed_article_links,
+            ignore_conflicts=True,
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+
     if not subscriptions:
         return 0, 0
 
@@ -1065,7 +1114,7 @@ def _ingest_parsed_entries(
                 entity_id=item.id,
                 operation=SyncChangeLog.Operation.UPSERT,
                 entity_version=1,
-                payload_json=_serialize_rss_library_item_sync(item),
+                payload_json=_serialize_rss_library_item_sync(item, source_feed_id=feed.pk),
                 origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
                 mutation_id=_rss_ingest_mutation_id(item.user_id, item.id),
             )
@@ -1078,7 +1127,7 @@ def _ingest_parsed_entries(
                 entity_id=item.id,
                 operation=SyncChangeLog.Operation.UPSERT,
                 entity_version=1,
-                payload_json=_serialize_rss_library_item_sync(item),
+                payload_json=_serialize_rss_library_item_sync(item, source_feed_id=feed.pk),
                 origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
                 mutation_id=uuid4(),
             )
@@ -1194,9 +1243,150 @@ def _active_import_jobs_for_feed(feed: FeedSource, now: datetime) -> list[dict[s
     return jobs
 
 
+def _backfill_warm_feed_for_subscriber(
+    feed: FeedSource,
+    user: UserProfile,
+    *,
+    limit: int = WARM_BACKFILL_MAX_ITEMS,
+) -> int:
+    """Backfill up to `limit` recent Zone A public FeedSourceArticle rows into subscriber Inbox.
+
+    Executes strictly inside the short atomic subscribe transaction with 0 upstream HTTP/R2 calls
+    and strict Zone A (`visibility_zone="public"`, `owner_user__isnull=True`) tenant isolation.
+    """
+    has_json_expr = Case(
+        When(
+            Q(article__content_json__isnull=False)
+            & ~Q(article__content_json={})
+            & ~Q(article__content_json=[])
+            & ~Q(article__content_json=""),
+            then=Value(True),
+        ),
+        default=Value(False),
+        output_field=BooleanField(),
+    )
+    recent_rows = list(
+        FeedSourceArticle.objects.filter(
+            feed_id=feed.pk,
+            article__visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            article__owner_user__isnull=True,
+        )
+        .annotate(_has_content_json=has_json_expr)
+        .order_by(F("published_at").desc(nulls_last=True), "-discovered_at")
+        .values_list(
+            "article_id",
+            "article__canonical_url",
+            "article__url_hash",
+            "article__source_type",
+            "article__access_state",
+            "article__r2_markdown_key",
+            "article__r2_content_key",
+            "_has_content_json",
+        )[:limit]
+    )
+    if not recent_rows:
+        return 0
+
+    article_ids = [row[0] for row in recent_rows]
+    existing_article_ids = set(
+        LibraryItem.objects.filter(user=user, article_id__in=article_ids).values_list(
+            "article_id", flat=True
+        )
+    )
+
+    items_to_create: list[LibraryItem] = []
+    import_jobs_to_create: list[ImportJob] = []
+    for (
+        article_id,
+        canonical_url,
+        url_hash,
+        source_type,
+        access_state,
+        r2_md_key,
+        r2_content_key,
+        has_json,
+    ) in recent_rows:
+        if article_id in existing_article_ids:
+            continue
+        has_stored = bool(r2_md_key or r2_content_key or has_json)
+        stored_import_status = _stored_import_status_from_fields(
+            has_stored_content=has_stored,
+            access_state=access_state,
+        )
+        items_to_create.append(
+            LibraryItem(
+                user_id=user.pk,
+                article_id=article_id,
+                state=LibraryItem.State.INBOX,
+                saved_via=LibraryItem.SavedVia.RSS,
+                import_status=stored_import_status or LibraryItem.ImportStatus.QUEUED,
+            )
+        )
+        if stored_import_status is None:
+            import_jobs_to_create.append(
+                ImportJob(
+                    user_id=user.pk,
+                    idempotency_key=f"rss:{feed.id}:{url_hash}"[:128],
+                    submitted_url=canonical_url,
+                    source_type=source_type,
+                    status=ImportJob.Status.QUEUED,
+                )
+            )
+
+    if not items_to_create:
+        return 0
+
+    inserted_ids: set[UUID] = set()
+    inserted_count = _bulk_create_count_inserted(
+        LibraryItem,
+        items_to_create,
+        batch_size=_INGEST_BULK_BATCH_SIZE,
+    )
+    if inserted_count == len(items_to_create):
+        inserted_ids = {item.id for item in items_to_create}
+    else:
+        created_ids = [item.id for item in items_to_create]
+        for id_chunk in batched(created_ids, _INGEST_BULK_BATCH_SIZE):
+            inserted_ids.update(
+                LibraryItem.objects.filter(id__in=list(id_chunk)).values_list("id", flat=True)
+            )
+
+    change_logs = [
+        SyncChangeLog(
+            user_id=item.user_id,
+            entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM,
+            entity_id=item.id,
+            operation=SyncChangeLog.Operation.UPSERT,
+            entity_version=1,
+            payload_json=_serialize_rss_library_item_sync(item, source_feed_id=feed.pk),
+            origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
+            mutation_id=_rss_ingest_mutation_id(item.user_id, item.id),
+        )
+        for item in items_to_create
+        if item.id in inserted_ids
+    ]
+    if change_logs:
+        SyncChangeLog.objects.bulk_create(
+            change_logs,
+            ignore_conflicts=True,
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+
+    if import_jobs_to_create:
+        ImportJob.objects.bulk_create(
+            import_jobs_to_create,
+            ignore_conflicts=True,
+            batch_size=_INGEST_BULK_BATCH_SIZE,
+        )
+
+    return len(inserted_ids)
+
+
 def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> PollResult:
     with transaction.atomic():
-        _tier, _route_kind, interval = resolve_feed_cadence(feed, now=now)
+        tier, route_kind, interval = resolve_feed_cadence(feed, now=now)
+        feed.route_kind = route_kind
+        feed.effective_tier = tier
         feed.poll_interval_minutes = interval
         feed.consecutive_failures += 1
         feed.last_error_code = error_code
@@ -1205,6 +1395,8 @@ def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> 
         feed.next_poll_at = now + timedelta(minutes=backoff)
         feed.save(
             update_fields=[
+                "route_kind",
+                "effective_tier",
                 "poll_interval_minutes",
                 "consecutive_failures",
                 "last_error_code",
@@ -1251,7 +1443,9 @@ def poll_feed_source(
 
     if response.status_code == 304:
         with transaction.atomic():
-            _tier, _route_kind, interval = resolve_feed_cadence(feed, now=current_time)
+            tier, route_kind, interval = resolve_feed_cadence(feed, now=current_time)
+            feed.route_kind = route_kind
+            feed.effective_tier = tier
             feed.poll_interval_minutes = interval
             feed.consecutive_failures = 0
             feed.last_error_code = ""
@@ -1262,6 +1456,8 @@ def poll_feed_source(
             applied = FeedSource.objects.filter(
                 pk=feed.pk, etag=feed.etag, last_modified=feed.last_modified
             ).update(
+                route_kind=feed.route_kind,
+                effective_tier=feed.effective_tier,
                 poll_interval_minutes=feed.poll_interval_minutes,
                 consecutive_failures=feed.consecutive_failures,
                 last_error_code=feed.last_error_code,
@@ -1332,6 +1528,8 @@ def poll_feed_source(
         if response.last_modified:
             feed.last_modified = response.last_modified[:255]
 
+        feed.route_kind = route_kind
+        feed.effective_tier = effective_tier
         feed.poll_interval_minutes = interval
         feed.consecutive_failures = 0
         feed.last_error_code = ""
@@ -1341,6 +1539,8 @@ def poll_feed_source(
             update_fields=[
                 "title",
                 "site_url",
+                "route_kind",
+                "effective_tier",
                 "etag",
                 "last_modified",
                 "poll_interval_minutes",
@@ -1426,6 +1626,8 @@ def subscribe_user_to_feed(
             defaults={
                 "title": (feed_meta.get("title") or canonical_feed_url).strip()[:255],
                 "site_url": resolved_site,
+                "route_kind": resolve_feed_route_kind(canonical_feed_url),
+                "effective_tier": FeedSource.EffectiveTier.FREE,
                 "etag": (response.etag if response else "")[:255],
                 "last_modified": (response.last_modified if response else "")[:255],
                 "last_polled_at": current_time if response is not None else None,
@@ -1439,11 +1641,20 @@ def subscribe_user_to_feed(
         )
         subscription.feed = feed
 
-        _tier, _route_kind, resolved_interval = resolve_feed_cadence(feed, now=current_time)
+        resolved_tier, resolved_route_kind, resolved_interval = resolve_feed_cadence(
+            feed, now=current_time
+        )
 
         if joined and parsed is not None:
             _ingest_parsed_entries(feed, parsed, [subscription], import_jobs_out=[])
+        elif joined and feed.last_polled_at is not None:
+            # Spec 011 FR-006 (Phase 1B): Warm feed — zero upstream fetches, preserve
+            # ETag/Last-Modified, and immediately backfill <= 20 Zone A public entries.
+            _backfill_warm_feed_for_subscriber(feed, user)
+
         if new_source:
+            feed.route_kind = resolved_route_kind
+            feed.effective_tier = resolved_tier
             feed.poll_interval_minutes = resolved_interval
             # Initial fetch succeeded -> schedule next poll at the resolved tiered interval;
             # cold deferred rsshub:// (response is None) stays due immediately (`current_time`).
@@ -1452,10 +1663,19 @@ def subscribe_user_to_feed(
                 if response is not None
                 else current_time
             )
-            feed.save(update_fields=["poll_interval_minutes", "next_poll_at"])
-        elif joined:
-            # A 304 proves the source is unchanged, not that this reader received it.
-            # Coalesce new readers into one full refresh, preserving any retry delay.
+            feed.save(
+                update_fields=[
+                    "route_kind",
+                    "effective_tier",
+                    "poll_interval_minutes",
+                    "next_poll_at",
+                ]
+            )
+        elif joined and feed.last_polled_at is None:
+            # Cold existing source (never polled yet): coalesce new readers into one full
+            # refresh while preserving any failure backoff delay.
+            feed.route_kind = resolved_route_kind
+            feed.effective_tier = resolved_tier
             feed.etag = ""
             feed.last_modified = ""
             feed.poll_interval_minutes = resolved_interval
@@ -1463,22 +1683,53 @@ def subscribe_user_to_feed(
                 feed.next_poll_at is None or feed.next_poll_at > current_time
             ):
                 feed.next_poll_at = current_time
-            feed.save(update_fields=["etag", "last_modified", "poll_interval_minutes", "next_poll_at"])
-        else:
-            # Idempotent re-subscribe: still reconcile tiered cadence cleanly.
-            new_next_poll_at = _compute_reconciled_next_poll_at(
-                feed,
-                old_interval=feed.poll_interval_minutes,
-                new_interval=resolved_interval,
-                now=current_time,
+            feed.save(
+                update_fields=[
+                    "route_kind",
+                    "effective_tier",
+                    "etag",
+                    "last_modified",
+                    "poll_interval_minutes",
+                    "next_poll_at",
+                ]
             )
+        else:
+            # Warm join or idempotent re-subscribe: NEVER clear ETag/Last-Modified;
+            # persist route_kind/effective_tier and reconcile next_poll_at smoothly.
             if (
-                feed.poll_interval_minutes != resolved_interval
+                feed.next_poll_at is None
+                and feed.last_polled_at is not None
+                and not feed.consecutive_failures
+            ):
+                new_next_poll_at: datetime | None = max(
+                    current_time,
+                    feed.last_polled_at + timedelta(minutes=resolved_interval),
+                )
+            else:
+                new_next_poll_at = _compute_reconciled_next_poll_at(
+                    feed,
+                    old_interval=feed.poll_interval_minutes,
+                    new_interval=resolved_interval,
+                    now=current_time,
+                )
+            if (
+                feed.route_kind != resolved_route_kind
+                or feed.effective_tier != resolved_tier
+                or feed.poll_interval_minutes != resolved_interval
                 or feed.next_poll_at != new_next_poll_at
             ):
+                feed.route_kind = resolved_route_kind
+                feed.effective_tier = resolved_tier
                 feed.poll_interval_minutes = resolved_interval
                 feed.next_poll_at = new_next_poll_at
-                feed.save(update_fields=["poll_interval_minutes", "next_poll_at"])
+                feed.save(
+                    update_fields=[
+                        "route_kind",
+                        "effective_tier",
+                        "poll_interval_minutes",
+                        "next_poll_at",
+                    ]
+                )
 
     return subscription
 

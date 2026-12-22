@@ -188,18 +188,24 @@ def test_later_subscribers_receive_unchanged_feeds_once(auth_client, monkeypatch
     assert subscribe(second) == following
     assert subscriptions(first) == [original]
     assert subscriptions(second) == [following]
-    assert calls == [("", ""), (etag, modified)]  # Known sources join the next shared refresh.
+    # Spec 011 FR-006 (Phase 1B): Warm feed join makes 0 upstream fetches, preserves
+    # ETag/Last-Modified, and immediately backfills Zone A public entries for `second`.
+    assert calls == [("", ""), (etag, modified)]
     feed.refresh_from_db()
-    result = poll_feed_source(feed, create_import_jobs=True)
-    assert result.entries_created == 2
-    assert {job["user_id"] for job in result.new_import_jobs} == {str(u.pk) for u in users.values()}
-    assert calls[-1] == ("", "")
+    assert (feed.etag, feed.last_modified) == (etag, modified)
     saved = LibraryItem.objects.filter(user=users[second])
     assert saved.count() == 2
     assert all(item.state == LibraryItem.State.INBOX and not item.tags for item in saved)
     assert set(saved.values_list("article_id", flat=True)) == set(
         LibraryItem.objects.filter(user=users[first]).values_list("article_id", flat=True)
     )
+
+    # Next shared poll stays conditional (304 Not Modified) and recovers ImportJobs for both users.
+    result = poll_feed_source(feed, create_import_jobs=True)
+    assert result.status == "not_modified"
+    assert result.entries_created == 0
+    assert {job["user_id"] for job in result.new_import_jobs} == {str(u.pk) for u in users.values()}
+    assert calls[-1] == (etag, modified)
 
     # Replaying an existing subscription keeps conditional fetching and cannot duplicate items or import jobs.
     assert subscribe(second) == following
@@ -253,7 +259,8 @@ def test_simultaneous_first_subscriptions_share_one_source(users, owners):
     with ThreadPoolExecutor(max_workers=2) as pool:
         ids = list(pool.map(follow, owners))
     source = FeedSource.objects.get()
-    assert source.etag == ("" if len(set(owners)) > 1 else '"v1"')
+    # Spec 011 FR-006 (Phase 1B): Warm FeedSource retains ETag even when a second reader joins.
+    assert source.etag == '"v1"'
     assert len(set(ids)) == FeedSubscription.objects.count() == len(set(owners))
     for name in set(owners):
         assert LibraryItem.objects.filter(user=users[name]).count() == 2
@@ -3149,3 +3156,585 @@ def test_spec011_entitlements_sync_expired_verified_membership_does_not_promote_
     # Expired verified snapshot must resolve as Free (360m), never Pro (60m)!
     assert feed.poll_interval_minutes == 360
     assert feed.next_poll_at >= now + timedelta(minutes=340)
+
+
+# ==============================================================================
+# Spec 011 Phase 1B — Lock-Safe PG Schema, Warm Backfill & Strong Attribution
+# ==============================================================================
+
+
+@pytest.mark.django_db
+def test_spec011_golden_multiauthor_feed_conservation_and_warm_backfill(auth_client, users):
+    """Golden Multi-Author Conservation: 10/10 sspai entries (6 distinct authors, CJK/ASCII, covers),
+    0 lost authors, 0 duplicates, 0 upstream fetches on warm join, exact newest-first backfill,
+    GET /v1/feeds/subscriptions/{id}/articles attribution, and strict Zone C isolation.
+    """
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.ingestion.models import FeedSourceArticle
+    from apps.ingestion.service import subscribe_user_to_feed
+    from apps.library.models import CanonicalArticle
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    bob = users["bob"]
+    base_time = datetime(2026, 12, 22, 18, 0, tzinfo=UTC)
+
+    # 10 realistic multi-author sspai entries across 6 distinct authors (mixed CJK/ASCII + covers).
+    # Intentionally listed in shuffled order inside the RSS XML to prove newest-first ordering
+    # comes from `published_at DESC NULLS LAST, discovered_at DESC`, not XML order.
+    golden_specs = [
+        (0, "https://sspai.com/post/90010", "Apple Intelligence 深度体验与工作流重构", "少数派编辑部", 10),
+        (1, "https://sspai.com/post/90001", "Mac mini M4 Pro Desk Setup Guide", "Linus Chen", 1),
+        (2, "https://sspai.com/post/90008", "2026 年度效率工具盘点：从 Obsidian 到 Readwise", "水母", 8),
+        (3, "https://sspai.com/post/90003", "Building Local-First Sync Engines in Swift 6", "Alex Rivera", 3),
+        (4, "https://sspai.com/post/90009", "少数派十周年：内容社区如何穿越周期", "老麦", 9),
+        (5, "https://sspai.com/post/90002", "Pocket Casts vs Overcast：播客客户端横评", "张小龙", 2),
+        (6, "https://sspai.com/post/90007", "Cloudflare Workers Containers 实战成本优化", "Linus Chen", 7),
+        (7, "https://sspai.com/post/90004", "用 Shortcuts 打造全自动信息收集流", "少数派编辑部", 4),
+        (8, "https://sspai.com/post/90006", "PostgreSQL 16 Concurrent Indexing Field Notes", "Alex Rivera", 6),
+        (9, "https://sspai.com/post/90005", "iPadOS 26 分屏与外接显示器阅读指南", "水母", 5),
+    ]
+    expected_authors = {"少数派编辑部", "Linus Chen", "水母", "Alex Rivera", "老麦", "张小龙"}
+    assert len(expected_authors) == 6
+
+    items_xml: list[str] = []
+    for idx, url, title, author, rank in golden_specs:
+        pub_dt = base_time - timedelta(hours=11 - rank)  # higher rank = newer published_at
+        pub_rfc822 = pub_dt.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        cover_url = f"https://cdnfile.sspai.com/2026/12/22/cover-{idx}.jpg"
+        items_xml.append(
+            f"""
+            <item>
+              <title>{title}</title>
+              <link>{url}?utm_source=rss</link>
+              <author>{author}</author>
+              <pubDate>{pub_rfc822}</pubDate>
+              <enclosure url="{cover_url}" type="image/jpeg" length="102400" />
+              <description><![CDATA[<p><img src="{cover_url}" /></p><p>{title} — 精选摘要内容。</p>]]></description>
+            </item>"""
+        )
+
+    sspai_golden_xml = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<rss version="2.0"><channel>'
+        "<title>少数派</title>"
+        "<link>https://sspai.com</link>"
+        + "".join(items_xml)
+        + "</channel></rss>"
+    )
+
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://sspai.com/feed",
+        title="少数派",
+    )
+    alice_sub = FeedSubscription.objects.create(
+        user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE
+    )
+
+    etag_v1 = '"sspai-golden-v1"'
+    lm_v1 = "Tue, 22 Dec 2026 18:00:00 GMT"
+    poll_res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(
+            status_code=200, body=sspai_golden_xml, etag=etag_v1, last_modified=lm_v1
+        ),
+        now=base_time,
+        create_import_jobs=True,
+    )
+    assert poll_res.status == "ok"
+    assert poll_res.entries_created == 10
+    assert poll_res.entries_skipped == 0
+
+    feed.refresh_from_db()
+    assert feed.route_kind == FeedSource.RouteKind.DIRECT
+    assert feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert feed.etag == etag_v1
+    assert feed.last_modified == lm_v1
+
+    # Assert 10/10 FeedSourceArticle links, 10/10 LibraryItems, 10/10 SyncChangeLog deltas, 0 lost authors.
+    feed_links = list(FeedSourceArticle.objects.select_related("article").filter(feed=feed))
+    assert len(feed_links) == 10
+    observed_authors = {
+        a["name"]
+        for link in feed_links
+        for a in (link.article.authors or [])
+        if isinstance(a, dict) and a.get("name")
+    }
+    assert observed_authors == expected_authors
+
+    alice_items = list(LibraryItem.objects.filter(user=alice, saved_via=LibraryItem.SavedVia.RSS))
+    assert len(alice_items) == 10
+    assert all(item.state == LibraryItem.State.INBOX for item in alice_items)
+
+    alice_logs = list(SyncChangeLog.objects.filter(user=alice).order_by("seq"))
+    assert len(alice_logs) == 10
+    assert all(log.origin_device_id == "cloud-rss-poller" for log in alice_logs)
+    assert all(log.payload_json.get("source_feed_id") == str(feed.id) for log in alice_logs)
+
+    # Idempotent re-poll creates 0 duplicates across all tables.
+    dup_res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(
+            status_code=200, body=sspai_golden_xml, etag=etag_v1, last_modified=lm_v1
+        ),
+        now=base_time + timedelta(minutes=5),
+    )
+    assert dup_res.entries_created == 0
+    assert dup_res.entries_skipped == 10
+    assert FeedSourceArticle.objects.filter(feed=feed).count() == 10
+    assert LibraryItem.objects.filter(user=alice).count() == 10
+    assert SyncChangeLog.objects.filter(user=alice).count() == 10
+
+    # Inject a Zone C private/authorized article linked to this FeedSource with the NEWEST timestamp
+    # to prove warm backfill and feed-articles API NEVER leak Zone C content across tenants!
+    private_article = CanonicalArticle.objects.create(
+        visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+        owner_user=alice,
+        source_type=CanonicalArticle.SourceType.WEB,
+        canonical_url="https://sspai.com/post/private-zone-c-secret",
+        url_hash="c" * 64,
+        source_domain="sspai.com",
+        title="Alice Private Authorized Capture",
+        authors=[{"name": "Private Author"}],
+        published_at=base_time + timedelta(hours=1),
+        access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+    )
+    FeedSourceArticle.objects.create(
+        feed=feed,
+        article=private_article,
+        published_at=private_article.published_at,
+    )
+
+    # Subscribe Bob to the warm feed: MUST make 0 upstream fetches and preserve ETag/Last-Modified.
+    upstream_calls = 0
+
+    def fail_on_warm_fetch(*_args, **_kwargs):
+        nonlocal upstream_calls
+        upstream_calls += 1
+        raise AssertionError("Warm subscribe MUST make 0 upstream fetches!")
+
+    bob_sub = subscribe_user_to_feed(
+        bob,
+        "https://sspai.com/feed",
+        fetcher=fail_on_warm_fetch,
+        now=base_time + timedelta(minutes=10),
+    )
+    assert upstream_calls == 0
+
+    feed.refresh_from_db()
+    assert feed.etag == etag_v1
+    assert feed.last_modified == lm_v1
+
+    expected_newest_first_urls = [
+        spec[1] for spec in sorted(golden_specs, key=lambda s: s[4], reverse=True)
+    ]
+
+    # Bob received 10/10 warm-backfilled LibraryItems + SyncChangeLog deltas in exact newest-first order
+    # and ZERO Zone C private articles!
+    bob_items = list(LibraryItem.objects.select_related("article").filter(user=bob))
+    assert len(bob_items) == 10
+    assert all(item.state == LibraryItem.State.INBOX for item in bob_items)
+    assert all(item.saved_via == LibraryItem.SavedVia.RSS for item in bob_items)
+    assert all(item.article_id != private_article.id for item in bob_items)
+
+    bob_logs = list(SyncChangeLog.objects.filter(user=bob).order_by("seq"))
+    assert len(bob_logs) == 10
+    assert all(log.origin_device_id == "cloud-rss-poller" for log in bob_logs)
+    assert all(log.payload_json.get("source_feed_id") == str(feed.id) for log in bob_logs)
+    assert all(log.payload_json.get("saved_at") is not None for log in bob_logs)
+
+    article_url_by_id = {
+        str(item.article_id): item.article.canonical_url for item in bob_items
+    }
+    bob_log_urls = [article_url_by_id[log.payload_json["article_id"]] for log in bob_logs]
+    assert bob_log_urls == expected_newest_first_urls
+
+    # GET /v1/sync/pull exposes `source_feed_id` for deterministic iOS feed attribution.
+    pull_bob = auth_client.get(
+        "/v1/sync/pull?cursor=0&device_id=ios-bob-warm-backfill",
+        **_headers("tok-bob"),
+    )
+    assert pull_bob.status_code == 200, pull_bob.content
+    pull_changes = pull_bob.json()["changes"]
+    assert len(pull_changes) == 10
+    assert [article_url_by_id[c["payload"]["article_id"]] for c in pull_changes] == expected_newest_first_urls
+    assert all(c["payload"]["source_feed_id"] == str(feed.id) for c in pull_changes)
+
+    # GET /v1/feeds/subscriptions/{id}/articles returns 10/10 exact public articles in O(1) SQL queries,
+    # preserves all 6 distinct authors, excludes Zone C private article, and returns 404 for non-owners.
+    with CaptureQueriesContext(connection) as articles_ctx:
+        articles_resp = auth_client.get(
+            f"/v1/feeds/subscriptions/{bob_sub.id}/articles",
+            **_headers("tok-bob"),
+        )
+    assert articles_resp.status_code == 200, articles_resp.content
+    assert len(articles_ctx) <= 4, f"Expected O(1) queries (<=4), got {len(articles_ctx)}"
+    for query in articles_ctx:
+        assert "content_json" not in query["sql"], f"content_json leaked into SQL: {query['sql']}"
+
+    articles_body = articles_resp.json()
+    assert articles_body["subscription_id"] == str(bob_sub.id)
+    assert articles_body["feed_source_id"] == str(feed.id)
+    assert articles_body["feed_url"] == "https://sspai.com/feed"
+    assert len(articles_body["articles"]) == 10
+    assert [row["article"]["canonical_url"] for row in articles_body["articles"]] == expected_newest_first_urls
+    assert all(row["feed_source_id"] == str(feed.id) for row in articles_body["articles"])
+    assert all(row["library_item_id"] is not None for row in articles_body["articles"])
+    assert all(row["state"] == LibraryItem.State.INBOX for row in articles_body["articles"])
+    api_authors = {
+        author
+        for row in articles_body["articles"]
+        for author in row["article"]["authors"]
+    }
+    assert api_authors == expected_authors
+    assert all(
+        row["article"]["id"] != str(private_article.id) for row in articles_body["articles"]
+    )
+
+    # Non-owner access fails closed with 404 (never leaks subscription existence).
+    wrong_owner = auth_client.get(
+        f"/v1/feeds/subscriptions/{bob_sub.id}/articles",
+        **_headers("tok-alice"),
+    )
+    assert wrong_owner.status_code == 404
+
+    # Alice calling her own subscription also sees 10/10 public articles (NEVER her own Zone C private row).
+    alice_articles_resp = auth_client.get(
+        f"/v1/feeds/subscriptions/{alice_sub.id}/articles",
+        **_headers("tok-alice"),
+    )
+    assert alice_articles_resp.status_code == 200
+    assert len(alice_articles_resp.json()["articles"]) == 10
+    assert all(
+        row["article"]["id"] != str(private_article.id)
+        for row in alice_articles_resp.json()["articles"]
+    )
+
+
+@pytest.mark.django_db
+def test_spec011_warm_backfill_caps_at_20_respects_nulls_last_and_preserves_existing_queue(users):
+    """T012: Warm backfill caps at 20 newest public items (NULLS LAST) without overwriting Queue/Archive."""
+    from apps.ingestion.models import FeedSourceArticle
+    from apps.ingestion.service import WARM_BACKFILL_MAX_ITEMS, subscribe_user_to_feed
+    from apps.library.models import CanonicalArticle
+    from apps.sync.models import SyncChangeLog
+
+    now = datetime(2026, 12, 22, 19, 0, tzinfo=UTC)
+    bob = users["bob"]
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://cap20.example.org/feed.xml",
+        title="Cap 20 Feed",
+        etag='"etag-cap20"',
+        last_polled_at=now - timedelta(minutes=15),
+        next_poll_at=now + timedelta(hours=5),
+    )
+
+    # Seed 23 dated articles + 2 undated articles (NULLS LAST -> must fall outside top 20).
+    articles: list[CanonicalArticle] = []
+    links: list[FeedSourceArticle] = []
+    for idx in range(25):
+        pub_at = None if idx >= 23 else now - timedelta(hours=idx)
+        url = f"https://cap20.example.org/post-{idx:02d}"
+        art = CanonicalArticle(
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            owner_user=None,
+            source_type=CanonicalArticle.SourceType.WEB,
+            canonical_url=url,
+            url_hash=f"{idx:064x}",
+            source_domain="cap20.example.org",
+            title=f"Cap20 Post {idx}",
+            access_state=CanonicalArticle.AccessState.PUBLIC_FULL if idx == 0 else CanonicalArticle.AccessState.METADATA_ONLY,
+            r2_markdown_key="content/public/post-00.md" if idx == 0 else "",
+            published_at=pub_at,
+        )
+        articles.append(art)
+    CanonicalArticle.objects.bulk_create(articles)
+    for art in articles:
+        links.append(FeedSourceArticle(feed=feed, article=art, published_at=art.published_at))
+    FeedSourceArticle.objects.bulk_create(links)
+
+    # Bob already saved post-01 manually in QUEUE with a note -> warm backfill must preserve it.
+    existing_queue = LibraryItem.objects.create(
+        user=bob,
+        article=articles[1],
+        state=LibraryItem.State.QUEUE,
+        saved_via=LibraryItem.SavedVia.MANUAL,
+        note="Keep my manual queue note",
+    )
+
+    subscribe_user_to_feed(
+        bob,
+        "https://cap20.example.org/feed.xml",
+        fetcher=lambda *_: (_ for _ in ()).throw(AssertionError("Warm join must not fetch")),
+        now=now,
+    )
+
+    bob_items = list(LibraryItem.objects.filter(user=bob))
+    assert len(bob_items) == WARM_BACKFILL_MAX_ITEMS  # 19 newly backfilled + 1 preserved Queue item
+    assert SyncChangeLog.objects.filter(user=bob).count() == WARM_BACKFILL_MAX_ITEMS - 1
+
+    existing_queue.refresh_from_db()
+    assert existing_queue.state == LibraryItem.State.QUEUE
+    assert existing_queue.note == "Keep my manual queue note"
+
+    # Stored article #0 backfilled directly as READY, while metadata-only #2 is QUEUED.
+    item0 = LibraryItem.objects.get(user=bob, article=articles[0])
+    item2 = LibraryItem.objects.get(user=bob, article=articles[2])
+    assert item0.import_status == LibraryItem.ImportStatus.READY
+    assert item2.import_status == LibraryItem.ImportStatus.QUEUED
+
+    # Oldest 3 dated (#20..#22) and both undated (#23..#24, NULLS LAST) were NOT backfilled.
+    excluded_ids = {articles[i].id for i in range(20, 25)}
+    assert excluded_ids.isdisjoint({item.article_id for item in bob_items})
+
+
+@pytest.mark.django_db
+def test_spec011_persisted_route_tier_and_trial_expires_at_projection(
+    monkeypatch, settings, client, auth_client, users, django_capture_on_commit_callbacks
+):
+    """T012: `route_kind`/`effective_tier` stay persisted and `trial_expires_at > now` grants Pro cadence."""
+    from apps.ingestion.service import (
+        resolve_feed_cadence,
+        subscribe_user_to_feed,
+        unsubscribe_user_from_feed,
+    )
+    from apps.sync.service import process_revenuecat_webhook
+
+    settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = "PRODUCTION"
+    settings.WORKER_SHARED_SECRET = "test-spec011-trial-secret"
+
+    now = datetime(2026, 12, 22, 15, 0, tzinfo=UTC)
+    trial_user = users["alice"]
+    trial_user.trial_expires_at = now + timedelta(days=7)
+    trial_user.save(update_fields=["trial_expires_at"])
+
+    sub = subscribe_user_to_feed(
+        trial_user,
+        "rsshub://sspai/trial-route",
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"t-1"'),
+        now=now,
+    )
+    feed = sub.feed
+    feed.refresh_from_db()
+    assert feed.route_kind == FeedSource.RouteKind.RSSHUB
+    assert feed.effective_tier == FeedSource.EffectiveTier.PRO
+    assert feed.poll_interval_minutes == 120
+    assert resolve_feed_cadence(feed, now=now) == ("pro", "rsshub", 120)
+
+    # Expired trial reverts cleanly to Free cadence (720m for rsshub).
+    trial_user.trial_expires_at = now - timedelta(minutes=1)
+    trial_user.save(update_fields=["trial_expires_at"])
+    assert resolve_feed_cadence(feed, now=now) == ("free", "rsshub", 720)
+
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=304), now=now)
+    feed.refresh_from_db()
+    assert feed.route_kind == FeedSource.RouteKind.RSSHUB
+    assert feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert feed.poll_interval_minutes == 720
+
+    # RevenueCat TRIAL webhook projects `trial_expires_at` and upgrades `FeedSource.effective_tier`.
+    monkeypatch.setattr("apps.sync.service.timezone.now", lambda: now)
+    trial_end = now + timedelta(days=14)
+    with django_capture_on_commit_callbacks(execute=True):
+        res_trial = process_revenuecat_webhook(
+            {
+                "id": "spec011-trial-start",
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": trial_user.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "period_type": "TRIAL",
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_100_000_000,
+                "expiration_at_ms": int(trial_end.timestamp() * 1000),
+            }
+        )
+    assert res_trial["status"] == "applied"
+    trial_user.refresh_from_db()
+    assert trial_user.trial_expires_at == trial_end
+    feed.refresh_from_db()
+    assert feed.effective_tier == FeedSource.EffectiveTier.PRO
+    assert feed.poll_interval_minutes == 120
+
+    # Verified membership entitlement sync projects `trial_expires_at` when provided.
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    bob = users["bob"]
+    bob_feed = FeedSource.objects.create(
+        canonical_feed_url="https://trial-verified.example.org/rss.xml",
+        poll_interval_minutes=360,
+        last_polled_at=now - timedelta(hours=2),
+        next_poll_at=now + timedelta(hours=4),
+    )
+    FeedSubscription.objects.create(user=bob, feed=bob_feed, status=FeedSubscription.Status.ACTIVE)
+    verified_trial_end = timezone.now() + timedelta(days=5)
+    snapshot = {
+        "tier": "free",
+        "status": "expired",
+        "product_id": None,
+        "expires_at": None,
+        "grace_period_expires_at": None,
+        "trial_expires_at": verified_trial_end.isoformat(),
+    }
+    sync_resp = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=bob.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(snapshot),
+    )
+    assert sync_resp.status_code == 200, sync_resp.content
+    bob.refresh_from_db()
+    bob_feed.refresh_from_db()
+    assert bob.trial_expires_at == verified_trial_end
+    assert bob_feed.effective_tier == FeedSource.EffectiveTier.PRO
+    assert bob_feed.poll_interval_minutes == 60
+
+    # Unsubscribing the last subscriber deactivates orphan and resets effective_tier to "free".
+    assert unsubscribe_user_from_feed(trial_user, sub.id, now=now) is True
+    feed.refresh_from_db()
+    assert feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert feed.route_kind == FeedSource.RouteKind.RSSHUB
+    assert feed.next_poll_at is None
+
+
+@pytest.mark.django_db
+def test_spec011_postgres_explain_scheduler_and_article_indexes(db):
+    """T012: Postgres 16 EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) verifies `idx_feed_source_due_tier_poll`
+    and `idx_feed_source_article_recent` are valid, ready, and chosen by the planner.
+    """
+    from django.db import connection
+
+    from apps.ingestion.models import FeedSourceArticle
+    from apps.library.models import CanonicalArticle
+
+    if connection.vendor != "postgresql":
+        pytest.skip(f"PostgreSQL EXPLAIN gate requires postgresql (active: {connection.vendor})")
+
+    def _collect_plan_nodes_and_indexes(node: dict) -> tuple[set[str], set[str]]:
+        node_types: set[str] = set()
+        index_names: set[str] = set()
+        if isinstance(node.get("Node Type"), str):
+            node_types.add(node["Node Type"])
+        if isinstance(node.get("Index Name"), str):
+            index_names.add(node["Index Name"])
+        for child in node.get("Plans", []) or []:
+            if isinstance(child, dict):
+                child_types, child_indexes = _collect_plan_nodes_and_indexes(child)
+                node_types.update(child_types)
+                index_names.update(child_indexes)
+        return node_types, index_names
+
+    # 1. Verify both concurrent indexes exist and are indisvalid=true AND indisready=true.
+    with connection.cursor() as cursor:
+        for index_name in ("idx_feed_source_due_tier_poll", "idx_feed_source_article_recent"):
+            cursor.execute(
+                "SELECT idx.indisvalid, idx.indisready "
+                "FROM pg_class cls "
+                "JOIN pg_namespace ns ON ns.oid = cls.relnamespace "
+                "JOIN pg_index idx ON idx.indexrelid = cls.oid "
+                "WHERE ns.nspname = current_schema() AND cls.relname = %s",
+                [index_name],
+            )
+            row = cursor.fetchone()
+            assert row is not None, f"Expected Postgres index {index_name} to exist"
+            assert row[0] is True and row[1] is True, (
+                f"Expected {index_name} to be valid & ready, got indisvalid={row[0]}, indisready={row[1]}"
+            )
+
+    # 2. Seed enough rows across multiple heap pages so the cost-based planner evaluates selectivity.
+    now = datetime(2026, 12, 22, 20, 0, tzinfo=UTC)
+    feeds: list[FeedSource] = []
+    for idx in range(420):
+        is_pro_due = idx < 15
+        feeds.append(
+            FeedSource(
+                canonical_feed_url=f"https://pg-explain-{idx:04d}.example.org/rss.xml",
+                title=f"Explain Feed {idx}",
+                route_kind=FeedSource.RouteKind.DIRECT,
+                effective_tier=(
+                    FeedSource.EffectiveTier.PRO if is_pro_due else FeedSource.EffectiveTier.FREE
+                ),
+                next_poll_at=(
+                    now - timedelta(minutes=30 - idx)
+                    if is_pro_due
+                    else now + timedelta(hours=3 + (idx % 6))
+                ),
+            )
+        )
+    FeedSource.objects.bulk_create(feeds)
+
+    target_feed = feeds[0]
+    noise_feeds = feeds[1:25]
+    articles: list[CanonicalArticle] = []
+    for idx in range(450):
+        url = f"https://pg-explain-art.example.org/post-{idx:04d}"
+        articles.append(
+            CanonicalArticle(
+                visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+                owner_user=None,
+                source_type=CanonicalArticle.SourceType.WEB,
+                canonical_url=url,
+                url_hash=f"a{idx:063x}",
+                source_domain="pg-explain-art.example.org",
+                title=f"Explain Article {idx}",
+                published_at=now - timedelta(minutes=idx),
+                access_state=CanonicalArticle.AccessState.METADATA_ONLY,
+            )
+        )
+    CanonicalArticle.objects.bulk_create(articles)
+
+    links: list[FeedSourceArticle] = []
+    for idx, art in enumerate(articles):
+        owner_feed = target_feed if idx < 180 else noise_feeds[idx % len(noise_feeds)]
+        links.append(
+            FeedSourceArticle(
+                feed=owner_feed,
+                article=art,
+                published_at=art.published_at,
+            )
+        )
+    FeedSourceArticle.objects.bulk_create(links)
+
+    with connection.cursor() as cursor:
+        cursor.execute("ANALYZE ingestion_feed_source")
+        cursor.execute("ANALYZE ingestion_feed_source_article")
+
+        # 3. Verify `idx_feed_source_due_tier_poll` is chosen for due Pro feeds scan.
+        cursor.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            "SELECT id, canonical_feed_url FROM ingestion_feed_source "
+            "WHERE effective_tier = %s AND next_poll_at <= %s "
+            "ORDER BY next_poll_at ASC, created_at ASC LIMIT 20",
+            [FeedSource.EffectiveTier.PRO, now],
+        )
+        due_plan_raw = cursor.fetchone()[0]
+        due_plan = json.loads(due_plan_raw) if isinstance(due_plan_raw, str) else due_plan_raw
+        due_nodes, due_indexes = _collect_plan_nodes_and_indexes(due_plan[0]["Plan"])
+        assert "idx_feed_source_due_tier_poll" in due_indexes, (
+            f"Expected idx_feed_source_due_tier_poll in plan, got nodes={due_nodes}, indexes={due_indexes}\n"
+            f"{json.dumps(due_plan, indent=2)}"
+        )
+        assert "Sort" not in due_nodes, (
+            f"Expected zero-sort index scan on idx_feed_source_due_tier_poll, got nodes={due_nodes}"
+        )
+
+        # 4. Verify `idx_feed_source_article_recent` is chosen for warm-backfill / feed-articles query.
+        cursor.execute(
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "
+            "SELECT article_id, published_at, discovered_at FROM ingestion_feed_source_article "
+            "WHERE feed_id = %s "
+            "ORDER BY published_at DESC NULLS LAST, discovered_at DESC LIMIT 20",
+            [str(target_feed.id)],
+        )
+        art_plan_raw = cursor.fetchone()[0]
+        art_plan = json.loads(art_plan_raw) if isinstance(art_plan_raw, str) else art_plan_raw
+        art_nodes, art_indexes = _collect_plan_nodes_and_indexes(art_plan[0]["Plan"])
+        assert "idx_feed_source_article_recent" in art_indexes, (
+            f"Expected idx_feed_source_article_recent in plan, got nodes={art_nodes}, indexes={art_indexes}\n"
+            f"{json.dumps(art_plan, indent=2)}"
+        )
+        assert "Sort" not in art_nodes, (
+            f"Expected zero-sort index scan on idx_feed_source_article_recent, got nodes={art_nodes}"
+        )

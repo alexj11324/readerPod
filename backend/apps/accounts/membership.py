@@ -15,6 +15,7 @@ class VerifiedMembership(BaseModel):
     product_id: str | None
     expires_at: AwareDatetime | None
     grace_period_expires_at: AwareDatetime | None
+    trial_expires_at: AwareDatetime | None = None
 
     @property
     def is_pro(self) -> bool:

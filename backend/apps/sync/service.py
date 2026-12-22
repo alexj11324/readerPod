@@ -2073,6 +2073,7 @@ def serialize_entitlement(entitlement: UserEntitlement, user: UserProfile) -> di
         "product_id": entitlement.product_id,
         "expires_at": entitlement.expires_at,
         "grace_period_expires_at": entitlement.grace_period_expires_at,
+        "trial_expires_at": user.trial_expires_at,
         "verified_at": timezone.now(),
     }
 
@@ -2155,11 +2156,17 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             return {"status": "ignored_stale", "event_id": event_id}
 
         prev_pro_active = bool(user.pro_entitlement_active)
+        prev_trial_expires_at = user.trial_expires_at
         prev_tier = entitlement.tier
         prev_status = entitlement.status
 
         expires_at = _ms_to_dt(expiration_ms)
         now = timezone.now()
+        period_type = str(event.get("period_type") or "").upper()
+        explicit_trial_ms = event.get("trial_expiration_at_ms")
+        if explicit_trial_ms is None:
+            explicit_trial_ms = event.get("trial_expires_at_ms")
+        next_trial_expires_at = user.trial_expires_at
 
         if event_type in {
             "INITIAL_PURCHASE",
@@ -2173,6 +2180,12 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             entitlement.expires_at = expires_at
             entitlement.grace_period_expires_at = None
             pro_active = True
+            if explicit_trial_ms is not None:
+                next_trial_expires_at = _ms_to_dt(int(explicit_trial_ms))
+            elif period_type == "TRIAL":
+                next_trial_expires_at = expires_at
+            elif period_type == "NORMAL":
+                next_trial_expires_at = None
         elif event_type == "BILLING_ISSUE":
             grace_until = _ms_to_dt(event.get("grace_period_expiration_at_ms"))
             in_grace = grace_until is not None and grace_until > now
@@ -2184,6 +2197,10 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             )
             entitlement.expires_at = expires_at
             entitlement.grace_period_expires_at = grace_until
+            if explicit_trial_ms is not None:
+                next_trial_expires_at = _ms_to_dt(int(explicit_trial_ms))
+            elif not pro_active:
+                next_trial_expires_at = None
         elif event_type in {"CANCELLATION", "SUBSCRIPTION_EXTENDED"}:
             # User stays Pro until current paid period ends; zero data loss.
             still_valid = bool(expires_at and expires_at > now)
@@ -2193,16 +2210,24 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             )
             entitlement.expires_at = expires_at
             pro_active = still_valid
+            if explicit_trial_ms is not None:
+                next_trial_expires_at = _ms_to_dt(int(explicit_trial_ms))
+            elif period_type == "TRIAL":
+                next_trial_expires_at = expires_at if still_valid else None
+            elif not still_valid:
+                next_trial_expires_at = None
         elif event_type in {"REFUND", "SUBSCRIPTION_REVOKED"}:
             entitlement.tier = UserEntitlement.Tier.FREE
             entitlement.status = UserEntitlement.Status.REVOKED
             entitlement.expires_at = expires_at or now
             pro_active = False
+            next_trial_expires_at = None
         elif event_type == "EXPIRATION":
             entitlement.tier = UserEntitlement.Tier.FREE
             entitlement.status = UserEntitlement.Status.EXPIRED
             entitlement.expires_at = expires_at or now
             pro_active = False
+            next_trial_expires_at = None
         else:
             # Unknown events are not evidence of a grant or revocation.
             return {"status": "ignored_event_type", "event_id": event_id}
@@ -2214,9 +2239,16 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
         entitlement.last_event_timestamp_ms = event_ts_ms
         entitlement.save()
 
+        user_update_fields: list[str] = []
         if user.pro_entitlement_active != pro_active:
             user.pro_entitlement_active = pro_active
-            user.save(update_fields=["pro_entitlement_active", "updated_at"])
+            user_update_fields.append("pro_entitlement_active")
+        if user.trial_expires_at != next_trial_expires_at:
+            user.trial_expires_at = next_trial_expires_at
+            user_update_fields.append("trial_expires_at")
+        if user_update_fields:
+            user_update_fields.append("updated_at")
+            user.save(update_fields=user_update_fields)
 
         EntitlementEvent.objects.create(
             event_id=event_id,
@@ -2228,6 +2260,7 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
 
         if (
             pro_active != prev_pro_active
+            or next_trial_expires_at != prev_trial_expires_at
             or entitlement.tier != prev_tier
             or entitlement.status != prev_status
         ):
