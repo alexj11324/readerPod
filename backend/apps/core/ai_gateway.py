@@ -4,11 +4,13 @@ import json
 import logging
 import os
 import re
+import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
 
+import httpx
 from django.conf import settings
 
 logger = logging.getLogger(__name__)
@@ -19,6 +21,39 @@ DEFAULT_VERTEX_LOCATION = "global"
 DEFAULT_VERTEX_GEMINI_MODEL = "gemini-3.8-flash"
 _ORIGINAL_URLOPEN = urllib.request.urlopen
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_HTTP_CLIENT_LOCK = threading.Lock()
+_SHARED_HTTP_CLIENT: httpx.Client | None = None
+_SHARED_HTTP_CLIENT_PID: int | None = None
+
+
+def _get_shared_http_client() -> httpx.Client:
+    """Return a fork-safe pooled httpx.Client for Cloudflare AI Gateway keep-alive reuse."""
+    global _SHARED_HTTP_CLIENT, _SHARED_HTTP_CLIENT_PID
+    pid = os.getpid()
+    if (
+        _SHARED_HTTP_CLIENT is not None
+        and not _SHARED_HTTP_CLIENT.is_closed
+        and _SHARED_HTTP_CLIENT_PID == pid
+    ):
+        return _SHARED_HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        if (
+            _SHARED_HTTP_CLIENT is not None
+            and not _SHARED_HTTP_CLIENT.is_closed
+            and _SHARED_HTTP_CLIENT_PID == pid
+        ):
+            return _SHARED_HTTP_CLIENT
+        _SHARED_HTTP_CLIENT = httpx.Client(
+            timeout=30.0,
+            follow_redirects=False,
+            limits=httpx.Limits(
+                max_connections=32,
+                max_keepalive_connections=16,
+                keepalive_expiry=30.0,
+            ),
+        )
+        _SHARED_HTTP_CLIENT_PID = pid
+        return _SHARED_HTTP_CLIENT
 
 
 def _read_config(env_key: str, setting_key: str | None = None, default: str = "") -> str:
@@ -90,6 +125,7 @@ class CloudflareAIGatewayClient:
         vertex_model: str | None = None,
         timeout_seconds: float = 30.0,
         allow_in_tests: bool = False,
+        http_client: httpx.Client | None = None,
     ) -> None:
         self.account_id = (
             account_id.strip()
@@ -168,6 +204,38 @@ class CloudflareAIGatewayClient:
         )
         self.timeout_seconds = timeout_seconds
         self.allow_in_tests = allow_in_tests
+        self._http_client = http_client
+
+    def _is_transport_mocked(self) -> bool:
+        return self._http_client is not None or _is_urlopen_mocked()
+
+    def _post_json_bytes(
+        self,
+        *,
+        url: str,
+        body: bytes,
+        headers: dict[str, str],
+        timeout: float,
+    ) -> bytes:
+        """POST JSON payload via pooled httpx.Client (preserving urllib mock compat in tests)."""
+        if _is_urlopen_mocked() and self._http_client is None:
+            req = urllib.request.Request(
+                url,
+                data=body,
+                headers=headers,
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        client = self._http_client or _get_shared_http_client()
+        resp = client.post(
+            url,
+            content=body,
+            headers=headers,
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        return resp.content
 
     @property
     def endpoint_url(self) -> str:
@@ -193,7 +261,7 @@ class CloudflareAIGatewayClient:
         return not (
             os.environ.get("PYTEST_CURRENT_TEST")
             and not self.allow_in_tests
-            and not _is_urlopen_mocked()
+            and not self._is_transport_mocked()
         )
 
     def build_headers(self, *, extra_headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -240,17 +308,22 @@ class CloudflareAIGatewayClient:
 
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = self.build_headers(extra_headers=extra_headers)
-        req = urllib.request.Request(
-            self.endpoint_url,
-            data=body,
-            headers=headers,
-            method="POST",
-        )
+        effective_timeout = timeout if timeout is not None else self.timeout_seconds
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
-                raw_bytes = resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raw_bytes = self._post_json_bytes(
+                url=self.endpoint_url,
+                body=body,
+                headers=headers,
+                timeout=effective_timeout,
+            )
+        except (
+            httpx.HTTPError,
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+        ) as exc:
             logger.warning("Cloudflare AI Gateway request failed: %s", exc)
             return None
 
@@ -325,7 +398,7 @@ class CloudflareAIGatewayClient:
         return not (
             os.environ.get("PYTEST_CURRENT_TEST")
             and not self.allow_in_tests
-            and not _is_urlopen_mocked()
+            and not self._is_transport_mocked()
         )
 
     def build_vertex_headers(
@@ -382,17 +455,22 @@ class CloudflareAIGatewayClient:
 
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = self.build_vertex_headers(extra_headers=extra_headers)
-        req = urllib.request.Request(
-            url,
-            data=body,
-            headers=headers,
-            method="POST",
-        )
+        effective_timeout = timeout if timeout is not None else self.timeout_seconds
 
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout_seconds) as resp:
-                raw_bytes = resp.read()
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError) as exc:
+            raw_bytes = self._post_json_bytes(
+                url=url,
+                body=body,
+                headers=headers,
+                timeout=effective_timeout,
+            )
+        except (
+            httpx.HTTPError,
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            OSError,
+        ) as exc:
             logger.warning("Cloudflare AI Gateway Vertex AI request failed: %s", exc)
             return None
 

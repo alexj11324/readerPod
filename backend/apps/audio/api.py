@@ -674,6 +674,7 @@ def get_audio_playback_queue(request: Any):
     user = _get_current_user(request)
     rows = (
         AudioPlaybackQueueItem.objects.select_related("library_item__article")
+        .defer("library_item__article__content_json")
         .filter(user=user)
         .order_by("queue_order")
     )
@@ -716,9 +717,9 @@ def replace_audio_playback_queue(
     requested_ids = [entry.library_item_id for entry in payload.items]
     owned_items = {
         item.id: item
-        for item in LibraryItem.objects.select_related("article").filter(
-            user=user, id__in=requested_ids
-        )
+        for item in LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(user=user, id__in=requested_ids)
     }
     if len(owned_items) != len(set(requested_ids)):
         return Status(
@@ -735,18 +736,21 @@ def replace_audio_playback_queue(
             for q in AudioPlaybackQueueItem.objects.filter(user=user)
         }
         AudioPlaybackQueueItem.objects.filter(user=user).delete()
-        for entry in payload.items:
-            last_loc, last_ms = existing_positions.get(entry.library_item_id, (None, 0))
-            AudioPlaybackQueueItem.objects.create(
+        new_queue_items = [
+            AudioPlaybackQueueItem(
                 user=user,
                 library_item=owned_items[entry.library_item_id],
                 audio_mode=entry.audio_mode,
                 language=entry.language,
                 voice_id=entry.voice_id,
                 queue_order=entry.queue_order,
-                last_locator_id=last_loc,
-                last_offset_ms=last_ms,
+                last_locator_id=existing_positions.get(entry.library_item_id, (None, 0))[0],
+                last_offset_ms=existing_positions.get(entry.library_item_id, (None, 0))[1],
             )
+            for entry in payload.items
+        ]
+        if new_queue_items:
+            AudioPlaybackQueueItem.objects.bulk_create(new_queue_items)
 
     return get_audio_playback_queue(request)
 
@@ -856,6 +860,7 @@ def transcribe_missing_transcript(
         current_user = auth_user
         item = (
             LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
             .filter(id=payload.library_item_id, user=current_user)
             .first()
         )

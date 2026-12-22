@@ -3,6 +3,8 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -49,6 +51,32 @@ MAX_CONTEXT_BLOCKS = 30
 DEFAULT_GATEWAY_MODEL = os.environ.get("CLOUDFLARE_AI_GATEWAY_MODEL", "google-ai-studio/gemini-2.5-flash")
 _CO_READER_QUOTA_LOCK = threading.Lock()
 _CO_READER_INFLIGHT_PER_USER: dict[tuple[str, str], int] = {}
+_CO_READER_USER_LOCKS: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _user_quota_lock(quota_key: tuple[str, str]) -> Iterator[None]:
+    """Serialize quota checks per (user, billing_period) without holding the global lock across DB I/O."""
+    with _CO_READER_QUOTA_LOCK:
+        entry = _CO_READER_USER_LOCKS.get(quota_key)
+        if entry is None:
+            lock = threading.Lock()
+            _CO_READER_USER_LOCKS[quota_key] = (lock, 1)
+        else:
+            lock, waiters = entry
+            _CO_READER_USER_LOCKS[quota_key] = (lock, waiters + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _CO_READER_QUOTA_LOCK:
+            cur = _CO_READER_USER_LOCKS.get(quota_key)
+            if cur is not None:
+                cur_lock, waiters = cur
+                if waiters <= 1:
+                    _CO_READER_USER_LOCKS.pop(quota_key, None)
+                else:
+                    _CO_READER_USER_LOCKS[quota_key] = (cur_lock, waiters - 1)
 
 SYSTEM_PROMPT = """You are ReaderPod's grounded AI Co-Reader.
 Rules:
@@ -755,6 +783,7 @@ def create_thread(
 ) -> CoReaderThread:
     item = (
         LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
         .filter(id=library_item_id, user=user)
         .first()
     )
@@ -790,6 +819,7 @@ def create_thread(
 def get_authorized_thread(user: UserProfile, thread_id: UUID) -> CoReaderThread:
     thread = (
         CoReaderThread.objects.select_related("article", "library_item")
+        .defer("article__content_json")
         .filter(id=thread_id, user=user, deleted_at__isnull=True)
         .first()
     )
@@ -847,15 +877,17 @@ def send_co_reader_message(
             return existing_user_msg, existing_assistant_msg
 
     # Atomically reserve an in-flight per-user quota slot BEFORE invoking LLM so concurrent
-    # requests cannot overshoot the billing-period message limit.
+    # requests cannot overshoot the billing-period message limit, without holding the
+    # process-wide lock across the Postgres COUNT(*) query.
     period, _ = _current_billing_period()
     quota_key = (str(user.id), period)
-    with _CO_READER_QUOTA_LOCK:
+    with _user_quota_lock(quota_key):
         snapshot = get_co_reader_quota_snapshot(user)
-        inflight = _CO_READER_INFLIGHT_PER_USER.get(quota_key, 0)
-        if snapshot["messages_used"] + inflight >= snapshot["messages_limit"]:
-            raise CoReaderQuotaExceededError(snapshot)
-        _CO_READER_INFLIGHT_PER_USER[quota_key] = inflight + 1
+        with _CO_READER_QUOTA_LOCK:
+            inflight = _CO_READER_INFLIGHT_PER_USER.get(quota_key, 0)
+            if snapshot["messages_used"] + inflight >= snapshot["messages_limit"]:
+                raise CoReaderQuotaExceededError(snapshot)
+            _CO_READER_INFLIGHT_PER_USER[quota_key] = inflight + 1
 
     try:
         effective_allow_external = (
