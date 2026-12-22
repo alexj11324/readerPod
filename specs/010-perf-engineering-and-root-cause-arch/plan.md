@@ -60,7 +60,7 @@ Django Container Pool (3 instances × 8 Gunicorn threads; conn_health_checks=Tru
   ├─ ExportJob ZIP & Long STT -> Cloudflare Queue consumer (202 Accepted / async READY)
   │
   └─ PlanetScale Postgres 16:
-       ├─ Wave 3 (CHG-2026-12-22-PG-PERF-INDEXES-01): 12+ CONCURRENTLY composite/partial indexes
+       ├─ Wave 3 (CHG-2026-12-22-PG-PERF-INDEXES-01): 17 CONCURRENTLY composite/partial indexes
        ├─ Wave 3 (CHG-2026-12-22-PG-SEARCH-FTS-01): pg_trgm + tsvector GIN search (0 R2 reads)
        └─ Wave 4: owner_paywall_excluded + registrable_domain (1 indexed bool vs 8×D regexes)
 ```
@@ -272,7 +272,7 @@ Each Wave 4 refactor ships as a focused, independently verifiable PR gated behin
    - Burns `undeferred_content_json` baseline to `0` structurally.
 3. **Mandatory `withCacheThenQuota()` Helper (`infra/workers/quota-gate.ts`)**:
    - Single typed wrapper enforcing `Auth + Edge Revocation Fence + Zone A/C ownership -> R2 cache check -> UserQuotaLedgerDO reserve/charge -> provider call -> cache write -> commit`.
-   - Migrate `/v1/translations/blocks`, `/v1/translations/blocks/stream`, `/v1/co-reader/summary`, `/v1/hn/digest`, `/v1/hn/translate-comments`, and `/v1/reader-audio/audio/synthesize` onto `withCacheThenQuota()`.
+   - Migrate `/v1/translations/blocks`, `/v1/translations/blocks/stream`, `/v1/co-reader/co-reader/summary` (alias `/v1/ai/coreader/summary`), `/v1/hn/digest`, `/v1/hn/translate-comments`, and `/v1/reader-audio/audio/synthesize` onto `withCacheThenQuota()`.
 4. **Unified Container Pool Router (`infra/workers/django-container.ts`)**:
    - Consolidate `fetchDjangoContainer()` routing across `primary`, `replica-1`, and `replica-2` (`wrangler.jsonc` `max_instances: 3`), isolating leader-only routes via a single audited `LEADER_ONLY_PATHS` set. Burns `worker_hardcoded_primary_container` baseline to `0`.
 
@@ -295,7 +295,7 @@ Each Wave 4 refactor ships as a focused, independently verifiable PR gated behin
 #### 4.5 Root Cause #4 — `StoragePurgeOutbox`, 3-Phase Document Pipeline & Async ZIP/STT
 - Expand migration (separate approved Change ID `CHG-2026-XX-XX-PG-PURGE-OUTBOX-01`) creating `core_storage_purge_outbox (id, bucket, key_or_prefix, is_prefix, reason, owner_user_id, erasure_request_id, status, attempts, next_attempt_at, last_error, created_at, completed_at)` with index `(status, next_attempt_at)`.
 - All R2 deletions triggered by account erasure, library delete, bulk delete, and staged upload cleanup insert outbox rows inside the DB transaction and trigger async Cloudflare Queue batch `delete_objects(1000)` post-commit — eliminating all remaining `io_inside_atomic_tx` debt (`0` in baseline!).
-- Convert `POST /v1/sync/exports` (`create_and_build_export`) to enqueue an async `export_zip_build` Cloudflare Queue job (returning `QUEUED` immediately; consumer streams/writes ZIP to R2 and flips `ExportJob.status = READY`), and offload long-running STT synthesis to async queue execution.
+- Convert `POST /v1/sync/portability/exports` (`create_and_build_export`, polled via `GET /v1/sync/portability/exports/{job_id}`) to enqueue an async `export_zip_build` Cloudflare Queue job (returning `QUEUED` immediately; consumer streams/writes ZIP to R2 and flips `ExportJob.status = READY`), and offload long-running STT synthesis to async queue execution.
 
 #### 4.6 Root Cause #5 — Write-Time Materialized `owner_paywall_excluded` & `registrable_domain`
 - Expand migration (separate approved Change ID `CHG-2026-XX-XX-PG-PAYWALL-MAT-01`) adding `owner_paywall_excluded BOOLEAN NOT NULL DEFAULT false` and `registrable_domain VARCHAR(255) NOT NULL DEFAULT ''` to `discovery_catalog_item` and `discovery_source`, plus `CREATE INDEX CONCURRENTLY idx_catalog_discover_eligible_pub ON discovery_catalog_item (published_at DESC) WHERE is_dead_link = false AND is_suppressed = false AND owner_paywall_excluded = false` and `idx_catalog_registrable_domain ON discovery_catalog_item (registrable_domain)`.

@@ -68,7 +68,7 @@ ReaderPod adopts **(A) Five Root-Cause Architectural Replacements** executed cle
   - **Durable `StoragePurgeOutbox` + Async Batch `delete_objects(1000)`**:
     - Account erasure (`execute_verified_account_erasure`), library item deletion, and bulk delete write durable R2 purge records to `StoragePurgeOutbox` inside the DB transaction (or enqueue to Cloudflare Queue via `transaction.on_commit`), then asynchronously purge R2 keys in S3 **`delete_objects` batches of up to 1,000 keys** (eliminating duplicate bucket sweeps and surviving mid-purge container restarts while preserving `ErasureAuditReceipt.r2_verified_empty = True` verification before completion).
   - **Async ZIP Export & STT Offloading**:
-    - `POST /v1/sync/exports` creates a `QUEUED` `ExportJob` and dispatches work asynchronously to Cloudflare Queue (`IMPORT_QUEUE` / dedicated export consumer) instead of blocking an HTTP Gunicorn thread to build a full ZIP in RAM; `GET /v1/sync/exports/{id}` reports `QUEUED -> RUNNING -> READY/FAILED`.
+    - `POST /v1/sync/portability/exports` creates a `QUEUED` `ExportJob` and dispatches work asynchronously to Cloudflare Queue (`IMPORT_QUEUE` / dedicated export consumer) instead of blocking an HTTP Gunicorn thread to build a full ZIP in RAM; `GET /v1/sync/portability/exports/{job_id}` reports `QUEUED -> RUNNING -> READY/FAILED`.
     - Long-running STT transcription jobs similarly offload off synchronous request threads with bounded concurrency and idempotent completion.
 
 #### 5. Write-Time Materialized `owner_paywall_excluded` + Normalized `registrable_domain`
