@@ -665,6 +665,217 @@ def tricky_django_cases(uid: str) -> None:
             }
             self.assertEqual(pii_keys, {"html", "token", "ip_address"})
 
+    # --- Round-2 Blind Review Regression Tests (Findings #1-#4) ---
+
+    def test_round2_finding1_ts_regex_literals_do_not_break_comment_stripping(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/regex_comments.ts",
+                r"""
+export function cleanAfterRegex(env: any, s: string, ctx: any) {
+  const ct = s.match(/var\s+ct\s*=\s*["']?(\d{10})["']?/);
+  const stripped = s.replace(/'/g, "");
+  // capturePostHogEvent(env, "wild_commented_after_regex", { email: "nope@example.com" }, ctx);
+  /* capturePostHogEvent(env, "wild_block_commented", { token: "tok" }, ctx); */
+  return { ct, stripped };
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertTrue(report["ok"], f"Commented call after regex caused false positive: {report['violations']}")
+
+        # Verify zero unstripped // comment lines in live infra/workers/extract.ts
+        extract_raw = (REPO_ROOT / "infra" / "workers" / "extract.ts").read_text(encoding="utf-8")
+        extract_cleaned = guard.strip_c_style_comments(
+            extract_raw, nested_block_comments=False, is_ts=True
+        )
+        unstripped = [
+            (idx, line.strip())
+            for idx, line in enumerate(extract_cleaned.splitlines(), 1)
+            if line.lstrip().startswith("//")
+        ]
+        self.assertEqual(unstripped, [], f"Found unstripped // comments in extract.ts: {unstripped[:5]}")
+
+    def test_round2_finding2_python_2arg_branch_order_nested_scope_and_bitor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "backend/apps/core/round2_django.py",
+                """
+import posthog
+
+def case_2arg_and_kw_event(uid: str) -> None:
+    capture_posthog_event("django_ok_event", {"email": "leak@example.com"})
+    posthog.capture(uid, {"cookie": "c=1"}, event="django_ok_event")
+
+def case_branch_before_unpack(uid: str, cond: bool) -> None:
+    extra = {"error_code": "none"}
+    if cond:
+        extra = {"token": "secret"}
+    props = {**extra, "safe": 1}
+    posthog.capture(uid, "django_ok_event", props)
+
+def case_nested_func_no_overwrite(uid: str) -> None:
+    props = {"password": "pw"}
+    def helper() -> None:
+        props = {"error_code": "safe"}
+        _ = props
+    helper()
+    posthog.capture(uid, "django_ok_event", props)
+
+def case_dict_merge_bitor(uid: str) -> None:
+    base = {"error_code": "ok"}
+    merged = base | {"secret": "s1"}
+    posthog.capture(uid, "django_ok_event", merged)
+    aug = {"error_code": "ok"}
+    aug |= {"raw_url": "https://private.example/x"}
+    posthog.capture(uid, "django_ok_event", aug)
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(
+                pii_keys,
+                {"email", "cookie", "token", "password", "secret", "raw_url"},
+            )
+
+    def test_round2_finding3_ts_scope_isolation_wrapped_inits_mutations_and_msg_var(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/round2_ts.ts",
+                """
+export function fn1(env: any, ctx: any) {
+  const props = { password: "p1" };
+  capturePostHogEvent(env, "edge_ok_event", props, ctx);
+}
+
+export function fn2(env: any, ctx: any) {
+  // Same variable name `props` in later function must NOT overwrite fn1's `props`!
+  const props = { domain_host: "safe.com" };
+  capturePostHogEvent(env, "edge_ok_event", props, ctx);
+}
+
+export function fn3(env: any, ctx: any) {
+  const frozen = Object.freeze({ email: "a@b.com" });
+  capturePostHogEvent(env, "edge_ok_event", frozen, ctx);
+
+  const mutated: Record<string, unknown> = { domain_host: "safe.com" };
+  mutated.token = "secret";
+  mutated["raw_url"] = "https://private.example/p";
+  Object.assign(mutated, { phone: "555-0199" });
+  capturePostHogEvent(env, "edge_ok_event", mutated, ctx);
+
+  const extraVar = { body: "private text" };
+  capturePostHogEvent(env, "edge_ok_event", { meta: extraVar }, ctx);
+
+  const msgVar = {
+    distinctId: "u1",
+    event: "wild_msg_var_event",
+    properties: { clerk_user_id: "user_123" },
+  };
+  posthog.capture(msgVar);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_msg_var_event"})
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(
+                pii_keys,
+                {"password", "email", "token", "raw_url", "phone", "body", "clerk_user_id"},
+            )
+
+    def test_round2_finding4_swift_ternary_public_ext_casts_nested_dict_and_local_const(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "ios/Packages/ReaderPodCore/Sources/ReaderPodCore/ReliabilityTelemetry+PublicExt.swift",
+                """
+public extension ReliabilityTelemetryEmitter {
+    func recordPublicExtDead(sourceType: String) -> Bool {
+        capture(.readerOpen, properties: ["source_type": sourceType, "cookie": "c1"])
+    }
+
+    private func recordPrivateHelperNotPublic(sourceType: String) -> Bool {
+        capture(.readerOpen, properties: ["source_type": sourceType])
+    }
+}
+""",
+            )
+            _write_file(
+                root,
+                "ios/Apps/ReaderPodApp/Features/Round2Swift.swift",
+                """
+func trickySwift(ok: Bool, cond: Bool) {
+    // 1. Ternary event arg (must NOT treat ternary `:` as argument label!)
+    LiveServicesManager.track(ok ? "reader_open" : "wild_swift_ternary", properties: ["safe": 1])
+
+    // 2. Local string constant event name
+    let ev = "wild_swift_const"
+    LiveServicesManager.track(ev, properties: [:])
+
+    // 3. Casted local dict variable
+    let p: [String: String] = ["email": "a@b.com"]
+    LiveServicesManager.track("reader_open", properties: p as [String: Any])
+
+    // 4. Casted dict literal
+    LiveServicesManager.track("reader_open", properties: ["token": "t1"] as Any)
+
+    // 5. Nested dict inside ternary expression
+    LiveServicesManager.track("reader_open", properties: ["meta": cond ? ["raw_url": "https://x.com"] : [:]])
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_swift_ternary", "wild_swift_const"})
+
+            dead_methods = [
+                v["message"]
+                for v in report["violations"]
+                if v["rule"] == "unused_telemetry_emitter_method"
+            ]
+            self.assertTrue(any("recordPublicExtDead" in m for m in dead_methods), dead_methods)
+            self.assertFalse(any("recordPrivateHelperNotPublic" in m for m in dead_methods), dead_methods)
+
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(pii_keys, {"cookie", "email", "token", "raw_url"})
+
 
 if __name__ == "__main__":
     unittest.main()

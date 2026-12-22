@@ -197,13 +197,53 @@ class ReliabilityMethodInfo:
 # ---------------------------------------------------------------------------
 
 
-def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> str:
-    """Strip // and /* */ comments while preserving exact line numbers and string literals."""
+JS_REGEX_PRECEDING_KEYWORDS = frozenset(
+    {
+        "return",
+        "case",
+        "throw",
+        "in",
+        "of",
+        "typeof",
+        "void",
+        "delete",
+        "new",
+        "yield",
+        "await",
+        "else",
+        "do",
+    }
+)
+
+JS_REGEX_PRECEDING_PUNCT = frozenset("=(,[{:;!?\x26|+-*%^~<>")
+
+
+def _can_start_js_regex(prev_token: str) -> bool:
+    if not prev_token:
+        return True
+    if prev_token in ("++", "--"):
+        return False
+    if prev_token in ("=>",):
+        return True
+    if prev_token in JS_REGEX_PRECEDING_KEYWORDS:
+        return True
+    return len(prev_token) == 1 and prev_token in JS_REGEX_PRECEDING_PUNCT
+
+
+def strip_c_style_comments(
+    source: str,
+    nested_block_comments: bool = False,
+    is_ts: bool = False,
+) -> str:
+    """Strip // and /* */ comments while preserving exact line numbers, strings, and JS/TS regexes."""
     out: list[str] = []
     i = 0
     n = len(source)
     in_str: str | None = None
     block_depth = 0
+    prev_token = ""
+    # Stack of brace depths for JS/TS template literal `${ ... }` expressions
+    template_brace_stack: list[int] = []
 
     while i < n:
         ch = source[i]
@@ -231,6 +271,7 @@ def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> 
                 if source[i : i + 3] == '"""':
                     out.append('"""')
                     in_str = None
+                    prev_token = "<str>"
                     i += 3
                     continue
                 out.append(ch)
@@ -240,6 +281,13 @@ def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> 
                     continue
                 i += 1
                 continue
+            if is_ts and in_str == "`" and ch == "$" and nxt == "{":
+                out.append("${")
+                template_brace_stack.append(0)
+                in_str = None
+                prev_token = "{"
+                i += 2
+                continue
             out.append(ch)
             if ch == "\\" and i + 1 < n:
                 out.append(source[i + 1])
@@ -247,6 +295,7 @@ def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> 
                 continue
             if ch == in_str:
                 in_str = None
+                prev_token = "<str>"
             i += 1
             continue
 
@@ -264,7 +313,39 @@ def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> 
             i += 2
             continue
 
-        if source[i : i + 3] == '"""':
+        if is_ts and ch == "/" and _can_start_js_regex(prev_token):
+            # Scan JS/TS regex literal `/pattern/flags` so quotes inside regexes never open string mode
+            out.append("/")
+            i += 1
+            in_char_class = False
+            while i < n:
+                rc = source[i]
+                if rc == "\n":
+                    # Unterminated regex on line: bail out safely without sticking open
+                    out.append("\n")
+                    i += 1
+                    break
+                out.append(rc)
+                if rc == "\\" and i + 1 < n and source[i + 1] != "\n":
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                if rc == "[" and not in_char_class:
+                    in_char_class = True
+                elif rc == "]" and in_char_class:
+                    in_char_class = False
+                elif rc == "/" and not in_char_class:
+                    i += 1
+                    # Consume regex flags (g, i, m, s, u, v, y, d)
+                    while i < n and source[i].isalpha():
+                        out.append(source[i])
+                        i += 1
+                    break
+                i += 1
+            prev_token = "<regex>"
+            continue
+
+        if not is_ts and source[i : i + 3] == '"""':
             in_str = '"""'
             out.append('"""')
             i += 3
@@ -275,6 +356,52 @@ def strip_c_style_comments(source: str, nested_block_comments: bool = False) -> 
             out.append(ch)
             i += 1
             continue
+
+        if is_ts and template_brace_stack:
+            if ch == "{":
+                template_brace_stack[-1] += 1
+            elif ch == "}":
+                if template_brace_stack[-1] == 0:
+                    template_brace_stack.pop()
+                    out.append("}")
+                    in_str = "`"
+                    i += 1
+                    continue
+                template_brace_stack[-1] -= 1
+
+        if ch.isalpha() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] in ("_", "$")):
+                j += 1
+            tok = source[i:j]
+            out.append(tok)
+            prev_token = tok
+            i = j
+            continue
+
+        if ch.isdigit():
+            j = i + 1
+            while j < n and (source[j].isalnum() or source[j] in ("_", ".")):
+                j += 1
+            out.append(source[i:j])
+            prev_token = "<num>"
+            i = j
+            continue
+
+        if ch in ("+", "-") and nxt == ch:
+            out.append(ch + nxt)
+            prev_token = ch + nxt
+            i += 2
+            continue
+
+        if ch == "=" and nxt == ">":
+            out.append("=>")
+            prev_token = "=>"
+            i += 2
+            continue
+
+        if not ch.isspace():
+            prev_token = ch
 
         out.append(ch)
         i += 1
@@ -473,6 +600,8 @@ def extract_ts_object_keys(
             cleaned_val = _strip_ts_type_wrappers(val_expr)
             if cleaned_val.startswith("{") and cleaned_val.endswith("}"):
                 keys.extend(extract_ts_object_keys(cleaned_val, obj_vars))
+            elif obj_vars and re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", cleaned_val) and cleaned_val in obj_vars:
+                keys.extend(obj_vars[cleaned_val])
             elif "{" in val_expr:
                 keys.extend(_extract_nested_ts_object_keys(val_expr, obj_vars))
         else:
@@ -517,9 +646,63 @@ def _find_top_level_char(text: str, target: str) -> int:
     return -1
 
 
+def _strip_swift_type_casts(expr: str) -> str:
+    """Strip outer parentheses and trailing Swift `as ...` / `as? ...` / `as! ...` casts."""
+    cur = expr.strip()
+    while True:
+        prev = cur
+        if cur.startswith("(") and find_matching_delimiter(cur, 0, "(", ")") == len(cur) - 1:
+            cur = cur[1:-1].strip()
+        if cur.startswith("["):
+            end_b = find_matching_delimiter(cur, 0, "[", "]")
+            if end_b != -1 and end_b < len(cur) - 1:
+                tail = cur[end_b + 1 :].strip()
+                if re.match(r"^as[?!]?\s+", tail):
+                    cur = cur[: end_b + 1].strip()
+        else:
+            m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s+as[?!]?\s+", cur)
+            if m:
+                cur = m.group(1)
+        if cur == prev:
+            break
+    return cur
+
+
+def _extract_nested_swift_dict_keys(expr: str) -> list[str]:
+    """Find and extract keys from any nested Swift `[...]` dictionary literals inside an expression."""
+    keys: list[str] = []
+    in_str: str | None = None
+    i = 0
+    n = len(expr)
+    while i < n:
+        ch = expr[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch == '"':
+            in_str = '"'
+            i += 1
+            continue
+        if ch == "[":
+            end_b = find_matching_delimiter(expr, i, "[", "]")
+            if end_b == -1:
+                i += 1
+                continue
+            keys.extend(extract_swift_dict_keys(expr[i : end_b + 1]))
+            i = end_b + 1
+            continue
+        i += 1
+    return keys
+
+
 def extract_swift_dict_keys(dict_expr: str) -> list[str]:
-    """Extract string keys from a Swift dictionary literal `["key": val, ...]`."""
-    expr = dict_expr.strip()
+    """Extract string keys from a Swift dictionary literal `["key": val, ...]` (with casts/ternaries)."""
+    expr = _strip_swift_type_casts(dict_expr)
     if not expr.startswith("[") or not expr.endswith("]"):
         return []
     inner = expr[1:-1].strip()
@@ -534,8 +717,11 @@ def extract_swift_dict_keys(dict_expr: str) -> list[str]:
         val_expr = entry[colon_idx + 1 :].strip()
         if raw_key.startswith('"') and raw_key.endswith('"') and len(raw_key) >= 2:
             keys.append(raw_key[1:-1])
-        if val_expr.startswith("[") and val_expr.endswith("]"):
-            keys.extend(extract_swift_dict_keys(val_expr))
+        cleaned_val = _strip_swift_type_casts(val_expr)
+        if cleaned_val.startswith("[") and cleaned_val.endswith("]"):
+            keys.extend(extract_swift_dict_keys(cleaned_val))
+        elif "[" in val_expr:
+            keys.extend(_extract_nested_swift_dict_keys(val_expr))
     return keys
 
 
@@ -554,6 +740,228 @@ def line_number_at(text: str, index: int) -> int:
 # ---------------------------------------------------------------------------
 # Surface 1: Edge Worker Scanner (infra/workers/)
 # ---------------------------------------------------------------------------
+
+
+def _find_ts_statement_end(text: str, start_idx: int) -> int:
+    """Find end of a TS/JS initializer expression starting at start_idx."""
+    paren = brace = bracket = 0
+    in_str: str | None = None
+    i = start_idx
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ('"', "'", "`"):
+            in_str = ch
+        elif ch == "(":
+            paren += 1
+        elif ch == ")":
+            if paren == 0:
+                return i
+            paren -= 1
+        elif ch == "{":
+            brace += 1
+        elif ch == "}":
+            if brace == 0:
+                return i
+            brace -= 1
+        elif ch == "[":
+            bracket += 1
+        elif ch == "]":
+            if bracket == 0:
+                return i
+            bracket -= 1
+        elif ch == ";" and paren == 0 and brace == 0 and bracket == 0:
+            return i
+        elif ch == "\n" and paren == 0 and brace == 0 and bracket == 0:
+            # Continue across multiline chained expressions/assertions
+            rest = text[i + 1 :].lstrip()
+            if not re.match(r"^(?:as\b|satisfies\b|\?|:|\.|[)\]}])", rest):
+                return i
+        i += 1
+    return n
+
+
+def _mask_ts_non_enclosing_function_bodies(text: str, start: int, end: int) -> str:
+    """Return text[start:end] with inner `function ... { ... }` and `=> { ... }` bodies blanked out."""
+    segment = text[start:end]
+    chars = list(segment)
+    # Mask bodies of nested `function ... { ... }` or `=> { ... }` or `class ... { ... }`
+    # that close strictly within `segment` (not enclosing `end`).
+    fn_re = re.compile(r"(?:\bfunction\b[^{;]*|=>\s*|\bclass\b[^{;]*)\{")
+    pos = 0
+    seg_len = len(segment)
+    while pos < seg_len:
+        m = fn_re.search(segment, pos)
+        if not m:
+            break
+        brace_open = m.end() - 1
+        brace_close = find_matching_delimiter(segment, brace_open, "{", "}")
+        if brace_close != -1 and brace_close < seg_len:
+            for k in range(brace_open + 1, brace_close):
+                if chars[k] != "\n":
+                    chars[k] = " "
+            pos = brace_close + 1
+        else:
+            pos = brace_open + 1
+    return "".join(chars)
+
+
+def _find_enclosing_ts_function_bodies(text: str, call_pos: int) -> list[tuple[int, int]]:
+    """Return outer-to-inner `(body_open, body_close)` spans for functions/methods enclosing call_pos."""
+    enclosing: list[tuple[int, int]] = []
+    # Match `function name(...) {`, `(...) => {`, and class/object methods `name(...) {`
+    fn_open_re = re.compile(
+        r"(?:\bfunction\b[^{;]*|=>\s*|\b(?:async\s+)?[A-Za-z_$][A-Za-z0-9_$]*\s*\([^)]*\)\s*(?::[^{;]+)?)\{"
+    )
+    for m in fn_open_re.finditer(text[:call_pos]):
+        b_open = m.end() - 1
+        b_close = find_matching_delimiter(text, b_open, "{", "}")
+        if b_close != -1 and b_open < call_pos < b_close:
+            enclosing.append((b_open, b_close))
+    enclosing.sort(key=lambda sp: sp[0])
+    return enclosing
+
+
+def _collect_ts_bindings_from_segment(
+    segment: str,
+    str_consts: dict[str, str],
+    obj_vars: dict[str, list[str]],
+    obj_exprs: dict[str, str],
+) -> None:
+    """Scan a TS scope segment in source order for string/object bindings and mutations."""
+    token_re = re.compile(
+        r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=(?!=)"
+        r"|\bObject\.assign\s*\("
+        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=)"
+        r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([\"'])([^\"'\\\n]+)\5\s*\]\s*=(?!=)"
+    )
+    for m in token_re.finditer(segment):
+        if m.group(1) is not None:
+            var_name = m.group(1)
+            rhs_start = m.end()
+            while rhs_start < len(segment) and segment[rhs_start].isspace():
+                rhs_start += 1
+            rhs_end = _find_ts_statement_end(segment, rhs_start)
+            rhs = segment[rhs_start:rhs_end].strip()
+            if not rhs:
+                continue
+            # Plain string literal assignment (including non-interpolated backtick)
+            str_m = re.fullmatch(
+                r"(?:\"([^\"\\\n]+)\"|'([^'\\\n]+)'|`([^`\\\n$]+)`)",
+                _strip_ts_type_wrappers(rhs),
+            )
+            if str_m:
+                val = next((g for g in str_m.groups() if g is not None), None)
+                if val is not None:
+                    str_consts[var_name] = val
+                continue
+            unwrapped = _strip_ts_type_wrappers(rhs)
+            if unwrapped.startswith("{") and unwrapped.endswith("}"):
+                obj_vars[var_name] = extract_ts_object_keys(unwrapped, obj_vars)
+                obj_exprs[var_name] = unwrapped
+            elif unwrapped.startswith("Object.assign(") and unwrapped.endswith(")"):
+                oa_args = split_top_level_args(unwrapped[len("Object.assign(") : -1])
+                merged: list[str] = []
+                for oa_arg in oa_args:
+                    merged.extend(_extract_ts_props_arg(oa_arg, obj_vars))
+                obj_vars[var_name] = list(dict.fromkeys(merged))
+            elif unwrapped in obj_vars:
+                obj_vars[var_name] = list(obj_vars[unwrapped])
+                if unwrapped in obj_exprs:
+                    obj_exprs[var_name] = obj_exprs[unwrapped]
+        elif m.group(0).startswith("Object.assign"):
+            open_p = segment.find("(", m.start())
+            close_p = find_matching_delimiter(segment, open_p, "(", ")")
+            if close_p == -1:
+                continue
+            oa_args = split_top_level_args(segment[open_p + 1 : close_p])
+            if len(oa_args) >= 2:
+                target = oa_args[0].strip()
+                if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", target):
+                    merged = list(obj_vars.get(target, []))
+                    for oa_arg in oa_args[1:]:
+                        merged.extend(_extract_ts_props_arg(oa_arg, obj_vars))
+                    obj_vars[target] = list(dict.fromkeys(merged))
+        elif m.group(2) is not None:
+            # varName.propKey = rhs
+            target_var = m.group(2)
+            prop_key = m.group(3)
+            rhs_start = m.end()
+            rhs_end = _find_ts_statement_end(segment, rhs_start)
+            rhs = segment[rhs_start:rhs_end].strip()
+            existing = list(obj_vars.get(target_var, []))
+            existing.append(prop_key)
+            existing.extend(_extract_ts_props_arg(rhs, obj_vars))
+            obj_vars[target_var] = list(dict.fromkeys(existing))
+        elif m.group(4) is not None:
+            # varName["propKey"] = rhs
+            target_var = m.group(4)
+            prop_key = m.group(6)
+            rhs_start = m.end()
+            rhs_end = _find_ts_statement_end(segment, rhs_start)
+            rhs = segment[rhs_start:rhs_end].strip()
+            existing = list(obj_vars.get(target_var, []))
+            existing.append(prop_key)
+            existing.extend(_extract_ts_props_arg(rhs, obj_vars))
+            obj_vars[target_var] = list(dict.fromkeys(existing))
+
+
+def _resolve_ts_scope_bindings(
+    cleaned: str, call_pos: int
+) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
+    """Resolve module-level + enclosing-function bindings visible at call_pos without cross-function bleed."""
+    str_consts: dict[str, str] = {}
+    obj_vars: dict[str, list[str]] = {}
+    obj_exprs: dict[str, str] = {}
+
+    enclosing_fns = _find_enclosing_ts_function_bodies(cleaned, call_pos)
+
+    # 1) Top-level module declarations before call_pos (with function/class bodies masked)
+    top_end = enclosing_fns[0][0] if enclosing_fns else call_pos
+    top_segment = _mask_ts_non_enclosing_function_bodies(cleaned, 0, top_end)
+    _collect_ts_bindings_from_segment(top_segment, str_consts, obj_vars, obj_exprs)
+
+    # 2) Outer-to-inner enclosing function bodies strictly up to call_pos (masking sibling inner functions)
+    for idx, (b_open, _b_close) in enumerate(enclosing_fns):
+        seg_end = enclosing_fns[idx + 1][0] if idx + 1 < len(enclosing_fns) else call_pos
+        fn_segment = _mask_ts_non_enclosing_function_bodies(cleaned, b_open + 1, seg_end)
+        _collect_ts_bindings_from_segment(fn_segment, str_consts, obj_vars, obj_exprs)
+
+    return str_consts, obj_vars, obj_exprs
+
+
+def _parse_ts_posthog_capture_object(
+    obj_literal: str,
+    str_consts: dict[str, str],
+    obj_vars: dict[str, list[str]],
+) -> tuple[list[str], list[str]]:
+    event_names: list[str] = []
+    props_keys: list[str] = []
+    for entry in split_top_level_args(obj_literal[1:-1]):
+        e = entry.strip()
+        if not e:
+            continue
+        colon_idx = _find_top_level_char(e, ":")
+        if colon_idx != -1:
+            k = e[:colon_idx].strip().strip("\"'")
+            v = e[colon_idx + 1 :].strip()
+            if k == "event":
+                event_names.extend(_resolve_ts_event_expr(v, str_consts))
+            elif k == "properties":
+                props_keys.extend(_extract_ts_props_arg(v, obj_vars))
+        elif e == "event":
+            event_names.extend(_resolve_ts_event_expr("event", str_consts))
+        elif e == "properties":
+            props_keys.extend(_extract_ts_props_arg("properties", obj_vars))
+    return event_names, props_keys
 
 
 def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[PropertyDictSite]]:
@@ -580,32 +988,8 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
             )
         ):
             continue
-        cleaned = strip_c_style_comments(raw, nested_block_comments=False)
+        cleaned = strip_c_style_comments(raw, nested_block_comments=False, is_ts=True)
         rel_path = str(path.relative_to(repo_root))
-
-        # Collect module & local string constants (UPPER_CASE and camelCase, quotes and plain backticks)
-        str_consts: dict[str, str] = {}
-        for cm in re.finditer(
-            r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,60})?=\s*"
-            r"(?:\"([^\"\\\n]+)\"|'([^'\\\n]+)'|`([^`\\\n$]+)`)",
-            cleaned,
-        ):
-            val = next((g for g in cm.groups()[1:] if g is not None), None)
-            if val is not None:
-                str_consts[cm.group(1)] = val
-
-        # Collect local object variable definitions for resolving `capturePostHogEvent(env, "ev", props, ctx)`
-        obj_vars: dict[str, list[str]] = {}
-        for vm in re.finditer(
-            r"\b(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=\s*\{",
-            cleaned,
-        ):
-            brace_start = vm.end() - 1
-            brace_end = find_matching_delimiter(cleaned, brace_start, "{", "}")
-            if brace_end != -1:
-                obj_vars[vm.group(1)] = extract_ts_object_keys(
-                    cleaned[brace_start : brace_end + 1], obj_vars
-                )
 
         # 1) capturePostHogEvent(...) and posthog.capture(...)
         call_re = re.compile(
@@ -627,29 +1011,25 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
             if not args:
                 continue
 
+            str_consts, obj_vars, obj_exprs = _resolve_ts_scope_bindings(cleaned, m.start())
             event_names: list[str] = []
             props_keys: list[str] = []
 
             if call_name == "posthog.capture":
-                # posthog.capture({ distinctId, event, properties: {...} | payload }) or positional
+                # posthog.capture({ distinctId, event, properties }) | posthog.capture(msgVar) | positional
                 first_unwrapped = _strip_ts_type_wrappers(args[0])
                 if len(args) == 1 and first_unwrapped.startswith("{") and first_unwrapped.endswith("}"):
-                    for entry in split_top_level_args(first_unwrapped[1:-1]):
-                        e = entry.strip()
-                        if not e:
-                            continue
-                        colon_idx = _find_top_level_char(e, ":")
-                        if colon_idx != -1:
-                            k = e[:colon_idx].strip().strip("\"'")
-                            v = e[colon_idx + 1 :].strip()
-                            if k == "event":
-                                event_names.extend(_resolve_ts_event_expr(v, str_consts))
-                            elif k == "properties":
-                                props_keys.extend(_extract_ts_props_arg(v, obj_vars))
-                        elif e == "event":
-                            event_names.extend(_resolve_ts_event_expr("event", str_consts))
-                        elif e == "properties":
-                            props_keys.extend(_extract_ts_props_arg("properties", obj_vars))
+                    evs, pks = _parse_ts_posthog_capture_object(first_unwrapped, str_consts, obj_vars)
+                    event_names.extend(evs)
+                    props_keys.extend(pks)
+                elif len(args) == 1 and first_unwrapped in obj_exprs:
+                    evs, pks = _parse_ts_posthog_capture_object(obj_exprs[first_unwrapped], str_consts, obj_vars)
+                    event_names.extend(evs)
+                    props_keys.extend(pks)
+                    # Also include any mutated keys added to msgVar outside its initializer
+                    for extra_k in obj_vars.get(first_unwrapped, []):
+                        if extra_k not in ("distinctId", "distinct_id", "event", "properties"):
+                            props_keys.append(extra_k)
                 else:
                     # Positional (distinctId, event, properties) or (event, properties)
                     if len(args) >= 3:
@@ -706,6 +1086,7 @@ def scan_edge_workers(repo_root: Path) -> tuple[list[EmittedCall], list[Property
         # 2) PostHog preview/review sink envelopes (e.g. discover-observability.ts reviewPostHogSink)
         if "reviewPostHogSink" in cleaned:
             for rm in re.finditer(r"\bevent\s*:\s*([A-Z][A-Z0-9_]*|\"[^\"]+\"|'[^']+')", cleaned):
+                str_consts, _, _ = _resolve_ts_scope_bindings(cleaned, rm.start())
                 ev_names = _resolve_ts_event_expr(rm.group(1), str_consts)
                 lineno = line_number_at(cleaned, rm.start())
                 for ev in ev_names:
@@ -781,104 +1162,271 @@ def scan_django_backend(repo_root: Path) -> tuple[list[EmittedCall], list[Proper
         rel_path = str(path.relative_to(repo_root))
         imports_posthog = _module_imports_posthog(tree)
 
-        # Module-level string constants (both Assign and AnnAssign)
-        module_str_consts: dict[str, str] = {}
-        for node in tree.body:
-            if (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                module_str_consts[node.targets[0].id] = node.value.value
-            elif (
-                isinstance(node, ast.AnnAssign)
-                and isinstance(node.target, ast.Name)
-                and isinstance(node.value, ast.Constant)
-                and isinstance(node.value.value, str)
-            ):
-                module_str_consts[node.target.id] = node.value.value
-
-        # Walk per scope so local dicts and string constants resolve accurately
-        for scope in _iter_python_scopes(tree):
-            local_consts = dict(module_str_consts)
-            local_dict_keys: dict[str, list[str]] = {}
-            for node in ast.walk(scope):
-                if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                    target = node.targets[0]
-                    if isinstance(target, ast.Name):
-                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                            local_consts[target.id] = node.value.value
-                        else:
-                            dkeys = _extract_py_dict_keys(node.value, local_dict_keys)
-                            if dkeys:
-                                local_dict_keys[target.id] = dkeys
-                    elif (
-                        isinstance(target, ast.Subscript)
-                        and isinstance(target.value, ast.Name)
-                        and isinstance(target.slice, ast.Constant)
-                        and isinstance(target.slice.value, str)
-                    ):
-                        local_dict_keys.setdefault(target.value.id, []).append(target.slice.value)
-                elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                    target = node.target
-                    if isinstance(target, ast.Name):
-                        if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
-                            local_consts[target.id] = node.value.value
-                        else:
-                            dkeys = _extract_py_dict_keys(node.value, local_dict_keys)
-                            if dkeys:
-                                local_dict_keys[target.id] = dkeys
-                elif (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Attribute)
-                    and node.func.attr == "update"
-                    and isinstance(node.func.value, ast.Name)
-                ):
-                    extra_keys: list[str] = []
-                    for arg in node.args:
-                        extra_keys.extend(_extract_py_dict_keys(arg, local_dict_keys))
-                    for kw in node.keywords:
-                        if kw.arg:
-                            extra_keys.append(kw.arg)
-                        extra_keys.extend(_extract_py_dict_keys(kw.value, local_dict_keys))
-                    if extra_keys:
-                        local_dict_keys.setdefault(node.func.value.id, []).extend(extra_keys)
-
-            for node in _iter_direct_calls_in_scope(scope):
-                call_kind = _classify_py_telemetry_call(node, imports_posthog)
-                if call_kind is None:
-                    continue
-
-                ev_names, props_node = _extract_py_event_and_props(node, local_consts)
-                pkeys = _extract_py_dict_keys(props_node, local_dict_keys) if props_node is not None else []
-                dedup_keys = tuple(dict.fromkeys(pkeys))
-
-                if dedup_keys:
-                    prop_sites.append(
-                        PropertyDictSite(
-                            surface="django",
-                            file=rel_path,
-                            line=node.lineno,
-                            event_name=ev_names[0] if ev_names else None,
-                            keys=dedup_keys,
-                        )
-                    )
-                for ev in dict.fromkeys(ev_names):
-                    emitted.append(
-                        EmittedCall(
-                            event_name=ev,
-                            surface="django",
-                            file=rel_path,
-                            line=node.lineno,
-                            source_kind=call_kind,
-                            property_keys=dedup_keys,
-                            counts_as_active_production=True,
-                        )
-                    )
+        _scan_py_scope(
+            stmts=tree.body,
+            parent_consts={},
+            parent_dict_keys={},
+            rel_path=rel_path,
+            imports_posthog=imports_posthog,
+            emitted=emitted,
+            prop_sites=prop_sites,
+            in_branch=False,
+        )
 
     return emitted, prop_sites
+
+
+def _scan_py_expr_calls(
+    expr: ast.AST | None,
+    local_consts: dict[str, str],
+    local_dict_keys: dict[str, list[str]],
+    rel_path: str,
+    imports_posthog: bool,
+    emitted: list[EmittedCall],
+    prop_sites: list[PropertyDictSite],
+) -> None:
+    if expr is None:
+        return
+    for node in ast.walk(expr):
+        if not isinstance(node, ast.Call):
+            continue
+        call_kind = _classify_py_telemetry_call(node, imports_posthog)
+        if call_kind is None:
+            continue
+        ev_names, props_node = _extract_py_event_and_props(node, local_consts, local_dict_keys)
+        pkeys = _extract_py_dict_keys(props_node, local_dict_keys) if props_node is not None else []
+        dedup_keys = tuple(dict.fromkeys(pkeys))
+
+        if dedup_keys:
+            prop_sites.append(
+                PropertyDictSite(
+                    surface="django",
+                    file=rel_path,
+                    line=node.lineno,
+                    event_name=ev_names[0] if ev_names else None,
+                    keys=dedup_keys,
+                )
+            )
+        for ev in dict.fromkeys(ev_names):
+            emitted.append(
+                EmittedCall(
+                    event_name=ev,
+                    surface="django",
+                    file=rel_path,
+                    line=node.lineno,
+                    source_kind=call_kind,
+                    property_keys=dedup_keys,
+                    counts_as_active_production=True,
+                )
+            )
+
+
+def _merge_py_dict_binding(
+    local_dict_keys: dict[str, list[str]], var_name: str, new_keys: list[str], in_branch: bool
+) -> None:
+    if in_branch:
+        merged = list(local_dict_keys.get(var_name, []))
+        merged.extend(new_keys)
+        local_dict_keys[var_name] = list(dict.fromkeys(merged))
+    else:
+        local_dict_keys[var_name] = list(dict.fromkeys(new_keys))
+
+
+def _scan_py_scope(
+    stmts: list[ast.stmt],
+    parent_consts: dict[str, str],
+    parent_dict_keys: dict[str, list[str]],
+    rel_path: str,
+    imports_posthog: bool,
+    emitted: list[EmittedCall],
+    prop_sites: list[PropertyDictSite],
+    in_branch: bool = False,
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Traverse Python statements in exact source order, isolating nested function/class scopes."""
+    local_consts = dict(parent_consts)
+    local_dict_keys = {k: list(v) for k, v in parent_dict_keys.items()}
+
+    def scan_nested_body(body: list[ast.stmt]) -> None:
+        nonlocal local_consts, local_dict_keys
+        child_consts, child_dicts = _scan_py_scope(
+            stmts=body,
+            parent_consts=local_consts,
+            parent_dict_keys=local_dict_keys,
+            rel_path=rel_path,
+            imports_posthog=imports_posthog,
+            emitted=emitted,
+            prop_sites=prop_sites,
+            in_branch=True,
+        )
+        local_consts.update(child_consts)
+        for dk, dv in child_dicts.items():
+            merged = list(local_dict_keys.get(dk, []))
+            merged.extend(dv)
+            local_dict_keys[dk] = list(dict.fromkeys(merged))
+
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Scan nested function in its OWN isolated scope (cannot overwrite outer bindings!)
+            _scan_py_scope(
+                stmts=stmt.body,
+                parent_consts=local_consts,
+                parent_dict_keys=local_dict_keys,
+                rel_path=rel_path,
+                imports_posthog=imports_posthog,
+                emitted=emitted,
+                prop_sites=prop_sites,
+                in_branch=False,
+            )
+            continue
+
+        if isinstance(stmt, ast.ClassDef):
+            _scan_py_scope(
+                stmts=stmt.body,
+                parent_consts=local_consts,
+                parent_dict_keys=local_dict_keys,
+                rel_path=rel_path,
+                imports_posthog=imports_posthog,
+                emitted=emitted,
+                prop_sites=prop_sites,
+                in_branch=False,
+            )
+            continue
+
+        if isinstance(stmt, ast.Assign):
+            _scan_py_expr_calls(
+                stmt.value, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            if len(stmt.targets) == 1:
+                target = stmt.targets[0]
+                if isinstance(target, ast.Name):
+                    if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                        local_consts[target.id] = stmt.value.value
+                    else:
+                        dkeys = _extract_py_dict_keys(stmt.value, local_dict_keys)
+                        if dkeys:
+                            _merge_py_dict_binding(local_dict_keys, target.id, dkeys, in_branch)
+                elif (
+                    isinstance(target, ast.Subscript)
+                    and isinstance(target.value, ast.Name)
+                    and isinstance(target.slice, ast.Constant)
+                    and isinstance(target.slice.value, str)
+                ):
+                    extra = [target.slice.value] + _extract_py_dict_keys(stmt.value, local_dict_keys)
+                    _merge_py_dict_binding(local_dict_keys, target.value.id, extra, in_branch=True)
+            continue
+
+        if isinstance(stmt, ast.AnnAssign):
+            _scan_py_expr_calls(
+                stmt.value, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            if stmt.value is not None and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str):
+                    local_consts[stmt.target.id] = stmt.value.value
+                else:
+                    dkeys = _extract_py_dict_keys(stmt.value, local_dict_keys)
+                    if dkeys:
+                        _merge_py_dict_binding(local_dict_keys, stmt.target.id, dkeys, in_branch)
+            continue
+
+        if isinstance(stmt, ast.AugAssign):
+            _scan_py_expr_calls(
+                stmt.value, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            if isinstance(stmt.op, ast.BitOr) and isinstance(stmt.target, ast.Name):
+                dkeys = _extract_py_dict_keys(stmt.value, local_dict_keys)
+                if dkeys:
+                    _merge_py_dict_binding(local_dict_keys, stmt.target.id, dkeys, in_branch=True)
+            continue
+
+        if isinstance(stmt, ast.Expr):
+            # Check dict.update(...) mutations before/alongside telemetry calls
+            if (
+                isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Attribute)
+                and stmt.value.func.attr == "update"
+                and isinstance(stmt.value.func.value, ast.Name)
+            ):
+                extra_keys: list[str] = []
+                for arg in stmt.value.args:
+                    extra_keys.extend(_extract_py_dict_keys(arg, local_dict_keys))
+                for kw in stmt.value.keywords:
+                    if kw.arg:
+                        extra_keys.append(kw.arg)
+                    extra_keys.extend(_extract_py_dict_keys(kw.value, local_dict_keys))
+                if extra_keys:
+                    _merge_py_dict_binding(
+                        local_dict_keys, stmt.value.func.value.id, extra_keys, in_branch=True
+                    )
+            _scan_py_expr_calls(
+                stmt.value, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            continue
+
+        if isinstance(stmt, ast.If):
+            _scan_py_expr_calls(
+                stmt.test, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            scan_nested_body(stmt.body)
+            if stmt.orelse:
+                scan_nested_body(stmt.orelse)
+            continue
+
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _scan_py_expr_calls(
+                stmt.iter, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            scan_nested_body(stmt.body)
+            if stmt.orelse:
+                scan_nested_body(stmt.orelse)
+            continue
+
+        if isinstance(stmt, ast.While):
+            _scan_py_expr_calls(
+                stmt.test, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            scan_nested_body(stmt.body)
+            if stmt.orelse:
+                scan_nested_body(stmt.orelse)
+            continue
+
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _scan_py_expr_calls(
+                    item.context_expr,
+                    local_consts,
+                    local_dict_keys,
+                    rel_path,
+                    imports_posthog,
+                    emitted,
+                    prop_sites,
+                )
+            scan_nested_body(stmt.body)
+            continue
+
+        if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            scan_nested_body(stmt.body)
+            for handler in stmt.handlers:
+                scan_nested_body(handler.body)
+            if stmt.orelse:
+                scan_nested_body(stmt.orelse)
+            if stmt.finalbody:
+                scan_nested_body(stmt.finalbody)
+            continue
+
+        if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            _scan_py_expr_calls(
+                stmt.subject, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+            )
+            for case in stmt.cases:
+                scan_nested_body(case.body)
+            continue
+
+        # Any other statement (Return, Raise, Assert, etc.) — scan embedded expressions for calls
+        _scan_py_expr_calls(
+            stmt, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
+        )
+
+    return local_consts, local_dict_keys
 
 
 def _module_imports_posthog(tree: ast.Module) -> bool:
@@ -891,29 +1439,6 @@ def _module_imports_posthog(tree: ast.Module) -> bool:
         ):
             return True
     return False
-
-
-def _iter_python_scopes(tree: ast.Module) -> list[ast.AST]:
-    scopes: list[ast.AST] = [tree]
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            scopes.append(node)
-    return scopes
-
-
-def _iter_direct_calls_in_scope(scope: ast.AST) -> list[ast.Call]:
-    calls: list[ast.Call] = []
-
-    def visit(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if isinstance(child, ast.Call):
-                calls.append(child)
-            visit(child)
-
-    visit(scope)
-    return calls
 
 
 def _classify_py_telemetry_call(call: ast.Call, imports_posthog: bool) -> str | None:
@@ -943,8 +1468,24 @@ def _resolve_py_event_node(node: ast.AST | None, consts: dict[str, str]) -> list
     return []
 
 
+def _looks_like_py_dict_expr(node: ast.AST, local_dict_keys: dict[str, list[str]]) -> bool:
+    if isinstance(node, ast.Dict):
+        return True
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return True
+    if isinstance(node, ast.Name) and node.id in local_dict_keys:
+        return True
+    if isinstance(node, ast.IfExp):
+        return _looks_like_py_dict_expr(node.body, local_dict_keys) or _looks_like_py_dict_expr(
+            node.orelse, local_dict_keys
+        )
+    return False
+
+
 def _extract_py_event_and_props(
-    call: ast.Call, consts: dict[str, str]
+    call: ast.Call, consts: dict[str, str], local_dict_keys: dict[str, list[str]]
 ) -> tuple[list[str], ast.AST | None]:
     kw_map = {kw.arg: kw.value for kw in call.keywords if kw.arg}
     props_node: ast.AST | None = kw_map.get("properties")
@@ -952,13 +1493,31 @@ def _extract_py_event_and_props(
 
     if "event" in kw_map:
         ev_names = _resolve_py_event_node(kw_map["event"], consts)
+        if props_node is None:
+            # Handle `posthog.capture(uid, props_dict, event="ev")` or `capture(props_dict, event="ev")`
+            for arg in reversed(call.args):
+                if _looks_like_py_dict_expr(arg, local_dict_keys):
+                    props_node = arg
+                    break
     elif len(call.args) >= 2 and "distinct_id" not in kw_map:
-        # posthog.capture(distinct_id, event, properties?)
-        ev_names = _resolve_py_event_node(call.args[1], consts)
-        if not ev_names:
+        # Either (distinct_id, event, properties?) OR 2-arg (event, properties)
+        c1 = _resolve_py_event_node(call.args[1], consts)
+        if c1 and not _looks_like_py_dict_expr(call.args[1], local_dict_keys):
+            ev_names = c1
+            if props_node is None and len(call.args) >= 3:
+                props_node = call.args[2]
+        elif _looks_like_py_dict_expr(call.args[1], local_dict_keys):
             ev_names = _resolve_py_event_node(call.args[0], consts)
-        if props_node is None and len(call.args) >= 3:
-            props_node = call.args[2]
+            if props_node is None:
+                props_node = call.args[1]
+        else:
+            # Dynamic event in arg[1] with props in arg[2], or fallback to arg[0]
+            ev_names = _resolve_py_event_node(call.args[0], consts)
+            if props_node is None:
+                if len(call.args) >= 3:
+                    props_node = call.args[2]
+                else:
+                    props_node = call.args[1]
     elif len(call.args) >= 1:
         ev_names = _resolve_py_event_node(call.args[0], consts)
         if props_node is None and len(call.args) >= 2:
@@ -983,6 +1542,10 @@ def _extract_py_dict_keys(
                     keys.append(k.value)
                 keys.extend(_extract_py_dict_keys(v, local_dict_keys, _visited))
         return keys
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _extract_py_dict_keys(node.left, local_dict_keys, _visited) + _extract_py_dict_keys(
+            node.right, local_dict_keys, _visited
+        )
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict":
         keys = []
         for arg in node.args:
@@ -1238,26 +1801,34 @@ def scan_ios_telemetry(
 
             event_names: list[str] = []
             props_arg_expr: str | None = None
+            local_swift_consts = _resolve_local_swift_string_consts(text, m.start())
 
             for idx, arg in enumerate(args):
                 colon_idx = _find_top_level_char(arg, ":")
-                if colon_idx != -1:
-                    label = arg[:colon_idx].strip()
+                candidate_label = arg[:colon_idx].strip() if colon_idx != -1 else ""
+                is_label = (
+                    colon_idx != -1
+                    and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", candidate_label) is not None
+                )
+                if is_label:
                     val = arg[colon_idx + 1 :].strip()
-                    if label == "event":
-                        event_names.extend(extract_string_literals(val))
-                    elif label == "properties":
+                    if candidate_label == "event":
+                        event_names.extend(_resolve_swift_event_expr(val, local_swift_consts))
+                    elif candidate_label == "properties":
                         props_arg_expr = val
                 elif idx == 0:
-                    event_names.extend(extract_string_literals(arg))
+                    event_names.extend(_resolve_swift_event_expr(arg, local_swift_consts))
 
             prop_keys: list[str] = []
             if props_arg_expr:
-                if props_arg_expr.startswith("["):
-                    prop_keys.extend(extract_swift_dict_keys(props_arg_expr))
-                elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", props_arg_expr):
+                cleaned_props = _strip_swift_type_casts(props_arg_expr)
+                if cleaned_props.startswith("["):
+                    prop_keys.extend(extract_swift_dict_keys(cleaned_props))
+                elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", cleaned_props):
                     # Resolve local dictionary variable in enclosing function/block (e.g. MetricKit `properties`)
-                    prop_keys.extend(_resolve_local_swift_dict_keys(text, m.start(), props_arg_expr))
+                    prop_keys.extend(_resolve_local_swift_dict_keys(text, m.start(), cleaned_props))
+                elif "[" in cleaned_props:
+                    prop_keys.extend(_extract_nested_swift_dict_keys(cleaned_props))
 
             dedup_keys = tuple(dict.fromkeys(prop_keys))
             if dedup_keys:
@@ -1307,22 +1878,44 @@ def _parse_reliability_event_enum(rt_text: str) -> dict[str, str]:
 def _parse_reliability_emitter_methods(
     rt_text: str, rt_rel: str, enum_case_to_event: dict[str, str]
 ) -> tuple[list[dict[str, Any]], list[tuple[int, int]]]:
-    """Extract all `public func record*(...)` methods across class and extension blocks."""
+    """Extract all public `record*(...)` methods across class, extension, and public extension blocks."""
     methods: list[dict[str, Any]] = []
     spans: list[tuple[int, int]] = []
 
-    for blk_m in re.finditer(r"\b(?:class|extension)\s+ReliabilityTelemetryEmitter\b[^{]*\{", rt_text):
+    for blk_m in re.finditer(
+        r"(?:\b(public)\s+)?\b(class|extension)\s+ReliabilityTelemetryEmitter\b[^{]*\{",
+        rt_text,
+    ):
+        is_public_extension = blk_m.group(1) == "public" and blk_m.group(2) == "extension"
         blk_start = blk_m.end() - 1
         blk_end = find_matching_delimiter(rt_text, blk_start, "{", "}")
         if blk_end == -1:
             continue
         spans.append((blk_m.start(), blk_end))
 
-        for fm in re.finditer(
-            r"\bpublic\s+func\s+(record[A-Za-z0-9_]*)\s*\(", rt_text[blk_start:blk_end]
-        ):
+        blk_body = rt_text[blk_start:blk_end]
+        if is_public_extension:
+            # Methods inside `public extension` inherit public visibility unless marked private/fileprivate/internal
+            func_iter = re.finditer(
+                r"(?:^|\n)[^\S\n]*(?:@[A-Za-z_][A-Za-z0-9_()]*(?:\s+))*"
+                r"(?:(public|private|fileprivate|internal|open)\s+)?"
+                r"(?:(?:static|class|final|override|mutating)\s+)*"
+                r"func\s+(record[A-Za-z0-9_]*)\s*\(",
+                blk_body,
+            )
+        else:
+            func_iter = re.finditer(
+                r"\b(public|open)\s+(?:(?:static|class|final|override|mutating)\s+)*"
+                r"func\s+(record[A-Za-z0-9_]*)\s*\(",
+                blk_body,
+            )
+
+        for fm in func_iter:
+            access_mod = fm.group(1)
+            if is_public_extension and access_mod in ("private", "fileprivate", "internal"):
+                continue
+            method_name = fm.group(2)
             abs_start = blk_start + fm.start()
-            method_name = fm.group(1)
             lineno = line_number_at(rt_text, abs_start)
             paren_open = rt_text.find("(", abs_start)
             paren_close = find_matching_delimiter(rt_text, paren_open, "(", ")")
@@ -1363,6 +1956,29 @@ def _parse_reliability_emitter_methods(
                 }
             )
     return methods, spans
+
+
+def _resolve_local_swift_string_consts(text: str, call_pos: int) -> dict[str, str]:
+    """Resolve `let`/`var` string literal bindings in the enclosing Swift function up to call_pos."""
+    window_start = _find_enclosing_swift_func_start(text, call_pos)
+    snippet = text[window_start:call_pos]
+    consts: dict[str, str] = {}
+    for sm in re.finditer(
+        r'\b(?:let|var)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*String\??)?\s*=\s*"([^"\\\n]+)"',
+        snippet,
+    ):
+        consts[sm.group(1)] = sm.group(2)
+    return consts
+
+
+def _resolve_swift_event_expr(expr: str, local_consts: dict[str, str]) -> list[str]:
+    cleaned = _strip_swift_type_casts(expr)
+    lits = extract_string_literals(cleaned)
+    if lits:
+        return lits
+    if cleaned in local_consts:
+        return [local_consts[cleaned]]
+    return []
 
 
 def _find_enclosing_swift_func_start(text: str, pos: int) -> int:
