@@ -922,26 +922,32 @@
     {
       "event_name": "discover_refresh_completed",
       "surface": "ios",
-      "status": "planned",
+      "status": "active",
       "category": "reliability",
       "owner_domain": "D1_runtime",
-      "description": "Planned telemetry event tracking iOS Discover pull-to-refresh completion, failure, and cancellation latency.",
+      "description": "Emitted via LiveDiscoverService.fetchFeedResult when an iOS Discover feed refresh succeeds, fails, or cancels.",
       "required_properties": [
         "outcome",
-        "duration_ms",
-        "trigger",
-        "is_forced",
-        "error_category",
-        "network_state"
-      ],
-      "allowed_properties": [
-        "outcome",
+        "result",
         "duration_ms",
         "trigger",
         "is_forced",
         "item_count",
         "error_category",
         "network_state"
+      ],
+      "allowed_properties": [
+        "outcome",
+        "result",
+        "duration_ms",
+        "trigger",
+        "is_forced",
+        "item_count",
+        "error_category",
+        "network_state",
+        "cache_hit",
+        "http_status_bucket",
+        "request_id"
       ],
       "slo_threshold": {
         "metric": "discover_refresh_success_rate_pct",
@@ -955,17 +961,18 @@
     {
       "event_name": "library_duplicate_detected",
       "surface": "ios",
-      "status": "planned",
+      "status": "active",
       "category": "failure",
       "owner_domain": "D3_persistence",
-      "description": "Planned telemetry event emitted when iOS library deduplication collapses duplicate articles.",
+      "description": "Emitted via ReaderPodAppStore.deduplicateLibraryItems when iOS library deduplication collapses duplicate articles.",
       "required_properties": [
         "duplicates_removed",
         "trigger"
       ],
       "allowed_properties": [
         "duplicates_removed",
-        "trigger"
+        "trigger",
+        "item_count"
       ],
       "slo_threshold": {
         "metric": "duplicate_article_incidents_per_day",
@@ -1543,21 +1550,26 @@
     {
       "event_name": "edge_feed_fetch_failed",
       "surface": "edge",
-      "status": "planned",
+      "status": "active",
       "category": "failure",
       "owner_domain": "D6_contracts",
-      "description": "Planned Edge Worker telemetry event for POST /v1/feeds/fetch timeouts, RSSHub container errors, and upstream 5xx failures.",
+      "description": "Emitted via infra/workers/feed-fetch.ts on POST /v1/feeds/fetch failures including timeouts, RSSHub container errors, and upstream 5xx responses.",
       "required_properties": [
         "error_code",
         "is_rsshub",
-        "duration_ms"
+        "duration_ms",
+        "upstream_status",
+        "http_status",
+        "request_id"
       ],
       "allowed_properties": [
         "error_code",
         "is_rsshub",
         "duration_ms",
         "upstream_status",
-        "domain_host"
+        "http_status",
+        "request_id",
+        "discovered_via"
       ],
       "slo_threshold": {
         "metric": "edge_feed_fetch_failure_rate_pct",

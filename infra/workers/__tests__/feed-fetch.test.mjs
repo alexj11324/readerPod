@@ -295,4 +295,133 @@ describe("Edge Canonical Feed Fetcher (POST /v1/feeds/fetch) & sspai.com Golden 
     assert.equal(wrapped.headers.get("X-Request-Id"), "req-abc-12345");
     assert.strictEqual(withRequestIdHeader(wrapped, "req-different-999"), wrapped);
   });
+
+  it("emits non-blocking privacy-safe edge_feed_fetch_failed telemetry via ctx.waitUntil with zero PII/URL leakage and respects missing token opt-out", async () => {
+    const originalFetch = globalThis.fetch;
+    const posthogRequests = [];
+    let releasePostHogFetch = null;
+
+    const createCtx = () => {
+      const pending = [];
+      return {
+        pending,
+        waitUntil(promise) {
+          pending.push(Promise.resolve(promise));
+        },
+        async flush() {
+          await Promise.all(pending);
+        },
+      };
+    };
+
+    try {
+      // 1. Non-blocking waitUntil + zero PII/raw URL leakage on HTTP 503 failure
+      let posthogFinishedBeforeResponse = false;
+      globalThis.fetch = async (input, init) => {
+        const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (target.includes("posthog.com/capture")) {
+          const payload = JSON.parse(String(init?.body || "{}"));
+          posthogRequests.push(payload);
+          await new Promise((resolve) => {
+            releasePostHogFetch = () => {
+              posthogFinishedBeforeResponse = true;
+              resolve();
+            };
+          });
+          return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+        }
+        return new Response("upstream down", { status: 503 });
+      };
+
+      const ctx1 = createCtx();
+      const privateFeedUrl = "https://private-newsletter.example.org/secret/feed.xml?token=secret_feed_tok&email=alice@example.com";
+      const resp503 = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Request-Id": "req-feed-fail-503",
+          },
+          body: JSON.stringify({ url: privateFeedUrl }),
+        }),
+        { POSTHOG_PROJECT_TOKEN: "phc_test_project_token" },
+        ctx1
+      );
+
+      // Response MUST return before PostHog capture finishes (strictly non-blocking via ctx.waitUntil)
+      assert.equal(resp503.status, 502);
+      assert.equal(posthogFinishedBeforeResponse, false);
+      assert.equal(ctx1.pending.length, 1);
+
+      releasePostHogFetch?.();
+      await ctx1.flush();
+
+      assert.equal(posthogRequests.length, 1);
+      const evt503 = posthogRequests[0];
+      assert.equal(evt503.event, "edge_feed_fetch_failed");
+      assert.equal(evt503.distinct_id, "readerpod-edge-worker");
+      assert.equal(evt503.properties.error_code, "http_5xx");
+      assert.equal(evt503.properties.is_rsshub, false);
+      assert.equal(evt503.properties.upstream_status, 503);
+      assert.equal(evt503.properties.http_status, 502);
+      assert.equal(evt503.properties.request_id, "req-feed-fail-503");
+      assert.equal(typeof evt503.properties.duration_ms, "number");
+      assert.ok(evt503.properties.duration_ms >= 0);
+
+      // Strict privacy guard: zero raw feed URLs, private hostnames, tokens, or emails in serialized payload
+      const serialized = JSON.stringify(evt503);
+      assert.ok(!serialized.includes("private-newsletter.example.org"), "Must not leak private feed host");
+      assert.ok(!serialized.includes("secret_feed_tok"), "Must not leak query token");
+      assert.ok(!serialized.includes("alice@example.com"), "Must not leak email PII");
+      assert.ok(!serialized.includes("/secret/feed.xml"), "Must not leak private feed path");
+
+      // 2. Timeout failure emits error_code=timeout + upstream_status=null; PostHog network failure never breaks response
+      globalThis.fetch = async (input, init) => {
+        const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (target.includes("posthog.com/capture")) {
+          posthogRequests.push(JSON.parse(String(init?.body || "{}")));
+          throw new Error("PostHog unreachable");
+        }
+        const err = new Error("The operation was aborted");
+        err.name = "AbortError";
+        throw err;
+      };
+
+      const ctx2 = createCtx();
+      const respTimeout = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-feed-timeout-1" },
+          body: JSON.stringify({ url: "https://slow.example.org/rss.xml" }),
+        }),
+        { POSTHOG_PROJECT_TOKEN: "phc_test_project_token" },
+        ctx2
+      );
+      await ctx2.flush();
+      assert.equal(respTimeout.status, 504);
+      assert.equal(posthogRequests.length, 2);
+      assert.equal(posthogRequests[1].event, "edge_feed_fetch_failed");
+      assert.equal(posthogRequests[1].properties.error_code, "timeout");
+      assert.equal(posthogRequests[1].properties.is_rsshub, false);
+      assert.equal(posthogRequests[1].properties.upstream_status, null);
+
+      // 3. Opt-out / unset POSTHOG_PROJECT_TOKEN emits zero PostHog requests and schedules no waitUntil task
+      const ctx3 = createCtx();
+      const respNoToken = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: "https://slow.example.org/rss.xml" }),
+        }),
+        { POSTHOG_PROJECT_TOKEN: "   " },
+        ctx3
+      );
+      await ctx3.flush();
+      assert.equal(respNoToken.status, 504);
+      assert.equal(ctx3.pending.length, 0);
+      assert.equal(posthogRequests.length, 2);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

@@ -25,6 +25,7 @@ import {
   type FeedBodyCompleteness,
   type FeedSummaryLinkSpan,
 } from "./feed-parser";
+import { capturePostHogEvent, type PostHogEnv } from "./authors";
 import {
   loadRssHubRadarRules,
   matchRssHubRadarRoute,
@@ -150,7 +151,7 @@ export interface EdgeFeedFetchErrorResponse {
   request_id: string;
 }
 
-export interface FeedFetchEnv extends RssHubEnv {}
+export interface FeedFetchEnv extends RssHubEnv, PostHogEnv {}
 
 /**
  * Accepts a safe client-provided `X-Request-Id` (`^[A-Za-z0-9_-]{8,64}$`) or generates a fresh UUIDv4.
@@ -501,6 +502,35 @@ async function fetchUpstreamFeedUrl(
   }
 }
 
+function recordFeedFetchFailure(
+  env: FeedFetchEnv | undefined,
+  ctx: ExecutionContext | undefined,
+  details: {
+    errorCode: FeedFetchErrorCategory;
+    isRssHub: boolean;
+    startedAt: number;
+    upstreamStatus: number | null;
+    httpStatus: number;
+    requestId: string;
+    discoveredVia?: "rsshub_radar";
+  }
+): void {
+  capturePostHogEvent(
+    env,
+    "edge_feed_fetch_failed",
+    {
+      error_code: details.errorCode,
+      is_rsshub: details.isRssHub,
+      duration_ms: Math.max(0, Date.now() - details.startedAt),
+      upstream_status: details.upstreamStatus,
+      http_status: details.httpStatus,
+      request_id: details.requestId,
+      ...(details.discoveredVia ? { discovered_via: details.discoveredVia } : {}),
+    },
+    ctx
+  );
+}
+
 function errorJson(
   status: number,
   category: FeedFetchErrorCategory,
@@ -815,6 +845,7 @@ async function resolveRssHubFeed(
   env: FeedFetchEnv | undefined,
   ctx: ExecutionContext | undefined,
   requestId: string,
+  startedAt: number,
   discoveredVia?: "rsshub_radar"
 ): Promise<Response> {
   // 1. Check 15-minute R2 parsed-feed cache first so popular routes don't wake RssHubContainer repeatedly.
@@ -843,6 +874,15 @@ async function resolveRssHubFeed(
   // 2. Fetch live XML/Atom/JSON from RssHubContainer or RSSHUB_BASE_URL.
   const rawResult = await fetchRawRssHubRoute(route, env);
   if (!rawResult.ok) {
+    recordFeedFetchFailure(env, ctx, {
+      errorCode: rawResult.category,
+      isRssHub: true,
+      startedAt,
+      upstreamStatus: rawResult.upstreamStatus,
+      httpStatus: rawResult.status,
+      requestId,
+      discoveredVia,
+    });
     return errorJson(rawResult.status, rawResult.category, rawResult.message, requestId, {
       upstreamStatus: rawResult.upstreamStatus,
       retryAfterSeconds: rawResult.retryAfterSeconds,
@@ -860,6 +900,15 @@ async function resolveRssHubFeed(
     maxEntries: 100,
   });
   if (!parsedDoc || (parsedDoc.entries.length === 0 && !parsedDoc.title)) {
+    recordFeedFetchFailure(env, ctx, {
+      errorCode: "parse_failed",
+      isRssHub: true,
+      startedAt,
+      upstreamStatus: rawResult.status,
+      httpStatus: 422,
+      requestId,
+      discoveredVia,
+    });
     return errorJson(
       422,
       "parse_failed",
@@ -959,18 +1008,38 @@ export async function handleFeedFetch(
   env?: FeedFetchEnv,
   ctx?: ExecutionContext
 ): Promise<Response> {
+  const startedAt = Date.now();
   const requestId = resolveSafeRequestId(request);
+  const fail = (
+    status: number,
+    category: FeedFetchErrorCategory,
+    message: string,
+    options: { isRssHub?: boolean; upstreamStatus?: number | null; retryAfterSeconds?: number | null } = {}
+  ): Response => {
+    recordFeedFetchFailure(env, ctx, {
+      errorCode: category,
+      isRssHub: Boolean(options.isRssHub),
+      startedAt,
+      upstreamStatus: options.upstreamStatus ?? null,
+      httpStatus: status,
+      requestId,
+    });
+    return errorJson(status, category, message, requestId, {
+      upstreamStatus: options.upstreamStatus,
+      retryAfterSeconds: options.retryAfterSeconds,
+    });
+  };
 
   let rawBody: Record<string, unknown>;
   try {
     rawBody = (await request.json()) as Record<string, unknown>;
   } catch {
-    return errorJson(400, "invalid_url", "Request body must be valid JSON.", requestId);
+    return fail(400, "invalid_url", "Request body must be valid JSON.");
   }
 
   const rawUrl = typeof rawBody.url === "string" ? rawBody.url.trim() : "";
   if (!rawUrl) {
-    return errorJson(422, "invalid_url", "A valid http(s) or rsshub:// feed URL is required.", requestId);
+    return fail(422, "invalid_url", "A valid http(s) or rsshub:// feed URL is required.");
   }
 
   const maxEntriesRaw = typeof rawBody.max_entries === "number" ? rawBody.max_entries : 20;
@@ -980,27 +1049,27 @@ export async function handleFeedFetch(
   if (isRssHubUrl(rawUrl)) {
     const parsedRoute = parseSafeRssHubUrl(rawUrl);
     if (!parsedRoute) {
-      return errorJson(
+      return fail(
         422,
         "invalid_url",
         "Invalid or disallowed rsshub:// route. Use rsshub://<namespace>/<path>.",
-        requestId
+        { isRssHub: true }
       );
     }
-    return resolveRssHubFeed(parsedRoute, rawUrl, maxEntries, env, ctx, requestId);
+    return resolveRssHubFeed(parsedRoute, rawUrl, maxEntries, env, ctx, requestId, startedAt);
   }
 
   try {
     const u = new URL(rawUrl);
     if (u.protocol !== "http:" && u.protocol !== "https:") {
-      return errorJson(422, "invalid_url", "Feed URL must use http, https, or rsshub.", requestId);
+      return fail(422, "invalid_url", "Feed URL must use http, https, or rsshub.");
     }
   } catch {
-    return errorJson(422, "invalid_url", "Feed URL is malformed.", requestId);
+    return fail(422, "invalid_url", "Feed URL is malformed.");
   }
 
   if (!isSafePublicHttpUrl(rawUrl)) {
-    return errorJson(422, "unsafe_url", "Private, loopback, or internal addresses are blocked.", requestId);
+    return fail(422, "unsafe_url", "Private, loopback, or internal addresses are blocked.");
   }
 
   const etag = typeof rawBody.etag === "string" && rawBody.etag.trim() ? rawBody.etag.trim() : null;
@@ -1051,7 +1120,7 @@ export async function handleFeedFetch(
   if (!initial.ok) {
     const cat = initial.errorCategory || "network";
     const status = cat === "unsafe_url" ? 422 : cat === "http_429" ? 429 : cat === "timeout" ? 504 : 502;
-    return errorJson(status, cat, initial.errorMessage || "Failed to fetch feed.", requestId, {
+    return fail(status, cat, initial.errorMessage || "Failed to fetch feed.", {
       upstreamStatus: initial.status || null,
       retryAfterSeconds: initial.retryAfterSeconds,
     });
@@ -1089,23 +1158,21 @@ export async function handleFeedFetch(
     // Step 3: Zero-wake R2 Radar + protocol-adapter fallback when HTML has no native <link rel="alternate">.
     const radarRoute = await discoverRssHubRadarFallbackRoute(initial.finalUrl, env);
     if (radarRoute) {
-      return resolveRssHubFeed(radarRoute, rawUrl, maxEntries, env, ctx, requestId, "rsshub_radar");
+      return resolveRssHubFeed(radarRoute, rawUrl, maxEntries, env, ctx, requestId, startedAt, "rsshub_radar");
     }
 
-    return errorJson(
+    return fail(
       422,
       "no_feed_found",
       "No valid RSS, Atom, or JSON Feed was found at this website.",
-      requestId,
       { upstreamStatus: initial.status }
     );
   }
 
-  return errorJson(
+  return fail(
     422,
     "parse_failed",
     "The response could not be parsed as a valid RSS, Atom, or JSON Feed.",
-    requestId,
     { upstreamStatus: initial.status }
   );
 }

@@ -1628,4 +1628,108 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(shouldShowWhileRestoring == false)
         #expect(lastHandled == 3)
     }
+
+    @Test("LiveDiscoverService emits discover_refresh_completed on success, failure, and cancellation without cache-hit spam")
+    func liveDiscoverServiceEmitsDiscoverRefreshCompletedForSuccessFailureAndCancellation() async throws {
+        final class RecordingSink: ReliabilityTelemetrySink {
+            private let lock = OSAllocatedUnfairLock<[(String, [String: ReliabilityPropertyValue])]>(initialState: [])
+            func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+                lock.withLock { $0.append((event, properties)) }
+            }
+            var events: [(String, [String: ReliabilityPropertyValue])] {
+                lock.withLock { $0 }
+            }
+        }
+
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = StubHTTPTransport()
+        let feed = makeMultiSectionFeed(
+            topCard: makeCard(id: "t1", url: "https://example.com/one", title: "Story One"),
+            secondCard: makeCard(id: "t2", url: "https://example.com/two", title: "Story Two"),
+            thirdCard: makeCard(id: "t3", url: "https://example.com/three", title: "Story Three")
+        )
+        try transport.enqueueFeedResponse(feed)
+        try transport.enqueueFeedResponse(LiveDiscoverFeedResponse(sections: []), statusCode: 503)
+        transport.enqueueFeedError(CancellationError())
+
+        let sink = RecordingSink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(
+                defaultTimeout: 5,
+                maxRetries: 0,
+                baseBackoffSeconds: 0.01,
+                maxBackoffSeconds: 0.02,
+                jitterFactor: 0,
+                circuitBreakerFailureThreshold: 10,
+                circuitBreakerCooldownSeconds: 30
+            ),
+            transport: transport
+        )
+        let service = LiveDiscoverService(
+            httpClient: client,
+            interactiveHTTPClient: client,
+            cacheFileURL: cacheURL,
+            apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+            userIDProvider: { "test-user" },
+            authTokenProvider: { "test-token" },
+            nowProvider: { clock.now() },
+            telemetry: emitter
+        )
+
+        // 1. Live success emits discover_refresh_completed (outcome: success)
+        let successResult = await service.fetchFeedResult(forceRefresh: false)
+        guard case .success = successResult else {
+            Issue.record("Expected live discover refresh to succeed")
+            return
+        }
+        // 2. Fresh cache hit must NOT emit a redundant network refresh event
+        let cachedResult = await service.fetchFeedResult(forceRefresh: false)
+        guard case .success = cachedResult else {
+            Issue.record("Expected cached discover read to succeed")
+            return
+        }
+        // 3. Forced HTTP 503 failure emits discover_refresh_completed (outcome: failed, error_category: http_5xx)
+        let failedResult = await service.fetchFeedResult(forceRefresh: true)
+        guard case .failure = failedResult else {
+            Issue.record("Expected forced 503 refresh to fail")
+            return
+        }
+        // 4. Forced cancellation emits discover_refresh_completed (outcome: cancelled, error_category: cancelled)
+        let cancelledResult = await service.fetchFeedResult(forceRefresh: true)
+        guard case .failure(.cancelled) = cancelledResult else {
+            Issue.record("Expected forced cancelled refresh to return .cancelled")
+            return
+        }
+
+        let events = sink.events
+        #expect(events.count == 3)
+        #expect(events.map(\.0) == [
+            "discover_refresh_completed",
+            "discover_refresh_completed",
+            "discover_refresh_completed"
+        ])
+
+        #expect(events[0].1["outcome"] == .string("success"))
+        #expect(events[0].1["is_forced"] == .bool(false))
+        #expect(events[0].1["trigger"] == .string("background_refresh"))
+        #expect(events[0].1["item_count"] == .int(7))
+        #expect(events[0].1["error_category"] == .string("none"))
+
+        #expect(events[1].1["outcome"] == .string("failed"))
+        #expect(events[1].1["is_forced"] == .bool(true))
+        #expect(events[1].1["trigger"] == .string("pull_to_refresh"))
+        #expect(events[1].1["error_category"] == .string("http_5xx"))
+        #expect(events[1].1["http_status_bucket"] == .string("5xx"))
+
+        #expect(events[2].1["outcome"] == .string("cancelled"))
+        #expect(events[2].1["is_forced"] == .bool(true))
+        #expect(events[2].1["error_category"] == .string("cancelled"))
+    }
 }

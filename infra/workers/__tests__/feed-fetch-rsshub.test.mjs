@@ -587,4 +587,114 @@ describe("Edge Feed Fetch RSSHub Container Routing, 15m R2 Cache & Radar Fallbac
     const cacheKey = await buildRssHubFeedCacheKey("rsshub://sspai/index");
     assert.ok(bucket.store.has(cacheKey), "Successful retry must populate 15m R2 cache");
   });
+
+  it("emits non-blocking privacy-safe edge_feed_fetch_failed telemetry on RSSHub rsshub_unavailable, timeout, and http_5xx failures", async () => {
+    const originalFetch = globalThis.fetch;
+    const posthogEvents = [];
+
+    const createCtx = () => {
+      const pending = [];
+      return {
+        pending,
+        waitUntil(promise) {
+          pending.push(Promise.resolve(promise));
+        },
+        async flush() {
+          await Promise.all(pending);
+        },
+      };
+    };
+
+    globalThis.fetch = async (input, init) => {
+      const target = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (target.includes("posthog.com/capture")) {
+        posthogEvents.push(JSON.parse(String(init?.body || "{}")));
+        return new Response(JSON.stringify({ status: 1 }), { status: 200 });
+      }
+      throw new Error(`Unexpected external fetch: ${target}`);
+    };
+
+    try {
+      // 1. RSSHub transport unconfigured -> 503 rsshub_unavailable
+      const ctx1 = createCtx();
+      const unavailResp = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-rsshub-unavail-1" },
+          body: JSON.stringify({ url: "rsshub://sspai/index?secret=dontleak" }),
+        }),
+        { POSTHOG_PROJECT_TOKEN: "phc_test_rsshub_token" },
+        ctx1
+      );
+      await ctx1.flush();
+      assert.equal(unavailResp.status, 503);
+      assert.equal(ctx1.pending.length, 1);
+
+      // 2. RSSHub container AbortError -> 504 timeout
+      const abortHarness = createRssHubTestHarness(async () => {
+        throw new DOMException("The operation was aborted.", "AbortError");
+      });
+      const ctx2 = createCtx();
+      const timeoutResp = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-rsshub-to-2" },
+          body: JSON.stringify({ url: "rsshub://sspai/index" }),
+        }),
+        {
+          CONTENT_BUCKET: createMemoryR2(),
+          RSSHUB_CONTAINER: abortHarness.binding,
+          RSSHUB_BASE_URL: "",
+          POSTHOG_PROJECT_TOKEN: "phc_test_rsshub_token",
+        },
+        ctx2
+      );
+      await ctx2.flush();
+      assert.equal(timeoutResp.status, 504);
+
+      // 3. RSSHub container upstream HTTP 502 -> 502 http_5xx with upstream_status=502
+      const err502Harness = createRssHubTestHarness(async () => new Response("Bad Gateway", { status: 502 }));
+      const ctx3 = createCtx();
+      const err502Resp = await handleFeedFetch(
+        new Request("https://api.getreaderpod.app/v1/feeds/fetch", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Request-Id": "req-rsshub-502-3" },
+          body: JSON.stringify({ url: "rsshub://sspai/index" }),
+        }),
+        {
+          CONTENT_BUCKET: createMemoryR2(),
+          RSSHUB_CONTAINER: err502Harness.binding,
+          RSSHUB_BASE_URL: "",
+          POSTHOG_PROJECT_TOKEN: "phc_test_rsshub_token",
+        },
+        ctx3
+      );
+      await ctx3.flush();
+      assert.equal(err502Resp.status, 502);
+
+      assert.equal(posthogEvents.length, 3);
+
+      assert.equal(posthogEvents[0].event, "edge_feed_fetch_failed");
+      assert.equal(posthogEvents[0].properties.error_code, "rsshub_unavailable");
+      assert.equal(posthogEvents[0].properties.is_rsshub, true);
+      assert.equal(posthogEvents[0].properties.upstream_status, null);
+      assert.equal(posthogEvents[0].properties.http_status, 503);
+      assert.ok(!JSON.stringify(posthogEvents[0]).includes("dontleak"));
+      assert.ok(!JSON.stringify(posthogEvents[0]).includes("rsshub://"));
+
+      assert.equal(posthogEvents[1].event, "edge_feed_fetch_failed");
+      assert.equal(posthogEvents[1].properties.error_code, "timeout");
+      assert.equal(posthogEvents[1].properties.is_rsshub, true);
+      assert.equal(posthogEvents[1].properties.upstream_status, null);
+      assert.equal(posthogEvents[1].properties.http_status, 504);
+
+      assert.equal(posthogEvents[2].event, "edge_feed_fetch_failed");
+      assert.equal(posthogEvents[2].properties.error_code, "http_5xx");
+      assert.equal(posthogEvents[2].properties.is_rsshub, true);
+      assert.equal(posthogEvents[2].properties.upstream_status, 502);
+      assert.equal(posthogEvents[2].properties.http_status, 502);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });
