@@ -167,20 +167,29 @@ export function HighlightsPage() {
     }
   }
 
+  const unfilteredNotebookCount = useMemo(() => {
+    const annotatedItemIds = new Set(entries.map((e) => e.annotation.library_item_id));
+    const noteOnlyCount = libraryItems.filter(
+      (it) => it.note.trim().length > 0 && !annotatedItemIds.has(it.id),
+    ).length;
+    return entries.length + noteOnlyCount;
+  }, [entries, libraryItems]);
+
   const totalCount = useMemo(() => {
     const noteOnly = groups.filter((g) => g.entries.length === 0 && g.articleNote).length;
-    return entries.length + noteOnly;
-  }, [groups, entries.length]);
+    const visibleHighlights = groups.reduce((acc, g) => acc + g.entries.length, 0);
+    return visibleHighlights + noteOnly;
+  }, [groups]);
 
   return (
-    <AppShell breadcrumbs={[{ label: 'Search', to: '/search' }, { label: 'Highlights' }]}>
+    <AppShell notebookEntryCount={loading ? undefined : unfilteredNotebookCount}>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5">
-          <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Highlights
+          <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            Notebook
           </h1>
           {!loading && (
-            <span className="text-xs font-semibold tabular-nums text-[var(--text-faint)]">
+            <span className="text-[13px] font-medium tabular-nums text-[var(--text-faint)]">
               {totalCount}
             </span>
           )}
@@ -194,7 +203,7 @@ export function HighlightsPage() {
             onChange={(e) => setFilterQuery(e.target.value)}
             placeholder="Filter highlights & notes…"
             aria-label="Filter highlights"
-            className="rp-card h-9 w-full pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:outline-none"
+            className="h-9 w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
           />
         </div>
       </header>

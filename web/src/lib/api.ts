@@ -20,6 +20,7 @@ import type {
   ReadStatus,
   SourceType,
   UpdateLibraryItemRequest,
+  WebExtractResponse,
 } from '../types/api';
 
 export class ApiError extends Error {
@@ -348,6 +349,14 @@ export class ReaderPodApiClient {
 
   getDiscoverFeed(): Promise<DiscoverFeedResponse> {
     return this.request<DiscoverFeedResponse>('/v1/discover/feed');
+  }
+
+  extractArticlePreview(url: string): Promise<WebExtractResponse> {
+    return this.request<WebExtractResponse>('/v1/extract', {
+      method: 'POST',
+      body: { url, context: 'discover' },
+      retryable: false,
+    });
   }
 
   // --- Pure OAuth 2.0 Extension Authorization ---

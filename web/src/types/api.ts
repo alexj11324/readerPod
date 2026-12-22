@@ -270,17 +270,26 @@ export interface DiscoverAuthor {
 }
 
 export interface DiscoverCard {
+  id?: string;
   catalog_item_id: string;
   article_id: string;
   canonical_url: string;
+  url?: string;
   title: string;
   summary: string;
   translated_title?: string | null;
   translated_summary?: string | null;
   authors: DiscoverAuthor[];
+  author_name?: string;
   source_name: string;
   source_domain: string;
+  publisher_site_name?: string | null;
+  publisher_icon_url?: string | null;
+  publisher_logo_url?: string | null;
   cover_image_url?: string | null;
+  cover_image_width?: number | null;
+  cover_image_height?: number | null;
+  cover_image_aspect_ratio?: number | null;
   detected_language: string;
   topics: string[];
   reading_time_minutes: number;
@@ -292,6 +301,23 @@ export interface DiscoverCard {
     is_external_signal: boolean;
   };
   is_saved: boolean;
+}
+
+export interface WebExtractResponse {
+  title: string;
+  authors: string[];
+  site_name?: string | null;
+  summary?: string;
+  hero_image_url?: string | null;
+  published_at?: string | null;
+  estimated_reading_minutes?: number;
+  content_format?: string;
+  markdown_body?: string;
+  sidecar?: ArticleContentPayload['sidecar'];
+  blocks: ContentBlock[];
+  access_state?: AccessState | 'paywall_direct';
+  fallback_reason?: string | null;
+  canonical_url?: string;
 }
 
 export interface DiscoverSection {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render } from '@testing-library/react';
-import { buildBlockRenderSegments, sanitizeLinkHref } from '../lib/highlightRenderer';
+import { buildBlockRenderSegments, sanitizeHttpUrl, sanitizeLinkHref } from '../lib/highlightRenderer';
 import { BlockRenderer } from '../components/BlockRenderer';
 import type { Annotation, ContentBlock, RichSpan } from '../types/api';
 
@@ -90,6 +90,18 @@ describe('buildBlockRenderSegments', () => {
     expect(sanitizeLinkHref('https://getreaderpod.app/docs')).toBe('https://getreaderpod.app/docs');
     expect(sanitizeLinkHref('mailto:hello@getreaderpod.app')).toBe('mailto:hello@getreaderpod.app');
   });
+
+  it('sanitizeHttpUrl strictly permits http/https only and rejects mailto/javascript/data/blob/relative URLs', () => {
+    expect(sanitizeHttpUrl('https://cdn.example.org/photo.jpg')).toBe(
+      'https://cdn.example.org/photo.jpg',
+    );
+    expect(sanitizeHttpUrl('http://example.org/watch?v=1')).toBe('http://example.org/watch?v=1');
+    expect(sanitizeHttpUrl('mailto:hello@getreaderpod.app')).toBeNull();
+    expect(sanitizeHttpUrl('javascript:alert(1)')).toBeNull();
+    expect(sanitizeHttpUrl('data:image/svg+xml,<svg/>')).toBeNull();
+    expect(sanitizeHttpUrl('blob:https://example.org/abc')).toBeNull();
+    expect(sanitizeHttpUrl('/relative/path.png')).toBeNull();
+  });
 });
 
 describe('BlockRenderer ADR-0047 3-way semantic separation & DOM fidelity', () => {
@@ -178,5 +190,64 @@ describe('BlockRenderer ADR-0047 3-way semantic separation & DOM fidelity', () =
 
     const img = container.querySelector('img');
     expect(img?.getAttribute('referrerpolicy')).toBe('no-referrer');
+  });
+
+  it('rejects mailto:, javascript:, data:, and blob: media_ref values on image, cover, and video blocks', () => {
+    const blocks: ContentBlock[] = [
+      {
+        locator_id: 'blk_img_data',
+        position: 0,
+        block_type: 'image',
+        plain_text: 'Data URI image',
+        media_ref: 'data:image/svg+xml,<svg onload=alert(1)/>',
+      },
+      {
+        locator_id: 'blk_img_js',
+        position: 1,
+        block_type: 'cover',
+        plain_text: 'JS URI cover',
+        media_ref: 'javascript:alert(1)',
+      },
+      {
+        locator_id: 'blk_img_blob',
+        position: 2,
+        block_type: 'image',
+        plain_text: 'Blob URI image',
+        media_ref: 'blob:https://example.org/123',
+      },
+      {
+        locator_id: 'blk_vid_mailto',
+        position: 3,
+        block_type: 'video',
+        plain_text: 'Malicious video',
+        media_ref: 'mailto:evil@example.com',
+      },
+      {
+        locator_id: 'blk_vid_js',
+        position: 4,
+        block_type: 'video',
+        plain_text: 'JS video',
+        media_ref: 'javascript:alert(1)',
+      },
+      {
+        locator_id: 'blk_vid_ok',
+        position: 5,
+        block_type: 'video',
+        plain_text: 'Valid YouTube video',
+        media_ref: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+      },
+    ];
+
+    const { container } = render(
+      <BlockRenderer blocks={blocks} annotations={[]} onHighlightClick={vi.fn()} />,
+    );
+
+    // Zero unsafe images rendered
+    expect(container.querySelectorAll('img')).toHaveLength(0);
+
+    // Only the strict https video renders a Watch link; mailto/javascript video blocks render no anchor
+    const links = Array.from(container.querySelectorAll('a'));
+    expect(links).toHaveLength(1);
+    expect(links[0].getAttribute('href')).toBe('https://www.youtube.com/watch?v=dQw4w9WgXcQ');
   });
 });
