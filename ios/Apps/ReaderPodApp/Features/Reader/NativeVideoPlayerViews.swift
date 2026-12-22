@@ -188,14 +188,16 @@ final class PlayerLayerContainerView: UIView {
         CATransaction.commit()
 
         guard playerChanged else { return }
+        let expectedGeneration = attachGeneration
         guard player != nil else {
-            reportReadyForDisplayIfChanged(false)
+            Task { @MainActor [weak self] in
+                guard let self, self.attachGeneration == expectedGeneration else { return }
+                self.reportReadyForDisplayIfChanged(false)
+            }
             return
         }
 
-        let expectedGeneration = attachGeneration
-        reportReadyForDisplayIfChanged(playerLayer.isReadyForDisplay)
-        readyForDisplayObservation = playerLayer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] observedLayer, _ in
+        readyForDisplayObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] observedLayer, _ in
             let isReady = observedLayer.isReadyForDisplay
             Task { @MainActor [weak self] in
                 guard let self,

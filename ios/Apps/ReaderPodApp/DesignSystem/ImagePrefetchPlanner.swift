@@ -212,7 +212,13 @@ public enum ImagePrefetchPlanner {
 public final class ImagePrefetchCoordinator {
     public typealias PrefetchExecutor = @Sendable (RemoteImagePrefetchRequest) async -> Void
 
-    private var inFlightByKey: [String: Task<Void, Never>] = [:]
+    private struct InFlightEntry {
+        let token: UInt64
+        let task: Task<Void, Never>
+    }
+
+    private var inFlightByKey: [String: InFlightEntry] = [:]
+    private var nextToken: UInt64 = 0
     private var queuedRequests: [RemoteImagePrefetchRequest] = []
     private var activeMaxConcurrent: Int = 3
     private let executor: PrefetchExecutor
@@ -251,8 +257,8 @@ public final class ImagePrefetchCoordinator {
         }
 
         // Cancel only in-flight requests that have fallen outside the active lookahead window.
-        for (key, task) in inFlightByKey where !seenKeys.contains(key) {
-            task.cancel()
+        for (key, entry) in inFlightByKey where !seenKeys.contains(key) {
+            entry.task.cancel()
             inFlightByKey.removeValue(forKey: key)
         }
 
@@ -269,18 +275,21 @@ public final class ImagePrefetchCoordinator {
             if RemoteImageCache.shared.memoryImage(for: next.url, maxPixelSize: next.maxPixelSize) != nil {
                 continue
             }
+            nextToken &+= 1
+            let token = nextToken
             let runRequest = executor
             let task = Task(priority: .utility) { [weak self] in
                 await runRequest(next)
                 await MainActor.run { [weak self] in
-                    self?.completeInFlight(key: key)
+                    self?.completeInFlight(key: key, token: token)
                 }
             }
-            inFlightByKey[key] = task
+            inFlightByKey[key] = InFlightEntry(token: token, task: task)
         }
     }
 
-    private func completeInFlight(key: String) {
+    private func completeInFlight(key: String, token: UInt64) {
+        guard inFlightByKey[key]?.token == token else { return }
         inFlightByKey.removeValue(forKey: key)
         drainQueueIfNeeded()
     }
@@ -328,8 +337,8 @@ public final class ImagePrefetchCoordinator {
     }
 
     public func reset() {
-        for task in inFlightByKey.values {
-            task.cancel()
+        for entry in inFlightByKey.values {
+            entry.task.cancel()
         }
         inFlightByKey.removeAll()
         queuedRequests.removeAll()

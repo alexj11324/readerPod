@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ReaderPodCore
 import SwiftUI
@@ -975,7 +976,7 @@ struct ReaderCollectionEngineTests {
     }
 
     @Test("InlineVideoPlaybackHandoffState keeps poster visible until AVPlayerLayer.isReadyForDisplay and resets cleanly across recycled URLs")
-    func inlineVideoHandoffStatePreventsWhiteFlash() throws {
+    func inlineVideoHandoffStatePreventsWhiteFlash() async throws {
         let videoA = try #require(URL(string: "https://video.twimg.com/amplify_video/111/vid/avc1/720x1280/a.mp4"))
         let videoB = try #require(URL(string: "https://video.twimg.com/amplify_video/222/vid/avc1/720x1280/b.mp4"))
 
@@ -1022,13 +1023,101 @@ struct ReaderCollectionEngineTests {
         #expect(InlineVideoPlaybackHandoffState.sanitizedPosterURL(from: "Video") == nil)
         #expect(InlineVideoPlaybackHandoffState.sanitizedPosterURL(from: "  ") == nil)
 
-        // PlayerLayerContainerView must never use a white backing surface.
+        // PlayerLayerContainerView must never use a white backing surface and must defer readiness callbacks out of attach().
         let container = PlayerLayerContainerView(frame: CGRect(x: 0, y: 0, width: 320, height: 220))
         #expect(container.backgroundColor == .clear)
         #expect(!container.isOpaque)
         #expect(container.playerLayer.backgroundColor == UIColor.clear.cgColor)
+
+        var readinessEvents: [Bool] = []
+        container.onReadyForDisplayChanged = { readinessEvents.append($0) }
+        container.attach(player: AVQueuePlayer(), videoGravity: .resizeAspectFill)
+        #expect(readinessEvents.isEmpty, "attach(player:) must defer readiness callbacks out of makeUIView/updateUIView")
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(readinessEvents == [false], "Deferred initial readiness report must fire asynchronously on MainActor")
+
+        let countBeforeNilAttach = readinessEvents.count
+        container.attach(player: nil, videoGravity: .resizeAspectFill)
+        #expect(readinessEvents.count == countBeforeNilAttach, "attach(player: nil) must also defer callbacks out of updateUIView")
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(readinessEvents.count == countBeforeNilAttach + 1)
+        #expect(readinessEvents.last == false)
+
         container.detach()
         #expect(container.playerLayer.player == nil)
+    }
+
+    @Test("ImagePrefetchCoordinator token guard prevents a slow-cancelling task from evicting a re-scheduled replacement")
+    func imagePrefetchCoordinatorTokenGuardPreventsStaleCompletionEviction() async throws {
+        let urlA = try #require(URL(string: "https://pbs.twimg.com/media/prefetch-race-\(UUID().uuidString).jpg"))
+        let reqA = RemoteImagePrefetchRequest(url: urlA)
+        let keyA = "\(urlA.absoluteString)@\(reqA.maxPixelSize)"
+
+        actor RaceProbe {
+            var startCount = 0
+            var firstFinished = false
+            var secondCancelled = false
+            func nextAttempt() -> Int {
+                startCount += 1
+                return startCount
+            }
+            func markFirstFinished() { firstFinished = true }
+            func markSecondCancelled() { secondCancelled = true }
+            func snapshot() -> (starts: Int, firstFinished: Bool, secondCancelled: Bool) {
+                (startCount, firstFinished, secondCancelled)
+            }
+        }
+        let probe = RaceProbe()
+        let coordinator = ImagePrefetchCoordinator { _ in
+            let attempt = await probe.nextAttempt()
+            if attempt == 1 {
+                // Wait for cancellation, then delay before returning so replacement token 2 is already installed.
+                try? await Task.sleep(for: .seconds(5))
+                await withTaskCancellationHandler {
+                    let deadline = ContinuousClock.now + .milliseconds(35)
+                    while ContinuousClock.now < deadline {
+                        await Task.yield()
+                    }
+                } onCancel: {}
+                await probe.markFirstFinished()
+            } else {
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch {
+                    await probe.markSecondCancelled()
+                }
+            }
+        }
+        defer { coordinator.reset() }
+
+        // 1. Start attempt #1.
+        coordinator.schedule(requests: [reqA], maxConcurrent: 2)
+        try? await Task.sleep(for: .milliseconds(20))
+        #expect(coordinator.inFlightKeysForTesting.contains(keyA))
+
+        // 2. Cancel attempt #1, then immediately re-schedule urlA as attempt #2.
+        coordinator.schedule(requests: [], maxConcurrent: 2)
+        coordinator.schedule(requests: [reqA], maxConcurrent: 2)
+
+        // 3. Wait for attempt #1's delayed unwind + MainActor.run completion to execute.
+        try? await Task.sleep(for: .milliseconds(80))
+        let midState = await probe.snapshot()
+        #expect(midState.firstFinished, "Cancelled attempt #1 should have finished unwinding")
+        #expect(midState.starts == 2, "Replacement attempt #2 should have started once")
+        #expect(coordinator.inFlightKeysForTesting.contains(keyA), "Cancelled attempt #1 must not evict replacement attempt #2")
+
+        // 4. Re-scheduling urlA while attempt #2 is still tracked must NOT spawn attempt #3.
+        coordinator.schedule(requests: [reqA], maxConcurrent: 2)
+        try? await Task.sleep(for: .milliseconds(20))
+        let afterReschedule = await probe.snapshot()
+        #expect(afterReschedule.starts == 2, "Tracking attempt #2 must prevent duplicate concurrent executions")
+
+        // 5. Reset must cancel replacement attempt #2 cleanly.
+        coordinator.reset()
+        try? await Task.sleep(for: .milliseconds(30))
+        let finalState = await probe.snapshot()
+        #expect(finalState.secondCancelled, "reset() must cancel replacement attempt #2")
+        #expect(coordinator.inFlightKeysForTesting.isEmpty)
     }
 
     @Test("ImagePrefetchCoordinator keeps overlapping in-flight prefetches alive across scroll ticks and covers quoted tweet media")
@@ -1222,6 +1311,144 @@ struct ReaderCollectionEngineTests {
         #expect(vidCell.lastConfigSignature == vidSigBefore, "Inline video signature must stay unchanged when header translation state or unrelated annotations change")
         #expect(ObjectIdentifier(imgCell.contentView.subviews.first ?? imgCell.contentView) == imgContentViewBefore)
         #expect(ObjectIdentifier(vidCell.contentView.subviews.first ?? vidCell.contentView) == vidContentViewBefore)
+
+        // Annotated image blocks MUST update signature when annotationsRevision bumps (e.g. color/style/note edits).
+        let imgAnnotation = ReaderAnnotation(
+            itemID: snap.item.id,
+            articleID: snap.item.id,
+            articleTitle: snap.item.title,
+            sourceDomain: "x.com",
+            locatorID: imageBlock.locatorID,
+            quotedText: "Inline caption"
+        )
+        let annotatedSnapshot = ReaderArticleCollectionSnapshot(
+            item: snap.item,
+            store: snap.store,
+            blocks: snap.blocks,
+            previewTextBlocks: snap.previewTextBlocks,
+            languageMode: snap.languageMode,
+            targetLanguage: snap.targetLanguage,
+            detectedArticleLanguage: snap.detectedArticleLanguage,
+            articleContentVersion: snap.articleContentVersion,
+            locatorAliases: snap.locatorAliases,
+            annotationsByLocator: [imageBlock.locatorID: [imgAnnotation]],
+            annotationsRevision: snap.annotationsRevision + 2,
+            appearance: snap.appearance,
+            appearanceLayoutKey: snap.appearanceLayoutKey,
+            systemColorScheme: snap.systemColorScheme,
+            effectiveThemeColorScheme: snap.effectiveThemeColorScheme,
+            mastheadDomain: snap.mastheadDomain,
+            mastheadTitle: snap.mastheadTitle,
+            showBrandMasthead: snap.showBrandMasthead,
+            isAwaitingExtraction: snap.isAwaitingExtraction,
+            isPaywallHandoff: snap.isPaywallHandoff,
+            isSummaryExpanded: snap.isSummaryExpanded,
+            heroVideo: snap.heroVideo,
+            heroBannerURL: snap.heroBannerURL,
+            articleRefererURL: snap.articleRefererURL,
+            heroLoadFailed: snap.heroLoadFailed,
+            showsTranslationBanner: snap.showsTranslationBanner,
+            showsAccessBanner: snap.showsAccessBanner,
+            isActivelyTranslating: true,
+            isAudioActiveOnThisArticle: snap.isAudioActiveOnThisArticle,
+            isPlayingAudio: snap.isPlayingAudio,
+            resolvedAudioLocator: snap.resolvedAudioLocator,
+            audioTickState: snap.audioTickState,
+            followsAudioPlayback: snap.followsAudioPlayback,
+            findController: snap.findController,
+            findHighlightSignature: snap.findHighlightSignature,
+            citationFlashLocatorID: snap.citationFlashLocatorID,
+            isDeviceOffline: snap.isDeviceOffline,
+            safeAreaInsets: snap.safeAreaInsets,
+            hideTopScrollEdge: snap.hideTopScrollEdge,
+            isReaderForegroundVisible: snap.isReaderForegroundVisible,
+            mediaZoomNamespace: snap.mediaZoomNamespace,
+            resolvedAuthorProfile: AuthorEntityProfile(
+                authorID: "author-1",
+                domain: "x.com",
+                displayName: "Author",
+                isPersonalSite: false,
+                avatarURL: "https://pbs.twimg.com/profile_images/a.jpg"
+            ),
+            resolvedAuthorID: "author-1",
+            resolvedAuthorAvatarURL: URL(string: "https://pbs.twimg.com/profile_images/a.jpg"),
+            authorAvatarRefreshToken: snap.authorAvatarRefreshToken,
+            formattedPublishDate: snap.formattedPublishDate,
+            initialRestoreLocatorID: snap.initialRestoreLocatorID,
+            stackBaseSpacing: snap.stackBaseSpacing,
+            blockSpacingByID: snap.blockSpacingByID
+        )
+        coordinator.applySnapshot(annotatedSnapshot, callbacks: coordinator.callbacks)
+        let imgSigAnnotatedRev1 = imgCell.lastConfigSignature
+        #expect(imgSigAnnotatedRev1 != imgSigBefore, "Adding an annotation on the image block must update its signature")
+
+        let headerIndex = try #require(coordinator.layout.index(forItemID: "__reader_header"))
+        let headerCell = try #require(cv.cellForItem(at: IndexPath(item: headerIndex, section: 0)) as? ReaderHostedSwiftUICell)
+        let headerSigBeforeProfileUpdate = headerCell.lastConfigSignature
+
+        // Mutating the existing annotation (same count == 1, higher annotationsRevision) AND updating author profile fields
+        // (isPersonalSite / resolvedAuthorID / resolvedAuthorAvatarURL) must update both signatures.
+        let editedSnapshot = ReaderArticleCollectionSnapshot(
+            item: snap.item,
+            store: snap.store,
+            blocks: snap.blocks,
+            previewTextBlocks: snap.previewTextBlocks,
+            languageMode: snap.languageMode,
+            targetLanguage: snap.targetLanguage,
+            detectedArticleLanguage: snap.detectedArticleLanguage,
+            articleContentVersion: snap.articleContentVersion,
+            locatorAliases: snap.locatorAliases,
+            annotationsByLocator: [imageBlock.locatorID: [imgAnnotation]],
+            annotationsRevision: snap.annotationsRevision + 3,
+            appearance: snap.appearance,
+            appearanceLayoutKey: snap.appearanceLayoutKey,
+            systemColorScheme: snap.systemColorScheme,
+            effectiveThemeColorScheme: snap.effectiveThemeColorScheme,
+            mastheadDomain: snap.mastheadDomain,
+            mastheadTitle: snap.mastheadTitle,
+            showBrandMasthead: snap.showBrandMasthead,
+            isAwaitingExtraction: snap.isAwaitingExtraction,
+            isPaywallHandoff: snap.isPaywallHandoff,
+            isSummaryExpanded: snap.isSummaryExpanded,
+            heroVideo: snap.heroVideo,
+            heroBannerURL: snap.heroBannerURL,
+            articleRefererURL: snap.articleRefererURL,
+            heroLoadFailed: snap.heroLoadFailed,
+            showsTranslationBanner: snap.showsTranslationBanner,
+            showsAccessBanner: snap.showsAccessBanner,
+            isActivelyTranslating: true,
+            isAudioActiveOnThisArticle: snap.isAudioActiveOnThisArticle,
+            isPlayingAudio: snap.isPlayingAudio,
+            resolvedAudioLocator: snap.resolvedAudioLocator,
+            audioTickState: snap.audioTickState,
+            followsAudioPlayback: snap.followsAudioPlayback,
+            findController: snap.findController,
+            findHighlightSignature: snap.findHighlightSignature,
+            citationFlashLocatorID: snap.citationFlashLocatorID,
+            isDeviceOffline: snap.isDeviceOffline,
+            safeAreaInsets: snap.safeAreaInsets,
+            hideTopScrollEdge: snap.hideTopScrollEdge,
+            isReaderForegroundVisible: snap.isReaderForegroundVisible,
+            mediaZoomNamespace: snap.mediaZoomNamespace,
+            resolvedAuthorProfile: AuthorEntityProfile(
+                authorID: "author-2",
+                domain: "x.com",
+                displayName: "Author",
+                isPersonalSite: true,
+                avatarURL: "https://pbs.twimg.com/profile_images/a.jpg"
+            ),
+            resolvedAuthorID: "author-2",
+            resolvedAuthorAvatarURL: URL(string: "https://pbs.twimg.com/profile_images/b.jpg"),
+            authorAvatarRefreshToken: snap.authorAvatarRefreshToken,
+            formattedPublishDate: snap.formattedPublishDate,
+            initialRestoreLocatorID: snap.initialRestoreLocatorID,
+            stackBaseSpacing: snap.stackBaseSpacing,
+            blockSpacingByID: snap.blockSpacingByID
+        )
+        coordinator.applySnapshot(editedSnapshot, callbacks: coordinator.callbacks)
+        #expect(imgCell.lastConfigSignature != imgSigAnnotatedRev1, "Editing an annotated image's annotation (same count, new revision) must refresh the image cell")
+        #expect(headerCell.lastConfigSignature != headerSigBeforeProfileUpdate, "Updating header author profile isPersonalSite/authorID/avatarURL must refresh the header cell")
+        #expect(vidCell.lastConfigSignature == vidSigBefore, "Unrelated inline video cell must still stay untouched")
     }
 }
 #endif

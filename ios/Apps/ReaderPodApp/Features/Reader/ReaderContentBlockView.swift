@@ -1114,7 +1114,7 @@ struct InlineVideoBlockView: View {
                 if let queuePlayer, handoffState.activeVideoURL == videoURL {
                     #if canImport(UIKit)
                     NativePlayerLayerView(player: queuePlayer, videoGravity: .resizeAspectFill) { isReady in
-                        handoffState.updateLayerReadyForDisplay(isReady, for: videoURL)
+                        if handoffState.isLayerReadyForDisplay != isReady { handoffState.updateLayerReadyForDisplay(isReady, for: videoURL) }
                     }
                     .frame(height: height)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))

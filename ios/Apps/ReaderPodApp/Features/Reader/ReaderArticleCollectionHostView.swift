@@ -401,7 +401,7 @@ extension ReaderArticleCollectionCoordinator {
         case .loadingSkeleton:
             return "loading|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|\(snapshot.showBrandMasthead)"
         case .header:
-            let profileSig = "\(snapshot.resolvedAuthorProfile?.displayName ?? "")|\(snapshot.resolvedAuthorProfile?.avatarURL ?? "")"
+            let profileSig = "\(snapshot.resolvedAuthorProfile?.displayName ?? "")|\(snapshot.resolvedAuthorProfile?.avatarURL ?? "")|\(snapshot.resolvedAuthorProfile?.isPersonalSite ?? false)|\(snapshot.resolvedAuthorID ?? "")|\(snapshot.resolvedAuthorAvatarURL?.absoluteString ?? "")"
             return "header|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)|sum:\(snapshot.isSummaryExpanded)|tr:\(snapshot.isActivelyTranslating)|av:\(snapshot.authorAvatarRefreshToken)|prof:\(profileSig)|pw:\(snapshot.isPaywallHandoff)|mh:\(snapshot.showBrandMasthead)|\(snapshot.mastheadTitle)"
         case .summary:
             return "summary|\(snapshot.articleKey)|\(snapshot.visualStyleSignature)"
@@ -423,10 +423,11 @@ extension ReaderArticleCollectionCoordinator {
             }
             if block.blockType == "image" {
                 let blockAnnotationCount = snapshot.annotationsByLocator[block.locatorID]?.count ?? 0
+                let annSig = blockAnnotationCount > 0 ? "\(snapshot.annotationsRevision)" : "0"
                 let hasFindHit = !snapshot.findController.matchRanges(for: block.locatorID, track: .original).isEmpty
                     || !snapshot.findController.matchRanges(for: block.locatorID, track: .translation).isEmpty
                 let findSig = hasFindHit ? snapshot.findHighlightSignature : "none"
-                return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|a:\(blockAnnotationCount)|f:\(findSig)|au:\(isAudio)|fl:\(isFlash)|off:\(snapshot.isDeviceOffline)"
+                return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|a:\(annSig)|f:\(findSig)|au:\(isAudio)|fl:\(isFlash)|off:\(snapshot.isDeviceOffline)"
             }
             return "blk|\(block.locatorID)|\(snapshot.visualStyleSignature)|a:\(snapshot.annotationsRevision)|f:\(snapshot.findHighlightSignature)|au:\(isAudio)|fl:\(isFlash)|off:\(snapshot.isDeviceOffline)"
         }
