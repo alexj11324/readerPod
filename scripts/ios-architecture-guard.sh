@@ -2132,6 +2132,10 @@ for path in app_swift_files:
         if "DesignTokens.Colors.toastSurface(" not in code:
             continue
         start_i = max(0, idx - 26)
+        for scan_i in range(idx - 2, start_i - 1, -1):
+            if r73_type_boundary_re.match(code_lines[scan_i]):
+                start_i = scan_i
+                break
         end_i = min(len(raw_lines), idx + 45)
         for scan_i in range(idx, end_i):
             if r73_type_boundary_re.match(code_lines[scan_i]):

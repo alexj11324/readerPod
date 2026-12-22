@@ -10,49 +10,58 @@ import SwiftUI
 /// - Upward drags apply physical rubber-band resistance capped at `-14pt`.
 /// - Deliberate downward drags (`>= 28pt`) or flicks (`predictedEnd >= 64pt`) dismiss with
 ///   velocity-carrying spring motion and a subtle haptic tick (honoring Reduce Motion).
-/// - Short drags snap back smoothly and stay fully interruptible if grabbed mid-flight.
+/// - Short drags and system-cancelled drags (`@GestureState`) snap back cleanly and restore
+///   auto-dismiss timers / tap-to-dismiss without ever freezing mid-air.
+/// - Generation-guarded dismissal + automatic reset on `.onAppear` / `resetID` change prevents
+///   stale off-screen state or cross-toast deletion when consecutive toasts replace each other.
 public struct ToastSwipeToDismissModifier: ViewModifier {
     private let isEnabled: Bool
+    private let resetID: AnyHashable?
     private let onDragChanged: ((Bool) -> Void)?
     private let onDismiss: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @GestureState private var isGestureTracking: Bool = false
     @State private var dragOffsetY: CGFloat = 0
-    @State private var isDragging: Bool = false
-    @State private var hasTriggeredDismiss: Bool = false
-    @State private var isDismissing: Bool = false
-    @State private var isDisappeared: Bool = false
+    @State private var lifecycle = ToastSwipeLifecycleState()
     @State private var dismissHapticToken: Int = 0
 
     public init(
         isEnabled: Bool = true,
+        resetID: AnyHashable? = nil,
         onDragChanged: ((Bool) -> Void)? = nil,
         onDismiss: (() -> Void)?
     ) {
         self.isEnabled = isEnabled
+        self.resetID = resetID
         self.onDragChanged = onDragChanged
         self.onDismiss = onDismiss
     }
 
     private var canSwipeDismiss: Bool {
-        isEnabled && onDismiss != nil && !hasTriggeredDismiss
+        isEnabled && onDismiss != nil && lifecycle.canAcceptDrag
     }
 
     private var currentOpacity: Double {
-        isDismissing ? 0 : ToastSwipeDismissPhysics.dragOpacity(for: Double(dragOffsetY))
+        lifecycle.isDismissing ? 0 : ToastSwipeDismissPhysics.dragOpacity(for: Double(dragOffsetY))
     }
 
     private var currentScale: Double {
-        isDismissing ? ToastSwipeDismissPhysics.minDragScale : ToastSwipeDismissPhysics.dragScale(for: Double(dragOffsetY))
+        lifecycle.isDismissing
+            ? ToastSwipeDismissPhysics.minDragScale
+            : ToastSwipeDismissPhysics.dragScale(for: Double(dragOffsetY))
     }
 
     public func body(content: Content) -> some View {
         content
             .scaleEffect(currentScale)
             .opacity(currentOpacity)
-            .offset(y: (reduceMotion && isDismissing) ? 0 : dragOffsetY)
+            .offset(y: (reduceMotion && lifecycle.isDismissing) ? 0 : dragOffsetY)
             .simultaneousGesture(
                 DragGesture(minimumDistance: 6, coordinateSpace: .local)
+                    .updating($isGestureTracking) { _, state, _ in
+                        state = true
+                    }
                     .onChanged { value in
                         handleDragChanged(value)
                     }
@@ -65,16 +74,39 @@ public struct ToastSwipeToDismissModifier: ViewModifier {
                 .impact(weight: .light, intensity: 0.65),
                 trigger: dismissHapticToken
             )
+            .onChange(of: isGestureTracking) { wasTracking, isTracking in
+                guard wasTracking, !isTracking else { return }
+                handleDragCancelledIfNeeded()
+            }
+            .onChange(of: resetID) { _, _ in
+                resetSwipeState(notifyDragEnded: true)
+            }
             .onAppear {
-                isDisappeared = false
+                resetSwipeState(notifyDragEnded: false)
             }
             .onDisappear {
-                isDisappeared = true
-                if isDragging {
-                    isDragging = false
+                let wasDragging = lifecycle.handleDisappear()
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    dragOffsetY = 0
+                }
+                if wasDragging {
                     onDragChanged?(false)
                 }
             }
+    }
+
+    private func resetSwipeState(notifyDragEnded: Bool) {
+        let wasDragging = lifecycle.resetForNewPresentation()
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            dragOffsetY = 0
+        }
+        if notifyDragEnded, wasDragging {
+            onDragChanged?(false)
+        }
     }
 
     private func handleDragChanged(_ value: DragGesture.Value) {
@@ -93,8 +125,7 @@ public struct ToastSwipeToDismissModifier: ViewModifier {
             return
         }
 
-        if !isDragging {
-            isDragging = true
+        if lifecycle.beginDrag() {
             onDragChanged?(true)
         }
 
@@ -118,7 +149,6 @@ public struct ToastSwipeToDismissModifier: ViewModifier {
         )
 
         if shouldDismiss {
-            hasTriggeredDismiss = true
             dismissHapticToken += 1
 
             let exitAnimation: Animation
@@ -136,30 +166,42 @@ public struct ToastSwipeToDismissModifier: ViewModifier {
                 )
             }
 
+            var capturedGeneration: UInt64?
             withAnimation(exitAnimation, completionCriteria: .logicallyComplete) {
-                isDismissing = true
+                capturedGeneration = lifecycle.beginDismiss()
                 if !reduceMotion {
                     dragOffsetY = CGFloat(ToastSwipeDismissPhysics.dismissExitOffset)
                 }
             } completion: {
-                if isDragging {
-                    isDragging = false
+                guard let capturedGeneration else { return }
+                let outcome = lifecycle.consumeDismissCompletion(capturedGeneration: capturedGeneration)
+                if outcome.shouldNotifyDragEnded {
                     onDragChanged?(false)
                 }
-                guard !isDisappeared else { return }
-                onDismiss()
+                if outcome.shouldInvokeDismiss {
+                    onDismiss()
+                }
             }
         } else {
-            if isDragging {
-                isDragging = false
+            if lifecycle.endDragWithoutDismiss() {
                 onDragChanged?(false)
             }
-            if reduceMotion {
+            snapBackToRest()
+        }
+    }
+
+    private func handleDragCancelledIfNeeded() {
+        guard lifecycle.handleGestureCancelled() else { return }
+        onDragChanged?(false)
+        snapBackToRest()
+    }
+
+    private func snapBackToRest() {
+        if reduceMotion {
+            dragOffsetY = 0
+        } else {
+            withAnimation(.spring(duration: 0.30, bounce: 0.22)) {
                 dragOffsetY = 0
-            } else {
-                withAnimation(.spring(duration: 0.30, bounce: 0.22)) {
-                    dragOffsetY = 0
-                }
             }
         }
     }
@@ -169,12 +211,14 @@ public extension View {
     /// Enables native 1:1 swipe-down-to-dismiss interaction on bottom dark toast banners.
     func toastSwipeToDismiss(
         isEnabled: Bool = true,
+        resetID: AnyHashable? = nil,
         onDragChanged: ((Bool) -> Void)? = nil,
         onDismiss: (() -> Void)?
     ) -> some View {
         modifier(
             ToastSwipeToDismissModifier(
                 isEnabled: isEnabled,
+                resetID: resetID,
                 onDragChanged: onDragChanged,
                 onDismiss: onDismiss
             )

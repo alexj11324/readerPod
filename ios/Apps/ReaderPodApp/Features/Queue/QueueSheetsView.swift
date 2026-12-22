@@ -415,7 +415,7 @@ struct DarkStatusToast: View {
             )
             .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .toastSwipeToDismiss(onDragChanged: onDragChanged, onDismiss: onDismiss)
+            .toastSwipeToDismiss(resetID: AnyHashable(message), onDragChanged: onDragChanged, onDismiss: onDismiss)
     }
 }
 

@@ -209,6 +209,7 @@ struct PaywallRedemptionToastBanner: View {
         }
         .buttonStyle(.plain)
         .toastSwipeToDismiss(
+            resetID: AnyHashable(message),
             onDragChanged: { dragging in
                 isDraggingToast = dragging
                 if !dragging {

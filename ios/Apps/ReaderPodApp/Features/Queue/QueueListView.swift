@@ -125,28 +125,34 @@ public struct QueueListView: View {
                     UndoToastBar(
                         message: undo.actionLabel,
                         onUndo: { store.performUndo() },
-                        onDismiss: { store.dismissUndo() }
+                        onDismiss: {
+                            if store.undoSnapshot?.id == undo.id {
+                                store.dismissUndo()
+                            }
+                        }
                     )
+                    .id(undo.id)
                 } else if store.isAddingArticleToastVisible {
                     DarkStatusToast(message: String(localized: "Saving to Queue…"))
-                } else if movedToReadToastID != nil {
+                } else if let toastID = movedToReadToastID {
                     DiscoverDarkToastBar(
                         systemImage: "checkmark.circle.fill",
                         message: String(localized: "Moved to Read"),
                         undoTitle: String(localized: "View"),
                         onUndo: {
-                            dismissMovedToReadToast()
+                            dismissMovedToReadToast(matching: toastID)
                             withAnimation(.snappy(duration: 0.25)) {
                                 selectedSegment = .read
                             }
                         },
                         onDismiss: {
-                            dismissMovedToReadToast()
+                            dismissMovedToReadToast(matching: toastID)
                         },
                         onDragChanged: { isDragging in
                             handleMovedToReadToastDragChanged(isDragging)
                         }
                     )
+                    .id(toastID)
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -338,6 +344,7 @@ public struct QueueListView: View {
             imagePrefetchCoordinator.reset()
             movedToReadDismissTask?.cancel()
             movedToReadDismissTask = nil
+            movedToReadToastID = nil
         }
     }
 
@@ -718,7 +725,8 @@ public struct QueueListView: View {
         scheduleMovedToReadAutoDismiss(token: token, delay: .seconds(4.5))
     }
 
-    private func dismissMovedToReadToast() {
+    private func dismissMovedToReadToast(matching token: UUID? = nil) {
+        if let token, movedToReadToastID != token { return }
         movedToReadDismissTask?.cancel()
         movedToReadDismissTask = nil
         guard movedToReadToastID != nil else { return }

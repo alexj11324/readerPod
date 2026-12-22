@@ -235,4 +235,46 @@ final class ToastSwipeAndQueueMovedToReadTests: XCTestCase {
             }
         }
     }
+
+    func testToastSwipeModifierGuardsCancelledGesturesAndIdentityResets() throws {
+        let modifierSource = try readAppSource("DesignSystem/ToastSwipeDismiss.swift")
+        XCTAssertTrue(
+            modifierSource.contains("@GestureState private var isGestureTracking"),
+            "ToastSwipeToDismissModifier must track @GestureState so cancelled drags recover without onEnded"
+        )
+        XCTAssertTrue(
+            modifierSource.contains(".updating($isGestureTracking)"),
+            "DragGesture must bind .updating($isGestureTracking) for cancel recovery"
+        )
+        XCTAssertTrue(
+            modifierSource.contains("handleDragCancelledIfNeeded()"),
+            "ToastSwipeToDismissModifier must handle cancelled gestures via isGestureTracking onChange"
+        )
+        XCTAssertTrue(
+            modifierSource.contains("resetSwipeState("),
+            "ToastSwipeToDismissModifier must reset swipe/dismiss state on onAppear and resetID change"
+        )
+
+        let queueSource = try readAppSource("Features/Queue/QueueListView.swift")
+        let onDisappearRange = try XCTUnwrap(queueSource.range(of: ".onDisappear {"))
+        let onDisappearBody = String(queueSource[onDisappearRange.lowerBound...].prefix(300))
+        XCTAssertTrue(
+            onDisappearBody.contains("movedToReadToastID = nil"),
+            "QueueListView.onDisappear must clear movedToReadToastID alongside cancelling movedToReadDismissTask"
+        )
+        XCTAssertTrue(
+            queueSource.contains(".id(toastID)"),
+            "QueueListView Moved to Read toast must carry explicit .id(toastID)"
+        )
+
+        let appSource = try readAppSource("ReaderPodApp.swift")
+        XCTAssertTrue(
+            appSource.contains("if store.bannerMessage == banner"),
+            "ReaderPodApp bannerMessage onDismiss must guard against clearing a newer replacement banner"
+        )
+        XCTAssertTrue(
+            appSource.contains(".id(banner)"),
+            "ReaderPodApp bannerMessage pill must carry explicit .id(banner)"
+        )
+    }
 }

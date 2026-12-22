@@ -251,7 +251,7 @@ public struct UndoToastBar: View {
         )
         .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .toastSwipeToDismiss(onDragChanged: onDragChanged, onDismiss: onDismiss)
+        .toastSwipeToDismiss(resetID: AnyHashable(message), onDragChanged: onDragChanged, onDismiss: onDismiss)
     }
 }
 
@@ -374,8 +374,13 @@ public struct ArchiveListView: View {
                 UndoToastBar(
                     message: undo.actionLabel,
                     onUndo: { store.performUndo() },
-                    onDismiss: { store.dismissUndo() }
+                    onDismiss: {
+                        if store.undoSnapshot?.id == undo.id {
+                            store.dismissUndo()
+                        }
+                    }
                 )
+                .id(undo.id)
                 .padding(.horizontal, 16)
                 .padding(.top, 6)
                 .padding(.bottom, 12)

@@ -118,4 +118,70 @@ struct ToastSwipeDismissPhysicsTests {
             ) == nil
         )
     }
+
+    @Test("ToastSwipeLifecycleState invalidates stale dismiss completions on mid-exit toast replacement and disappear/reappear")
+    func lifecycleResetsOnReplacementAndReappear() {
+        var state = ToastSwipeLifecycleState()
+        let beganA = state.beginDrag()
+        #expect(beganA)
+        let genA = state.beginDismiss()
+        #expect(genA != nil)
+        #expect(state.isDismissing)
+        #expect(!state.canAcceptDrag)
+        // Second dismiss attempt in same generation is blocked
+        let duplicateDismiss = state.beginDismiss()
+        #expect(duplicateDismiss == nil)
+
+        // Toast B replaces Toast A mid-exit -> reset increments generation & clears exit state
+        let interruptedDrag = state.resetForNewPresentation()
+        #expect(interruptedDrag)
+        #expect(!state.isDismissing)
+        #expect(!state.hasTriggeredDismiss)
+        #expect(state.canAcceptDrag)
+
+        // Late completion callback from Toast A must NOT dismiss Toast B
+        let staleOutcome = state.consumeDismissCompletion(capturedGeneration: genA!)
+        #expect(!staleOutcome.shouldInvokeDismiss)
+        #expect(!staleOutcome.shouldNotifyDragEnded)
+
+        // Mid-exit disappear -> reappear must also invalidate stale completion and restore interactivity
+        let beganB = state.beginDrag()
+        #expect(beganB)
+        let genB = state.beginDismiss()!
+        let disappearedWhileDragging = state.handleDisappear()
+        #expect(disappearedWhileDragging)
+        #expect(!state.isDismissing)
+        #expect(!state.hasTriggeredDismiss)
+        let resetAfterDisappear = state.resetForNewPresentation()
+        #expect(!resetAfterDisappear)
+        #expect(state.canAcceptDrag)
+        let staleAfterReappear = state.consumeDismissCompletion(capturedGeneration: genB)
+        #expect(!staleAfterReappear.shouldInvokeDismiss)
+    }
+
+    @Test("ToastSwipeLifecycleState recovers cleanly when DragGesture is cancelled without onEnded")
+    func lifecycleRecoversOnCancelledDragGesture() {
+        var state = ToastSwipeLifecycleState()
+        let began = state.beginDrag()
+        #expect(began)
+        #expect(state.isDragging)
+
+        // System gesture / parent scroll cancels DragGesture without invoking onEnded
+        let recovered = state.handleGestureCancelled()
+        #expect(recovered)
+        #expect(!state.isDragging)
+        #expect(state.canAcceptDrag)
+
+        // Second cancel notification is a no-op
+        let secondCancel = state.handleGestureCancelled()
+        #expect(!secondCancel)
+
+        // Normal dismissal after recovery completes cleanly once
+        let beganAgain = state.beginDrag()
+        #expect(beganAgain)
+        let gen = state.beginDismiss()!
+        let outcome = state.consumeDismissCompletion(capturedGeneration: gen)
+        #expect(outcome.shouldInvokeDismiss)
+        #expect(outcome.shouldNotifyDragEnded)
+    }
 }

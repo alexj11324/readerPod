@@ -1103,8 +1103,10 @@ private struct AdaptiveRootView: View {
                           lastBannerDragEndedAt.map({ ContinuousClock.now - $0 > .milliseconds(250) }) ?? true else {
                         return
                     }
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        store.bannerMessage = nil
+                    if store.bannerMessage == banner {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            store.bannerMessage = nil
+                        }
                     }
                 } label: {
                     Text(banner)
@@ -1124,6 +1126,7 @@ private struct AdaptiveRootView: View {
                 }
                 .buttonStyle(.plain)
                 .toastSwipeToDismiss(
+                    resetID: AnyHashable(banner),
                     onDragChanged: { dragging in
                         isDraggingBannerMessage = dragging
                         if !dragging {
@@ -1131,11 +1134,14 @@ private struct AdaptiveRootView: View {
                         }
                     },
                     onDismiss: {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            store.bannerMessage = nil
+                        if store.bannerMessage == banner {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                store.bannerMessage = nil
+                            }
                         }
                     }
                 )
+                .id(banner)
                 .padding(.horizontal, 20)
                 .padding(
                     .bottom,

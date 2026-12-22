@@ -268,18 +268,28 @@ public struct DiscoverView: View {
                                     }
                                 }
                             },
-                            onDismiss: { dismissActiveToast() },
+                            onDismiss: {
+                                if activeToast?.id == toast.id {
+                                    dismissActiveToast()
+                                }
+                            },
                             onDragChanged: { isDragging in
                                 handleActiveToastDragChanged(isDragging)
                             }
                         )
+                        .id(toast.id)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     } else if let dismissed = store.lastDismissedTarget {
                         UndoToastBar(
                             message: dismissedToastMessage(for: dismissed),
                             onUndo: { store.undoLastNotInterested() },
-                            onDismiss: { store.dismissNotInterestedToast() }
+                            onDismiss: {
+                                if store.lastDismissedTarget == dismissed {
+                                    store.dismissNotInterestedToast()
+                                }
+                            }
                         )
+                        .id(dismissed)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
@@ -1058,6 +1068,7 @@ public struct DiscoverDarkToastBar: View {
             onDismiss()
         }
         .toastSwipeToDismiss(
+            resetID: AnyHashable(message),
             onDragChanged: { dragging in
                 isDraggingToast = dragging
                 if !dragging {

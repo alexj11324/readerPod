@@ -79,3 +79,94 @@ public enum ToastSwipeDismissPhysics: Sendable {
         return min(18.0, max(0.0, normalized))
     }
 }
+
+/// Pure, deterministic lifecycle state machine for `ToastSwipeToDismissModifier`.
+///
+/// Prevents:
+/// - Stale off-screen state or cross-toast dismissal when a new toast replaces an exiting toast.
+/// - Permanently stuck `isDismissing` / `dragOffsetY` after mid-exit disappear -> reappear.
+/// - Frozen offset / locked auto-dismiss timers when iOS cancels a `DragGesture` without `onEnded`.
+public struct ToastSwipeLifecycleState: Equatable, Sendable {
+    public private(set) var generation: UInt64 = 0
+    public private(set) var isDragging: Bool = false
+    public private(set) var hasTriggeredDismiss: Bool = false
+    public private(set) var isDismissing: Bool = false
+    public private(set) var isDisappeared: Bool = false
+
+    public init() {}
+
+    public var canAcceptDrag: Bool {
+        !hasTriggeredDismiss
+    }
+
+    /// Marks the start of an active vertical drag. Returns `true` if `onDragChanged(true)` should fire.
+    @discardableResult
+    public mutating func beginDrag() -> Bool {
+        guard canAcceptDrag, !isDragging else { return false }
+        isDragging = true
+        return true
+    }
+
+    /// Commits a swipe dismissal once per generation and returns the captured generation token.
+    public mutating func beginDismiss() -> UInt64? {
+        guard canAcceptDrag else { return nil }
+        hasTriggeredDismiss = true
+        isDismissing = true
+        return generation
+    }
+
+    /// Ends a non-dismissing drag (snap-back). Returns `true` if `onDragChanged(false)` should fire.
+    @discardableResult
+    public mutating func endDragWithoutDismiss() -> Bool {
+        guard isDragging else { return false }
+        isDragging = false
+        return true
+    }
+
+    /// Handles SwiftUI gesture cancellation (`@GestureState` flipping `true -> false` without `onEnded`).
+    /// Returns `true` if the view must snap back to `0` and notify `onDragChanged(false)`.
+    @discardableResult
+    public mutating func handleGestureCancelled() -> Bool {
+        guard isDragging, !hasTriggeredDismiss else { return false }
+        isDragging = false
+        return true
+    }
+
+    /// Evaluates whether an exit animation's completion callback is still valid for the active toast.
+    public mutating func consumeDismissCompletion(capturedGeneration: UInt64) -> (shouldInvokeDismiss: Bool, shouldNotifyDragEnded: Bool) {
+        let shouldNotifyDragEnded = isDragging
+        if isDragging {
+            isDragging = false
+        }
+        guard capturedGeneration == generation, !isDisappeared, hasTriggeredDismiss else {
+            return (false, shouldNotifyDragEnded)
+        }
+        return (true, shouldNotifyDragEnded)
+    }
+
+    /// Resets transient swipe/exit state when a toast appears or its identity (`resetID`) changes.
+    /// Returns `true` if an active drag was interrupted and `onDragChanged(false)` should fire.
+    @discardableResult
+    public mutating func resetForNewPresentation() -> Bool {
+        generation &+= 1
+        let wasDragging = isDragging
+        isDragging = false
+        hasTriggeredDismiss = false
+        isDismissing = false
+        isDisappeared = false
+        return wasDragging
+    }
+
+    /// Invalidates any in-flight completion on disappear and cleans up drag state.
+    /// Returns `true` if `onDragChanged(false)` should fire.
+    @discardableResult
+    public mutating func handleDisappear() -> Bool {
+        isDisappeared = true
+        generation &+= 1
+        let wasDragging = isDragging
+        isDragging = false
+        hasTriggeredDismiss = false
+        isDismissing = false
+        return wasDragging
+    }
+}

@@ -1252,6 +1252,41 @@ struct CustomPromoToastBanner: View {
     assert.match(res.output, /\[TOAST_MUST_SUPPORT_SWIPE_DISMISS\]/);
   });
 
+  // Negative 3: Un-wired toastSurface struct immediately below a valid swipe-wired toast struct in the same file
+  withFixture((root) => {
+    writeRel(
+      root,
+      "ios/Apps/ReaderPodApp/Features/Probe/AdjacentToastStructs.swift",
+      `import SwiftUI
+
+struct ValidFirstPill: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+    let onDismiss: () -> Void
+
+    var body: some View {
+        Text(message)
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+            .toastSwipeToDismiss(onDismiss: onDismiss)
+    }
+}
+
+struct UnwiredSecondBanner: View {
+    @Environment(\\.colorScheme) private var colorScheme
+    let message: String
+
+    var body: some View {
+        Text(message)
+            .background(DesignTokens.Colors.toastSurface(for: colorScheme), in: Capsule())
+    }
+}
+`
+    );
+    const res = runGuard(IOS_GUARD, root);
+    assert.notEqual(res.status, 0, "Expected non-zero exit when second struct uses toastSurface without .toastSwipeToDismiss right below a valid toast struct");
+    assert.match(res.output, /\[TOAST_MUST_SUPPORT_SWIPE_DISMISS\]/);
+  });
+
   // Positive 1: Wired with .toastSwipeToDismiss
   withFixture((root) => {
     writeRel(
