@@ -141,6 +141,21 @@ final class ReaderPodAccessibilityAndFuzzUITests: XCTestCase {
             XCTAssertTrue(card.label.contains("Journal \(index)"))
             XCTAssertGreaterThanOrEqual(card.frame.minX, app.frame.minX)
             XCTAssertLessThanOrEqual(card.frame.maxX, app.frame.maxX)
+
+            let moreOptions = app.buttons.matching(identifier: "discover.card.moreOptions")
+                .matching(NSPredicate(format: "label == %@", "More options for Field report \(index)"))
+                .firstMatch
+            if index == 1 || index == 2 {
+                XCTAssertFalse(
+                    moreOptions.exists,
+                    "Compact 2-column gridTile cards omit the 44pt inline moreOptions button (actions live in contextMenu + VoiceOver custom actions)"
+                )
+            } else {
+                XCTAssertTrue(
+                    moreOptions.exists,
+                    "wideFeature and editorialText cards retain the inline moreOptions button"
+                )
+            }
         }
         let first = app.buttons["discover.card.report-0"]
         for _ in 0..<5 {

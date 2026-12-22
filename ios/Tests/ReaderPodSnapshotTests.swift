@@ -2240,4 +2240,125 @@ extension ReaderPodSnapshotTests {
             }
         }
     }
+
+    func testDiscoverGridTileOmitsInlineMoreOptionsAndRendersCompactlyAcrossTraits() throws {
+        XCTAssertFalse(DiscoverEditorialCardView.showsInlineMoreOptionsButton(for: .gridTile(aspectRatio: 1.0)))
+        XCTAssertTrue(DiscoverEditorialCardView.showsInlineMoreOptionsButton(for: .wideFeature(aspectRatio: 1.8, isLeadHero: true)))
+        XCTAssertTrue(DiscoverEditorialCardView.showsInlineMoreOptionsButton(for: .editorialText))
+        XCTAssertEqual(
+            DiscoverEditorialCardView.headlineToMetadataSpacing(for: .gridTile(aspectRatio: 1.0)),
+            DesignTokens.Spacing.xs
+        )
+        XCTAssertEqual(
+            DiscoverEditorialCardView.headlineToMetadataSpacing(for: .wideFeature(aspectRatio: 1.8, isLeadHero: false)),
+            DesignTokens.Spacing.sm
+        )
+
+        let cardWithAuthor = LiveDiscoverCard(
+            catalogItemID: "guardian-1",
+            articleID: "art-guardian-1",
+            canonicalURL: "https://www.theguardian.com/world/2026/story",
+            title: "Short Headline",
+            summary: "Compact summary for hero test.",
+            authors: ["Jane Reporter"],
+            sourceName: "The Guardian",
+            sourceDomain: "theguardian.com",
+            coverImageURL: "https://cdn.example.invalid/cover.jpg",
+            readingTimeMinutes: 7,
+            publisherSiteName: "The Guardian"
+        ).toDiscoverCardItem(index: 0)
+
+        XCTAssertEqual(
+            DiscoverEditorialCardView.gridTileAccessibilityActionTitles(for: cardWithAuthor, isSaved: false, hasLikeAction: true),
+            [
+                String(localized: "Save to Queue"),
+                String(localized: "Recommend More Like This"),
+                String(localized: "Browse Similar Articles"),
+                String(localized: "Hide This Article"),
+                String(localized: "Less from Jane Reporter"),
+                String(localized: "Less from theguardian.com")
+            ]
+        )
+
+        let cardWithoutAuthor = LiveDiscoverCard(
+            catalogItemID: "anon-1",
+            articleID: "art-anon-1",
+            canonicalURL: "https://example.org/story",
+            title: "Short Headline",
+            summary: "",
+            authors: [],
+            sourceName: "Example Journal",
+            sourceDomain: "example.org",
+            coverImageURL: "https://cdn.example.invalid/cover-2.jpg",
+            readingTimeMinutes: 4
+        ).toDiscoverCardItem(index: 1)
+
+        XCTAssertEqual(
+            DiscoverEditorialCardView.gridTileAccessibilityActionTitles(for: cardWithoutAuthor, isSaved: true, hasLikeAction: false),
+            [
+                String(localized: "Remove from Queue"),
+                String(localized: "Browse Similar Articles"),
+                String(localized: "Hide This Article"),
+                String(localized: "Less from example.org")
+            ]
+        )
+
+        // At iPhone 2-up column width (173pt) with a 1:1 square cover (173pt) and 1-line headline,
+        // removing the 44pt inline `···` button eliminates ~28pt of vertical dead air (~221pt vs ~253pt before).
+        let columnWidth: CGFloat = 173
+        let gridTile = DiscoverEditorialCardView(
+            card: cardWithAuthor,
+            style: .gridTile(aspectRatio: 1.0),
+            isSaved: false,
+            onOpen: {},
+            onSave: {},
+            onLike: {},
+            onShowSimilar: {},
+            onNotInterested: { _ in },
+            isLoading: true
+        )
+        let host = UIHostingController(rootView: gridTile.environment(\.dynamicTypeSize, .large))
+        host.view.frame = CGRect(x: 0, y: 0, width: columnWidth, height: 600)
+        host.view.layoutIfNeeded()
+        let measuredHeight = host.sizeThatFits(in: CGSize(width: columnWidth, height: UIView.layoutFittingExpandedSize.height)).height
+        XCTAssertGreaterThan(measuredHeight, columnWidth + 32, "gridTile must include artwork, headline, and metadata")
+        XCTAssertLessThan(
+            measuredHeight,
+            columnWidth + 62,
+            "gridTile metadata row must stay compact (~16pt) without a 44pt inline ellipsis button (measured \(measuredHeight)pt)"
+        )
+
+        // Verify 2-column gridTile pair renders non-blank across all supported light/dark/AX3/iPad traits.
+        let pairRow = HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+            DiscoverEditorialCardView(
+                card: cardWithAuthor,
+                style: .gridTile(aspectRatio: 1.0),
+                isSaved: false,
+                onOpen: {},
+                onSave: {},
+                onLike: {},
+                onShowSimilar: {},
+                onNotInterested: { _ in },
+                isLoading: true
+            )
+            DiscoverEditorialCardView(
+                card: cardWithoutAuthor,
+                style: .gridTile(aspectRatio: 1.0),
+                isSaved: true,
+                onOpen: {},
+                onSave: {},
+                onLike: nil,
+                onShowSimilar: {},
+                onNotInterested: { _ in },
+                isLoading: true
+            )
+        }
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        for trait in multiTraitMatrix {
+            let image = try renderSwiftUIView(pairRow, minHeight: 260, trait: trait)
+            let pixels = try XCTUnwrap(image.cgImage)
+            XCTAssertEqual(image.size.width, trait.size.width, accuracy: 1)
+            XCTAssertGreaterThan(try computePixelLuminanceStdDev(in: pixels), 1, "Discover gridTile pair \(trait.suffix)")
+        }
+    }
 }
