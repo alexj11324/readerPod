@@ -223,3 +223,126 @@ struct TranslationViewportPlannerTests {
         #expect(rssKey == TranslationViewportPlanner.titleCacheLocatorID(articleID: "art-aeon-9242", originalTitle: "  What was coding?\n"))
     }
 }
+
+@Suite("Translation Ordered Top-Down Reveal Buffer Tests")
+struct TranslationOrderedRevealBufferTests {
+
+    @Test("Ahead-of-frontier Batch 1 buffers while Batch 0 is in flight and flushes strictly top-down with 0ms delay when Batch 0 finishes")
+    func parallelBatchesRevealStrictlyTopDown() {
+        var buffer = TranslationOrderedRevealBuffer(batches: [
+            ["p0", "p1", "p2", "p3"],
+            ["p4", "p5", "p6", "p7"]
+        ])
+
+        #expect(buffer.frontierBatchIndex == 0)
+        #expect(buffer.frontierBatchLocatorIDs == Set(["p0", "p1", "p2", "p3"]))
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 0, locatorID: "p0") == true)
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 0, locatorID: "p1") == false)
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 1, locatorID: "p4") == false)
+
+        // Batch 1 arrives and finishes completely before Batch 0 delivers anything -> stays buffered!
+        for idx in 4...7 {
+            let emitted = buffer.receiveBlock(batchIndex: 1, locatorID: "p\(idx)", text: "译文\(idx)")
+            #expect(emitted.isEmpty)
+        }
+        #expect(buffer.finishBatch(batchIndex: 1).isEmpty)
+        #expect(buffer.frontierBatchIndex == 0)
+
+        // Batch 0 delivers p0, p1, p2 sequentially -> reveals immediately in strict order
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p0", text: "译文0") == [
+            RevealedTranslationPair(locatorID: "p0", text: "译文0")
+        ])
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 0, locatorID: "p1") == true)
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p1", text: "译文1") == [
+            RevealedTranslationPair(locatorID: "p1", text: "译文1")
+        ])
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p2", text: "译文2") == [
+            RevealedTranslationPair(locatorID: "p2", text: "译文2")
+        ])
+
+        // Final block of Batch 0 immediately flushes p3 AND buffered Batch 1 (p4..p7) top-down!
+        let finalFlush = buffer.receiveBlock(batchIndex: 0, locatorID: "p3", text: "译文3")
+        #expect(finalFlush.map(\.locatorID) == ["p3", "p4", "p5", "p6", "p7"])
+        #expect(buffer.frontierBatchIndex == 2)
+        #expect(buffer.frontierBatchLocatorIDs.isEmpty)
+        // Idempotent finishBatch after auto-advance
+        #expect(buffer.finishBatch(batchIndex: 0).isEmpty)
+    }
+
+    @Test("Out-of-order SSE blocks within a single batch ([b2, b0, b1]) commit strictly b0 -> b1 -> b2")
+    func withinBatchOutOfOrderBlocksRevealTopDown() {
+        var buffer = TranslationOrderedRevealBuffer(batches: [["b0", "b1", "b2"]])
+
+        // b2 arrives first -> buffered (cannot reveal ahead of b0/b1, and delta for b2 is gated off)
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 0, locatorID: "b2") == false)
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "b2", text: "T2").isEmpty)
+
+        // b0 arrives -> reveals b0 immediately; b2 still waits for b1
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "b0", text: "T0") == [
+            RevealedTranslationPair(locatorID: "b0", text: "T0")
+        ])
+        #expect(buffer.canEmitStreamingDelta(batchIndex: 0, locatorID: "b1") == true)
+
+        // b1 arrives -> flushes b1 then buffered b2 in strict order!
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "b1", text: "T1") == [
+            RevealedTranslationPair(locatorID: "b1", text: "T1"),
+            RevealedTranslationPair(locatorID: "b2", text: "T2")
+        ])
+    }
+
+    @Test("Partial or total failure of Batch 0 never deadlocks buffered Batch 1")
+    func partialAndTotalFailureNeverDeadlockFollowingBatches() {
+        // 1. Partial failure: Batch 0 receives only p0 and p2, then fails/closes while Batch 1 is buffered.
+        var partial = TranslationOrderedRevealBuffer(batches: [
+            ["p0", "p1", "p2", "p3"],
+            ["p4", "p5"]
+        ])
+        #expect(partial.receiveBlock(batchIndex: 1, locatorID: "p4", text: "T4").isEmpty)
+        #expect(partial.receiveBlock(batchIndex: 1, locatorID: "p5", text: "T5").isEmpty)
+        #expect(partial.finishBatch(batchIndex: 1).isEmpty)
+
+        #expect(partial.receiveBlock(batchIndex: 0, locatorID: "p0", text: "T0").map(\.locatorID) == ["p0"])
+        #expect(partial.receiveBlock(batchIndex: 0, locatorID: "p2", text: "T2").isEmpty)
+
+        let unblocked = partial.finishBatch(batchIndex: 0)
+        #expect(unblocked.map(\.locatorID) == ["p2", "p4", "p5"])
+        #expect(partial.frontierBatchIndex == 2)
+
+        // 2. Total failure: Batch 0 delivers 0 blocks and settles -> Batch 1 flushes immediately.
+        var total = TranslationOrderedRevealBuffer(batches: [
+            ["p0", "p1"],
+            ["p2", "p3"]
+        ])
+        #expect(total.receiveBlock(batchIndex: 1, locatorID: "p2", text: "T2").isEmpty)
+        #expect(total.receiveBlock(batchIndex: 1, locatorID: "p3", text: "T3").isEmpty)
+        #expect(total.finishBatch(batchIndex: 1).isEmpty)
+
+        let flushed = total.finishBatch(batchIndex: 0)
+        #expect(flushed.map(\.locatorID) == ["p2", "p3"])
+    }
+
+    @Test("Scroll pivot drain reuses buffered prefetch at or below new anchor without flushing above-viewport blocks")
+    func scrollPivotDrainReusesPrefetchWithoutAboveViewportCLS() {
+        var buffer = TranslationOrderedRevealBuffer(batches: [
+            ["p0", "p1", "p2", "p3"],
+            ["p4", "p5", "p6", "p7"],
+            ["p8", "p9"]
+        ])
+
+        // p2 arrived out-of-order in stalled Batch 0; Batch 1 (p4..p7) fully prefetched into buffer.
+        #expect(buffer.receiveBlock(batchIndex: 0, locatorID: "p2", text: "T2").isEmpty)
+        for idx in 4...7 {
+            #expect(buffer.receiveBlock(batchIndex: 1, locatorID: "p\(idx)", text: "T\(idx)").isEmpty)
+        }
+        #expect(buffer.finishBatch(batchIndex: 1).isEmpty)
+
+        // User scrolls to p4 -> allowed locators are p4..p19.
+        // Must flush p4..p7 in strict order and MUST NOT flush above-viewport p2 (zero CLS)!
+        let allowed = Set((4...19).map { "p\($0)" })
+        let reused = buffer.drainBufferedTranslations(matchingAllowedLocators: allowed)
+        #expect(reused.map(\.locatorID) == ["p4", "p5", "p6", "p7"])
+
+        // Draining again is idempotent (already consumed)
+        #expect(buffer.drainBufferedTranslations(matchingAllowedLocators: allowed).isEmpty)
+    }
+}
