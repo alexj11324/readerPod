@@ -136,4 +136,104 @@ describe("Request-safe single-flight, deferred coalescing, and key mutex", () =>
     await Promise.all([p1, p3]);
     assert.deepEqual(events, ["p1:start", "other:start", "p1:end", "p3:start"]);
   });
+
+  it("IsolateKeyMutex enforces exclusive dead-holder lease recovery, prevents double-wakeup & stale-finally unlock, and respects longer active leases", async () => {
+    const mutex = new IsolateKeyMutex(40);
+    const events = [];
+
+    let releaseDeadHolder;
+    const deadHolderGate = new Promise((resolve) => {
+      releaseDeadHolder = resolve;
+    });
+    let releaseSecond;
+    const secondGate = new Promise((resolve) => {
+      releaseSecond = resolve;
+    });
+
+    // Holder 1 stalls beyond its 40ms lease without releasing.
+    const deadHolder = mutex.run(
+      "host:stalled",
+      async () => {
+        events.push("holder1:start");
+        await deadHolderGate;
+        events.push("holder1:late-finally");
+      },
+      { maxHoldMs: 40 }
+    );
+
+    // Both Waiter 2 and Waiter 3 queue behind Holder 1 -> only ONE wakes when Holder 1's lease expires.
+    const waiter2 = mutex.run(
+      "host:stalled",
+      async () => {
+        events.push("holder2:start");
+        // Even if Holder 1's late finally runs while Holder 2 is in-flight, Holder 3 MUST stay blocked.
+        releaseDeadHolder();
+        await new Promise((r) => setTimeout(r, 25));
+        events.push("holder2:after-late-finally");
+        await secondGate;
+        events.push("holder2:end");
+      },
+      { maxHoldMs: 1_000 }
+    );
+
+    const waiter3 = mutex.run(
+      "host:stalled",
+      async () => {
+        events.push("holder3:start");
+      },
+      { maxHoldMs: 1_000 }
+    );
+
+    // Wait until Waiter 2 takes over after Holder 1 expires (and waitPastDelay so deadHolder's finally also runs while holder2 still holds secondGate).
+    await new Promise((r) => setTimeout(r, 95));
+    assert.ok(events.includes("holder2:start"));
+    assert.ok(events.includes("holder1:late-finally"));
+    assert.ok(events.includes("holder2:after-late-finally"));
+    assert.equal(events.includes("holder3:start"), false, "Stale Holder 1 finally MUST NOT unlock Holder 2 before secondGate");
+
+    releaseSecond();
+    await Promise.all([deadHolder, waiter2, waiter3]);
+    assert.ok(events.indexOf("holder3:start") > events.indexOf("holder2:end"));
+
+    // Shorter waiter maxHoldMs MUST NOT prematurely enter fn() while an active holder is still within its longer lease.
+    let longHolderActive = false;
+    let shortEnteredConcurrently = false;
+    let releaseLong;
+    const longGate = new Promise((resolve) => {
+      releaseLong = resolve;
+    });
+    const longHolder = mutex.run(
+      "host:long",
+      async () => {
+        longHolderActive = true;
+        await longGate;
+        longHolderActive = false;
+      },
+      { maxHoldMs: 500 }
+    );
+    const shortWaiter = mutex.run(
+      "host:long",
+      async () => {
+        if (longHolderActive) shortEnteredConcurrently = true;
+      },
+      { maxHoldMs: 30 }
+    );
+
+    await assert.rejects(shortWaiter, /Timed out waiting for isolate mutex|TimeoutError/);
+    assert.equal(shortEnteredConcurrently, false);
+    releaseLong();
+    await longHolder;
+  });
+
+  it("IsolateSingleFlightCoordinator wakes all sibling followers on leader expiry", async () => {
+    const coordinator = new IsolateSingleFlightCoordinator(30);
+    void coordinator.run("hang", () => new Promise(() => {}));
+    const f1 = coordinator.run("hang", async () => "never");
+    const f2 = coordinator.run("hang", async () => "never");
+    await Promise.all([
+      assert.rejects(f1, /TimeoutError|timed out/),
+      assert.rejects(f2, /TimeoutError|timed out/),
+    ]);
+    assert.equal(coordinator.size, 0);
+  });
 });

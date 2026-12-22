@@ -207,7 +207,15 @@ export class IsolateSingleFlightCoordinator<T> {
         if (this.entries.get(key) === entry) {
           this.entries.delete(key);
         }
-        entry.settled = true;
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.settledOutcome = { settled: false, reason: "waiter_timeout" };
+          const subs = [...entry.subscribers];
+          entry.subscribers.clear();
+          for (const notify of subs) {
+            notify({ settled: false, reason: "waiter_timeout" });
+          }
+        }
         finish({ settled: false, reason: "waiter_timeout" });
       }, remainingMs);
 
@@ -350,7 +358,15 @@ export class IsolateDeferredCoordinator<T> {
         if (this.entries.get(key) === entry) {
           this.entries.delete(key);
         }
-        entry.settled = true;
+        if (!entry.settled) {
+          entry.settled = true;
+          entry.settledValue = null;
+          const subs = [...entry.subscribers];
+          entry.subscribers.clear();
+          for (const notify of subs) {
+            notify(null);
+          }
+        }
         finish(null);
       }, remainingMs);
 
@@ -360,19 +376,23 @@ export class IsolateDeferredCoordinator<T> {
 }
 
 interface MutexWaiter {
-  wake: () => void;
+  maxHoldMs: number;
+  wake: (holderToken: number) => void;
+  fail: (err: Error) => void;
   aborted: () => boolean;
 }
 
 interface MutexState {
   active: boolean;
+  holderToken: number;
   acquiredAtMs: number;
   maxHoldMs: number;
   waiters: MutexWaiter[];
 }
 
 /**
- * Isolate-local per-key FIFO mutex using request-local Promises for queued waiters.
+ * Isolate-local per-key FIFO mutex using request-local Promises for queued waiters
+ * and monotonic holder tokens so stale/expired holders cannot unlock newer owners.
  * Avoids chaining `previous.then(...)` across different Cloudflare Worker requests.
  */
 export class IsolateKeyMutex {
@@ -389,8 +409,9 @@ export class IsolateKeyMutex {
     for (const state of snapshot) {
       const waiters = state.waiters.splice(0, state.waiters.length);
       state.active = false;
+      state.holderToken += 1;
       for (const w of waiters) {
-        w.wake();
+        w.fail(new DOMException("Mutex cleared", "AbortError"));
       }
     }
   }
@@ -400,7 +421,7 @@ export class IsolateKeyMutex {
     fn: () => Promise<T>,
     options?: { maxHoldMs?: number; callerSignal?: AbortSignal }
   ): Promise<T> {
-    const maxHoldMs = Math.max(100, options?.maxHoldMs ?? this.defaultMaxHoldMs);
+    const maxHoldMs = Math.max(10, options?.maxHoldMs ?? this.defaultMaxHoldMs);
     if (options?.callerSignal?.aborted) {
       throw new DOMException("Caller aborted before lock acquisition", "AbortError");
     }
@@ -408,47 +429,36 @@ export class IsolateKeyMutex {
     let state = this.locks.get(key);
     const nowMs = Date.now();
     if (state && state.active && nowMs - state.acquiredAtMs > state.maxHoldMs) {
-      // Previous lock holder was terminated or timed out before releasing.
-      state.active = false;
-      while (state.waiters.length > 0) {
-        const next = state.waiters.shift()!;
-        if (!next.aborted()) {
-          state.active = true;
-          state.acquiredAtMs = nowMs;
-          state.maxHoldMs = maxHoldMs;
-          next.wake();
-          break;
-        }
-      }
-      if (!state.active && state.waiters.length === 0) {
-        this.locks.delete(key);
-        state = undefined;
-      }
+      // Previous lock holder exceeded its lease without releasing; hand off cleanly.
+      this.grantNextOrDelete(key, state);
+      state = this.locks.get(key);
     }
 
+    let myToken: number;
     if (!state) {
+      myToken = 1;
       state = {
         active: true,
+        holderToken: myToken,
         acquiredAtMs: nowMs,
         maxHoldMs,
         waiters: [],
       };
       this.locks.set(key, state);
     } else if (!state.active) {
+      myToken = state.holderToken + 1;
+      state.holderToken = myToken;
       state.active = true;
       state.acquiredAtMs = nowMs;
       state.maxHoldMs = maxHoldMs;
     } else {
-      await this.waitForTurn(key, state, maxHoldMs, options?.callerSignal);
-      state.active = true;
-      state.acquiredAtMs = Date.now();
-      state.maxHoldMs = maxHoldMs;
+      myToken = await this.waitForTurn(key, state, maxHoldMs, options?.callerSignal);
     }
 
     try {
       return await fn();
     } finally {
-      this.release(key, state);
+      this.release(key, state, myToken);
     }
   }
 
@@ -457,8 +467,8 @@ export class IsolateKeyMutex {
     state: MutexState,
     maxHoldMs: number,
     callerSignal?: AbortSignal
-  ): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  ): Promise<number> {
+    return new Promise<number>((resolve, reject) => {
       let done = false;
       let callerAborted = false;
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -471,12 +481,19 @@ export class IsolateKeyMutex {
       };
 
       const waiter: MutexWaiter = {
+        maxHoldMs,
         aborted: () => callerAborted || done,
-        wake: () => {
+        wake: (holderToken: number) => {
           if (done) return;
           done = true;
           cleanup();
-          resolve();
+          resolve(holderToken);
+        },
+        fail: (err: Error) => {
+          if (done) return;
+          done = true;
+          cleanup();
+          reject(err);
         },
       };
 
@@ -492,35 +509,69 @@ export class IsolateKeyMutex {
       };
 
       callerSignal?.addEventListener("abort", onAbort, { once: true });
-      const queueDepthBudget = (state.waiters.length + 1) * maxHoldMs;
-      timer = setTimeout(() => {
-        if (done) return;
-        done = true;
-        cleanup();
-        // Force handoff if holder exceeded lease.
-        if (this.locks.get(key) === state && Date.now() - state.acquiredAtMs > state.maxHoldMs) {
-          state.active = false;
-          this.release(key, state);
-        }
-        resolve();
-      }, Math.max(100, queueDepthBudget));
+
+      const waiterDeadlineMs =
+        Date.now() + Math.max(10, (state.waiters.length + 1) * maxHoldMs);
+
+      const scheduleWatch = () => {
+        const now = Date.now();
+        const leaseRemainingMs = Math.max(1, state.acquiredAtMs + state.maxHoldMs - now);
+        const callerRemainingMs = Math.max(1, waiterDeadlineMs - now);
+        const nextCheckMs = Math.min(leaseRemainingMs + 2, callerRemainingMs);
+        timer = setTimeout(() => {
+          if (done) return;
+          const nowCheck = Date.now();
+          if (
+            this.locks.get(key) === state &&
+            state.active &&
+            nowCheck - state.acquiredAtMs > state.maxHoldMs
+          ) {
+            // Holder lease genuinely expired: hand off exclusively to head live waiter.
+            this.grantNextOrDelete(key, state);
+            if (done) return;
+          }
+          if (nowCheck >= waiterDeadlineMs) {
+            done = true;
+            callerAborted = true;
+            cleanup();
+            if (!state.active && state.waiters.length === 0 && this.locks.get(key) === state) {
+              this.locks.delete(key);
+            }
+            reject(new DOMException("Timed out waiting for isolate mutex", "TimeoutError"));
+            return;
+          }
+          scheduleWatch();
+        }, nextCheckMs);
+      };
 
       state.waiters.push(waiter);
+      scheduleWatch();
     });
   }
 
-  private release(key: string, state: MutexState): void {
+  private grantNextOrDelete(key: string, state: MutexState): void {
     if (this.locks.get(key) !== state) return;
     while (state.waiters.length > 0) {
       const next = state.waiters.shift()!;
       if (!next.aborted()) {
-        next.wake();
+        const nextToken = state.holderToken + 1;
+        state.holderToken = nextToken;
+        state.active = true;
+        state.acquiredAtMs = Date.now();
+        state.maxHoldMs = next.maxHoldMs;
+        next.wake(nextToken);
         return;
       }
     }
     state.active = false;
+    state.holderToken += 1;
     if (this.locks.get(key) === state) {
       this.locks.delete(key);
     }
+  }
+
+  private release(key: string, state: MutexState, expectedToken: number): void {
+    if (this.locks.get(key) !== state || state.holderToken !== expectedToken) return;
+    this.grantNextOrDelete(key, state);
   }
 }
