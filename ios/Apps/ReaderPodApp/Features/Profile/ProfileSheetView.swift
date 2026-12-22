@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// Profile and related screens in Figma:
 /// - 06A Profile & Account (`34:1569`–`34:2561`)
 /// - 06B Subscription Status (`33:1848`)
-/// - 06C Connections, Import a library & API and CLI (`33:422`–`33:1163`)
+/// - 06C Connections, Import a library & Connect AI Agents (MCP) (`33:422`–`33:1163`)
 /// - 06D Dark Mode, Interface Color & App Icon (`34:396`–`34:1375`)
 /// - 06E Customize, Notifications Overview & Writer Notifications (`33:1971`–`33:2682`)
 /// - 13 Language & Audio Settings
@@ -400,12 +400,12 @@ public struct ProfileSheetView: View {
 
                 Text(
                     showUpgrade && store.paidSubscriptionTier == .plus
-                        ? String(localized: "Unlock access to frontier TTS models")
+                        ? String(localized: "Unlock Frontier AI voices (5h/mo) & highest limits")
                         : (
                             store.isReverseTrialActive
                                 ? String(localized: "\(store.trialDaysRemaining) days left · Ends automatically with no charge")
                                 : (showUpgrade
-                                    ? String(localized: "Discover, newsletters, unlimited TTS, frontier voices & translation")
+                                    ? String(localized: "Discover, newsletters, AI voices & higher AI limits")
                                     : String(localized: "Compare plans or restore an existing subscription"))
                         )
                 )
@@ -596,9 +596,9 @@ struct AccountSettingsView: View {
 
     private var deleteAccountAlertMessage: String {
         if isSignedInWithApple {
-            return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.")
+            return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.")
         }
-        return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.")
+        return String(localized: "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.")
     }
 
     private enum AuthProvider {
@@ -637,9 +637,9 @@ struct AccountSettingsView: View {
 
     private var deleteAccountFooterText: String {
         if isSignedInWithApple {
-            return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple.")
+            return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple.")
         }
-        return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription.")
+        return String(localized: "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription.")
     }
 
     private var displayedEmail: String {

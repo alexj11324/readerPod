@@ -465,6 +465,10 @@ extension ArticleReaderView {
 
     func startAudio(startingAt locatorID: String?, expandPlayer: Bool, blocks precomputedBlocks: [ContentBlock]? = nil) {
         guard canRunProseFeature else { return }
+        if AudioPlayerController.directAudioStreamURL(for: liveItem) == nil && !store.hasStandardTTSAccess {
+            store.openSubscriptionPaywall(preferredTier: .plus)
+            return
+        }
         let blocks = precomputedBlocks ?? displayBlocks
         let effectiveLocator = (locatorID == nil && liveItem.progressRatio >= 0.95) ? blocks.first?.locatorID : locatorID
         let mode: AudioTrackMode = store.languagePreferences.ttsFollowsReadingLanguage

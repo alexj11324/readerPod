@@ -140,6 +140,11 @@ public final class AudioPlayerController: NSObject {
     public var selectedVoiceName: String = TTSVoiceCatalog.defaultVoice(forLanguageCode: "en").displayName
     /// Exact resolved voice currently driving narration (`nil` when unavailable, failed, or direct audio stream).
     public private(set) var activeVoice: TTSVoiceOption? = nil
+    /// Transient, in-memory-only account key for Pro/Trial sessions whose monthly Frontier TTS
+    /// budget has been exhausted. Never persisted to `UserDefaults`; cleared on account change or
+    /// explicit `selectVoice(_:forLanguageCode:)` so subsequent blocks reuse Standard voices cleanly
+    /// without re-hitting Edge HTTP 402 on every paragraph or clobbering the user's Frontier preference.
+    private var frontierQuotaFallbackAccountKey: String? = nil
     public var previewState: VoicePreviewState = .idle
     public var previewingVoiceID: String? {
         switch previewState {
@@ -428,6 +433,11 @@ public final class AudioPlayerController: NSObject {
         startingAtLocatorID: String? = nil
     ) {
         guard keepArticleSpeechInCurrentSession() else { return }
+        let directStreamURL = Self.directAudioStreamURL(for: item)
+        if directStreamURL == nil, let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+            store.openSubscriptionPaywall(preferredTier: .plus)
+            return
+        }
         let previousMode = audioMode
         let previousTarget = self.targetLanguage
         self.targetLanguage = targetLanguage
@@ -450,7 +460,7 @@ public final class AudioPlayerController: NSObject {
         presentedPlaybackAlert = nil
         pendingBlockStartOffset = 0
 
-        if let streamURL = Self.directAudioStreamURL(for: item) {
+        if let streamURL = directStreamURL {
             let startingSeconds: Double
             if let startingAtLocatorID,
                let segment = item.transcriptSegments.first(where: { $0.locatorID == startingAtLocatorID }) {
@@ -699,24 +709,18 @@ public final class AudioPlayerController: NSObject {
         let preferenceLanguage = TTSVoiceCatalog.normalizedLanguageCode(languageCode ?? currentLanguage)
         guard TTSVoiceCatalog.isVoiceAvailable(voice), voice.supports(languageCode: preferenceLanguage) else { return }
         if voice.provider.tier == .premium, ReaderPodAppStore.current?.hasFrontierTTSAccess != true {
-            if let store = ReaderPodAppStore.current {
-                let hadRootAudioSheet = store.isPresentingRootAudioSheet
-                store.isPresentingRootAudioSheet = false
-                if hadRootAudioSheet {
-                    Task { @MainActor in
-                        try? await Task.sleep(for: .milliseconds(380))
-                        store.openSubscriptionPaywall(preferredTier: .pro)
-                    }
-                } else {
-                    store.openSubscriptionPaywall(preferredTier: .pro)
-                }
-            }
+            presentTTSPaywall(preferredTier: .pro)
+            return
+        }
+        if voice.provider.tier == .enhanced, let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+            presentTTSPaywall(preferredTier: .plus)
             return
         }
         // Persist against the signed-in account when available, or fall back to local preference storage
         // so selecting a voice before sign-in completes never silently drops after the picker dismisses.
         let accountID = LiveServicesManager.productReadLease?.subject ?? TTSVoiceCatalog.localFallbackAccountID
         TTSVoiceCatalog.setExplicitVoice(voice, forLanguageCode: preferenceLanguage, accountID: accountID)
+        frontierQuotaFallbackAccountKey = nil
         stopVoicePreview()
         guard preferenceLanguage == currentLanguage, !isPlayingRemoteStream else { return }
         let shouldResume = isPlaying || wasPlayingBeforePreview
@@ -768,6 +772,21 @@ public final class AudioPlayerController: NSObject {
         previewSynthTask = Task { @MainActor [weak self] in
             guard let self else { return }
             guard !Task.isCancelled, self.previewState == .loading(voice.id) else { return }
+            if let store = ReaderPodAppStore.current, !store.hasStandardTTSAccess {
+                let isFrontier = voice.provider.tier == .premium
+                self.previewState = .failed(
+                    voice.id,
+                    .admission(
+                        .tierRequired(
+                            requiredTier: isFrontier ? .pro : .plus,
+                            currentTier: .free,
+                            code: isFrontier ? "FRONTIER_TTS_REQUIRES_PRO" : "STANDARD_TTS_REQUIRES_PLUS",
+                            serverMessage: nil
+                        )
+                    )
+                )
+                return
+            }
             guard let lease = LiveServicesManager.productReadLease else {
                 self.previewState = .failed(voice.id, .retryable(String(localized: "Sign in to preview this voice.")))
                 return
@@ -1086,6 +1105,7 @@ public final class AudioPlayerController: NSObject {
     private func keepArticleSpeechInCurrentSession() -> Bool {
         guard let articleSpeechLease else { return true }
         guard LiveServicesManager.productReadLease == articleSpeechLease else {
+            frontierQuotaFallbackAccountKey = nil
             stop()
             return false
         }
@@ -1746,6 +1766,15 @@ public final class AudioPlayerController: NSObject {
                             startOffset: safeStartOffset
                         )
                     case .failure(let quotaError):
+                        if self.tryFallbackToStandardVoiceAfterFrontierQuota(
+                            quotaError,
+                            requestedVoice: selectedVoice,
+                            text: text,
+                            blockIdx: blockIdx,
+                            language: activeLang
+                        ) {
+                            return
+                        }
                         self.finishCloudTTSFailure(.admission(quotaError))
                     case nil:
                         self.startStreamingBlock(
@@ -1918,6 +1947,15 @@ public final class AudioPlayerController: NSObject {
                     return
                 }
                 if let quotaError {
+                    if self.tryFallbackToStandardVoiceAfterFrontierQuota(
+                        quotaError,
+                        requestedVoice: voice,
+                        text: text,
+                        blockIdx: blockIdx,
+                        language: language
+                    ) {
+                        return
+                    }
                     self.finishCloudTTSFailure(.admission(quotaError))
                     return
                 }
@@ -2114,13 +2152,106 @@ public final class AudioPlayerController: NSObject {
         }
     }
 
-    private func narrationVoice(for language: String) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
+    private func presentTTSPaywall(preferredTier: SubscriptionTier) {
+        guard let store = ReaderPodAppStore.current else { return }
+        let hadRootAudioSheet = store.isPresentingRootAudioSheet
+        store.isPresentingRootAudioSheet = false
+        if hadRootAudioSheet {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(380))
+                store.openSubscriptionPaywall(preferredTier: preferredTier)
+            }
+        } else {
+            store.openSubscriptionPaywall(preferredTier: preferredTier)
+        }
+    }
+
+    private func normalizedNarrationAccountKey(_ accountID: String?) -> String {
+        accountID ?? TTSVoiceCatalog.localFallbackAccountID
+    }
+
+    func isUsingTransientFrontierQuotaFallback(for accountID: String? = LiveServicesManager.productReadLease?.subject) -> Bool {
+        guard let fallbackAccount = frontierQuotaFallbackAccountKey else { return false }
+        let currentAccount = normalizedNarrationAccountKey(accountID)
+        if fallbackAccount != currentAccount {
+            frontierQuotaFallbackAccountKey = nil
+            return false
+        }
+        return true
+    }
+
+    func resolveTransientStandardFallback(
+        for quotaError: EdgeQuotaError,
+        requestedVoice: TTSVoiceOption,
+        language: String,
+        accountID: String? = LiveServicesManager.productReadLease?.subject
+    ) -> TTSVoiceOption? {
+        guard requestedVoice.provider.tier == .premium,
+              case .quotaExceeded = quotaError,
+              ReaderPodAppStore.current?.hasStandardTTSAccess == true else {
+            return nil
+        }
+        let previousFallback = frontierQuotaFallbackAccountKey
+        frontierQuotaFallbackAccountKey = normalizedNarrationAccountKey(accountID)
+        if let resolved = try? narrationVoice(for: language, accountID: accountID).get(),
+           resolved.provider.tier == .enhanced {
+            return resolved
+        }
+        if let catalogStandard = RemoteVoiceCatalog.shared.standardVoice(forLanguageCode: language) {
+            return catalogStandard
+        }
+        frontierQuotaFallbackAccountKey = previousFallback
+        return nil
+    }
+
+    private func tryFallbackToStandardVoiceAfterFrontierQuota(
+        _ quotaError: EdgeQuotaError,
+        requestedVoice: TTSVoiceOption,
+        text: String,
+        blockIdx: Int,
+        language: String
+    ) -> Bool {
+        guard let fallbackStandard = resolveTransientStandardFallback(
+            for: quotaError,
+            requestedVoice: requestedVoice,
+            language: language
+        ) else {
+            return false
+        }
+        Self.logger.info(
+            "Frontier TTS quota exhausted for \(requestedVoice.id, privacy: .public); continuing with Standard voice \(fallbackStandard.id, privacy: .public)"
+        )
+        LiveServicesManager.track("tts_voice_fallback", properties: [
+            "voice_id": requestedVoice.id,
+            "requested_provider": requestedVoice.provider.rawValue,
+            "resolved_provider": fallbackStandard.provider.rawValue,
+            "reason": "frontier_quota_exhausted"
+        ])
+        activeVoice = fallbackStandard
+        selectedVoiceName = fallbackStandard.displayName
+        cancelAllPrefetches()
+        startStreamingBlock(
+            text: text,
+            blockIdx: blockIdx,
+            voice: fallbackStandard,
+            language: language,
+            attempt: 1
+        )
+        return true
+    }
+
+    func narrationVoice(
+        for language: String,
+        accountID: String? = LiveServicesManager.productReadLease?.subject
+    ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
         let store = ReaderPodAppStore.current
+        let frontierAllowed = (store?.hasFrontierTTSAccess == true) && !isUsingTransientFrontierQuotaFallback(for: accountID)
         return TTSVoiceCatalog.playbackVoice(
             forLanguageCode: language,
-            accountID: LiveServicesManager.productReadLease?.subject,
-            frontierAllowed: store?.hasFrontierTTSAccess == true,
-            prefersFrontierByDefault: store?.paidSubscriptionTier == .pro
+            accountID: accountID,
+            standardAllowed: store?.hasStandardTTSAccess ?? true,
+            frontierAllowed: frontierAllowed,
+            prefersFrontierByDefault: (store?.paidSubscriptionTier == .pro) && frontierAllowed
         )
     }
 

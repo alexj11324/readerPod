@@ -719,12 +719,25 @@ public enum TTSVoiceCatalog {
     static func playbackVoice(
         forLanguageCode code: String,
         accountID: String?,
+        standardAllowed: Bool = true,
         frontierAllowed: Bool,
         prefersFrontierByDefault: Bool,
         explicitPreferences: Data? = nil,
         defaults: UserDefaults = .standard,
         catalog: RemoteVoiceCatalog = .shared
     ) -> Result<TTSVoiceOption, AudioPlaybackFailure> {
+        if !standardAllowed && !frontierAllowed {
+            return .failure(
+                .admission(
+                    .tierRequired(
+                        requiredTier: .plus,
+                        currentTier: .free,
+                        code: "STANDARD_TTS_REQUIRES_PLUS",
+                        serverMessage: nil
+                    )
+                )
+            )
+        }
         let language = normalizedLanguageCode(code)
         let voices = catalog.voices(forLanguageCode: language)
             .filter { $0.supports(languageCode: language) }
@@ -1066,7 +1079,7 @@ public struct VoicePickerSheet: View {
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Tier Filter Pills — All Voices, Premium (metered AI), Enhanced (unlimited Pro).
+                // Tier Filter Pills — All Voices, Frontier (Pro · 5h/mo), Standard (Plus & Pro · Unlimited).
                 if availableTiers.count > 1 {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -1133,16 +1146,21 @@ public struct VoicePickerSheet: View {
                                 let isLoadingPreview = controller.previewState == .loading(voice.id)
                                 let isPlayingPreview = controller.previewState == .playing(voice.id)
                                 let isFrontierVoice = voice.provider.tier == .premium
+                                let canUseStandard = ReaderPodAppStore.current?.hasStandardTTSAccess ?? false
                                 let canUseFrontier = ReaderPodAppStore.current?.hasFrontierTTSAccess ?? false
-                                let isFrontierLocked = isFrontierVoice && !canUseFrontier
-                                let isSelected = !isFrontierLocked
+                                let isVoiceLocked = isFrontierVoice ? !canUseFrontier : !canUseStandard
+                                let requiredTier: SubscriptionTier = isFrontierVoice ? .pro : .plus
+                                let badgeTitle: String = isFrontierVoice
+                                    ? voice.provider.badgeLabel
+                                    : (isVoiceLocked ? String(localized: "PLUS") : voice.provider.badgeLabel)
+                                let isSelected = !isVoiceLocked
                                     && (controller.activeVoice?.id == voice.id
                                         || controller.activeVoice?.providerVoiceID.caseInsensitiveCompare(voice.providerVoiceID) == .orderedSame
                                         || (controller.activeVoice == nil && !controller.selectedVoiceName.isEmpty && controller.selectedVoiceName == voice.displayName))
 
                                 HStack(spacing: 12) {
                                     Button {
-                                        if isFrontierLocked {
+                                        if isVoiceLocked {
                                             controller.cancelPreviewWithoutResuming()
                                             let hostDismiss = dismissHostBeforePaywall
                                             dismiss()
@@ -1154,7 +1172,7 @@ public struct VoicePickerSheet: View {
                                                 // Let the nested VoicePickerSheet + FullAudioPlayerSheet finish dismissing
                                                 // before opening the root ProPaywall sheet so UIKit never drops it.
                                                 try? await Task.sleep(for: .milliseconds(380))
-                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                                                ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: requiredTier)
                                             }
                                         } else {
                                             controller.selectVoice(voice, forLanguageCode: activeLanguageCode)
@@ -1171,7 +1189,7 @@ public struct VoicePickerSheet: View {
                                                 seed: voice.orbSeed,
                                                 isAnimating: isSelected && controller.isPlaying
                                             )
-                                            .opacity(isFrontierLocked ? 0.65 : 1.0)
+                                            .opacity(isVoiceLocked ? 0.65 : 1.0)
 
                                             VStack(alignment: .leading, spacing: 3) {
                                                 HStack(spacing: 6) {
@@ -1180,11 +1198,11 @@ public struct VoicePickerSheet: View {
                                                         .foregroundStyle(.primary)
                                                         .lineLimit(1)
                                                     HStack(spacing: 3) {
-                                                        if isFrontierLocked {
+                                                        if isVoiceLocked {
                                                             Image(systemName: "lock.fill")
                                                                 .font(.caption2.weight(.semibold))
                                                         }
-                                                        Text(voice.provider.badgeLabel)
+                                                        Text(badgeTitle)
                                                             .font(.caption2.weight(.semibold))
                                                     }
                                                     .foregroundStyle(isFrontierVoice ? Color(red: 0.72, green: 0.48, blue: 0.06) : Color.secondary)
@@ -1278,7 +1296,7 @@ public struct VoicePickerSheet: View {
                 isActivePresenter: controller.isVoicePickerVisible,
                 showChooseVoiceButton: false,
                 onChooseVoice: {},
-                onUpgrade: {
+                onUpgrade: { targetTier in
                     controller.cancelPreviewWithoutResuming()
                     let hostDismiss = dismissHostBeforePaywall
                     dismiss()
@@ -1288,7 +1306,7 @@ public struct VoicePickerSheet: View {
                     hostDismiss?()
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(380))
-                        ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                        ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: targetTier)
                     }
                 }
             )
@@ -1313,6 +1331,7 @@ public struct VoicePickerSheet: View {
                 }
                 if previewFailure?.failure.showsUpgradeAction == true && ReaderPodAppStore.current?.paidSubscriptionTier != .pro {
                     Button("Upgrade") {
+                        let targetTier = previewFailure?.failure.preferredUpgradeTier ?? .plus
                         controller.cancelPreviewWithoutResuming()
                         let hostDismiss = dismissHostBeforePaywall
                         dismiss()
@@ -1322,7 +1341,7 @@ public struct VoicePickerSheet: View {
                         hostDismiss?()
                         Task { @MainActor in
                             try? await Task.sleep(for: .milliseconds(380))
-                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                            ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: targetTier)
                         }
                     }
                 }

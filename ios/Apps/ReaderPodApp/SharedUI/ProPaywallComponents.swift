@@ -226,14 +226,39 @@ struct PaywallRedemptionToastBanner: View {
 
 enum PaywallTierAvailability: Equatable, Sendable {
     case included
-    case limited
     case unavailable
+    case unlimited
+    case count(Int)
+    case perDay(Int)
+    case perMonth(Int)
+    case hoursPerMonth(Int)
+
+    var displayText: String? {
+        switch self {
+        case .included, .unavailable:
+            return nil
+        case .unlimited:
+            return String(localized: "Unlimited")
+        case .count(let value):
+            return value.formatted(.number)
+        case .perDay(let value):
+            return String(localized: "\(value)/day")
+        case .perMonth(let value):
+            return String(localized: "\(value)/mo")
+        case .hoursPerMonth(let value):
+            return String(localized: "\(value)h/mo")
+        }
+    }
 
     var accessibilityDescription: String {
         switch self {
         case .included: return String(localized: "Included")
-        case .limited: return String(localized: "Limited")
         case .unavailable: return String(localized: "Not included")
+        case .unlimited: return String(localized: "Unlimited")
+        case .count(let value): return value.formatted(.number)
+        case .perDay(let value): return String(localized: "\(value) per day")
+        case .perMonth(let value): return String(localized: "\(value) per month")
+        case .hoursPerMonth(let value): return String(localized: "\(value) hours per month")
         }
     }
 }
@@ -247,7 +272,9 @@ struct PaywallComparisonRow: Identifiable, Sendable {
 }
 
 struct ProComparisonSheetView: View {
-    private let tierColumnWidth: CGFloat = 50
+    private let tierColumnWidth: CGFloat = 58
+
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     let rows: [PaywallComparisonRow]
     let onDismiss: () -> Void
@@ -255,59 +282,69 @@ struct ProComparisonSheetView: View {
     var body: some View {
         NavigationStack {
             ScrollView(.vertical, showsIndicators: true) {
-                VStack(spacing: DesignTokens.Spacing.xl) {
+                VStack(spacing: DesignTokens.Spacing.lg) {
                     VStack(spacing: DesignTokens.Spacing.xs) {
                         Text("Compare Plans")
                             .font(DesignTokens.Typography.editorialTitle(size: 28))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
 
-                        Text("Plus unlocks Discover, newsletter forwarding & expanded AI. Pro adds Frontier AI voices.")
+                        Text("Plus includes Discover, newsletters, unlimited Standard AI voices & higher limits. Pro includes 5h\u{2060}/\u{2060}mo of Frontier AI voices.")
                             .font(DesignTokens.Typography.subheadline)
                             .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                             .multilineTextAlignment(.center)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(.top, DesignTokens.Spacing.sm)
 
                     VStack(spacing: 0) {
-                        HStack(spacing: DesignTokens.Spacing.xs) {
-                            Text("Features")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                            Spacer(minLength: DesignTokens.Spacing.xs)
-                            Text("Free")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
-                                .frame(width: tierColumnWidth)
-                            Text(verbatim: "Plus")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: tierColumnWidth)
-                            Text(verbatim: "Pro")
-                                .font(DesignTokens.Typography.captionSemibold)
-                                .foregroundStyle(.white)
-                                .frame(width: tierColumnWidth)
-                        }
-                        .padding(.horizontal, DesignTokens.Spacing.lg)
-                        .padding(.vertical, DesignTokens.Spacing.md)
-
-                        ForEach(rows) { row in
+                        if !dynamicTypeSize.isAccessibilitySize {
                             HStack(spacing: DesignTokens.Spacing.xs) {
-                                Text(row.feature)
-                                    .font(DesignTokens.Typography.footnote)
-                                    .foregroundStyle(.white.opacity(0.92))
-                                    .fixedSize(horizontal: false, vertical: true)
+                                Text("Features")
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
                                 Spacer(minLength: DesignTokens.Spacing.xs)
-                                comparisonCell(row.free, opacity: 0.65)
-                                comparisonCell(row.plus, opacity: 0.88)
-                                comparisonCell(row.pro, opacity: 1.0)
+                                Text("Free")
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(width: tierColumnWidth)
+                                Text(verbatim: "Plus")
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                    .foregroundStyle(.white.opacity(0.88))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(width: tierColumnWidth)
+                                Text(verbatim: "Pro")
+                                    .font(DesignTokens.Typography.captionSemibold)
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                                    .frame(width: tierColumnWidth)
                             }
-                            .padding(.horizontal, DesignTokens.Spacing.lg)
-                            .padding(.vertical, DesignTokens.Spacing.sm + 1)
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel(
-                                "\(String(localized: row.feature)): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
-                            )
+                            .padding(.horizontal, DesignTokens.Spacing.md)
+                            .padding(.vertical, DesignTokens.Spacing.md)
+
+                            Rectangle()
+                                .fill(Color.white.opacity(0.08))
+                                .frame(height: DesignTokens.Border.hairline)
+                                .padding(.horizontal, DesignTokens.Spacing.md)
+                        }
+
+                        ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                            if index > 0 {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.06))
+                                    .frame(height: DesignTokens.Border.hairline)
+                                    .padding(.horizontal, DesignTokens.Spacing.md)
+                            }
+
+                            if dynamicTypeSize.isAccessibilitySize {
+                                accessibilityRow(row)
+                            } else {
+                                tabularRow(row)
+                            }
                         }
                     }
                     .padding(.vertical, DesignTokens.Spacing.xs)
@@ -319,6 +356,13 @@ struct ProComparisonSheetView: View {
                         RoundedRectangle(cornerRadius: DesignTokens.Radius.xl, style: .continuous)
                             .strokeBorder(DesignTokens.Colors.obsidianBorder, lineWidth: DesignTokens.Border.hairline)
                     )
+
+                    Text("New accounts include a 7-day complimentary trial. When Frontier AI voice hours are used, playback automatically continues with unlimited Standard AI voices.")
+                        .font(DesignTokens.Typography.footnote)
+                        .foregroundStyle(DesignTokens.Colors.obsidianMutedText)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, DesignTokens.Spacing.sm)
                 }
                 .padding(DesignTokens.Spacing.lg)
             }
@@ -334,6 +378,72 @@ struct ProComparisonSheetView: View {
         .preferredColorScheme(.dark)
     }
 
+    private func tabularRow(_ row: PaywallComparisonRow) -> some View {
+        HStack(alignment: .center, spacing: DesignTokens.Spacing.xs) {
+            Text(row.feature)
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(.white.opacity(0.92))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: DesignTokens.Spacing.xs)
+            comparisonCell(row.free, opacity: 0.70)
+            comparisonCell(row.plus, opacity: 0.90)
+            comparisonCell(row.pro, opacity: 1.0)
+        }
+        .padding(.horizontal, DesignTokens.Spacing.md)
+        .padding(.vertical, DesignTokens.Spacing.sm + 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(String(localized: row.feature)): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
+        )
+    }
+
+    private func accessibilityRow(_ row: PaywallComparisonRow) -> some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+            Text(row.feature)
+                .font(DesignTokens.Typography.subheadlineSemibold)
+                .foregroundStyle(.white)
+                .fixedSize(horizontal: false, vertical: true)
+
+            accessibilityTierLine(title: String(localized: "Free"), availability: row.free, opacity: 0.72)
+            accessibilityTierLine(title: "Plus", availability: row.plus, opacity: 0.90)
+            accessibilityTierLine(title: "Pro", availability: row.pro, opacity: 1.0)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.vertical, DesignTokens.Spacing.md)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(
+            "\(String(localized: row.feature)): Free \(row.free.accessibilityDescription), Plus \(row.plus.accessibilityDescription), Pro \(row.pro.accessibilityDescription)"
+        )
+    }
+
+    private func accessibilityTierLine(
+        title: String,
+        availability: PaywallTierAvailability,
+        opacity: Double
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.sm) {
+            Text(title)
+                .font(DesignTokens.Typography.footnote)
+                .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            if let valueText = availability.displayText {
+                Text(valueText)
+                    .font(DesignTokens.Typography.footnote.weight(.semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(opacity))
+            } else if availability == .included {
+                Image(systemName: "checkmark")
+                    .font(DesignTokens.Typography.footnote.weight(.semibold))
+                    .foregroundStyle(.white.opacity(opacity))
+            } else {
+                Text(verbatim: "—")
+                    .font(DesignTokens.Typography.footnote.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+            }
+        }
+    }
+
     @ViewBuilder
     private func comparisonCell(_ availability: PaywallTierAvailability, opacity: Double) -> some View {
         Group {
@@ -342,19 +452,21 @@ struct ProComparisonSheetView: View {
                 Image(systemName: "checkmark")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(.white.opacity(opacity))
-            case .limited:
-                Text("Limited")
-                    .font(DesignTokens.Typography.badge)
-                    .foregroundStyle(.white.opacity(max(opacity, 0.72)))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
             case .unavailable:
                 Text(verbatim: "—")
                     .font(DesignTokens.Typography.captionSemibold)
                     .foregroundStyle(DesignTokens.Colors.obsidianSecondaryText)
+            case .unlimited, .count, .perDay, .perMonth, .hoursPerMonth:
+                Text(availability.displayText ?? "")
+                    .font(DesignTokens.Typography.badge)
+                    .monospacedDigit()
+                    .foregroundStyle(.white.opacity(max(opacity, 0.78)))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+                    .allowsTightening(true)
             }
         }
-        .frame(width: tierColumnWidth)
+        .frame(width: tierColumnWidth, alignment: .center)
     }
 }
 

@@ -5489,144 +5489,6 @@
         }
       }
     },
-    "API Access": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API Access"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Acceso a la API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Accès API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API アクセス"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 액세스"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 访问"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 存取"
-          }
-        }
-      }
-    },
-    "API Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token de API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeton API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークン"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 權杖"
-          }
-        }
-      }
-    },
-    "API Tokens": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API Tokens"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tokens de API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jetons API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークン"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 權杖"
-          }
-        }
-      }
-    },
     "ARTICLE": {
       "localizations": {
         "en": {
@@ -8273,52 +8135,6 @@
         }
       }
     },
-    "All Plus features and frontier TTS models are unlocked on your account.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "All Plus features and frontier TTS models are unlocked on your account."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Todas las funciones Plus y los modelos TTS avanzados están desbloqueados en tu cuenta."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toutes les fonctionnalités Plus et les modèles TTS avancés sont débloqués sur votre compte."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このアカウントではすべての Plus 機能と最先端 TTS モデルが利用できます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "모든 Plus 기능과 최신 TTS 모델이 계정에 잠금 해제되었습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的账户已解锁全部 Plus 功能及前沿 TTS 语音模型。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的帳號已解鎖所有 Plus 功能與前瞻語音朗讀模型。"
-          }
-        }
-      }
-    },
     "All Tags": {
       "localizations": {
         "en": {
@@ -9143,52 +8959,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "不限長度"
-          }
-        }
-      }
-    },
-    "Any script, integration, or agent using this token will immediately lose access to your ReaderPod account.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Any script, integration, or agent using this token will immediately lose access to your ReaderPod account."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cualquier script, integración o agente que use este token perderá inmediatamente el acceso a tu cuenta de ReaderPod."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tout script, intégration ou agent utilisant ce jeton perdra immédiatement l’accès à votre compte ReaderPod."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このトークンを使用しているスクリプト、連携ツール、またはエージェントは、ReaderPod アカウントへのアクセスを直ちに失います。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 토큰을 사용하는 모든 스크립트, 연동 서비스, 에이전트는 즉시 ReaderPod 계정에 접근할 수 없게 됩니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任何使用此令牌的脚本、集成或 AI 代理都将立即失去对你的 ReaderPod 账户的访问权限。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "任何使用此權杖的指令碼、整合服務或代理程式都將立即失去對你 ReaderPod 帳號的存取權限。"
           }
         }
       }
@@ -17622,52 +17392,6 @@
         }
       }
     },
-    "Connect Claude Code, Cursor, or Antigravity to your ReaderPod library, highlights, and Folio Memory. Replace <YOUR_API_TOKEN> with a personal API token created above.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connect Claude Code, Cursor, or Antigravity to your ReaderPod library, highlights, and Folio Memory. Replace <YOUR_API_TOKEN> with a personal API token created above."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conecta Claude Code, Cursor o Antigravity a tu biblioteca de ReaderPod, destacados y memoria de Folio. Sustituye <YOUR_API_TOKEN> por un token personal creado arriba."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connectez Claude Code, Cursor ou Antigravity à votre bibliothèque ReaderPod, vos surlignages et votre mémoire Folio. Remplacez <YOUR_API_TOKEN> par un jeton personnel créé ci-dessus."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Claude Code、Cursor、Antigravity を ReaderPod のライブラリ、ハイライト、Folio メモリに接続できます。<YOUR_API_TOKEN> は上で作成した個人 API トークンに置き換えてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Claude Code, Cursor 또는 Antigravity를 ReaderPod 라이브러리, 하이라이트 및 Folio 메모리에 연결하세요. <YOUR_API_TOKEN>을 위에서 생성한 개인 API 토큰으로 바꾸세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将 Claude Code、Cursor 或 Antigravity 连接到你的 ReaderPod 书库、划线和 Folio 记忆。请将 <YOUR_API_TOKEN> 替换为上方创建的个人 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "將 Claude Code、Cursor 或 Antigravity 連接到你的 ReaderPod 書庫、畫線與 Folio 記憶。請將 <YOUR_API_TOKEN> 替換為上方建立的個人 API 權杖。"
-          }
-        }
-      }
-    },
     "Connect Gmail": {
       "localizations": {
         "en": {
@@ -19600,52 +19324,6 @@
         }
       }
     },
-    "Copied Command": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copied Command"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Comando copiado"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Commande copiée"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コマンドをコピーしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "명령어 복사됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已复制命令"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已複製指令"
-          }
-        }
-      }
-    },
     "Copied Configuration": {
       "localizations": {
         "en": {
@@ -19780,52 +19458,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已複製 ReaderPod 電子郵件"
-          }
-        }
-      }
-    },
-    "Copied Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copied Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token copiado"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeton copié"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンをコピーしました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 복사됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已复制令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "已複製權杖"
           }
         }
       }
@@ -20102,52 +19734,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "全部複製"
-          }
-        }
-      }
-    },
-    "Copy Command": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy Command"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copiar comando"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copier la commande"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "コマンドをコピー"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "명령어 복사"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "复制命令"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "複製指令"
           }
         }
       }
@@ -20516,52 +20102,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "複製 ReaderPod 轉寄電子郵件"
-          }
-        }
-      }
-    },
-    "Copy Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copy Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copiar token"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Copier le jeton"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンをコピー"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 복사"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "复制令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "複製權杖"
           }
         }
       }
@@ -22466,98 +22006,6 @@
         }
       }
     },
-    "Couldn't revoke your personal API tokens (HTTP %lld). Your account was not deleted — please try again.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn't revoke your personal API tokens (HTTP %lld). Your account was not deleted — please try again."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron revocar tus tokens personales de API (HTTP %lld). Tu cuenta no se eliminó; inténtalo de nuevo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de révoquer vos jetons API personnels (HTTP %lld). Votre compte n’a pas été supprimé — veuillez réessayer."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パーソナル API トークンを失効できませんでした（HTTP %lld）。アカウントは削除されていません。もう一度お試しください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "개인 API 토큰을 폐기할 수 없습니다(HTTP %lld). 계정은 삭제되지 않았으니 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法撤销你的个人 API 令牌（HTTP %lld）。你的账户尚未删除，请重试。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法撤銷你的個人 API 權杖（HTTP %lld）。你的帳號未被刪除，請再試一次。"
-          }
-        }
-      }
-    },
-    "Couldn't revoke your personal API tokens. Your account was not deleted — please try again.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn't revoke your personal API tokens. Your account was not deleted — please try again."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron revocar tus tokens personales de API. Tu cuenta no se eliminó; inténtalo de nuevo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de révoquer vos jetons API personnels. Votre compte n’a pas été supprimé — veuillez réessayer."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パーソナル API トークンを失効できませんでした。アカウントは削除されていません。もう一度お試しください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "개인 API 토큰을 폐기할 수 없습니다. 계정은 삭제되지 않았으니 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法撤销你的个人 API 令牌。你的账户尚未删除，请重试。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法撤銷你的個人 API 權杖。你的帳號未被刪除，請再試一次。"
-          }
-        }
-      }
-    },
     "Couldn't subscribe to \"%@\". Please verify the feed URL and try again.": {
       "localizations": {
         "en": {
@@ -23106,52 +22554,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "無法建立權杖，請再試一次。"
-          }
-        }
-      }
-    },
-    "Couldn’t load API tokens. Check your connection and try again.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn’t load API tokens. Check your connection and try again."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron cargar los tokens de API. Comprueba tu conexión e inténtalo de nuevo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de charger les jetons API. Vérifiez votre connexion et réessayez."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを読み込めませんでした。接続を確認してもう一度お試しください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 불러올 수 없습니다. 연결 상태를 확인한 후 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载 API 令牌。请检查网络后重试。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法載入 API 權杖。請檢查網路連線後再試一次。"
           }
         }
       }
@@ -23708,98 +23110,6 @@
         }
       }
     },
-    "Create Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Create Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Crear token"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Créer un jeton"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンを作成"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 생성"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "创建令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "建立權杖"
-          }
-        }
-      }
-    },
-    "Create a personal token to access your ReaderPod library from REST API scripts, cURL, or AI agents.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Create a personal token to access your ReaderPod library from REST API scripts, cURL, or AI agents."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Crea un token personal para acceder a tu biblioteca de ReaderPod desde scripts de API REST, cURL o agentes de IA."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Créez un jeton personnel pour accéder à votre bibliothèque ReaderPod depuis des scripts REST API, cURL ou des agents IA."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API スクリプト、cURL、または AI エージェントから ReaderPod ライブラリにアクセスするためのパーソナルトークンを作成します。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 스크립트, cURL 또는 AI 에이전트에서 ReaderPod 라이브러리에 접근할 수 있는 개인 토큰을 생성하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "创建个人令牌，即可通过 REST API 脚本、cURL 或 AI 代理访问你的 ReaderPod 资料库。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "建立個人權杖，透過 REST API 指令碼、cURL 或 AI 代理程式存取你的 ReaderPod 資料庫。"
-          }
-        }
-      }
-    },
     "Create a searchable transcript to read along or jump to any moment.": {
       "localizations": {
         "en": {
@@ -23842,52 +23152,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "產生可搜尋的逐字稿，方便同步閱讀或跳至任意時間點。"
-          }
-        }
-      }
-    },
-    "Creating Token…": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Creating Token…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Creando token…"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Création du jeton…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンを作成中…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 생성 중…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在创建令牌…"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在建立權杖…"
           }
         }
       }
@@ -24256,52 +23520,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "目前標籤"
-          }
-        }
-      }
-    },
-    "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Current plan: Free · Choose Plus for unlimited standard TTS & all reading tools, or Pro for frontier TTS models."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plan actual: Gratis · Elige Plus para TTS estándar ilimitado y todas las herramientas de lectura, o Pro para modelos TTS avanzados."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Forfait actuel : Gratuit · Choisissez Plus pour la synthèse vocale standard illimitée et tous les outils de lecture, ou Pro pour les modèles vocaux avancés."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在のプラン：Free · 無制限の標準 TTS と全読書ツールを使うには Plus、最先端 TTS モデルを使うには Pro をお選びください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "현재 요금제: 무료 · 무제한 기본 TTS와 모든 읽기 도구는 Plus를, 최신 TTS 모델은 Pro를 선택하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "当前方案：免费版 · 升级 Plus 享无限标准语音朗读与全部阅读工具，或升级 Pro 畅享前沿 AI 语音模型。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "目前方案：免費版 · 選擇 Plus 享無限標準語音朗讀與所有閱讀工具，或選擇 Pro 體驗前瞻語音模型。"
           }
         }
       }
@@ -27016,52 +26234,6 @@
         }
       }
     },
-    "Discover, Feeds, Following, RSS & newsletter forwarding.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover, Feeds, Following, RSS & newsletter forwarding."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Descubrir, Fuentes, Siguiendo, RSS y reenvío de boletines."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Découvrir, Flux, Abonnements, RSS et transfert de newsletters."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "発見、フィード、フォロー中、RSS、ニュースレター転送。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "둘러보기, 피드, 팔로잉, RSS 및 뉴스레터 전달을 지원합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发现、订阅、关注、RSS 与电子报邮件转发。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索、訂閱、追蹤、RSS 與電子報郵件轉寄。"
-          }
-        }
-      }
-    },
     "Discover, Feeds, newsletters & transcripts": {
       "localizations": {
         "en": {
@@ -27104,52 +26276,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "探索、訂閱、電子報與逐字稿"
-          }
-        }
-      }
-    },
-    "Discover, Feeds, unlimited TTS, frontier voices & translation": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover, Feeds, unlimited TTS, frontier voices & translation"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Descubrir, Fuentes, TTS ilimitado, voces avanzadas y traducción"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Découvrir, Flux, synthèse vocale illimitée, voix avancées et traduction"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "発見、フィード、無制限 TTS、最先端音声、翻訳"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "둘러보기, 피드, 무제한 TTS, 최신 음성 및 번역"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发现、订阅、无限语音朗读、前沿 AI 语音与双语翻译"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "探索、訂閱、無限語音朗讀、前瞻語音與翻譯"
           }
         }
       }
@@ -30007,52 +29133,6 @@
         }
       }
     },
-    "Example Request": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Example Request"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ejemplo de solicitud"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Exemple de requête"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "リクエスト例"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "요청 예시"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请求示例"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "範例請求"
-          }
-        }
-      }
-    },
     "Example iOS Apps list with %@ added to Favorites.": {
       "localizations": {
         "en": {
@@ -30325,98 +29405,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "已展開"
-          }
-        }
-      }
-    },
-    "Expanded Bilingual Translation": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expanded Bilingual Translation"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Traducción bilingüe ampliada"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Traduction bilingue étendue"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "バイリンガル翻訳の上限拡大"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "확장 이중 언어 번역"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更高额度的双语翻译"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "進階雙語對照翻譯"
-          }
-        }
-      }
-    },
-    "Expanded Folio AI Assistant": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Expanded Folio AI Assistant"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Asistente Folio AI ampliado"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Assistant Folio AI étendu"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Folio AI アシスタントの上限拡大"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "확장 Folio AI 어시스턴트"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "更高额度的 Folio AI 伴读"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "進階 Folio AI 閱讀夥伴"
           }
         }
       }
@@ -38467,52 +37455,6 @@
         }
       }
     },
-    "Highest Folio AI & Translation Limits": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Highest Folio AI & Translation Limits"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Límites máximos de Folio AI y traducción"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Limites maximales Folio AI et traduction"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Folio AI・翻訳の最大利用上限"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최대 Folio AI 및 번역 한도"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高 Folio AI 与翻译额度"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高 Folio AI 與翻譯額度"
-          }
-        }
-      }
-    },
     "Highlight": {
       "localizations": {
         "en": {
@@ -44379,52 +43321,6 @@
         }
       }
     },
-    "Loading tokens…": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loading tokens…"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cargando tokens…"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Chargement des jetons…"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンを読み込み中…"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 불러오는 중…"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在加载令牌…"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "正在載入權杖…"
-          }
-        }
-      }
-    },
     "Loading voices…": {
       "localizations": {
         "en": {
@@ -47397,52 +46293,6 @@
         }
       }
     },
-    "New API Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "New API Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nuevo token de API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nouveau jeton API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新しい API トークン"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "새 API 토큰"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新建 API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "新增 API 權杖"
-          }
-        }
-      }
-    },
     "New account sign-ups are currently restricted for this sign-in method. Please try again later.": {
       "localizations": {
         "en": {
@@ -48267,52 +47117,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "尚無%@訂閱來源 · 全球精選"
-          }
-        }
-      }
-    },
-    "No API Tokens": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No API Tokens"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No hay tokens de API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucun jeton API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンはありません"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰 없음"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "暂无 API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "尚無 API 權杖"
           }
         }
       }
@@ -54849,52 +53653,6 @@
         }
       }
     },
-    "Our largest daily and monthly allowance for Folio AI & translation.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Our largest daily and monthly allowance for Folio AI & translation."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nuestro mayor límite diario y mensual de Folio AI y traducción."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Notre plus grand quota quotidien et mensuel pour Folio AI et la traduction."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Folio AI と翻訳で最大の1日・月間利用上限。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Folio AI 및 번역에 가장 넉넉한 일간·월간 한도를 제공합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高每日与每月 Folio AI 及翻译额度。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最高的每日與每月 Folio AI 及翻譯額度。"
-          }
-        }
-      }
-    },
     "Outlook": {
       "localizations": {
         "en": {
@@ -55815,98 +54573,6 @@
         }
       }
     },
-    "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Elimina permanentemente tu cuenta de ReaderPod, tu biblioteca sincronizada, destacados, notas, tokens de API y datos locales. Eliminar tu cuenta no cancela una suscripción activa del App Store."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, notes, jetons API et données locales. La suppression de votre compte n’annule pas un abonnement App Store actif."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、API トークン、ローカルデータを完全に削除します。アカウントを削除しても、有効な App Store サブスクリプションはキャンセルされません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모, API 토큰 및 기기 내 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성화된 App Store 구독은 취소되지 않습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将永久删除你的 ReaderPod 账户、云端同步资料库、高亮、笔记、API 令牌及本地数据。删除账户不会自动取消有效的 App Store 订阅。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "這將永久刪除你的 ReaderPod 帳號、同步的資料庫、重點標記、筆記、API 權杖與本機資料。刪除帳號不會取消使用中的 App Store 訂閱。"
-          }
-        }
-      }
-    },
-    "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Elimina permanentemente tu cuenta de ReaderPod, tu biblioteca sincronizada, destacados, notas, tokens de API y datos locales. Eliminar tu cuenta no cancela una suscripción activa del App Store. Para revocar el acceso de Iniciar sesión con Apple, elimina ReaderPod en Ajustes de iOS › Cuenta de Apple › Iniciar sesión con Apple."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, notes, jetons API et données locales. La suppression de votre compte n’annule pas un abonnement App Store actif. Pour révoquer Connexion avec Apple, retirez ReaderPod dans Réglages iOS › Compte Apple › Connexion avec Apple."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、API トークン、ローカルデータを完全に削除します。アカウントを削除しても、有効な App Store サブスクリプションはキャンセルされません。Apple でサインインのアクセス権を取り消すには、iOS の「設定」›「Apple Account」›「Apple でサインイン」から ReaderPod を削除してください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모, API 토큰 및 기기 내 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성화된 App Store 구독은 취소되지 않습니다. Apple로 로그인 접근 권한을 해지하려면 iOS 설정 › Apple 계정 › Apple로 로그인에서 ReaderPod를 제거하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "将永久删除你的 ReaderPod 账户、云端同步资料库、高亮、笔记、API 令牌及本地数据。删除账户不会自动取消有效的 App Store 订阅。如需撤销“通过 Apple 登录”授权，请前往 iOS“设置”›“Apple 账户”›“通过 Apple 登录”移除 ReaderPod。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "這將永久刪除你的 ReaderPod 帳號、同步的資料庫、重點標記、筆記、API 權杖與本機資料。刪除帳號不會取消使用中的 App Store 訂閱。若要撤銷「使用 Apple 登入」權限，請前往 iOS「設定」›「Apple 帳號」›「使用 Apple 登入」移除 ReaderPod。"
-          }
-        }
-      }
-    },
     "Personal Import": {
       "localizations": {
         "en": {
@@ -55949,52 +54615,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "個人匯入"
-          }
-        }
-      }
-    },
-    "Personal Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Personal Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token personal"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeton personnel"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パーソナルトークン"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "개인 토큰"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "个人令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "個人權杖"
           }
         }
       }
@@ -57839,52 +56459,6 @@
         }
       }
     },
-    "Plus unlocks Discover, Feeds, Following & expanded AI. Pro adds Frontier AI voices.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus unlocks Discover, Feeds, Following & expanded AI. Pro adds Frontier AI voices."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus desbloquea Descubrir, Fuentes, Siguiendo e IA ampliada. Pro añade voces de IA avanzadas."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus débloque Découvrir, Flux, Abonnements et l’IA étendue. Pro ajoute les voix IA avancées."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus では発見、フィード、フォロー中、拡張 AI が利用でき、Pro では最先端 AI 音声が追加されます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus는 둘러보기, 피드, 팔로잉 및 확장 AI를 잠금 해제합니다. Pro는 최신 AI 음성을 추가로 제공합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus 解锁“发现”、“订阅”、“关注”及更高 AI 额度；Pro 额外提供前沿 AI 语音。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus 可解鎖探索、訂閱、追蹤與進階 AI 功能；Pro 更進一步提供前瞻 AI 語音。"
-          }
-        }
-      }
-    },
     "Plus · Upgrade to Pro": {
       "localizations": {
         "en": {
@@ -59693,144 +58267,6 @@
         }
       }
     },
-    "REST API & cURL": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API & cURL"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API REST y cURL"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API et cURL"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API と cURL"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 및 cURL"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 与 cURL"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 與 cURL"
-          }
-        }
-      }
-    },
-    "REST API access": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API access"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Acceso a la API REST"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Accès REST API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API アクセス"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 액세스"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 访问权限"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API 存取"
-          }
-        }
-      }
-    },
-    "REST API, MCP & cURL": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API, MCP & cURL"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API REST, MCP y cURL"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API REST, MCP et cURL"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API・MCP・cURL"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API, MCP 및 cURL"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API、MCP 与 cURL"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "REST API、MCP 與 cURL"
-          }
-        }
-      }
-    },
     "RSS & News Readers": {
       "localizations": {
         "en": {
@@ -59873,98 +58309,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "RSS 與資訊閱讀器"
-          }
-        }
-      }
-    },
-    "RSS & Newsletter Forwarding": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS & Newsletter Forwarding"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS y reenvío de boletines"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS et transfert de newsletters"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS とニュースレター転送"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 및 뉴스레터 전달"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 与电子报邮件转发"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 與電子報郵件轉寄"
-          }
-        }
-      }
-    },
-    "RSS & newsletter forwarding": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS & newsletter forwarding"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS y reenvío de boletines"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS et transfert de newsletters"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS とニュースレター転送"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 및 뉴스레터 전달"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 与电子报邮件转发"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "RSS 與電子報郵件轉寄"
           }
         }
       }
@@ -60977,52 +59321,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "ReaderPod Plus 已啟用"
-          }
-        }
-      }
-    },
-    "ReaderPod Plus is active. Upgrade to Pro anytime for access to frontier TTS models.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus is active. Upgrade to Pro anytime for access to frontier TTS models."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus está activo. Mejora a Pro en cualquier momento para acceder a los modelos TTS avanzados."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus est actif. Passez à Pro à tout moment pour accéder aux modèles TTS avancés."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus が有効です。最先端 TTS モデルを使うには、いつでも Pro にアップグレードできます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus를 이용 중입니다. 최신 TTS 모델을 사용하려면 언제든 Pro로 업그레이드할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus 已生效。随时可升级至 Pro 以使用前沿 AI 语音模型。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod Plus 已啟用。你可隨時升級至 Pro 以體驗前瞻語音朗讀模型。"
           }
         }
       }
@@ -65471,52 +63769,6 @@
         }
       }
     },
-    "Revoke \"%@\"?": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revoke \"%@\"?"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "¿Revocar «%@»?"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Révoquer « %@ » ?"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "「%@」を失効させますか？"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "\"%@\" 토큰을 폐기할까요?"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "确定撤销“%@”吗？"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "確定要撤銷「%@」嗎？"
-          }
-        }
-      }
-    },
     "Revoke Failed": {
       "localizations": {
         "en": {
@@ -65559,52 +63811,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "撤銷失敗"
-          }
-        }
-      }
-    },
-    "Revoke Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revoke Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revocar token"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Révoquer le jeton"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンを失効"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 폐기"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "撤销令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "撤銷權杖"
           }
         }
       }
@@ -71635,52 +69841,6 @@
         }
       }
     },
-    "Sign in again to revoke API tokens.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sign in again to revoke API tokens."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vuelve a iniciar sesión para revocar los tokens de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Reconnectez-vous pour révoquer des jetons API."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを失効するには再度サインインしてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 폐기하려면 다시 로그인해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请重新登录以撤销 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "請重新登入以撤銷 API 權杖。"
-          }
-        }
-      }
-    },
     "Sign in again to save your Folio Memory.": {
       "localizations": {
         "en": {
@@ -72509,52 +70669,6 @@
         }
       }
     },
-    "Sign in to your ReaderPod account to create and manage personal API tokens.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sign in to your ReaderPod account to create and manage personal API tokens."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inicia sesión en tu cuenta de ReaderPod para crear y gestionar tokens personales de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connectez-vous à votre compte ReaderPod pour créer et gérer des jetons API personnels."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "パーソナル API トークンを作成・管理するには ReaderPod アカウントにサインインしてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "개인 API 토큰을 생성하고 관리하려면 ReaderPod 계정에 로그인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请登录你的 ReaderPod 账户以创建和管理个人 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登入你的 ReaderPod 帳號以建立及管理個人 API 權杖。"
-          }
-        }
-      }
-    },
     "Sign in to your ReaderPod account to get your personal forwarding email address.": {
       "localizations": {
         "en": {
@@ -73011,52 +71125,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "登入 ReaderPod 帳號以檢視及編輯 Folio 記憶。"
-          }
-        }
-      }
-    },
-    "Sign in to your account to create an API token.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Sign in to your account to create an API token."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inicia sesión en tu cuenta para crear un token de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connectez-vous à votre compte pour créer un jeton API."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを作成するにはアカウントにサインインしてください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 생성하려면 계정에 로그인하세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请登录你的账户以创建 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "登入你的帳號以建立 API 權杖。"
           }
         }
       }
@@ -74901,52 +72969,6 @@
         }
       }
     },
-    "Standard AI voices (unlimited)": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Standard AI voices (unlimited)"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voces de IA estándar (ilimitadas)"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Voix IA standard (illimitées)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "標準 AI 音声（無制限）"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "기본 AI 음성 (무제한)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无限标准 AI 语音"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "標準 AI 語音（無限制）"
-          }
-        }
-      }
-    },
     "Star articles in %@ to see them here.": {
       "localizations": {
         "en": {
@@ -75495,52 +73517,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "無法連線至商店"
-          }
-        }
-      }
-    },
-    "Store this token somewhere safe. You won't be able to view the full secret again after closing.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Store this token somewhere safe. You won't be able to view the full secret again after closing."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Guarda este token en un lugar seguro. No podrás volver a ver la clave completa después de cerrar."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Conservez ce jeton en lieu sûr. Vous ne pourrez plus afficher le secret complet après la fermeture."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "このトークンは安全な場所に保管してください。閉じるとシークレット全文を再表示できなくなります。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 토큰을 안전한 곳에 보관하세요. 창을 닫으면 전체 비밀 키를 다시 볼 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "请妥善保管此令牌。关闭后你将无法再次查看完整密钥。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "請妥善保存此權杖。關閉此畫面後，你將無法再次檢視完整密鑰。"
           }
         }
       }
@@ -77073,52 +75049,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "在未讀與已讀間切換"
-          }
-        }
-      }
-    },
-    "Switch seamlessly between Frontier and Standard voices anytime.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Switch seamlessly between Frontier and Standard voices anytime."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cambia al instante entre voces avanzadas y estándar en cualquier momento."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Passez facilement entre les voix avancées et standard à tout moment."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最先端音声と標準音声をいつでもシームレスに切り替えられます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최신 음성과 기본 음성 사이를 언제든 매끄럽게 전환할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "随时在前沿语音与标准语音之间无缝切换。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "隨時在前瞻語音與標準語音之間順暢切換。"
           }
         }
       }
@@ -78923,52 +76853,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "點一下播放以預覽語音。"
-          }
-        }
-      }
-    },
-    "Tap play to preview a voice. Frontier voices require ReaderPod Pro.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tap play to preview a voice. Frontier voices require ReaderPod Pro."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Toca reproducir para escuchar una muestra de la voz. Las voces avanzadas requieren ReaderPod Pro."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Touchez Lire pour écouter un aperçu. Les voix avancées nécessitent ReaderPod Pro."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "再生ボタンをタップして音声をプレビューします。最先端音声には ReaderPod Pro が必要です。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "재생을 탭해 음성을 미리 들어보세요. 최신 음성은 ReaderPod Pro가 필요합니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "轻点播放即可试听语音。前沿 AI 语音需要 ReaderPod Pro。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "點一下播放以預覽語音。前瞻語音需要 ReaderPod Pro。"
           }
         }
       }
@@ -81733,98 +79617,6 @@
         }
       }
     },
-    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Esto elimina permanentemente tu cuenta de ReaderPod, tu biblioteca sincronizada, destacados, notas, tokens de API y datos locales. Eliminar tu cuenta no cancela una suscripción activa del App Store. Esta acción no se puede deshacer."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cette action supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, notes, jetons API et données locales. La suppression de votre compte n’annule pas un abonnement App Store actif. Cette action est irréversible."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、API トークン、ローカルデータが完全に削除されます。アカウントを削除しても、有効な App Store サブスクリプションはキャンセルされません。この操作は取り消せません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모, API 토큰 및 기기 내 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성화된 App Store 구독은 취소되지 않습니다. 이 작업은 되돌릴 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此操作将永久删除你的 ReaderPod 账户、云端同步资料库、高亮、笔记、API 令牌及本地数据。删除账户不会取消有效的 App Store 订阅，且此操作无法撤销。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "這將永久刪除你的 ReaderPod 帳號、同步的資料庫、重點標記、筆記、API 權杖與本機資料。刪除帳號不會取消使用中的 App Store 訂閱。此動作無法復原。"
-          }
-        }
-      }
-    },
-    "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This permanently deletes your ReaderPod account, synced library, highlights, notes, API tokens, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Esto elimina permanentemente tu cuenta de ReaderPod, tu biblioteca sincronizada, destacados, notas, tokens de API y datos locales. Eliminar tu cuenta no cancela una suscripción activa del App Store. También puedes revocar Iniciar sesión con Apple en Ajustes de iOS › Cuenta de Apple. Esta acción no se puede deshacer."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cette action supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, notes, jetons API et données locales. La suppression de votre compte n’annule pas un abonnement App Store actif. Vous pouvez aussi révoquer Connexion avec Apple dans Réglages iOS › Compte Apple. Cette action est irréversible."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、API トークン、ローカルデータが完全に削除されます。アカウントを削除しても、有効な App Store サブスクリプションはキャンセルされません。iOS の「設定」›「Apple Account」から Apple でサインインのアクセス権を取り消すこともできます。この操作は取り消せません。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모, API 토큰 및 기기 내 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성화된 App Store 구독은 취소되지 않습니다. iOS 설정 › Apple 계정에서 Apple로 로그인 접근 권한도 해지할 수 있습니다. 이 작업은 되돌릴 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此操作将永久删除你的 ReaderPod 账户、云端同步资料库、高亮、笔记、API 令牌及本地数据。删除账户不会取消有效的 App Store 订阅。你也可以在 iOS“设置”›“Apple 账户”中撤销“通过 Apple 登录”授权。此操作无法撤销。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "這將永久刪除你的 ReaderPod 帳號、同步的資料庫、重點標記、筆記、API 權杖與本機資料。刪除帳號不會取消使用中的 App Store 訂閱。你也可在 iOS「設定」›「Apple 帳號」中撤銷「使用 Apple 登入」。此動作無法復原。"
-          }
-        }
-      }
-    },
     "This permanently removes the article from your library.": {
       "localizations": {
         "en": {
@@ -82861,144 +80653,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "今天"
-          }
-        }
-      }
-    },
-    "Token Created": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token Created"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token creado"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Jeton créé"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークンを作成しました"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 생성됨"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "令牌已创建"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "權杖已建立"
-          }
-        }
-      }
-    },
-    "Token Name": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token Name"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nombre del token"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nom du jeton"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークン名"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 이름"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "令牌名称"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "權杖名稱"
-          }
-        }
-      }
-    },
-    "Token name (e.g. Personal Script, AI Agent)": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Token name (e.g. Personal Script, AI Agent)"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nombre del token (p. ej., Script personal, Agente IA)"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nom du jeton (ex. : Script personnel, Agent IA)"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "トークン名（例：個人用スクリプト、AI エージェント）"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "토큰 이름 (예: 개인 스크립트, AI 에이전트)"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "令牌名称（如：个人脚本、AI 代理）"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "權杖名稱（例如個人指令碼、AI 代理程式）"
           }
         }
       }
@@ -85405,52 +83059,6 @@
         }
       }
     },
-    "Unable to create API token.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to create API token."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo crear el token de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de créer le jeton API."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを作成できませんでした。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 생성할 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法创建 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法建立 API 權杖。"
-          }
-        }
-      }
-    },
     "Unable to decode HTML": {
       "localizations": {
         "en": {
@@ -85631,52 +83239,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "無法產生 Folio 記憶建議。"
-          }
-        }
-      }
-    },
-    "Unable to load API tokens.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to load API tokens."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron cargar los tokens de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de charger les jetons API."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを読み込めませんでした。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 불러올 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法載入 API 權杖。"
           }
         }
       }
@@ -85907,52 +83469,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "目前無法連線至探索頁面，請下拉重試。"
-          }
-        }
-      }
-    },
-    "Unable to revoke API token.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unable to revoke API token."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudo revocar el token de API."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de révoquer le jeton API."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを失効できませんでした。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 폐기할 수 없습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法撤销 API 令牌。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法撤銷 API 權杖。"
           }
         }
       }
@@ -86923,52 +84439,6 @@
         }
       }
     },
-    "Unlimited standard TTS & access to frontier TTS models": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlimited standard TTS & access to frontier TTS models"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "TTS estándar ilimitado y acceso a modelos TTS avanzados"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Synthèse vocale standard illimitée et accès aux modèles vocaux avancés"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無制限の標準 TTS と最先端 TTS モデルへのアクセス"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "무제한 기본 TTS 및 최신 TTS 모델 이용"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无限标准语音朗读，并畅享前沿 AI 语音模型"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無限標準語音朗讀，並可使用前瞻語音模型"
-          }
-        }
-      }
-    },
     "Unlock ReaderPod Plus": {
       "localizations": {
         "en": {
@@ -87057,52 +84527,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "解鎖 ReaderPod Pro"
-          }
-        }
-      }
-    },
-    "Unlock access to frontier TTS models": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Unlock access to frontier TTS models"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Desbloquea acceso a los modelos TTS avanzados"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Débloquer l’accès aux modèles TTS avancés"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最先端 TTS モデルへのアクセスを解放"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최신 TTS 모델 이용 잠금 해제"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "解锁前沿 AI 语音模型使用权"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "解鎖前瞻語音朗讀模型"
           }
         }
       }
@@ -93401,52 +90825,6 @@
         }
       }
     },
-    "Your API Token": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Your API Token"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tu token de API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Votre jeton API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "あなたの API トークン"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "내 API 토큰"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的 API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你的 API 權杖"
-          }
-        }
-      }
-    },
     "Your App Store purchase is awaiting approval or confirmation.": {
       "localizations": {
         "en": {
@@ -95994,52 +93372,6 @@
         }
       }
     },
-    "Couldn't Load API Tokens": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couldn't Load API Tokens"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No se pudieron cargar los tokens API"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Impossible de charger les jetons API"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンを読み込めませんでした"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 불러올 수 없음"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "无法加载 API 令牌"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "無法載入 API 權杖"
-          }
-        }
-      }
-    },
     "Couldn't Load Folio Memory": {
       "localizations": {
         "en": {
@@ -97695,22 +95027,6 @@
         }
       }
     },
-    "Discover, newsletter forwarding, expanded AI & translation.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover, newsletter forwarding, expanded AI & translation."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "包含发现、电子报转发、更高 AI 与翻译额度。"
-          }
-        }
-      }
-    },
     "Discover & AI": {
       "localizations": {
         "en": {
@@ -97727,22 +95043,6 @@
         }
       }
     },
-    "Plus unlocks Discover, newsletter forwarding & expanded AI. Pro adds Frontier AI voices.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus unlocks Discover, newsletter forwarding & expanded AI. Pro adds Frontier AI voices."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Plus 解锁发现、电子报转发与更高 AI 额度；Pro 额外解锁前沿 AI 语音。"
-          }
-        }
-      }
-    },
     "Discover, newsletters & transcripts": {
       "localizations": {
         "en": {
@@ -97755,22 +95055,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "发现、电子报与音视频转写"
-          }
-        }
-      }
-    },
-    "Discover, newsletters, unlimited TTS, frontier voices & translation": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discover, newsletters, unlimited TTS, frontier voices & translation"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "发现、电子报、无限语音朗读、前沿语音与双语翻译"
           }
         }
       }
@@ -97863,6 +95147,2260 @@
           "stringUnit": {
             "state": "translated",
             "value": "檢視"
+          }
+        }
+      }
+    },
+    "%@, Plus voice, locked, %@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, Plus voice, locked, %2$@"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, voz Plus, bloqueada, %2$@"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, voix Plus, verrouillée, %2$@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@、Plus 音声、ロック済み、%2$@"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@, Plus 음성, 잠김, %2$@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@，Plus 音色，已锁定，%2$@"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%1$@，Plus 音色，已鎖定，%2$@"
+          }
+        }
+      }
+    },
+    "%lld hours per month": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld hours per month"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld horas al mes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld heures par mois"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月%lld時間"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "월 %lld시간"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 %lld 小时"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 %lld 小時"
+          }
+        }
+      }
+    },
+    "%lld per day": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld per day"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld al día"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld par jour"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1日%lld回"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "하루 %lld회"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每天 %lld 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每天 %lld 次"
+          }
+        }
+      }
+    },
+    "%lld per month": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld per month"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld al mes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld par mois"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月%lld回"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "월 %lld회"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 %lld 次"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 %lld 次"
+          }
+        }
+      }
+    },
+    "%lld/day": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/day"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/día"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/j"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/日"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/일"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/天"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/天"
+          }
+        }
+      }
+    },
+    "%lld/mo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/mo"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/mes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/mois"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/月"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/월"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/月"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld/月"
+          }
+        }
+      }
+    },
+    "%lldh/mo": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldh/mo"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldh/mes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lldh/mois"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld時間/月"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld시간/월"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld小时/月"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%lld小時/月"
+          }
+        }
+      }
+    },
+    "AI voices require ReaderPod Plus (unlimited Standard AI voices) or Pro (Frontier AI voices).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI voices require ReaderPod Plus (unlimited Standard AI voices) or Pro (Frontier AI voices)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las voces IA requieren ReaderPod Plus (voces IA estándar ilimitadas) o Pro (voces IA de frontera)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les voix IA nécessitent ReaderPod Plus (voix IA standard illimitées) ou Pro (voix IA de pointe)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 音声には ReaderPod Plus（無制限の標準 AI 音声）または Pro（最先端 AI 音声）が必要です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 음성은 ReaderPod Plus(무제한 표준 AI 음성) 또는 Pro(프런티어 AI 음성)가 필요합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 语音朗读需要 ReaderPod Plus（不限量标准 AI 语音）或 Pro（前沿 AI 语音）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 語音朗讀需要 ReaderPod Plus（不限量標準 AI 語音）或 Pro（前沿 AI 語音）。"
+          }
+        }
+      }
+    },
+    "All Plus features, 5h/mo of Frontier AI voices, and our highest limits are active on your account.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "All Plus features, 5h/mo of Frontier AI voices, and our highest limits are active on your account."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Todas las funciones Plus, 5h/mes de voces IA de frontera y nuestros límites máximos están activos en tu cuenta."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toutes les fonctionnalités Plus, 5h/mois de voix IA de pointe et nos limites maximales sont actifs sur votre compte."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "すべての Plus 機能、月5時間の最先端 AI 音声、最大の上限がアカウントで有効です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "모든 Plus 기능, 월 5시간의 프런티어 AI 음성 및 최고 한도가 계정에 활성화되어 있습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的账号已启用全部 Plus 功能、每月 5 小时前沿 AI 语音及最高使用额度。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你的帳號已啟用全部 Plus 功能、每月 5 小時前沿 AI 語音及最高使用額度。"
+          }
+        }
+      }
+    },
+    "Automatic fallback to unlimited Standard AI voices after 5h/mo of Frontier listening.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Automatic fallback to unlimited Standard AI voices after 5h/mo of Frontier listening."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cambia automáticamente a voces IA estándar ilimitadas tras 5h/mes de escucha de frontera."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bascule automatiquement vers les voix IA standard illimitées après 5h/mois d'écoute de pointe."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "月5時間の最先端音声を使い切ると、無制限の標準 AI 音声へ自動で切り替わります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "월 5시간의 프런티어 음성 사용 후 무제한 표준 AI 음성으로 자동 전환됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 5 小时前沿语音用完后，自动切换至不限量标准 AI 语音继续朗读。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每月 5 小時前沿語音用完後，自動切換至不限量標準 AI 語音繼續朗讀。"
+          }
+        }
+      }
+    },
+    "Claude Code, Cursor & Antigravity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code, Cursor & Antigravity"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code, Cursor y Antigravity"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code, Cursor et Antigravity"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code、Cursor、Antigravity"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code, Cursor 및 Antigravity"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code、Cursor 与 Antigravity"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code、Cursor 與 Antigravity"
+          }
+        }
+      }
+    },
+    "Client Configuration": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Client Configuration"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configuración del cliente"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Configuration du client"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "クライアント設定"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "클라이언트 구성"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "客户端配置"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用戶端設定"
+          }
+        }
+      }
+    },
+    "Connect Claude Code, Cursor, or Antigravity to your ReaderPod library, highlights, and Folio Memory. Your client signs in directly with OAuth. Free includes 5 requests/day; Plus and Pro include unlimited MCP access.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connect Claude Code, Cursor, or Antigravity to your ReaderPod library, highlights, and Folio Memory. Your client signs in directly with OAuth. Free includes 5 requests/day; Plus and Pro include unlimited MCP access."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Conecta Claude Code, Cursor o Antigravity a tu biblioteca de ReaderPod, destacados y memoria de Folio. Tu cliente inicia sesión directamente con OAuth. Free incluye 5 solicitudes/día; Plus y Pro incluyen acceso MCP ilimitado."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connectez Claude Code, Cursor ou Antigravity à votre bibliothèque ReaderPod, vos surlignages et votre mémoire Folio. Votre client se connecte directement via OAuth. Free inclut 5 requêtes/jour ; Plus et Pro incluent un accès MCP illimité."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code、Cursor、Antigravity を ReaderPod のライブラリ、ハイライト、Folio メモリに接続できます。クライアントから直接 OAuth でサインインします。Free は1日5回、Plus・Pro は無制限で利用できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Claude Code, Cursor 또는 Antigravity를 ReaderPod 라이브러리, 하이라이트 및 Folio 메모리에 연결하세요. 클라이언트에서 OAuth로 직접 로그인합니다. Free는 하루 5회, Plus와 Pro는 무제한 MCP 액세스를 제공합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将 Claude Code、Cursor 或 Antigravity 连接到你的 ReaderPod 书库、划线和 Folio 记忆。客户端直接通过 OAuth 登录授权。免费版每日 5 次请求，Plus 与 Pro 享不限量 MCP 接入。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "將 Claude Code、Cursor 或 Antigravity 連接到你的 ReaderPod 書庫、畫線與 Folio 記憶。用戶端直接透過 OAuth 登入授權。免費版每日 5 次請求，Plus 與 Pro 享不限量 MCP 存取。"
+          }
+        }
+      }
+    },
+    "Current plan: Free · Upgrade to Plus for Discover, newsletters, unlimited Standard AI voices & higher limits, or Pro for Frontier AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Current plan: Free · Upgrade to Plus for Discover, newsletters, unlimited Standard AI voices & higher limits, or Pro for Frontier AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plan actual: Free · Mejora a Plus para Descubrir, boletines, voces IA estándar ilimitadas y límites más altos, o a Pro para voces IA de frontera."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forfait actuel : Free · Passez à Plus pour Découvrir, les newsletters, les voix IA standard illimitées et des limites supérieures, ou à Pro pour les voix IA de pointe."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在のプラン：無料 · 見つける、ニュースレター、無制限の標準 AI 音声、上位上限は Plus、最先端 AI 音声は Pro へアップグレードしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 플랜: 무료 · 탐색, 뉴스레터, 무제한 표준 AI 음성 및 더 높은 한도는 Plus, 프런티어 AI 음성은 Pro로 업그레이드하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前方案：免费版 · 升级至 Plus 解锁发现精选、Newsletter、不限量标准 AI 语音及更高额度，或升级至 Pro 享前沿 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前方案：免費版 · 升級至 Plus 解鎖探索精選、電子報、不限量標準 AI 語音與更高額度，或升級至 Pro 享前沿 AI 語音。"
+          }
+        }
+      }
+    },
+    "Discover picks, newsletters, Gmail sync & unlimited MCP": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover picks, newsletters, Gmail sync & unlimited MCP"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Selección Descubrir, boletines, Gmail y MCP ilimitado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sélections Découvrir, newsletters, Gmail et MCP illimité"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見つけるの厳選記事、ニュースレター、Gmail同期、無制限のMCP"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색 에디터 픽, 뉴스레터, Gmail 동기화 및 무제한 MCP"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现精选、Newsletter、Gmail 同步与不限量 MCP"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索精選、電子報、Gmail 同步與不限量 MCP"
+          }
+        }
+      }
+    },
+    "Discover, newsletter forwarding, Gmail sync & unlimited Standard AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover, newsletter forwarding, Gmail sync & unlimited Standard AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descubrir, reenvío de boletines, Gmail y voces IA estándar ilimitadas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Découvrir, transfert de newsletters, Gmail et voix IA standard illimitées."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見つける、ニュースレター転送、Gmail同期、無制限の標準 AI 音声。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색, 뉴스레터 전달, Gmail 동기화 및 무제한 표준 AI 음성."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现精选、Newsletter 转发、Gmail 同步及不限量标准 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索精選、電子報轉寄、Gmail 同步及不限量標準 AI 語音。"
+          }
+        }
+      }
+    },
+    "Discover, newsletters, AI voices & higher AI limits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover, newsletters, AI voices & higher AI limits"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Descubrir, boletines, voces IA y límites más altos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Découvrir, newsletters, voix IA et limites supérieures"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "見つける、ニュースレター、AI 音声、より高い AI 上限"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "탐색, 뉴스레터, AI 음성 및 더 높은 AI 한도"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现精选、Newsletter、AI 语音及更高 AI 额度"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "探索精選、電子報、AI 語音與更高 AI 額度"
+          }
+        }
+      }
+    },
+    "Expanded Folio AI assistant (up to 600/mo)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded Folio AI assistant (up to 600/mo)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Asistente Folio AI ampliado (hasta 600/mes)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Assistant Folio AI étendu (jusqu'à 600/mois)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張された Folio AI アシスタント（最大月600回）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확장된 Folio AI 어시스턴트(최대 월 600회)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高 Folio AI 助手额度（最高 600 次/月）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高 Folio AI 助手額度（最高 600 次/月）"
+          }
+        }
+      }
+    },
+    "Expanded bilingual translation (up to 500/mo)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Expanded bilingual translation (up to 500/mo)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traducción bilingüe ampliada (hasta 500/mes)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Traduction bilingue étendue (jusqu'à 500/mois)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "拡張された対訳翻訳（最大月500回）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "확장된 이중 언어 번역(최대 월 500회)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高双语翻译额度（最高 500 次/月）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高雙語翻譯額度（最高 500 次/月）"
+          }
+        }
+      }
+    },
+    "Forward email newsletters or connect Gmail straight to your Feeds.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward email newsletters or connect Gmail straight to your Feeds."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reenvía boletines por correo o conecta Gmail directamente a tus Fuentes."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transférez vos newsletters ou connectez Gmail directement à vos Flux."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メールニュースレターを転送、または Gmail を連携してフィードへ直接お届けします。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이메일 뉴스레터를 전달하거나 Gmail을 연결해 피드로 바로 받아보세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转发邮件 Newsletter 或直连 Gmail，自动归入你的订阅动态。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "轉寄電子報或直連 Gmail，自動歸入你的訂閱動態。"
+          }
+        }
+      }
+    },
+    "Frontier AI Voices (5h/mo)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frontier AI Voices (5h/mo)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voces IA de frontera (5h/mes)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voix IA de pointe (5h/mois)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最先端 AI 音声（月5時間）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프런티어 AI 음성 (월 5시간)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 语音（5 小时/月）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 語音（5 小時/月）"
+          }
+        }
+      }
+    },
+    "Higher AI, Translation & Feed Limits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Higher AI, Translation & Feed Limits"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Límites más altos de IA, traducción y fuentes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Limites supérieures pour l'IA, la traduction et les flux"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI・翻訳・フィードの上限を拡大"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "더 높은 AI, 번역 및 피드 한도"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高 AI、翻译与订阅源额度"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "更高 AI、翻譯與訂閱來源額度"
+          }
+        }
+      }
+    },
+    "Highest AI, Translation & Feed Limits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Highest AI, Translation & Feed Limits"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Máximos límites de IA, traducción y fuentes"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nos limites maximales d'IA, de traduction et de flux"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大の AI・翻訳・フィード上限"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "최고 수준의 AI, 번역 및 피드 한도"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最高 AI、翻译与订阅源额度"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最高 AI、翻譯與訂閱來源額度"
+          }
+        }
+      }
+    },
+    "Listen to articles hands-free with unlimited Standard AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Listen to articles hands-free with unlimited Standard AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escucha artículos sin usar las manos con voces IA estándar ilimitadas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Écoutez vos articles mains libres avec des voix IA standard illimitées."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無制限の標準 AI 音声で記事をハンズフリーで聴けます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "무제한 표준 AI 음성으로 기사를 핸즈프리로 들어보세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用不限量的标准 AI 语音，随时免提朗读任意文章。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用不限量的標準 AI 語音，隨時免持朗讀任意文章。"
+          }
+        }
+      }
+    },
+    "MCP Unavailable": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP Unavailable"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP no disponible"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP indisponible"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP を利用できません"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP를 사용할 수 없음"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 暂不可用"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 暫時無法使用"
+          }
+        }
+      }
+    },
+    "MCP access (OAuth)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP access (OAuth)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Acceso MCP (OAuth)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Accès MCP (OAuth)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 接続（OAuth）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 액세스 (OAuth)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 接入（OAuth）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP 存取（OAuth）"
+          }
+        }
+      }
+    },
+    "MCP server configuration is unavailable for this build.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "MCP server configuration is unavailable for this build."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La configuración del servidor MCP no está disponible en esta compilación."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La configuration du serveur MCP n'est pas disponible pour cette version."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このビルドでは MCP サーバー設定を利用できません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 빌드에서는 MCP 서버 구성을 사용할 수 없습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前构建暂未配置 MCP 服务器地址。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "目前建置尚未設定 MCP 伺服器位址。"
+          }
+        }
+      }
+    },
+    "New accounts include a 7-day complimentary trial. When Frontier AI voice hours are used, playback automatically continues with unlimited Standard AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "New accounts include a 7-day complimentary trial. When Frontier AI voice hours are used, playback automatically continues with unlimited Standard AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las cuentas nuevas incluyen una prueba gratuita de 7 días. Al agotar las horas de voces IA de frontera, la reproducción continúa automáticamente con voces IA estándar ilimitadas."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les nouveaux comptes incluent un essai gratuit de 7 jours. Une fois les heures de voix IA de pointe épuisées, la lecture continue automatiquement avec les voix IA standard illimitées."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新規アカウントには7日間の無料トライアルが含まれます。最先端 AI 音声の月間上限に達すると、無制限の標準 AI 音声へ自動で切り替わります。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "신규 계정에는 7일 무료 체험이 포함됩니다. 프런티어 AI 음성 시간을 모두 사용하면 무제한 표준 AI 음성으로 자동 전환되어 계속 재생됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新账号赠送 7 天免费试用。前沿 AI 语音月度时长用尽后，将自动切换至不限量的标准 AI 语音继续朗读。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新帳號贈送 7 天免費試用。前沿 AI 語音月度時數用盡後，將自動切換至不限量的標準 AI 語音繼續朗讀。"
+          }
+        }
+      }
+    },
+    "Newsletter Forwarding & Gmail Sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter Forwarding & Gmail Sync"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reenvío de boletines y Gmail"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfert de newsletters et Gmail"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ニュースレター転送と Gmail 同期"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "뉴스레터 전달 및 Gmail 동기화"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter 转发与 Gmail 同步"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "電子報轉寄與 Gmail 同步"
+          }
+        }
+      }
+    },
+    "Newsletter forwarding & Gmail sync": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter forwarding & Gmail sync"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Reenvío de boletines y Gmail"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfert de newsletters et Gmail"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ニュースレター転送・Gmail同期"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "뉴스레터 전달 및 Gmail 동기화"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter 转发与 Gmail 同步"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "電子報轉寄與 Gmail 同步"
+          }
+        }
+      }
+    },
+    "Opens ReaderPod Plus upgrade options": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens ReaderPod Plus upgrade options"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Abre las opciones de mejora a ReaderPod Plus"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre les options de mise à niveau vers ReaderPod Plus"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus へのアップグレード画面を開きます"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus 업그레이드 옵션을 엽니다"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "打开 ReaderPod Plus 升级选项"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開啟 ReaderPod Plus 升級選項"
+          }
+        }
+      }
+    },
+    "PLUS": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "PLUS"
+          }
+        }
+      }
+    },
+    "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elimina permanentemente tu cuenta de ReaderPod, biblioteca sincronizada, destacados, notas y datos locales. Eliminar tu cuenta no cancela una suscripción activa de App Store."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, vos notes et vos données locales. La suppression de votre compte n'annule pas un abonnement App Store actif."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、ローカルデータを完全に削除します。アカウントを削除しても有効な App Store のサブスクリプションは解約されません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모 및 로컬 데이터를 영구적으로 삭제합니다. 계정을 삭제해도 활성 App Store 구독은 취소되지 않습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除你的 ReaderPod 账号、云端书库、划线、笔记和本地数据。删除账号不会自动取消有效的 App Store 订阅。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久刪除你的 ReaderPod 帳號、同步書庫、畫線、筆記與本機資料。刪除帳號不會自動取消有效的 App Store 訂閱。"
+          }
+        }
+      }
+    },
+    "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. To revoke Sign in with Apple access, remove ReaderPod in iOS Settings › Apple Account › Sign in with Apple."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Elimina permanentemente tu cuenta de ReaderPod, biblioteca sincronizada, destacados, notas y datos locales. Eliminar tu cuenta no cancela una suscripción activa de App Store. Para revocar Iniciar sesión con Apple, elimina ReaderPod en Ajustes de iOS › Cuenta de Apple › Iniciar sesión con Apple."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, vos notes et vos données locales. La suppression de votre compte n'annule pas un abonnement App Store actif. Pour révoquer Connexion avec Apple, supprimez ReaderPod dans Réglages iOS › Compte Apple › Connexion avec Apple."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、ローカルデータを完全に削除します。アカウントを削除しても有効な App Store のサブスクリプションは解約されません。「Apple でサインイン」を取り消すには、iOS の「設定」›「Apple Account」›「Apple でサインイン」から ReaderPod を削除してください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모 및 로컬 데이터를 영구적으로 삭제합니다. 계정을 삭제해도 활성 App Store 구독은 취소되지 않습니다. Apple로 로그인 접근 권한을 해지하려면 iOS 설정 › Apple 계정 › Apple로 로그인에서 ReaderPod를 제거하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久删除你的 ReaderPod 账号、云端书库、划线、笔记和本地数据。删除账号不会自动取消有效的 App Store 订阅。如需撤销“通过 Apple 登录”授权，请在 iOS 设置 › Apple 账户 › 通过 Apple 登录中移除 ReaderPod。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "永久刪除你的 ReaderPod 帳號、同步書庫、畫線、筆記與本機資料。刪除帳號不會自動取消有效的 App Store 訂閱。若要撤銷「使用 Apple 登入」授權，請在 iOS 設定 › Apple 帳號 › 使用 Apple 登入中移除 ReaderPod。"
+          }
+        }
+      }
+    },
+    "Plus includes Discover, newsletters, unlimited Standard AI voices & higher limits. Pro includes 5h⁠/⁠mo of Frontier AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus includes Discover, newsletters, unlimited Standard AI voices & higher limits. Pro includes 5h⁠/⁠mo of Frontier AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus incluye Descubrir, boletines, voces IA estándar ilimitadas y límites más altos. Pro incluye 5h/mes de voces IA de frontera."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus inclut Découvrir, les newsletters, les voix IA standard illimitées et des limites plus élevées. Pro inclut 5h/mois de voix IA de pointe."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus には「見つける」、ニュースレター、無制限の標準 AI 音声、上位の上限が含まれます。Pro には月5時間の最先端 AI 音声が含まれます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus에는 탐색, 뉴스레터, 무제한 표준 AI 음성 및 더 높은 한도가 포함됩니다. Pro에는 월 5시간의 프런티어 AI 음성이 포함됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus 包含发现精选、Newsletter、不限量的标准 AI 语音及更高额度；Pro 包含每月 5 小时前沿 AI 语音与最高额度。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus 包含探索精選、電子報、不限量的標準 AI 語音與更高額度；Pro 包含每月 5 小時前沿 AI 語音與最高額度。"
+          }
+        }
+      }
+    },
+    "ReaderPod Plus Required": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus Required"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Se requiere ReaderPod Plus"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus requis"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus が必要です"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus 필요"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要 ReaderPod Plus"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "需要 ReaderPod Plus"
+          }
+        }
+      }
+    },
+    "ReaderPod Plus is active. Upgrade to Pro anytime for 5h/mo of Frontier AI voices and higher limits.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus is active. Upgrade to Pro anytime for 5h/mo of Frontier AI voices and higher limits."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus está activo. Mejora a Pro en cualquier momento para obtener 5h/mes de voces IA de frontera y límites más altos."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus est actif. Passez à Pro à tout moment pour 5h/mois de voix IA de pointe et des limites supérieures."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus が有効です。いつでも Pro にアップグレードして、月5時間の最先端 AI 音声とより高い上限を利用できます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus가 활성화되어 있습니다. 언제든지 Pro로 업그레이드하여 월 5시간의 프런티어 AI 음성과 더 높은 한도를 이용하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus 已生效。随时升级至 Pro，享每月 5 小时前沿 AI 语音与更高额度。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod Plus 已生效。隨時升級至 Pro，享每月 5 小時前沿 AI 語音與更高額度。"
+          }
+        }
+      }
+    },
+    "Seamless Audio Continuity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Seamless Audio Continuity"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escucha continua sin interrupciones"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Écoute continue sans interruption"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "途切れないオーディオ再生"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "끊김 없는 오디오 재생"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音频自动无缝续播"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音訊自動無縫續播"
+          }
+        }
+      }
+    },
+    "Server": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Server"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Servidor"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Serveur"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "サーバー"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "서버"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "服务器"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "伺服器"
+          }
+        }
+      }
+    },
+    "Standard AI voices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Standard AI voices"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voces IA estándar"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voix IA standard"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標準 AI 音声"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "표준 AI 음성"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "标准 AI 语音"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "標準 AI 語音"
+          }
+        }
+      }
+    },
+    "Tap play to preview a voice. Frontier AI voices require ReaderPod Pro (5h/mo).": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Tap play to preview a voice. Frontier AI voices require ReaderPod Pro (5h/mo)."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Toca reproducir para escuchar una vista previa. Las voces IA de frontera requieren ReaderPod Pro (5h/mes)."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Touchez Lecture pour écouter un aperçu. Les voix IA de pointe nécessitent ReaderPod Pro (5h/mois)."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "再生をタップして音声を試聴できます。最先端 AI 音声には ReaderPod Pro（月5時間）が必要です。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "재생을 탭하여 음성을 미리 들어보세요. 프런티어 AI 음성은 ReaderPod Pro(월 5시간)가 필요합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "点按播放即可试听音色。前沿 AI 语音需要 ReaderPod Pro（5 小时/月）。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "點按播放即可試聽音色。前沿 AI 語音需要 ReaderPod Pro（5 小時/月）。"
+          }
+        }
+      }
+    },
+    "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. This action cannot be undone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esto eliminará permanentemente tu cuenta de ReaderPod, biblioteca sincronizada, destacados, notas y datos locales. Eliminar tu cuenta no cancela una suscripción activa de App Store. Esta acción no se puede deshacer."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cela supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, vos notes et vos données locales. La suppression de votre compte n'annule pas un abonnement App Store actif. Cette action est irréversible."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、ローカルデータが完全に削除されます。アカウントを削除しても有効な App Store のサブスクリプションは解約されません。この操作は取り消せません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모 및 로컬 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성 App Store 구독은 취소되지 않습니다. 이 작업은 취소할 수 없습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这将永久删除你的 ReaderPod 账号、云端书库、划线、笔记和本地数据。删除账号不会自动取消有效的 App Store 订阅。此操作无法撤销。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這將永久刪除你的 ReaderPod 帳號、同步書庫、畫線、筆記與本機資料。刪除帳號不會自動取消有效的 App Store 訂閱。此操作無法復原。"
+          }
+        }
+      }
+    },
+    "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This permanently deletes your ReaderPod account, synced library, highlights, notes, and local data. Deleting your account does not cancel an active App Store subscription. You can also revoke Sign in with Apple in iOS Settings › Apple Account. This action cannot be undone."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esto eliminará permanentemente tu cuenta de ReaderPod, biblioteca sincronizada, destacados, notas y datos locales. Eliminar tu cuenta no cancela una suscripción activa de App Store. También puedes revocar Iniciar sesión con Apple en Ajustes de iOS › Cuenta de Apple. Esta acción no se puede deshacer."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cela supprime définitivement votre compte ReaderPod, votre bibliothèque synchronisée, vos surlignages, vos notes et vos données locales. La suppression de votre compte n'annule pas un abonnement App Store actif. Vous pouvez aussi révoquer Connexion avec Apple dans Réglages iOS › Compte Apple. Cette action est irréversible."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod アカウント、同期済みライブラリ、ハイライト、メモ、ローカルデータが完全に削除されます。アカウントを削除しても有効な App Store のサブスクリプションは解約されません。iOS の「設定」›「Apple Account」から「Apple でサインイン」を取り消すこともできます。この操作は取り消せません。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "ReaderPod 계정, 동기화된 라이브러리, 하이라이트, 메모 및 로컬 데이터가 영구적으로 삭제됩니다. 계정을 삭제해도 활성 App Store 구독은 취소되지 않습니다. iOS 설정 › Apple 계정에서 Apple로 로그인을 해지할 수도 있습니다. 이 작업은 취소할 수 없습니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这将永久删除你的 ReaderPod 账号、云端书库、划线、笔记和本地数据。删除账号不会自动取消有效的 App Store 订阅。你也可以在 iOS 设置 › Apple 账户中撤销“通过 Apple 登录”。此操作无法撤销。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "這將永久刪除你的 ReaderPod 帳號、同步書庫、畫線、筆記與本機資料。刪除帳號不會自動取消有效的 App Store 訂閱。你也可以在 iOS 設定 › Apple 帳號中撤銷「使用 Apple 登入」。此操作無法復原。"
+          }
+        }
+      }
+    },
+    "Unlimited": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlimited"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ilimitado"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Illimité"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無制限"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "무제한"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限"
+          }
+        }
+      }
+    },
+    "Unlimited Standard AI Voices": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlimited Standard AI Voices"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voces IA estándar ilimitadas"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voix IA standard illimitées"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無制限の標準 AI 音声"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "무제한 표준 AI 음성"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限量标准 AI 语音"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限量標準 AI 語音"
+          }
+        }
+      }
+    },
+    "Unlimited Standard AI voices & Pro Frontier voices (5h/mo)": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlimited Standard AI voices & Pro Frontier voices (5h/mo)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voces IA estándar ilimitadas y voces de frontera Pro (5h/mes)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voix IA standard illimitées et voix de pointe Pro (5h/mois)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "無制限の標準 AI 音声と Pro 最先端音声（月5時間）"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "무제한 표준 AI 음성 및 Pro 프런티어 음성(월 5시간)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限量标准 AI 语音及 Pro 前沿语音（5 小时/月）"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "不限量標準 AI 語音及 Pro 前沿語音（5 小時/月）"
+          }
+        }
+      }
+    },
+    "Unlock Frontier AI voices (5h/mo) & highest limits": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Unlock Frontier AI voices (5h/mo) & highest limits"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Desbloquea voces IA de frontera (5h/mes) y límites máximos"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Débloquez les voix IA de pointe (5h/mois) et nos limites max"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最先端 AI 音声（月5時間）と最大上限を解除"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프런티어 AI 음성(월 5시간) 및 최고 한도 잠금 해제"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解锁每月 5 小时前沿 AI 语音与最高额度"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "解鎖每月 5 小時前沿 AI 語音與最高額度"
+          }
+        }
+      }
+    },
+    "Up to 2,000 RSS feeds, 500 translations/mo & 600 Folio prompts/mo.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to 2,000 RSS feeds, 500 translations/mo & 600 Folio prompts/mo."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hasta 2.000 fuentes RSS, 500 traducciones/mes y 600 consultas Folio/mes."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jusqu'à 2 000 flux RSS, 500 traductions/mois et 600 requêtes Folio/mois."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大2,000件のRSSフィード、月500回の翻訳、月600回のFolio AI。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 피드 최대 2,000개, 월 500회 번역 및 월 600회 Folio AI."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持多达 2,000 个 RSS 订阅源、每月 500 次翻译及 600 次 Folio AI 对话。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援多達 2,000 個 RSS 訂閱來源、每月 500 次翻譯及 600 次 Folio AI 對話。"
+          }
+        }
+      }
+    },
+    "Up to 500 RSS feeds, 150 translations/mo, 200 Folio prompts/mo & unlimited MCP.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Up to 500 RSS feeds, 150 translations/mo, 200 Folio prompts/mo & unlimited MCP."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Hasta 500 fuentes RSS, 150 traducciones/mes, 200 consultas Folio/mes y MCP ilimitado."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Jusqu'à 500 flux RSS, 150 traductions/mois, 200 requêtes Folio/mois et MCP illimité."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最大500件のRSSフィード、月150回の翻訳、月200回のFolio AI、無制限のMCP接続。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 피드 최대 500개, 월 150회 번역, 월 200회 Folio AI 및 무제한 MCP."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支持多达 500 个 RSS 订阅源、每月 150 次翻译、200 次 Folio AI 对话及不限量 MCP。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "支援多達 500 個 RSS 訂閱來源、每月 150 次翻譯、200 次 Folio AI 對話及不限量 MCP。"
           }
         }
       }

@@ -56,8 +56,8 @@ public struct AudioMiniPlayerView: View {
                 controller: controller,
                 isActivePresenter: !controller.isFullPlayerVisible && !controller.isVoicePickerVisible,
                 onChooseVoice: { isPresentingVoicePicker = true },
-                onUpgrade: {
-                    ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                onUpgrade: { targetTier in
+                    ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: targetTier)
                 }
             )
         }

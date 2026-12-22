@@ -29,14 +29,30 @@ public enum AudioPlaybackFailure: Error, Equatable, Sendable {
         }
     }
 
+    public var preferredUpgradeTier: SubscriptionTier {
+        switch self {
+        case .admission(let error):
+            return error.upgradeTier ?? .plus
+        case .retryable, .unavailable:
+            return .plus
+        }
+    }
+
     public var message: String {
         switch self {
         case .retryable(let message), .unavailable(let message): return message
-        case .admission(.tierRequired(.pro, _, _, _)):
+        case .admission(.tierRequired(.pro, let currentTier, _, _)):
+            if currentTier == .free {
+                return String(
+                    localized: "Frontier AI voices require ReaderPod Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices.",
+                    bundle: .module,
+                    comment: "Audio playback error when a Free user requests a Pro-only Frontier voice"
+                )
+            }
             return String(
-                localized: "This voice requires ReaderPod Pro. You can still listen with a Standard voice.",
+                localized: "This voice requires ReaderPod Pro. Upgrade to Pro or choose a Standard AI voice.",
                 bundle: .module,
-                comment: "Audio playback error when a Pro-only voice is requested"
+                comment: "Audio playback error when a Plus user requests a Pro-only voice"
             )
         case .admission(let error): return error.userMessage
         }

@@ -110,7 +110,7 @@ struct FolioMemoryModelsTests {
         #expect(distill.unchanged == false)
     }
 
-    @Test func mcpConfigurationBuilderGeneratesValidJSONWithPlaceholderTokenOnly() throws {
+    @Test func mcpConfigurationBuilderGeneratesValidOAuthOnlyJSONWithoutTokens() throws {
         let baseWithoutV1 = try #require(URL(string: "https://getreaderpod.app"))
         let baseWithV1 = try #require(URL(string: "https://getreaderpod.app/v1"))
         let insecureHTTP = try #require(URL(string: "http://getreaderpod.app/v1"))
@@ -123,14 +123,14 @@ struct FolioMemoryModelsTests {
 
         for client in MCPAgentClientKind.allCases {
             let snippet = MCPAgentConfigurationBuilder.configurationSnippet(for: client, endpointURL: endpointA)
-            #expect(snippet.contains("<YOUR_API_TOKEN>"))
+            #expect(!snippet.contains("Authorization"))
+            #expect(!snippet.contains("Bearer"))
             #expect(!snippet.contains("rp_live_"))
             #expect(snippet.contains("https://getreaderpod.app/v1/mcp"))
             let jsonObj = try JSONSerialization.jsonObject(with: Data(snippet.utf8)) as? [String: Any]
             let servers = try #require(jsonObj?["mcpServers"] as? [String: Any])
             let rp = try #require(servers["readerpod"] as? [String: Any])
-            let headers = try #require(rp["headers"] as? [String: String])
-            #expect(headers["Authorization"] == "Bearer <YOUR_API_TOKEN>")
+            #expect(rp["headers"] == nil)
         }
     }
 
