@@ -1600,6 +1600,82 @@ export function parseBrandfetchMarkdown(
 // ============================================================================
 
 export const PUBLISHER_BRAND_BATCH_MAX_SVG_HEALS = 8;
+export const PUBLISHER_BRAND_CACHE_MAX_ENTRIES = 512;
+export const PUBLISHER_BRAND_CACHE_HIT_TTL_MS = 5 * 60_000;
+export const PUBLISHER_BRAND_CACHE_MISS_TTL_MS = 60_000;
+
+interface CachedPublisherBrandEntry {
+  expiresAt: number;
+  record: PublisherBrandRecord | null;
+}
+
+let publisherBrandBatchCaches = new WeakMap<R2Bucket, Map<string, CachedPublisherBrandEntry>>();
+
+function getPublisherBrandBatchCache(bucket: R2Bucket): Map<string, CachedPublisherBrandEntry> {
+  let cache = publisherBrandBatchCaches.get(bucket);
+  if (!cache) {
+    cache = new Map();
+    publisherBrandBatchCaches.set(bucket, cache);
+  }
+  return cache;
+}
+
+function readCachedPublisherBrand(
+  bucket: R2Bucket,
+  domain: string,
+  nowMs: number
+): { hit: true; record: PublisherBrandRecord | null } | { hit: false } {
+  const cache = publisherBrandBatchCaches.get(bucket);
+  if (!cache) return { hit: false };
+  const entry = cache.get(domain);
+  if (!entry) return { hit: false };
+  if (nowMs >= entry.expiresAt) {
+    cache.delete(domain);
+    return { hit: false };
+  }
+  // Touch entry for bounded LRU retention.
+  cache.delete(domain);
+  cache.set(domain, entry);
+  return { hit: true, record: entry.record };
+}
+
+function writeCachedPublisherBrand(
+  bucket: R2Bucket,
+  domain: string,
+  record: PublisherBrandRecord | null,
+  nowMs: number
+): void {
+  const cache = getPublisherBrandBatchCache(bucket);
+  if (cache.has(domain)) {
+    cache.delete(domain);
+  } else if (cache.size >= PUBLISHER_BRAND_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  const ttlMs = record ? PUBLISHER_BRAND_CACHE_HIT_TTL_MS : PUBLISHER_BRAND_CACHE_MISS_TTL_MS;
+  cache.set(domain, { expiresAt: nowMs + ttlMs, record });
+}
+
+export function invalidatePublisherBrandCache(
+  bucket: R2Bucket | undefined,
+  domain?: string
+): void {
+  if (!bucket) return;
+  const cache = publisherBrandBatchCaches.get(bucket);
+  if (!cache) return;
+  if (!domain) {
+    cache.clear();
+    return;
+  }
+  const norm = normalizePublisherDomain(domain);
+  if (norm) cache.delete(norm);
+}
+
+export function resetPublisherBrandCacheForTests(): void {
+  publisherBrandBatchCaches = new WeakMap();
+}
 
 type ArchivedSvgInspectionResult = "unstyled" | "valid" | "error";
 
@@ -1668,20 +1744,19 @@ async function healUnstyledSvgLogosIfNeeded(
   return record;
 }
 
-export async function lookupPublisherBrand(
-  env: PublisherBrandEnv | undefined,
-  domain: string,
-  ctx?: ExecutionContext,
-  options?: { skipSvgSelfHeal?: boolean }
-): Promise<PublisherBrandRecord | null> {
-  const bucket = env?.CONTENT_BUCKET;
-  const cleanDomain = normalizePublisherDomain(domain);
-  if (!bucket || !cleanDomain) return null;
+async function readPublisherBrandFromR2(
+  bucket: R2Bucket,
+  cleanDomain: string
+): Promise<
+  | { status: "hit"; record: PublisherBrandRecord }
+  | { status: "miss" }
+  | { status: "error" }
+> {
   try {
     const obj = await bucket.get(publisherBrandByDomainKey(cleanDomain));
-    if (!obj) return null;
+    if (!obj) return { status: "miss" };
     const parsed = (await obj.json()) as Partial<PublisherBrandRecord>;
-    if (!parsed || typeof parsed.domain !== "string") return null;
+    if (!parsed || typeof parsed.domain !== "string") return { status: "miss" };
     const record: PublisherBrandRecord = {
       schema_version: 1,
       domain: cleanDomain,
@@ -1705,24 +1780,40 @@ export async function lookupPublisherBrand(
       svg_style_verified: Boolean(parsed.svg_style_verified),
       updated_at: parsed.updated_at || new Date().toISOString(),
     };
-    if (options?.skipSvgSelfHeal) {
-      return record;
-    }
-    return await healUnstyledSvgLogosIfNeeded(env, record, ctx);
+    return { status: "hit", record };
   } catch {
-    return null;
+    return { status: "error" };
   }
+}
+
+export async function lookupPublisherBrand(
+  env: PublisherBrandEnv | undefined,
+  domain: string,
+  ctx?: ExecutionContext,
+  options?: { skipSvgSelfHeal?: boolean }
+): Promise<PublisherBrandRecord | null> {
+  const bucket = env?.CONTENT_BUCKET;
+  const cleanDomain = normalizePublisherDomain(domain);
+  if (!bucket || !cleanDomain) return null;
+  const outcome = await readPublisherBrandFromR2(bucket, cleanDomain);
+  if (outcome.status !== "hit") return null;
+  if (options?.skipSvgSelfHeal) {
+    return outcome.record;
+  }
+  return await healUnstyledSvgLogosIfNeeded(env, outcome.record, ctx);
 }
 
 export async function lookupPublisherBrandBatch(
   env: PublisherBrandEnv | undefined,
   domains: ReadonlyArray<string>,
   ctx?: ExecutionContext,
-  options?: { maxSvgHeals?: number }
+  options?: { maxSvgHeals?: number; nowMs?: number }
 ): Promise<Map<string, PublisherBrandRecord>> {
   const out = new Map<string, PublisherBrandRecord>();
-  if (!env?.CONTENT_BUCKET || domains.length === 0) return out;
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket || domains.length === 0) return out;
 
+  const nowMs = options?.nowMs ?? Date.now();
   const uniqueDomains: string[] = [];
   const seen = new Set<string>();
   for (const raw of domains) {
@@ -1737,37 +1828,62 @@ export async function lookupPublisherBrandBatch(
     options?.maxSvgHeals ?? PUBLISHER_BRAND_BATCH_MAX_SVG_HEALS
   );
 
-  const CONCURRENCY = 12;
-  for (let i = 0; i < uniqueDomains.length; i += CONCURRENCY) {
-    const wave = uniqueDomains.slice(i, i + CONCURRENCY);
-    const settled = await Promise.all(
-      wave.map(
-        async (dom) =>
-          [dom, await lookupPublisherBrand(env, dom, ctx, { skipSvgSelfHeal: true })] as const
-      )
-    );
-    const toHeal: PublisherBrandRecord[] = [];
-    for (const [dom, rec] of settled) {
-      if (!rec) continue;
-      out.set(dom, rec);
-      if (
-        remainingSvgHeals > 0 &&
-        !rec.svg_style_verified &&
-        (rec.logo_dark_svg_r2_key || rec.logo_light_svg_r2_key)
-      ) {
-        remainingSvgHeals -= 1;
-        toHeal.push(rec);
+  const uncachedDomains: string[] = [];
+  const fetchedByDomain = new Map<string, PublisherBrandRecord>();
+  for (const dom of uniqueDomains) {
+    const cached = readCachedPublisherBrand(bucket, dom, nowMs);
+    if (cached.hit) {
+      if (cached.record) {
+        fetchedByDomain.set(dom, cached.record);
       }
-    }
-    if (toHeal.length > 0) {
-      await Promise.all(
-        toHeal.map(async (rec) => {
-          const healed = await healUnstyledSvgLogosIfNeeded(env, rec, ctx);
-          out.set(healed.domain, healed);
-        })
-      );
+    } else {
+      uncachedDomains.push(dom);
     }
   }
+
+  if (uncachedDomains.length > 0) {
+    const CONCURRENCY = 16;
+    let next = 0;
+    async function drain() {
+      while (next < uncachedDomains.length) {
+        const dom = uncachedDomains[next++];
+        const outcome = await readPublisherBrandFromR2(bucket!, dom);
+        if (outcome.status === "hit") {
+          writeCachedPublisherBrand(bucket!, dom, outcome.record, nowMs);
+          fetchedByDomain.set(dom, outcome.record);
+        } else if (outcome.status === "miss") {
+          writeCachedPublisherBrand(bucket!, dom, null, nowMs);
+        }
+        // Never cache transient R2 errors as negative hits.
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uncachedDomains.length) }, drain));
+  }
+
+  const toHeal: PublisherBrandRecord[] = [];
+  for (const dom of uniqueDomains) {
+    const rec = fetchedByDomain.get(dom);
+    if (!rec) continue;
+    out.set(dom, rec);
+    if (
+      remainingSvgHeals > 0 &&
+      !rec.svg_style_verified &&
+      (rec.logo_dark_svg_r2_key || rec.logo_light_svg_r2_key)
+    ) {
+      remainingSvgHeals -= 1;
+      toHeal.push({ ...rec });
+    }
+  }
+
+  if (toHeal.length > 0) {
+    await Promise.all(
+      toHeal.map(async (rec) => {
+        const healed = await healUnstyledSvgLogosIfNeeded(env, rec, ctx);
+        out.set(healed.domain, healed);
+      })
+    );
+  }
+
   return out;
 }
 
@@ -1778,6 +1894,10 @@ export async function savePublisherBrandRecord(
 ): Promise<void> {
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return;
+  const norm = normalizePublisherDomain(record.domain);
+  if (norm) {
+    writeCachedPublisherBrand(bucket, norm, { ...record, domain: norm }, Date.now());
+  }
   await scheduleR2Write(
     ctx,
     bucket.put(publisherBrandByDomainKey(record.domain), JSON.stringify(record), {

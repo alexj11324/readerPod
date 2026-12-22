@@ -5399,3 +5399,364 @@ describe("Discover Impression Fatigue, Full-Pool Rotation & Freshness Balance", 
     assert.equal(pruned.seen_impressions["https://example.org/seen-1"].count, 2, "Aliases in one serve must increment once");
   });
 });
+
+describe("Discover Feed Hot-Path R2 Cache & Conditional ETag Guard", () => {
+  it("reuses bounded isolate cache for Zone A author & publisher brand summaries across Discover feed requests with zero by-id reads", async () => {
+    resetDiscoverCacheForTests();
+    const {
+      authorRegistryByCompositeKey,
+      authorRegistryByIdKey,
+      saveAuthorRegistryRecord,
+    } = await import("../author-registry.ts");
+    const { savePublisherBrandRecord } = await import("../publisher-brand.ts");
+
+    const bucket = makeMemoryR2Bucket();
+    const snapshot = buildVariedSnapshot();
+    await bucket.put("discover/catalog_v1.json", JSON.stringify(snapshot));
+
+    const firstItem = snapshot.items[0];
+    const authorId = "aaaaaaaa-1111-4111-8111-111111111111";
+    const authorRecord = {
+      schema_version: 2,
+      author_id: authorId,
+      display_name: firstItem.author_name,
+      normalized_name: firstItem.author_name.toLowerCase(),
+      domain: firstItem.source_domain,
+      avatar_source_url: "https://cdn.example.org/avatar-v1.jpg",
+      avatar_r2_key: null,
+      enrichment_status: "completed",
+      bibliography_exhausted: true,
+      bibliography_discovery_version: 99,
+      bibliography_precision_version: 99,
+      cached_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      articles: [],
+    };
+    const compositeKey = authorRegistryByCompositeKey(firstItem.source_domain, firstItem.author_name);
+    await bucket.put(compositeKey, JSON.stringify(authorRecord));
+    await bucket.put(authorRegistryByIdKey(authorId), JSON.stringify(authorRecord));
+
+    const brandRecord = {
+      schema_version: 1,
+      domain: firstItem.source_domain,
+      site_name: "Cached Brand Pub",
+      brand_color_hex: "#123456",
+      brand_color_source: "firecrawl_brandfetch",
+      brand_colors: [],
+      logo_light_r2_key: null,
+      logo_dark_r2_key: null,
+      logo_light_svg_r2_key: null,
+      logo_dark_svg_r2_key: null,
+      symbol_svg_r2_key: null,
+      icon_r2_key: null,
+      logo_source: "none",
+      brand_description: null,
+      brand_industry: null,
+      social_links: [],
+      status: "complete",
+      firecrawl_used: true,
+      firecrawl_attempted_at: new Date().toISOString(),
+      svg_style_verified: true,
+      updated_at: new Date().toISOString(),
+    };
+    await bucket.put(`publishers/by-domain/${firstItem.source_domain}.json`, JSON.stringify(brandRecord));
+
+    const gets = [];
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key, options) => {
+      gets.push(key);
+      return origGet(key, options);
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    const req = () => new Request("https://api.readerpod.app/v1/discover/feed?limit_per_section=8");
+
+    // 1st request: populates isolate cache; MUST NOT touch authors/by-id/*
+    const res1 = await handleDiscoverFeed(req(), env);
+    assert.equal(res1.status, 200);
+    const body1 = await res1.json();
+    const card1 = body1.sections.flatMap((s) => s.cards).find((c) => c.canonical_url === firstItem.canonical_url);
+    assert.ok(card1, "expected seeded card in feed");
+    assert.equal(card1.primary_author_id, authorId);
+    assert.equal(card1.author_avatar_url, "https://cdn.example.org/avatar-v1.jpg");
+    assert.equal(card1.publisher_brand_color, "#123456");
+
+    const coldAuthorByKeyGets = gets.filter((k) => k.startsWith("authors/by-key/"));
+    const coldAuthorByIdGets = gets.filter((k) => k.startsWith("authors/by-id/"));
+    const coldPublisherGets = gets.filter((k) => k.startsWith("publishers/by-domain/"));
+    assert.ok(coldAuthorByKeyGets.length > 0, "cold feed must read authors/by-key/*");
+    assert.equal(coldAuthorByIdGets.length, 0, "hot-path Discover hydration must NEVER fetch 65KB authors/by-id/*");
+    assert.ok(coldPublisherGets.length > 0, "cold feed must read publishers/by-domain/*");
+
+    // 2nd request: ZERO author or publisher R2 GETs!
+    gets.length = 0;
+    const res2 = await handleDiscoverFeed(req(), env);
+    assert.equal(res2.status, 200);
+    const body2 = await res2.json();
+    const card2 = body2.sections.flatMap((s) => s.cards).find((c) => c.canonical_url === firstItem.canonical_url);
+    assert.equal(card2.primary_author_id, authorId);
+    assert.equal(card2.author_avatar_url, "https://cdn.example.org/avatar-v1.jpg");
+    assert.equal(card2.publisher_brand_color, "#123456");
+    assert.deepEqual(
+      gets.filter((k) => k.startsWith("authors/") || k.startsWith("publishers/")),
+      [],
+      "warm Discover feed must serve Zone A author & brand chrome with 0 R2 GETs"
+    );
+
+    // Local writes invalidate/update isolate caches immediately (no waiting for TTL).
+    await saveAuthorRegistryRecord(env, {
+      ...authorRecord,
+      avatar_source_url: "https://cdn.example.org/avatar-v2.jpg",
+      updated_at: new Date(Date.now() + 1000).toISOString(),
+    });
+    await savePublisherBrandRecord(env, {
+      ...brandRecord,
+      brand_color_hex: "#654321",
+      updated_at: new Date(Date.now() + 1000).toISOString(),
+    });
+
+    gets.length = 0;
+    const res3 = await handleDiscoverFeed(req(), env);
+    assert.equal(res3.status, 200);
+    const body3 = await res3.json();
+    const card3 = body3.sections.flatMap((s) => s.cards).find((c) => c.canonical_url === firstItem.canonical_url);
+    assert.equal(card3.author_avatar_url, "https://cdn.example.org/avatar-v2.jpg");
+    assert.equal(card3.publisher_brand_color, "#654321");
+    assert.deepEqual(
+      gets.filter((k) => k.startsWith("authors/by-key/")),
+      [compositeKey],
+      "only the invalidated author key should be re-read after saveAuthorRegistryRecord"
+    );
+    assert.deepEqual(
+      gets.filter((k) => k.startsWith("publishers/by-domain/")),
+      [],
+      "savePublisherBrandRecord updates the isolate cache directly with 0 follow-up R2 GETs"
+    );
+    resetDiscoverCacheForTests();
+  });
+
+  it("enforces TTL expiry, bounded size, and never caches transient R2 errors on author/brand hot-path caches", async () => {
+    resetDiscoverCacheForTests();
+    const {
+      AUTHOR_CARD_CACHE_HIT_TTL_MS,
+      AUTHOR_CARD_CACHE_MISS_TTL_MS,
+      AUTHOR_CARD_CACHE_MAX_ENTRIES,
+      authorRegistryByCompositeKey,
+      lookupAuthorCardSummariesBatch,
+    } = await import("../author-registry.ts");
+    const {
+      PUBLISHER_BRAND_CACHE_HIT_TTL_MS,
+      PUBLISHER_BRAND_CACHE_MISS_TTL_MS,
+      lookupPublisherBrandBatch,
+    } = await import("../publisher-brand.ts");
+
+    const bucket = makeMemoryR2Bucket();
+    const dom = "ttl-cache.example";
+    const key = authorRegistryByCompositeKey(dom, "Ada Lovelace");
+    await bucket.put(key, JSON.stringify({
+      schema_version: 2,
+      author_id: "bbbbbbbb-2222-4222-8222-222222222222",
+      display_name: "Ada Lovelace",
+      domain: dom,
+      avatar_source_url: "https://ttl-cache.example/ada-1.jpg",
+      articles: [],
+    }));
+    await bucket.put(`publishers/by-domain/${dom}.json`, JSON.stringify({
+      schema_version: 1,
+      domain: dom,
+      site_name: "TTL Press",
+      brand_color_hex: "#aa0000",
+      svg_style_verified: true,
+    }));
+
+    let failReads = true;
+    const readCounts = new Map();
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (k, opts) => {
+      readCounts.set(k, (readCounts.get(k) || 0) + 1);
+      if (failReads) throw new Error("transient_r2_error");
+      return origGet(k, opts);
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    const t0 = 1_700_000_000_000;
+
+    // Transient R2 error MUST NOT be cached as a negative hit.
+    const errAuthors = await lookupAuthorCardSummariesBatch(env, [{ domain: dom, authorName: "Ada Lovelace" }], { nowMs: t0 });
+    assert.equal(errAuthors.get(`${dom}::ada-lovelace`)?.hit, false);
+    const errBrands = await lookupPublisherBrandBatch(env, [dom], undefined, { nowMs: t0 });
+    assert.equal(errBrands.size, 0);
+
+    failReads = false;
+    const hitAuthors = await lookupAuthorCardSummariesBatch(env, [
+      { domain: dom, authorName: "Ada Lovelace" },
+      { domain: dom, authorName: "Missing Writer" },
+    ], { nowMs: t0 + 1 });
+    assert.equal(hitAuthors.get(`${dom}::ada-lovelace`)?.hit, true);
+    assert.equal(hitAuthors.get(`${dom}::missing-writer`)?.hit, false);
+    const hitBrands = await lookupPublisherBrandBatch(env, [dom, "missing-brand.example"], undefined, { nowMs: t0 + 1 });
+    assert.equal(hitBrands.get(dom)?.brand_color_hex, "#aa0000");
+    assert.equal(hitBrands.has("missing-brand.example"), false);
+
+    // Within miss TTL -> still cached (0 extra reads).
+    const beforeMissTtl = readCounts.get(authorRegistryByCompositeKey(dom, "Missing Writer"));
+    const beforeBrandMiss = readCounts.get("publishers/by-domain/missing-brand.example.json");
+    await lookupAuthorCardSummariesBatch(env, [{ domain: dom, authorName: "Missing Writer" }], { nowMs: t0 + 1 + AUTHOR_CARD_CACHE_MISS_TTL_MS - 1 });
+    await lookupPublisherBrandBatch(env, ["missing-brand.example"], undefined, { nowMs: t0 + 1 + PUBLISHER_BRAND_CACHE_MISS_TTL_MS - 1 });
+    assert.equal(readCounts.get(authorRegistryByCompositeKey(dom, "Missing Writer")), beforeMissTtl);
+    assert.equal(readCounts.get("publishers/by-domain/missing-brand.example.json"), beforeBrandMiss);
+
+    // Past miss TTL -> re-reads R2; hit is still cached!
+    const beforeHitAuthor = readCounts.get(key);
+    const beforeHitBrand = readCounts.get(`publishers/by-domain/${dom}.json`);
+    await lookupAuthorCardSummariesBatch(env, [
+      { domain: dom, authorName: "Ada Lovelace" },
+      { domain: dom, authorName: "Missing Writer" },
+    ], { nowMs: t0 + 1 + AUTHOR_CARD_CACHE_MISS_TTL_MS + 10 });
+    await lookupPublisherBrandBatch(env, [dom, "missing-brand.example"], undefined, { nowMs: t0 + 1 + PUBLISHER_BRAND_CACHE_MISS_TTL_MS + 10 });
+    assert.equal(readCounts.get(key), beforeHitAuthor, "hit must remain cached past miss TTL");
+    assert.equal(readCounts.get(`publishers/by-domain/${dom}.json`), beforeHitBrand, "brand hit must remain cached past miss TTL");
+    assert.equal(readCounts.get(authorRegistryByCompositeKey(dom, "Missing Writer")), beforeMissTtl + 1);
+    assert.equal(readCounts.get("publishers/by-domain/missing-brand.example.json"), beforeBrandMiss + 1);
+
+    // Past hit TTL -> re-reads R2!
+    await lookupAuthorCardSummariesBatch(env, [{ domain: dom, authorName: "Ada Lovelace" }], { nowMs: t0 + 1 + AUTHOR_CARD_CACHE_HIT_TTL_MS + 10 });
+    await lookupPublisherBrandBatch(env, [dom], undefined, { nowMs: t0 + 1 + PUBLISHER_BRAND_CACHE_HIT_TTL_MS + 10 });
+    assert.equal(readCounts.get(key), beforeHitAuthor + 1);
+    assert.equal(readCounts.get(`publishers/by-domain/${dom}.json`), beforeHitBrand + 1);
+
+    // Bounded capacity eviction: inserting MAX + 20 entries evicts oldest.
+    const bulkPairs = Array.from({ length: AUTHOR_CARD_CACHE_MAX_ENTRIES + 20 }, (_, i) => ({
+      domain: dom,
+      authorName: `Bulk Writer ${i}`,
+    }));
+    await lookupAuthorCardSummariesBatch(env, bulkPairs, { nowMs: t0 + 2 * AUTHOR_CARD_CACHE_HIT_TTL_MS });
+    const firstBulkKey = authorRegistryByCompositeKey(dom, "Bulk Writer 0");
+    const readsBeforeRecheck = readCounts.get(firstBulkKey);
+    await lookupAuthorCardSummariesBatch(env, [{ domain: dom, authorName: "Bulk Writer 0" }], { nowMs: t0 + 2 * AUTHOR_CARD_CACHE_HIT_TTL_MS + 5 });
+    assert.equal(readCounts.get(firstBulkKey), readsBeforeRecheck + 1, "oldest entry must have been evicted at capacity");
+    resetDiscoverCacheForTests();
+  });
+
+  it("reuses conditional-ETag parsed snapshots for publishedReading and readJevBudgetLedger while failing closed on outage or withdrawal", async () => {
+    resetDiscoverCacheForTests();
+    const { PUBLISHED_READING_KEY, publishedReading } = await import("../public-reading.ts");
+    const { recordJevUsageBatch } = await import("../jev.ts");
+
+    const store = new Map();
+    let ver = 0;
+    const jsonParses = new Map();
+    const makeEntry = (key, body) => {
+      ver += 1;
+      return { key, body, etag: `etag-v${ver}`, version: `ver-${ver}`, size: Buffer.byteLength(body) };
+    };
+    const r2 = {
+      async put(key, body) {
+        const text = typeof body === "string" ? body : JSON.stringify(body);
+        const entry = makeEntry(key, text);
+        store.set(key, entry);
+        return { key, etag: entry.etag, version: entry.version, size: entry.size };
+      },
+      async get(key, options) {
+        const entry = store.get(key);
+        if (!entry) return null;
+        if (options?.onlyIf?.etagDoesNotMatch && options.onlyIf.etagDoesNotMatch === entry.etag) {
+          // Real Cloudflare R2 returns metadata-only R2Object (no .json / body) when ETag matches.
+          return { key: entry.key, etag: entry.etag, version: entry.version, size: entry.size };
+        }
+        return {
+          key: entry.key,
+          etag: entry.etag,
+          version: entry.version,
+          size: entry.size,
+          async json() {
+            jsonParses.set(key, (jsonParses.get(key) || 0) + 1);
+            return JSON.parse(entry.body);
+          },
+          async text() {
+            return entry.body;
+          },
+        };
+      },
+      async delete(key) {
+        store.delete(key);
+      },
+    };
+
+    const now = new Date("2026-12-22T12:00:00.000Z");
+    const snapshotV1 = {
+      version: 1,
+      automated: true,
+      podcast_sources_checked: true,
+      generated_at: now.toISOString(),
+      run_completed_at: now.toISOString(),
+      items: [
+        {
+          id: "art-1",
+          canonical_url: "https://martinfowler.com/articles/etag-test.html",
+          title: "ETag Test Article",
+          summary: "Summary",
+          author_name: "Martin Fowler",
+          source_name: "martinfowler.com",
+          source_domain: "martinfowler.com",
+          source_slug: "martinfowler",
+          content_kind: "article",
+          topics: ["engineering"],
+          reading_time_minutes: 8,
+          published_at: now.toISOString(),
+          discovered_at: now.toISOString(),
+          jev_assessed: true,
+          jev_triage_action: "pass",
+          jev_content_format: "standalone_essay_or_report",
+        },
+      ],
+    };
+    await r2.put(PUBLISHED_READING_KEY, JSON.stringify(snapshotV1));
+    const env = { CONTENT_BUCKET: r2, DISCOVER_AUTOMATIC_READING: "true" };
+
+    // 1st publishedReading parses JSON once; 2nd reuses parsed snapshot with 0 JSON parses!
+    const pub1 = await publishedReading(env);
+    assert.equal(pub1?.items.length, 1);
+    assert.equal(jsonParses.get(PUBLISHED_READING_KEY), 1);
+    const pub2 = await publishedReading(env);
+    assert.equal(pub2?.items.length, 1);
+    assert.equal(jsonParses.get(PUBLISHED_READING_KEY), 1, "unchanged ETag must skip re-parsing 3.68MB publication JSON");
+
+    // Updated publication (new ETag / withdrawal) is picked up immediately!
+    const { readingDigest } = await import("../public-reading.ts");
+    await r2.put(PUBLISHED_READING_KEY, JSON.stringify({
+      ...snapshotV1,
+      withdrawn_article_digests: [readingDigest("https://martinfowler.com/articles/etag-test.html")],
+    }));
+    const pub3 = await publishedReading(env);
+    assert.equal(pub3?.items.length, 0, "withdrawal with new ETag must take effect immediately");
+    assert.equal(jsonParses.get(PUBLISHED_READING_KEY), 2);
+
+    // Deletion fails closed (never serves stale cached publication).
+    await r2.delete(PUBLISHED_READING_KEY);
+    assert.equal(await publishedReading(env), null);
+
+    // Jev budget ledger: 2nd read with unchanged ETag skips parsing 195KB ledger; write invalidates immediately.
+    const ledgerKey = "discover/jev-budget/v1/2026-12.json";
+    await r2.put(ledgerKey, JSON.stringify({
+      month: "2026-12",
+      input_tokens: 1000,
+      output_tokens: 100,
+      estimated_cost_usd: 0.005,
+      calls: 1,
+      updated_at: now.toISOString(),
+      write_ids: ["w1"],
+    }));
+    const l1 = await readJevBudgetLedger(env, now);
+    assert.equal(l1.calls, 1);
+    assert.equal(jsonParses.get(ledgerKey), 1);
+    const l2 = await readJevBudgetLedger(env, now);
+    assert.equal(l2.calls, 1);
+    assert.equal(jsonParses.get(ledgerKey), 1, "unchanged ETag must skip re-parsing 195KB Jev budget ledger");
+
+    await recordJevUsageBatch(env, [{ input_tokens: 500, output_tokens: 50 }], now);
+    const l3 = await readJevBudgetLedger(env, now);
+    assert.equal(l3.calls, 2, "recordJevUsageBatch must invalidate conditional ETag cache");
+    resetDiscoverCacheForTests();
+  });
+});

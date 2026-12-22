@@ -2206,6 +2206,7 @@ async function lookupRegistryRecord(
             await bucket.put(key, serialized, {
               httpMetadata: { contentType: "application/json; charset=utf-8" },
             });
+            invalidateAuthorCardSummaryKey(bucket, key);
           }
         }
         const healed = healAuthorRegistryRecord(sourceRecord);
@@ -2332,6 +2333,236 @@ export async function lookupAuthorRegistryBatch(
     }
   }
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, entries.length) }, drain));
+  return results;
+}
+
+export interface AuthorCardSummary {
+  author_id: string;
+  avatar_r2_key: string | null;
+  avatar_source_url: string | null;
+  needs_revalidation: boolean;
+}
+
+export interface AuthorCardSummaryLookupResult {
+  hit: boolean;
+  summary: AuthorCardSummary | null;
+}
+
+interface CachedAuthorCardSummaryEntry {
+  expiresAt: number;
+  result: AuthorCardSummaryLookupResult;
+}
+
+export const AUTHOR_CARD_CACHE_MAX_ENTRIES = 512;
+export const AUTHOR_CARD_CACHE_HIT_TTL_MS = 5 * 60_000;
+export const AUTHOR_CARD_CACHE_MISS_TTL_MS = 60_000;
+
+let authorCardSummaryCaches = new WeakMap<R2Bucket, Map<string, CachedAuthorCardSummaryEntry>>();
+
+function getAuthorCardSummaryCache(bucket: R2Bucket): Map<string, CachedAuthorCardSummaryEntry> {
+  let cache = authorCardSummaryCaches.get(bucket);
+  if (!cache) {
+    cache = new Map();
+    authorCardSummaryCaches.set(bucket, cache);
+  }
+  return cache;
+}
+
+function readCachedAuthorCardSummary(
+  bucket: R2Bucket,
+  mapKey: string,
+  nowMs: number
+): AuthorCardSummaryLookupResult | undefined {
+  const cache = authorCardSummaryCaches.get(bucket);
+  if (!cache) return undefined;
+  const entry = cache.get(mapKey);
+  if (!entry) return undefined;
+  if (nowMs >= entry.expiresAt) {
+    cache.delete(mapKey);
+    return undefined;
+  }
+  // Touch entry for bounded LRU retention.
+  cache.delete(mapKey);
+  cache.set(mapKey, entry);
+  return entry.result;
+}
+
+function writeCachedAuthorCardSummary(
+  bucket: R2Bucket,
+  mapKey: string,
+  result: AuthorCardSummaryLookupResult,
+  nowMs: number
+): void {
+  const cache = getAuthorCardSummaryCache(bucket);
+  if (cache.has(mapKey)) {
+    cache.delete(mapKey);
+  } else if (cache.size >= AUTHOR_CARD_CACHE_MAX_ENTRIES) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  const ttlMs = result.hit ? AUTHOR_CARD_CACHE_HIT_TTL_MS : AUTHOR_CARD_CACHE_MISS_TTL_MS;
+  cache.set(mapKey, { expiresAt: nowMs + ttlMs, result });
+}
+
+function compositeKeyToMapKey(compositeKey: string): string | null {
+  const prefix = "authors/by-key/";
+  const suffix = ".json";
+  if (!compositeKey.startsWith(prefix) || !compositeKey.endsWith(suffix)) return null;
+  const raw = compositeKey.slice(prefix.length, -suffix.length);
+  return raw || null;
+}
+
+function invalidateAuthorCardSummaryKey(bucket: R2Bucket, compositeKey: string): void {
+  const cache = authorCardSummaryCaches.get(bucket);
+  if (!cache) return;
+  const mapKey = compositeKeyToMapKey(compositeKey);
+  if (mapKey) {
+    cache.delete(mapKey);
+  }
+}
+
+export function invalidateAuthorCardSummaryCache(
+  bucket: R2Bucket | undefined,
+  keys?: Iterable<string>
+): void {
+  if (!bucket) return;
+  const cache = authorCardSummaryCaches.get(bucket);
+  if (!cache) return;
+  if (!keys) {
+    cache.clear();
+    return;
+  }
+  for (const key of keys) {
+    const mapKey = compositeKeyToMapKey(key) ?? key;
+    cache.delete(mapKey);
+  }
+}
+
+export function resetAuthorCardCacheForTests(): void {
+  authorCardSummaryCaches = new WeakMap();
+}
+
+async function readAuthorCardSummaryFromR2(
+  bucket: R2Bucket,
+  domain: string,
+  rawAuthorName: string,
+  computeNeedsRevalidation?: (record: AuthorRegistryRecord) => boolean
+): Promise<{ status: "ok"; result: AuthorCardSummaryLookupResult } | { status: "error" }> {
+  const cleanDomain = normalizeRegistryDomain(domain);
+  const rawName = rawAuthorName.trim();
+  const cleanName = sanitizeAuthorDisplayName(rawName, cleanDomain) || rawName;
+  if (!cleanDomain || !cleanName) {
+    return { status: "ok", result: { hit: false, summary: null } };
+  }
+
+  const compositeCandidates: string[] = [authorRegistryByCompositeKey(cleanDomain, cleanName)];
+  if (rawName && rawName !== cleanName) {
+    const rawKey = authorRegistryByCompositeKey(cleanDomain, rawName);
+    if (!compositeCandidates.includes(rawKey)) {
+      compositeCandidates.push(rawKey);
+    }
+  }
+
+  let sawReadError = false;
+  for (const key of compositeCandidates) {
+    try {
+      const obj = await bucket.get(key);
+      if (!obj) continue;
+      const parsed = (await obj.json()) as Partial<AuthorRegistryRecord>;
+      if (!parsed || typeof parsed.author_id !== "string") continue;
+      const parsedCleanName = parsed.display_name
+        ? sanitizeAuthorDisplayName(parsed.display_name, parsed.domain || cleanDomain) || parsed.display_name
+        : "";
+      if (cleanName && parsedCleanName && registryNamesConflict(cleanName, parsedCleanName)) {
+        continue;
+      }
+      const healed = healAuthorRegistryRecord(parsed as AuthorRegistryRecord);
+      return {
+        status: "ok",
+        result: {
+          hit: true,
+          summary: {
+            author_id: healed.record.author_id,
+            avatar_r2_key: healed.record.avatar_r2_key ?? null,
+            avatar_source_url: healed.record.avatar_source_url ?? null,
+            needs_revalidation: computeNeedsRevalidation
+              ? computeNeedsRevalidation(healed.record)
+              : false,
+          },
+        },
+      };
+    } catch {
+      sawReadError = true;
+    }
+  }
+  if (sawReadError) {
+    return { status: "error" };
+  }
+  return { status: "ok", result: { hit: false, summary: null } };
+}
+
+/**
+ * Hot-path Zone A public author card-summary batch lookup for Discover feeds/sections.
+ * Uses a bounded short-TTL isolate cache (hits + short negative hits, invalidated on local saves)
+ * and reads only `authors/by-key/*` on cache miss instead of double-fetching 65KB `authors/by-id/*`.
+ */
+export async function lookupAuthorCardSummariesBatch(
+  env: AuthorRegistryEnv | undefined,
+  pairs: Array<{ domain: string; authorName: string }>,
+  options: {
+    nowMs?: number;
+    computeNeedsRevalidation?: (record: AuthorRegistryRecord) => boolean;
+  } = {}
+): Promise<Map<string, AuthorCardSummaryLookupResult>> {
+  const results = new Map<string, AuthorCardSummaryLookupResult>();
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket || pairs.length === 0) return results;
+
+  const nowMs = options.nowMs ?? Date.now();
+  const uncached: Array<[string, { domain: string; authorName: string }]> = [];
+  const seen = new Set<string>();
+
+  for (const p of pairs) {
+    const dom = normalizeRegistryDomain(p.domain);
+    const slug = normalizeAuthorKeySlug(p.authorName);
+    if (!dom || !slug) continue;
+    const mapKey = `${dom}::${slug}`;
+    if (seen.has(mapKey)) continue;
+    seen.add(mapKey);
+
+    const cached = readCachedAuthorCardSummary(bucket, mapKey, nowMs);
+    if (cached !== undefined) {
+      results.set(mapKey, cached);
+    } else {
+      uncached.push([mapKey, { domain: dom, authorName: p.authorName.trim() }]);
+    }
+  }
+
+  if (uncached.length === 0) return results;
+
+  const CONCURRENCY = 16;
+  let next = 0;
+  async function drain() {
+    while (next < uncached.length) {
+      const [mapKey, pair] = uncached[next++];
+      const outcome = await readAuthorCardSummaryFromR2(
+        bucket!,
+        pair.domain,
+        pair.authorName,
+        options.computeNeedsRevalidation
+      );
+      if (outcome.status === "ok") {
+        writeCachedAuthorCardSummary(bucket!, mapKey, outcome.result, nowMs);
+        results.set(mapKey, outcome.result);
+      } else {
+        // Never cache transient R2 read errors as negative hits.
+        results.set(mapKey, { hit: false, summary: null });
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, uncached.length) }, drain));
   return results;
 }
 
@@ -2960,6 +3191,7 @@ export async function saveAuthorRegistryRecord(
   }
 
   await Promise.all(writes);
+  invalidateAuthorCardSummaryCache(bucket, writtenCompositeKeys);
   await new Promise((resolve) => setTimeout(resolve, 0));
 
   // Post-write read-back reconciliation for concurrent first-seed races.
@@ -3017,6 +3249,7 @@ export async function saveAuthorRegistryRecord(
         convergeWrites.push(bucket.put(compositeKey, winnerSerialized, jsonMeta));
       }
       await Promise.all(convergeWrites);
+      invalidateAuthorCardSummaryCache(bucket, writtenCompositeKeys);
       return mergedWinner;
     }
   } catch {

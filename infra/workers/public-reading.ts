@@ -241,16 +241,31 @@ export function getSnapshotByUrl(
   return byUrl;
 }
 
-export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
-  if (!usesPublishedReadingCatalog(env) || !env.CONTENT_BUCKET) return null;
-  const bucket = env.CONTENT_BUCKET;
-  // No stale fallback. A failed read could otherwise undo an administrator withdrawal.
-  const [obj, facts] = await Promise.all([bucket.get(PUBLISHED_READING_KEY).catch(() => null), rssOnlyOrigins(bucket)]);
-  if (!obj) return null;
-  const result = await obj.json<DiscoverCatalogSnapshot>();
-  validatePublication(result);
+interface CachedPublishedReading {
+  etag: string;
+  version: string;
+  size: number;
+  raw: DiscoverCatalogSnapshot;
+  factsSignature: string;
+  recent: boolean;
+  filtered: DiscoverCatalogSnapshot;
+}
+
+// Retain only the parsed/filtered publication for the exact live R2 ETag/version.
+// Every request still validates live R2 state via conditional GET; a failed read or
+// deletion always clears the entry and fails closed (never serves a stale edition).
+let publishedReadingCache = new WeakMap<R2Bucket, CachedPublishedReading>();
+
+export function resetPublishedReadingCacheForTests(): void {
+  publishedReadingCache = new WeakMap();
+}
+
+function buildFilteredPublishedReading(
+  result: DiscoverCatalogSnapshot,
+  facts: ReadonlySet<string>,
+  recent: boolean,
+): DiscoverCatalogSnapshot {
   const withdrawn = new Set(result.withdrawn_article_digests);
-  const recent = currentEdition(result);
   const items = result.items.filter(i => !(withdrawn.size && withdrawn.has(readingDigest(i.canonical_url))) &&
     !discoverOwnerPaywallHeld(i.source_domain) &&
     !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
@@ -259,6 +274,61 @@ export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalog
       ? { ...item, approval_proof_cutoff_at: item.carried_from || result.generated_at } : item);
   return { ...result, items, item_count: items.length,
     podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
+}
+
+function rssOnlyFactsSignature(facts: ReadonlySet<string>): string {
+  return [...facts].sort().join(",");
+}
+
+export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
+  if (!usesPublishedReadingCatalog(env) || !env.CONTENT_BUCKET) return null;
+  const bucket = env.CONTENT_BUCKET;
+  const prior = publishedReadingCache.get(bucket);
+  // No stale fallback. A failed read could otherwise undo an administrator withdrawal.
+  const [obj, facts] = await Promise.all([
+    (prior
+      ? bucket.get(PUBLISHED_READING_KEY, { onlyIf: { etagDoesNotMatch: prior.etag } })
+      : bucket.get(PUBLISHED_READING_KEY)
+    ).catch(() => null),
+    rssOnlyOrigins(bucket),
+  ]);
+  if (!obj) {
+    publishedReadingCache.delete(bucket);
+    return null;
+  }
+  const factsSignature = rssOnlyFactsSignature(facts);
+  if (!("json" in obj)) {
+    if (prior && obj.key === PUBLISHED_READING_KEY && obj.version === prior.version &&
+        obj.etag === prior.etag && obj.size === prior.size) {
+      const recent = currentEdition(prior.raw);
+      if (prior.factsSignature === factsSignature && prior.recent === recent) {
+        return prior.filtered;
+      }
+      const filtered = buildFilteredPublishedReading(prior.raw, facts, recent);
+      publishedReadingCache.set(bucket, { ...prior, factsSignature, recent, filtered });
+      return filtered;
+    }
+    publishedReadingCache.delete(bucket);
+    throw new Error("invalid_reading_publication");
+  }
+  const result = await obj.json<DiscoverCatalogSnapshot>();
+  validatePublication(result);
+  const recent = currentEdition(result);
+  const filtered = buildFilteredPublishedReading(result, facts, recent);
+  if (obj.key === PUBLISHED_READING_KEY && obj.etag && obj.version && obj.size > 0) {
+    publishedReadingCache.set(bucket, {
+      etag: obj.etag,
+      version: obj.version,
+      size: obj.size,
+      raw: result,
+      factsSignature,
+      recent,
+      filtered,
+    });
+  } else {
+    publishedReadingCache.delete(bucket);
+  }
+  return filtered;
 }
 
 export async function readingFilter(env: ReadingEnv, snapshot?: DiscoverCatalogSnapshot): Promise<ReadingFilter> {
