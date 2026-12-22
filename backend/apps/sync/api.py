@@ -1,3 +1,4 @@
+import logging
 import secrets
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,6 +35,7 @@ from apps.sync.service import (
 )
 
 router = Router(tags=["sync-portability"])
+logger = logging.getLogger(__name__)
 
 EntityTypeLiteral = Literal[
     "library_item",
@@ -379,9 +381,16 @@ def _membership_response(request: Any, *, reconcile_feeds: bool = False):
     if not uses_verified_membership():
         existing = get_or_create_entitlement(user)
         if reconcile_feeds:
-            from apps.ingestion.service import reconcile_feed_cadences_for_user
+            try:
+                from apps.ingestion.service import reconcile_feed_cadences_for_user
 
-            reconcile_feed_cadences_for_user(user)
+                reconcile_feed_cadences_for_user(user)
+            except Exception:
+                logger.warning(
+                    "Failed to reconcile feed cadences during entitlement sync user_id=%s",
+                    user.pk,
+                    exc_info=True,
+                )
         return Status(200, UserEntitlementSchema(**serialize_entitlement(existing, user)))
     membership = verified_membership(user)
     if membership is None:
@@ -389,18 +398,39 @@ def _membership_response(request: Any, *, reconcile_feeds: bool = False):
             error_code="membership_unavailable",
             message="Membership could not be verified. Try again shortly.",
         ))
+    now = timezone.now()
     if reconcile_feeds:
-        from apps.ingestion.service import reconcile_feed_cadences_for_user
-
-        is_paid_active = membership.tier in ("pro", "plus") and membership.status in (
-            "active",
-            "grace_period",
+        is_paid_active = membership.tier in ("pro", "plus") and (
+            (
+                membership.status == "active"
+                and (membership.expires_at is None or membership.expires_at > now)
+            )
+            or (
+                membership.status == "grace_period"
+                and (
+                    membership.grace_period_expires_at is None
+                    or membership.grace_period_expires_at > now
+                )
+            )
         )
-        reconcile_feed_cadences_for_user(user, effective_user_pro=is_paid_active)
+        try:
+            from apps.ingestion.service import reconcile_feed_cadences_for_user
+
+            reconcile_feed_cadences_for_user(
+                user,
+                now=now,
+                effective_user_pro=is_paid_active,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to reconcile feed cadences during verified entitlement sync user_id=%s",
+                user.pk,
+                exc_info=True,
+            )
     return Status(200, UserEntitlementSchema(
         **membership.model_dump(),
         pro_entitlement_active=membership.is_pro,
-        verified_at=timezone.now(),
+        verified_at=now,
     ))
 
 

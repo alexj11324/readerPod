@@ -2319,7 +2319,7 @@ def test_spec011_tiered_cadence_resolution_and_env_overrides(monkeypatch, users)
 
 @pytest.mark.django_db
 def test_spec011_subscribe_unsubscribe_orphan_and_revenuecat_entitlement_reconciliation(
-    monkeypatch, settings, users
+    monkeypatch, settings, users, django_capture_on_commit_callbacks
 ):
     """T005: Subscribe, unsubscribe (orphan deactivation), and RevenueCat promotion/demotion reconcile cadences."""
     from apps.ingestion.service import subscribe_user_to_feed, unsubscribe_user_from_feed
@@ -2382,19 +2382,20 @@ def test_spec011_subscribe_unsubscribe_orphan_and_revenuecat_entitlement_reconci
     t1 = t0 + timedelta(minutes=10)
     monkeypatch.setattr("apps.sync.service.timezone.now", lambda: t1)
     future_ms = int((t1 + timedelta(days=30)).timestamp() * 1000)
-    res_up = process_revenuecat_webhook(
-        {
-            "id": "spec011-evt-upgrade",
-            "type": "INITIAL_PURCHASE",
-            "app_user_id": alice.clerk_user_id,
-            "product_id": "app.readerpod.pro.annual",
-            "environment": "PRODUCTION",
-            "entitlement_ids": ["pro"],
-            "store": "APP_STORE",
-            "event_timestamp_ms": 1_900_000_010_000,
-            "expiration_at_ms": future_ms,
-        }
-    )
+    with django_capture_on_commit_callbacks(execute=True):
+        res_up = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-upgrade",
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_010_000,
+                "expiration_at_ms": future_ms,
+            }
+        )
     assert res_up["status"] == "applied"
 
     direct_feed.refresh_from_db()
@@ -2410,19 +2411,20 @@ def test_spec011_subscribe_unsubscribe_orphan_and_revenuecat_entitlement_reconci
     # 3. RevenueCat EXPIRATION demotes Alice Pro -> Free
     t2 = t0 + timedelta(minutes=20)
     monkeypatch.setattr("apps.sync.service.timezone.now", lambda: t2)
-    res_down = process_revenuecat_webhook(
-        {
-            "id": "spec011-evt-expire",
-            "type": "EXPIRATION",
-            "app_user_id": alice.clerk_user_id,
-            "product_id": "app.readerpod.pro.annual",
-            "environment": "PRODUCTION",
-            "entitlement_ids": ["pro"],
-            "store": "APP_STORE",
-            "event_timestamp_ms": 1_900_000_020_000,
-            "expiration_at_ms": int((t2 - timedelta(minutes=1)).timestamp() * 1000),
-        }
-    )
+    with django_capture_on_commit_callbacks(execute=True):
+        res_down = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-expire",
+                "type": "EXPIRATION",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_020_000,
+                "expiration_at_ms": int((t2 - timedelta(minutes=1)).timestamp() * 1000),
+            }
+        )
     assert res_down["status"] == "applied"
 
     direct_feed.refresh_from_db()
@@ -2868,3 +2870,220 @@ def test_spec011_entitlements_sync_reconciles_feeds_under_verified_membership(cl
     # Verified membership mode stays non-mutating on UserProfile
     user.refresh_from_db()
     assert user.pro_entitlement_active is False
+
+
+@pytest.mark.django_db
+def test_spec011_concurrent_library_item_conflict_emits_no_phantom_sync_changelog(
+    monkeypatch, users
+):
+    """Finding 1 regression: skipped bulk_create conflict MUST NOT emit a phantom SyncChangeLog."""
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    real_bulk_create = LibraryItem.objects.bulk_create
+    race_injected = {"done": False}
+
+    def racing_bulk_create(objs, *args, **kwargs):
+        # Simulate a concurrent transaction winning the insert for the first (user, article) pair
+        # with a DIFFERENT UUID right before our bulk_create(..., ignore_conflicts=True) executes.
+        if not race_injected["done"] and objs:
+            race_injected["done"] = True
+            first = objs[0]
+            LibraryItem.objects.create(
+                user_id=first.user_id,
+                article_id=first.article_id,
+                state=LibraryItem.State.INBOX,
+                saved_via=LibraryItem.SavedVia.RSS,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+            )
+        return real_bulk_create(objs, *args, **kwargs)
+
+    monkeypatch.setattr(LibraryItem.objects, "bulk_create", racing_bulk_create)
+
+    res = poll_feed_source(
+        feed,
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+    assert res.status == "ok"
+    assert res.entries_created == 1
+    assert res.entries_skipped == 1
+
+    persisted_ids = set(LibraryItem.objects.filter(user=alice).values_list("id", flat=True))
+    assert len(persisted_ids) == 2
+
+    logs = list(SyncChangeLog.objects.filter(user=alice))
+    assert len(logs) == 1
+    assert logs[0].entity_id in persisted_ids, "Phantom SyncChangeLog emitted for skipped conflict!"
+
+
+@pytest.mark.django_db
+def test_spec011_repeat_import_status_transitions_emit_every_sync_pull_delta(auth_client, users):
+    """Finding 2 regression: queued -> ready -> fallback -> ready emits every delta to /v1/sync/pull."""
+    from apps.library.models import CanonicalArticle
+    from apps.sync.models import SyncChangeLog
+
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://paulgraham.com/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    # 1. Initial ingest: queued
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    article = CanonicalArticle.objects.get(canonical_url="https://paulgraham.com/greatwork.html")
+
+    def pull_statuses(cursor: int) -> tuple[int, list[str]]:
+        r = auth_client.get(
+            f"/v1/sync/pull?cursor={cursor}&device_id=ios-spec011-transitions",
+            **_headers("tok-alice"),
+        )
+        assert r.status_code == 200
+        body = r.json()
+        statuses = [
+            c["payload"]["import_status"]
+            for c in body["changes"]
+            if c["payload"]["article_id"] == str(article.id)
+        ]
+        return body["next_cursor"], statuses
+
+    cursor, s0 = pull_statuses(0)
+    assert s0 == [LibraryItem.ImportStatus.QUEUED]
+
+    # 2. Transition queued -> ready
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.r2_markdown_key = "content/public/greatwork.md"
+    article.save(update_fields=["access_state", "r2_markdown_key"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s1 = pull_statuses(cursor)
+    assert s1 == [LibraryItem.ImportStatus.READY]
+
+    # 3. Transition ready -> fallback
+    article.access_state = CanonicalArticle.AccessState.PAYWALL_PREVIEW
+    article.save(update_fields=["access_state"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s2 = pull_statuses(cursor)
+    assert s2 == [LibraryItem.ImportStatus.FALLBACK]
+
+    # 4. Repeat transition fallback -> ready (must NOT be suppressed by prior ready mutation_id!)
+    article.access_state = CanonicalArticle.AccessState.PUBLIC_FULL
+    article.save(update_fields=["access_state"])
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    cursor, s3 = pull_statuses(cursor)
+    assert s3 == [LibraryItem.ImportStatus.READY]
+
+    # 5. Unchanged replay emits 0 extra SyncChangeLog rows
+    count_before_replay = SyncChangeLog.objects.filter(user=alice).count()
+    poll_feed_source(feed, fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML))
+    assert SyncChangeLog.objects.filter(user=alice).count() == count_before_replay
+
+
+@pytest.mark.django_db
+def test_spec011_billing_webhook_and_entitlement_sync_isolate_cadence_reconcile_failures(
+    monkeypatch, settings, client, auth_client, users, django_capture_on_commit_callbacks
+):
+    """Finding 3 regression: FeedSource lock/DB errors during cadence reconcile never break billing or sync."""
+    from django.db import OperationalError
+
+    from apps.sync.models import EntitlementEvent, UserEntitlement
+    from apps.sync.service import process_revenuecat_webhook
+
+    settings.REVENUECAT_DJANGO_PURCHASE_ENVIRONMENT = "PRODUCTION"
+    settings.WORKER_SHARED_SECRET = "test-spec011-isolation"
+    alice = users["alice"]
+    feed = FeedSource.objects.create(canonical_feed_url="https://isolated.example.org/rss.xml")
+    FeedSubscription.objects.create(user=alice, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    def boom(*_args, **_kwargs):
+        raise OperationalError("simulated FeedSource lock timeout")
+
+    monkeypatch.setattr(ingestion_service, "reconcile_feed_cadences_for_user", boom)
+
+    # 1. RevenueCat webhook commits billing changes cleanly even if on_commit reconciliation fails
+    now = timezone.now()
+    with django_capture_on_commit_callbacks(execute=True):
+        res = process_revenuecat_webhook(
+            {
+                "id": "spec011-evt-isolated-1",
+                "type": "INITIAL_PURCHASE",
+                "app_user_id": alice.clerk_user_id,
+                "product_id": "app.readerpod.pro.annual",
+                "environment": "PRODUCTION",
+                "entitlement_ids": ["pro"],
+                "store": "APP_STORE",
+                "event_timestamp_ms": 1_900_000_500_000,
+                "expiration_at_ms": int((now + timedelta(days=30)).timestamp() * 1000),
+            }
+        )
+    assert res == {"status": "applied", "event_id": "spec011-evt-isolated-1"}
+    alice.refresh_from_db()
+    assert alice.pro_entitlement_active is True
+    assert UserEntitlement.objects.get(user=alice).tier == UserEntitlement.Tier.PRO
+    assert EntitlementEvent.objects.filter(event_id="spec011-evt-isolated-1").exists()
+
+    # 2. Legacy POST /v1/sync/entitlements/sync still returns 200 if reconciliation raises
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = False
+    r_legacy = auth_client.post("/v1/sync/entitlements/sync", **_headers("tok-alice"))
+    assert r_legacy.status_code == 200, r_legacy.content
+    assert r_legacy.json()["pro_entitlement_active"] is True
+
+    # 3. Verified-membership POST /v1/sync/entitlements/sync still returns 200 if reconciliation raises
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    pro_snapshot = {
+        "tier": "pro",
+        "status": "active",
+        "product_id": "app.readerpod.pro.annual",
+        "expires_at": (now + timedelta(days=30)).isoformat(),
+        "grace_period_expires_at": None,
+    }
+    r_verified = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=alice.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(pro_snapshot),
+    )
+    assert r_verified.status_code == 200, r_verified.content
+    assert r_verified.json()["pro_entitlement_active"] is True
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("status_kind", ["active", "grace_period"])
+def test_spec011_entitlements_sync_expired_verified_membership_does_not_promote_feeds(
+    client, settings, status_kind
+):
+    """Finding 4 regression: expired verified membership timestamps MUST NOT promote Free feeds to Pro."""
+    settings.WORKER_SHARED_SECRET = "test-spec011-expired-verified"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    now = timezone.now()
+    user = UserProfile.objects.create(
+        clerk_user_id=f"spec011_exp_verified_{status_kind}",
+        pro_entitlement_active=False,
+    )
+    feed = FeedSource.objects.create(
+        canonical_feed_url=f"https://exp-verified-{status_kind}.example.org/rss.xml",
+        poll_interval_minutes=60,
+        last_polled_at=now - timedelta(minutes=10),
+        next_poll_at=now + timedelta(minutes=50),
+    )
+    FeedSubscription.objects.create(user=user, feed=feed, status=FeedSubscription.Status.ACTIVE)
+
+    expired_snapshot = {
+        "tier": "pro",
+        "status": status_kind,
+        "product_id": "app.readerpod.pro.annual",
+        "expires_at": (now - timedelta(hours=1)).isoformat() if status_kind == "active" else None,
+        "grace_period_expires_at": (
+            (now - timedelta(hours=1)).isoformat() if status_kind == "grace_period" else None
+        ),
+    }
+    resp = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=user.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(expired_snapshot),
+    )
+    assert resp.status_code == 200, resp.content
+    feed.refresh_from_db()
+    # Expired verified snapshot must resolve as Free (360m), never Pro (60m)!
+    assert feed.poll_interval_minutes == 360
+    assert feed.next_poll_at >= now + timedelta(minutes=340)

@@ -5,9 +5,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html import unescape as html_unescape
+from itertools import batched
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 import httpx
 from django.conf import settings
@@ -801,11 +802,8 @@ def _serialize_rss_library_item_sync(item: LibraryItem) -> dict[str, Any]:
     }
 
 
-def _rss_ingest_mutation_id(user_id: UUID, library_item_id: UUID, *, suffix: str = "") -> UUID:
-    key = f"readerpod:rss_ingest:{user_id}:{library_item_id}"
-    if suffix:
-        key = f"{key}:{suffix}"
-    return uuid5(NAMESPACE_URL, key)
+def _rss_ingest_mutation_id(user_id: UUID, library_item_id: UUID) -> UUID:
+    return uuid5(NAMESPACE_URL, f"readerpod:rss_ingest:{user_id}:{library_item_id}")
 
 
 def _ingest_parsed_entries(
@@ -974,12 +972,22 @@ def _ingest_parsed_entries(
                     existing_item.import_status = stored_import_status
                     items_to_update_by_id[existing_item.id] = existing_item
 
+    inserted_ids: set[UUID] = set()
     if items_to_create:
         LibraryItem.objects.bulk_create(
             items_to_create,
             ignore_conflicts=True,
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
+        created_ids = [item.id for item in items_to_create]
+        for id_chunk in batched(created_ids, _INGEST_BULK_BATCH_SIZE):
+            inserted_ids.update(
+                LibraryItem.objects.filter(id__in=list(id_chunk)).values_list("id", flat=True)
+            )
+        conflict_skips = len(items_to_create) - len(inserted_ids)
+        if conflict_skips > 0:
+            entries_created -= conflict_skips
+            entries_skipped += conflict_skips
     if items_to_update_by_id:
         LibraryItem.objects.bulk_update(
             list(items_to_update_by_id.values()),
@@ -989,8 +997,13 @@ def _ingest_parsed_entries(
 
     # 2b. Emit bulk SyncChangeLog upserts for newly created/updated subscriber LibraryItems
     # so `/v1/sync/pull` converges incrementally with zero external I/O inside the atomic tx.
+    # Only emit creation logs for PKs actually persisted (never phantom UUIDs skipped by
+    # ignore_conflicts=True on concurrent insert). Use uuid4() for status transitions so
+    # repeat state transitions (e.g. ready -> fallback -> ready) are never dropped.
     change_logs: list[SyncChangeLog] = []
     for item in items_to_create:
+        if item.id not in inserted_ids:
+            continue
         change_logs.append(
             SyncChangeLog(
                 user_id=item.user_id,
@@ -1013,9 +1026,7 @@ def _ingest_parsed_entries(
                 entity_version=1,
                 payload_json=_serialize_rss_library_item_sync(item),
                 origin_device_id=CLOUD_RSS_POLLER_ORIGIN_DEVICE_ID,
-                mutation_id=_rss_ingest_mutation_id(
-                    item.user_id, item.id, suffix=f"import_status:{item.import_status}"
-                ),
+                mutation_id=uuid4(),
             )
         )
     if change_logs:
@@ -1231,15 +1242,18 @@ def poll_feed_source(
         return _apply_poll_failure(feed, error_code="invalid_feed", now=current_time)
 
     with transaction.atomic():
-        FeedSubscription.objects.filter(
-            feed=feed, status=FeedSubscription.Status.ERROR
-        ).update(status=FeedSubscription.Status.ACTIVE)
-
         active_subs = list(
             FeedSubscription.objects.select_related("user", "user__entitlement").filter(
-                feed=feed, status=FeedSubscription.Status.ACTIVE
+                feed=feed, status__in=ACTIVE_SUBSCRIPTION_STATUSES
             )
         )
+        if any(sub.status == FeedSubscription.Status.ERROR for sub in active_subs):
+            FeedSubscription.objects.filter(
+                feed=feed, status=FeedSubscription.Status.ERROR
+            ).update(status=FeedSubscription.Status.ACTIVE)
+            for sub in active_subs:
+                if sub.status == FeedSubscription.Status.ERROR:
+                    sub.status = FeedSubscription.Status.ACTIVE
         route_kind = resolve_feed_route_kind(feed.canonical_feed_url)
         effective_tier: FeedCadenceTier = (
             "pro"
