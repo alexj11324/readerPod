@@ -11,6 +11,7 @@ const old = [
   "hbr.org","stratechery.com","nytimes.com","scmp.com","nikkei.com","caixin.com",
 ];
 const overlaps = ["wsj.com","washingtonpost.com","ft.com","bloomberg.com","barrons.com","scmp.com"];
+const ownerHeld = new Set(["ft.com", "washingtonpost.com", "wsj.com"]);
 const policyEnv = {};
 const sample = (domain, host=domain) => ({
   canonical_url: `https://${host}/article/longform-observation`,
@@ -19,13 +20,13 @@ const sample = (domain, host=domain) => ({
   content_kind: "article", rights_state: "metadata_only"
 });
 
-test("old extraction roster is unchanged; Discover metadata honors only the separate FT hold", ()=>{
+test("old extraction roster is unchanged; Discover metadata honors only the separate owner paywall hold", ()=>{
   assert.deepEqual([...KNOWN_PAYWALLED_DOMAINS],old);
   for (const host of old) {
     for (const hostname of [host, "www."+host, "edition."+host]) {
       const item = sample(host,hostname);
-      assert.equal(discoverOwnerPaywallHeld(hostname),host === "ft.com",hostname);
-      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),host !== "ft.com",hostname);
+      assert.equal(discoverOwnerPaywallHeld(hostname),ownerHeld.has(host),hostname);
+      assert.equal(canConsiderDiscoverMetadata(item,policyEnv),!ownerHeld.has(host),hostname);
       assert.equal(canReadLink(item,policyEnv),false,hostname);
       assert.notEqual(evaluatePaywallPolicy(item.canonical_url).decision,"open",hostname);
     }
@@ -37,9 +38,9 @@ test("old extraction roster is unchanged; Discover metadata honors only the sepa
   assert.equal(canConsiderDiscoverMetadata({...ordinary,jev_triage_action:"suppress_from_discover"},policyEnv),false);
   assert.equal(canConsiderDiscoverMetadata({...ordinary,canonical_url:"https://ordinary.example.org/subscribe/example"},policyEnv),false);
   assert.equal(canConsiderDiscoverMetadata({...ordinary,canonical_url:"https://other.example.org/article/no-authority"},policyEnv),false);
-  for (const hostname of ["apnews.com","bbc.com","cnn.com","axios.com","reuters.com","wired.com"]) {
-    assert.equal(discoverOwnerPaywallHeld(hostname),false);
-    assert.equal(canConsiderDiscoverMetadata(sample(hostname),policyEnv),true);
+  for (const hostname of ["apnews.com","bbc.com","cnn.com","axios.com","reuters.com","wired.com","newyorker.com","theatlantic.com","nytimes.com"]) {
+    assert.equal(discoverOwnerPaywallHeld(hostname),false,hostname);
+    assert.equal(canConsiderDiscoverMetadata(sample(hostname),policyEnv),true,hostname);
   }
   const wired = CURATED_DISCOVER_SOURCES.find(x=>x.domain==="wired.com");
   assert.notEqual(wired.isActive,false);
@@ -78,17 +79,18 @@ test("explicit current feed pauses preserve ordinary admission on neighboring en
       const item={...sample(row.domain),source_slug:row.slug,daily_feed_key:sourceStateDigest(row)};
       return admitted(item,true) && canConsiderDiscoverMetadata(item,env);
     };
-    for (const row of fresh) assert.equal(qualify(row.feed_url),row.domain !== "ft.com");
+    for (const row of fresh) assert.equal(qualify(row.feed_url),!ownerHeld.has(row.domain),row.domain);
     for (const row of [...legacy,...paused,...retired]) assert.equal(qualify(row.feed_url??row.feedUrl),false);
     const first=merged.find(x=>x.feedUrl===fresh[0].feed_url);
     assert.equal(admitted({...sample(first.domain),source_slug:first.slug,daily_feed_key:"old-unbound-feed"},true),false);
   } finally {globalThis.fetch=orig;}
 });
 
-test("real sweep and verify RPC preserve ordinary metadata admission except the explicit FT hold",async()=>{
+test("real sweep and verify RPC preserve ordinary metadata admission except the explicit owner paywall hold",async()=>{
   const orig=globalThis.fetch;
   const calls=[];
-  const expectedIDs=[16,2,4].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);
+  const requestedIDs=[16,2,4,9].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);
+  const expectedVerifyIDs=[16,4,9].map(n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`);
   let wrongResponse=false;
   globalThis.fetch = async (url,init)=>{
     assert.equal(url,"https://offline-backend.invalid/v1/discover/catalog/reading-candidates");
@@ -100,7 +102,7 @@ test("real sweep and verify RPC preserve ordinary metadata admission except the 
       summary:"Synthetic catalog observation",source_name:"Synthetic source",topics:["science"]
     }));
     if(body.lane==="verify"){
-      assert.deepEqual(body.ids,expectedIDs);
+      assert.deepEqual(body.ids,requestedIDs);
       const response=wrongResponse?[items[0]]:body.ids.map(id=>items.find(item=>item.id===id));
       return Response.json({items:response,next_cursor:"",scanned:response.length});
     }
@@ -111,11 +113,11 @@ test("real sweep and verify RPC preserve ordinary metadata admission except the 
     const env={WORKER_SHARED_SECRET:"local-only",BACKEND_ORIGIN:"https://offline-backend.invalid"};
     const scanned=await scanCatalog(env,"archive",{priority:"",archive:""},17);
     assert.equal(scanned.scanned,17);
-    assert.deepEqual(scanned.items.map(it=>it.source_domain),old.filter(host=>host!=="ft.com"));
-    const verify=await currentReviewRows(env,expectedIDs);
-    assert.deepEqual(verify.map(it=>it.id),expectedIDs);
+    assert.deepEqual(scanned.items.map(it=>it.source_domain),old.filter(host=>!ownerHeld.has(host)));
+    const verify=await currentReviewRows(env,requestedIDs);
+    assert.deepEqual(verify.map(it=>it.id),expectedVerifyIDs);
     wrongResponse=true;
-    await assert.rejects(currentReviewRows(env,expectedIDs),/unbound_review_row/);
+    await assert.rejects(currentReviewRows(env,requestedIDs),/unbound_review_row/);
     assert.deepEqual(calls.map(c=>c.lane),["archive","verify","verify"]);
     assert.ok(calls.every(c=>c.purpose==="metadata"));
   } finally {globalThis.fetch=orig;}

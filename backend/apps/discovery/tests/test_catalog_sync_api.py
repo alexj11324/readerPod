@@ -1829,7 +1829,7 @@ def test_observation_does_not_promote_existing_article(catalog_sync_client):
     assert row.article.access_state == "public_full"
 
 
-@pytest.mark.parametrize("domain", ["research-journal.example.org", "wsj.com", "wired.com"])
+@pytest.mark.parametrize("domain", ["research-journal.example.org", "theatlantic.com", "wired.com"])
 def test_publisher_metadata_before_sampling(catalog_sync_client, domain):
     import hashlib
     import json
@@ -1897,6 +1897,39 @@ def test_publisher_metadata_before_sampling(catalog_sync_client, domain):
     assert not _active_discover_base_qs().exists()
     assert review_inventory_coverage(discovered_through=timezone.now()).counts.get("metadata_ready", 0) == 0
     assert DiscoverySource.objects.count() == 1
+
+
+@pytest.mark.parametrize("domain", ["ft.com", "washingtonpost.com", "wsj.com"])
+def test_publisher_metadata_rejects_owner_paywall_domains(domain):
+    import hashlib
+    import json
+
+    from django.utils import timezone
+
+    from apps.discovery.publisher_observations import PublisherScope, observe_publisher_metadata
+
+    source = DiscoverySource.objects.create(
+        name="Held Publisher", site_domain=domain, feed_url=f"https://{domain}/news.xml",
+        feed_verified_at=timezone.now(), daily_candidate_budget=10,
+        source_category="traditional_media",
+    )
+    policy = PublisherScope(
+        source_id=source.id, revision=hashlib.sha256(b"pinned").hexdigest(), domain=domain,
+        feed_url=source.feed_url, display_scope=source.display_scope,
+    )
+    payload = json.dumps({
+        "scope": policy.model_dump(mode="json"),
+        "items": [{
+            "canonical_url": f"https://{domain}/articles/1",
+            "title": "Held publisher observation",
+            "summary": "Public publisher excerpt",
+            "author_name": "",
+            "published_at": "2023-10-01T12:00:00Z",
+        }],
+    }).encode()
+    with pytest.raises(ValueError, match="publisher_authority_changed"):
+        observe_publisher_metadata(payload, authority=lambda s: policy if s.pk == source.pk else None)
+    assert not CanonicalArticle.objects.exists() and not CatalogItem.objects.exists()
 
 
 def test_feed_identity_binds_positive_byline_to_exact_path_and_query_only(catalog_sync_client):

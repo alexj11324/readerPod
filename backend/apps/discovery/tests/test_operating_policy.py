@@ -546,23 +546,28 @@ def test_source_safety_withdrawn_and_paywall_separation_invariants(api_client):
     withdrawn_src.refresh_from_db()
     assert withdrawn_src.is_active is False and withdrawn_src.is_withdrawn is True
 
-    # 2. Cannot redirect feed_url to owner-paywall-held domain (ft.com).
-    r_paywall = api_client.post(
-        "/v1/discover/catalog/operating-policy/sources",
-        data=json.dumps(
-            {
-                "expected_revision": 0,
-                "actor": "ops:alice",
-                "reason": "Attempt redirecting source to paywall-held host",
-                "source_id": str(active_src.id),
-                "feed_url": "https://www.ft.com/rss/home",
-            }
-        ),
-        content_type="application/json",
-        headers=AUTH_HEADERS,
-    )
-    assert r_paywall.status_code == 422
-    assert r_paywall.json()["code"] == "paywall_domain_held"
+    # 2. Cannot redirect feed_url to owner-paywall-held domains (ft.com, washingtonpost.com, wsj.com).
+    for paywall_feed_url in (
+        "https://www.ft.com/rss/home",
+        "https://feeds.washingtonpost.com/rss/business",
+        "https://www.wsj.com/xml/rss/3_7085.xml",
+    ):
+        r_paywall = api_client.post(
+            "/v1/discover/catalog/operating-policy/sources",
+            data=json.dumps(
+                {
+                    "expected_revision": 0,
+                    "actor": "ops:alice",
+                    "reason": "Attempt redirecting source to paywall-held host",
+                    "source_id": str(active_src.id),
+                    "feed_url": paywall_feed_url,
+                }
+            ),
+            content_type="application/json",
+            headers=AUTH_HEADERS,
+        )
+        assert r_paywall.status_code == 422, paywall_feed_url
+        assert r_paywall.json()["code"] == "paywall_domain_held", paywall_feed_url
 
     # 3. Cannot redirect feed_url to unsafe credentialed or private SSRF URL; audit strips credentials!
     r_unsafe = api_client.post(
@@ -599,17 +604,32 @@ def test_source_safety_withdrawn_and_paywall_separation_invariants(api_client):
     assert r_ssrf.status_code == 422
     assert r_ssrf.json()["code"] == "unsafe_feed_url"
 
-    # All 4 rejections durably audited with zero credential/query leakage.
+    # All 6 rejections durably audited with zero credential/query leakage.
     rejected = list_operating_policy_audit(outcome="rejected")
-    assert len(rejected) == 4
+    assert len(rejected) == 6
     dumped = json.dumps(rejected)
     assert "superpass123" not in dumped
     assert "leakme" not in dumped
 
     # #341 separation invariant: paywall overlay file & runtime hold completely unchanged!
     assert paywall_file.read_text(encoding="utf-8") == paywall_before
-    assert DISCOVER_OWNER_PAYWALL_DOMAINS == frozenset({"ft.com"})
-    assert discover_owner_paywall_held("https://www.ft.com/content/123") is True
+    assert DISCOVER_OWNER_PAYWALL_DOMAINS == frozenset({"ft.com", "washingtonpost.com", "wsj.com"})
+    for held_url in (
+        "https://www.ft.com/content/123",
+        "https://markets.ft.com/data",
+        "https://www.washingtonpost.com/politics/2026/story",
+        "https://feeds.washingtonpost.com/rss/business",
+        "https://www.wsj.com/articles/story",
+        "https://cn.wsj.com/articles/story",
+    ):
+        assert discover_owner_paywall_held(held_url) is True, held_url
+    for non_held_url in (
+        "https://www.newyorker.com/magazine/story",
+        "https://www.theatlantic.com/ideas/story",
+        "https://www.nytimes.com/2026/12/22/world/story.html",
+        "https://www.wired.com/story/example",
+    ):
+        assert discover_owner_paywall_held(non_held_url) is False, non_held_url
 
 
 def test_corrupt_stored_policy_fails_closed_without_falling_back_to_defaults(api_client):

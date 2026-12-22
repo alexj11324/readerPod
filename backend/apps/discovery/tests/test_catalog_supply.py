@@ -81,8 +81,8 @@ SAMPLE_AEON_RSS = """<?xml version="1.0" encoding="UTF-8"?>
     </item>
     <item>
       <title>External Paywalled Link Should Be Skipped</title>
-      <link>https://www.wsj.com/articles/paywalled-story-123</link>
-      <author>WSJ Staff</author>
+      <link>https://www.economist.com/articles/paywalled-story-123</link>
+      <author>Economist Staff</author>
       <pubDate>Mon, 01 Dec 2026 13:00:00 GMT</pubDate>
       <description>Paywalled publisher link inside an open feed.</description>
     </item>
@@ -398,7 +398,7 @@ def test_seed_only_respects_limit():
 
 def test_hermetic_feed_ingestion_dedup_policy_and_timeout(monkeypatch):
     # Ordinary metadata admission is independent of this exact admin block.
-    monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", "wsj.com")
+    monkeypatch.setenv("EXTRACTION_DOMAIN_BLOCKLIST", "economist.com")
     selected_sources = [
         CURATED_SOURCES_BY_SLUG["aeon"],
         CURATED_SOURCES_BY_SLUG["simon-willison"],
@@ -514,10 +514,66 @@ def test_management_command_live_mode_with_mocked_fetcher():
 
     assert mock_fetch.call_count == 1
     assert CatalogItem.objects.count() == 2
-    linked = CatalogItem.objects.get(source_domain="wsj.com")
+    linked = CatalogItem.objects.get(source_domain="economist.com")
     assert linked.rights_state == CatalogItem.RightsState.METADATA_ONLY
     assert linked.article.access_state == CanonicalArticle.AccessState.METADATA_ONLY
     assert "items_ingested=2" in out.getvalue()
+
+
+def test_owner_paywall_links_are_skipped_without_extraction_blocklist():
+    mixed_rss = """<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Aeon</title>
+    <link>https://aeon.co</link>
+    <item>
+      <title>FT Link Held</title>
+      <link>https://markets.ft.com/content/held-1</link>
+      <pubDate>Mon, 01 Dec 2026 12:00:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>WaPo Link Held</title>
+      <link>https://www.washingtonpost.com/world/2026/held-2</link>
+      <pubDate>Mon, 01 Dec 2026 12:05:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>WSJ Link Held</title>
+      <link>https://cn.wsj.com/articles/held-3</link>
+      <pubDate>Mon, 01 Dec 2026 12:10:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>New Yorker Link Admitted</title>
+      <link>https://www.newyorker.com/magazine/2026/admitted-1</link>
+      <pubDate>Mon, 01 Dec 2026 12:15:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>Atlantic Link Admitted</title>
+      <link>https://www.theatlantic.com/ideas/archive/2026/admitted-2</link>
+      <pubDate>Mon, 01 Dec 2026 12:20:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>NYT Link Admitted</title>
+      <link>https://www.nytimes.com/2026/12/01/world/admitted-3.html</link>
+      <pubDate>Mon, 01 Dec 2026 12:25:00 GMT</pubDate>
+    </item>
+    <item>
+      <title>WIRED Link Admitted</title>
+      <link>https://www.wired.com/story/admitted-4</link>
+      <pubDate>Mon, 01 Dec 2026 12:30:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>
+"""
+    aeon = CURATED_SOURCES_BY_SLUG["aeon"]
+    summary = sync_discovery_supply(
+        sources=[aeon],
+        seed_only=False,
+        http_get=lambda _url, _timeout: mixed_rss,
+    )
+    assert summary.items_skipped_policy == 3
+    assert summary.items_created == 4
+    admitted = set(CatalogItem.objects.values_list("source_domain", flat=True))
+    assert admitted == {"newyorker.com", "theatlantic.com", "nytimes.com", "wired.com"}
 
 
 def test_dan_luu_validation_block_seeds_and_heals_inactive_state():
