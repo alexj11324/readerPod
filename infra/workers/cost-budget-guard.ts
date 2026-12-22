@@ -293,7 +293,7 @@ export function buildPromoExpiredErrorMessage(spec: EdgeSkuPricingSpec): string 
       `(post-promo rate: ${rate}). Paid execution is blocked fail-closed (allowPaidFallback=false). ` +
       `Action: verify Pro quota caps (UserQuotaLedgerDO) and Cloudflare secret REVENUECAT_SECRET_API_KEY, ` +
       `then explicitly set EDGE_TTS_ALLOW_PAID_POST_PROMO="true" in infra/wrangler.jsonc (or Worker env) ` +
-      `to approve post-promo paid Fish TTS, or keep disabled to serve unlimited $0 edge_tts:neural voices.`
+      `to approve post-promo paid Fish TTS, or keep disabled to serve $0 Standard AI voices (edge_tts:neural) for Plus/Pro.`
     );
   }
   if (spec.capability === "stt") {
