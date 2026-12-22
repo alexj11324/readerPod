@@ -4863,7 +4863,18 @@ test("701 active ordinary RSS sources visit every zero-allocation source and dra
   });
   const assessedCount = () => f.assessments.reduce((sum, state) => sum + Object.keys(state.articles).length, 0);
 
-  const day1 = await refreshDiscoverCatalog(f.env, undefined, sources, { dailyRunDate: day });
+  const runToCompletion = async (runDate) => {
+    let snap = await refreshDiscoverCatalog(f.env, undefined, sources, { dailyRunDate: runDate });
+    let hops = 1;
+    while (snap.collection_continuation_pending && hops < 20) {
+      hops += 1;
+      snap = await refreshDiscoverCatalog(f.env, undefined, sources, { dailyRunDate: runDate });
+    }
+    return { snap, hops };
+  };
+
+  const { snap: day1, hops: day1Hops } = await runToCompletion(day);
+  assert.ok(day1Hops > 1, "701 active sources must yield cleanly across bounded subrequest continuations");
   assert.equal(seenRequests.size, 701, "zero-allocation 701st source must still be visited");
   assert.equal(day1.item_count, 701);
   assert.equal(day1.jev_total_assessed_count, 700);
@@ -4871,7 +4882,7 @@ test("701 active ordinary RSS sources visit every zero-allocation source and dra
   assert.equal(assessedCount(), 700);
 
   const nextDay = new Date(Date.parse(day) + 86400000).toISOString().slice(0, 10);
-  const day2 = await refreshDiscoverCatalog(f.env, undefined, sources, { dailyRunDate: nextDay });
+  const { snap: day2 } = await runToCompletion(nextDay);
   assert.equal(day2.item_count, 701);
   assert.equal(day2.jev_total_assessed_count, 701);
   assert.equal(day2.feed_review_pending, 0);

@@ -2,8 +2,9 @@
 // Bind the exact stored row and its evidence. Chart episodes have a separate lifecycle.
 import type { DiscoverEnv, DiscoverCatalogSnapshot as Snapshot, DiscoverCatalogArticle as Item } from "./discover";
 import { matchesCatalogJevEvidence } from "./jev";
-import { activeReadingSources, canReadLink } from "./reading-catalog";
+import { cachedServingActiveReadingSources, canReadLink } from "./reading-catalog";
 import {
+  cachedRssOnlyOrigins,
   chartEpisode,
   getSnapshotByUrl,
   isAcceptedReading,
@@ -11,7 +12,6 @@ import {
   type DiscoverRequestProofCache,
   type ReadingFilter,
 } from "./public-reading";
-import { rssOnlyOrigins } from "./rss-only";
 
 type Card = Parameters<ReadingFilter>[0];
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
@@ -49,7 +49,7 @@ function requestActiveReadingSources(
   loadFacts: () => Promise<ReadonlySet<string>>,
   requestCache?: DiscoverRequestProofCache,
 ): Promise<ActiveReadingSourcesCheck> {
-  const fetchOnce = () => loadFacts().then(facts => activeReadingSources(env, facts)).then(check => {
+  const fetchOnce = () => loadFacts().then(facts => cachedServingActiveReadingSources(env, facts)).then(check => {
     if (!check) throw new Error("reading_sources_unavailable");
     return check;
   });
@@ -136,7 +136,11 @@ export async function servingAuthority(
     let unknown = false;
     if (episodes.length) {
       try {
-        const directory = await requestActiveReadingSources(env, () => rssOnlyOrigins(env.CONTENT_BUCKET), requestCache);
+        const directory = await requestActiveReadingSources(
+          env,
+          () => cachedRssOnlyOrigins(env.CONTENT_BUCKET, requestCache),
+          requestCache,
+        );
         for (const item of episodes) {
           const allowed = directory(item);
           if (allowed) approved.add(item.canonical_url);

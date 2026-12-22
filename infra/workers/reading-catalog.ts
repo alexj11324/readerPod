@@ -9,7 +9,7 @@ import { fetchDiscoverCatalogSourceDirectoryWithPolicy, itemPayload } from "./di
 import type { DiscoverOperatingPolicy } from "./discover-operating-policy";
 import { DISCOVER_CATALOG_R2_KEY, discoverCatalogWitnessKey } from "./discover-metadata";
 import { evaluatePaywallPolicy, isBlocklistedDomain } from "./extract";
-import { firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
+import { cachedRssOnlyOrigins, firstPartyArticle, publicArticleUrl, reviewedArticle, isAcceptedReading, chartEpisode, READING_TTL, type DiscoverRequestProofCache } from "./public-reading";
 import { matchesCatalogJevEvidence } from "./jev";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
 import { READING_VERIFY_INTERNAL_ORIGIN, READING_VERIFY_TRACE, observeReadingVerify } from "./reading-verify-observation";
@@ -112,6 +112,69 @@ export async function activeReadingSources(
     .filter(s => s.sourceCategory === "traditional_media" && !s.isLinkAggregator).map(s => s.domain);
   allows.operatingPolicy = operatingPolicy;
   return allows;
+}
+
+export const SERVING_ACTIVE_SOURCES_TTL_MS = 60_000;
+
+interface CachedServingActiveSources {
+  loadedAt: number;
+  factsSignature: string;
+  backendKey: string;
+  check: ActiveReadingSources;
+}
+
+let servingActiveSourcesCache = new WeakMap<object, CachedServingActiveSources>();
+let servingActiveSourcesNoBucket: CachedServingActiveSources | null = null;
+
+export function invalidateServingActiveReadingSourcesCache(env?: Pick<DiscoverEnv, "CONTENT_BUCKET">): void {
+  if (env?.CONTENT_BUCKET) {
+    servingActiveSourcesCache.delete(env.CONTENT_BUCKET);
+  } else {
+    servingActiveSourcesCache = new WeakMap();
+  }
+  servingActiveSourcesNoBucket = null;
+}
+
+/**
+ * Serving-path podcast chart authority lookup. Uses `purpose="acquisition"` to skip full
+ * author-enriched Django directory hydration and caches positive validated checks in isolate
+ * memory for 60s so Discover Home / Section requests never trigger redundant slow Django
+ * directory queries on every load. Outages/empty results are never cached (fail closed).
+ */
+export async function cachedServingActiveReadingSources(
+  env: DiscoverEnv,
+  publicationFacts?: ReadonlySet<string>,
+): Promise<ActiveReadingSources | null> {
+  const facts = publicationFacts ?? await rssOnlyOrigins(env.CONTENT_BUCKET);
+  const factsSignature = [...facts].sort().join(",");
+  const backendKey = (env.BACKEND_ORIGIN || "").trim().replace(/\/+$/, "") || (env.DJANGO_BACKEND ? "container" : "");
+  const now = Date.now();
+  const cached = env.CONTENT_BUCKET
+    ? servingActiveSourcesCache.get(env.CONTENT_BUCKET)
+    : servingActiveSourcesNoBucket;
+  if (
+    cached &&
+    cached.factsSignature === factsSignature &&
+    cached.backendKey === backendKey &&
+    now >= cached.loadedAt &&
+    now - cached.loadedAt < SERVING_ACTIVE_SOURCES_TTL_MS
+  ) {
+    return cached.check;
+  }
+  const fresh = await activeReadingSources(env, facts, "acquisition");
+  if (!fresh) return null;
+  const entry: CachedServingActiveSources = {
+    loadedAt: Date.now(),
+    factsSignature,
+    backendKey,
+    check: fresh,
+  };
+  if (env.CONTENT_BUCKET) {
+    servingActiveSourcesCache.set(env.CONTENT_BUCKET, entry);
+  } else {
+    servingActiveSourcesNoBucket = entry;
+  }
+  return fresh;
 }
 
 export async function postReadingCatalog(
@@ -346,14 +409,7 @@ export function publicationReadingEvidence(env: DiscoverEnv, day: string, snapsh
 }
 
 function cachedRssOnlyFacts(env: DiscoverEnv, requestCache?: DiscoverRequestProofCache) {
-  if (!requestCache) return rssOnlyOrigins(env.CONTENT_BUCKET);
-  if (requestCache.rssOnlyFacts) return requestCache.rssOnlyFacts;
-  const pending = rssOnlyOrigins(env.CONTENT_BUCKET).catch(error => {
-    if (requestCache.rssOnlyFacts === pending) requestCache.rssOnlyFacts = undefined;
-    throw error;
-  });
-  requestCache.rssOnlyFacts = pending;
-  return pending;
+  return cachedRssOnlyOrigins(env.CONTENT_BUCKET, requestCache);
 }
 
 function cachedDailyCatalogEvidence(env: DiscoverEnv, day: string, requestCache?: DiscoverRequestProofCache, pin?: CatalogPin) {

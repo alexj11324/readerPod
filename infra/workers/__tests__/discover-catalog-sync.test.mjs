@@ -977,10 +977,10 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       slug: "bbc-news-world",
       feedUrl: "https://feeds.bbci.co.uk/news/world/rss.xml",
     };
-    const items = Array.from({ length: 26 }, (_, index) => ({
+    const items = Array.from({ length: 126 }, (_, index) => ({
       ...catalogItem,
       canonical_url: `https://www.bbc.com/news/articles/chunked-${index}`,
-      source_slug: index >= 20 ? secondSource.slug : source.slug,
+      source_slug: index >= 100 ? secondSource.slug : source.slug,
     }));
     const bucket = makeMemoryR2Bucket();
     const outboxKey = "discover/pg_sync_outbox/" + encodeURIComponent("full:chunked") + ".json";
@@ -1014,7 +1014,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
 
     assert.deepEqual(events, ["ack"]);
-    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6]);
+    assert.deepEqual(calls.map((call) => call.items.length), [50, 50, 26]);
     assert.deepEqual(calls.map((call) => call.projection_version), [
       "2026-12-10T05:00:47.000Z",
       "2026-12-10T05:00:47.000Z",
@@ -1028,7 +1028,7 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
   });
 
   it("resumes from the durable chunk checkpoint without re-posting completed items or the run", async () => {
-    const items = Array.from({ length: 26 }, (_, index) => ({
+    const items = Array.from({ length: 126 }, (_, index) => ({
       ...catalogItem,
       canonical_url: `https://www.bbc.com/news/articles/resume-${index}`,
     }));
@@ -1050,11 +1050,11 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     });
     const calls = [];
     const originalFetch = globalThis.fetch;
-    let failSecondChunk = true;
+    let failThirdChunk = true;
     globalThis.fetch = async (_url, init) => {
       const payload = JSON.parse(init.body);
       calls.push(payload);
-      if (failSecondChunk && payload.items.length === 6) throw new Error("simulated worker timeout");
+      if (failThirdChunk && payload.items.length === 26) throw new Error("simulated worker timeout");
       return Response.json(catalogReceipt(JSON.parse(init.body)));
     };
     try {
@@ -1063,12 +1063,13 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
       assert.deepEqual(firstEvents, ["retry"]);
       const progressKey = "discover/pg_sync_progress/" + encodeURIComponent(syncKey) + ".json";
       const progress = JSON.parse(bucket.store.get(progressKey));
-      assert.equal(progress.completed_canonical_urls.length, 20);
+      assert.equal(progress.completed_offset, 100);
+      assert.deepEqual(progress.completed_canonical_urls, []);
       assert.equal(progress.run_replicated, true);
       assert.equal(typeof progress.run_fingerprint, "string");
       assert.equal(progress.run_fingerprint.length, 64);
 
-      failSecondChunk = false;
+      failThirdChunk = false;
       const retryEvents = [];
       await handleDiscoverCatalogPgSyncQueue([makeMessage(retryEvents)], env, [source]);
       assert.deepEqual(retryEvents, ["ack"]);
@@ -1077,8 +1078,8 @@ describe("Discover Edge -> PostgreSQL catalog sync queue", () => {
     }
 
     assert.equal(calls.length, 4);
-    assert.deepEqual(calls.map((call) => call.items.length), [10, 10, 6, 6]);
-    assert.equal(calls[3].items[0].canonical_url, items[20].canonical_url);
+    assert.deepEqual(calls.map((call) => call.items.length), [50, 50, 26, 26]);
+    assert.equal(calls[3].items[0].canonical_url, items[100].canonical_url);
     assert.equal(calls[3].run, undefined, "checkpointed run replication must not be duplicated after a retry");
     assert.equal(bucket.store.has(outboxKey), false);
   });
@@ -1608,8 +1609,8 @@ it("any rejected chunk resumes at the first unconfirmed URL and acknowledges the
     () => Response.json({ ok: true }),
     () => Response.json({ skipped_items: 1 }),
   ];
-  for (const size of [1, 10, 11, 20, 21, 37]) {
-    for (let position = 0; position < size; position += 10) {
+  for (const size of [1, 50, 51, 100, 101, 137]) {
+    for (let position = 0; position < size; position += 50) {
       for (const [scenario, fail] of failures.entries()) {
         const bucket = makeMemoryR2Bucket();
         const body = {
@@ -1633,7 +1634,7 @@ it("any rejected chunk resumes at the first unconfirmed URL and acknowledges the
         let failed = false;
         const mock = t.mock.method(globalThis, "fetch", async (_url, init) => {
           const payload = JSON.parse(init.body);
-          assert.ok(payload.items.length > 0 && payload.items.length <= 10);
+          assert.ok(payload.items.length > 0 && payload.items.length <= 50);
           if (!failed && accepted.length === position) {
             failed = true;
             return fail();
