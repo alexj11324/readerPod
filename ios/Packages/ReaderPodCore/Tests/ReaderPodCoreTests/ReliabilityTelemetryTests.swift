@@ -552,4 +552,164 @@ struct ReliabilityTelemetryTests {
         #expect(sink.events.map(\.event) == ["reader_open"])
         #expect(sink.events.first?.properties["operation_id"] == .string("op-async-1"))
     }
+
+    @Test func discoverRefreshCompletedRecordsSuccessFailureCancellationAndRespectsPrivacyAndOptOut() {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+
+        #expect(emitter.recordDiscoverRefreshCompleted(
+            operationID: "op-discover-success",
+            outcome: .success,
+            durationMS: 245,
+            trigger: "pull_to_refresh",
+            isForced: true,
+            itemCount: 18,
+            errorCategory: .none,
+            networkState: .online,
+            cacheHit: .network,
+            httpStatusBucket: "2xx",
+            requestID: "req_discover_001"
+        ) == true)
+
+        #expect(emitter.recordDiscoverRefreshCompleted(
+            operationID: "op-discover-fail",
+            outcome: .failed,
+            durationMS: 15_020,
+            trigger: "pull_to_refresh",
+            isForced: true,
+            itemCount: -4,
+            errorCategory: .timeout,
+            networkState: .online,
+            cacheHit: .network,
+            httpStatusBucket: "5xx"
+        ) == true)
+
+        #expect(emitter.recordDiscoverRefreshCompleted(
+            operationID: "op-discover-cancel",
+            outcome: .cancelled,
+            durationMS: -10,
+            trigger: "background_refresh",
+            isForced: false,
+            itemCount: 0,
+            errorCategory: .cancelled,
+            networkState: .offline
+        ) == true)
+
+        // Privacy check: raw URLs/emails/JWTs in trigger or requestID must be stripped before reaching sink
+        #expect(emitter.recordDiscoverRefreshCompleted(
+            operationID: "op-discover-pii",
+            outcome: .failed,
+            durationMS: 80,
+            trigger: "https://private.example.com/feed?token=secret&email=alice@example.com",
+            isForced: true,
+            itemCount: 0,
+            errorCategory: .http5xx,
+            networkState: .online,
+            requestID: "eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        ) == true)
+
+        #expect(sink.events.map(\.event) == [
+            "discover_refresh_completed",
+            "discover_refresh_completed",
+            "discover_refresh_completed",
+            "discover_refresh_completed"
+        ])
+
+        let successProps = sink.events[0].properties
+        #expect(successProps["outcome"] == .string("success"))
+        #expect(successProps["result"] == .string("success"))
+        #expect(successProps["duration_ms"] == .int(245))
+        #expect(successProps["trigger"] == .string("pull_to_refresh"))
+        #expect(successProps["is_forced"] == .bool(true))
+        #expect(successProps["item_count"] == .int(18))
+        #expect(successProps["error_category"] == .string("none"))
+        #expect(successProps["network_state"] == .string("online"))
+        #expect(successProps["http_status_bucket"] == .string("2xx"))
+        #expect(successProps["request_id"] == .string("req_discover_001"))
+
+        let failProps = sink.events[1].properties
+        #expect(failProps["outcome"] == .string("failed"))
+        #expect(failProps["result"] == .string("failure"))
+        #expect(failProps["error_category"] == .string("timeout"))
+        #expect(failProps["item_count"] == .int(0))
+
+        let cancelProps = sink.events[2].properties
+        #expect(cancelProps["outcome"] == .string("cancelled"))
+        #expect(cancelProps["result"] == .string("cancelled"))
+        #expect(cancelProps["duration_ms"] == .int(0))
+        #expect(cancelProps["is_forced"] == .bool(false))
+        #expect(cancelProps["network_state"] == .string("offline"))
+
+        let piiProps = sink.events[3].properties
+        #expect(piiProps["trigger"] == nil)
+        #expect(piiProps["request_id"] == nil)
+        #expect(piiProps["outcome"] == .string("failed"))
+        #expect(piiProps["error_category"] == .string("http_5xx"))
+
+        // Opt-out must drop discover_refresh_completed completely
+        emitter.setEnabled(false)
+        #expect(emitter.recordDiscoverRefreshCompleted(
+            operationID: "op-discover-optout",
+            outcome: .failed,
+            durationMS: 100,
+            trigger: "pull_to_refresh",
+            isForced: true,
+            itemCount: 0,
+            errorCategory: .offline,
+            networkState: .offline
+        ) == false)
+        #expect(sink.events.count == 4)
+        #expect(emitter.diagnosticsSnapshot().droppedForOptOutCount == 1)
+    }
+
+    @Test func libraryDuplicateDetectedRecordsPositiveCountsStripsPIIAndRespectsOptOut() {
+        let sink = MockReliabilityTelemetrySink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            context: sampleContext,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+
+        // Zero or negative duplicate counts must not emit noisy events
+        #expect(emitter.recordLibraryDuplicateDetected(duplicatesRemoved: 0, trigger: "feed_refresh") == false)
+        #expect(emitter.recordLibraryDuplicateDetected(duplicatesRemoved: -2, trigger: "feed_refresh") == false)
+        #expect(sink.events.isEmpty)
+
+        // Positive duplicate count emits privacy-safe library_duplicate_detected
+        #expect(emitter.recordLibraryDuplicateDetected(
+            duplicatesRemoved: 3,
+            trigger: "feed_refresh",
+            itemCount: 42
+        ) == true)
+
+        // Unsafe URL/PII in trigger must be rejected by sanitizer while preserving count
+        #expect(emitter.recordLibraryDuplicateDetected(
+            duplicatesRemoved: 1,
+            trigger: "https://secret.example.com/post?user=bob@example.com"
+        ) == true)
+
+        #expect(sink.events.map(\.event) == [
+            "library_duplicate_detected",
+            "library_duplicate_detected"
+        ])
+        #expect(sink.events[0].properties["duplicates_removed"] == .int(3))
+        #expect(sink.events[0].properties["trigger"] == .string("feed_refresh"))
+        #expect(sink.events[0].properties["item_count"] == .int(42))
+
+        #expect(sink.events[1].properties["duplicates_removed"] == .int(1))
+        #expect(sink.events[1].properties["trigger"] == nil)
+
+        // Opt-out must drop library_duplicate_detected cleanly
+        emitter.setEnabled(false)
+        #expect(emitter.recordLibraryDuplicateDetected(
+            duplicatesRemoved: 4,
+            trigger: "cloud_sync"
+        ) == false)
+        #expect(sink.events.count == 2)
+        #expect(emitter.diagnosticsSnapshot().droppedForOptOutCount == 1)
+    }
 }

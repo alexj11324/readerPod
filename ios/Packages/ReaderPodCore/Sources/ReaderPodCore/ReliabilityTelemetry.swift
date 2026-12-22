@@ -12,6 +12,8 @@ public enum ReliabilityTelemetryEventName: String, CaseIterable, Sendable {
     case readerOpenCancelled = "reader_open_cancelled"
     case readerUnexpectedContentReplace = "reader_unexpected_content_replace"
     case feedRefreshCompleted = "feed_refresh_completed"
+    case discoverRefreshCompleted = "discover_refresh_completed"
+    case libraryDuplicateDetected = "library_duplicate_detected"
     case articleImageLoadCompleted = "article_image_load_completed"
     case articleImageLoadFailed = "article_image_load_failed"
     case sourceAddStarted = "source_add_started"
@@ -250,6 +252,12 @@ public enum ReliabilityAvatarResolutionSource: String, CaseIterable, Sendable {
     case none
 }
 
+public enum ReliabilityDiscoverRefreshOutcome: String, CaseIterable, Sendable {
+    case success
+    case cancelled
+    case failed
+}
+
 // MARK: - Typed Property Values & Environment Context
 
 public enum ReliabilityPropertyValue: Equatable, Hashable, Sendable {
@@ -355,6 +363,7 @@ public enum ReliabilityPrivacySanitizer {
         "ready_stage",
         "cache_hit",
         "result",
+        "outcome",
         "error_category",
         "http_status_bucket",
         "network_state",
@@ -376,6 +385,8 @@ public enum ReliabilityPrivacySanitizer {
         "feed_count",
         "failed_count",
         "items_added",
+        "item_count",
+        "duplicates_removed",
         "full_entry_count",
         "summary_only_count",
         "http_status",
@@ -387,6 +398,7 @@ public enum ReliabilityPrivacySanitizer {
         "used_article_referer",
         "retried_with_referer",
         "is_retry",
+        "is_forced",
         "preserved_scroll_anchor",
         "blocked_downgrade",
         "granularity",
@@ -1064,6 +1076,69 @@ public final class ReliabilityTelemetryEmitter: Sendable {
         }
         return capture(
             .feedRefreshCompleted,
+            operationID: operationID,
+            properties: props
+        )
+    }
+
+    @discardableResult
+    public func recordDiscoverRefreshCompleted(
+        operationID: String = UUID().uuidString.lowercased(),
+        outcome: ReliabilityDiscoverRefreshOutcome,
+        durationMS: Int,
+        trigger: String,
+        isForced: Bool,
+        itemCount: Int = 0,
+        errorCategory: ReliabilityErrorCategory = .none,
+        networkState: ReliabilityNetworkState = .unknown,
+        cacheHit: ReliabilityCacheHit? = nil,
+        httpStatusBucket: String? = nil,
+        requestID: String? = nil
+    ) -> Bool {
+        let mappedResult: ReliabilityResult = switch outcome {
+        case .success: .success
+        case .cancelled: .cancelled
+        case .failed: .failure
+        }
+        var props: [String: ReliabilityPropertyValue] = [
+            "outcome": .string(outcome.rawValue),
+            "result": .string(mappedResult.rawValue),
+            "duration_ms": .int(max(0, durationMS)),
+            "trigger": .string(trigger),
+            "is_forced": .bool(isForced),
+            "item_count": .int(max(0, itemCount)),
+            "error_category": .string(errorCategory.rawValue),
+            "network_state": .string(networkState.rawValue)
+        ]
+        if let cacheHit { props["cache_hit"] = .string(cacheHit.rawValue) }
+        if let httpStatusBucket { props["http_status_bucket"] = .string(httpStatusBucket) }
+        if let safeID = ReliabilityPrivacySanitizer.sanitizeRequestID(requestID) {
+            props["request_id"] = .string(safeID)
+        }
+        return capture(
+            .discoverRefreshCompleted,
+            operationID: operationID,
+            properties: props
+        )
+    }
+
+    @discardableResult
+    public func recordLibraryDuplicateDetected(
+        operationID: String? = nil,
+        duplicatesRemoved: Int,
+        trigger: String = "deduplicate_library_items",
+        itemCount: Int? = nil
+    ) -> Bool {
+        guard duplicatesRemoved > 0 else { return false }
+        var props: [String: ReliabilityPropertyValue] = [
+            "duplicates_removed": .int(duplicatesRemoved),
+            "trigger": .string(trigger)
+        ]
+        if let itemCount {
+            props["item_count"] = .int(max(0, itemCount))
+        }
+        return capture(
+            .libraryDuplicateDetected,
             operationID: operationID,
             properties: props
         )

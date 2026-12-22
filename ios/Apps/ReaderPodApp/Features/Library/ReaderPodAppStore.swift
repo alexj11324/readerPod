@@ -542,7 +542,7 @@ public final class ReaderPodAppStore {
         loadPersistedArticleReadingStates()
         purgePoisonedGmailItems()
         normalizePersistedAuthors()
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "hydration")
         self.isHydratingPersistedState = false
         self.lastReconciledDiscoverLease = LiveServicesManager.productReadLease
         if let cachedDiscover = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
@@ -1312,7 +1312,7 @@ public final class ReaderPodAppStore {
                     }
                 }
                 items = merged
-                deduplicateLibraryItems()
+                deduplicateLibraryItems(trigger: "cloud_sync")
                 for item in items where !failedWebInvalidations.contains(item.id) {
                     persist(item, includeContent: item.sourceType != .web && !item.blocks.isEmpty)
                 }
@@ -2332,7 +2332,10 @@ public final class ReaderPodAppStore {
     /// Removes duplicate items that share the same normalized canonical URL or (when non-empty
     /// and non-numeric) the same normalized title — keeping the richest version (most blocks,
     /// real author over generic host domain, longest duration, newest save) and merging flags/tags.
-    public func deduplicateLibraryItems() {
+    public func deduplicateLibraryItems(
+        trigger: String = "deduplicate_library_items",
+        telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
+    ) {
         guard items.count > 1 else { return }
 
         func normalizeURLKey(_ raw: String) -> String {
@@ -2458,6 +2461,11 @@ public final class ReaderPodAppStore {
         }
 
         guard !deletedIDs.isEmpty else { return }
+        telemetry.recordLibraryDuplicateDetected(
+            duplicatesRemoved: deletedIDs.count,
+            trigger: trigger,
+            itemCount: kept.count
+        )
         let keptCanonicalIDs = Set(kept.flatMap { [$0.id, $0.articleID] })
         let deletedIDSet = Set(deletedIDs)
         let loserSpotlightIDs = items
@@ -2547,7 +2555,7 @@ public final class ReaderPodAppStore {
         guard let lease = try? await LiveServicesManager.requireProductAdmission() else { return }
 
         purgePoisonedGmailItems()
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "maintenance")
 
         let candidates = items.filter { item in
             guard !Self.isEmailNewsletterItem(item) else { return false }
@@ -2573,7 +2581,7 @@ public final class ReaderPodAppStore {
         }
 
         // Re-run deduplication in case healing a numeric-ID item resolved it to an existing episode
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "post_heal")
 
         // Backfill real podcast show artwork (`artworkUrl600`) for existing podcast items missing cover art
         let podcastsMissingArtwork = items.filter { item in
@@ -3185,7 +3193,7 @@ public final class ReaderPodAppStore {
         }
         items[idx] = updated
         persist(updated, includeContent: true)
-        deduplicateLibraryItems()
+        deduplicateLibraryItems(trigger: "article_save")
         if showSavedBanner {
             bannerMessage = String(localized: "Saved: \(updated.title)")
         }

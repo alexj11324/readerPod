@@ -1067,6 +1067,7 @@ public actor LiveDiscoverService {
     private let userIDProvider: @Sendable () async -> String?
     private let authTokenProvider: @Sendable () async throws -> String?
     private let nowProvider: @Sendable () -> Date
+    private let telemetry: ReliabilityTelemetryEmitter
 
     public init(
         httpClient: ResilientHTTPClient = .shared,
@@ -1075,7 +1076,8 @@ public actor LiveDiscoverService {
         apiBaseURLProvider: @escaping @Sendable () -> URL = { LiveServicesManager.apiBaseURL },
         userIDProvider: @escaping @Sendable () async -> String? = { await MainActor.run { LiveServicesManager.currentUserID } },
         authTokenProvider: @escaping @Sendable () async throws -> String? = { try await ClerkAuthTokenProvider().bearerToken() },
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        telemetry: ReliabilityTelemetryEmitter = LiveServicesManager.reliabilityTelemetry
     ) {
         self.httpClient = httpClient
         self.interactiveHTTPClient = interactiveHTTPClient
@@ -1084,6 +1086,7 @@ public actor LiveDiscoverService {
         self.userIDProvider = userIDProvider
         self.authTokenProvider = authTokenProvider
         self.nowProvider = nowProvider
+        self.telemetry = telemetry
         self.cacheStore = DiscoverFeedCacheStore(
             fileURL: cacheFileURL,
             maxCacheBytes: Self.maxCacheBytes,
@@ -1225,7 +1228,8 @@ public actor LiveDiscoverService {
     public func fetchFeedResult(
         topics: [String] = [],
         forceRefresh: Bool = false,
-        isDeviceOffline: Bool = false
+        isDeviceOffline: Bool = false,
+        trigger: String? = nil
     ) async -> Result<LiveDiscoverFeedResponse, AppNetworkErrorCategory> {
         let normalizedTopics = Self.normalizeTopics(topics)
         let topicsKey = normalizedTopics.joined(separator: ",")
@@ -1235,9 +1239,36 @@ public actor LiveDiscoverService {
             return .success(cached)
         }
 
+        let timer = ReliabilityOperationTimer()
+        let resolvedTrigger = trigger ?? (forceRefresh ? "pull_to_refresh" : "background_refresh")
+        let networkState = ReliabilityNetworkState(isOffline: isDeviceOffline)
+
+        func recordRefreshOutcome(
+            _ outcome: ReliabilityDiscoverRefreshOutcome,
+            itemCount: Int = 0,
+            errorCategory: ReliabilityErrorCategory = .none,
+            httpStatusCode: Int? = nil,
+            requestID: String? = nil
+        ) {
+            telemetry.recordDiscoverRefreshCompleted(
+                operationID: timer.operationID,
+                outcome: outcome,
+                durationMS: timer.elapsedMilliseconds(),
+                trigger: resolvedTrigger,
+                isForced: forceRefresh,
+                itemCount: itemCount,
+                errorCategory: errorCategory,
+                networkState: networkState,
+                cacheHit: .network,
+                httpStatusBucket: httpStatusCode.map { ReliabilityErrorCategory.httpStatusBucket(for: $0) },
+                requestID: requestID
+            )
+        }
+
         let fetchToken = cacheStore.beginFetch()
         let endpoint = apiBaseURLProvider().appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+            recordRefreshOutcome(.failed, errorCategory: .fromAppNetworkCategory(.serverUnavailable(statusCode: nil)))
             return .failure(.serverUnavailable(statusCode: nil))
         }
 
@@ -1256,6 +1287,7 @@ public actor LiveDiscoverService {
         }
 
         guard let requestURL = components.url else {
+            recordRefreshOutcome(.failed, errorCategory: .fromAppNetworkCategory(.serverUnavailable(statusCode: nil)))
             return .failure(.serverUnavailable(statusCode: nil))
         }
 
@@ -1276,10 +1308,15 @@ public actor LiveDiscoverService {
             if category.shouldPresentToUser {
                 Self.logger.warning("Live discover auth token resolution failed (\(String(describing: category), privacy: .public)): \(error.localizedDescription, privacy: .public)")
             }
+            recordRefreshOutcome(
+                category == .cancelled ? .cancelled : .failed,
+                errorCategory: .fromAppNetworkCategory(category)
+            )
             return .failure(category)
         }
 
         guard !Task.isCancelled else {
+            recordRefreshOutcome(.cancelled, errorCategory: .cancelled)
             return .failure(.cancelled)
         }
 
@@ -1288,17 +1325,26 @@ public actor LiveDiscoverService {
         do {
             let (data, response) = try await client.data(for: request)
             guard !Task.isCancelled else {
+                recordRefreshOutcome(.cancelled, errorCategory: .cancelled)
                 return .failure(.cancelled)
             }
             guard let http = response as? HTTPURLResponse else {
+                recordRefreshOutcome(.failed, errorCategory: .http5xx)
                 return .failure(.serverUnavailable(statusCode: nil))
             }
+            let responseRequestID = http.value(forHTTPHeaderField: "X-Request-Id")
             guard (200...299).contains(http.statusCode) else {
                 Self.logger.warning("Live discover feed returned HTTP \(http.statusCode)")
                 let body = String(data: data.prefix(2048), encoding: .utf8) ?? ""
                 let category = AppNetworkErrorCategory.classify(
                     ResilientHTTPClientError.httpStatus(statusCode: http.statusCode, body: body),
                     isDeviceOffline: isDeviceOffline
+                )
+                recordRefreshOutcome(
+                    category == .cancelled ? .cancelled : .failed,
+                    errorCategory: .fromAppNetworkCategory(category),
+                    httpStatusCode: http.statusCode,
+                    requestID: responseRequestID
                 )
                 return .failure(category)
             }
@@ -1307,9 +1353,21 @@ public actor LiveDiscoverService {
                 decoded = try JSONDecoder().decode(LiveDiscoverFeedResponse.self, from: data)
             } catch {
                 Self.logger.warning("Live discover feed decode failed: \(error.localizedDescription, privacy: .public)")
+                recordRefreshOutcome(
+                    .failed,
+                    errorCategory: .decodeFailed,
+                    httpStatusCode: http.statusCode,
+                    requestID: responseRequestID
+                )
                 return .failure(.decodeFailed)
             }
             guard !Task.isCancelled, cacheStore.currentClearGeneration() == fetchToken.clearGeneration else {
+                recordRefreshOutcome(
+                    .cancelled,
+                    errorCategory: .cancelled,
+                    httpStatusCode: http.statusCode,
+                    requestID: responseRequestID
+                )
                 return .failure(.cancelled)
             }
             // Never poison discover_feed_v1.json with an empty-cards payload, and treat a valid
@@ -1329,17 +1387,48 @@ public actor LiveDiscoverService {
                 case .supersededByNewerFetch:
                     break
                 case .invalidatedByClear:
+                    recordRefreshOutcome(
+                        .cancelled,
+                        errorCategory: .cancelled,
+                        httpStatusCode: http.statusCode,
+                        requestID: responseRequestID
+                    )
                     return .failure(.cancelled)
                 }
             } else {
                 Self.logger.info("Live discover feed returned HTTP 200 with zero cards; preserving existing disk cache")
             }
+            let totalItemCount = decoded.sections.reduce(0) { $0 + $1.cards.count }
+            recordRefreshOutcome(
+                .success,
+                itemCount: totalItemCount,
+                errorCategory: .none,
+                httpStatusCode: http.statusCode,
+                requestID: responseRequestID
+            )
             return .success(decoded)
         } catch {
             let category = AppNetworkErrorCategory.classify(error, isDeviceOffline: isDeviceOffline)
             if category.shouldPresentToUser {
                 Self.logger.warning("Live discover feed fetch failed (\(String(describing: category), privacy: .public)): \(error.localizedDescription, privacy: .public)")
             }
+            let httpStatusCode: Int? = {
+                if case .serverUnavailable(let statusCode) = category {
+                    return statusCode
+                }
+                if case .rateLimited = category {
+                    return 429
+                }
+                if case .httpStatus(let statusCode, _) = error as? ResilientHTTPClientError {
+                    return statusCode
+                }
+                return nil
+            }()
+            recordRefreshOutcome(
+                category == .cancelled ? .cancelled : .failed,
+                errorCategory: .fromAppNetworkCategory(category),
+                httpStatusCode: httpStatusCode
+            )
             return .failure(category)
         }
     }

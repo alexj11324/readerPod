@@ -465,6 +465,71 @@ struct ReaderTranslationContinuityTests {
         #expect(abs(promotedExisting.progressRatio - 0.35) < 0.001)
         #expect(store.savedReadingState(for: promotedExisting)?.languageMode == "fullTranslation")
     }
+
+    @Test("deduplicateLibraryItems emits privacy-safe library_duplicate_detected only when duplicates collapse")
+    func deduplicateLibraryItemsEmitsLibraryDuplicateDetectedTelemetryOnlyWhenDuplicatesCollapse() throws {
+        final class RecordingSink: ReliabilityTelemetrySink {
+            private let lock = OSAllocatedUnfairLock<[(String, [String: ReliabilityPropertyValue])]>(initialState: [])
+            func capture(event: String, properties: [String: ReliabilityPropertyValue]) {
+                lock.withLock { $0.append((event, properties)) }
+            }
+            var events: [(String, [String: ReliabilityPropertyValue])] {
+                lock.withLock { $0 }
+            }
+        }
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("readerpod-dedup-telemetry-\(UUID().uuidString).sqlite")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let db = try ReaderPodDatabase.atPath(tempURL.path)
+        let store = ReaderPodAppStore(
+            database: db,
+            seedItems: [],
+            apiBaseURL: nil,
+            overrideOnboardingCompleted: true
+        )
+        let sink = RecordingSink()
+        let emitter = ReliabilityTelemetryEmitter(
+            sink: sink,
+            configuration: ReliabilityTelemetryConfiguration(deliverSynchronously: true)
+        )
+
+        let itemA = makeArticleItem(
+            id: "dup-item-a",
+            articleID: "dup-art-a",
+            canonicalURL: "https://private.example.com/secret-post?utm_source=feed",
+            blockCount: 4
+        )
+        let itemB = makeArticleItem(
+            id: "dup-item-b",
+            articleID: "dup-art-b",
+            canonicalURL: "https://private.example.com/secret-post/",
+            blockCount: 16
+        )
+        store.items = [itemA, itemB]
+
+        store.deduplicateLibraryItems(trigger: "cloud_sync", telemetry: emitter)
+
+        #expect(store.items.count == 1)
+        #expect(sink.events.count == 1)
+        let (eventName, props) = try #require(sink.events.first)
+        #expect(eventName == "library_duplicate_detected")
+        #expect(props["duplicates_removed"] == .int(1))
+        #expect(props["trigger"] == .string("cloud_sync"))
+        #expect(props["item_count"] == .int(1))
+        for value in props.values {
+            if let text = value.stringValue {
+                #expect(!text.contains("private.example.com"))
+                #expect(!text.contains("secret-post"))
+                #expect(!text.contains("Followers"))
+            }
+        }
+
+        // Re-running when no duplicates exist must emit zero additional events
+        store.deduplicateLibraryItems(trigger: "cloud_sync", telemetry: emitter)
+        #expect(sink.events.count == 1)
+    }
 }
 
 @Suite("Reader Zero-Jump Data Layer Caches & Observation Isolation")
