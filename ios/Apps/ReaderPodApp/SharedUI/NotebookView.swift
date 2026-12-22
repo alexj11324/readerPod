@@ -460,6 +460,11 @@ private struct ArticleNotebookContentView: View {
                                 toastState = nil
                             }
                         }
+                    },
+                    onDismiss: {
+                        withAnimation(.snappy) {
+                            toastState = nil
+                        }
                     }
                 )
                 .padding(.horizontal, 16)
