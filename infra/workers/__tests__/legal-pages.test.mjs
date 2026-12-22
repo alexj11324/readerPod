@@ -83,7 +83,7 @@ test("public helper pages and their slash aliases identify the same canonical do
   }
 });
 
-test("all public legal & support routes contain zero legacy Co-Reader or retired integration promises", async () => {
+test("all public legal & support routes contain zero legacy Co-Reader, REST API, or fake-unlimited promises", async () => {
   for (const route of LEGAL_ROUTES) {
     const { html } = await fetchRouteHtml(route);
     assert.doesNotMatch(html, /co[-\s]?reader/i, `${route} must not contain legacy Co-Reader naming`);
@@ -97,6 +97,15 @@ test("all public legal & support routes contain zero legacy Co-Reader or retired
       `${route} must not promise unlaunched browser extensions`
     );
     assert.doesNotMatch(html, /\bOPML\b/i, `${route} must not promise unshipped OPML ZIP export`);
+    assert.doesNotMatch(html, /\bREST\s+API\b/i, `${route} must not mention retired REST API`);
+    assert.doesNotMatch(html, /\bAPI\s+Access\b/i, `${route} must not mention retired API Access`);
+    assert.doesNotMatch(html, /unlimited\s+(?:bilingual\s+)?translation/i, `${route} must not claim unlimited translation`);
+    assert.doesNotMatch(html, /unlimited\s+Folio/i, `${route} must not claim unlimited Folio AI`);
+    assert.doesNotMatch(
+      html,
+      /standard\s+(?:AI\s+)?voices\s+(?:for|on)\s+free/i,
+      `${route} must not promise Standard AI voices for Free`
+    );
   }
 });
 
@@ -114,28 +123,59 @@ test("support questions are visible headings and the three documents identify th
   }
 });
 
-test("/terms discloses Folio, ReaderPod Plus & Pro pricing, 7-day silent trial, and Apple App Store / Offer Code terms", async () => {
+test("/ and /terms disclose exact owner-approved Free, Plus & Pro plan matrix, 7-day silent trial, and Apple App Store / Offer Code terms", async () => {
+  const { html: homeHtml } = await fetchRouteHtml("/");
+  assert.match(homeHtml, /Free \(\$0\)/);
+  assert.match(homeHtml, /50 RSS feeds/);
+  assert.match(homeHtml, /15 translated articles\/month/);
+  assert.match(homeHtml, /30 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(homeHtml, /MCP \(OAuth\) access \(5 requests\/day\)/);
+  assert.match(homeHtml, /Unlimited Standard AI voices/);
+  assert.match(homeHtml, /500 RSS feeds/);
+  assert.match(homeHtml, /150 translated articles\/month/);
+  assert.match(homeHtml, /200 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(homeHtml, /2,000 RSS feeds/);
+  assert.match(homeHtml, /500 translated articles\/month/);
+  assert.match(homeHtml, /600 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(homeHtml, /5 hours\/month of <strong>Frontier AI voices<\/strong>/);
+
   const { html } = await fetchRouteHtml("/terms");
 
   assert.match(html, /Terms of Service/);
   assert.doesNotMatch(html, /co[-\s]?reader/i);
   assert.match(html, /\bFolio\b/);
 
+  // Free tier ($0)
+  assert.match(html, /Free \(\$0\)/);
+  assert.match(html, /50 RSS feeds/);
+  assert.match(html, /15 unique articles\/month/);
+  assert.match(html, /30 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(html, /MCP \(OAuth\) access up to 5 requests\/day/);
+  assert.match(html, /AI voice narration, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free/);
+
   // ReaderPod Plus tier
   assert.match(html, /ReaderPod Plus/);
   assert.match(html, /\$9\.99\/month/);
   assert.match(html, /\$83\.99\/year/);
-  assert.match(html, /Unlimited standard text-to-speech/i);
+  assert.match(html, /Unlimited Standard AI voices/i);
   assert.match(html, /\bDiscover\b/);
   assert.match(html, /\bFeeds\b/);
   assert.match(html, /\bFollowing\b/);
+  assert.match(html, /500 RSS feeds/);
+  assert.match(html, /150 unique articles\/month/);
+  assert.match(html, /200 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(html, /unlimited MCP \(OAuth\) access/i);
   assert.match(html, /bilingual/i);
 
   // ReaderPod Pro tier
   assert.match(html, /ReaderPod Pro/);
   assert.match(html, /\$19\.99\/month/);
   assert.match(html, /\$143\.99\/year/);
-  assert.match(html, /Frontier AI voices/i);
+  assert.match(html, /2,000 RSS feeds/);
+  assert.match(html, /500 unique articles\/month/);
+  assert.match(html, /600 <strong>Folio<\/strong> AI queries\/month/);
+  assert.match(html, /5 hours\/month \(300 minutes\) of <strong>Frontier AI voices<\/strong>/i);
+  assert.match(html, /falling back to unlimited Standard AI voices/i);
 
   // Silent 7-day complimentary trial
   assert.match(html, /7-day complimentary trial/i);
@@ -209,9 +249,13 @@ test("/support aligns forwarding, Offer Codes, data export, analytics opt-out, a
   assert.match(html, /Redeem Offer Code/);
   assert.match(html, /Redeem Code/);
 
-  // Honest data export & active connections
+  // Honest data export & active connections (MCP OAuth only — zero REST API / API Access)
   assert.match(html, /Readwise/);
-  assert.match(html, /API Access/);
+  assert.match(html, /MCP \(OAuth\)/);
+  assert.match(html, /5 requests\/day on Free; unlimited on Plus and Pro/);
+  assert.match(html, /5 hours\/month of Frontier AI voices/);
+  assert.doesNotMatch(html, /REST API/i);
+  assert.doesNotMatch(html, /API Access/i);
   assert.match(html, /Markdown or JSON/);
   assert.match(html, /iOS Share Sheet/);
 

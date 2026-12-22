@@ -106,9 +106,9 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <p>Choose your typeface, spacing and page color. Highlight a passage, ask <strong>Folio</strong> a question, listen or read in another language.</p>
        <h2>Plans</h2>
        <ul>
-         <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech, Discover, Feeds, Following, Folio AI, bilingual translation, highlights &amp; annotations, and transcripts.</li>
-         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in Plus, plus access to Frontier AI voices.</li>
+         <li><strong>Free ($0):</strong> Queue, offline reader, highlights &amp; tags, up to 50 RSS feeds &amp; Following (6h/12h cloud sync), 15 translated articles/month, 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access (5 requests/day).</li>
+         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited Standard AI voices, Discover editorial picks, up to 500 RSS feeds &amp; Following (1h/2h cloud sync), newsletter forwarding &amp; Gmail sync, 150 translated articles/month, 200 <strong>Folio</strong> AI queries/month, unlimited MCP (OAuth) access, and podcast &amp; YouTube transcripts.</li>
+         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in Plus, plus up to 2,000 RSS feeds &amp; Following (1h/2h cloud sync), 500 translated articles/month, 600 <strong>Folio</strong> AI queries/month, and 5 hours/month of <strong>Frontier AI voices</strong> (automatically falling back to unlimited Standard AI voices once exhausted).</li>
        </ul>
        <p class="muted">Eligible new accounts receive a silent 7-day complimentary trial on sign-in — no payment card required, and it stops automatically with no charge.</p>
        <h2>Contact</h2>
@@ -126,7 +126,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Privacy Policy",
       "Legal",
       "Privacy Policy",
-      `<p class="muted">Last updated: <time datetime="2026-12-17">December 17, 2026</time></p>
+      `<p class="muted">Last updated: <time datetime="2026-12-22">December 22, 2026</time></p>
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Account &amp; Authentication (Clerk)</h2>
        <ul>
@@ -166,7 +166,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Terms of Service",
       "Legal",
       "Terms of Service",
-      `<p class="muted">Last updated: <time datetime="2026-12-17">December 17, 2026</time></p>
+      `<p class="muted">Last updated: <time datetime="2026-12-22">December 22, 2026</time></p>
        <h2>1. Use of ReaderPod</h2>
        <p>ReaderPod is a native iOS &amp; iPadOS personal reading, bilingual translation, <strong>Folio</strong> AI reading assistant, and AI narration tool for articles, newsletters, feeds, and podcasts. You are responsible for ensuring you have the right to save, import, translate, and process any content you bring into ReaderPod, and you agree not to use ReaderPod to bypass publisher paywalls or unlawfully redistribute copyrighted material.</p>
        <h2>2. Folio AI &amp; Bilingual Translation</h2>
@@ -174,9 +174,9 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>3. Subscription Plans &amp; Pricing</h2>
        <p>ReaderPod offers a Free plan and two optional auto-renewing subscription plans billed through the Apple App Store (USD base pricing; regional pricing displayed at checkout in the App Store governs):</p>
        <ul>
-         <li><strong>Free:</strong> Unlimited saves, offline reader mode, and tags.</li>
-         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited standard text-to-speech (TTS), Discover, Feeds and newsletter forwarding, Following writers &amp; feeds, <strong>Folio</strong> AI reading assistant, bilingual side-by-side translation, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
-         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in <strong>ReaderPod Plus</strong>, plus access to <strong>Frontier AI voices</strong> for lifelike narration.</li>
+         <li><strong>Free ($0):</strong> Queue, offline reader mode, highlights &amp; tags, up to 50 RSS feeds &amp; Following in Feeds (6h/12h cloud sync), bilingual translation for up to 15 unique articles/month (re-opening an already-translated article never double-counts), 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access up to 5 requests/day. AI voice narration, newsletter forwarding, Gmail sync, and Discover editorial picks are not included on Free.</li>
+         <li><strong>ReaderPod Plus ($9.99/month or $83.99/year):</strong> Unlimited Standard AI voices (Edge Neural), Discover editorial picks, up to 500 RSS feeds &amp; Following in Feeds (1h/2h cloud sync), newsletter forwarding &amp; Gmail sync, bilingual translation for up to 150 unique articles/month, 200 <strong>Folio</strong> AI queries/month, unlimited MCP (OAuth) access, highlights &amp; annotations, and podcast &amp; YouTube transcripts.</li>
+         <li><strong>ReaderPod Pro ($19.99/month or $143.99/year):</strong> Everything in <strong>ReaderPod Plus</strong>, plus up to 2,000 RSS feeds &amp; Following in Feeds (1h/2h cloud sync), bilingual translation for up to 500 unique articles/month, 600 <strong>Folio</strong> AI queries/month, and 5 hours/month (300 minutes) of <strong>Frontier AI voices</strong> for lifelike narration (automatically falling back to unlimited Standard AI voices once exhausted).</li>
        </ul>
        <h2>4. Complimentary 7-Day Trial</h2>
        <p>Eligible new accounts receive a silent <strong>7-day complimentary trial</strong> automatically activated on sign-in. No payment card is required, and the trial automatically stops after 7 days with <strong>no automatic charge</strong>. Paid billing starts only if you explicitly subscribe to ReaderPod Plus or ReaderPod Pro via the Apple App Store.</p>
@@ -209,16 +209,16 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>How do I save articles and forward newsletters?</h2>
        <ul>
          <li><strong>iOS &amp; iPadOS Saving:</strong> Save articles, newsletters, RSS feeds, and podcast or YouTube links directly inside ReaderPod or from Safari and other apps using the native <strong>iOS Share Sheet</strong>.</li>
-         <li><strong>Personal Forwarding Address:</strong> Sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address. Subscribe with that address or forward newsletters to receive issues privately in the <strong>Feeds</strong> tab.</li>
+         <li><strong>Personal Forwarding Address (Plus &amp; Pro):</strong> On ReaderPod Plus or Pro, sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address, or opt in to read-only Gmail newsletter sync. Subscribe with that address or forward newsletters to receive issues privately in the <strong>Feeds</strong> tab.</li>
        </ul>
        <h2>How do subscriptions, the trial and offer codes work?</h2>
        <ul>
-         <li><strong>Plans &amp; 7-Day Trial:</strong> New accounts receive a silent 7-day complimentary trial on sign-in that automatically stops with no charge. Subscribe anytime to <strong>ReaderPod Plus</strong> ($9.99/month or $83.99/year) or <strong>ReaderPod Pro</strong> ($19.99/month or $143.99/year, adding Frontier AI voices).</li>
+         <li><strong>Plans &amp; 7-Day Trial:</strong> New accounts receive a silent 7-day complimentary trial on sign-in that automatically stops with no charge. Free ($0) includes Queue, offline reader, highlights, up to 50 RSS feeds &amp; Following (6h/12h cloud sync), 15 translated articles/month, 30 <strong>Folio</strong> AI queries/month, and MCP (OAuth) access (5/day). Subscribe anytime to <strong>ReaderPod Plus</strong> ($9.99/month or $83.99/year — adding unlimited Standard AI voices, Discover editorial picks, newsletter forwarding &amp; Gmail sync, up to 500 RSS feeds, 150 translated articles/month, 200 Folio queries/month, and unlimited MCP) or <strong>ReaderPod Pro</strong> ($19.99/month or $143.99/year — adding up to 2,000 RSS feeds, 500 translated articles/month, 600 Folio queries/month, and 5 hours/month of Frontier AI voices with automatic fallback to unlimited Standard AI voices).</li>
          <li><strong>Redeem an Offer Code:</strong> Open <strong>Settings → Subscription → Redeem Offer Code</strong> (or tap <strong>Redeem Code</strong> on the upgrade screen) to redeem an Apple App Store Offer Code and immediately activate your Plus or Pro tier.</li>
          <li><strong>Restore or Manage Subscription:</strong> Tap <strong>Settings → Subscription → Restore Purchases</strong> to re-sync entitlements, or manage and cancel anytime in iOS <strong>Settings → Apple Account → Subscriptions</strong>.</li>
        </ul>
        <h2>How do I export my data or manage connections?</h2>
-       <p>You can sync highlights with <strong>Readwise</strong> or access your library via personal <strong>API Access</strong> (REST API) under <strong>Settings → Connections</strong>. To request a portable copy of your saved library, highlights, notes, and followed feeds, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>. When on-device <strong>Export Data</strong> is enabled in <strong>Settings → Account</strong>, exports are generated directly on your device in Markdown or JSON via the iOS Share Sheet.</p>
+       <p>You can sync highlights with <strong>Readwise</strong> or connect AI assistants to your library via <strong>MCP (OAuth)</strong> (5 requests/day on Free; unlimited on Plus and Pro) under <strong>Settings → Connections</strong>. To request a portable copy of your saved library, highlights, notes, and followed feeds, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>. When on-device <strong>Export Data</strong> is enabled in <strong>Settings → Account</strong>, exports are generated directly on your device in Markdown or JSON via the iOS Share Sheet.</p>
        <h2>How do I turn off usage analytics or delete my account?</h2>
        <ul>
          <li><strong>Usage Analytics Opt-Out:</strong> Turn off PostHog product analytics anytime in the app&rsquo;s <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
