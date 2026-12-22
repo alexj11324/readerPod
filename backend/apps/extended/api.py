@@ -25,6 +25,8 @@ from apps.extended.service import (
     AiPodcastQuotaExceededError,
     DocumentSizeLimitError,
     ForwardingInboxAccessError,
+    InvalidAuthorizedCaptureError,
+    InvalidExtensionKeyError,
     ProEntitlementRequiredError,
     authenticate_browser_extension_token,
     complete_document_upload,
@@ -585,6 +587,10 @@ def import_from_browser_extension_endpoint(
             note=payload.note,
             idempotency_key=idempotency_key.strip(),
         )
+    except InvalidExtensionKeyError as exc:
+        return Status(400, ErrorResponseSchema(error_code="invalid_idempotency_key", message=str(exc)))
+    except InvalidAuthorizedCaptureError as exc:
+        return Status(400, ErrorResponseSchema(error_code="content_not_ready", message=str(exc)))
     except UnsafeURLError as exc:
         return Status(400, ErrorResponseSchema(error_code="invalid_url", message=str(exc)))
 

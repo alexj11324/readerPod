@@ -2,6 +2,7 @@ import { discoverOwnerPaywallHeld, discoverOwnerPaywallUrl } from "./discover-ow
 import type { DiscoverCatalogArticle, DiscoverCatalogSnapshot } from "./discover";
 import type { WebExtractResponse } from "./extract";
 import { publicArticleUrl } from "./article-address";
+import { canonicalizeUrl } from "./article-identity";
 export { publicArticleUrl, firstPartyArticle } from "./article-address";
 import { sha256HexSync } from "./markdown-content";
 import { rssOnlyItem, rssOnlyOrigins } from "./rss-only";
@@ -42,7 +43,6 @@ export function reviewedArticle(url: string): boolean {
 
 export const READING_PREFIX = "cache/discover-public/v1/";
 export const READING_TTL = 48 * 3600_000;
-export const PROOF_REUSE_MAX_AGE = 18 * 3600_000;
 export const readingKey = (url: string) => READING_PREFIX + sha256HexSync(url);
 
 export const PUBLISHED_READING_KEY = "discover/publication/v1/current.json";
@@ -123,11 +123,73 @@ export function usesPublishedReadingCatalog(
   return env.DISCOVER_AUTOMATIC_READING === "true" || env.DISCOVER_READ_ONLY_PUBLICATION === "true";
 }
 
-const PUBLISHED_READING_FALLBACK_TTL_MS = 5 * 60_000;
-const publishedReadingFallbackByBucket = new WeakMap<
-  R2Bucket,
-  { snapshot: DiscoverCatalogSnapshot; storedAt: number }
->();
+// 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+// The upload must belong to the admitted version. Its age never expires it.
+export function matchesReadingBody(uploaded: Date, row?: DiscoverCatalogArticle) {
+  const at = uploaded?.getTime();
+  const approved = row?.approval_proof_cutoff_at;
+  if (!Number.isFinite(at) || at > Date.now()) return false;
+  if (approved === undefined) return true;
+  const cutoff = Date.parse(approved);
+  return at <= cutoff && cutoff <= Date.now();
+}
+
+function validatePublication(snapshot: DiscoverCatalogSnapshot) {
+  if (!snapshot || snapshot.automated !== true || !Array.isArray(snapshot.items) ||
+      (snapshot.withdrawn_article_digests !== undefined && (!Array.isArray(snapshot.withdrawn_article_digests) ||
+        snapshot.withdrawn_article_digests.some(key => typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key))))) {
+    throw new Error("invalid_reading_publication");
+  }
+}
+
+export function publicationDigests(snapshot?: DiscoverCatalogSnapshot | null) {
+  if (snapshot) validatePublication(snapshot);
+  // A hold or withdrawal prevents reacquisition. Neither grants read access.
+  const digests = new Set(snapshot?.withdrawn_article_digests);
+  for (const digest of Object.keys(snapshot?.unproved_prior_approvals ?? {})) digests.add(digest);
+  for (const item of snapshot?.items ?? []) {
+    if (item.content_kind !== "article" || !item.canonical_url) continue;
+    digests.add(readingDigest(item.canonical_url));
+    const canonical = canonicalizeUrl(item.canonical_url);
+    if (canonical && canonical !== item.canonical_url) digests.add(readingDigest(canonical));
+  }
+  return digests;
+}
+
+export function storedArticleUrl(digests: ReadonlySet<string>, url: string) {
+  if (!digests.size) return false;
+  const canonical = canonicalizeUrl(url);
+  return digests.has(readingDigest(url)) || !!(canonical && canonical !== url && digests.has(readingDigest(canonical)));
+}
+
+// A queue batch can contain many unrelated first admissions. Retain only the
+// digest index for the exact R2 version, never a stale answer after a failed read.
+const storedIndexes = new WeakMap<R2Bucket, {
+  etag: string; version: string; size: number; digests: ReadonlySet<string>;
+}>();
+export async function storedArticleDigests(bucket?: R2Bucket): Promise<ReadonlySet<string>> {
+  if (!bucket) return new Set();
+  const prior = storedIndexes.get(bucket);
+  const current = prior
+    ? await bucket.get(PUBLISHED_READING_KEY, { onlyIf: { etagDoesNotMatch: prior.etag } })
+    : await bucket.get(PUBLISHED_READING_KEY);
+  if (!current) {
+    storedIndexes.delete(bucket);
+    return new Set();
+  }
+  if (!("json" in current)) {
+    if (prior && current.key === PUBLISHED_READING_KEY && current.version === prior.version &&
+        current.etag === prior.etag && current.size === prior.size) return prior.digests;
+    throw new Error("invalid_reading_publication");
+  }
+  const snapshot = await current.json<DiscoverCatalogSnapshot>();
+  validatePublication(snapshot);
+  const digests = publicationDigests(snapshot);
+  if (current.key === PUBLISHED_READING_KEY && current.etag && current.version && current.size > 0) {
+    storedIndexes.set(bucket, { etag: current.etag, version: current.version, size: current.size, digests });
+  }
+  return digests;
+}
 
 export type ReadingFilter = (card: {canonical_url?: unknown; url?: unknown; content_kind?: unknown; source_domain?: unknown}) => boolean;
 
@@ -182,37 +244,19 @@ export function getSnapshotByUrl(
 export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
   if (!usesPublishedReadingCatalog(env) || !env.CONTENT_BUCKET) return null;
   const bucket = env.CONTENT_BUCKET;
-  let obj: R2ObjectBody | null;
-  let facts: ReadonlySet<string>;
-  try {
-    [obj, facts] = await Promise.all([
-      bucket.get(PUBLISHED_READING_KEY),
-      rssOnlyOrigins(bucket),
-    ]);
-  } catch (error) {
-    console.warn("discover_published_reading_read_fallback", error instanceof Error ? error.message : String(error));
-    const cached = publishedReadingFallbackByBucket.get(bucket);
-    if (cached && Date.now() - cached.storedAt < PUBLISHED_READING_FALLBACK_TTL_MS) {
-      const fallbackFacts = await rssOnlyOrigins(bucket).catch(() => new Set<string>());
-      const result = cached.snapshot;
-      const recent = currentEdition(result);
-      const items = result.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
-        !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
-        ? recent && chartEpisode(i) : !rssOnlyItem(i, fallbackFacts)));
-      return { ...result, items, item_count: items.length,
-        podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
-    }
-    return null;
-  }
-  // Without an official edition the product must not fall back to unselected collection metadata.
+  // No stale fallback. A failed read could otherwise undo an administrator withdrawal.
+  const [obj, facts] = await Promise.all([bucket.get(PUBLISHED_READING_KEY).catch(() => null), rssOnlyOrigins(bucket)]);
   if (!obj) return null;
   const result = await obj.json<DiscoverCatalogSnapshot>();
-  if (!result.automated || !Array.isArray(result.items)) throw new Error("invalid_reading_publication");
-  publishedReadingFallbackByBucket.set(bucket, { snapshot: result, storedAt: Date.now() });
+  validatePublication(result);
+  const withdrawn = new Set(result.withdrawn_article_digests);
   const recent = currentEdition(result);
-  const items = result.items.filter(i => !discoverOwnerPaywallHeld(i.source_domain) &&
+  const items = result.items.filter(i => !(withdrawn.size && withdrawn.has(readingDigest(i.canonical_url))) &&
+    !discoverOwnerPaywallHeld(i.source_domain) &&
     !discoverOwnerPaywallUrl(i.canonical_url) && (i.content_kind === "podcast_episode"
-    ? recent && chartEpisode(i) : !rssOnlyItem(i, facts)));
+    ? recent && chartEpisode(i) : !rssOnlyItem(i, facts))).map(item =>
+    isAcceptedReading(item) && item.approval_proof_cutoff_at === undefined && (item.carried_from || result.generated_at)
+      ? { ...item, approval_proof_cutoff_at: item.carried_from || result.generated_at } : item);
   return { ...result, items, item_count: items.length,
     podcast_item_count: items.filter(i => i.content_kind === "podcast_episode").length };
 }
@@ -268,10 +312,37 @@ export interface BoundedReadingProofStats {
   failedCount: number;
 }
 
-/**
- * Bounded per-window R2 HEAD verification with single-request coalescing.
- * Performs ZERO R2 LIST operations; rechecks proof and chart-edition freshness at response time.
- */
+// A display window uses the admission already in the official edition. Only a
+// request for actual text reads the body. The legacy path has no such edition.
+function publicationFilter(
+  current: DiscoverCatalogSnapshot, urls?: ReadonlySet<string>, requestCache?: DiscoverRequestProofCache,
+) {
+  const approved = new Set<string>(), episodes = new Set<string>();
+  const chart = currentEdition(current);
+  const take = (item: DiscoverCatalogArticle) => {
+    if (isAcceptedReading(item) && publicArticleUrl(item.canonical_url)) approved.add(item.canonical_url);
+    else if (chart && chartEpisode(item)) episodes.add(item.canonical_url);
+  };
+  if (urls && requestCache) {
+    const byUrl = getSnapshotByUrl(current, requestCache);
+    for (const url of urls) for (const item of byUrl.get(url) ?? []) take(item);
+  } else {
+    for (const item of current.items) if (!urls || urls.has(item.canonical_url)) take(item);
+  }
+  const eligible: ReadingFilter = card => {
+    const url = card.canonical_url || card.url;
+    if (typeof url !== "string" || (card.url && card.url !== url) || discoverOwnerPaywallUrl(url) ||
+        (typeof card.source_domain === "string" && discoverOwnerPaywallHeld(card.source_domain))) return false;
+    return card.content_kind === "podcast_episode" ? episodes.has(url) && !approved.has(url) : approved.has(url);
+  };
+  return {
+    ready: true, eligible,
+    freshAt: (card: Parameters<ReadingFilter>[0], at: number) => eligible(card) &&
+      (card.content_kind !== "podcast_episode" || isFreshProof(new Date(current.run_completed_at || ""), at)),
+    stats: { freshCount: approved.size, staleCount: 0, missingCount: 0, failedCount: 0 },
+  };
+}
+
 export async function prepareBoundedReadingFilter(
   env: ReadingEnv,
   snapshot: DiscoverCatalogSnapshot | undefined,
@@ -293,41 +364,24 @@ export async function prepareBoundedReadingFilter(
   let ready = false;
   const keys = new Set<string>();
   const uploads = new Map<string, Date>();
-  let episodeEdition: Date | undefined;
-  const usePublished = usesPublishedReadingCatalog(env);
-  const episodes = usePublished ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
-  let approved: Set<string> | undefined = usePublished ? new Set() : undefined;
+  if (usesPublishedReadingCatalog(env)) {
+    try {
+      if (options.urls.size > maxWindowSize) throw new Error("related_proof_window_too_large");
+      const current = snapshot?.automated === true ? snapshot : await publishedReading(env);
+      if (!current) throw new Error("reading_publication_unavailable");
+      const result = publicationFilter(current, options.urls, options.requestCache);
+      options.observation?.proofAvailable?.();
+      return result;
+    } catch (error) {
+      options.observation?.proofFailed(error);
+      return { ready: false, eligible: () => false, freshAt: () => false, stats };
+    }
+  }
   if (bucket && typeof bucket.head === "function") {
     try {
       if (options.urls.size > maxWindowSize) throw new Error("related_proof_window_too_large");
-      const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);
-      if (current) {
-        // Scope predicate checks strictly to the offered window without scanning
-        // unrelated catalog rows or expanding chart episode scope.
-        const candidates: DiscoverCatalogArticle[] = [];
-        if (options.requestCache) {
-          const byUrl = getSnapshotByUrl(current, options.requestCache);
-          for (const url of options.urls) {
-            const matched = byUrl.get(url);
-            if (matched) candidates.push(...matched);
-          }
-        } else {
-          for (const item of current.items) {
-            if (options.urls.has(item.canonical_url)) candidates.push(item);
-          }
-        }
-        approved = new Set(candidates.filter(isAcceptedReading).map(i => i.canonical_url));
-        if (episodes && currentEdition(current)) {
-          episodeEdition = new Date(current.run_completed_at || "");
-          for (const item of candidates) {
-            if (chartEpisode(item) && !approved.has(item.canonical_url)) episodes.add(item.canonical_url);
-          }
-        }
-      }
-      const exact = [...options.urls].filter(url =>
-        approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url));
-      const uniqueKeys = [...new Set(exact.map(readingKey))];
+      const uniqueKeys = [...options.urls].filter(reviewedArticle).map(readingKey);
       let lastTransientError: unknown;
       let transientFailures = 0;
       const headConcurrency = options.maxConcurrency ?? (maxWindowSize <= 20 ? 6 : 16);
@@ -367,9 +421,8 @@ export async function prepareBoundedReadingFilter(
       if (uniqueKeys.length > 0 && transientFailures >= outageThreshold) {
         throw lastTransientError ?? new Error("discover_proof_head_outage");
       }
-      const now = Date.now();
       for (const [key, uploaded] of uploads) {
-        if (isFreshProof(uploaded, now)) {
+        if (matchesReadingBody(uploaded)) {
           keys.add(key);
           stats.freshCount += 1;
         } else {
@@ -383,7 +436,6 @@ export async function prepareBoundedReadingFilter(
       console.warn("discover_public_reading_unavailable");
       keys.clear();
       uploads.clear();
-      episodes?.clear();
     }
   } else {
     options.observation?.proofFailed();
@@ -392,17 +444,16 @@ export async function prepareBoundedReadingFilter(
     const url = card.canonical_url || card.url;
     if (!ownerPermits(card)) return false;
     if (card.content_kind === "podcast_episode") {
-      return !episodes || (typeof url === "string" && episodes.has(url) && (!card.url || card.url === url));
+      return true;
     }
-    return typeof url === "string" && (approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url)) &&
+    return typeof url === "string" && reviewedArticle(url) &&
       keys.has(readingKey(url)) &&
       (!card.url || card.url === url);
   };
-  const freshAt = (card: Parameters<ReadingFilter>[0], at: number) => {
-    if (card.content_kind === "podcast_episode") return !episodes || (!!episodeEdition && isFreshProof(episodeEdition, at));
+  const freshAt = (card: Parameters<ReadingFilter>[0]) => {
+    if (card.content_kind === "podcast_episode") return true;
     const url = card.canonical_url || card.url;
-    const uploaded = typeof url === "string" ? uploads.get(readingKey(url)) : undefined;
-    return !!uploaded && isFreshProof(uploaded, at);
+    return typeof url === "string" && keys.has(readingKey(url));
   };
   return { ready, eligible, freshAt, stats };
 }
@@ -429,20 +480,13 @@ export async function prepareReadingFilter(
   if (env.DISCOVER_PUBLIC_READING !== "true") return { ready: true, eligible: ownerPermits };
   let ready = false;
   const keys = new Set<string>();
-  const usePublished = usesPublishedReadingCatalog(env);
-  const episodes = usePublished ? new Set<string>() : undefined;
   const bucket = env.CONTENT_BUCKET;
-  let approved: Set<string> | undefined = usePublished ? new Set() : undefined;
   if (bucket) {
     try {
-      const current = snapshot?.automated !== undefined ? snapshot : await publishedReading(env);
-      if (current) {
-        approved = new Set(current.items.filter(isAcceptedReading).map(i => i.canonical_url));
-        if (episodes && currentEdition(current)) {
-          for (const item of current.items) {
-            if (chartEpisode(item) && !approved.has(item.canonical_url)) episodes.add(item.canonical_url);
-          }
-        }
+      if (usesPublishedReadingCatalog(env)) {
+        const current = snapshot?.automated === true ? snapshot : await publishedReading(env);
+        if (!current) throw new Error("reading_publication_unavailable");
+        return publicationFilter(current);
       }
       let cursor: string | undefined;
       const visited = new Set<string>();
@@ -451,7 +495,7 @@ export async function prepareReadingFilter(
         const page = await bucket.list({prefix: READING_PREFIX, cursor});
         observation?.listed(page.objects.length);
         for (const item of page.objects) {
-          if (isFreshProof(item.uploaded)) keys.add(item.key);
+          if (matchesReadingBody(item.uploaded)) keys.add(item.key);
         }
         if (typeof page.truncated !== "boolean") throw new Error("incomplete_proof_page");
         cursor = page.truncated ? page.cursor : undefined;
@@ -465,7 +509,6 @@ export async function prepareReadingFilter(
       observation?.proofFailed(error);
       console.warn("discover_public_reading_unavailable");
       keys.clear();
-      episodes?.clear();
     }
   } else {
     observation?.proofFailed();
@@ -474,9 +517,9 @@ export async function prepareReadingFilter(
     const url = card.canonical_url || card.url;
     if (!ownerPermits(card)) return false;
     if (card.content_kind === "podcast_episode") {
-      return !episodes || (typeof url === "string" && episodes.has(url) && (!card.url || card.url === url));
+      return true;
     }
-    return typeof url === "string" && (approved ? approved.has(url) && publicArticleUrl(url) : reviewedArticle(url)) &&
+    return typeof url === "string" && reviewedArticle(url) &&
       keys.has(readingKey(url)) &&
       (!card.url || card.url === url);
   };

@@ -1,5 +1,6 @@
 import { discoverOwnerPaywallHeld } from "./discover-owner-paywall";
-import { readingKey, reviewedArticle, publicArticleUrl, isFreshProof, validPublicText, publishedReading, usesPublishedReadingCatalog } from "./public-reading";
+import { readingKey, readingDigest, reviewedArticle, publicArticleUrl, matchesReadingBody, validPublicText, publishedReading, usesPublishedReadingCatalog } from "./public-reading";
+import { canonicalizeUrl } from "./article-identity";
 import "./dom-parser-shim";
 import { Readability } from "@mozilla/readability";
 import Defuddle from "defuddle/full";
@@ -57,7 +58,6 @@ import {
 import { isPrivateVisibilityZone, scheduleR2Write, sha256Hex } from "./r2-cache";
 import {
   isPrivateOrBlockedHost,
-  matchUrlResolverAdapter,
   resolveCanonicalUrl,
   URL_RESOLVER_MAX_HTML_BYTES,
   validateSafePublicHttpUrl,
@@ -5836,7 +5836,7 @@ export async function handleWebExtract(
   request: Request,
   env?: ExtractEnv,
   ctx?: ExecutionContext,
-  existingImport?: () => Promise<Response | null>,
+  existingImport?: (url: string) => Promise<Response | null>,
   didImportFallbackStart?: () => boolean
 ): Promise<Response> {
   try {
@@ -5882,48 +5882,71 @@ export async function handleWebExtract(
     if (activePolicy.decision === "blocklisted") {
       return buildBlocklistedResponse(parsedUrl.hostname, effectiveUrl, env, ctx);
     }
+    let publication: ReturnType<typeof publishedReading> | undefined;
+    const storedResponse = async (target: string) => {
+      const policy = evaluatePaywallPolicy(target, env);
+      if (policy.decision === "blocklisted") return buildBlocklistedResponse(policy.domain, target, env, ctx);
+      if (policy.decision !== "open") {
+        if (isDiscoverContext && env?.DISCOVER_PUBLIC_READING === "true") return withheldReading(false);
+        return body.context === "import" && existingImport ? existingImport(target) : null;
+      }
+      if (env?.DISCOVER_PUBLIC_READING === "true" && !isPrivate) {
+        const automatic = usesPublishedReadingCatalog(env);
+        // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+        const url = automatic && !isDiscoverContext ? canonicalizeUrl(target) ?? target : target;
+        if (automatic ? publicArticleUrl(url) : reviewedArticle(url)) {
+          try {
+            const current = automatic ? await (publication ??= publishedReading(env)) : null;
+            if (automatic && !current) return withheldReading(null);
+            const digest = readingDigest(url);
+            if (current?.withdrawn_article_digests?.includes(digest) || current?.unproved_prior_approvals?.[digest]) {
+              return withheldReading(false);
+            }
+            const row = current?.items.find(item => item.canonical_url === url) ??
+              (!isDiscoverContext ? current?.items.find(item => item.canonical_url === url + "/") : undefined);
+            const storedUrl = row?.canonical_url ?? url;
+            const key = readingKey(storedUrl);
+            const stored = await env.CONTENT_BUCKET?.get(key);
+            if (automatic && stored && !row) return withheldReading(false);
+            if (!stored && row) return withheldReading(null);
+            if (stored) {
+              const article = await stored.json<WebExtractResponse>().catch(() => null);
+              if ((stored.key && stored.key !== key) || !matchesReadingBody(stored.uploaded, row) ||
+                  !(automatic ? validPublicText(article, storedUrl)
+                    : article?.canonical_url === url && article.access_state === "public_full" && article.blocks?.length)) {
+                return withheldReading(false);
+              }
+              if (automatic) {
+                const { bodyAuthority } = await import("./serving-authority");
+                const allowed = await bodyAuthority(env, current, storedUrl);
+                if (!allowed) return withheldReading(allowed);
+              }
+              return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
+            }
+          } catch {
+            return withheldReading(null);
+          }
+        }
+        if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
+      }
+
+      return body.context === "import" && existingImport ? existingImport(target) : null;
+    };
+
+    const prior = await storedResponse(rawUrl);
+    if (prior) return prior;
     if (activePolicy.decision === "paywall_handoff" && !suppliedHtml.trim()) {
       return await buildPaywallHandoffResponse(effectiveUrl, activePolicy, env, ctx);
     }
-
-    if (env?.DISCOVER_PUBLIC_READING === "true" && !isPrivate) {
-      const automatic = usesPublishedReadingCatalog(env);
-      if (activePolicy.decision === "open" && (automatic ? publicArticleUrl(rawUrl) : reviewedArticle(rawUrl)) &&
-          (isDiscoverContext || (!body.force_refresh && !suppliedHtml.trim()))) {
-        let stored: R2ObjectBody | null | undefined;
-        try {
-          stored = await env.CONTENT_BUCKET?.get(readingKey(rawUrl));
-        } catch {
-          if (automatic) return withheldReading(null);
-        }
-        if (stored && isFreshProof(stored.uploaded)) {
-          const article = await stored.json<WebExtractResponse>().catch(() => null);
-          if (automatic ? validPublicText(article, rawUrl)
-            : article?.canonical_url === rawUrl && article.access_state === "public_full" && article.blocks?.length) {
-            if (automatic) {
-              // The same cached text also backs ordinary opens and public
-              // library imports. A failed check must not start a paid retry.
-              const { bodyAuthority } = await import("./serving-authority");
-              const allowed = await publishedReading(env).then(current =>
-                bodyAuthority(env, current, rawUrl)).catch(() => null);
-              if (!allowed) return withheldReading(allowed);
-            }
-            return Response.json(article, { headers: { "Cache-Control": "private, no-store", "X-Discover-Reading": "verified" } });
-          }
-        }
-        if (automatic && stored) return withheldReading(false);
-      }
-      if (isDiscoverContext) return Response.json({ code: "NO_PUBLIC_BODY" }, { status: 404 });
-    }
-
-    // Known wrappers still need the ordinary resolver and final-host policy.
-    // This is reuse of an existing canonical copy, not an assertion about
-    // where an origin or a previously unseen redirect serves today.
-    if (existingImport && body.context === "import" && activePolicy.decision === "open" &&
-        !matchUrlResolverAdapter(parsedUrl)) {
-      const prior = await existingImport();
-      if (prior) return prior;
-    }
+    let redirected: Response | null = null;
+    const checked = new Set([effectiveUrl]);
+    const stopAtStoredTarget = async (target: string) => {
+      if (didImportFallbackStart?.()) return true;
+      if (checked.has(target)) return false;
+      checked.add(target);
+      redirected = await storedResponse(target);
+      return redirected !== null;
+    };
 
     // Unified URL Resolution Stage (Issue #37):
     // Resolves HTTP 301/302/303/307/308 redirects, meta-refresh, Apple News 200 interstitials,
@@ -5935,11 +5958,13 @@ export async function handleWebExtract(
       urlResolution = await resolveCanonicalUrl(effectiveUrl, env, ctx, {
         forceRefresh: body.force_refresh,
         context: body.context,
+        stopAtStoredTarget,
       });
 
       // An in-flight resolver may finish after this import handed off to Django.
       // Do not start a new publisher or provider phase from the abandoned result.
       if (didImportFallbackStart?.()) return new Response(null, { status: 499 });
+      if (redirected) return redirected;
 
       if (urlResolution.status === "blocked") {
         return Response.json(
@@ -6003,6 +6028,8 @@ export async function handleWebExtract(
       if (urlResolution.status === "resolved" && urlResolution.changed) {
         effectiveUrl = urlResolution.resolvedUrl;
         parsedUrl = new URL(effectiveUrl);
+        // Cached resolutions and adapters can name a target without a network hop.
+        if (await stopAtStoredTarget(effectiveUrl)) return redirected ?? new Response(null, {status:499});
 
         // Re-evaluate blocklist & paywall policy on the RESOLVED publisher domain
         activePolicy = evaluatePaywallPolicy(parsedUrl.hostname, env);

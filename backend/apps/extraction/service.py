@@ -229,6 +229,17 @@ class ContentAcquisitionProvider(Protocol):
     def fetch(self, url: str, *, timeout_seconds: float = 15.0) -> FetchedDocument: ...
 
 
+def _provider_source_status(payload: Any, status: Any) -> int:
+    """An invalid source result uses the same no-response status as a transport failure."""
+    if isinstance(status, str) and len(status) == 3 and status.isascii() and status.isdecimal():
+        status = int(status)
+    if not isinstance(status, int) or not 100 <= status < 600:
+        return 0
+    if status >= 300:
+        return status
+    return status if isinstance(payload, dict) and payload.get("success", True) is True else 0
+
+
 class DirectHTTPFetcher:
     """Low-cost primary HTTP fetcher with SSRF guards, redirect hop limits, and size caps."""
 
@@ -329,7 +340,7 @@ class DirectHTTPFetcher:
                 source_domain=domain,
                 status_code=response.status_code,
                 content_type=content_type,
-                html=response.text,
+                html=response.text if response.is_success else "",
                 provider_used=self.provider_name,
                 latency_ms=int((time.monotonic() - started) * 1000),
                 cost_units=0.0,
@@ -444,13 +455,16 @@ class FxTwitterProvider:
                     latency_ms=latency_ms,
                 )
             payload = resp.json()
-            tweet = payload.get("tweet") if isinstance(payload, dict) else None
-            if not isinstance(tweet, dict):
+            if not isinstance(payload, dict):
+                raise ValueError("Invalid FxTwitter response")
+            tweet = payload.get("tweet")
+            source_status = _provider_source_status(payload, payload.get("code"))
+            if not isinstance(tweet, dict) or source_status != 200:
                 return FetchedDocument(
                     url=url,
                     canonical_url=canonical_url,
                     source_domain=domain,
-                    status_code=404,
+                    status_code=source_status if source_status != 200 else 404,
                     provider_used=self.provider_name,
                     error_category="parse_failed",
                     latency_ms=latency_ms,
@@ -624,6 +638,33 @@ class FxTwitterProvider:
                 client.close()
 
 
+def _firecrawl_document(
+    url: str, canonical_url: str, payload: Any, provider: str, latency_ms: int, cost_units: float,
+) -> FetchedDocument:
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        data = {}
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    status = _provider_source_status(payload, metadata.get("statusCode"))
+    error = None
+    # Error responses may contain an unusable sourceURL such as about:blank.
+    if not 200 <= status < 300:
+        data, metadata = {}, {}
+    elif any(data.get(field) is not None and not isinstance(data[field], str) for field in ("html", "markdown")):
+        status, data, metadata, error = 0, {}, {}, "parse_failed"
+    else:
+        source_url = metadata.get("sourceURL") or canonical_url
+        try:
+            canonical_url = assert_safe_public_url(source_url) if isinstance(source_url, str) else canonical_url
+        except UnsafeURLError:
+            status, data, metadata = 0, {}, {}
+    return FetchedDocument(
+        url=url, canonical_url=canonical_url, source_domain=(urlsplit(canonical_url).hostname or "").lower(),
+        status_code=status, html=data.get("html") or "", markdown=data.get("markdown"),
+        metadata=metadata, provider_used=provider, latency_ms=latency_ms, cost_units=cost_units, error_category=error,
+    )
+
+
 class FirecrawlLocalProvider:
     """On-demand Firecrawl Local container adapter (Issue #9/#11, ADR-0011).
 
@@ -692,7 +733,7 @@ class FirecrawlLocalProvider:
                 json={"url": canonical_url, "formats": ["html", "markdown"], "onlyMainContent": True},
             )
             latency_ms = int((time.monotonic() - started) * 1000)
-            if resp.status_code >= 400:
+            if not resp.is_success:
                 return FetchedDocument(
                     url=url,
                     canonical_url=canonical_url,
@@ -702,26 +743,7 @@ class FirecrawlLocalProvider:
                     error_category="provider_http_error",
                     latency_ms=latency_ms,
                 )
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else {}
-            if not isinstance(data, dict):
-                data = {}
-            metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-            source_url = metadata.get("sourceURL") or canonical_url
-            resolved_canonical, _ = canonicalize_url(source_url)
-            return FetchedDocument(
-                url=url,
-                canonical_url=resolved_canonical,
-                source_domain=(urlsplit(resolved_canonical).hostname or "").lower(),
-                status_code=int(metadata.get("statusCode", 200)),
-                content_type="text/html",
-                html=data.get("html") or "",
-                markdown=data.get("markdown"),
-                metadata=metadata,
-                provider_used=self.provider_name,
-                latency_ms=latency_ms,
-                cost_units=0.0,
-            )
+            return _firecrawl_document(url, canonical_url, resp.json(), self.provider_name, latency_ms, 0.0)
         except httpx.TimeoutException:
             return FetchedDocument(
                 url=url,
@@ -795,7 +817,7 @@ class CloudflareBrowserRunProvider:
                 headers["Authorization"] = f"Bearer {self._token}"
             resp = client.post(self.endpoint_url, headers=headers, json={"url": canonical_url})
             latency_ms = int((time.monotonic() - started) * 1000)
-            if resp.status_code >= 400:
+            if not resp.is_success:
                 return FetchedDocument(
                     url=url,
                     canonical_url=canonical_url,
@@ -806,14 +828,22 @@ class CloudflareBrowserRunProvider:
                     latency_ms=latency_ms,
                 )
             ct = (resp.headers.get("content-type") or "").lower()
-            html_out = resp.json().get("html", "") if "application/json" in ct else resp.text
+            source_status = resp.status_code
+            if "application/json" in ct:
+                payload = resp.json()
+                if not isinstance(payload, dict):
+                    raise ValueError("Invalid Browser Run response")
+                source_status = _provider_source_status(payload, payload.get("statusCode", resp.status_code))
+                html_out = payload.get("html", "") if 200 <= source_status < 300 else ""
+            else:
+                html_out = resp.text
             return FetchedDocument(
                 url=url,
                 canonical_url=canonical_url,
                 source_domain=domain,
-                status_code=200,
+                status_code=source_status,
                 content_type="text/html",
-                html=str(html_out or ""),
+                html=html_out if isinstance(html_out, str) else "",
                 provider_used=self.provider_name,
                 latency_ms=latency_ms,
                 cost_units=0.0,
@@ -888,7 +918,7 @@ class FirecrawlProvider:
             timeout=timeout_seconds,
         )
         latency_ms = int((time.monotonic() - started) * 1000)
-        if payload is None:
+        if payload is None or not 200 <= provider_status < 300:
             error_category = "provider_http_error"
             if provider_error == "timeout":
                 error_category = "timeout"
@@ -908,28 +938,7 @@ class FirecrawlProvider:
                 latency_ms=latency_ms,
             )
 
-        data = payload.get("data") if isinstance(payload, dict) else {}
-        if not isinstance(data, dict):
-            data = {}
-        metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-        source_status = int(metadata.get("statusCode", 200))
-        source_url = metadata.get("sourceURL") or canonical_url
-        resolved_canonical, _ = canonicalize_url(source_url)
-        resolved_domain = (urlsplit(resolved_canonical).hostname or "").lower()
-
-        return FetchedDocument(
-            url=url,
-            canonical_url=resolved_canonical,
-            source_domain=resolved_domain,
-            status_code=source_status,
-            content_type="text/html",
-            html=data.get("html") or "",
-            markdown=data.get("markdown"),
-            metadata=metadata,
-            provider_used=self.provider_name,
-            latency_ms=latency_ms,
-            cost_units=1.0,
-        )
+        return _firecrawl_document(url, canonical_url, payload, self.provider_name, latency_ms, 1.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1420,15 +1429,17 @@ def classify_access_state(
     transcript: ResolvedTranscript | None = None,
 ) -> tuple[str, str | None]:
     """Classify extraction outcome into explicit access_state + fallback_reason."""
+    if fetched.status_code in {401, 403}:
+        return "paywall_preview", "paywall_401_403"
+    if fetched.status_code >= 300:
+        return "fetch_failed", f"http_{fetched.status_code}"
+
     if fetched.error_category == "unsupported_mime" or _is_unsupported_url_or_mime(
         fetched.canonical_url, fetched.content_type
     ):
         return "unsupported_format", "unsupported_mime"
 
-    if fetched.status_code in {401, 403}:
-        return "paywall_preview", "paywall_401_403"
-
-    if fetched.status_code == 0 or fetched.status_code >= 400 or fetched.error_category in {
+    if fetched.status_code < 200 or fetched.error_category in {
         "timeout",
         "network_error",
         "too_many_redirects",
@@ -1522,6 +1533,7 @@ class ExtractedContent:
     cost_units: float = 0.0
     paywall_policy: str = "open_web"
     is_paywall_allowlisted: bool = False
+    http_status: int | None = None
 
     def to_content_payload(self, article_id: str, content_version: int = 1) -> dict[str, Any]:
         """Serialize to OpenAPI ArticleContentPayload schema (v1)."""
@@ -1616,6 +1628,23 @@ class ContentExtractionService:
                 return link
         return None
 
+    def _parse_response(self, fetched: FetchedDocument, source_type: str) -> ParsedDocument:
+        # Providers can return plausible HTML, Markdown and links alongside an HTTP error.
+        if not 200 <= fetched.status_code < 300 or fetched.error_category:
+            return ParsedDocument(
+                title=fetched.canonical_url, authors=[], published_at=None, detected_language="und",
+                blocks=[], word_count=0, outbound_links=[], raw_text_lower="",
+            )
+        parsed = self.parser.parse(
+            html=fetched.html,
+            base_url=fetched.canonical_url,
+            markdown=fetched.markdown,
+            metadata=fetched.metadata,
+            source_type=source_type,
+        )
+        parsed.outbound_links = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
+        return parsed
+
     def extract(
         self,
         raw_url: str,
@@ -1691,24 +1720,18 @@ class ContentExtractionService:
             fetched = self._fetch_for_source(canonical_url, source_type)
 
         # Propagate FxTwitter detected `x_article` vs `x_post` identity instead of trusting `/status/` path alone
-        if isinstance(fetched.metadata, dict) and fetched.metadata.get("x_content_kind") in {"x_article", "x_post"}:
+        if (
+            200 <= fetched.status_code < 300
+            and isinstance(fetched.metadata, dict)
+            and fetched.metadata.get("x_content_kind") in {"x_article", "x_post"}
+        ):
             source_type = str(fetched.metadata["x_content_kind"])
 
-        # Parse initial response
-        parsed = self.parser.parse(
-            html=fetched.html,
-            base_url=fetched.canonical_url,
-            markdown=fetched.markdown,
-            metadata=fetched.metadata,
-            source_type=source_type,
-        )
-
-        # Merge any fetcher-provided outbound links
-        all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
+        parsed = self._parse_response(fetched, source_type)
 
         # X Post outbound-link choice (`x_save_mode == "linked_article"`)
         if source_type in {"x_post", "x_article"} and x_save_mode == "linked_article":
-            target_url = linked_article_url or self._pick_x_outbound_link(all_outbound)
+            target_url = linked_article_url or self._pick_x_outbound_link(parsed.outbound_links)
             if target_url:
                 linked_result = self.extract(target_url, x_save_mode="post")
                 linked_result.resolved_target_url = linked_result.canonical_url
@@ -1772,13 +1795,9 @@ class ContentExtractionService:
                 if fetched.provider_used == fallback_provider.provider_name:
                     continue
                 escalated_fetched = fallback_provider.fetch(fetched.canonical_url)
-                escalated_parsed = self.parser.parse(
-                    html=escalated_fetched.html,
-                    base_url=escalated_fetched.canonical_url,
-                    markdown=escalated_fetched.markdown,
-                    metadata=escalated_fetched.metadata,
-                    source_type=source_type,
-                )
+                if escalated_fetched.status_code in {401, 403}:
+                    break
+                escalated_parsed = self._parse_response(escalated_fetched, source_type)
                 esc_state, esc_reason = classify_access_state(
                     fetched=escalated_fetched,
                     parsed=escalated_parsed,
@@ -1789,7 +1808,6 @@ class ContentExtractionService:
                     fetched = escalated_fetched
                     parsed = escalated_parsed
                     access_state, fallback_reason = esc_state, esc_reason
-                    all_outbound = list(dict.fromkeys([*fetched.outbound_links, *parsed.outbound_links]))
 
         detected_lang = parsed.detected_language
         if transcript is not None and (not parsed.blocks or parsed.word_count < 15):
@@ -1812,7 +1830,8 @@ class ContentExtractionService:
             external_media_id=external_media_id,
             transcript=transcript,
             transcript_availability=transcript_availability,
-            outbound_links=all_outbound,
+            outbound_links=parsed.outbound_links,
+            http_status=fetched.status_code or None,
             resolved_target_url=None,
             latency_ms=fetched.latency_ms,
             cost_units=fetched.cost_units,

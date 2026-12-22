@@ -49,7 +49,8 @@ import {
   firstPartyArticle,
   isAcceptedReading,
   isCurrentReadingEdition,
-  isFreshProof,
+  matchesReadingBody,
+  storedArticleDigests,
   passesArticleReview,
   prepareBoundedReadingFilter,
   prepareReadingFilter,
@@ -292,6 +293,7 @@ export interface DiscoverCatalogSnapshot {
   operator_incomplete_sources?: number;
   // Receipt identity only. Never an input to serving, classification, or acquisition.
   unproved_prior_approvals?: Record<string, { item_id: string; source_ref: string }>;
+  withdrawn_article_digests?: string[];
   collection_verified_empty?: true;
   version: 1;
   automated?: boolean;
@@ -4737,6 +4739,9 @@ export async function refreshDiscoverCatalog(
 
     // Load prior valid catalog & source conditional headers (ETag/Last-Modified) so 304/failures
     // retain previous valid metadata instead of dropping items or escalating to paid providers.
+    // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+    const settledArticles = await storedArticleDigests(env.CONTENT_BUCKET ?? options?.operatorCapture?.bucket);
+    const settledArticle = (item: DiscoverCatalogArticle) => settledArticles.has(readingDigest(item.canonical_url));
     const scheduled = env.DISCOVER_AUTOMATIC_READING === "true" && !!options?.dailyRunDate && !options.isolated;
     // The automatic-reading switch selects the publishing path, not whether
     // a real daily collection may preserve its source continuation.
@@ -5120,7 +5125,7 @@ export async function refreshDiscoverCatalog(
           (!priorAssessed.jev_assessed || priorAssessed.title === item.title);
         const summary = item.summary || (canCarrySummary ? priorAssessed.summary : item.summary);
         const canReusePriorJev =
-          priorAssessed?.jev_assessed === true &&
+          !settledArticle(item) && priorAssessed?.jev_assessed === true &&
           (!scheduled || isRecentAssessment(priorAssessed)) &&
           priorAssessed.jev_intel_version === JEV_ARTICLE_INTEL_VERSION &&
           priorAssessed.jev_triage_action !== "unassessed" &&
@@ -5265,6 +5270,7 @@ export async function refreshDiscoverCatalog(
       const emptyTopics = new Set<string>();
       const needsAssessment = new Set<DiscoverCatalogArticle>();
       for (const it of items) {
+        if (settledArticle(it)) continue;
         if (!it.jev_assessed || it.jev_intel_version !== JEV_ARTICLE_INTEL_VERSION ||
             it.jev_triage_action === "unassessed" || !it.jev_timeliness_type ||
             (scheduled && (!isRecentAssessment(it) || !await matchesCatalogJevEvidence(it, it)))) {
@@ -5355,7 +5361,7 @@ export async function refreshDiscoverCatalog(
 
     // Feed-only sources still replicate their metadata. Only schedule
     // article-page work for recommendations that can use the result.
-    const enrichmentItems = items.filter(item => !rssOnlyItem(item, feedOnly) &&
+    const enrichmentItems = items.filter(item => !settledArticle(item) && !rssOnlyItem(item, feedOnly) &&
       (!scheduled || item.content_kind !== "article" || isAcceptedReading(item)));
     const shouldEnrichMetadata = options?.enrichCovers === true ||
       (options?.enrichCovers !== false && Boolean(env.CONTENT_BUCKET) && activeSources.length >= 4);
@@ -5535,7 +5541,7 @@ export async function refreshDiscoverCatalog(
       daily_candidate_count: candidateBudget.candidateCount,
       ...(checkpoint ? { capture_checkpoint_id: checkpoint.value.id } : {}),
       ...(durableCapture ? { feed_review_pending: items.filter(item =>
-        item.content_kind === "article" && !item.jev_assessed && !rssOnlyItem(item, feedOnly)).length } : {}),
+        item.content_kind === "article" && !settledArticle(item) && !item.jev_assessed && !rssOnlyItem(item, feedOnly)).length } : {}),
       daily_candidate_within_target_band: candidateBudget.withinTargetBand,
       xworkmind_item_count: xworkmindItemCount,
       podcast_item_count: podcastItemCount,
@@ -6385,7 +6391,7 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
               authorId: job.authorId || undefined,
               domain: job.domain,
               authorName: job.authorName,
-              articleUrl: job.articleUrl,
+              articleUrl: usesPublishedReadingCatalog(env) ? undefined : job.articleUrl,
               trigger: "discover_feed",
             },
             ctx
@@ -6582,7 +6588,7 @@ function approvedEditorialItem(item: DiscoverCatalogArticle): boolean {
       isNonEssayDiscoverCandidate(item)) return false;
   // Podcast playback is separately curated. Do not turn it into a prose review.
   if (item.content_kind === "podcast_episode") return item.jev_triage_action !== "suppress_from_discover";
-  return passesArticleReview(item) && isRecentAssessment(item);
+  return passesArticleReview(item) && (item.approval_proof_cutoff_at !== undefined || isRecentAssessment(item));
 }
 
 function hiddenKeys(profile: UserSignalProfile | null, excludeUrls?: Set<string>) {
@@ -6615,9 +6621,10 @@ export async function publishedReadingEventKey(env: DiscoverEnv, url: string): P
   }
   const snapshot = await publishedReading(env);
   if (!snapshot?.automated) throw new Error("reading_receipt_unavailable");
-  if (!isFreshProof(new Date(snapshot.run_completed_at || ""))) return null;
+  if (!(Date.parse(snapshot.run_completed_at || "") <= Date.now())) return null;
   const canonical = canonicalizeUrl(url);
-  if (!canonical || !snapshot.items.some(row => row.canonical_url === url && isAcceptedReading(row))) return null;
+  const selected = snapshot.items.find(row => row.canonical_url === url && isAcceptedReading(row));
+  if (!canonical || !selected) return null;
   // A contradictory alias cannot become a grant by arriving before its denial.
   if (editorialDenials(snapshot.items, new Set()).has(canonical)) return null;
   // A HEAD or a fresh filename is not evidence of readable prose. This
@@ -6625,7 +6632,7 @@ export async function publishedReadingEventKey(env: DiscoverEnv, url: string): P
   // never on a feed request or as an eligibility limit on the catalog.
   const key = readingKey(url);
   const proof = await env.CONTENT_BUCKET.get(key);
-  if (!proof || proof.key !== key || !isFreshProof(proof.uploaded) ||
+  if (!proof || proof.key !== key || !matchesReadingBody(proof.uploaded, selected) ||
       !Number.isSafeInteger(proof.size) || proof.size <= 0 || proof.size > 16 * 1024 * 1024) return null;
   const article = await proof.json<WebExtractResponse>();
   if (!validPublicText(article, url)) return null;
@@ -7316,7 +7323,8 @@ export async function handleDiscoverFeed(
       loadCatalogSnapshot(env, ctx, loadMode),
       loadUserSignalProfile(env, userId),
     ]));
-  } catch {
+  } catch (error) {
+    observation?.proofFailed(error);
     return selectionUnavailable("catalog_read_error");
   }
   if (!catalog) return selectionUnavailable("catalog_unavailable");
@@ -7400,8 +7408,7 @@ export async function handleDiscoverFeed(
   let authorityItems = recommendationKeys && fullInventoryFits ? readableItems : homeItems;
   let checkWholeWindow = canCheckTogether(authorityItems);
 
-  // Verify bounded R2 HEAD proofs BEFORE invoking Django projection so proof outages fail closed
-  // with zero wasted projection calls and zero full-directory R2 LIST scans.
+  // Resolve only this window of the official publication before the private reader projection.
   const proofChecks: Array<Awaited<ReturnType<typeof prepareBoundedReadingFilter>>> = [];
   const aggregateProofStats: BoundedReadingProofStats = {
     freshCount: 0,

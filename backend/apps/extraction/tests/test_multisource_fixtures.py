@@ -24,10 +24,13 @@ import pytest
 from apps.extraction.locators import LOCATOR_BLOCK_RE, LOCATOR_TRANSCRIPT_RE
 from apps.extraction.security import UnsafeURLError
 from apps.extraction.service import (
+    CloudflareBrowserRunProvider,
     ContentExtractionService,
     DirectHTTPFetcher,
     FetchedDocument,
+    FirecrawlLocalProvider,
     FirecrawlProvider,
+    FxTwitterProvider,
     extract_podcast_media_id,
     extract_youtube_video_id,
 )
@@ -348,6 +351,7 @@ def test_http200_paywall_teaser_is_classified_as_paywall_preview():
 
     assert result.access_state == "paywall_preview"
     assert result.fallback_reason == "http200_incomplete"
+    assert "Semiconductor fabrication" in " ".join(block.plain_text for block in result.blocks)
 
 
 def test_web_partial_extraction_escalates_to_firecrawl_when_configured():
@@ -504,7 +508,10 @@ def test_firecrawl_provider_uses_ai_gateway_byok_v2_transport(monkeypatch):
 
 
 @pytest.mark.parametrize("status_code", [401, 403])
-def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code):
+@pytest.mark.parametrize(
+    "html", ["<html><body>Unauthorized</body></html>", WEB_LONGFORM_HTML], ids=["bare", "rich"]
+)
+def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code, html):
     url = "https://paywalled.example.com/story"
     primary = StubFetcher(
         responses={
@@ -513,19 +520,160 @@ def test_paywall_401_403_classifies_accurately_and_never_escalates(status_code):
                 canonical_url=url,
                 source_domain="paywalled.example.com",
                 status_code=status_code,
-                html="<html><body>Unauthorized</body></html>",
+                html=html,
+                markdown="Access denied.",
+                metadata={"x_content_kind": "x_post"},
+                outbound_links=["https://example.org/help"],
                 provider_used="defuddle",
             )
         }
     )
     firecrawl = StubFetcher(responses={}, provider_name="firecrawl")
-    service = ContentExtractionService(primary_fetcher=primary, firecrawl_provider=firecrawl)
+    service = ContentExtractionService(
+        primary_fetcher=primary, firecrawl_local_provider=firecrawl, firecrawl_provider=firecrawl
+    )
 
     result = service.extract(url)
 
     assert result.access_state == "paywall_preview"
     assert result.fallback_reason == "paywall_401_403"
     assert firecrawl.calls == []  # Must NOT attempt bypass via Firecrawl
+    assert result.title == url
+    assert result.source_type == "web"
+    assert result.authors == [] and result.published_at is None
+    assert result.blocks == [] and result.word_count == 0
+    assert result.outbound_links == []
+
+
+@pytest.mark.parametrize("status", [404, 429, 500, 503])
+def test_http_error_is_not_an_article_even_when_the_body_looks_complete(status):
+    url = "https://example.org/article"
+    transport = httpx.MockTransport(lambda _: httpx.Response(status, text=WEB_LONGFORM_HTML))
+    with httpx.Client(transport=transport) as client:
+        service = ContentExtractionService(primary_fetcher=DirectHTTPFetcher(client=client))
+        result = service.extract(url)
+
+    assert result.access_state == "fetch_failed"
+    assert result.blocks == [] and result.word_count == 0
+    assert result.title == url and not result.authors and not result.outbound_links
+    assert result.fallback_reason == f"http_{status}"
+
+
+@pytest.mark.parametrize("status", [403, 500])
+def test_failed_fallback_cannot_outrank_a_real_excerpt(status):
+    url = "https://example.org/article"
+    primary = StubFetcher({url: FetchedDocument(
+        url, url, "example.org", 200, html="<article><p>Publisher excerpt.</p></article>"
+    )})
+    failed = StubFetcher({url: FetchedDocument(
+        url, url, "example.org", status, markdown="Error details. " * 100,
+        metadata={"title": "Failure"}, provider_used="local",
+    )}, provider_name="local")
+    browser = StubFetcher({}, provider_name="browser")
+    result = ContentExtractionService(
+        primary_fetcher=primary, firecrawl_local_provider=failed, browser_run_provider=browser,
+    ).extract(url)
+
+    assert failed.calls == [url]
+    assert browser.calls == ([] if status == 403 else [url])
+    assert result.access_state == "partial_extraction"
+    assert [block.plain_text for block in result.blocks] == ["Publisher excerpt."]
+
+
+@pytest.mark.parametrize("provider", ["browser", "local", "cloud"])
+@pytest.mark.parametrize(("transport_status", "source_status", "success"), [
+    (302, 200, True), (200, 403, True), (200, 502, True),
+    (200, "invalid", True), (200, 200, False), (200, 200, True),
+])
+def test_provider_transport_and_source_must_both_succeed(provider, transport_status, source_status, success):
+    url = "https://example.org/essay"
+    page = FetchedDocument(url, url, "example.org", 200, html="<p>Publisher excerpt.</p>")
+    data = {"html": WEB_LONGFORM_HTML, "metadata": {"statusCode": source_status}}
+    payload = {"html": data["html"], "statusCode": source_status} if provider == "browser" else {"data": data}
+    transport = httpx.MockTransport(
+        lambda _: httpx.Response(transport_status, json={"success": success, **payload})
+    )
+    with httpx.Client(transport=transport) as client:
+        service = ContentExtractionService(
+            primary_fetcher=StubFetcher({url: page}),
+            browser_run_provider=CloudflareBrowserRunProvider(
+                endpoint_url="https://render.example.org", client=client,
+            ) if provider == "browser" else None,
+            firecrawl_local_provider=FirecrawlLocalProvider(
+                base_url="https://local.example.org", client=client,
+            ) if provider == "local" else None,
+            firecrawl_provider=FirecrawlProvider(api_key="fc-test-key", client=client) if provider == "cloud" else None,
+            allow_paid_fallback=True,
+        )
+        result = service.extract(url)
+    if transport_status == source_status == 200 and success:
+        assert result.access_state == "public_full" and result.title == "How to Read Deeply"
+    else:
+        assert result.access_state == "partial_extraction"
+        assert [block.plain_text for block in result.blocks] == ["Publisher excerpt."]
+
+
+def test_failed_x_provider_result_cannot_supply_a_post():
+    url = "https://x.com/author/status/123456"
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, json={
+        "code": 404, "tweet": {"text": "This post could not be opened."},
+    }))
+    with httpx.Client(transport=transport) as client:
+        result = ContentExtractionService(fxtwitter_provider=FxTwitterProvider(client=client)).extract(url)
+    assert result.access_state == "fetch_failed" and result.blocks == []
+
+
+def test_browser_run_redirect_html_is_not_a_rendered_document():
+    transport = httpx.MockTransport(lambda _: httpx.Response(302, text=WEB_LONGFORM_HTML))
+    with httpx.Client(transport=transport) as client:
+        response = CloudflareBrowserRunProvider(
+            endpoint_url="https://render.example.org", client=client
+        ).fetch("https://example.org/essay")
+    assert response.status_code == 302 and not response.html
+
+
+@pytest.mark.parametrize("provider", ["local", "cloud"])
+@pytest.mark.parametrize("status", [403, 500])
+def test_firecrawl_rejects_failed_source_before_reading_its_url(provider, status):
+    url = "https://example.org/article"
+    payload = {"data": {"html": WEB_LONGFORM_HTML, "metadata": {"statusCode": status, "sourceURL": "about:blank"}}}
+    browser = StubFetcher({}, provider_name="browser")
+    primary = StubFetcher({url: FetchedDocument(url, url, "example.org", 200, html="<p>Publisher excerpt.</p>")})
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        adapter = (
+            FirecrawlLocalProvider(base_url="https://local.example.org", client=client)
+            if provider == "local" else FirecrawlProvider(api_key="fc-test-key", client=client)
+        )
+        result = ContentExtractionService(
+            primary_fetcher=primary, firecrawl_local_provider=adapter if provider == "local" else None,
+            browser_run_provider=browser if provider == "local" else None,
+            firecrawl_provider=adapter if provider == "cloud" else None, allow_paid_fallback=True,
+        ).extract(url)
+        failed = adapter.fetch(url)
+    assert failed.status_code == status and failed.canonical_url == url and not failed.html
+    assert [block.plain_text for block in result.blocks] == ["Publisher excerpt."]
+    assert browser.calls == ([url] if provider == "local" and status == 500 else [])
+
+
+@pytest.mark.parametrize("provider", ["local", "cloud"])
+@pytest.mark.parametrize("malformed", [{"html": {"unexpected": "body"}}, {"markdown": ["wrong"]}])
+def test_firecrawl_rejects_non_text_bodies_without_losing_excerpt(provider, malformed):
+    url = "https://example.org/article"
+    payload = {"data": {**malformed, "metadata": {"statusCode": 200}}}
+    primary = StubFetcher({url: FetchedDocument(url, url, "example.org", 200, html="<p>Publisher excerpt.</p>")})
+    with httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=payload))) as client:
+        adapter = (
+            FirecrawlLocalProvider(base_url="https://local.example.org", client=client)
+            if provider == "local" else FirecrawlProvider(api_key="fc-test-key", client=client)
+        )
+        result = ContentExtractionService(
+            primary_fetcher=primary, firecrawl_local_provider=adapter if provider == "local" else None,
+            firecrawl_provider=adapter if provider == "cloud" else None, allow_paid_fallback=True,
+        ).extract(url)
+        failed = adapter.fetch(url)
+    assert failed.error_category == "parse_failed" and failed.status_code == 0
+    assert failed.provider_used == adapter.provider_name
+    assert [block.plain_text for block in result.blocks] == ["Publisher excerpt."]
 
 
 def test_authorized_web_capture_classifies_as_authorized_full():

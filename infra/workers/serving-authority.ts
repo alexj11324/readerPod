@@ -1,10 +1,8 @@
-// An immutable publication is admission evidence, not a lease on future
-// availability. Confirm the exact candidates still have public rights before
-// issuing cards, text, or a fresh receipt. This is a read-only request-local
-// check; no reader, history, origin fetch or classifier enters this path.
+// 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+// Bind the exact stored row and its evidence. Chart episodes have a separate lifecycle.
 import type { DiscoverEnv, DiscoverCatalogSnapshot as Snapshot, DiscoverCatalogArticle as Item } from "./discover";
 import { matchesCatalogJevEvidence } from "./jev";
-import { activeReadingSources, canReadLink, revalidateArticles } from "./reading-catalog";
+import { activeReadingSources, canReadLink } from "./reading-catalog";
 import {
   chartEpisode,
   getSnapshotByUrl,
@@ -51,7 +49,7 @@ function requestActiveReadingSources(
   loadFacts: () => Promise<ReadonlySet<string>>,
   requestCache?: DiscoverRequestProofCache,
 ): Promise<ActiveReadingSourcesCheck> {
-  const fetchOnce = () => loadFacts().then(facts => activeReadingSources(env, "active", facts)).then(check => {
+  const fetchOnce = () => loadFacts().then(facts => activeReadingSources(env, facts)).then(check => {
     if (!check) throw new Error("reading_sources_unavailable");
     return check;
   });
@@ -102,7 +100,7 @@ export async function servingAuthority(
       }
     }
     const approved = new Set<string>();
-    const daily: Item[] = [], imported: Item[] = [], episodes: Item[] = [], pendingArticles: Item[] = [];
+    const episodes: Item[] = [], pendingArticles: Item[] = [];
     for (const row of selected.values()) {
       if (!row) continue;
       const cacheKey = requestCache ? authorityEvidenceKey(snapshot, row) : "";
@@ -131,72 +129,22 @@ export async function servingAuthority(
       const matched = await Promise.all(pendingArticles.map(row => matchesCatalogJevEvidence(row, row)));
       for (let idx = 0; idx < pendingArticles.length; idx += 1) {
         const row = pendingArticles[idx];
-        if (matched[idx]) {
-          (row.catalog_source_id ? imported : daily).push(row);
-        } else if (requestCache) {
-          requestCache.authorityDecisions.set(authorityEvidenceKey(snapshot, row), false);
-        }
+        if (matched[idx]) approved.add(row.canonical_url);
+        requestCache?.authorityDecisions.set(authorityEvidenceKey(snapshot, row), matched[idx]);
       }
-    }
-    // Intake can advance its raw day before publication catches up. Never
-    // substitute the new raw day for old evidence, or let a missing witness
-    // make an independently provable work disappear. The checks share no
-    // authority: the directory cannot clear an imported row or vice versa.
-    const day = snapshot.daily_run_date || "";
-    let sharedFacts: Promise<ReadonlySet<string>> | undefined;
-    const loadFacts = (): Promise<ReadonlySet<string>> => {
-      if (requestCache?.rssOnlyFacts) return requestCache.rssOnlyFacts;
-      if (!sharedFacts) {
-        const p = rssOnlyOrigins(env.CONTENT_BUCKET).catch(err => {
-          if (requestCache && requestCache.rssOnlyFacts === p) requestCache.rssOnlyFacts = undefined;
-          sharedFacts = undefined;
-          throw err;
-        });
-        sharedFacts = p;
-        if (requestCache) requestCache.rssOnlyFacts = p;
-      }
-      return sharedFacts;
-    };
-    type Lane = { items: Item[]; response: Promise<Set<string>> };
-    const lanes: Lane[] = [];
-    if (imported.length) {
-      lanes.push({
-        items: imported,
-        response: loadFacts().then(facts => revalidateArticles(env, day, imported, undefined, true, requestCache, facts)),
-      });
-    }
-    if (daily.length || episodes.length) {
-      const directory = requestActiveReadingSources(env, loadFacts, requestCache);
-      if (daily.length) {
-        const lane: Lane = { items: daily, response: Promise.all([directory, loadFacts()]).then(([check, facts]) => {
-          // A current directory denial is definitive even if the old day’s
-          // raw witness is unavailable. Only the remaining rows can be unknown.
-          const allowedDaily: Item[] = [];
-          for (const item of daily) {
-            if (check(item)) allowedDaily.push(item);
-            else if (requestCache) requestCache.authorityDecisions.set(authorityEvidenceKey(snapshot, item), false);
-          }
-          lane.items = allowedDaily;
-          return revalidateArticles(env, day, lane.items, check, false, requestCache, facts);
-        }) };
-        lanes.push(lane);
-      }
-      if (episodes.length) lanes.push({ items: episodes, response: directory.then(check => new Set(episodes
-        .filter(item => check(item)).map(item => item.canonical_url))) });
     }
     let unknown = false;
-    const results = await Promise.allSettled(lanes.map(lane => lane.response));
-    for (const [position, result] of results.entries()) {
-      if (result.status === "rejected") {
-        unknown = true;
-        // Never cache unknown/failed lane items; keep them retryable.
-        if (unresolved) for (const item of lanes[position].items) unresolved.add(item.canonical_url);
-      } else {
-        for (const item of lanes[position].items) {
-          const ok = result.value.has(item.canonical_url);
-          if (ok) approved.add(item.canonical_url);
-          if (requestCache) requestCache.authorityDecisions.set(authorityEvidenceKey(snapshot, item), ok);
+    if (episodes.length) {
+      try {
+        const directory = await requestActiveReadingSources(env, () => rssOnlyOrigins(env.CONTENT_BUCKET), requestCache);
+        for (const item of episodes) {
+          const allowed = directory(item);
+          if (allowed) approved.add(item.canonical_url);
+          requestCache?.authorityDecisions.set(authorityEvidenceKey(snapshot, item), allowed);
         }
+      } catch {
+        unknown = true;
+        for (const item of episodes) unresolved?.add(item.canonical_url);
       }
     }
     // If no positive could be returned, distinguish unavailable from a

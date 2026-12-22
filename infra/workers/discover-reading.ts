@@ -5,7 +5,7 @@ import {
 } from "./extract";
 import { articleRedirect, publisherAddress } from "./article-address";
 import { readBoundedHtml } from "./url-resolver";
-import { READING_PREFIX, READING_TTL, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
+import { READING_PREFIX, storedArticleDigests, readingDigest, readingKey, reviewedArticle, firstPartyArticle, validPublicText } from "./public-reading";
 
 export type ReadingJob = { kind: "discover_reading"; urls?: string[]; audit?: boolean };
 
@@ -137,9 +137,13 @@ export async function readPublicArticle(url: string, env: DiscoverEnv) {
 export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
   const bucket = env.CONTENT_BUCKET;
   if (!bucket || !env.IMPORT_QUEUE) throw new Error("reading_bindings_missing");
+  // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+  if (!job.audit && env.DISCOVER_AUTOMATIC_READING === "true") return;
+  const settled = await storedArticleDigests(bucket);
   if (job.audit) {
     if (job.urls?.length !== 1) throw new Error("one_audit_url_required");
     const url = job.urls[0];
+    if (settled.has(readingDigest(url)) || await bucket.get(readingKey(url))) return;
     const result = await inspectArticle(url, env, true).catch((error: Error) => ({
       reason: ["restricted_article", "incomplete_article", "body_timeout"].includes(error.message)
         ? error.message : error.name === "TimeoutError" ? "timeout" : "fetch_or_parse_failed",
@@ -150,20 +154,11 @@ export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
       JSON.stringify({ checked_at: new Date().toISOString(), words: result.article?.quality_signals?.word_count ?? 0 }));
     return;
   }
-  // Old in-flight work cannot overwrite approved proofs or sweep the new catalog.
-  if (env.DISCOVER_AUTOMATIC_READING === "true") return;
   if (!job.urls) {
     const catalog = await (await bucket.get(DISCOVER_CATALOG_R2_KEY))?.json<DiscoverCatalogSnapshot>();
     if (!catalog) throw new Error("reading_catalog_missing");
-    const urls = [...new Set(catalog.items.filter(reviewedReadingItem).map(i => i.canonical_url))];
-    const keys = new Set(urls.map(readingKey));
-    let cursor: string | undefined;
-    do {
-      const page = await bucket.list({ prefix: READING_PREFIX, cursor });
-      const stale = page.objects.filter(o => !keys.has(o.key) || Date.now() - o.uploaded.getTime() >= READING_TTL);
-      if (stale.length) await bucket.delete(stale.map(o => o.key));
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor);
+    const urls = [...new Set(catalog.items.filter(reviewedReadingItem).map(i => i.canonical_url))]
+      .filter(url => !settled.has(readingDigest(url)));
     for (let i = 0; i < urls.length; i += 100) {
       await env.IMPORT_QUEUE.sendBatch(urls.slice(i, i + 100).map((url, j) => ({
         body: { kind: "discover_reading", urls: [url] }, delaySeconds: Math.min(900, (i + j) * 2),
@@ -173,26 +168,15 @@ export async function runReadingJob(env: DiscoverEnv, job: ReadingJob) {
     return;
   }
   for (const url of job.urls) {
-    if (!reviewedArticle(url)) continue;
+    if (!reviewedArticle(url) || settled.has(readingDigest(url))) continue;
     const key = readingKey(url);
-    let article: WebExtractResponse | null = null;
-    try {
-      article = await readPublicArticle(url, env);
-    } catch (error) {
-      // A later free parser may still see the same shortfall. Do not delete a
-      // verified rendered body or reset its TTL. A new restriction still revokes it.
-      if (error instanceof PublicArticleShortfall) {
-        const stored = await bucket.get(key);
-        if (!stored) continue;
-        if (Date.now() - stored.uploaded.getTime() < READING_TTL) {
-          const prior = await stored.json<WebExtractResponse>().catch(() => null);
-          if (prior?.extractor_provider === "firecrawl" && prior.access_state === "public_full" &&
-              prior.canonical_url === url && (prior.quality_signals?.word_count ?? 0) >= error.expectedWords * 0.85) continue;
-        }
-      }
-    }
-    if (article) await bucket.put(key, JSON.stringify(article), { httpMetadata: { contentType: "application/json" } });
-    else await bucket.delete(key);
+    const existing = await bucket.get(key);
+    if (existing && validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) continue;
+    const article = await readPublicArticle(url, env).catch(() => null);
+    if (article) await bucket.put(key, JSON.stringify(article), {
+      httpMetadata: { contentType: "application/json" },
+      onlyIf: existing ? { etagMatches: existing.etag } : { etagDoesNotMatch: "*" },
+    });
     console.log("discover_reading_result", new URL(url).hostname, article?.quality_signals?.word_count ?? 0);
   }
 }

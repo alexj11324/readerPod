@@ -9,7 +9,6 @@ import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any, Literal
-from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.db import transaction
@@ -57,6 +56,7 @@ from apps.discovery.operating_policy_api import (
     router as operating_policy_router,
 )
 from apps.discovery.public_metadata import (
+    adapter_for_source,
     directory_feed_key,
     feed_identity_key,
     public_host,
@@ -591,17 +591,6 @@ def _source_kind_for_adapter(adapter: str, source_category: str) -> str:
     return DiscoverySource.SourceKind.RSS
 
 
-def _adapter_for_source(source: DiscoverySource) -> str:
-    if source.source_kind == DiscoverySource.SourceKind.HN_API:
-        host = urlsplit(source.feed_url).hostname or ""
-        return "hn_algolia" if host.lower() == "hn.algolia.com" else "hn_api"
-    if source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
-        return "apple_podcasts_episodes"
-    if source.source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
-        return "xworkmind_ranking"
-    return "rss"
-
-
 def _polling_sources(*, lifecycle_only: bool = False, acquisition: bool = False) -> Iterator[DiscoverySource]:
     """An HTTP identifier is not sufficient evidence of a publisher feed."""
     rows = discover_polling_source_rows().order_by("feed_url", "created_at")
@@ -755,7 +744,7 @@ def get_discover_catalog_source_directory(request: Any, purpose: Literal["acquis
                 name=source.name,
                 domain=domain,
                 feed_url=source.feed_url,
-                adapter=_adapter_for_source(source),
+                adapter=adapter_for_source(source),
                 source_category=category,
                 topics=[] if purpose == "acquisition" else list(source.default_topics or []),
                 default_author=author_claim[1] if author_claim else None,
@@ -844,15 +833,17 @@ def append_public_author_arrivals(request: Any, payload: AuthorArrivalBatch):
 @router.post(
     "/catalog/reading-candidates",
     auth=worker_secret_auth,
-    response=ReadingCandidatePage,
+    response={200: ReadingCandidatePage, 410: ErrorResponseSchema},
     operation_id="getPublicReadingCandidates",
 )
 def get_public_reading_candidates(request: Any, payload: ReadingCandidateRequest, response: HttpResponse):
-    """Read Zone A article metadata for scheduled acquisition or revalidate a selection."""
+    """Read candidate metadata for acquisition and first publication only."""
     if payload.purpose == "revocations":
-        response.headers["X-ReaderPod-Reading-Revocations"] = "v1"
+        # Legacy pollers must see an unavailable operation, never a false all-clear.
         response.headers["Cache-Control"] = "private, no-store"
-        return reading_candidate_page(payload)
+        return Status(410, ErrorResponseSchema(
+            code="reading_revocations_retired", message="Scheduled article review has been retired.",
+        ))
     trace = request.headers.get("X-ReaderPod-Reading-Verify-Trace", "")
     if payload.lane != "verify" or payload.purpose != "reading" or not re.fullmatch(r"[0-9a-f]{32}", trace):
         return reading_candidate_page(payload)

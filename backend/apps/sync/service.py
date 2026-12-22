@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import zipfile
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,13 +21,16 @@ from django.utils import timezone
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob, TranscriptDocument
 from apps.ingestion.models import FeedSubscription
+from apps.library.import_processing import delete_library_item_records
 from apps.library.models import CanonicalArticle, ContentMigrationLedger, LibraryItem
 from apps.library.reading import ProgressConflict, apply_reading_change, completion_fields
 from apps.library.storage import (
     TenantIsolationError,
     article_content_repo,
+    article_deletions_on_commit,
     assert_can_read_article,
     content_store,
+    effective_article_metadata,
 )
 from apps.sync.models import (
     EntitlementEvent,
@@ -220,7 +224,7 @@ def _serialize_library_item_sync(item: LibraryItem) -> dict[str, Any]:
         "progress_locator_id": item.progress_locator_id,
         "progress_ratio": item.progress_ratio,
         **completion_fields(item),
-        "saved_via": item.saved_via,
+        "saved_via": item.client_saved_via,
         "import_status": item.import_status,
         "saved_at": item.saved_at.isoformat() if item.saved_at else None,
         "archived_at": item.archived_at.isoformat() if item.archived_at else None,
@@ -452,8 +456,49 @@ def _apply_note_mutation(
     return "applied", note.version, _serialize_note(note), None
 
 
+_PRIVATE_PURGE = "_retired_private_artifacts"
+
+
+def _client_change_payload(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Deletion recovery is server-only. Never put object keys on the sync wire."""
+    if _PRIVATE_PURGE not in snapshot:
+        return snapshot
+    return {key: value for key, value in snapshot.items() if key != _PRIVATE_PURGE}
+
+
+def delete_item_and_orphan_private_article(
+    item: LibraryItem, user: UserProfile, *, pending: ExitStack | None = None,
+) -> None:
+    """Direct deletes record the same owner-scoped tombstone as a sync delete."""
+    lock_change_stream(user)
+    item_id, article_id = item.pk, item.article_id
+    related = delete_library_item_records(item, user, pending=pending)
+    if related is not None:
+        SyncChangeLog.objects.create(
+            user=user, entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM, entity_id=item_id,
+            operation=SyncChangeLog.Operation.DELETE, origin_device_id="server:library", mutation_id=uuid4(),
+            payload_json={"id": str(item_id), "article_id": str(article_id), _PRIVATE_PURGE: related},
+        )
+
+
+def retry_private_deletion(user: UserProfile, item_id: UUID, *, pending: ExitStack | None = None) -> bool:
+    """Only a committed orphan deletion authorizes a retry. Ignore caller-supplied article IDs and keys."""
+    proof = SyncChangeLog.objects.filter(
+        user=user, entity_type=SyncChangeLog.EntityType.LIBRARY_ITEM, entity_id=item_id,
+        operation=SyncChangeLog.Operation.DELETE, payload_json__has_key=_PRIVATE_PURGE,
+    ).order_by("-seq").values_list("payload_json", flat=True).first()
+    if not proof or proof.get("id") != str(item_id):
+        return False
+    article_id = UUID(proof["article_id"])
+    if CanonicalArticle.objects.filter(pk=article_id).exists() or LibraryItem.objects.filter(pk=item_id).exists():
+        return False
+    article_content_repo.delete_private_objects(article_id, user.pk, proof[_PRIVATE_PURGE], pending=pending)
+    return True
+
+
 def _apply_library_item_mutation(
     *,
+    pending: ExitStack,
     client_ts: datetime | None,
     user: UserProfile,
     entity_id: UUID,
@@ -462,13 +507,18 @@ def _apply_library_item_mutation(
     payload: dict[str, Any],
     device_label: str,
 ) -> tuple[str, int, dict[str, Any], str | None]:
-    item = LibraryItem.objects.select_for_update().filter(id=entity_id, user=user).first()
+    items = LibraryItem.objects.filter(id=entity_id, user=user)
+    item = (items.select_related("article") if operation == SyncChangeLog.Operation.DELETE else items.select_for_update()).first()
     if item is None:
+        if operation == SyncChangeLog.Operation.DELETE and retry_private_deletion(user, entity_id, pending=pending):
+            return "applied", 1, {"id": str(entity_id)}, None
         return "rejected", 0, {}, "library_item_not_found"
 
     if operation == SyncChangeLog.Operation.DELETE:
         snapshot = _serialize_library_item_sync(item)
-        item.delete()
+        related = delete_library_item_records(item, user, pending=pending)
+        if related is not None:
+            snapshot[_PRIVATE_PURGE] = related
         return "applied", 1, snapshot, None
 
     status = "applied"
@@ -826,7 +876,7 @@ def push_sync_mutations(
     device_label = device_name or device_id
     results: list[dict[str, Any]] = []
 
-    with transaction.atomic():
+    with transaction.atomic(), article_deletions_on_commit() as pending:
         lock_change_stream(user)
         cursor_obj, _ = SyncCursor.objects.update_or_create(
             user=user,
@@ -850,6 +900,12 @@ def push_sync_mutations(
                 user=user, mutation_id=mutation_id
             ).first()
             if existing_log is not None:
+                if (
+                    entity_type == existing_log.entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM
+                    and operation == existing_log.operation == SyncChangeLog.Operation.DELETE
+                    and entity_id == existing_log.entity_id
+                ):
+                    retry_private_deletion(user, entity_id, pending=pending)
                 if _saved_observation_conflict(existing_log, entity_type, entity_id, operation, payload):
                     results.append({
                         "mutation_id": mutation_id, "status": "rejected",
@@ -863,7 +919,7 @@ def push_sync_mutations(
                         "status": "duplicate_ignored",
                         "server_seq": existing_log.seq,
                         "entity_version": existing_log.entity_version,
-                        "merged_payload": existing_log.payload_json,
+                        "merged_payload": _client_change_payload(existing_log.payload_json),
                         "error_code": None,
                     }
                 )
@@ -888,6 +944,7 @@ def push_sync_mutations(
                 )
             elif entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM:
                 status, ver, snap, err = _apply_library_item_mutation(
+                    pending=pending,
                     client_ts=mut.get("client_ts"),
                     user=user,
                     entity_id=entity_id,
@@ -947,7 +1004,7 @@ def push_sync_mutations(
                     "status": status,
                     "server_seq": log_entry.seq,
                     "entity_version": ver,
-                    "merged_payload": snap if (
+                    "merged_payload": _client_change_payload(snap) if (
                         status == "conflict_merged"
                         or (entity_type == SyncChangeLog.EntityType.READING_PROGRESS)
                         or (entity_type == SyncChangeLog.EntityType.LIBRARY_ITEM and payload.get("read_action"))
@@ -1003,7 +1060,7 @@ def pull_sync_deltas(
             "entity_id": row.entity_id,
             "operation": row.operation,
             "entity_version": row.entity_version,
-            "payload": row.payload_json,
+            "payload": _client_change_payload(row.payload_json),
             "origin_device_id": row.origin_device_id,
             "created_at": row.created_at,
         }
@@ -1082,11 +1139,11 @@ def _recent_read_snapshot(
             "library_item_id": None, "title": None, "canonical_url": None,
         }
         if saved_id and article.owner_user_id in (None, user.pk):
-            entry.update(library_item_id=str(saved_id), title=article.title)
+            entry.update(library_item_id=str(saved_id), title=effective_article_metadata(article).title)
         elif published and published.url_hash == article.url_hash and published.canonical_url == article.canonical_url:
             # Metadata for a deliberate visit to the original publisher only.
             # No cached body, private title, article entitlement or implicit navigation.
-            entry.update(title=article.title, canonical_url=published.canonical_url)
+            entry.update(title=effective_article_metadata(article).title, canonical_url=published.canonical_url)
         entries.append(entry)
 
     if get_current_server_cursor(user) != snapshot_cursor:
@@ -1116,7 +1173,7 @@ def get_sync_snapshot(
             user=user, snapshot_cursor=snapshot_cursor, page_token=page_token, limit=limit,
         )
     if entity_type == "library_item":
-        qs = LibraryItem.objects.filter(user=user).order_by("saved_at", "id")
+        qs = LibraryItem.objects.filter(user=user).select_related("article").defer("article__content_json").order_by("saved_at", "id")
         rows = list(qs[offset : offset + limit + 1])
         items = [_serialize_library_item_sync(r) for r in rows[:limit]]
     elif entity_type == "highlight":
@@ -1192,18 +1249,19 @@ def search_user_library(
             except TenantIsolationError:
                 continue
 
-            authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (article.authors or [])]
-            if query_lower in (article.title or "").lower():
+            metadata = effective_article_metadata(article)
+            authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
+            if query_lower in (metadata.title or "").lower():
                 hits.append(
                     {
                         "hit_type": "article",
                         "library_item_id": item.id,
                         "article_id": article.id,
                         "locator_id": None,
-                        "title": article.title,
+                        "title": metadata.title,
                         "authors": authors,
                         "state": item.state,
-                        "snippet": _make_snippet(article.title, query_lower),
+                        "snippet": _make_snippet(metadata.title, query_lower),
                         "score": 10.0,
                     }
                 )
@@ -1221,7 +1279,7 @@ def search_user_library(
                                     "library_item_id": item.id,
                                     "article_id": article.id,
                                     "locator_id": blk.get("locator_id"),
-                                    "title": article.title,
+                                    "title": metadata.title,
                                     "authors": authors,
                                     "state": item.state,
                                     "snippet": _make_snippet(text, query_lower),
@@ -1236,15 +1294,15 @@ def search_user_library(
         )
         for hl in hl_qs:
             if query_lower in (hl.quoted_text or "").lower():
-                art = hl.library_item.article
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
+                metadata = effective_article_metadata(hl.library_item.article)
+                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
                 hits.append(
                     {
                         "hit_type": "highlight",
                         "library_item_id": hl.library_item_id,
                         "article_id": hl.article_id,
                         "locator_id": hl.locator_id,
-                        "title": art.title,
+                        "title": metadata.title,
                         "authors": authors,
                         "state": hl.library_item.state,
                         "snippet": _make_snippet(hl.quoted_text, query_lower),
@@ -1258,15 +1316,15 @@ def search_user_library(
         )
         for note in note_qs:
             if query_lower in (note.body or "").lower():
-                art = note.library_item.article
-                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (art.authors or [])]
+                metadata = effective_article_metadata(note.library_item.article)
+                authors = [a if isinstance(a, str) else str(a.get("name", "")) for a in (metadata.authors or [])]
                 hits.append(
                     {
                         "hit_type": "note",
                         "library_item_id": note.library_item_id,
-                        "article_id": art.id,
+                        "article_id": note.library_item.article_id,
                         "locator_id": note.locator_id,
-                        "title": art.title,
+                        "title": metadata.title,
                         "authors": authors,
                         "state": note.library_item.state,
                         "snippet": _make_snippet(note.body, query_lower),
@@ -1491,10 +1549,11 @@ def _build_item_markdown(
     notes: list[Note],
 ) -> str:
     article = item.article
+    title = effective_article_metadata(article).title
     tags_yaml = json.dumps(list(item.tags or []))
     lines = [
         "---",
-        f"title: {json.dumps(article.title)}",
+        f"title: {json.dumps(title)}",
         f"url: {json.dumps(article.canonical_url)}",
         f"source_type: {json.dumps(article.source_type)}",
         f"state: {json.dumps(item.state)}",
@@ -1502,7 +1561,7 @@ def _build_item_markdown(
         f"saved_at: {json.dumps(item.saved_at.isoformat() if item.saved_at else '')}",
         "---",
         "",
-        f"# {article.title}",
+        f"# {title}",
         "",
         f"Source: {article.canonical_url}",
         "",
@@ -1586,6 +1645,7 @@ def create_and_build_export(
         }
         zf.writestr("manifest.json", json.dumps(manifest, indent=2, ensure_ascii=False))
 
+        metadata = {item.id: effective_article_metadata(item.article) for item in items}
         library_payload = [
             {
                 **_serialize_library_item_sync(item),
@@ -1594,9 +1654,9 @@ def create_and_build_export(
                     "source_type": item.article.source_type,
                     "canonical_url": item.article.canonical_url,
                     "source_domain": item.article.source_domain,
-                    "title": item.article.title,
-                    "authors": list(item.article.authors or []),
-                    "detected_language": item.article.detected_language,
+                    "title": metadata[item.id].title,
+                    "authors": list(metadata[item.id].authors or []),
+                    "detected_language": metadata[item.id].detected_language,
                 },
             }
             for item in items
@@ -1627,7 +1687,7 @@ def create_and_build_export(
         if include_markdown:
             used_names: set[str] = set()
             for idx, item in enumerate(items, start=1):
-                base = _slugify(item.article.title, f"article-{idx}")
+                base = _slugify(metadata[item.id].title, f"article-{idx}")
                 name = base
                 counter = 2
                 while name in used_names:

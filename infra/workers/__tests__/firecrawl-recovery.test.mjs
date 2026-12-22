@@ -401,17 +401,19 @@ test("a new shorter declaration cannot justify publishing the second direct resp
   assert.equal(f.store.has(readingKey(url)),false);
 });
 
-test("normal free retries keep a fresh verified render without renewing it and respect a later restriction",async t=>{
+test("normal free retries never refetch, renew or remove a verified render",async t=>{
   const f=setup(t);
   await f.run();
   const prior=f.store.get(readingKey(url));
   assert.ok(prior);
+  const count=f.origins.length;
   const free=()=>runReadingJob({...f.env,IMPORT_QUEUE:{}},{kind:"discover_reading",urls:[url]});
   await free();
   assert.equal(f.store.get(readingKey(url)),prior);
   f.html=page(12,false);
   await free();
-  assert.equal(f.store.has(readingKey(url)),false);
+  assert.equal(f.store.get(readingKey(url)),prior);
+  assert.equal(f.origins.length,count);
   assert.equal(f.calls.filter(c=>c.init.method==="POST").length,1);
 });
 

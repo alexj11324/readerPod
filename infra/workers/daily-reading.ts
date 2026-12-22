@@ -20,23 +20,21 @@ import {
   matchesCatalogJevEvidence, readJevBudgetLedger, resolveJevBudgetCapUsd,
 } from "./jev";
 import {
-  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, PROOF_REUSE_MAX_AGE, PUBLISHED_READING_KEY, READING_PREFIX, READING_TTL,
+  isArchive, isAcceptedReading, isFreshProof, recentlyVerified, publicationDigests, storedArticleDigests, PUBLISHED_READING_KEY,
   readingDigest, readingKey, validPublicText,
 } from "./public-reading";
 import { discoverCatalogWitnessKey } from "./discover-metadata";
 import {
-  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, explicitlyRevokedArticles, publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
 import { PUBLICATION_INDEXES } from "./publication-index";
 import {
-  buildDiscoverRecommendations, discoverExposureKey, readDiscoverRecommendationGate,
-  finalDiscoverRecommendations, ordinaryRecommendationPublishers,
+  buildDiscoverRecommendations, readDiscoverRecommendationGate, ordinaryRecommendationPublishers,
 } from "./discover-exposure";
 import {
   loadDiscoverOperatingPolicy,
-  type DiscoverOperatingPolicy,
 } from "./discover-operating-policy";
 
 type Stage = "free" | "recovery";
@@ -141,7 +139,7 @@ function classificationUnavailable(catalog: DiscoverCatalogSnapshot) {
     !catalog.items.some(i => i.content_kind === "article" && i.jev_assessed && isRecentAssessment(i));
 }
 
-export type DailyReadingPhase = "start" | "completion" | "retraction" | "marker" |
+export type DailyReadingPhase = "start" | "completion" | "marker" |
   "catalog" | "lease" | "collection" | "enqueue";
 
 // Never send an arbitrary exception message, name, body, key, or request.
@@ -175,18 +173,11 @@ export async function scheduleDailyReading(
     await scheduleAuthorFeeds(env, day).catch(() => console.warn("discover_author_intake_unavailable", day));
   }
   phase?.("completion");
-  if (at.getUTCHours() < 5 || await publicationFinished(env, day)) {
-    phase?.("retraction");
-    if (at.getUTCMinutes() === 0) await retractInactive(env);
-    return;
-  }
+  // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+  if (at.getUTCHours() < 5 || await publicationFinished(env, day)) return;
   phase?.("marker");
   const collection = await dailyDiscoverCollectionState(env, day);
-  if (collection === "verified_empty") {
-    phase?.("retraction");
-    if (at.getUTCMinutes() === 0) await retractInactive(env);
-    return;
-  }
+  if (collection === "verified_empty") return;
   const due = collection === "due";
   phase?.("catalog");
   const current = due ? null : await readDailyCatalog(env, day).catch((error: Error) => {
@@ -198,11 +189,7 @@ export async function scheduleDailyReading(
     if (!await claim(env, day, "collection", 14 * 60)) return;
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
-    if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") {
-      phase?.("retraction");
-      if (at.getUTCMinutes() === 0) await retractInactive(env);
-      return;
-    }
+    if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") return;
     if (!catalog.items.length) throw new Error("empty_daily_catalog");
     if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
   }
@@ -230,15 +217,6 @@ export function supplementalLimits(day: string, remainingUsd: number) {
   const recent = Math.min(150, Math.ceil(quota / 2));
   const priority = Math.min(100, Math.ceil((quota - recent) * 0.4));
   return { recent, priority, archive: quota - recent - priority };
-}
-
-function samePublishedApproval(item: Item, approved: Item | undefined) {
-  return !!approved && isAcceptedReading(approved) && !!(approved.catalog_source_id || approved.daily_feed_key) &&
-    item.canonical_url === approved.canonical_url && item.id === approved.id &&
-    item.source_domain === approved.source_domain && item.source_slug === approved.source_slug &&
-    item.catalog_source_id === approved.catalog_source_id && item.daily_feed_key === approved.daily_feed_key &&
-    item.jev_intel_version === approved.jev_intel_version &&
-    !!item.jev_evidence_hash && item.jev_evidence_hash === approved.jev_evidence_hash;
 }
 
 async function dailyPublicationInput(env: DailyEnv, day: string) {
@@ -273,18 +251,20 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   const scanned: ScanCounts = { recent: 0, priority: 0, archive: 0 };
   const sources = await activeReadingSources(env);
   if (!sources) throw new Error("reading_sources_unavailable");
+  const published = await input.previous();
+  const settled = publicationDigests(published);
   const seen = new Set<string>();
   const items: Item[] = [];
   for (const item of catalog.items) {
     const url = item.canonical_url;
-    if (seen.has(url)) continue;
+    if (seen.has(url) || settled.has(digestOf(item))) continue;
     // A suppressed daily item must not return through a historical alias.
     seen.add(url);
     if (!canReadLink(item, env) || (catalog.feed_review_pending && !item.jev_assessed)) continue;
     const direct = sources(item, true);
     if (direct || sources(item)) items.push({ ...item, acquisition_lane: "daily", direct_publisher: direct });
   }
-  const carried = (previous?.deferred ?? []).filter(i => !seen.has(i.canonical_url) &&
+  const carried = (previous?.deferred ?? []).filter(i => !seen.has(i.canonical_url) && !settled.has(digestOf(i)) &&
     Date.now() - Date.parse(i.carried_from || "") < 7 * 86400_000);
   const stillValid = await revalidateArticles(env, day, carried);
   for (const item of carried) {
@@ -298,7 +278,7 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   // A cursor only advances after the resulting release has been published.
   const prior = previous && previous.day < day ?
     await read<Selection>(env, prefix(previous.day) + "selection.json") : undefined;
-  const priorItems = [...prior?.items ?? [], ...prior?.metadataDecisions ?? []];
+  const priorItems = [...prior?.items ?? [], ...prior?.metadataDecisions ?? []].filter(i => !settled.has(digestOf(i)));
   const byUrl = new Map(priorItems.map(i => [i.canonical_url, i]));
   const pending: Item[] = [];
   const ledger = await readJevBudgetLedger(env);
@@ -324,7 +304,7 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   };
   const admitted = async (rows: Item[], receiptsOnly = false) => {
     for (let item of rows) {
-      if (seen.has(item.canonical_url)) continue;
+      if (seen.has(item.canonical_url) || settled.has(digestOf(item))) continue;
       const priorItem = await previousDecision(item);
       if (!priorItem && receiptsOnly) continue;
       seen.add(item.canonical_url);
@@ -341,7 +321,8 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   // retry log. Carry IDs (never old authorization) forward even when the
   // ranked page no longer contains them. A full retry page applies back
   // pressure to *new work*; it does not delete or cap the inventory.
-  const debt = priorQualification?.pending ?? [];
+  const publishedIds = new Set(published?.items.map(item => item.id));
+  const debt = (priorQualification?.pending ?? []).filter(id => !publishedIds.has(id));
   const capacity = lookup.recent + lookup.priority + lookup.archive;
   const reconsider = debt.slice(0, Math.min(64, capacity));
   const retry = new Set(debt.slice(reconsider.length));
@@ -417,21 +398,8 @@ async function select(env: DailyEnv, day: string, input: DailyPublicationInput):
   const bodyEligible = qualified.filter(item => item.content_kind !== "article" || canReadLink(item, env));
   const bodyIds = new Set(bodyEligible);
   const metadataDecisions = qualified.filter(item => !bodyIds.has(item) && item.catalog_source_id);
-  // One read of the existing publication pins reuse for this selection only.
-  // A pin avoids origin work, but never grants serving rights. The final
-  // publication still verifies exact current article and source authority.
-  const published = bodyEligible.some(isAcceptedReading) ? await input.previous() : undefined;
-  const approvals = new Map(published?.automated && Array.isArray(published.items)
-    ? published.items.map(item => [item.canonical_url, item]) : []);
-  const acquisition = bodyEligible.map(item => {
-    const approved = approvals.get(item.canonical_url);
-    return {
-      ...item, approval_proof_cutoff_at: samePublishedApproval(item, approved)
-        ? approved?.approval_proof_cutoff_at : undefined,
-    };
-  });
   return { day, started, cursors, scanned, unavailable,
-    items: acquisition, ...(metadataDecisions.length ? { metadataDecisions } : {}), reused, qualification,
+    items: bodyEligible, ...(metadataDecisions.length ? { metadataDecisions } : {}), reused, qualification,
     classified: result?.jevEnrichedCount ?? 0, cost: result?.jevEstimatedCostUsd ?? 0,
     error: noBudget ? "budget_reserved_for_fresh" :
       undecided.size && !available ? "jev_unavailable" :
@@ -467,26 +435,9 @@ async function freeReading(
   const bucket = env.CONTENT_BUCKET;
   const key = readingKey(url);
   const existing = await bucket.get(key);
-  const existingCutoffMs = item.approval_proof_cutoff_at ? Date.parse(item.approval_proof_cutoff_at) : Number.NaN;
-  const existingWithinCutoff = Boolean(
-    existing &&
-    Number.isFinite(existingCutoffMs) &&
-    isFreshProof(existing.uploaded) &&
-    existing.uploaded.getTime() <= existingCutoffMs
-  );
-  // Reuse an unchanged approval only while it still has ample remaining TTL
-  // (< PROOF_REUSE_MAX_AGE) so daily 24h runs refresh yesterday's proofs instead
-  // of leaving them on a 2-hour expiry cliff.
-  const publishedProof = Boolean(
-    existingWithinCutoff &&
-    existing &&
-    Date.now() - existing.uploaded.getTime() < PROOF_REUSE_MAX_AGE
-  );
-  let cachedBody: WebExtractResponse | null | undefined;
-  const readCachedBody = async () =>
-    cachedBody !== undefined ? cachedBody : (cachedBody = await existing?.json<WebExtractResponse>().catch(() => null) ?? null);
-  if (existing && (publishedProof || recentlyVerified(existing.uploaded)) &&
-      validPublicText(await readCachedBody(), url)) return publishedProof ? "reused" : "cached";
+  // Only provisional, unpublished work reaches this path.
+  if (existing && recentlyVerified(existing.uploaded) &&
+      validPublicText(await existing.json<WebExtractResponse>().catch(() => null), url)) return "cached";
   // Selection is not an enduring permission. The existing origin cache does
   // not call a third party. Authorize network-bound work at its point of use.
   if (!await stillEligible()) return "eligibility_changed";
@@ -510,13 +461,6 @@ async function freeReading(
   }
   const detail = origin.reason === "stop" ? origin.detail || "stop" : origin.reason;
   if (attempt < 3 && /^(?:transient|http_5\d\d)$/.test(detail)) throw new Error("transient_origin");
-  if (existing && (detail === "marked" || detail === "access_denied" || /^http_(401|402|403|404|410|451)$/.test(detail))) {
-    const current = await bucket.get(key);
-    if (existing.etag && current?.etag === existing.etag) await bucket.delete(key);
-  } else if (existingWithinCutoff && /^(?:transient|http_5\d\d)$/.test(detail) && validPublicText(await readCachedBody(), url)) {
-    // Origin had a transient blip while an existing fresh proof is still valid inside serving grace.
-    return "reused";
-  }
   return detail;
 }
 
@@ -534,7 +478,10 @@ async function acquire(env: DailyEnv, job: Extract<DailyReadingJob, { kind: "dis
   const verify = acquisitionEvidence(env, day, item);
   const stillEligible = async () => day === today() && await verify() && day === today();
   let result: string;
-  if (stage === "free" && !await qualifiesForPublication(item)) {
+  // A delayed or redelivered job may predate admission or an administrator withdrawal.
+  if ((await storedArticleDigests(env.CONTENT_BUCKET)).has(digest)) {
+    result = "settled";
+  } else if (stage === "free" && !await qualifiesForPublication(item)) {
     // Keep a complete ledger and permit catalog feedback without requesting
     // a body which this decision could never admit.
     result = "editorial_skip";
@@ -603,20 +550,6 @@ function totals(receipts: Map<string, R2Object>) {
   return counts;
 }
 
-// A withdrawal narrows the current slate, without issuing any new slots or
-// changing historical daily receipts, hashes, bodies or eligibility policy.
-function narrowRecommendations(
-  release: DiscoverCatalogSnapshot,
-  remaining: Item[],
-  operatingPolicy?: DiscoverOperatingPolicy,
-) {
-  const gate = readDiscoverRecommendationGate(release, operatingPolicy);
-  if (gate.state === "invalid") throw new Error("invalid_discover_recommendations");
-  if (gate.state === "legacy") return undefined;
-  return { ...release.recommendations!,
-    keys: finalDiscoverRecommendations(remaining, gate.keys, operatingPolicy).map(item => discoverExposureKey(item)!) };
-}
-
 async function publish(
   env: DailyEnv, input: DailyPublicationInput, selection: Selection,
   free: Map<string, R2Object>, paid: Map<string, R2Object>,
@@ -630,65 +563,31 @@ async function publish(
   if (previous && readDiscoverRecommendationGate(previous, baseOperatingPolicy).state === "invalid") {
     throw new Error("invalid_discover_recommendations");
   }
-  const proofs = await objects(env.CONTENT_BUCKET, READING_PREFIX);
+  // 文章首次收录成功后，禁止再次检查文章状态或回源。只有管理员明确撤回或更新才能改变已收录版本。
+  const settled = publicationDigests(previous);
+  const withdrawn = new Set(previous?.withdrawn_article_digests);
+  const retained: Item[] = [];
+  for (const item of previous?.items ?? []) {
+    if (!isAcceptedReading(item) || withdrawn.has(digestOf(item))) continue;
+    const cutoff = item.approval_proof_cutoff_at ?? item.carried_from ?? previous!.generated_at;
+    retained.push(item.approval_proof_cutoff_at === undefined ? { ...item, approval_proof_cutoff_at: cutoff } : item);
+  }
   const candidates: Item[] = [];
-  const reusedCandidates: Item[] = [];
   for (const item of items) {
     const digest = digestOf(item);
+    if (settled.has(digest)) continue;
     const status = outcome(paid.get(digest) || free.get(digest));
-    const proof = proofs.get(digest);
-    if (!proof || !isFreshProof(proof.uploaded) || !["saved", "cached", "reused"].includes(status) ||
-        !await qualifiesForPublication(item)) continue;
+    if (!["saved", "cached", "reused"].includes(status) || !await qualifiesForPublication(item)) continue;
+    const key = readingKey(item.canonical_url);
+    const proof = await env.CONTENT_BUCKET.head(key);
+    if (!proof || proof.key !== key || !isFreshProof(proof.uploaded)) continue;
     const words = Number(proof.customMetadata?.words || 0);
     const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
-    // Answers remain private to the ingestion ledger. No text or paid provider
-    // response is copied into the serving index.
-    const prepared = { ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined };
-    if (status === "reused") {
-      reusedCandidates.push(prepared);
-    } else {
-      candidates.push(prepared);
-    }
-  }
-  // An admission is not a daily shortlist. Carry forward ONLY existing
-  // approvals, never raw catalog rows, receipts alone or inferred source IDs.
-  // A pending new attempt cannot evict an independently current approval.
-  const retained: Item[] = [];
-  const retainedUrls = new Set<string>();
-  const unproved = new Map(Object.entries(previous?.unproved_prior_approvals ?? {}));
-  const newlyUnproved = new Set<string>();
-  for (const item of previous?.items ?? []) {
-    if (!isAcceptedReading(item) || !canReadLink(item, env) ||
-        (!item.catalog_source_id && !item.daily_feed_key) || !await reusable(item)) continue;
-    const proof = proofs.get(digestOf(item));
-    if (!proof || !isFreshProof(proof.uploaded)) continue;
-    // A prior deferral clock is not a first-publish receipt. For legacy carried
-    // entries only an older matching proof is unambiguous. Leave unproved
-    // metadata/body in its existing stores, outside the serving pointer even
-    // for an older rollback reader.
-    const cutoff = item.approval_proof_cutoff_at === undefined
-      ? item.carried_from || previous!.generated_at : item.approval_proof_cutoff_at;
-    if (!(proof.uploaded.getTime() <= Date.parse(cutoff))) {
-      const digest = digestOf(item);
-      unproved.set(digest, { item_id: item.id, source_ref: (item.catalog_source_id || item.daily_feed_key)! });
-      newlyUnproved.add(digest);
-      continue;
-    }
-    retainedUrls.add(item.canonical_url);
-    retained.push({ ...item, carried_from: item.carried_from || previous!.generated_at, approval_proof_cutoff_at: cutoff });
-  }
-  // Include any reused proof that was not already carried via `retained` so
-  // reused items are never silently dropped during publication.
-  for (const reusedItem of reusedCandidates) {
-    if (!retainedUrls.has(reusedItem.canonical_url)) {
-      candidates.push(reusedItem);
-    }
+    candidates.push({ ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined });
   }
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
   // before finalizing any cursors or claiming a complete day.
-  // Keep the two provenance checks separate. An attempted replacement
-  // approval must never authorize a different retained row by URL alone.
   const media = candidates.filter(item => !item.catalog_source_id);
   const episodes = catalog.items.filter(i => i.content_kind === "podcast_episode");
   const evidence = publicationReadingEvidence(env, day, catalog);
@@ -699,53 +598,17 @@ async function publish(
   if (!supplemental && !approved.size) throw new Error("catalog_verification_unavailable");
   for (const url of supplemental ?? []) approved.add(url);
   const effectiveAt = stamp();
-  const previousApprovals = new Map(previous?.items.map(item => [item.canonical_url, item]));
-  const articles = candidates.filter(item => approved.has(item.canonical_url)).map(item => {
-    const was = previousApprovals.get(item.canonical_url);
-    const cutoff = was?.approval_proof_cutoff_at;
-    const proof = proofs.get(digestOf(item));
-    const sameApproval = typeof cutoff === "string" && !!proof &&
-      proof.uploaded.getTime() <= Date.parse(cutoff) && samePublishedApproval(item, was);
-    return { ...item, approval_proof_cutoff_at: sameApproval ? cutoff : effectiveAt };
-  });
-  const carry = retained.filter(i => !approved.has(i.canonical_url));
-  const valid = await evidence.verify(carry).catch(() => null);
-  const pool = new Map<string, Item>(articles.map(i => [i.canonical_url, i]));
-  for (const item of carry) if (valid?.has(item.canonical_url)) pool.set(item.canonical_url, item);
-  const suppressions = new Map(catalog.items.filter(item => item.jev_triage_action === "suppress_from_discover")
-    .map(item => [item.canonical_url, item]));
-  const unresolved = carry.filter(item => {
-    if (pool.has(item.canonical_url)) return false;
-    const suppressed = suppressions.get(item.canonical_url);
-    // A current affirmative withdrawal from Discover on the exact same
-    // daily source is different from a missing/temporarily paused row.
-    return item.catalog_source_id || !suppressed || suppressed.source_domain !== item.source_domain ||
-      suppressed.source_slug !== item.source_slug || suppressed.daily_feed_key !== item.daily_feed_key;
-  });
-  const preserved = await removeExplicitRevocations(env, unresolved).catch(() => unresolved);
+  const additions = candidates.filter(item => approved.has(item.canonical_url))
+    .map(item => ({ ...item, approval_proof_cutoff_at: effectiveAt }));
+  const pool = new Map<string, Item>(retained.map(i => [i.canonical_url, i]));
+  for (const item of additions) pool.set(item.canonical_url, item);
   const podcasts = episodes.filter(i => directory?.(i) && !pool.has(i.canonical_url));
-  const ready = [...pool.values(), ...podcasts];
-  // Preserve previously published exact approvals, never express an omitted
-  // recheck as a new grant. Current reader authority independently gates each
-  // preserved entry, and the verified-count receipt excludes these rows.
-  const stored = [...pool.values(), ...preserved, ...podcasts];
-  for (const item of stored) unproved.delete(digestOf(item));
-  const unprovedPrior = unproved.size ? Object.fromEntries(unproved) : undefined;
-  // A model outage is not a withdrawal. If there is no new positive, do
-  // not replace a current edition with an empty pointer or extend its TTL.
-  // The separate hourly withdrawal pass remains active.
-  if (!ready.length && (selection.qualification?.status === "pending" || preserved.length)) {
-    if (newlyUnproved.size && previous && current?.etag) {
-      // Remove only newly disproved eligibility, retaining the old edition time
-      // and all underlying stores. An older reader also cannot serve this row.
-      if (day !== today()) throw new Error("cycle_expired");
-      const items = previous.items.filter(item => !newlyUnproved.has(digestOf(item)));
-      const held = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify({
-        ...previous, items, item_count: items.length, unproved_prior_approvals: unprovedPrior,
-        recommendations: narrowRecommendations(previous, items, baseOperatingPolicy),
-      }), { ...objectOptions, onlyIf: { etagMatches: current.etag } });
-      if (!held) throw new Error("publication_changed");
-    }
+  const stored = [...pool.values(), ...podcasts];
+  // A prior wake may already have published a subset of the current selection.
+  const selected = new Set(items.map(digestOf));
+  const articles = [...additions, ...retained.filter(item => previous?.daily_run_date === day &&
+    selected.has(digestOf(item)) && Date.parse(item.approval_proof_cutoff_at || "") >= Date.parse(selection.started))];
+  if (!articles.length && !podcasts.length && selection.qualification?.status === "pending") {
     return { articles: 0, podcasts: 0, new_articles: 0, archive_articles: 0,
       excluded_at_release: candidates.length, held: true };
   }
@@ -759,21 +622,22 @@ async function publish(
     ...PUBLICATION_INDEXES.map(source => source.domain),
   ], operatingPolicy);
   const recommendations = buildDiscoverRecommendations(
-    ready.sort(compareValue), day, ordinary, previous?.recommendations, operatingPolicy,
+    [...stored].sort(compareValue), day, ordinary, previous?.recommendations, operatingPolicy,
   );
   if (day !== today()) throw new Error("cycle_expired");
   const released: DiscoverCatalogSnapshot = {
     ...catalog, daily_run_date: day, recommendations, items: stored, item_count: stored.length, podcast_item_count: podcasts.length,
     podcast_sources_checked: podcasts.length > 0,
     automated: true, collection_only: undefined,
-    jev_last_error: selection.error, generated_at: effectiveAt, unproved_prior_approvals: unprovedPrior,
+    jev_last_error: selection.error, generated_at: effectiveAt,
+    unproved_prior_approvals: previous?.unproved_prior_approvals,
+    withdrawn_article_digests: previous?.withdrawn_article_digests,
   };
   const written = await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY, JSON.stringify(released), {
     ...objectOptions, onlyIf: current ? { etagMatches: current.etag } : { etagDoesNotMatch: "*" },
   });
   if (!written) throw new Error("publication_changed");
-  // Ensure the immutable per-day catalog witness exists for this published day so
-  // tomorrow's 05:00 UTC catalog rollover cannot cause servingAuthority date skew.
+  // Keep the day witness for outstanding, unpublished work during rollover.
   if (catalog.daily_run_date === day && /^\d{4}-\d{2}-\d{2}$/.test(day)) {
     await env.CONTENT_BUCKET.put(discoverCatalogWitnessKey(day), JSON.stringify(catalog), createOnce).catch(() => {});
   }
@@ -785,66 +649,14 @@ async function publish(
     pool_articles: pool.size, retained_articles: pool.size - articles.length,
     new_articles: articles.filter(i => !isArchive(i)).length,
     archive_articles: articles.filter(isArchive).length,
-    excluded_at_release: candidates.length - articles.length,
+    excluded_at_release: candidates.length - additions.length,
   };
 }
 
-async function removeExplicitRevocations(env: DailyEnv, candidates: Item[]) {
-  if (!candidates.length) return candidates;
-  const [sourceWithdrawn, revokedArticles] = await Promise.all([
-    candidates.some(item => !item.catalog_source_id)
-      ? activeReadingSources(env, "withdrawn") : null,
-    explicitlyRevokedArticles(env, candidates.filter(item => item.content_kind === "article")),
-  ]);
-  // Non-current is normally a display denial, not an irreversible edition
-  // mutation. Preserve paused/temporarily unavailable approvals in the pointer
-  // without surfacing them while the existing read-authority checks deny.
-  return candidates.filter(item => !sourceWithdrawn?.(item) && !revokedArticles.has(item));
-}
-
-// The hourly withdrawal check can only remove items. It never starts collection,
-// updates a proof timestamp or invokes a paid service.
-async function retractInactive(env: DailyEnv) {
-  const current = await env.CONTENT_BUCKET.get(PUBLISHED_READING_KEY);
-  if (!current?.etag) return;
-  const release = await current.json<DiscoverCatalogSnapshot>();
-  const day = release.daily_run_date;
-  if (!day || !isFreshProof(new Date(release.run_completed_at || ""))) return;
-  const operatingPolicy = await loadDiscoverOperatingPolicy(env, { fresh: true });
-  const items = await removeExplicitRevocations(env, release.items);
-  const podcastCount = items.filter(i => i.content_kind === "podcast_episode").length;
-  if (items.length !== release.items.length || (podcastCount && !release.podcast_sources_checked)) {
-    await env.CONTENT_BUCKET.put(PUBLISHED_READING_KEY,
-      JSON.stringify({ ...release, items, item_count: items.length, generated_at: stamp(),
-        recommendations: narrowRecommendations(release, items, operatingPolicy),
-        podcast_item_count: podcastCount, podcast_sources_checked: podcastCount > 0 }),
-      { ...objectOptions, onlyIf: { etagMatches: current.etag } });
-  }
-}
-
-// Retain private work and receipts for one week. Keep the compact daily
-// report, long-lived progress and all spending records separate from cleanup.
+// Expire only private work shards. Public article bodies have no age limit.
 async function discardExpiredWork(env: DailyEnv, day: string) {
   const bucket = env.CONTENT_BUCKET;
-  const [proofEntries, activePublication] = await Promise.all([
-    objects(bucket, READING_PREFIX),
-    read<DiscoverCatalogSnapshot>(env, PUBLISHED_READING_KEY).catch(() => null),
-  ]);
-  // Never delete R2 proof objects still referenced by the active publication!
-  const protectedProofKeys = new Set<string>();
-  if (activePublication && Array.isArray(activePublication.items)) {
-    for (const item of activePublication.items) {
-      if (typeof item.canonical_url === "string" && item.canonical_url) {
-        protectedProofKeys.add(readingKey(item.canonical_url));
-      }
-    }
-  }
-  const expires = Date.now() - READING_TTL;
-  const stale = [...proofEntries.values()].filter(o =>
-    o.uploaded.getTime() <= expires &&
-    !protectedProofKeys.has(o.key) &&
-    /^[0-9a-f]{64}$/.test(o.key.slice(READING_PREFIX.length))
-  ).map(o => o.key);
+  const stale: string[] = [];
   const cutoff = new Date(Date.parse(day) - 8 * 86400_000).toISOString().slice(0, 10);
   const dir = prefix(cutoff);
   const old = await objects(bucket, dir);

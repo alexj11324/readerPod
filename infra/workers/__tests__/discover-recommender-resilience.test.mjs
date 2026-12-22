@@ -27,7 +27,7 @@ import { discoverCatalogWitnessKey, DISCOVER_CATALOG_R2_KEY } from "../discover-
 import {
   isFreshProof,
   prepareBoundedReadingFilter,
-  PROOF_REUSE_MAX_AGE,
+  matchesReadingBody,
   PUBLISHED_READING_KEY,
   publishedReading,
   READING_PREFIX,
@@ -307,7 +307,7 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     }
   });
 
-  it("P0-1 & P0-2: 40% expired R2 proofs still return a full diversified HTTP 200 feed via bounded backfill (window 96..192)", async () => {
+  it("P0-1 & P0-2: 40% old R2 bodies still return a full diversified HTTP 200 feed without body probes", async () => {
     resetDiscoverCacheForTests();
     const nowMs = Date.now();
     const snapshot = makePublishedCatalog({ count: 180, publisherCount: 55, nowMs });
@@ -333,7 +333,8 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
       undefined,
       makeSignedProjection(),
     );
-    assert.equal(resp.status, 200, "bounded backfill must recover from 40%+ expired proofs");
+    assert.equal(resp.status, 200);
+    assert.deepEqual(bucket.headCalls,[]);
     const body = await resp.json();
     const cards = body.sections.flatMap((s) => s.cards);
     assert.ok(cards.length >= 20, `expected >= 20 cards after backfill (got ${cards.length})`);
@@ -341,11 +342,11 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     assert.ok(uniquePubs.size >= 20, `expected >= 20 unique publishers after backfill (got ${uniquePubs.size})`);
   });
 
-  it("P0-1: 48h READING_TTL serving grace keeps 30h-old proofs fresh and PROOF_REUSE_MAX_AGE (18h) forces refresh of 24h proofs", () => {
+  it("P0-1: only provisional proofs expire after 48h, published bodies survive former renewal windows", () => {
     const now = Date.now();
     assert.equal(READING_TTL, 48 * 3600_000);
-    assert.equal(PROOF_REUSE_MAX_AGE, 18 * 3600_000);
-    // 26h and 30h proofs are STILL fresh under 48h serving grace (no 2h cliff after daily publish!)
+    for (const hours of [2,18,24,48,168,8760]) assert.equal(matchesReadingBody(new Date(now - hours * 3600_000)), true);
+    // Unpublished work and podcast charts still use the acquisition window.
     assert.equal(isFreshProof(new Date(now - 26 * 3600_000), now), true);
     assert.equal(isFreshProof(new Date(now - 30 * 3600_000), now), true);
     assert.equal(isFreshProof(new Date(now - 47 * 3600_000), now), true);
@@ -806,7 +807,7 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     }
   });
 
-  it("#814: a failed publication read rechecks eligibility and falls back only in the same bucket for five minutes", async t => {
+  it("#814: a publication outage cannot replay a potentially withdrawn edition, even in the same bucket", async t => {
     const start = Date.UTC(2026, 11, 20, 12);
     t.mock.timers.enable({ apis: ["Date"], now: start });
     const snapshot = makePublishedCatalog({ count: 40, independentCount: 0 });
@@ -831,14 +832,11 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     assert.equal(await publishedReading({ ...env, CONTENT_BUCKET: { ...bucket } }), null);
     for (const elapsed of [1, 60_000, 299_999]) {
       t.mock.timers.setTime(start + elapsed);
-      const cached = await publishedReading(env);
-      assert.ok(cached, "the official edition remains available after " + elapsed + " ms");
-      assert.deepEqual(cached.items, snapshot.items.filter(item => item.source_domain !== first.source_domain));
-      assert.equal(cached.item_count, snapshot.item_count - 1);
-      assert.ok((await feed()).every(card => card.source_domain !== first.source_domain));
+      assert.equal(await publishedReading(env),null);
+      await feed(503);
     }
     t.mock.timers.tick(1);
-    assert.equal(await publishedReading(env), null, "fallback hits must not extend the deadline");
+    assert.equal(await publishedReading(env),null);
     await feed(503);
     outage.mock.restore();
     const next = makePublishedCatalog({ count: 24, independentCount: 0 });
@@ -849,7 +847,7 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
     assert.equal(await publishedReading(env), null, "an explicit removal is not a transient failure");
   });
 
-  it("P0-6: R2 read errors degrade gracefully (zero uncaught HTTP 500s) and single-URL transient HEAD errors only drop that URL", async () => {
+  it("P0-6: R2 publication errors fail closed and unavailable per-article HEADs never affect display", async () => {
     const failingBucket = {
       async get() {
         throw new Error("synthetic_r2_transient_outage");
@@ -900,11 +898,11 @@ describe("Discover Recommender & Backend Holistic Resilience (P0-1 through P0-6)
           snapshot,
           { urls: new Set(snapshot.items.map(i => i.canonical_url)) },
         );
-        assert.ok(failures > 0);
+        assert.equal(failures,0);
         assert.equal(proof.ready, true, "one failed URL must not abort the entire batch");
-        const expected = snapshot.items.filter(item => !persistent || item !== flaky);
+        const expected = snapshot.items;
         assert.deepEqual(snapshot.items.filter(proof.eligible), expected, "proof at " + index);
-        assert.equal(proof.stats.failedCount, persistent ? 1 : 0);
+        assert.equal(proof.stats.failedCount, 0);
         assert.equal(proof.stats.freshCount, expected.length);
       }
     }

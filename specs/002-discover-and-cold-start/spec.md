@@ -4,7 +4,15 @@
 
 **Created**: 2026-12-07
 
-**Last Updated**: 2026-12-10
+**Last Updated**: 2026-12-21
+
+## FR-021 · Keep the first accepted article (P0)
+
+A reader can reopen the same complete article after its publisher changes or disappears. Only an explicit administrator withdrawal or replacement can change that version. This supersedes earlier requirements for recurring article freshness and availability checks after successful admission. [The admission decision](first-publication.md) defines the boundary.
+
+1. After first successful publication, an hourly tick, another day’s feed, a changed title, a replayed job, a forced refresh, a repeated public import and a reader visit must cause **zero** origin requests, provider calls, article status queries or new editorial decisions for that work. The same article remains readable beyond the former two-hour, 18-hour, 48-hour and seven-day windows even when it leaves recommendations.
+2. Missing or inconsistent stored text must yield an unavailable result without refetching or replacing the article. A later duplicate cannot restore an explicitly withdrawn article.
+3. Continue discovering new articles, retrying unfinished admissions and applying first-time source, access and quality checks. Keep account authorization, private content isolation, administrator restrictions and separate podcast handling intact.
 
 **FR-019 latency acceptance (2026-12-14).** On a signed-in Discover refresh, keep all Edge browsing rails, live Django personalization and dismissals, publication and reading permission checks. Do not request a fresh crawl. A hybrid response must not require computing discarded Django rails or rewriting identical author index entries. Preserve corrective writes when canonical metadata differs. Direct Django calls still return the full feed. A backend failure retains the existing bounded Edge fallback; a missing public proof never grants access.
 
@@ -251,11 +259,11 @@ Include the remaining eleven publications via externally indexed public links. O
 
 ### Public reading before recommendation (#11)
 
-Only articles with a fresh, anonymous, complete public extraction may be recommended in Discover. Reject explicit restrictions even when RSS or HTML includes long text. Metadata may remain in the catalog. Podcast playback is separate.
+First publication requires anonymous, complete public extraction. Reject explicit restrictions even when RSS or HTML includes long text. Metadata may remain in the catalog. Podcast playback is separate.
 
 ### Serving verified reading (#11)
 
-Require fresh public bodies before ranking and merging article cards. Podcast eligibility stays separate.
+Require an approved stored public body before ranking and merging article cards. Podcast eligibility stays separate.
 
 ### Operator public article recovery (#11)
 
@@ -289,10 +297,10 @@ Keep distinct editorial images when the publisher serves multiple source files f
 As a reader, I want worthwhile new stories and older essays to open with verified complete text. As an operator, I want new supply, the historical backlog, and ranked publication to run unattended, recover from missed steps and share a bounded paid account.
 
 1. Run the existing daily media refresh and fetch recent author arrivals ahead of the backlog. Use a separate keyset cursor for previously collected public metadata, prioritize high-value older material, preserve original dates, deduplicate canonical links and exclude withdrawn, suppressed, private and Substack history. Substack remains RSS-only.
-2. Every cycle must independently classify metadata with the existing Jev budget, try free reading, evaluate missing texts for paid recovery and publish qualifying results. Neither a person nor a client request should start the daily cycle. Survive queue redelivery, a missed cron, a cold backend and partially published metadata. Do not turn ordinary refresh, author profile updates or logos into paid recovery.
+2. For work awaiting first publication, each cycle must independently classify metadata with the existing Jev budget, try free reading, evaluate missing texts for paid recovery and publish qualifying results. Neither a person nor a client request should start the daily cycle. Survive queue redelivery, a missed cron, a cold backend and partially published metadata. Do not turn ordinary refresh, author profile updates or logos into paid recovery.
 3. Admit reviewed paths and validated first-party public HTTPS article links from active sources. Decline blocked destinations, credentials, signed/private links, unsupported content and unresolved redirects. Preserve the existing Jev decision table and apply the stricter 0.75 composite and 0.70 standalone gates only to paid article recovery. An accessible article with a subscription marker can receive one standard Firecrawl request at the original URL. A denial or login cannot. Confirm free access and completeness before publication.
 4. Enforce at most 100 distinct paid attempts per UTC day, 20 of these for history, and 1,500 across the latest 30 UTC days, shared across all aliases and manual recovery. Spend only on demand. Preserve the seven-day cooldown. Prioritize fresh works, retain eligible overflow for subsequent days, stop on depleted credit or a kill switch, and never purchase credits. Operator diagnostics remain optional.
-5. Publish only Jev-passing standalone articles with a fresh verified public body. Apply this to Edge, personalized PostgreSQL results, section pages and related links. Preserve independent podcast handling. Use real publication dates for fresh sections, originals for older reads, and never present an unclassified item as a recommendation. A newly disabled source and a newly restricted body must fail closed. Isolate public metadata, cached reading text and private library data.
+5. Publish only Jev-passing standalone articles with a fresh verified public body. Apply this to Edge, personalized PostgreSQL results, section pages and related links. Preserve independent podcast handling. Use real publication dates for fresh sections, originals for older reads, and never present an unclassified item as a recommendation. Before first publication a disabled source or restricted body must fail closed. Isolate public metadata, cached reading text and private library data.
 6. Keep durable daily receipts for each stage, including distinct free and paid outcomes, pending work and actual publication. Distinguish a valid zero spend from no run, extraction failure and source directory failure. Demonstrate a real production cycle and a deterministic isolated high-scoring paid path, including failure and replay.
 7. Poll public author RSS/Atom entrances with existing, unambiguous and active bibliography provenance, independently of the publisher list. Consider only recently dated updates, verify matching canonical hosts and author attribution, and append new metadata without replacing any bibliography snapshot, editorial decision or user library row. Keep withdrawn, ambiguous, already polled and unsafe feeds out. Substack can supply new RSS metadata only. No archive or article requests for it. A feed outage must not prevent media release.
 8. Give newly arrived author works the first review slots each day. Within the seven-day publication window, inspect the newest discoveries first, then the newest publication, then the catalog ID for stable ties. A prior day's scan cannot skip today's arrivals. Continue the two historical scans independently. Every Rising card must have a real publication time within the last seven days, including during the initial release and for podcasts. Keep older works eligible for other sections.

@@ -1,6 +1,7 @@
 import { assessCatalogBatch, type DiscoverCatalogArticle, type DiscoverEnv } from "./discover";
 import { fetchDiscoverCatalogGetJson, itemPayload, postBatchToDjango } from "./discover-catalog-sync";
 import { isJevConfigured } from "./jev";
+import { readingDigest, storedArticleDigests } from "./public-reading";
 
 export interface AuthorJevMessage {
   kind: "author_catalog_jev";
@@ -41,7 +42,8 @@ export async function runAuthorJev(env: DiscoverEnv, msg: AuthorJevMessage) {
     const page = await fetchDiscoverCatalogGetJson(env, "/catalog/author-pending?since=" +
       encodeURIComponent(since)) as { items: DiscoverCatalogArticle[] } | null;
     if (!Array.isArray(page?.items) || page.items.length > 50) throw new Error("author_jev_catalog_unavailable");
-    const rows = page.items;
+    const settled = await storedArticleDigests(bucket);
+    const rows = page.items.filter(item => !settled.has(readingDigest(item.canonical_url)));
     const result = rows.length ? await assessCatalogBatch(env, rows) : null;
     const error = result?.jevLastError || null;
     batch = {

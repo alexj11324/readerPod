@@ -240,6 +240,17 @@ async function legacyAuthorityFixture(f) {
   await f.bucket.put(PUBLISHED_READING_KEY, JSON.stringify(release));
   return release;
 }
+// Simulate the administrator's atomic change to the official edition.
+async function withdraw(f, rows) {
+  const current = await f.bucket.get(PUBLISHED_READING_KEY);
+  const snapshot = await current.json();
+  const withdrawn = new Set(snapshot.withdrawn_article_digests);
+  for (const row of rows) withdrawn.add(readingDigest(row.canonical_url));
+  const items = snapshot.items.filter(item => !withdrawn.has(readingDigest(item.canonical_url)));
+  assert.ok(await f.bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
+    ...snapshot, items, item_count:items.length, withdrawn_article_digests:[...withdrawn],
+  }), { onlyIf:{etagMatches:current.etag} }));
+}
 const aged = (n=1) => new Date(Date.now()-n*86400_000).toISOString();
 const progressKey = dayRoot+"progress.json";
 
@@ -292,6 +303,7 @@ test("free articles release even before slow recovery finishes, a withdrawal rev
   assert.equal((await f.read(PUBLISHED_READING_KEY)).items.length,1);
   assert.equal(await f.read(base+"complete.json"),undefined);
   f.directory.is_withdrawn=true;
+  await withdraw(f,[f.items[0]]);
   await f.execute(jobs[0].body);
   await f.execute(cycle);
   assert.equal(f.posts.length,0);
@@ -550,6 +562,8 @@ test("withdrawal checks cannot backdate, renew or keep serving withdrawn public 
   f.directory.is_active=false;
   f.directory.is_withdrawn=true;
   await scheduleDailyReading(f.env,clock("06:00"));
+  assert.equal((await readingFilter(f.env))(f.items[0]),true);
+  await withdraw(f,f.items);
   assert.equal((await readingFilter(f.env))(f.items[0]),false);
   assert.equal(entry.etag,etag);
   assert.equal(f.calls.length,1);
@@ -557,7 +571,7 @@ test("withdrawal checks cannot backdate, renew or keep serving withdrawn public 
   assert.equal(f.tasks.length,0);
 });
 
-test("old receipts and expired cache entries expire separately from budget and summary records",async t=>{
+test("old private receipts expire independently of public bodies, budget and summary records",async t=>{
   const f=await setup(t,["free"]);
   const old=dayRoot+aged(8).slice(0,10)+"/";
   const stale=readingKey("https://other.example/path");
@@ -566,12 +580,13 @@ test("old receipts and expired cache entries expire separately from budget and s
     f.bucket.store.get(k).uploaded=new Date(aged(8));
   }
   await f.start();await f.drain();
-  for(const k of [stale,old+"free/key",old+"selection.json"])assert.equal(await f.read(k),undefined);
+  for(const k of [old+"free/key",old+"selection.json"])assert.equal(await f.read(k),undefined);
+  assert.deepEqual(await f.read(stale),{}, "no public body sweep");
   assert.deepEqual(await f.read(old+"complete.json"),{});
   assert.deepEqual(await f.read(plans+"reservations.json"),[]);
   const current=f.bucket.store.get(readingKey(f.items[0].canonical_url));
   current.uploaded=new Date(aged(2));
-  assert.equal((await readingFilter(f.env))(f.items[0]),false);
+  assert.equal((await readingFilter(f.env))(f.items[0]),true);
 });
 
 test("neither a fake external URL nor an RSS-only publication can enter the general recovery workflow",async t=>{
@@ -681,7 +696,8 @@ test("newly identified custom domains revoke an old publication and a queued pai
   await f.execute(body);
   await f.execute(cycle);
   assert.deepEqual(f.posts,[]);
-  assert.equal((await f.read(base+"complete.json")).published.articles,0);
+  assert.equal((await f.read(base+"complete.json")).published.articles,1);
+  assert.equal((await readingFilter(f.env))(f.items[0]),false,"RSS-only restrictions still prevent public access");
   assert.equal(firstPartyArticle("https://www.asimov.press/p/today","asimov.press"),false);
   assert.equal(firstPartyArticle("https://journal.example/p/today","journal.example"),true);
 });
@@ -806,13 +822,14 @@ test("transient failure retries only free verification, and no request is spent 
   assert.equal(f.posts.length,0);
 });
 
-test("a new restriction at verification invalidates yesterday's proof before any paid attempt",async t=>{
+test("a provisional corrupt body cannot authorize a restricted article or a paid attempt",async t=>{
   const f=await setup(t,["marked"]);
   const url=f.items[0].canonical_url;
   await f.bucket.put(readingKey(url),"{}");
   f.bucket.store.get(readingKey(url)).uploaded=new Date(aged());
   await startPaid(f);
-  assert.equal(await f.bucket.get(readingKey(url)),null);
+  assert.equal((await readingFilter(f.env))(f.items[0]),false);
+  assert.deepEqual(await f.read(readingKey(url)),{},"invalid bytes are never published or guessed to be a rejection");
   assert.equal(f.posts.length,0);
 });
 
@@ -1509,7 +1526,7 @@ test("Joint RC: a personal read or an eight-card edition cannot shrink durable q
       body.size=Buffer.byteLength(raw);
     }
     await bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
-      ...f.snapshot, automated:true, item_count:inventory.length, items:inventory,
+      ...f.snapshot, generated_at:new Date().toISOString(), automated:true, item_count:inventory.length, items:inventory,
     }));
     await bucket.put(DISCOVER_CATALOG_R2_KEY, JSON.stringify({...f.snapshot,items:qualified}));
     return { DISCOVER_AUTOMATIC_READING:"true", DISCOVER_PUBLIC_READING:"true", CONTENT_BUCKET:bucket,
@@ -1633,7 +1650,7 @@ async function podcastEdition(t) {
   return { f, save, peek, episode:episodes[0] };
 }
 
-test("D-A05 a podcast leaves both edition and reader shelves on source withdrawal",async t=>{
+test("D-A05 a withdrawn podcast leaves reader shelves without an hourly rewrite of the edition",async t=>{
   const {f,peek}=await podcastEdition(t);
   const active=await peek();
   const hydrated=f.tasks.map(task=>task.body.kind);
@@ -1645,10 +1662,10 @@ test("D-A05 a podcast leaves both edition and reader shelves on source withdrawa
   await scheduleDailyReading(f.env,clock("07:00"));
   const withdrawn=await peek();
   assert.deepEqual(active,[1,1]);
-  assert.deepEqual(withdrawn,[0,0]);
+  assert.deepEqual(withdrawn,[1,0]);
   assert.deepEqual(f.tasks.map(task=>task.body.kind),hydrated);
   assert.equal(f.calls.length+f.posts.length,0);
-  assert.equal((await f.read(PUBLISHED_READING_KEY)).podcast_item_count,0);
+  assert.equal((await f.read(PUBLISHED_READING_KEY)).podcast_sources_checked,true);
 });
 
 test("D-A05 episode age and the current canonical edition apply equally to server projections",async t=>{
@@ -1679,7 +1696,7 @@ test("D-A05 disabled, missing or conflicting authorities and invalid episode ide
     f.directoryRows=entries;
     await save();
     await scheduleDailyReading(f.env,clock("06:00"));
-    assert.deepEqual(await peek(),[entries.some(row => row.is_withdrawn) ? 0 : 1,0]);
+    assert.deepEqual(await peek(),[1,0]);
   }
   f.directoryRows=[f.directory];
   for(const fields of [
@@ -1725,7 +1742,7 @@ test("D-A05 absent authority cannot refresh a podcast-only snapshot",async t=>{
   assert.equal(f.tasks.length+f.calls.length+f.posts.length,0);
 });
 
-test("D-A05 old edition requires positive source recheck without refreshing its original expiry",async t=>{
+test("D-A05 hourly ticks cannot grant unverified podcast access or extend its lifetime",async t=>{
   const {f,peek,episode}=await podcastEdition(t);
   const release=aged(.92);
   await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({
@@ -1733,9 +1750,9 @@ test("D-A05 old edition requires positive source recheck without refreshing its 
   }));
   assert.deepEqual(await peek(),[1,0]);
   await scheduleDailyReading(f.env,clock("08:00"));
-  assert.deepEqual(await peek(),[1,1]);
+  assert.deepEqual(await peek(),[1,0]);
   const verified=await f.read(PUBLISHED_READING_KEY);
-  assert.equal(verified.podcast_sources_checked,true);
+  assert.equal(verified.podcast_sources_checked,undefined);
   assert.equal(verified.run_completed_at,release);
 });
 
@@ -2055,7 +2072,7 @@ test("the paid handoff does not inherit a replaced feed's same domain and slug",
   assert.equal(oldApproval.length,1); // a replacement is not explicit withdrawal of the old enrollment
   const read=await handleWebExtract(new Request("https://api.example/v1/extract",{method:"POST",
     body:JSON.stringify({context:"discover",url:oldApproval[0].canonical_url})}),f.env);
-  assert.equal(read.status,404);
+  assert.equal(read.status,200);
   assert.equal((await f.read(base+"complete.json")).recovery.eligibility_changed,1);
 });
 
@@ -2229,7 +2246,7 @@ test("raw catalog gates the same job without reusing rights: "+mode,async t=>{
   if(mode==="alias-veto" || mode==="directory-withdrawn")assert.equal(stats.metadata,1);
 });
 
-test("the hourly revoke after an approved acquisition reaches feed, Top Picks and direct reading together",async t=>{
+test("an explicit administrator withdrawal reaches feed, Top Picks and direct reading without a sweep",async t=>{
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
@@ -2247,6 +2264,8 @@ test("the hourly revoke after an approved acquisition reaches feed, Top Picks an
   const before=[f.calls.length,f.posts.length];
   f.directoryRows=[f.directory,{...f.directory,feed_url:f.directory.feed_url+"#retired",slug:"retired",is_active:false}];
   await scheduleDailyReading(f.env,clock("06:00"));
+  assert.deepEqual(await result(),[200,2,200,2,200]);
+  await withdraw(f,f.items);
   assert.deepEqual(await result(),[200,0,200,0,404]);
   assert.deepEqual([f.calls.length,f.posts.length],before);
 });
@@ -2709,12 +2728,13 @@ async function nextPool(t,from,n) {
 }
 
 for (const [older, added] of [[3, 1], [4, 7], [17, 2], [50, 51], [263, 72]]) {
-  test(`one pool: ${older} previous bodies + ${added} approvals exclude revoked/expired/missing items`, async t=>{
-    const retained = older - 3;
+  test(`one pool: ${older} previous bodies + ${added} approvals retain missing/old bodies and exclude explicit withdrawals`, async t=>{
+    const retained = older - 1;
     const expected = retained + added;
     const from=await priorPool(t,older);
     const f=await nextPool(t,from,added);
     const [a,b,c]=from.prior.items;
+    await withdraw(f,[c]);
     await f.bucket.delete(readingKey(a.canonical_url));
     f.bucket.store.get(readingKey(b.canonical_url)).uploaded=new Date(aged(3));
     const additions = f.items.map(item => item.canonical_url);
@@ -2737,7 +2757,9 @@ for (const [older, added] of [[3, 1], [4, 7], [17, 2], [50, 51], [263, 72]]) {
     assert.equal(receipt.published.pool_articles,expected);
     assert.ok(additions.every(url => urls.has(url)));
     assert.ok(from.prior.items.slice(3).every(i=>urls.has(i.canonical_url)));
-    assert.ok([a,b,c].every(i=>!urls.has(i.canonical_url)));
+    assert.ok([a,b].every(i=>urls.has(i.canonical_url)));
+    assert.equal(urls.has(c.canonical_url),false);
+    assert.deepEqual(pool.withdrawn_article_digests,[readingDigest(c.canonical_url)]);
     assert.equal(f.calls.length,added);
     assert.equal(f.posts.length,0);
     const before=await f.bucket.get(PUBLISHED_READING_KEY);
@@ -2745,6 +2767,8 @@ for (const [older, added] of [[3, 1], [4, 7], [17, 2], [50, 51], [263, 72]]) {
     assert.equal(await f.bucket.get(PUBLISHED_READING_KEY),before);
     f.directory.is_withdrawn=true;
     await scheduleDailyReading(f.env,clock("06:00"));
+    assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,expected);
+    await withdraw(f,pool.items);
     assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,0);
   });
 }
@@ -2773,7 +2797,7 @@ test("one pool: 498 of 540 receipts become readable before the pending 42, no pr
   assert.equal(f.posts.length,0);
 });
 
-test("one pool: a disjoint addition coexists with six pending repeats; stale projection loses CAS",async t=>{
+test("one pool: a disjoint addition skips six repeats and stale projection loses CAS",async t=>{
   const from=await priorPool(t,6);
   const f=await nextPool(t,from,1);
   f.items.push(...from.f.items);
@@ -2784,10 +2808,10 @@ test("one pool: a disjoint addition coexists with six pending repeats; stale pro
   await f.execute(projection);
   assert.equal((await f.read(PUBLISHED_READING_KEY)).item_count,7);
   assert.equal(await f.read(base+"complete.json"),undefined);
-  const original=f.bucket.list.bind(f.bucket);
+  const original=f.bucket.get.bind(f.bucket);
   let raced=false;
-  f.bucket.list=async options=>{
-    if(!raced&&options.prefix==="cache/discover-public/v1/"){
+  f.bucket.get=async options=>{
+    if(!raced&&options===DISCOVER_CATALOG_R2_KEY){
       raced=true;
       const head=await f.read(PUBLISHED_READING_KEY);
       await f.bucket.put(PUBLISHED_READING_KEY,JSON.stringify({...head,concurrent:true}));
@@ -2812,15 +2836,8 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
   f.snapshot.item_count=f.items.length;
   await f.save();
   const jobs=await startFree(f);
-  const repeated=jobs.find(j=>j.body.digest===readingDigest(original.canonical_url));
-  const independent=jobs.find(j=>j.body.digest===readingDigest(neighbor.canonical_url));
-  assert.ok(repeated && independent && repeated!==independent);
-  const selection=await f.read(base+"selection.json");
-  assert.equal(selection.items.find(i=>i.canonical_url===original.canonical_url).id,pending.id);
-  // Simulate a fresh authoritative response restoring only the approved
-  // revision while the different review remains in the immutable work list.
-  f.items[0]=original;
-  await f.save();
+  assert.deepEqual(jobs,[]);
+  assert.deepEqual((await f.read(base+"selection.json")).items,[]);
   const proof=await f.bucket.get(readingKey(original.canonical_url));
   const tuple=i=>[i.canonical_url,i.id,i.title,i.source_slug,i.source_domain,i.daily_feed_key,
     i.jev_evidence_hash,i.jev_assessed_at,i.jev_intel_version,i.jev_triage_action];
@@ -2831,23 +2848,17 @@ test("one pool: repeated canonical URL with a pending alternate review never rep
     assert.deepEqual(tuple(pool.items.find(i=>i.canonical_url===original.canonical_url)),tuple(original));
     assert.equal(await f.bucket.get(readingKey(original.canonical_url)),proof);
   };
-  await f.execute(independent.body);
-  await f.execute(cycle);
-  assert.equal(await f.read(base+"free/"+repeated.body.digest),undefined);
-  assert.equal(await f.read(base+"complete.json"),undefined);
   await assertOriginal();
-  await f.execute(repeated.body);
   await f.execute(cycle);
   await assertOriginal();
   const receipt=await f.read(base+"complete.json");
-  // The unchanged neighbor is retained, not recorded as a new publication.
-  assert.equal(receipt.free.reused,1);
+  assert.deepEqual(receipt.free,{});
   assert.equal(receipt.published.articles,0);
   assert.equal(receipt.published.retained_articles,6);
   assert.equal(f.posts.length+f.calls.length,0);
 });
 
-test("a daily source can revoke an exact published cache hit before the scheduled sweep",async t=>{
+test("a source directory change cannot revoke an approved hit without an administrator withdrawal",async t=>{
   const f=await setup(t,["open","other"]);
   await f.start();
   await f.drain();
@@ -2861,21 +2872,21 @@ test("a daily source can revoke an exact published cache hit before the schedule
   const baseline=count();
   assert.equal((await open()).status,200);
   f.directory.is_withdrawn=true;
-  assert.equal((await open()).status,404);
+  assert.equal((await open()).status,200);
   const home=await handleDiscoverFeed(new Request("https://api.example/v1/discover/feed"),f.env,context);
   assert.equal(home.status,200);
-  assert.equal((await home.json()).item_count,0);
+  assert.equal((await home.json()).item_count,2,"source changes do not alter published membership");
   f.directory.is_withdrawn=false;
   const feed=f.directory.feed_url;
   f.directory.feed_url=feed+"-repointed";
-  assert.equal((await open()).status,404);
+  assert.equal((await open()).status,200);
   f.directory.feed_url=feed;
   assert.equal((await open()).status,200);
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
 });
 
-test("rolling raw intake cannot authorize an older daily row or withhold a current independent catalog neighbor",async t=>{
+test("rolling raw intake and directory outages cannot change either published lane",async t=>{
   const f=await setup(t,["daily-one"]);
   f.history.archive.push(article("inside-pg",{published_at:"2020-03-04T00:00:00Z"}));
   await f.start();
@@ -2936,34 +2947,20 @@ test("rolling raw intake cannot authorize an older daily row or withhold a curre
   const previousDay=f.snapshot.daily_run_date;
   f.snapshot.daily_run_date=new Date(Date.now()+86400_000).toISOString().slice(0,10);
   await f.save();
-  // With the immutable per-day catalog witness present, 05:00 UTC catalog_v1.json rollover
-  // does NOT break servingAuthority for yesterday's published daily row!
   await display([daily,imported]);
-  // Without a witness for previousDay, a rolled-over raw catalog still fails closed for the older daily row.
   await f.bucket.delete(discoverCatalogWitnessKey(previousDay));
-  await display([imported],null);
-  await signed([],[imported]);
-  await signed([imported],null);
-  await signed([daily,imported],[]);
-  assert.equal(await open(daily),503);
-  assert.equal(await open(imported),200);
-  f.directory.is_withdrawn=true;
-  await display([imported]);
-  assert.equal(await open(daily),404);
-  f.directory.is_withdrawn=false;
-  f.verifyDown=true;
-  await display(null);
-  f.snapshot.daily_run_date=previousDay;
-  await f.save();
-  await display([daily],null);
-  await signed([daily],null);
-  assert.equal(await open(imported),503);
-  assert.equal(await open(daily),200);
-  f.directory.is_withdrawn=true;
-  await display(null);
-  f.verifyDown=false;
-  await display([imported]);
-  await signed([imported],[]);
+  const requests = f.pages.length;
+  for (const fail of [false,true]) {
+    f.directory.is_withdrawn = fail;
+    f.verifyDown = fail;
+    await display([daily,imported]);
+    await signed([],[daily,imported]);
+    await signed([imported],[daily]);
+    await signed([daily,imported],[]);
+    assert.equal(await open(daily),200);
+    assert.equal(await open(imported),200);
+  }
+  assert.equal(f.pages.length,requests,"neither public lane asks for a second decision");
   assert.deepEqual(await f.read(PUBLISHED_READING_KEY),previous);
   assert.deepEqual(count(),baseline);
 });
@@ -3031,18 +3028,15 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
       assert.deepEqual(new Set(current),new Set(expected));
       assert.equal(new Set([...prefix.cards.map(c=>c.canonical_url),...current]).size,2+expected.length);
     };
+    const calls = f.pages.length;
     for (const failure of ["verifyTimeout", "verifyDown", "verifyDown", "verifyTimeout"]) {
       f[failure] = true;
-      const interrupted=await visit(cursor);
-      assert.equal(interrupted.status,503);
-      assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
-      assert.equal(interrupted.headers.get("Vary"),"Authorization");
-      assert.deepEqual(await interrupted.json(),{code:"section_unavailable"});
+      await complete([f.items[2].canonical_url,pg.canonical_url]);
       f[failure] = false;
     }
+    f.history.archive.length=0;
     await complete([f.items[2].canonical_url,pg.canonical_url]);
-    f.history.archive.length=0; // authoritative absence, not a transport error
-    await complete([f.items[2].canonical_url]);
+    assert.equal(f.pages.length,calls);
   } finally {
     setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
@@ -3050,7 +3044,7 @@ test("Section continuation honors the examined page's authority: " + scope, asyn
 });
 
 for (const signed of [false,true])
-test("Related never reports a partial authority check as complete: signed=" + signed, async t=>{
+test("Related uses the stored publication during candidate outages: signed=" + signed, async t=>{
   const f=await setup(t,["related-daily"]);
   const pg=article("related-imported",{published_at:"2020-03-04T00:00:00Z"});
   f.history.archive.push(pg);
@@ -3082,23 +3076,22 @@ test("Related never reports a partial authority check as complete: signed=" + si
       return;
     }
     await choose([f.items[0].canonical_url,pg.canonical_url]);
+    const calls = f.pages.length;
     f.verifyTimeout=true;
-    const interrupted=await visit();
-    assert.equal(interrupted.status,503);
-    assert.equal(interrupted.headers.get("Cache-Control"),"private, no-store");
-    assert.equal(interrupted.headers.get("Vary"),"Authorization");
-    assert.deepEqual(await interrupted.json(),{code:"discover_selection_unavailable"});
-    f.verifyTimeout=false;
     await choose([f.items[0].canonical_url,pg.canonical_url]);
+    f.verifyTimeout=false;
     f.history.archive.length=0;
+    await choose([f.items[0].canonical_url,pg.canonical_url]);
+    await withdraw(f,[pg]);
     await choose([f.items[0].canonical_url]);
+    assert.equal(f.pages.length,calls);
   } finally {
     setClerkJwtVerifierForTests(null);
     setContainerFetchForTests(null);
   }
 });
 
-test("temporary source pause passing the hourly sweep restores exact prior edition when resumed",async t=>{
+test("temporary source pauses leave the original edition available until explicit withdrawal",async t=>{
   const f=await setup(t,["free","render"]);
   const measured=measuredRawCatalog(f);
   await f.start();await f.drain();
@@ -3115,15 +3108,16 @@ test("temporary source pause passing the hourly sweep restores exact prior editi
   assert.deepEqual(await result(),[200,2,200,2,200]);
   const before=[f.calls.length,f.posts.length];
   f.directory.is_active=false;
-  assert.deepEqual(await result(),[200,0,200,0,404]);
+  assert.deepEqual(await result(),[200,2,200,2,200]);
   f.directory.is_active=true;
   assert.deepEqual(await result(),[200,2,200,2,200]);
   f.directory.is_active=false;
   await scheduleDailyReading(f.env,clock("06:00"));
-  assert.deepEqual(await result(),[200,0,200,0,404]);
+  assert.deepEqual(await result(),[200,2,200,2,200]);
   f.directory.is_active=true;
   assert.deepEqual(await result(),[200,2,200,2,200]);
   f.directory.is_withdrawn=true;
+  await withdraw(f,f.items);
   await scheduleDailyReading(f.env,clock("07:00"));
   assert.deepEqual(await result(),[200,0,200,0,404]);
   f.directory.is_withdrawn=false;
@@ -3162,7 +3156,7 @@ test("quarter-hour scheduler preserves old automatic-off 05:00 supply and does n
   assert.equal(inbox.length,2);
 });
 
-test("completed days still withdraw at :00, never republish, and poll Inbox on both ticks",async t=>{
+test("completed days never sweep articles at :00, never republish, and poll Inbox on both ticks",async t=>{
   const f=await setup(t,["free"]);
   const inbox=[];
   f.env.RSS_QUEUE={send:async message=>inbox.push(message)};
@@ -3173,7 +3167,7 @@ test("completed days still withdraw at :00, never republish, and poll Inbox on b
   f.directory.is_active=false;
   f.directory.is_withdrawn=true;
   await worker.scheduled({scheduledTime:clock("06:00").getTime(),cron:"*/15 * * * *"},f.env,context);
-  assert.equal((await readingFilter(f.env))(article),false);
+  assert.equal((await readingFilter(f.env))(article),true);
   await worker.scheduled({scheduledTime:clock("06:15").getTime(),cron:"*/15 * * * *"},f.env,context);
   assert.deepEqual(await f.read(base+"complete.json"),edition);
   assert.equal(f.tasks.filter(entry=>entry.body.kind==="discover_cycle").length,0);
@@ -3851,7 +3845,7 @@ for(const mode of ["no-matches","mixed","all-failed","match","valid-null-sibling
     assert.equal(contract.observed_distinct,expected[1]);
   });
 }
-test("exact still-approved stored body inside 26h lease needs no repeat origin inspection",async t=>{
+test("approved stored body skips the entire acquisition queue",async t=>{
   const from=await priorPool(t,1);
   const f=await nextPool(t,from,0);
   const row=from.f.items[0];
@@ -3861,8 +3855,7 @@ test("exact still-approved stored body inside 26h lease needs no repeat origin i
   f.items.push(row);
   f.snapshot.item_count=f.items.length;
   await f.save();
-  const [job]=await startFree(f);
-  await f.execute(job.body);
+  assert.deepEqual(await startFree(f),[]);
   assert.deepEqual(f.tasks,[],"a retained body adds no new publication wake");
   await f.execute(cycle);
   const pool=await f.read(PUBLISHED_READING_KEY);
@@ -3870,7 +3863,7 @@ test("exact still-approved stored body inside 26h lease needs no repeat origin i
   assert.equal(f.posts.length,0);
   assert.equal(f.calls.length,0,"unchanged still-current approval already owns a valid body");
   const receipt=await f.read(base+"complete.json");
-  assert.equal(receipt.free.reused,1);
+  assert.deepEqual(receipt.free,{});
   assert.equal(receipt.published.articles,0);
   assert.equal(receipt.published.retained_articles,1);
   assert.equal((await f.bucket.get(key)).etag,oldProof.etag);
@@ -3878,7 +3871,7 @@ test("exact still-approved stored body inside 26h lease needs no repeat origin i
 });
 
 for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection"]) {
-  test("stored approval reuse keeps required checks: "+kind,async t=>{
+  test("stored approval bypasses repeated acquisition: "+kind,async t=>{
     const from=await priorPool(t,1);
     const f=await nextPool(t,from,0);
     const old=from.f.items[0];
@@ -3894,22 +3887,17 @@ for(const kind of ["expired","changed-approved-tuple","withdrawn-after-selection
     f.snapshot.item_count=f.items.length;
     await f.save();
     const jobs=await startFree(f);
-    assert.equal(jobs.length,1);
-    if(kind==="withdrawn-after-selection") {
-      f.directory.is_active=false;
-      f.directory.is_withdrawn=true;
-    }
-    await f.execute(jobs[0].body);
-    await f.drain();
+    assert.deepEqual(jobs,[]);
+    if (kind==="withdrawn-after-selection") await withdraw(f,[old]);
     await f.execute(cycle);
-    assert.equal(f.posts.length,0);
-    assert.equal(f.calls.length,kind==="withdrawn-after-selection"?0:1);
+    assert.equal(f.posts.length+f.calls.length,0);
     const result=await f.read(PUBLISHED_READING_KEY);
-    if(kind==="withdrawn-after-selection") {
-      assert.ok(!(await f.read(PUBLISHED_READING_KEY)).items.some(x=>x.id===old.id));
+    if (kind==="withdrawn-after-selection") {
+      assert.deepEqual(result.items,[]);
+      assert.deepEqual(result.withdrawn_article_digests,[readingDigest(old.canonical_url)]);
     } else {
-      assert.ok(result.items.some(x=>x.id===item.id&&x.jev_evidence_hash===item.jev_evidence_hash));
-      assert.ok((await f.bucket.get(key)).uploaded.getTime()>Date.now()-3600_000);
+      assert.deepEqual(result.items,from.prior.items);
+      assert.equal((await f.bucket.get(key)).etag,from.f.bucket.store.get(key).etag);
     }
   });
 }
@@ -5110,7 +5098,7 @@ for (const legacyHasResult of [true, false]) {
   });
 }
 
-test("#814: a temporary origin outage reuses only unexpired approvals without extending their lifetime", async t => {
+test("#814: former renewal windows cause zero requests and never change accepted body timestamps", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse(now) });
   const hour = 3600_000;
   const ages = [18 * hour - 1, 18 * hour, 24 * hour, 48 * hour - 1, 48 * hour];
@@ -5126,23 +5114,11 @@ test("#814: a temporary origin outage reuses only unexpired approvals without ex
   });
   f.origin = () => new Response(null, { status: 503 });
   const jobs = await startFree(f);
-  assert.equal(jobs.length, ages.length);
-  for (const [i, item] of f.items.entries()) {
-    const digest = readingDigest(item.canonical_url);
-    const { body } = jobs.find(job => job.body.digest === digest);
-    if (i === 0) {
-      await f.execute(body);
-    } else {
-      await assert.rejects(f.execute(body), /transient_origin/);
-      await assert.rejects(f.execute(body, 2), /transient_origin/);
-      await f.execute(body, 3);
-    }
-    const receipt = await f.read(base + "free/" + digest);
-    assert.equal(receipt.result, i === ages.length - 1 ? "http_503" : "reused", "proof age in ms: " + ages[i]);
-    assert.equal(f.calls.filter(url => url === item.canonical_url).length, i === 0 ? 0 : 3);
-  }
+  assert.deepEqual(jobs, []);
+  for (const item of f.items) assert.equal(await f.read(base + "free/" + readingDigest(item.canonical_url)), undefined);
+  assert.deepEqual(f.calls, []);
   await f.execute(cycle);
-  const retained = f.items.slice(0, -1);
+  const retained = f.items;
   const released = await f.read(PUBLISHED_READING_KEY);
   assert.deepEqual(released.items.map(item => item.id).sort(), retained.map(item => item.id).sort());
   for (const [i, item] of retained.entries()) {
@@ -5152,53 +5128,119 @@ test("#814: a temporary origin outage reuses only unexpired approvals without ex
   assert.deepEqual(f.posts, []);
 });
 
-test("P0-1: 24h-old proof (>= PROOF_REUSE_MAX_AGE) is freshly re-verified on daily run and discardExpiredWork never deletes active current.json proofs", async t => {
+test("P0-1: neither a 24h-old body nor a body past the former TTL triggers an inspection or a cleanup scan", async t => {
   const from = await priorPool(t, 2);
   const f = await nextPool(t, from, 0);
-  const [aged24h, activeProtected] = from.f.items;
-  const agedKey = readingKey(aged24h.canonical_url);
-  const protectedKey = readingKey(activeProtected.canonical_url);
-
-  // Set aged24h proof to 24h old (>= 18h PROOF_REUSE_MAX_AGE, < 48h READING_TTL) so daily run refreshes it!
-  f.bucket.store.get(agedKey).uploaded = new Date(Date.now() - 24 * 3600_000);
-  const oldUploaded = f.bucket.store.get(agedKey).uploaded.getTime();
-  // Set an unrelated orphan proof to >48h old (should be cleaned up by discardExpiredWork)
-  const orphanDigest = "a".repeat(64);
-  const orphanKey = "cache/discover-public/v1/" + orphanDigest;
-  f.bucket.store.set(orphanKey, {
-    body: "{}",
-    etag: "orphan-etag",
-    uploaded: new Date(Date.now() - READING_TTL - 3600_000),
-    customMetadata: {},
-  });
-
-  f.items.push(aged24h);
+  const original = [];
+  for (const [i,row] of from.f.items.entries()) {
+    const key = readingKey(row.canonical_url);
+    const proof = f.bucket.store.get(key);
+    proof.uploaded = new Date(Date.now() - (i ? READING_TTL + 7200_000 : 24 * 3600_000));
+    original.push([key, proof.etag, proof.uploaded.getTime()]);
+    f.items.push(row);
+  }
   f.snapshot.item_count = f.items.length;
   await f.save();
-
-  const jobs = await startFree(f);
-  assert.equal(jobs.length, 1);
-  await f.execute(jobs[0].body);
+  const reads = [];
+  for (const name of ["get","list","head"]) {
+    const original = f.bucket[name].bind(f.bucket);
+    f.bucket[name] = async (key,...rest) => {
+      if ((key.prefix ?? key).startsWith("cache/discover-public/v1/")) reads.push([name,key]);
+      return original(key,...rest);
+    };
+  }
+  await f.start();
   await f.drain();
-  // Hook bucket.put so right after publish() writes current.json (containing activeProtected),
-  // we age activeProtected's proof past READING_TTL before finish()'s discardExpiredWork() runs!
-  const origPut = f.bucket.put.bind(f.bucket);
-  f.bucket.put = async (key, body, ...rest) => {
-    const res = await origPut(key, body, ...rest);
-    if (key === PUBLISHED_READING_KEY) {
-      f.bucket.store.get(protectedKey).uploaded = new Date(Date.now() - READING_TTL - 7200_000);
-    }
-    return res;
-  };
-  await f.execute(cycle);
-
-  // 1. aged24h proof was refreshed (not left on a 2h expiry cliff!)
-  const refreshedProof = await f.bucket.get(agedKey);
-  assert.ok(refreshedProof.uploaded.getTime() > oldUploaded, "24h proof must be refreshed with a newer uploaded timestamp");
-  assert.ok(refreshedProof.customMetadata?.verified_at, "refreshed proof must carry verified_at metadata");
-  assert.equal(f.calls.length, 1, "24h proof must trigger origin re-verification");
-  // 2. Orphan expired proof WAS deleted, while active current.json proof was PROTECTED!
-  assert.equal(await f.bucket.get(orphanKey), null, "expired orphan proof must still be cleaned up");
-  assert.ok(await f.bucket.get(protectedKey), "discardExpiredWork must NEVER delete proofs referenced by active current.json");
+  assert.deepEqual(f.calls, []);
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(reads, []);
+  for (const [key,etag,uploaded] of original) {
+    const proof = f.bucket.store.get(key);
+    assert.deepEqual([proof.etag,proof.uploaded.getTime()],[etag,uploaded]);
+  }
 });
 
+test("first publication survives repeated hourly ticks, old work, missing bytes and a new edition without reinspection", async t => {
+  const from = await priorPool(t, 2);
+  const [old, missing] = from.prior.items;
+  const f = await nextPool(t, from, 1);
+  const fresh = f.items[0];
+  const original = f.bucket.store.get(readingKey(old.canonical_url));
+  original.uploaded = new Date(aged(40));
+  await f.bucket.delete(readingKey(missing.canonical_url));
+  f.items.push({ ...old, title: "Changed feed caption", jev_assessed_at: aged(40) }, missing);
+  f.history.recent.push(article("retained-0"), article("retained-1"));
+  await f.save();
+  f.assessments.length = 0;
+  const before = globalThis.fetch;
+  const requests = [];
+  t.mock.method(globalThis, "fetch", async (target, init) => {
+    requests.push(String(target));
+    return before(target, init);
+  });
+  for (const time of ["01:00", "02:00", "03:00"]) await scheduleDailyReading(f.env, clock(time));
+  assert.deepEqual(requests, [], "no hourly sweep of the previous edition");
+  await f.start();
+  await f.drain();
+  assert.deepEqual(f.calls, [fresh.canonical_url]);
+  assert.deepEqual(f.posts, []);
+  assert.deepEqual(f.assessments, []);
+  assert.equal(f.pages.filter(r => r.lane === "verify").length, 0);
+  const release = await f.read(PUBLISHED_READING_KEY);
+  assert.equal(release.item_count, 3);
+  for (const row of [old, missing]) assert.deepEqual(release.items.find(i => i.id === row.id), row);
+  assert.equal(f.bucket.store.get(readingKey(old.canonical_url)), original);
+  requests.length = 0;
+  for (const time of ["06:00", "07:00", "08:00"]) await scheduleDailyReading(f.env, clock(time));
+  for (const {canonical_url:url} of [old, missing]) {
+    for (const context of ["reader", "import", "discover"]) {
+      const response = await handleWebExtract(new Request("https://api.example/v1/extract", {
+        method:"POST", body:JSON.stringify({url, context, force_refresh:true}),
+      }), f.env);
+      assert.equal(response.status, url === old.canonical_url ? 200 : 503);
+      if (response.ok) assert.deepEqual(await response.json(), await original.json());
+    }
+  }
+  assert.deepEqual(requests, [], "stored and missing articles cannot start a status, origin or provider request");
+});
+
+test("first publication withdrawal survives an empty pointer, a queued acquisition and later rediscovery", async t => {
+  const f = await setup(t, ["withdrawn"]);
+  const [job] = await startFree(f);
+  const digest = readingDigest(f.items[0].canonical_url);
+  await f.bucket.put(PUBLISHED_READING_KEY, JSON.stringify({
+    ...f.snapshot, automated:true, items:[], item_count:0, withdrawn_article_digests:[digest],
+  }));
+  await f.execute(job.body);
+  await f.execute(cycle);
+  assert.deepEqual(f.calls, []);
+  const result = await f.read(PUBLISHED_READING_KEY);
+  assert.deepEqual(result.items, []);
+  assert.deepEqual(result.withdrawn_article_digests, [digest]);
+  assert.deepEqual(f.posts, []);
+});
+
+test("first publication blocks pending metadata and forced reclassification on a changed RSS entry", async t => {
+  const from = await priorPool(t, 1);
+  const old = from.prior.items[0];
+  const f = await nextPool(t, from, 0);
+  const source = { slug:"journal", domain:site, feedUrl:f.directory.feed_url, adapter:"rss", name:"Research Journal",
+    topics:["science"], kind:"publisher", isActive:true, qualityWeight:0.8, dailyCandidateBudget:10 };
+  const row = url => "<item><title>Changed astronomy evidence gathered by new observatories</title><link>" +
+    url + "</link><description>Recent news from an astronomy journal reports measurements from new telescopes.</description></item>";
+  const fresh = article("new-feed-work");
+  f.feed = () => new Response('<rss version="2.0"><channel><title>Research Journal</title>' +
+    row(old.canonical_url) + row(fresh.canonical_url) + "</channel></rss>", { headers:{"content-type":"application/rss+xml"} });
+  const refreshed = await refreshDiscoverCatalog(f.env, undefined, [source], {dailyRunDate:day, enrichCovers:true});
+  assert.equal(refreshed.jev_enriched_count, 1);
+  assert.equal(f.assessments.flatMap(batch => Object.values(batch.articles)).length, 1);
+  assert.ok(!f.tasks.some(task => task.body.kind === "discover_metadata_enrich" &&
+    task.body.items.some(i => i.canonical_url === old.canonical_url)));
+  const {handleDiscoverMetadataEnrichQueue} = await import("../discover-metadata.ts");
+  let acknowledged = 0;
+  await handleDiscoverMetadataEnrichQueue([{ body:{kind:"discover_metadata_enrich",run_date:day,batch_key:"prior",
+    items:[{task_key:readingDigest(old.canonical_url),canonical_url:old.canonical_url,source_slug:old.source_slug}]},
+    attempts:1, ack(){acknowledged++}, retry(){assert.fail("no retry for a published article");} }],f.env);
+  assert.equal(acknowledged, 1);
+  assert.deepEqual(f.calls, []);
+});

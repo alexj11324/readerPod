@@ -34,3 +34,8 @@
 - [ ] Demonstrate exhaustive qualification under a finite work budget with no permanent source, age or cardinality cap.
 - [ ] Check every rail and actual user action under changed evidence, account and preference scope.
 - [ ] Complete both saved and unsaved journeys on two independent native clients.
+
+## FR-021
+
+- [x] First publication, pending metadata, temporary storage failures and explicit administrator changes have distinct outcomes.
+- [x] The acceptance matrix counts requests, provider work and decisions before and after the former freshness windows.

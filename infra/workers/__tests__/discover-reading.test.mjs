@@ -47,7 +47,7 @@ test("reviewed article paths only, no restricted publishers, previews or tokens"
   for (const bad of ["https://fortune.com/article/free", "https://www.reuters.com/world/item", "https://apnews.com/article/item", url+"?token=1",url+"/preview",url.replace("aeon.co","aeon.co.evil.org")]) assert.equal(reviewedArticle(bad),false);
 });
 
-test("anonymous article, restricted long page, redirect, short text and invalidation", async t => {
+test("legacy reading skips accepted articles and rejects restricted first attempts, redirects and short text", async t => {
   let response;
   t.mock.method(globalThis,"fetch",async (target,init)=>{
     assert.equal(target,url);
@@ -56,20 +56,23 @@ test("anonymous article, restricted long page, redirect, short text and invalida
     return response;
   });
   const cache = new Map();
-  const env = { IMPORT_QUEUE:{}, CONTENT_BUCKET:{put:(k,v)=>cache.set(k,v),delete:k=>cache.delete(k)} };
+  const env = { IMPORT_QUEUE:{}, CONTENT_BUCKET:{put:(k,v)=>cache.set(k,v),delete:k=>cache.delete(k),
+    get:async k=>cache.has(k)?{key:k,json:async()=>JSON.parse(cache.get(k))}:null} };
   response = page();
   await runReadingJob(env,{kind:"discover_reading",urls:[url]});
   assert.equal(JSON.parse(cache.get(readingKey(url))).access_state,"public_full");
   response = page('<script type="application/ld+json">{"@type":"NewsArticle","isAccessibleForFree":false}</script>');
   await runReadingJob(env,{kind:"discover_reading",urls:[url]});
-  assert.equal(cache.size,0);
+  assert.equal(cache.size,1);
+  assert.equal(globalThis.fetch.mock.calls.length,1);
+  assert.equal(await readPublicArticle(url,{}),null,"a restricted first attempt stays ineligible");
   response = new Response(null,{status:302,headers:{location:"https://example.com/"}});
   assert.equal(await readPublicArticle(url,{}),null);
   response = page("","<p>Short excerpt only</p>");
   assert.equal(await readPublicArticle(url,{}),null);
 });
 
-test("only fresh R2 proofs qualify on both personalized response aliases", async () => {
+test("both personalized response aliases keep admitted public readings across the former TTL", async () => {
   const { readingFilter, READING_TTL } = await import("../public-reading.ts");
   const { normalizeBackendDiscoverSectionPayload, mergeBackendPersonalizedDiscoverFeed } = await import("../discover.ts");
   const old = url+"-expired";
@@ -81,11 +84,11 @@ test("only fresh R2 proofs qualify on both personalized response aliases", async
   assert.equal(valid({canonical_url:url,url:old}),false);
   assert.equal(valid({content_kind:"podcast_episode"}),true);
   const section = normalizeBackendDiscoverSectionPayload({items:cards},valid);
-  assert.deepEqual(section.cards.map(c=>c.canonical_url),[url]);
+  assert.deepEqual(section.cards.map(c=>c.canonical_url),[url,old]);
   assert.deepEqual(section.items,section.cards);
   const feed = mergeBackendPersonalizedDiscoverFeed({sections:[{section_key:"for_you",cards:[]}]},
     {sections:[{section_key:"for_you",cards}]},valid);
-  assert.deepEqual(feed.sections[0].cards.map(c=>c.canonical_url),[url]);
+  assert.deepEqual(feed.sections[0].cards.map(c=>c.canonical_url),[url,old]);
   env.CONTENT_BUCKET.list = async () => { throw Error("offline"); };
   assert.equal((await readingFilter(env))(cards[0]),false);
 });
@@ -108,7 +111,7 @@ test("diagnostics cannot publish or send credentials and distinguish access fail
     return calls===1 ? new Response(null,{status:403}) : page('<script type="application/ld+json">{"isAccessibleForFree":false}</script>');
   });
   const results=[];
-  const env={IMPORT_QUEUE:{},CONTENT_BUCKET:{put:(key,data)=>results.push([key,JSON.parse(data)])}};
+  const env={IMPORT_QUEUE:{},CONTENT_BUCKET:{get:async()=>null,put:(key,data)=>results.push([key,JSON.parse(data)])}};
   for (const target of ["https://www.nytimes.com/2026/test","https://www.newyorker.com/story/article","https://www.reuters.com/world/article","https://www.nytimes.com/2026/test?key=1"]) {
     await runReadingJob(env,{kind:"discover_reading",audit:true,urls:[target]});
   }

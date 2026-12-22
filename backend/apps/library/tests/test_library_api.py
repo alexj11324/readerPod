@@ -1,16 +1,25 @@
+import io
 import json
+import zipfile
 from datetime import UTC, datetime, timedelta
 from urllib.parse import unquote, urlsplit
+from uuid import uuid4
 
+import httpx
 import pytest
+from django.db import connection, transaction
 from django.test import Client
+from django.test.utils import CaptureQueriesContext
 
 from apps.accounts.auth import ClerkBearerAuth
 from apps.accounts.models import UserProfile
 from apps.extraction.locators import build_content_blocks, build_transcript_segments
 from apps.extraction.models import ImportJob, TranscriptDocument
+from apps.extraction.security import canonicalize_url
 from apps.library.models import CanonicalArticle, LibraryItem
-from apps.library.storage import build_r2_content_key, content_store
+from apps.library.storage import article_content_repo, build_r2_content_key, content_store
+from apps.sync.models import Note, ReadingHistoryEvent
+from apps.sync.service import create_and_build_export, export_archive_store
 
 
 @pytest.fixture(autouse=True)
@@ -439,7 +448,7 @@ def test_patch_bulk_and_delete_actions(auth_client, users):
     assert LibraryItem.objects.filter(user=alice).count() == 0
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 def test_zone_a_b_c_tenant_isolation_and_content_endpoint(auth_client, users):
     alice = users["alice"]
     bob = users["bob"]
@@ -555,6 +564,343 @@ def test_zone_a_b_c_tenant_isolation_and_content_endpoint(auth_client, users):
     assert content_store.get_json(r2_key) is None
     assert content_store.get_json(trn_key) is None
     assert ImportJob.objects.filter(id=alice_job_id, user=alice).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("route", ["single", "bulk", "sync"])
+def test_private_delete_cleans_only_owned_editions_after_commit(auth_client, users, route):
+    from apps.extended.service import import_from_browser_extension
+
+    owner = users["alice"]
+    url, digest = canonicalize_url("https://example.org/editions")
+    item, _ = import_from_browser_extension(
+        user=owner, url=url, capture_mode="authorized_dom", page_title="Headline",
+        dom_html="<p>Owner edition 1.</p>", tags=[], note="", idempotency_key="edition-1",
+    )
+    # Preserve coverage for historical objects with several editions, independently
+    # of the ordinary import path, which cannot replace a successful save.
+    item.article.content_version = 2
+    item.article.save(update_fields=["content_version"])
+    article_content_repo.write_article_content(item.article, markdown_body="Owner edition 2.")
+    article_id = item.article_id
+    prefix = f"private/{owner.pk}/{article_id}/"
+    editions = {f"{prefix}v{v}.{suffix}" for v in (1, 2) for suffix in ("md", "sidecar.json", "json")}
+    assert set(content_store.list_prefix(prefix)) == editions
+    # Partial writes from a previous failed publication need not be reflected in the database.
+    for leaf in ("v3.json", "v999.md", "v999.sidecar.json"):
+        content_store.put_text(prefix + leaf, "Unpublished")
+        editions.add(prefix + leaf)
+    keep = {f"{prefix}v1.audit": "unrelated"}
+    content_store.put_text(f"{prefix}v1.audit", "unrelated")
+    for peer in (None, users["bob"]):
+        sibling = CanonicalArticle.objects.create(
+            canonical_url=url, url_hash=digest, source_domain="example.org", owner_user=peer,
+            visibility_zone="private" if peer else "public", title="Independent save",
+        )
+        LibraryItem.objects.create(user=peer or owner, article=sibling)
+        article_content_repo.write_article_content(sibling, markdown_body="Sibling content.")
+        keep[sibling.r2_markdown_key] = "Sibling content."
+    # A stale pointer must not authorize deletion of the other owner's object.
+    CanonicalArticle.objects.filter(pk=article_id).update(r2_markdown_key=sibling.r2_markdown_key)
+    headers = _headers("tok-alice")
+
+    def remove():
+        if route == "sync":
+            return auth_client.post(
+                "/v1/sync/push", data={
+                    "device_id": "owner-device", "platform": "ios", "app_version": "test",
+                    "mutations": [{"mutation_id": str(uuid4()), "entity_type": "library_item",
+                                   "operation": "delete", "entity_id": str(item.pk),
+                                   "client_ts": datetime.now(UTC).isoformat(), "payload": {}}],
+                }, content_type="application/json", **headers,
+            )
+        if route == "bulk":
+            return auth_client.post(
+                "/v1/library/items/bulk", data={"item_ids": [str(item.pk)], "action": "delete"},
+                content_type="application/json", **headers,
+            )
+        return auth_client.delete(f"/v1/library/items/{item.pk}", **headers)
+
+    with transaction.atomic():
+        assert remove().status_code == (204 if route == "single" else 200)
+        transaction.set_rollback(True)
+    assert LibraryItem.objects.filter(pk=item.pk).exists()
+    assert all(content_store.get_text(key) is not None for key in editions)
+    assert remove().status_code == (204 if route == "single" else 200)
+    assert not CanonicalArticle.objects.filter(pk=article_id).exists()
+    assert all(content_store.get_text(key) is None for key in editions)
+    assert all(content_store.get_text(key) == text for key, text in keep.items())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_private_delete_never_repeats_storage_cleanup(auth_client, users, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connections
+
+    from apps.extended.service import import_from_browser_extension
+    from apps.library import api
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Row-lock serialization requires PostgreSQL.")
+    item, _ = import_from_browser_extension(
+        user=users["alice"], url="https://example.org/delete", capture_mode="authorized_dom",
+        page_title="Private", dom_html="<p>Only me.</p>", tags=[], note="", idempotency_key="private-delete",
+    )
+    ready = Barrier(2, timeout=15)
+    original = api.delete_item_and_orphan_private_article
+    deleted = []
+    delete_object = content_store.delete_object
+
+    def simultaneous(item, user):
+        ready.wait()
+        original(item, user)
+
+    def tracked(key):
+        deleted.append(key)
+        delete_object(key)
+
+    def remove(_):
+        try:
+            return Client().delete(f"/v1/library/items/{item.pk}", **_headers("tok-alice")).status_code
+        finally:
+            connections.close_all()
+
+    monkeypatch.setattr(api, "delete_item_and_orphan_private_article", simultaneous)
+    monkeypatch.setattr(content_store, "delete_object", tracked)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(remove, range(2))) in ([204, 204], [204, 404])
+    assert len(deleted) == len(set(deleted)) == 3
+    assert not content_store.list_prefix(f"private/{item.user_id}/")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("outcome", ["success", "partial_error", "retained"])
+def test_private_delete_streams_scoped_r2_batches_and_verifies_cleanup(users, monkeypatch, outcome):
+    owner = users["alice"]
+    article = CanonicalArticle.objects.create(
+        title="Private", canonical_url="https://example.org/batches", url_hash="batches",
+        source_domain="example.org", visibility_zone="private", owner_user=owner,
+    )
+    prefix = f"private/{owner.pk}/{article.pk}/v"
+    keep = {prefix + "1.audit", prefix + "1.md.bak", f"private/{users['bob'].pk}/{article.pk}/v1.md"}
+    objects = keep | {f"{prefix}{n}.md" for n in range(1, 1004)}
+    batches = []
+
+    class Objects:
+        def get_paginator(self, operation):
+            assert operation == "list_objects_v2"
+            return self
+
+        def paginate(self, *, Bucket, Prefix):
+            assert Prefix == prefix
+            keys = sorted(objects)
+            for i in range(0, len(keys), 500):
+                yield {"Contents": [{"Key": key} for key in keys[i:i + 500]]}
+
+        def delete_object(self, *, Bucket, Key):
+            objects.discard(Key)
+
+        def delete_objects(self, *, Bucket, Delete):
+            keys = {entry["Key"] for entry in Delete["Objects"]}
+            assert not keys.intersection(keep)
+            batches.append(len(keys))
+            if outcome == "partial_error":
+                return {"Errors": [{"Code": "InternalError"}]}
+            if outcome != "retained":
+                objects.difference_update(keys)
+            return {}
+
+    monkeypatch.setattr(content_store, "_r2_enabled", lambda: True)
+    monkeypatch.setattr(content_store, "_client", Objects)
+    if outcome == "success":
+        assert article_content_repo.delete_article_objects(article) == 1003
+        assert objects == keep and batches == [1000, 3]
+    else:
+        with pytest.raises(OSError):
+            article_content_repo.delete_article_objects(article)
+        assert batches == [1000, 3]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("route", ["single", "bulk", "sync"])
+def test_private_delete_attempts_all_objects_before_reporting_failure(auth_client, users, monkeypatch, route):
+    from apps.extended.service import import_from_browser_extension
+
+    owner = users["alice"]
+    items = [
+        import_from_browser_extension(
+            user=owner, url=f"https://example.org/batch-{n}", capture_mode="authorized_dom",
+            page_title="Private", dom_html="<p>Private body.</p>", tags=[], note="", idempotency_key=f"capture-{n}",
+        )[0]
+        for n in range(1 if route == "single" else 3)
+    ]
+    ids = [str(item.pk) for item in items]
+    prefix = f"private/{owner.pk}/"
+    expected = set(content_store.list_prefix(prefix))
+    assert len(expected) == 3 * len(items)
+    attempted = []
+    delete = content_store.delete_object
+
+    def transient(key):
+        attempted.append(key)
+        if len(attempted) == 1:
+            raise OSError("One key could not be deleted")
+        delete(key)
+
+    monkeypatch.setattr(content_store, "delete_object", transient)
+    headers = _headers("tok-alice")
+    with pytest.raises(OSError, match="One key could not be deleted"):
+        if route == "single":
+            auth_client.delete(f"/v1/library/items/{ids[0]}", **headers)
+        elif route == "bulk":
+            auth_client.post(
+                "/v1/library/items/bulk", data={"item_ids": ids, "action": "delete"},
+                content_type="application/json", **headers,
+            )
+        else:
+            auth_client.post(
+                "/v1/sync/push", data={
+                    "device_id": "owner-device", "platform": "ios", "app_version": "test",
+                    "mutations": [
+                        {"mutation_id": str(uuid4()), "entity_type": "library_item", "operation": "delete",
+                         "entity_id": item_id, "client_ts": datetime.now(UTC).isoformat(), "payload": {}}
+                        for item_id in ids
+                    ],
+                }, content_type="application/json", **headers,
+            )
+    assert not LibraryItem.objects.filter(pk__in=ids).exists()
+    assert set(attempted) == expected
+    assert content_store.list_prefix(prefix) == [attempted[0]]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("route", ["single", "bulk", "sync"])
+@pytest.mark.parametrize("leftover", ["markdown", "transcript", "translation"])
+def test_private_delete_replay_finishes_only_the_original_owners_interrupted_purge(
+    auth_client, users, monkeypatch, tmp_path, route, leftover,
+):
+    from apps.extended.service import import_from_browser_extension
+    from apps.translation.models import TranslationArtifact
+
+    monkeypatch.setenv("LOCAL_R2_DIR", str(tmp_path))
+    owner = users["alice"]
+
+    def capture(user, key):
+        return import_from_browser_extension(
+            user=user, url="https://example.org/retired", capture_mode="authorized_dom",
+            page_title="Private", dom_html=f"<p>Body of {key}.</p>", tags=[], note="", idempotency_key=key,
+        )[0]
+
+    item = capture(owner, "private-original")
+    old = item.article
+    transcript = f"private/{owner.pk}/{old.pk}/transcript_v1.json"
+    translation = f"private/{owner.pk}/translations/{old.pk}/v1/zh-Hans/v1.json"
+    TranscriptDocument.objects.create(
+        article=old, source_kind="stt", r2_transcript_key=transcript, visibility_zone="private", owner_user=owner,
+    )
+    TranslationArtifact.objects.create(
+        article=old, source_lang="en", target_lang="zh-Hans", r2_translation_key=translation,
+        visibility_zone="private", owner_user=owner,
+    )
+    content_store.put_json(transcript, {"segments": []})
+    content_store.put_json(translation, {"blocks": []})
+    key = {"markdown": old.r2_markdown_key, "transcript": transcript, "translation": translation}[leftover]
+    original_body = content_store.get_text(key)
+    assert original_body is not None
+    unowned = capture(users["bob"], "independent-same-url")
+    mutation = {"mutation_id": str(uuid4()), "entity_type": "library_item", "operation": "delete",
+                "entity_id": str(item.pk), "client_ts": datetime.now(UTC).isoformat(),
+                "payload": {"article_id": str(unowned.article_id), "read_action": "unread",
+                            "_retired_private_artifacts": [unowned.article.r2_markdown_key]}}
+
+    def remove(token="tok-alice"):
+        headers = _headers(token)
+        if route == "sync":
+            return auth_client.post(
+                "/v1/sync/push", data={"device_id": "owner-device", "platform": "ios", "app_version": "test",
+                                       "mutations": [mutation]}, content_type="application/json", **headers,
+            )
+        if route == "bulk":
+            return auth_client.post(
+                "/v1/library/items/bulk", data={"item_ids": [str(item.pk)], "action": "delete"},
+                content_type="application/json", **headers,
+            )
+        return auth_client.delete(f"/v1/library/items/{item.pk}", **headers)
+
+    delete = content_store.delete_object
+
+    def transient(candidate):
+        if candidate == key:
+            raise OSError("Temporary deletion error")
+        delete(candidate)
+
+    with monkeypatch.context() as outage, pytest.raises(OSError, match="Temporary deletion error"):
+        outage.setattr(content_store, "delete_object", transient)
+        remove()
+    assert not LibraryItem.objects.filter(pk=item.pk).exists()
+    assert not CanonicalArticle.objects.filter(pk=old.pk).exists()
+    assert content_store.get_text(key) == original_body
+    fresh = capture(owner, "new-same-url")
+    remove("tok-bob")
+    assert content_store.get_text(key) == original_body
+    mutation["payload"]["article_id"] = str(fresh.article_id)
+    mutation["payload"]["_retired_private_artifacts"] = [fresh.article.r2_markdown_key]
+    with transaction.atomic():
+        remove()
+        transaction.set_rollback(True)
+    assert content_store.get_text(key) == original_body
+    retried = remove()
+    assert retried.status_code == (204 if route == "single" else 200)
+    assert content_store.get_text(key) is None
+    if route == "sync":
+        assert retried.json()["results"][0]["status"] == "duplicate_ignored"
+        assert "_retired_private_artifacts" not in retried.content.decode()
+        assert "private/" not in retried.content.decode()
+    delta = auth_client.get("/v1/sync/pull", {"cursor": 0, "device_id": "other-device"}, **_headers("tok-alice"))
+    assert delta.status_code == 200 and len(delta.json()["changes"]) == 1
+    assert delta.json()["changes"][0]["payload"]["article_id"] == str(old.pk)
+    assert "_retired_private_artifacts" not in delta.content.decode() and "private/" not in delta.content.decode()
+    assert content_store.get_text(fresh.article.r2_markdown_key) == "Body of new-same-url."
+    assert content_store.get_text(unowned.article.r2_markdown_key) == "Body of independent-same-url."
+
+
+@pytest.mark.django_db(transaction=True)
+def test_private_delete_surfaces_storage_failure_after_database_commit(auth_client, users, monkeypatch):
+    article = CanonicalArticle.objects.create(
+        title="Private", canonical_url="https://example.org/owner", url_hash="owner",
+        source_domain="example.org", visibility_zone="private", owner_user=users["alice"],
+    )
+    item = LibraryItem.objects.create(user=users["alice"], article=article)
+    article_content_repo.write_article_content(article, markdown_body="Private document.")
+
+    def fail(key):
+        raise OSError("Storage unavailable")
+
+    monkeypatch.setattr(content_store, "delete_object", fail)
+    with pytest.raises(OSError, match="Storage unavailable"):
+        auth_client.delete(f"/v1/library/items/{item.pk}", **_headers("tok-alice"))
+    assert not LibraryItem.objects.filter(pk=item.pk).exists()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("wrong_url", [False, True])
+def test_replay_cannot_rebind_a_key_to_another_url_or_owner(auth_client, users, wrong_url):
+    url, digest = canonicalize_url("https://example.org/receipt")
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=digest, source_domain="example.org", title="Private",
+        visibility_zone="private", owner_user=users["alice" if wrong_url else "bob"],
+    )
+    LibraryItem.objects.create(user=users["alice"], article=article, idempotency_key="bound-receipt")
+    ImportJob.objects.create(user=users["alice"], submitted_url=url, idempotency_key="bound-receipt")
+    response = auth_client.post(
+        "/v1/library/imports",
+        data={"url": url + "/other" if wrong_url else url, "saved_via": "authorized_web"},
+        content_type="application/json", **_headers("tok-alice", HTTP_IDEMPOTENCY_KEY="bound-receipt"),
+    )
+    assert response.status_code == 400
+    assert response.json()["code"] == "invalid_idempotency_key"
 
 
 @pytest.mark.django_db
@@ -712,6 +1058,622 @@ def test_import_does_not_confirm_unreadable_web_article(auth_client, monkeypatch
     body = auth_client.get(f"/v1/library/items/{payload['library_item']['id']}/content", **headers)
     assert body.status_code == 404
     assert body.json()["code"] == "content_not_ready"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("status", "route"), [
+    (401, "manual"), (403, "queue"), (404, "manual"), (500, "queue"),
+    (403, "edge"), (500, "edge"),
+])
+def test_http_error_import_preserves_feed_metadata_without_publishing_a_body(
+    auth_client, monkeypatch, status, route,
+):
+    url, url_hash = canonicalize_url("https://example.org/feature")
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=url_hash, source_domain="example.org",
+        title="Publisher headline" if route == "edge" else url,
+        authors=["Reporter"], detected_language="zh-Hans", word_count=835,
+        access_state="metadata_only",
+    )
+    denied = status in {401, 403}
+    state = "paywall_preview" if denied else "fetch_failed"
+    reason = "paywall_401_403" if denied else f"http_{status}"
+    error = f"HTTP {status}. This page could not be opened. Please contact support."
+    calls = []
+
+    def fetch(_client, target):
+        calls.append(target)
+        # Publisher metadata can arrive while the article request is in flight.
+        CanonicalArticle.objects.filter(pk=article.pk).update(title="Publisher headline", word_count=996)
+        return httpx.Response(status, text=f"<title>Error {status}</title><article><p>{error}</p></article>")
+
+    monkeypatch.setattr(httpx.Client, "get", fetch)
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "edge-ssot-test")
+    payload = {"url": url, "saved_via": "manual"}
+    if route == "edge":
+        payload["preextracted_content"] = {
+            "access_state": state, "fallback_reason": f"http_{status}", "title": "Error",
+            "content_format": "markdown_v1", "markdown_body": error,
+            "blocks": [{"block_type": "paragraph", "plain_text": error}],
+        }
+    if route != "queue":
+        monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="http-error-import", HTTP_X_WORKER_SECRET="edge-ssot-test")
+    response = auth_client.post("/v1/library/imports", data=payload, content_type="application/json", **headers)
+    assert response.status_code == 201
+    if route != "queue":
+        assert response.json()["library_item"]["article"]["title"] == "Publisher headline"
+    job_id = response.json()["import_job_id"]
+    if route == "queue":
+        processed = auth_client.post(
+            "/v1/internal/imports/process", data={"job_id": job_id, "url": url},
+            content_type="application/json", **headers,
+        )
+        assert processed.status_code == 200
+    assert calls == ([] if route == "edge" else [url])
+    item = LibraryItem.objects.get(article=article)
+    article.refresh_from_db()
+    job = ImportJob.objects.get(id=job_id)
+    assert job.status == item.import_status == ("fallback" if denied else "failed")
+    assert article.access_state == state
+    assert article.title == "Publisher headline" and article.authors == ["Reporter"]
+    assert article.detected_language == "zh-Hans" and article.word_count == (835 if route == "edge" else 996)
+    assert article.fallback_reason == (f"http_{status}" if route == "edge" else reason)
+    assert job.error_category == f"http_{status}"
+    assert not article.content_json and not article.r2_content_key and not article.r2_markdown_key
+    assert content_store.list_prefix(f"public-catalog/{article.id}/") == []
+    summary = auth_client.get(f"/v1/library/items/{item.id}", **headers).json()["article"]
+    assert summary["title"] == "Publisher headline" and summary["authors"] == ["Reporter"]
+    assert summary["word_count"] == article.word_count
+    body = auth_client.get(f"/v1/library/items/{item.id}/content", **headers)
+    assert body.status_code == 404 and body.json()["code"] == "content_not_ready"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("path", ["edge", "origin"])
+def test_first_successful_save_can_follow_an_explicit_retry_of_a_bodyless_failure(auth_client, monkeypatch, path):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+    url = "https://example.org/retry-story"
+    requests = []
+
+    def fetch(_client, target):
+        requests.append(target)
+        if len(requests) == 1:
+            return httpx.Response(500, text="<p>Failure</p>")
+        if len(requests) > 2 or path == "edge":
+            pytest.fail("No further publisher request is authorized.")
+        return httpx.Response(200, text="<title>Accepted</title><article><p>"
+                              + "First content. " * 30 + "</p><p>Conclusion.</p></article>")
+
+    def submit(key, evidence=None):
+        payload = {"url": url, "saved_via": "manual", "note": key}
+        if evidence:
+            payload["preextracted_content"] = evidence
+        return auth_client.post(
+            "/v1/library/imports", data=payload, content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=key, HTTP_X_WORKER_SECRET="fixture-worker-secret", **_headers("tok-alice"),
+        ).json()["library_item"]
+
+    monkeypatch.setattr(httpx.Client, "get", fetch)
+    initial = submit("original-import")
+    assert initial["import_status"] == "failed"
+    assert submit("original-import")["import_status"] == "failed" and requests == [url]
+    evidence = {"title": "Accepted", "access_state": "public_full",
+                "blocks": [{"block_type": "paragraph", "plain_text": "First content."}]}
+    accepted = submit("explicit-retry", evidence if path == "edge" else None)
+    assert accepted["id"] == initial["id"] and accepted["import_status"] == "ready"
+    assert accepted["note"] == "original-import"
+    assert requests == [url] * (1 if path == "edge" else 2)
+    assert submit("explicit-retry")["id"] == initial["id"]
+    assert submit("original-import")["id"] == initial["id"]
+    content_store.clear_memory()
+    CanonicalArticle.objects.filter(pk=initial["article_id"]).update(content_json=None)
+    assert submit("after-storage-failure")["article"]["title"] == "Accepted"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("delayed", ["origin", "edge", "denied", "empty", "preview", "format"])
+def test_first_successful_public_edition_survives_late_delivery(auth_client, monkeypatch, delayed):
+    from apps.library import api
+
+    url = "https://example.org/permanent"
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+    stored = []
+
+    def submit(token, key, evidence=None):
+        data = {"url": url, "saved_via": "manual"}
+        if evidence is not None:
+            data["preextracted_content"] = evidence
+        response = auth_client.post(
+            "/v1/library/imports", data=data, content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY=key, HTTP_X_WORKER_SECRET="fixture-worker-secret", **_headers(token),
+        )
+        assert response.status_code == 201
+        return response.json()["library_item"]
+
+    def winner():
+        accepted = submit("tok-bob", "accepted-first", {
+            "title": "First headline", "authors": ["Author"], "access_state": "public_full",
+            "blocks": [{"block_type": "paragraph", "plain_text": "First published body."}],
+        })
+        assert accepted["import_status"] == "ready"
+        stored.append(CanonicalArticle.objects.values().get(pk=accepted["article_id"]))
+
+    def fetch(_client, target):
+        assert target == url
+        winner()
+        if delayed == "denied":
+            return httpx.Response(403, text="<p>Forbidden.</p>")
+        if delayed == "empty":
+            return httpx.Response(200, text="")
+        if delayed == "preview":
+            return httpx.Response(200, text="<article><p>Excerpt.</p><p>Subscribe to continue reading</p></article>")
+        if delayed == "format":
+            return httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF-1.7")
+        return httpx.Response(200, text="<title>Later headline</title><article><p>"
+                              + "Different words. " * 50 + "</p><p>Final paragraph.</p></article>")
+
+    apply = api._apply_preextracted_content
+
+    def interleave(**kwargs):
+        if kwargs["job"].idempotency_key == "late-delivery":
+            winner()
+        return apply(**kwargs)
+
+    monkeypatch.setattr(httpx.Client, "get", fetch)
+    evidence = None
+    if delayed == "edge":
+        monkeypatch.setattr(api, "_apply_preextracted_content", interleave)
+        evidence = {"title": "Later headline", "access_state": "public_full",
+                    "blocks": [{"block_type": "paragraph", "plain_text": "Changed body."}]}
+    result = submit("tok-alice", "late-delivery", evidence)
+    assert len(stored) == 1 and result["import_status"] == "ready"
+    assert CanonicalArticle.objects.values().get(pk=result["article_id"]) == stored[0]
+    for item in LibraryItem.objects.select_related("user"):
+        token = "tok-alice" if item.user.clerk_user_id == "user_alice" else "tok-bob"
+        response = auth_client.get(f"/v1/library/items/{item.id}/content", **_headers(token))
+        assert response.status_code == 200 and response.json()["blocks"][0]["plain_text"] == "First published body."
+
+
+@pytest.mark.django_db
+def test_existing_readable_import_distinguishes_first_collection_from_stored_content(auth_client, users, monkeypatch):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+    url, digest = canonicalize_url("https://example.org/collected")
+
+    def probe():
+        return auth_client.post(
+            "/v1/library/imports/existing-readable", data={"url": url, "saved_via": "manual"},
+            content_type="application/json", HTTP_IDEMPOTENCY_KEY="lookup-before-origin",
+            HTTP_X_WORKER_SECRET="fixture-worker-secret", HTTP_X_READERPOD_IMPORT_REPLAY="1", **_headers("tok-alice"),
+        )
+
+    missing = probe()
+    assert missing.status_code == 404 and missing.json()["code"] == "not_found"
+    assert missing.headers.get("X-ReaderPod-Import-Lookup") == "miss"
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=digest, source_domain="example.org", title="Original",
+        visibility_zone="public", access_state="public_full",
+    )
+    article_content_repo.write_article_content(article, markdown_body="A published body.")
+    LibraryItem.objects.create(user=users["bob"], article=article, import_status="ready")
+    other = probe()
+    assert other.status_code == 404 and other.headers.get("X-ReaderPod-Import-Lookup") == "stored"
+    assert "Original" not in other.content.decode()
+    LibraryItem.objects.create(user=users["alice"], article=article, import_status="ready", idempotency_key="first-save")
+    unconfirmed = probe()
+    assert unconfirmed.status_code == 404 and unconfirmed.headers.get("X-ReaderPod-Import-Lookup") == "stored"
+    receipt = ImportJob.objects.create(
+        user=users["alice"], idempotency_key="first-save", submitted_url=url,
+        status="failed", provider_used="edge_preextracted", completed_at=datetime.now(UTC),
+    )
+    CanonicalArticle.objects.filter(pk=article.pk).update(word_count=3)
+    assert probe().status_code == 404
+    receipt.status = "completed"
+    receipt.save(update_fields=["status"])
+    assert probe().status_code == 200
+    content_store.clear_memory()
+    CanonicalArticle.objects.filter(pk=article.pk).update(content_json=None)
+    unavailable = probe()
+    assert unavailable.status_code == 404 and unavailable.headers.get("X-ReaderPod-Import-Lookup") == "stored"
+
+
+@pytest.mark.django_db
+def test_resolved_alias_import_binds_original_url_key_source_and_owner(auth_client, users, monkeypatch):
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+    wrapper_url = "https://apple.news/AopenAccessAliasBinding123"
+    redirect_url = "https://short.example.org/alias-binding"
+    canonical_target = "https://sample-journal.example.org/library/alias-target"
+
+    preextracted = {
+        "title": "Alias Target Edition",
+        "access_state": "public_full",
+        "blocks": [{"block_type": "paragraph", "plain_text": "Durable original text."}],
+    }
+    first = auth_client.post(
+        "/v1/library/imports",
+        data={
+            "url": canonical_target,
+            "original_url": wrapper_url,
+            "saved_via": "manual",
+            "preextracted_content": preextracted,
+        },
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        **_headers("tok-alice"),
+    )
+    assert first.status_code == 201
+    first_item = first.json()["library_item"]
+    first_job_id = first.json()["import_job_id"]
+    assert first_item["import_status"] == "ready"
+
+    # Replaying the exact same wrapper URL, key and source hits existing-readable without origin access.
+    replay_lookup = auth_client.post(
+        "/v1/library/imports/existing-readable",
+        data={"url": wrapper_url, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        HTTP_X_READERPOD_IMPORT_REPLAY="1",
+        **_headers("tok-alice"),
+    )
+    assert replay_lookup.status_code == 200
+    assert replay_lookup.json()["library_item"]["id"] == first_item["id"]
+    assert replay_lookup.json()["import_job_id"] == first_job_id
+
+    # Direct replay against /v1/library/imports also returns 200 for the same original URL, key and source.
+    replay_import = auth_client.post(
+        "/v1/library/imports",
+        data={"url": wrapper_url, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+        **_headers("tok-alice"),
+    )
+    assert replay_import.status_code == 200
+    assert replay_import.json()["deduplicated"] is True
+    assert replay_import.json()["library_item"]["id"] == first_item["id"]
+
+    # Wrong URL or wrong saved_via cannot reuse the key.
+    for bad_payload in (
+        {"url": "https://other.example.org/unrelated", "saved_via": "manual"},
+        {"url": canonical_target, "saved_via": "manual"},
+        {"url": wrapper_url, "saved_via": "share_extension"},
+    ):
+        bad_lookup = auth_client.post(
+            "/v1/library/imports/existing-readable",
+            data=bad_payload,
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+            HTTP_X_WORKER_SECRET="fixture-worker-secret",
+            HTTP_X_READERPOD_IMPORT_REPLAY="1",
+            **_headers("tok-alice"),
+        )
+        assert bad_lookup.status_code == 404
+        assert bad_lookup.headers.get("X-ReaderPod-Import-Lookup") == "stored"
+        bad_import = auth_client.post(
+            "/v1/library/imports",
+            data=bad_payload,
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+            **_headers("tok-alice"),
+        )
+        assert bad_import.status_code == 400
+        assert bad_import.json()["code"] == "invalid_idempotency_key"
+
+    # A fresh key for the resolved canonical URL also hits existing-readable for the same owner.
+    fresh_canonical = auth_client.post(
+        "/v1/library/imports/existing-readable",
+        data={"url": canonical_target, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="fresh-canonical-02",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        HTTP_X_READERPOD_IMPORT_REPLAY="1",
+        **_headers("tok-alice"),
+    )
+    assert fresh_canonical.status_code == 200
+    assert fresh_canonical.json()["library_item"]["id"] == first_item["id"]
+
+    # A second owner saving via an HTTP 301 alias attaches to the stored public article without leaking Alice's item.
+    peer_save = auth_client.post(
+        "/v1/library/imports",
+        data={"url": canonical_target, "original_url": redirect_url, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        **_headers("tok-bob"),
+    )
+    assert peer_save.status_code == 201
+    peer_item = peer_save.json()["library_item"]
+    assert peer_item["id"] != first_item["id"]
+    assert peer_item["article_id"] == first_item["article_id"]
+    assert peer_item["import_status"] == "ready"
+    peer_replay = auth_client.post(
+        "/v1/library/imports/existing-readable",
+        data={"url": redirect_url, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-owner-01",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        HTTP_X_READERPOD_IMPORT_REPLAY="1",
+        **_headers("tok-bob"),
+    )
+    assert peer_replay.status_code == 200
+    assert peer_replay.json()["library_item"]["id"] == peer_item["id"]
+
+    # Reuse-alias binding: Bob re-saves the same article via a second alias + fresh key, then replays it.
+    second_alias = "https://short.example.org/second-alias"
+    reuse_first = auth_client.post(
+        "/v1/library/imports",
+        data={"url": canonical_target, "original_url": second_alias, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-reuse-bob-02",
+        HTTP_X_WORKER_SECRET="fixture-worker-secret",
+        **_headers("tok-bob"),
+    )
+    assert reuse_first.status_code == 200
+    assert reuse_first.json()["library_item"]["id"] == peer_item["id"]
+    assert reuse_first.json()["import_job_id"] is None
+    reuse_replay = auth_client.post(
+        "/v1/library/imports",
+        data={"url": second_alias, "saved_via": "manual"},
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="alias-reuse-bob-02",
+        **_headers("tok-bob"),
+    )
+    assert reuse_replay.status_code == 200
+    assert reuse_replay.json()["library_item"]["id"] == peer_item["id"]
+    assert reuse_replay.json()["import_job_id"] is None
+    assert (
+        auth_client.post(
+            "/v1/library/imports",
+            data={"url": second_alias, "saved_via": "share_extension"},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="alias-reuse-bob-02",
+            **_headers("tok-bob"),
+        ).status_code
+        == 400
+    )
+
+    # An untrusted caller cannot spoof original_url without X-Worker-Secret.
+    spoof = auth_client.post(
+        "/v1/library/imports",
+        data={
+            "url": "https://sample-journal.example.org/library/untrusted-target",
+            "original_url": "https://spoof.example.org/forged",
+            "saved_via": "manual",
+        },
+        content_type="application/json",
+        HTTP_IDEMPOTENCY_KEY="untrusted-alias-01",
+        **_headers("tok-alice"),
+    )
+    assert spoof.status_code == 201
+    assert (
+        auth_client.post(
+            "/v1/library/imports",
+            data={"url": "https://spoof.example.org/forged", "saved_via": "manual"},
+            content_type="application/json",
+            HTTP_IDEMPOTENCY_KEY="untrusted-alias-01",
+            **_headers("tok-alice"),
+        ).status_code
+        == 400
+    )
+
+
+@pytest.mark.django_db
+def test_http_200_publisher_preview_survives_import_and_readback(auth_client, monkeypatch):
+    excerpt = "HTTP 403 is the subject of this essay."
+    html = f"<title>Access codes</title><article><p>{excerpt}</p><p>Subscribe to continue reading</p></article>"
+    monkeypatch.setattr(httpx.Client, "get", lambda *_: httpx.Response(200, text=html))
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    headers = _headers("tok-alice", HTTP_IDEMPOTENCY_KEY="publisher-preview")
+    response = auth_client.post(
+        "/v1/library/imports", data={"url": "https://example.org/preview", "saved_via": "manual"},
+        content_type="application/json", **headers,
+    )
+    assert response.status_code == 201
+    item = response.json()["library_item"]
+    assert item["import_status"] == "fallback"
+    assert item["article"]["fallback_reason"] == "http200_incomplete"
+    assert item["article"]["access_state"] == "paywall_preview"
+    body = auth_client.get(f"/v1/library/items/{item['id']}/content", **headers)
+    assert body.status_code == 200 and body.json()["blocks"][0]["plain_text"] == excerpt
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(("state", "reason", "readable"), [
+    ("fetch_failed", "parse_failed", False),
+    ("paywall_preview", "paywall_401_403", False),
+    ("paywall_preview", "http_401", False),
+    ("paywall_preview", "http200_incomplete", True),
+    ("partial_extraction", "http200_incomplete", True),
+    ("public_full", None, True),
+])
+def test_legacy_content_uses_edition_verdict_without_guessing_from_prose(
+    auth_client, users, state, reason, readable,
+):
+    article = CanonicalArticle.objects.create(
+        canonical_url="https://example.org/legacy", url_hash="legacy", source_domain="example.org",
+        title="Status codes", authors=["Reporter"], word_count=10, detected_language="fr",
+        access_state=state, fallback_reason=reason,
+    )
+    item = LibraryItem.objects.create(user=users["alice"], article=article)
+    text = "HTTP 404. This page could not be opened. Please contact support."
+    article_content_repo.write_article_content(article, markdown_body=text)
+    summary = auth_client.get(f"/v1/library/items/{item.id}", **_headers("tok-alice")).json()["article"]
+    assert summary["title"] == ("Status codes" if readable else article.canonical_url)
+    assert summary["authors"] == (["Reporter"] if readable else [])
+    assert summary["word_count"] == (10 if readable else 0)
+    assert summary["detected_language"] == ("fr" if readable else "und")
+    for prefer_markdown in (True, False):
+        stored = article_content_repo.read_article_content(article, prefer_markdown=prefer_markdown)
+        assert bool(stored) == readable
+    for fmt in ("markdown", "json"):
+        body = auth_client.get(f"/v1/library/items/{item.id}/content?format={fmt}", **_headers("tok-alice"))
+        if readable:
+            assert body.status_code == 200 and body.json()["blocks"][0]["plain_text"] == text
+        else:
+            assert body.status_code == 404 and body.json()["code"] == "content_not_ready"
+    assert content_store.get_text(article.r2_markdown_key) == text
+
+
+@pytest.mark.django_db
+def test_catalog_metadata_recovery_cannot_republish_a_failed_edition(auth_client, users):
+    from apps.discovery.service import _upsert_public_catalog_item
+
+    url, key = canonicalize_url("https://example.org/catalog-recovery")
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=key, source_domain="example.org", title="Server Error",
+        authors=["Error byline"], access_state="fetch_failed", fallback_reason="parse_failed", word_count=7,
+    )
+    item = LibraryItem.objects.create(user=users["alice"], article=article, import_status="failed")
+    article_content_repo.write_article_content(article, markdown_body="This is an upstream error page.")
+    path = f"/v1/library/items/{item.id}"
+    headers = _headers("tok-alice")
+    assert auth_client.get(f"{path}/content", **headers).status_code == 404
+    _upsert_public_catalog_item(raw_url=url, title="Publisher headline", article_access_state="metadata_only")
+    summary = auth_client.get(path, **headers).json()["article"]
+    assert summary["access_state"] == "metadata_only" and summary["title"] == "Publisher headline"
+    for fmt in ("markdown", "json"):
+        assert auth_client.get(f"{path}/content?format={fmt}", **headers).status_code == 404
+    assert summary["authors"] == [] and summary["word_count"] == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("path", ["origin", "edge"])
+def test_catalog_metadata_recovery_cannot_hide_a_newly_published_body(auth_client, users, monkeypatch, path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import connections
+
+    from apps.discovery import service
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Interleaved publication requires separate PostgreSQL transactions.")
+    url, key = canonicalize_url("https://example.org/metadata-race")
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=key, source_domain="example.org", title="Previous headline",
+        access_state="fetch_failed", fallback_reason="http_500",
+    )
+    headers = _headers("tok-alice")
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("WORKER_SHARED_SECRET", "fixture-worker-secret")
+    monkeypatch.setattr(httpx.Client, "get", lambda *_: httpx.Response(
+        200, text="<title>New headline</title><article><p>Published article. "
+        "Each spring the river rises and carries downstream the seeds released by the forests farther up the valley.</p>"
+        "<p>By the time the water recedes, a new fringe of seedlings starts to appear on the banks of the river.</p></article>",
+    ))
+    previous = service.effective_article_metadata
+    published = []
+
+    def publish():
+        payload = {"url": url, "saved_via": "manual"}
+        if path == "edge":
+            payload["preextracted_content"] = {
+                "title": "New headline", "access_state": "public_full",
+                "blocks": [{"block_type": "paragraph", "plain_text": "Published article."}],
+            }
+        try:
+            response = Client().post(
+                "/v1/library/imports", data=payload, content_type="application/json",
+                HTTP_IDEMPOTENCY_KEY="publish-during-refresh", HTTP_X_WORKER_SECRET="fixture-worker-secret", **headers,
+            )
+            assert response.status_code == 201
+            return response.json()["library_item"]
+        finally:
+            connections.close_all()
+
+    def publish_after_read(snapshot):
+        previous_metadata = previous(snapshot)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            published.append(pool.submit(publish).result(timeout=10))
+        assert published[0]["import_status"] == "ready"
+        return previous_metadata
+
+    monkeypatch.setattr(service, "effective_article_metadata", publish_after_read)
+    entry = service._upsert_public_catalog_item(
+        raw_url=url, title="Older catalog observation", article_access_state="metadata_only",
+    )
+    assert len(published) == 1
+    assert entry.rights_state == "metadata_only"
+    article.refresh_from_db()
+    assert article.access_state == "public_full" and article.title == "New headline"
+    content = auth_client.get(f"/v1/library/items/{published[0]['id']}/content", **headers)
+    assert content.status_code == 200 and "Published article." in content.json()["blocks"][0]["plain_text"]
+
+
+@pytest.mark.django_db
+def test_authorized_media_without_prose_remains_readable(auth_client, users):
+    article = CanonicalArticle.objects.create(
+        canonical_url="https://example.org/gallery", url_hash="gallery", source_domain="example.org",
+        title="Gallery", owner_user=users["alice"], visibility_zone="private", access_state="authorized_full",
+    )
+    item = LibraryItem.objects.create(user=users["alice"], article=article)
+    image = "https://example.org/cover.jpg"
+    article_content_repo.write_article_content(article, markdown_body=f"![Cover]({image})")
+    path = f"/v1/library/items/{item.id}/content"
+    response = auth_client.get(path, **_headers("tok-alice"))
+    assert response.status_code == 200 and response.json()["blocks"][0]["media_ref"] == image
+    assert auth_client.get(path, **_headers("tok-bob")).status_code == 404
+
+
+@pytest.mark.django_db
+def test_failed_json_only_editions_share_one_presence_query_and_keep_publisher_metadata(auth_client, users):
+    expected = {}
+    for index in range(6):
+        url, key = canonicalize_url(f"https://example.org/legacy-{index}")
+        stored = index % 2 == 0
+        article = CanonicalArticle.objects.create(
+            canonical_url=url, url_hash=key, source_domain="example.org",
+            title="Server Error" if stored else "Publisher headline", authors=["Reporter"],
+            access_state="paywall_preview" if index < 2 else "fetch_failed",
+            fallback_reason="paywall_401_403" if index < 2 else "parse_failed",
+            content_json={"blocks": []} if stored else None,
+        )
+        item = LibraryItem.objects.create(user=users["alice"], article=article, import_status="failed")
+        expected[str(item.id)] = (url, []) if stored else ("Publisher headline", ["Reporter"])
+    headers = _headers("tok-alice")
+    with CaptureQueriesContext(connection) as queries:
+        rows = auth_client.get("/v1/library/items", **headers).json()["items"]
+    assert len(queries) <= 2
+    assert all("content_json" not in q["sql"].lower().split(" from ")[0] for q in queries)
+    assert {row["id"]: (row["article"]["title"], row["article"]["authors"]) for row in rows} == expected
+    for item_id, (title, _) in expected.items():
+        assert auth_client.get(f"/v1/library/items/{item_id}", **headers).json()["article"]["title"] == title
+    assert not auth_client.get("/v1/library/items", {"q": "Server Error"}, **headers).json()["items"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored", [False, True])
+def test_failed_edition_search_history_and_export_use_the_same_metadata(auth_client, users, stored):
+    user = users["alice"]
+    url, key = canonicalize_url("https://example.org/search")
+    article = CanonicalArticle.objects.create(
+        canonical_url=url, url_hash=key, source_domain="example.org", title="Server Error" if stored else "Publisher headline",
+        authors=["Reporter"], access_state="fetch_failed", fallback_reason="parse_failed", detected_language="fr",
+        content_json={"blocks": []} if stored else None,
+    )
+    item = LibraryItem.objects.create(user=user, article=article, import_status="failed")
+    Note.objects.create(user=user, library_item=item, body="Private thought")
+    ReadingHistoryEvent.objects.create(
+        user=user, library_item=item, verified_article=article, event_type="read_session",
+        duration_seconds=35, occurred_at=datetime.now(UTC),
+    )
+    title, authors = (url, []) if stored else ("Publisher headline", ["Reporter"])
+    headers = _headers("tok-alice")
+    assert auth_client.get("/v1/sync/search", {"q": "Server Error"}, **headers).json()["hits"] == []
+    hits = auth_client.get("/v1/sync/search", {"q": "Private thought"}, **headers).json()["hits"]
+    assert [(hit["title"], hit["authors"]) for hit in hits] == [(title, authors)]
+    recent = auth_client.get("/v1/sync/snapshot", {"entity_type": "recent_read"}, **headers).json()["items"]
+    assert [row["title"] for row in recent] == [title]
+    job, _ = create_and_build_export(user=user, idempotency_key="failed-edition-export")
+    with zipfile.ZipFile(io.BytesIO(export_archive_store.get_bytes(job.r2_object_key))) as archive:
+        exported = json.loads(archive.read("library.json"))[0]["article"]
+        assert (exported["title"], exported["authors"]) == (title, authors)
+        assert exported["detected_language"] == ("und" if stored else "fr")
+        name = next(name for name in archive.namelist() if name.endswith(".md"))
+        assert "server-error" not in name
+        assert f"# {title}" in archive.read(name).decode()
 
 
 @pytest.mark.django_db
@@ -1007,10 +1969,13 @@ def test_existing_readable_import_reuses_owner_copy_without_writes(auth_client, 
     content_before = CanonicalArticle.objects.filter(pk=article.pk).values().get()
 
     def forbid_extraction(*args, **kwargs):
-        pytest.fail("existing-save lookup must not invoke extraction or write content")
+        pytest.fail("existing-save lookup must not invoke extraction or touch object storage")
 
     monkeypatch.setattr("apps.library.api.mark_import_job_extracted", forbid_extraction)
     monkeypatch.setattr(content_store, "put_text", forbid_extraction)
+    monkeypatch.setattr(content_store, "get_text", forbid_extraction)
+    monkeypatch.setattr(content_store, "head_object", forbid_extraction)
+    monkeypatch.setattr(content_store, "iter_prefix", forbid_extraction)
 
     hit = lookup()
     assert hit.status_code == 200

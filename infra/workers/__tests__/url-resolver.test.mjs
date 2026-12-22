@@ -283,6 +283,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(request.url).pathname;
       containerPaths.push(path);
+      if (path.endsWith("/existing-readable")) return Response.json({code:"not_found"},{status:404,headers:{"X-ReaderPod-Import-Lookup":"miss"}});
       assert.equal(path, "/v1/library/imports");
       assert.equal((await request.json()).url, APPLE_NEWS_WSJ_URL);
       return Response.json({ deduplicated: false }, { status: 201 });
@@ -310,7 +311,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       assert.equal((await pending).status, 201);
       releaseWrapper();
       await new Promise((resolve) => setImmediate(resolve));
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, ["/v1/library/imports/existing-readable","/v1/library/imports"]);
       assert.deepEqual(originPaths, [APPLE_NEWS_WSJ_URL]);
     } finally {
       releaseWrapper();
@@ -355,7 +356,8 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
       if (proof) return proof;
       const path = new URL(req.url).pathname;
       containerPaths.push(path);
-      assert.equal(path, "/v1/library/imports", "known wrapper must resolve normally without attempting stored replay");
+      if (path.endsWith("/existing-readable")) return Response.json({code:"not_found"},{status:404,headers:{"X-ReaderPod-Import-Lookup":"miss"}});
+      assert.equal(path, "/v1/library/imports", "an unknown wrapper still requires final-host policy");
       captured.push({
         workerSecret: req.headers.get("X-Worker-Secret"),
         body: JSON.parse(await req.text()),
@@ -382,7 +384,7 @@ describe("Issue #37 Unified URL Resolver & Content Quality Gate", () => {
         { waitUntil() {} }
       );
       assert.equal(resp.status, 201);
-      assert.deepEqual(containerPaths, ["/v1/library/imports"]);
+      assert.deepEqual(containerPaths, ["/v1/library/imports/existing-readable","/v1/library/imports/existing-readable","/v1/library/imports"]);
       assert.equal(captured.length, 1);
       const forwarded = captured[0].body;
       assert.equal(forwarded.url, EXPECTED_WSJ_URL);

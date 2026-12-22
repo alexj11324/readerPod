@@ -2,6 +2,7 @@
 
 from urllib.parse import urlsplit
 
+from apps.discovery.models import DiscoverySource
 from apps.discovery.registry import (
     _PLAIN_ASCII_HOST_RE,
     is_valid_normalized_publisher_domain,
@@ -82,3 +83,14 @@ def directory_feed_key(raw_url: str) -> str:
         return f"{value.scheme}://{host}{suffix}{path}" + (f"?{value.query}" if value.query else "")
     except ValueError:
         return ""
+
+
+def adapter_for_source(source: DiscoverySource) -> str:
+    if source.source_kind == DiscoverySource.SourceKind.HN_API:
+        host = urlsplit(source.feed_url).hostname or ""
+        return "hn_algolia" if host.lower() == "hn.algolia.com" else "hn_api"
+    if source.source_kind == DiscoverySource.SourceKind.PODCAST_CHART:
+        return "apple_podcasts_episodes"
+    if source.source_kind == DiscoverySource.SourceKind.X_RANKING_FEED:
+        return "xworkmind_ranking"
+    return "rss"

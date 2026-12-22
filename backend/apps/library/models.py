@@ -121,6 +121,16 @@ class LibraryItem(models.Model):
     archived_at = models.DateTimeField(null=True, blank=True)
 
     @property
+    def client_saved_via(self) -> str:
+        if self.saved_via == "browser_extension":
+            return (
+                self.SavedVia.AUTHORIZED_WEB
+                if self.article.visibility_zone == CanonicalArticle.VisibilityZone.PRIVATE
+                else self.SavedVia.SHARE_EXTENSION
+            )
+        return self.saved_via
+
+    @property
     def is_completed(self) -> bool:
         return self.read_completed if self.read_completed is not None else self.progress_ratio == 1.0
 

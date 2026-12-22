@@ -376,3 +376,28 @@ it("acks an already queued Substack continuation without scheduling or fetching 
   assert.deepEqual(queue.sent, []);
   assert.equal(transport.mock.callCount(), 0);
 });
+
+it("previously queued author and cover enrichment cannot fetch an accepted article", async t => {
+  const { backfillMissingArticleCovers } = await import("../authors.ts");
+  const { PUBLISHED_READING_KEY } = await import("../public-reading.ts");
+  const bucket = createCasMemoryR2();
+  const old = "https://" + baseBody.domain + "/articles/accepted";
+  const fresh = "https://" + baseBody.domain + "/articles/pending";
+  await bucket.put(PUBLISHED_READING_KEY,JSON.stringify({automated:true,items:[
+    { canonical_url:old, content_kind:"article", jev_assessed:true, jev_triage_action:"pass",
+      jev_content_format:"standalone_essay_or_report" },
+  ]}));
+  const calls = [];
+  t.mock.method(globalThis,"fetch",async input => {
+    calls.push(String(input));
+    return new Response(null,{status:404});
+  });
+  const result = await handleAuthorEnrichQueue([mkMsg({...baseBody,articleUrl:old,trigger:"discover_refresh"})],
+    { CONTENT_BUCKET:bucket, IMPORT_QUEUE:captureQueue() }, createWaitUntilCtx());
+  assert.equal(result.succeeded,1);
+  assert.ok(!calls.includes(old));
+  calls.length = 0;
+  const articles = [old + "/?utm_source=feed",fresh].map(url => ({url,title:"Example",cover_image_url:null}));
+  await backfillMissingArticleCovers(articles,{bucket});
+  assert.deepEqual(calls,[fresh]);
+});
