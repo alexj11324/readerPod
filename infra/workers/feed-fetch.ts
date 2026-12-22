@@ -47,6 +47,9 @@ import {
 export const FEED_FETCH_CONTRACT_VERSION = 1 as const;
 export const RSSHUB_FEED_CACHE_PREFIX = "feeds/rsshub-cache/v1/";
 export const RSSHUB_FEED_CACHE_TTL_MS = 15 * 60 * 1000;
+export const RSSHUB_FEED_STALE_TTL_MS = 24 * 60 * 60 * 1000;
+export const RSSHUB_STALE_REVALIDATE_SOFT_TIMEOUT_MS = 4_000;
+export const FEED_CACHE_STATUS_HEADER = "X-ReaderPod-Feed-Cache";
 const FEED_FETCH_TIMEOUT_MS = 12_000;
 export const RSSHUB_FETCH_TIMEOUT_MS = 28_000;
 const FEED_DISCOVERY_CANDIDATE_TIMEOUT_MS = 8_000;
@@ -152,6 +155,12 @@ export interface EdgeFeedFetchErrorResponse {
 }
 
 export interface FeedFetchEnv extends RssHubEnv, PostHogEnv {}
+
+export type FeedCacheStatus = "HIT" | "STALE" | "MISS";
+
+export interface HandleFeedFetchOptions {
+  staleRevalidateSoftTimeoutMs?: number;
+}
 
 /**
  * Accepts a safe client-provided `X-Request-Id` (`^[A-Za-z0-9_-]{8,64}$`) or generates a fresh UUIDv4.
@@ -567,6 +576,7 @@ function buildSuccessResponse(
   options: {
     siteUrlOverride?: string | null;
     discoveredVia?: "rsshub_radar";
+    cacheStatus?: FeedCacheStatus;
   } = {}
 ): Response {
   const payload: EdgeFeedFetchResponse = {
@@ -592,12 +602,16 @@ function buildSuccessResponse(
     ...(options.discoveredVia ? { discovered_via: options.discoveredVia } : {}),
     entries: doc.entries.map(mapCanonicalEntry),
   };
+  const headers: Record<string, string> = {
+    "Cache-Control": options.cacheStatus === "STALE" ? "no-store" : "private, max-age=60",
+    "X-Request-Id": requestId,
+  };
+  if (options.cacheStatus) {
+    headers[FEED_CACHE_STATUS_HEADER] = options.cacheStatus;
+  }
   return Response.json(payload, {
     status: 200,
-    headers: {
-      "Cache-Control": "private, max-age=60",
-      "X-Request-Id": requestId,
-    },
+    headers,
   });
 }
 
@@ -611,6 +625,29 @@ interface CachedRssHubFeedPayload {
   document: CanonicalFeedDocument;
 }
 
+interface RssHubFeedCacheReadResult {
+  entry: CachedRssHubFeedPayload;
+  freshness: "fresh" | "stale";
+}
+
+type RssHubLiveFetchResult =
+  | {
+      ok: true;
+      cachedPayload: CachedRssHubFeedPayload;
+      contentType: string;
+    }
+  | {
+      ok: false;
+      status: number;
+      category: FeedFetchErrorCategory;
+      message: string;
+      upstreamStatus: number | null;
+      retryAfterSeconds: number | null;
+    };
+
+const SOFT_TIMEOUT_SENTINEL = Symbol("rsshub_soft_timeout");
+const inFlightRssHubRefreshes = new Map<string, Promise<RssHubLiveFetchResult>>();
+
 export async function buildRssHubFeedCacheKey(canonicalRssHubUrl: string): Promise<string> {
   const hash = await sha256Hex(canonicalRssHubUrl.toLowerCase());
   return `${RSSHUB_FEED_CACHE_PREFIX}${hash}.json`;
@@ -619,7 +656,7 @@ export async function buildRssHubFeedCacheKey(canonicalRssHubUrl: string): Promi
 async function readRssHubFeedCache(
   env: FeedFetchEnv | undefined,
   canonicalRssHubUrl: string
-): Promise<CachedRssHubFeedPayload | null> {
+): Promise<RssHubFeedCacheReadResult | null> {
   const bucket = env?.CONTENT_BUCKET;
   if (!bucket) return null;
   try {
@@ -629,11 +666,17 @@ async function readRssHubFeedCache(
     const parsed = (await obj.json()) as Partial<CachedRssHubFeedPayload>;
     if (
       typeof parsed?.cached_at === "number" &&
-      Date.now() - parsed.cached_at < RSSHUB_FEED_CACHE_TTL_MS &&
+      Number.isFinite(parsed.cached_at) &&
       parsed.document &&
       Array.isArray(parsed.document.entries)
     ) {
-      return parsed as CachedRssHubFeedPayload;
+      const ageMs = Date.now() - parsed.cached_at;
+      if (ageMs >= -60_000 && ageMs <= RSSHUB_FEED_CACHE_TTL_MS) {
+        return { entry: parsed as CachedRssHubFeedPayload, freshness: "fresh" };
+      }
+      if (ageMs > RSSHUB_FEED_CACHE_TTL_MS && ageMs <= RSSHUB_FEED_STALE_TTL_MS) {
+        return { entry: parsed as CachedRssHubFeedPayload, freshness: "stale" };
+      }
     }
   } catch {
     // Ignore corrupted cache entries and fall through to live fetch
@@ -838,6 +881,161 @@ export async function fetchRawRssHubRoute(
   };
 }
 
+function buildRssHubCachedSuccessResponse(
+  entry: CachedRssHubFeedPayload,
+  requestedUrl: string,
+  resolvedUrl: string,
+  maxEntries: number,
+  requestId: string,
+  options: {
+    discoveredVia?: "rsshub_radar";
+    cacheStatus: FeedCacheStatus;
+    contentType?: string;
+  }
+): Response {
+  const slicedDoc: CanonicalFeedDocument = {
+    ...entry.document,
+    entries: entry.document.entries.slice(0, maxEntries),
+  };
+  const upstreamMeta: UpstreamFetchResult = {
+    ok: true,
+    status: entry.upstream_status,
+    finalUrl: resolvedUrl,
+    contentType: options.contentType ?? "application/xml",
+    etag: entry.etag,
+    lastModified: entry.last_modified,
+    retryAfterSeconds: null,
+    body: "",
+  };
+  return buildSuccessResponse(slicedDoc, requestedUrl, resolvedUrl, upstreamMeta, requestId, {
+    siteUrlOverride: entry.site_url,
+    discoveredVia: options.discoveredVia,
+    cacheStatus: options.cacheStatus,
+  });
+}
+
+async function fetchAndCacheRssHubRoute(
+  route: ParsedRssHubRoute,
+  env: FeedFetchEnv | undefined
+): Promise<RssHubLiveFetchResult> {
+  try {
+    // Fetch live XML/Atom/JSON from RssHubContainer or RSSHUB_BASE_URL.
+    const rawResult = await fetchRawRssHubRoute(route, env);
+    if (!rawResult.ok) {
+      return {
+        ok: false,
+        status: rawResult.status,
+        category: rawResult.category,
+        message: rawResult.message,
+        upstreamStatus: rawResult.upstreamStatus,
+        retryAfterSeconds: rawResult.retryAfterSeconds,
+      };
+    }
+
+    // Derive canonical upstream HTTPS site_url BEFORE calling parseCanonicalFeed so
+    // relative & protocol-relative URLs (e.g. //cdnfile.sspai.com/...) resolve to valid HTTPS.
+    const rawHeaderSiteUrl = extractRawFeedSiteUrl(rawResult.body);
+    const initialOrigin = resolveRssHubUpstreamOrigin(route.namespace, rawHeaderSiteUrl);
+    const parseBaseUrl = initialOrigin.siteUrl || "https://example.invalid/";
+
+    const parsedDoc = parseCanonicalFeed(rawResult.body, parseBaseUrl, {
+      contentType: rawResult.contentType,
+      maxEntries: 100,
+    });
+    if (!parsedDoc || (parsedDoc.entries.length === 0 && !parsedDoc.title)) {
+      return {
+        ok: false,
+        status: 422,
+        category: "parse_failed",
+        message: "The RSSHub response could not be parsed as a valid RSS, Atom, or JSON Feed.",
+        upstreamStatus: rawResult.status,
+        retryAfterSeconds: null,
+      };
+    }
+
+    const finalOrigin = resolveRssHubUpstreamOrigin(
+      route.namespace,
+      parsedDoc.site_url || rawHeaderSiteUrl
+    );
+    const normalizedSiteUrl = finalOrigin.siteUrl;
+    const canonicalDoc: CanonicalFeedDocument = {
+      ...parsedDoc,
+      feed_url: route.canonicalUrl,
+      base_url: normalizedSiteUrl || parsedDoc.base_url,
+      site_url: normalizedSiteUrl,
+    };
+
+    const cachedPayload: CachedRssHubFeedPayload = {
+      cached_at: Date.now(),
+      resolved_feed_url: route.canonicalUrl,
+      site_url: normalizedSiteUrl,
+      upstream_status: rawResult.status,
+      etag: rawResult.etag,
+      last_modified: rawResult.lastModified,
+      document: canonicalDoc,
+    };
+
+    // Persist full parsed document (up to 100 entries) in R2 before clearing single-flight
+    // so subsequent requests observe the refreshed cache immediately.
+    await writeRssHubFeedCache(env, route.canonicalUrl, cachedPayload);
+
+    return {
+      ok: true,
+      cachedPayload,
+      contentType: rawResult.contentType,
+    };
+  } catch {
+    return {
+      ok: false,
+      status: 503,
+      category: "rsshub_unavailable",
+      message: "RSSHub container is currently unavailable.",
+      upstreamStatus: null,
+      retryAfterSeconds: null,
+    };
+  }
+}
+
+function getOrStartRssHubRefresh(
+  route: ParsedRssHubRoute,
+  env: FeedFetchEnv | undefined,
+  ctx: ExecutionContext | undefined
+): Promise<RssHubLiveFetchResult> {
+  const flightKey = route.canonicalUrl;
+  const existing = inFlightRssHubRefreshes.get(flightKey);
+  if (existing) return existing;
+
+  const created = fetchAndCacheRssHubRoute(route, env).finally(() => {
+    if (inFlightRssHubRefreshes.get(flightKey) === created) {
+      inFlightRssHubRefreshes.delete(flightKey);
+    }
+  });
+  inFlightRssHubRefreshes.set(flightKey, created);
+  // Anchor the flight creator's IoContext synchronously before yielding so client disconnect or
+  // early soft-timeout return cannot abort shared DO/R2 I/O while a concurrent joiner awaits it.
+  if (typeof ctx?.waitUntil === "function") {
+    ctx.waitUntil(created.then(() => undefined, () => undefined));
+  }
+  return created;
+}
+
+async function raceWithSoftTimeout<T>(
+  promise: Promise<T>,
+  softTimeoutMs: number
+): Promise<T | typeof SOFT_TIMEOUT_SENTINEL> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<typeof SOFT_TIMEOUT_SENTINEL>((resolve) => {
+    timer = setTimeout(() => resolve(SOFT_TIMEOUT_SENTINEL), softTimeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 async function resolveRssHubFeed(
   route: ParsedRssHubRoute,
   requestedUrl: string,
@@ -846,125 +1044,125 @@ async function resolveRssHubFeed(
   ctx: ExecutionContext | undefined,
   requestId: string,
   startedAt: number,
+  softTimeoutMs: number,
   discoveredVia?: "rsshub_radar"
 ): Promise<Response> {
-  // 1. Check 15-minute R2 parsed-feed cache first so popular routes don't wake RssHubContainer repeatedly.
+  // 1. Check R2 parsed-feed cache (fresh <= 15m, stale-while-revalidate / stale-if-error <= 24h).
   const cached = await readRssHubFeedCache(env, route.canonicalUrl);
-  if (cached) {
-    const slicedDoc: CanonicalFeedDocument = {
-      ...cached.document,
-      entries: cached.document.entries.slice(0, maxEntries),
-    };
-    const fakeUpstream: UpstreamFetchResult = {
-      ok: true,
-      status: cached.upstream_status,
-      finalUrl: route.canonicalUrl,
-      contentType: "application/xml",
-      etag: cached.etag,
-      lastModified: cached.last_modified,
-      retryAfterSeconds: null,
-      body: "",
-    };
-    return buildSuccessResponse(slicedDoc, requestedUrl, route.canonicalUrl, fakeUpstream, requestId, {
-      siteUrlOverride: cached.site_url,
-      discoveredVia,
-    });
-  }
-
-  // 2. Fetch live XML/Atom/JSON from RssHubContainer or RSSHUB_BASE_URL.
-  const rawResult = await fetchRawRssHubRoute(route, env);
-  if (!rawResult.ok) {
-    recordFeedFetchFailure(env, ctx, {
-      errorCode: rawResult.category,
-      isRssHub: true,
-      startedAt,
-      upstreamStatus: rawResult.upstreamStatus,
-      httpStatus: rawResult.status,
+  if (cached?.freshness === "fresh") {
+    return buildRssHubCachedSuccessResponse(
+      cached.entry,
+      requestedUrl,
+      route.canonicalUrl,
+      maxEntries,
       requestId,
-      discoveredVia,
-    });
-    return errorJson(rawResult.status, rawResult.category, rawResult.message, requestId, {
-      upstreamStatus: rawResult.upstreamStatus,
-      retryAfterSeconds: rawResult.retryAfterSeconds,
-    });
+      {
+        discoveredVia,
+        cacheStatus: "HIT",
+      }
+    );
   }
 
-  // 3. Derive canonical upstream HTTPS site_url BEFORE calling parseCanonicalFeed so
-  //    relative & protocol-relative URLs (e.g. //cdnfile.sspai.com/...) resolve to valid HTTPS.
-  const rawHeaderSiteUrl = extractRawFeedSiteUrl(rawResult.body);
-  const initialOrigin = resolveRssHubUpstreamOrigin(route.namespace, rawHeaderSiteUrl);
-  const parseBaseUrl = initialOrigin.siteUrl || "https://example.invalid/";
-
-  const parsedDoc = parseCanonicalFeed(rawResult.body, parseBaseUrl, {
-    contentType: rawResult.contentType,
-    maxEntries: 100,
-  });
-  if (!parsedDoc || (parsedDoc.entries.length === 0 && !parsedDoc.title)) {
+  // If no RSSHub transport is configured, serve stale cache if available or fail closed without
+  // registering a single-flight refresh or extra ctx.waitUntil task.
+  if (resolveRssHubTransport(env).kind === "none") {
+    if (cached?.freshness === "stale") {
+      return buildRssHubCachedSuccessResponse(
+        cached.entry,
+        requestedUrl,
+        route.canonicalUrl,
+        maxEntries,
+        requestId,
+        {
+          discoveredVia,
+          cacheStatus: "STALE",
+        }
+      );
+    }
     recordFeedFetchFailure(env, ctx, {
-      errorCode: "parse_failed",
+      errorCode: "rsshub_unavailable",
       isRssHub: true,
       startedAt,
-      upstreamStatus: rawResult.status,
-      httpStatus: 422,
+      upstreamStatus: null,
+      httpStatus: 503,
       requestId,
       discoveredVia,
     });
     return errorJson(
-      422,
-      "parse_failed",
-      "The RSSHub response could not be parsed as a valid RSS, Atom, or JSON Feed.",
-      requestId,
-      { upstreamStatus: rawResult.status }
+      503,
+      "rsshub_unavailable",
+      "RSSHub feed transport is not configured in this environment.",
+      requestId
     );
   }
 
-  const finalOrigin = resolveRssHubUpstreamOrigin(
-    route.namespace,
-    parsedDoc.site_url || rawHeaderSiteUrl
-  );
-  const normalizedSiteUrl = finalOrigin.siteUrl;
-  const canonicalDoc: CanonicalFeedDocument = {
-    ...parsedDoc,
-    feed_url: route.canonicalUrl,
-    base_url: normalizedSiteUrl || parsedDoc.base_url,
-    site_url: normalizedSiteUrl,
-  };
+  // 2. Stale cache (15m < age <= 24h): trigger single-flight live refresh (creator anchors
+  //    ctx.waitUntil inside getOrStartRssHubRefresh) and race against a short soft timeout so
+  //    cold-booting containers or transient upstream failures serve valid stale entries promptly
+  //    while R2 refreshes cleanly in the background.
+  if (cached?.freshness === "stale") {
+    const refreshPromise = getOrStartRssHubRefresh(route, env, ctx);
 
-  // 4. Persist full parsed document (up to 100 entries) in 15m R2 cache.
-  const cacheWrite = writeRssHubFeedCache(env, route.canonicalUrl, {
-    cached_at: Date.now(),
-    resolved_feed_url: route.canonicalUrl,
-    site_url: normalizedSiteUrl,
-    upstream_status: rawResult.status,
-    etag: rawResult.etag,
-    last_modified: rawResult.lastModified,
-    document: canonicalDoc,
-  });
-  if (typeof ctx?.waitUntil === "function") {
-    ctx.waitUntil(cacheWrite);
-  } else {
-    await cacheWrite;
+    const raced = await raceWithSoftTimeout(refreshPromise, softTimeoutMs);
+    if (raced !== SOFT_TIMEOUT_SENTINEL && raced.ok) {
+      return buildRssHubCachedSuccessResponse(
+        raced.cachedPayload,
+        requestedUrl,
+        route.canonicalUrl,
+        maxEntries,
+        requestId,
+        {
+          discoveredVia,
+          cacheStatus: "MISS",
+          contentType: raced.contentType,
+        }
+      );
+    }
+
+    return buildRssHubCachedSuccessResponse(
+      cached.entry,
+      requestedUrl,
+      route.canonicalUrl,
+      maxEntries,
+      requestId,
+      {
+        discoveredVia,
+        cacheStatus: "STALE",
+      }
+    );
   }
 
-  const slicedDoc: CanonicalFeedDocument = {
-    ...canonicalDoc,
-    entries: canonicalDoc.entries.slice(0, maxEntries),
-  };
-  const upstreamMeta: UpstreamFetchResult = {
-    ok: true,
-    status: rawResult.status,
-    finalUrl: route.canonicalUrl,
-    contentType: rawResult.contentType,
-    etag: rawResult.etag,
-    lastModified: rawResult.lastModified,
-    retryAfterSeconds: null,
-    body: "",
-  };
+  // 3. Cold miss or expired (> 24h): wait the full RSSHUB_FETCH_TIMEOUT_MS so first-time subscribes
+  //    succeed cleanly and genuine uncached failures return honest errors + telemetry.
+  const liveResult = await getOrStartRssHubRefresh(route, env, ctx);
+  if (!liveResult.ok) {
+    recordFeedFetchFailure(env, ctx, {
+      errorCode: liveResult.category,
+      isRssHub: true,
+      startedAt,
+      upstreamStatus: liveResult.upstreamStatus,
+      httpStatus: liveResult.status,
+      requestId,
+      discoveredVia,
+    });
+    return errorJson(liveResult.status, liveResult.category, liveResult.message, requestId, {
+      upstreamStatus: liveResult.upstreamStatus,
+      retryAfterSeconds: liveResult.retryAfterSeconds,
+    });
+  }
 
-  return buildSuccessResponse(slicedDoc, requestedUrl, route.canonicalUrl, upstreamMeta, requestId, {
-    siteUrlOverride: normalizedSiteUrl,
-    discoveredVia,
-  });
+  return buildRssHubCachedSuccessResponse(
+    liveResult.cachedPayload,
+    requestedUrl,
+    route.canonicalUrl,
+    maxEntries,
+    requestId,
+    {
+      discoveredVia,
+      cacheStatus: "MISS",
+      contentType: liveResult.contentType,
+    }
+  );
 }
 
 async function discoverRssHubRadarFallbackRoute(
@@ -1006,10 +1204,17 @@ async function discoverRssHubRadarFallbackRoute(
 export async function handleFeedFetch(
   request: Request,
   env?: FeedFetchEnv,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options?: HandleFeedFetchOptions
 ): Promise<Response> {
   const startedAt = Date.now();
   const requestId = resolveSafeRequestId(request);
+  const softTimeoutMs =
+    typeof options?.staleRevalidateSoftTimeoutMs === "number" &&
+    Number.isFinite(options.staleRevalidateSoftTimeoutMs) &&
+    options.staleRevalidateSoftTimeoutMs >= 0
+      ? options.staleRevalidateSoftTimeoutMs
+      : RSSHUB_STALE_REVALIDATE_SOFT_TIMEOUT_MS;
   const fail = (
     status: number,
     category: FeedFetchErrorCategory,
@@ -1056,7 +1261,7 @@ export async function handleFeedFetch(
         { isRssHub: true }
       );
     }
-    return resolveRssHubFeed(parsedRoute, rawUrl, maxEntries, env, ctx, requestId, startedAt);
+    return resolveRssHubFeed(parsedRoute, rawUrl, maxEntries, env, ctx, requestId, startedAt, softTimeoutMs);
   }
 
   try {
@@ -1158,7 +1363,17 @@ export async function handleFeedFetch(
     // Step 3: Zero-wake R2 Radar + protocol-adapter fallback when HTML has no native <link rel="alternate">.
     const radarRoute = await discoverRssHubRadarFallbackRoute(initial.finalUrl, env);
     if (radarRoute) {
-      return resolveRssHubFeed(radarRoute, rawUrl, maxEntries, env, ctx, requestId, startedAt, "rsshub_radar");
+      return resolveRssHubFeed(
+        radarRoute,
+        rawUrl,
+        maxEntries,
+        env,
+        ctx,
+        requestId,
+        startedAt,
+        softTimeoutMs,
+        "rsshub_radar"
+      );
     }
 
     return fail(
