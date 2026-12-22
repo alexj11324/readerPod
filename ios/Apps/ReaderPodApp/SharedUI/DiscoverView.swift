@@ -84,6 +84,18 @@ public struct DiscoverView: View {
     @State private var toastDismissTask: Task<Void, Never>? = nil
     @State private var imagePrefetchCoordinator = ImagePrefetchCoordinator()
     @State private var isDiscoverVisible: Bool = false
+    @State private var lastHandledInteractiveErrorRevision: Int
+
+    static func consumeInteractiveErrorRevision(
+        _ newRevision: Int,
+        lastHandledRevision: inout Int,
+        isDiscoverVisible: Bool,
+        isRestoringHiddenPicks: Bool
+    ) -> Bool {
+        guard newRevision != lastHandledRevision else { return false }
+        lastHandledRevision = newRevision
+        return isDiscoverVisible && !isRestoringHiddenPicks
+    }
 
     public init(
         store: ReaderPodAppStore,
@@ -93,6 +105,7 @@ public struct DiscoverView: View {
         self.store = store
         self.usesSplitDetailSelection = usesSplitDetailSelection
         self.forceProGatePreview = forceProGatePreview
+        self._lastHandledInteractiveErrorRevision = State(initialValue: store.discoverInteractiveErrorRevision)
     }
 
     private var isDiscoverLocked: Bool {
@@ -311,6 +324,21 @@ public struct DiscoverView: View {
                 if isDiscoverVisible {
                     triggerStaleRefreshIfNeeded()
                 }
+            }
+        }
+        .onChange(of: store.discoverInteractiveErrorRevision) { _, newRevision in
+            if Self.consumeInteractiveErrorRevision(
+                newRevision,
+                lastHandledRevision: &lastHandledInteractiveErrorRevision,
+                isDiscoverVisible: isDiscoverVisible,
+                isRestoringHiddenPicks: isRestoringHiddenPicks
+            ) {
+                presentDiscoverErrorToastIfNeeded()
+            }
+        }
+        .onChange(of: store.discoverErrorMessage) { _, newMessage in
+            if newMessage == nil, activeToast?.isError == true {
+                dismissActiveToast()
             }
         }
         .onDisappear {
@@ -595,23 +623,29 @@ public struct DiscoverView: View {
     }
 
     private func performInteractiveRefresh() async {
+        if activeToast?.isError == true {
+            dismissActiveToast()
+        }
         retryFailedCoverImages()
         await store.fetchDiscoverFromCloud(forceRefresh: true)
-        guard !Task.isCancelled else { return }
-        if !allVisibleCards.isEmpty,
-           let errorMessage = store.discoverErrorMessage,
-           !errorMessage.isEmpty,
-           store.discoverErrorCategory?.shouldPresentToUser != false {
-            let category = store.discoverErrorCategory
-            let presentation = category?.presentation(context: .discover)
-            let symbol = (category?.systemImage.isEmpty == false ? category?.systemImage : nil) ?? "exclamationmark.triangle.fill"
-            let action: DiscoverToastState.Action? = {
-                if presentation?.requiresSignIn == true { return .signIn }
-                if presentation?.isRetryable == true { return .retry }
-                return nil
-            }()
-            showFeedbackToast(errorMessage, systemImage: symbol, isError: true, action: action)
+    }
+
+    private func presentDiscoverErrorToastIfNeeded() {
+        guard !allVisibleCards.isEmpty,
+              let errorMessage = store.discoverErrorMessage,
+              !errorMessage.isEmpty,
+              store.discoverErrorCategory?.shouldPresentToUser != false else {
+            return
         }
+        let category = store.discoverErrorCategory
+        let presentation = category?.presentation(context: .discover)
+        let symbol = (category?.systemImage.isEmpty == false ? category?.systemImage : nil) ?? "exclamationmark.triangle.fill"
+        let action: DiscoverToastState.Action? = {
+            if presentation?.requiresSignIn == true { return .signIn }
+            if presentation?.isRetryable == true { return .retry }
+            return nil
+        }()
+        showFeedbackToast(errorMessage, systemImage: symbol, isError: true, action: action)
     }
 
     private func presentSignInFlow() {
@@ -682,17 +716,13 @@ public struct DiscoverView: View {
 
         let resetSucceeded = await store.resetDiscoverHiddenPreferences()
         await store.fetchDiscoverFromCloud(forceRefresh: true)
+        lastHandledInteractiveErrorRevision = store.discoverInteractiveErrorRevision
 
-        if !allVisibleCards.isEmpty, let errorMessage = store.discoverErrorMessage, !errorMessage.isEmpty {
-            let category = store.discoverErrorCategory
-            let presentation = category?.presentation(context: .discover)
-            let symbol = (category?.systemImage.isEmpty == false ? category?.systemImage : nil) ?? "exclamationmark.triangle.fill"
-            let action: DiscoverToastState.Action? = {
-                if presentation?.requiresSignIn == true { return .signIn }
-                if presentation?.isRetryable == true { return .retry }
-                return nil
-            }()
-            showFeedbackToast(errorMessage, systemImage: symbol, isError: true, action: action)
+        if !allVisibleCards.isEmpty,
+           let errorMessage = store.discoverErrorMessage,
+           !errorMessage.isEmpty,
+           store.discoverErrorCategory?.shouldPresentToUser != false {
+            presentDiscoverErrorToastIfNeeded()
         } else if resetSucceeded {
             showFeedbackToast(String(localized: "Restored hidden picks"))
         } else {
