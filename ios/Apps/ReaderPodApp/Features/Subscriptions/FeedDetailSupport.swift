@@ -29,13 +29,126 @@ struct SoftBlueFollowPill: View {
 
 enum FeedURLMatcher {
     static func normalize(_ urlString: String) -> String {
-        var normalized = urlString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        while normalized.hasSuffix("/") {
-            normalized.removeLast()
+        CanonicalURLNormalizer.normalizedKey(urlString)
+    }
+
+    /// Defensively collapses duplicate public library items sharing the same canonical URL key
+    /// or `(domain, normalizedTitle)` key within the 7-day publication window so `FeedDetailView`
+    /// never renders side-by-side duplicates while preserving Zone C/imported items and distinct
+    /// recurring series posts published weeks apart.
+    static func deduplicatedMatchingItems(_ items: [LibraryItemViewModel]) -> [LibraryItemViewModel] {
+        guard items.count > 1 else { return items }
+
+        func richness(_ item: LibraryItemViewModel) -> (Int, Int, Int, Int, Double, TimeInterval) {
+            let isVerifiedFull = (item.bodyCompleteness == .full && !item.blocks.isEmpty) ? 1 : 0
+            let totalChars = item.blocks.reduce(0) { $0 + $1.plainText.count }
+            return (
+                isVerifiedFull,
+                item.blocks.count,
+                totalChars,
+                item.estimatedMinutes,
+                item.progressRatio,
+                (item.publishedAt ?? item.savedAt).timeIntervalSince1970
+            )
         }
-        return normalized
+
+        var kept: [LibraryItemViewModel] = []
+        kept.reserveCapacity(items.count)
+        var urlIndex: [String: Int] = [:]
+        var titleIndices: [String: [Int]] = [:]
+
+        for candidate in items {
+            if ReaderPodAppStore.isProtectedPrivateOrAuthorizedItem(candidate) {
+                kept.append(candidate)
+                continue
+            }
+            let urlKey = CanonicalURLNormalizer.normalizedKey(candidate.canonicalURL)
+            let titleKey = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: candidate.title,
+                domain: candidate.sourceDomain,
+                sourceType: candidate.sourceType
+            )
+            let urlMatchIdx = !urlKey.isEmpty ? urlIndex[urlKey] : nil
+            let titleMatchIdx: Int? = titleKey.flatMap { key in
+                titleIndices[key]?.first(where: { idx in
+                    let existing = kept[idx]
+                    return ReaderPodAppStore.areDatesWithinTitleDedupWindow(
+                        lhsPublishedAt: candidate.publishedAt,
+                        lhsFallbackDate: candidate.savedAt,
+                        rhsPublishedAt: existing.publishedAt,
+                        rhsFallbackDate: existing.savedAt
+                    )
+                })
+            }
+            if let idx = urlMatchIdx ?? titleMatchIdx {
+                if richness(candidate) > richness(kept[idx]) {
+                    kept[idx] = candidate
+                }
+                if !urlKey.isEmpty { urlIndex[urlKey] = idx }
+                if let titleKey, !(titleIndices[titleKey]?.contains(idx) ?? false) {
+                    titleIndices[titleKey, default: []].append(idx)
+                }
+            } else {
+                let newIdx = kept.count
+                kept.append(candidate)
+                if !urlKey.isEmpty { urlIndex[urlKey] = newIdx }
+                if let titleKey { titleIndices[titleKey, default: []].append(newIdx) }
+            }
+        }
+        return kept
+    }
+
+    static func deduplicatedPreviewEntries(
+        _ previewEntries: [RSSFeedEntry],
+        excluding matched: [LibraryItemViewModel],
+        targetDomain: String
+    ) -> [RSSFeedEntry] {
+        var seenURLs = Set(matched.map { CanonicalURLNormalizer.normalizedKey($0.canonicalURL) }.filter { !$0.isEmpty })
+        var seenDatesByTitleKey: [String: [Date]] = [:]
+        for item in matched {
+            if let key = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: item.title,
+                domain: item.sourceDomain,
+                sourceType: item.sourceType
+            ) {
+                seenDatesByTitleKey[key, default: []].append(item.publishedAt ?? item.savedAt)
+            }
+        }
+
+        let sorted = previewEntries.sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+        var result: [RSSFeedEntry] = []
+        result.reserveCapacity(sorted.count)
+        for entry in sorted {
+            let normLink = CanonicalURLNormalizer.normalizedKey(entry.link)
+            if !normLink.isEmpty && seenURLs.contains(normLink) { continue }
+
+            let entryDomain = URL(string: entry.link)?.host.map(FeedURLMatcher.normalizeDomain) ?? targetDomain
+            let normTitleKey = ReaderPodAppStore.normalizedTitleDedupKey(
+                title: entry.title,
+                domain: entryDomain,
+                sourceType: .web
+            )
+            // Never deduplicate short titles below `normalizedTitleDedupKey`'s threshold, and require
+            // publication-date proximity (7-day window) before collapsing title-only matches with distinct URLs.
+            if let normTitleKey,
+               let entryDate = entry.publishedAt,
+               let priorDates = seenDatesByTitleKey[normTitleKey],
+               priorDates.contains(where: {
+                   ReaderPodAppStore.areDatesWithinTitleDedupWindow(
+                       lhsPublishedAt: entryDate,
+                       rhsPublishedAt: $0
+                   )
+               }) {
+                continue
+            }
+
+            if !normLink.isEmpty { seenURLs.insert(normLink) }
+            if let normTitleKey, let entryDate = entry.publishedAt {
+                seenDatesByTitleKey[normTitleKey, default: []].append(entryDate)
+            }
+            result.append(entry)
+        }
+        return result
     }
 
     static func normalizeDomain(_ domain: String) -> String {

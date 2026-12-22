@@ -1765,28 +1765,7 @@ public actor LiveDiscoverService {
 
     /// Normalizes a canonical URL for deterministic cache matching & deduplication across sections.
     public nonisolated static func normalizedCanonicalURLKey(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "" }
-        guard var components = URLComponents(string: trimmed) else {
-            return trimmed.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        }
-        components.scheme = components.scheme?.lowercased()
-        if let host = components.host?.lowercased() {
-            components.host = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
-        }
-        if let queryItems = components.queryItems {
-            let filtered = queryItems.filter {
-                let name = $0.name.lowercased()
-                return !name.hasPrefix("utm_") && name != "fbclid" && name != "gclid" && name != "ref"
-            }
-            components.queryItems = filtered.isEmpty ? nil : filtered
-        }
-        components.fragment = nil
-        var result = (components.string ?? trimmed).lowercased()
-        while result.hasSuffix("/") {
-            result.removeLast()
-        }
-        return result
+        CanonicalURLNormalizer.normalizedKey(raw)
     }
 
     // MARK: - Private Helpers

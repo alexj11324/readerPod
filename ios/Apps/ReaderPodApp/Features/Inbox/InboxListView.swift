@@ -932,6 +932,7 @@ public struct InboxListView: View {
 
         let newlyFailedRSS = store.subscriptions.filter { sub in
             sub.consecutiveFailures > (priorFailures[sub.id] ?? 0)
+                && (store.isOfflineMode || sub.hasVisibleRefreshIssue)
         }
 
         var gmailAdded = 0
