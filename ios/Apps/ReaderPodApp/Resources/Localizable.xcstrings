@@ -97518,6 +97518,262 @@
           }
         }
       }
+    },
+    "Newsletters require Plus or Pro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletters require Plus or Pro"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电子报需要 Plus 或 Pro"
+          }
+        }
+      }
+    },
+    "Forward email newsletters and connect Gmail\nstraight into your Feeds.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward email newsletters and connect Gmail\nstraight into your Feeds."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "转发邮件电子报或连接 Gmail，\n直接送达你的订阅流。"
+          }
+        }
+      }
+    },
+    "Sync newsletters with Plus or Pro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sync newsletters with Plus or Pro"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Plus 或 Pro 同步电子报"
+          }
+        }
+      }
+    },
+    "Forward newsletters with Plus or Pro": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward newsletters with Plus or Pro"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "使用 Plus 或 Pro 转发电子报"
+          }
+        }
+      }
+    },
+    "RSS feeds & Following": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS feeds & Following"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "RSS 订阅源与关注"
+          }
+        }
+      }
+    },
+    "Discover editorial picks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover editorial picks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现精选内容"
+          }
+        }
+      }
+    },
+    "Newsletter forwarding": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter forwarding"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电子报邮件转发"
+          }
+        }
+      }
+    },
+    "Discover Editorial Picks": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover Editorial Picks"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现精选内容"
+          }
+        }
+      }
+    },
+    "Curated daily picks and personalized recommendations.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Curated daily picks and personalized recommendations."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "每日编辑精选与个性化推荐。"
+          }
+        }
+      }
+    },
+    "Newsletter Forwarding": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Newsletter Forwarding"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "电子报邮件转发"
+          }
+        }
+      }
+    },
+    "Forward email newsletters straight to your Feeds.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Forward email newsletters straight to your Feeds."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将邮件电子报直接转发到你的订阅流。"
+          }
+        }
+      }
+    },
+    "Discover, newsletter forwarding, expanded AI & translation.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover, newsletter forwarding, expanded AI & translation."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "包含发现、电子报转发、更高 AI 与翻译额度。"
+          }
+        }
+      }
+    },
+    "Discover & AI": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover & AI"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现与 AI"
+          }
+        }
+      }
+    },
+    "Plus unlocks Discover, newsletter forwarding & expanded AI. Pro adds Frontier AI voices.": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus unlocks Discover, newsletter forwarding & expanded AI. Pro adds Frontier AI voices."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Plus 解锁发现、电子报转发与更高 AI 额度；Pro 额外解锁前沿 AI 语音。"
+          }
+        }
+      }
+    },
+    "Discover, newsletters & transcripts": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover, newsletters & transcripts"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现、电子报与音视频转写"
+          }
+        }
+      }
+    },
+    "Discover, newsletters, unlimited TTS, frontier voices & translation": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Discover, newsletters, unlimited TTS, frontier voices & translation"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发现、电子报、无限语音朗读、前沿语音与双语翻译"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -53,7 +53,7 @@ public struct InboxListView: View {
     }
 
     private var isInboxLocked: Bool {
-        forceProGatePreview || !store.hasProAccess
+        forceProGatePreview
     }
 
     public init(
@@ -144,7 +144,7 @@ public struct InboxListView: View {
                             .padding(.vertical, 9)
                         } else {
                             VStack(spacing: 0) {
-                                if gmailHealth == .sessionExpired {
+                                if store.hasPlusAccess && gmailHealth == .sessionExpired {
                                     gmailSessionExpiredBanner
                                         .padding(.horizontal, 16)
                                         .padding(.top, 8)
@@ -171,7 +171,7 @@ public struct InboxListView: View {
                     }
                 } else {
                     List(selection: $selectedIDs) {
-                        if gmailHealth == .sessionExpired && !isBulkSelecting {
+                        if store.hasPlusAccess && gmailHealth == .sessionExpired && !isBulkSelecting {
                             Section {
                                 gmailSessionExpiredBanner
                                     .listRowBackground(surfaceBackground)
@@ -681,7 +681,7 @@ public struct InboxListView: View {
                     .accessibilityIdentifier("inbox.emptyState.addFeedsButton")
 
                     Button {
-                        if gmailHealth == .sessionExpired {
+                        if store.hasPlusAccess && gmailHealth == .sessionExpired {
                             store.sourceAddCoordinator.presentGmailConnectionManagement(from: .inboxEmptyState)
                         } else {
                             store.sourceAddCoordinator.presentAddSources(
@@ -690,7 +690,7 @@ public struct InboxListView: View {
                             )
                         }
                     } label: {
-                        Text(gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Connect Newsletters")
+                        Text(store.hasPlusAccess && gmailHealth == .sessionExpired ? "Reconnect Gmail" : "Connect Newsletters")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
                             .padding(.horizontal, 20)
@@ -867,9 +867,11 @@ public struct InboxListView: View {
 
         let activeSubs = store.subscriptions.filter { $0.status != .paused }
         let hasRSS = !activeSubs.isEmpty
-        let hasGmail = IntegrationsService.hasGmailCredentials()
+        let hasGmail = store.hasPlusAccess && IntegrationsService.hasGmailCredentials()
         let followedSenders = hasGmail ? Array(GmailFollowedSendersStore.loadCurrent()) : []
-        let forwardingAddress = store.newsletterForwardingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+        let forwardingAddress = store.hasPlusAccess
+            ? store.newsletterForwardingAddress.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
         let hasForwarding = !forwardingAddress.isEmpty
 
         guard hasRSS || hasGmail || hasForwarding else {

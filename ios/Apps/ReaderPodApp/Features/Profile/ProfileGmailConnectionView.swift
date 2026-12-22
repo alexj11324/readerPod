@@ -304,7 +304,8 @@ struct GmailConnectionDetailView: View {
     }
 
     private var sanitizedForwardingAddress: String? {
-        AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(forwardingAddress)
+        guard store.hasPlusAccess else { return nil }
+        return AddSourcesForwardingAliasValidator.sanitizedAuthoritativeAddress(forwardingAddress)
     }
 
     private var effectiveConnected: Bool {
@@ -385,10 +386,19 @@ struct GmailConnectionDetailView: View {
                 disconnectedConnectView
             }
         }
+        .proFeatureGate(
+            isLocked: !store.hasPlusAccess,
+            title: String(localized: "Newsletters require Plus or Pro"),
+            subtitle: String(localized: "Forward email newsletters and connect Gmail\nstraight into your Feeds."),
+            onUpgrade: {
+                store.paywallPreferredTier = .plus
+                store.isPresentingProPaywall = true
+            }
+        )
         .navigationTitle(isGmailSyncEnabled && effectiveConnected ? String(localized: "Manage Gmail Sync") : "Gmail")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if isGmailSyncEnabled && effectiveConnected {
+            if store.hasPlusAccess && isGmailSyncEnabled && effectiveConnected {
                 ToolbarItem(placement: .principal) {
                     VStack(spacing: 1) {
                         Text("Manage Gmail Sync")
@@ -468,9 +478,11 @@ struct GmailConnectionDetailView: View {
             }
         }
         .onAppear {
+            guard store.hasPlusAccess else { return }
             refreshConnectionState()
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("app.readerpod.gmailAuthDidChange"))) { _ in
+            guard store.hasPlusAccess else { return }
             let wasConnected = isConnected
             let wasExpired = isSessionExpired
             refreshConnectionState()
@@ -485,7 +497,8 @@ struct GmailConnectionDetailView: View {
                 }
             }
         }
-        .task {
+        .task(id: store.hasPlusAccess) {
+            guard store.hasPlusAccess else { return }
             refreshConnectionState()
             guard isGmailSyncEnabled else { return }
             if effectiveConnected && !isSessionExpired {
@@ -935,7 +948,7 @@ struct GmailConnectionDetailView: View {
 
     @MainActor
     private func scanSenders(forceRefresh: Bool) async {
-        guard !isScanningSenders else { return }
+        guard store.hasPlusAccess, !isScanningSenders else { return }
         if !forceRefresh && scanState == .loaded && !discoveredSenders.isEmpty { return }
         let accessToken = IntegrationCredentialStore.load(.gmailAccessToken) ?? ""
         let refreshToken = IntegrationCredentialStore.load(.gmailRefreshToken)
@@ -1002,6 +1015,7 @@ struct GmailConnectionDetailView: View {
 
     @MainActor
     private func syncSingleSender(_ sender: GmailSenderDTO, rollbackOnFailure: Bool = false) async {
+        guard store.hasPlusAccess else { return }
         let senderKey = sender.id
         guard !syncingSenderIDs.contains(senderKey) else { return }
         let accessToken = IntegrationCredentialStore.load(.gmailAccessToken) ?? ""
@@ -1051,6 +1065,7 @@ struct GmailConnectionDetailView: View {
 
     @MainActor
     private func syncAllFollowedSenders() async {
+        guard store.hasPlusAccess else { return }
         let followed = Array(followedSenderSet)
         guard !followed.isEmpty else {
             presentAlert(
@@ -1098,6 +1113,7 @@ struct GmailConnectionDetailView: View {
     }
 
     private func startGmailOAuth() {
+        guard store.hasPlusAccess else { return }
         guard isGmailSyncEnabled else {
             presentAlert(
                 String(localized: "Gmail Sync Unavailable"),
