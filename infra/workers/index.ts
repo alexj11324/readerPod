@@ -3232,7 +3232,7 @@ export async function handleLiveBlockTranslationStream(
                       },
                       upstreamAbort.signal
                     );
-                    if (step.stalled || step.done) {
+                    if (step.stalled || step.done || closed || upstreamAbort.signal.aborted) {
                       break;
                     }
                     elementsSeen += 1;
@@ -3247,7 +3247,6 @@ export async function handleLiveBlockTranslationStream(
                   }
 
                   if (stallReason) {
-                    void Promise.resolve(streamResult.finishReason).catch(() => {});
                     if (
                       verifiedInAttempt === 0 &&
                       stallAttempt < TRANSLATION_MAX_CHUNK_STALL_RETRIES &&
@@ -3269,10 +3268,10 @@ export async function handleLiveBlockTranslationStream(
                   }
                   break;
                 } catch (err) {
-                  if (streamResult) {
-                    void Promise.resolve(streamResult.finishReason).catch(() => {});
+                  if (err instanceof EdgeBudgetAdmissionError) {
+                    upstreamAbort.abort(err);
+                    throw err;
                   }
-                  if (err instanceof EdgeBudgetAdmissionError) throw err;
                   if (
                     stallReason &&
                     verifiedInAttempt === 0 &&
@@ -3286,6 +3285,9 @@ export async function handleLiveBlockTranslationStream(
                   break;
                 } finally {
                   upstreamAbort.signal.removeEventListener("abort", onParentAbort);
+                  if (streamResult) {
+                    void Promise.resolve(streamResult.finishReason).catch(() => {});
+                  }
                   void iterator?.return?.().catch(() => {});
                 }
               }
@@ -3327,16 +3329,18 @@ export async function handleLiveBlockTranslationStream(
                           abortSignal: upstreamAbort.signal,
                         }
                       );
+                      if (closed || upstreamAbort.signal.aborted) return;
                       const rawCandidate = singleMap.get(block.locator_id) || "";
                       commitAndPersistBlock(block, rawCandidate);
                     } catch (err) {
                       if (err instanceof EdgeBudgetAdmissionError) {
                         isFatal = true;
+                        upstreamAbort.abort(err);
                         throw err;
                       }
                       // Ignore single-block retry error
                     } finally {
-                      if (!isFatal && !verified.has(block.locator_id)) {
+                      if (!isFatal && !closed && !upstreamAbort.signal.aborted && !verified.has(block.locator_id)) {
                         settleOwnedInFlight(
                           plan.ownedInFlight,
                           plan.blockWriteKeys.get(block.locator_id),
@@ -3375,6 +3379,7 @@ export async function handleLiveBlockTranslationStream(
         finalizeStreamQuota(true, cacheMisses === 0 ? 0 : undefined);
         safeClose();
       } catch (err) {
+        upstreamAbort.abort(err);
         finalizeStreamQuota(false, 0);
         safeEnqueue(
           sseLine({
@@ -3384,6 +3389,9 @@ export async function handleLiveBlockTranslationStream(
         );
         safeClose();
       } finally {
+        if (closed && !upstreamAbort.signal.aborted) {
+          upstreamAbort.abort();
+        }
         finalizeStreamQuota(false, 0);
         releaseRemainingOwnedInFlight(plan.ownedInFlight);
       }

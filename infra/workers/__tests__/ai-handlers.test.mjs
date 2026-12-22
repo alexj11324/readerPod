@@ -26,6 +26,7 @@ import {
 } from "../ai/schemas.ts";
 import { folioChatGroundingMetadata } from "../ai/folio-chat.ts";
 import { normalizeCacheText } from "../r2-cache.ts";
+import { EdgeBudgetAdmissionError } from "../cost-budget-guard.ts";
 import {
   buildBlockTranslationSystemInstruction,
   buildStreamTranslationSystemInstruction,
@@ -4114,6 +4115,138 @@ ${normalizeCacheText(cachedSrc)}`);
         validated_count: 3,
         cache_hits: 0,
         cache_misses: 3,
+      });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("handleLiveBlockTranslationStream immediately aborts sibling concurrent chunks, clears timers, and settles ownedInFlight on EdgeBudgetAdmissionError", async () => {
+    const originalFetch = globalThis.fetch;
+    const bucket = createInMemoryR2Bucket();
+    const blocks = Array.from({ length: 8 }, (_, idx) => ({
+      locator_id: `fatal_${idx}`,
+      text: `Paragraph ${idx}: Fatal budget admission errors in Chunk 0 must immediately abort sibling Chunk 1.`,
+    }));
+
+    const chunk1Started = Promise.withResolvers();
+    let chunk1Aborted = false;
+    let chunk1AbortedAt = 0;
+    let isFollowupPhase = false;
+
+    globalThis.fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}"));
+      const userText = body.messages?.find((m) => m.role === "user")?.content || "";
+      const parsedBlocks = JSON.parse(
+        userText.replace(/^<source_blocks>\n/, "").replace(/\n<\/source_blocks>$/, "")
+      );
+      const firstId = parsedBlocks[0]?.locator_id;
+
+      if (!isFollowupPhase && firstId === "fatal_4") {
+        // Chunk 1: stay in-flight waiting on abort signal (must be aborted immediately when Chunk 0 throws)
+        chunk1Started.resolve();
+        return await new Promise((_resolve, reject) => {
+          const onAbort = () => {
+            chunk1Aborted = true;
+            chunk1AbortedAt = Date.now();
+            reject(new DOMException("Aborted by sibling fatal error", "AbortError"));
+          };
+          if (init?.signal?.aborted) {
+            onAbort();
+            return;
+          }
+          init?.signal?.addEventListener("abort", onAbort, { once: true });
+        });
+      }
+
+      if (!isFollowupPhase && firstId === "fatal_0") {
+        await chunk1Started.promise;
+        throw new EdgeBudgetAdmissionError("Simulated budget cap exceeded", {
+          reason: "budget_exceeded",
+          skuId: "google_vertex_ai:gemini-3.8-flash",
+          httpStatus: 429,
+        });
+      }
+
+      // Follow-up request proving ownedInFlight was cleanly released and not deadlocked
+      const payload = JSON.stringify({
+        elements: parsedBlocks.map((b) => ({
+          locator_id: b.locator_id,
+          translated_text: `后续请求成功翻译段落（${b.locator_id}），证明单飞锁已释放。`,
+        })),
+      });
+      return makeOpenAICompatibleSseResponse(splitForOpenAIStreaming(payload, 2));
+    };
+
+    try {
+      const startedAt = Date.now();
+      const req = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_title: "Fatal Sibling Abort Test",
+          blocks,
+        }),
+      });
+      const resp = await handleLiveBlockTranslationStream(
+        req,
+        { CF_AIG_TOKEN: "test-token", CONTENT_BUCKET: bucket },
+        undefined,
+        undefined,
+        {
+          firstElementStallMs: 600,
+          interElementStallMs: 600,
+          streamTimeoutMs: 2000,
+          singleRetryTimeoutMs: 2000,
+        }
+      );
+      assert.equal(resp.status, 200);
+      const events = await parseSseEvents(resp);
+      const closedAt = Date.now();
+
+      assert.equal(
+        chunk1Aborted,
+        true,
+        "Sibling Chunk 1 must be aborted immediately upon stream close (not waiting for firstElementStallMs)"
+      );
+      assert.ok(
+        chunk1AbortedAt - startedAt < 300,
+        `Chunk 1 should abort immediately on fatal error, took ${chunk1AbortedAt - startedAt}ms`
+      );
+      assert.ok(
+        closedAt - startedAt < 300,
+        `Stream should close immediately on fatal error, took ${closedAt - startedAt}ms`
+      );
+      assert.equal(events.at(-1)?.type, "error");
+      assert.match(String(events.at(-1)?.message || ""), /Simulated budget cap exceeded/);
+      assert.equal(bucket.store.size, 0, "No R2 writes should occur after fatal error abort");
+
+      // Follow-up request for Chunk 1's block proves ownedInFlight settled cleanly (zero deadlock)
+      isFollowupPhase = true;
+      const followupReq = new Request("https://api.readerpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_title: "Fatal Sibling Abort Test",
+          blocks: [blocks[4]],
+        }),
+      });
+      const followupResp = await handleLiveBlockTranslationStream(followupReq, {
+        CF_AIG_TOKEN: "test-token",
+        CONTENT_BUCKET: bucket,
+      });
+      const followupEvents = await parseSseEvents(followupResp);
+      assert.deepEqual(
+        followupEvents.filter((e) => e.type === "block").map((e) => e.locator_id),
+        ["fatal_4"]
+      );
+      assert.deepEqual(followupEvents.at(-1), {
+        type: "done",
+        validated_count: 1,
+        cache_hits: 0,
+        cache_misses: 1,
       });
     } finally {
       globalThis.fetch = originalFetch;
