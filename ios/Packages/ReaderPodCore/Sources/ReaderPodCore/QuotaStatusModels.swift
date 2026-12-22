@@ -35,6 +35,11 @@ public enum QuotaEffectiveTier: String, Codable, Equatable, Hashable, CaseIterab
         }
     }
 
+    /// Standard AI voices are permitted during active 7-day trial, on Plus, and on Pro (removed on Free).
+    public var allowsStandardTTS: Bool {
+        self != .free
+    }
+
     /// Frontier AI voices (e.g. Fish Audio) are permitted during active 7-day trial and on Pro.
     public var allowsFrontierTTS: Bool {
         self == .pro || self == .trial
@@ -86,6 +91,7 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
     public let trialStartedAt: Date?
     public let trialExpiresAt: Date?
     public let trialDaysRemaining: Int
+    public let allowStandardTTS: Bool
     public let frontierTTSAllowed: Bool
 
     /// Integer micro-USD counters (`1 USD = 1_000_000 micro-USD`) when exposed by the ledger.
@@ -93,6 +99,16 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
     public let dailyMicroUsdLimit: Int?
     public let monthlyMicroUsdUsed: Int?
     public let monthlyMicroUsdLimit: Int?
+
+    /// Per-feature usage & allowance counters exposed by `/v1/quota/me` (additive, nil when omitted).
+    public let translationUsedMonth: Int?
+    public let translationLimitMonth: Int?
+    public let folioUsedMonth: Int?
+    public let folioLimitMonth: Int?
+    public let mcpUsedDay: Int?
+    public let mcpLimitDay: Int?
+    public let frontierTTSSecondsUsedMonth: Int?
+    public let frontierTTSSecondsLimitMonth: Int?
 
     /// Server-computed remaining ratios (`0.0 ... 1.0`) when returned by `/v1/quota/me`.
     public let dailyRemainingRatio: Double?
@@ -112,11 +128,20 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         trialStartedAt: Date? = nil,
         trialExpiresAt: Date? = nil,
         trialDaysRemaining: Int = 0,
+        allowStandardTTS: Bool? = nil,
         frontierTTSAllowed: Bool? = nil,
         dailyMicroUsdUsed: Int? = nil,
         dailyMicroUsdLimit: Int? = nil,
         monthlyMicroUsdUsed: Int? = nil,
         monthlyMicroUsdLimit: Int? = nil,
+        translationUsedMonth: Int? = nil,
+        translationLimitMonth: Int? = nil,
+        folioUsedMonth: Int? = nil,
+        folioLimitMonth: Int? = nil,
+        mcpUsedDay: Int? = nil,
+        mcpLimitDay: Int? = nil,
+        frontierTTSSecondsUsedMonth: Int? = nil,
+        frontierTTSSecondsLimitMonth: Int? = nil,
         dailyRemainingRatio: Double? = nil,
         monthlyRemainingRatio: Double? = nil,
         period: String? = nil,
@@ -129,11 +154,20 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         self.trialStartedAt = trialStartedAt
         self.trialExpiresAt = trialExpiresAt
         self.trialDaysRemaining = max(0, trialDaysRemaining)
+        self.allowStandardTTS = allowStandardTTS ?? tier.allowsStandardTTS
         self.frontierTTSAllowed = frontierTTSAllowed ?? tier.allowsFrontierTTS
         self.dailyMicroUsdUsed = dailyMicroUsdUsed.map { max(0, $0) }
         self.dailyMicroUsdLimit = dailyMicroUsdLimit.map { max(0, $0) }
         self.monthlyMicroUsdUsed = monthlyMicroUsdUsed.map { max(0, $0) }
         self.monthlyMicroUsdLimit = monthlyMicroUsdLimit.map { max(0, $0) }
+        self.translationUsedMonth = translationUsedMonth.map { max(0, $0) }
+        self.translationLimitMonth = translationLimitMonth.map { max(0, $0) }
+        self.folioUsedMonth = folioUsedMonth.map { max(0, $0) }
+        self.folioLimitMonth = folioLimitMonth.map { max(0, $0) }
+        self.mcpUsedDay = mcpUsedDay.map { max(0, $0) }
+        self.mcpLimitDay = mcpLimitDay.map { max(0, $0) }
+        self.frontierTTSSecondsUsedMonth = frontierTTSSecondsUsedMonth.map { max(0, $0) }
+        self.frontierTTSSecondsLimitMonth = frontierTTSSecondsLimitMonth.map { max(0, $0) }
         self.dailyRemainingRatio = Self.clampRatio(dailyRemainingRatio)
         self.monthlyRemainingRatio = Self.clampRatio(monthlyRemainingRatio)
         self.period = period?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
@@ -206,6 +240,12 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         case trialExpiresAtMsCamel = "trialExpiresAtMs"
         case trialDaysRemainingSnake = "trial_days_remaining"
         case trialDaysRemainingCamel = "trialDaysRemaining"
+        case allowStandardTTSSnake = "allow_standard_tts"
+        case allowStandardTTSCamel = "allowStandardTts"
+        case standardTTSAllowedSnake = "standard_tts_allowed"
+        case standardTTSAllowedCamel = "standardTtsAllowed"
+        case allowFrontierTTSSnake = "allow_frontier_tts"
+        case allowFrontierTTSCamel = "allowFrontierTts"
         case frontierTTSAllowedSnake = "frontier_tts_allowed"
         case frontierTTSAllowedCamel = "frontierTtsAllowed"
         case dailyMicroUsdUsed = "daily_micro_usd_used"
@@ -220,6 +260,22 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         case monthlyMicroUsdLimit = "monthly_micro_usd_limit"
         case monthlyCapMicroUsdSnake = "monthly_cap_micro_usd"
         case monthlyCapMicroUsdCamel = "monthlyCapMicroUsd"
+        case translationUsedMonthSnake = "translation_used_month"
+        case translationUsedMonthCamel = "translationUsedMonth"
+        case translationLimitMonthSnake = "translation_limit_month"
+        case translationLimitMonthCamel = "translationLimitMonth"
+        case folioUsedMonthSnake = "folio_used_month"
+        case folioUsedMonthCamel = "folioUsedMonth"
+        case folioLimitMonthSnake = "folio_limit_month"
+        case folioLimitMonthCamel = "folioLimitMonth"
+        case mcpUsedDaySnake = "mcp_used_day"
+        case mcpUsedDayCamel = "mcpUsedDay"
+        case mcpLimitDaySnake = "mcp_limit_day"
+        case mcpLimitDayCamel = "mcpLimitDay"
+        case frontierTTSSecondsUsedMonthSnake = "frontier_tts_seconds_used_month"
+        case frontierTTSSecondsUsedMonthCamel = "frontierTtsSecondsUsedMonth"
+        case frontierTTSSecondsLimitMonthSnake = "frontier_tts_seconds_limit_month"
+        case frontierTTSSecondsLimitMonthCamel = "frontierTtsSecondsLimitMonth"
         case dailyRemainingRatioSnake = "daily_remaining_ratio"
         case dailyRemainingRatioCamel = "dailyRemainingRatio"
         case monthlyRemainingRatioSnake = "monthly_remaining_ratio"
@@ -299,9 +355,13 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
             in: container,
             keys: [.trialDaysRemainingSnake, .trialDaysRemainingCamel]
         ) ?? 0
+        let allowStandardTTS = Self.firstBool(
+            in: container,
+            keys: [.allowStandardTTSSnake, .allowStandardTTSCamel, .standardTTSAllowedSnake, .standardTTSAllowedCamel]
+        ) ?? parsedTier.allowsStandardTTS
         let frontierTTSAllowed = Self.firstBool(
             in: container,
-            keys: [.frontierTTSAllowedSnake, .frontierTTSAllowedCamel]
+            keys: [.frontierTTSAllowedSnake, .frontierTTSAllowedCamel, .allowFrontierTTSSnake, .allowFrontierTTSCamel]
         ) ?? parsedTier.allowsFrontierTTS
 
         let dailyUsed = Self.firstInt(
@@ -319,6 +379,39 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         let monthlyLimit = Self.firstInt(
             in: container,
             keys: [.monthlyMicroUsdLimit, .monthlyCapMicroUsdSnake, .monthlyCapMicroUsdCamel]
+        )
+
+        let translationUsedMonth = Self.firstInt(
+            in: container,
+            keys: [.translationUsedMonthSnake, .translationUsedMonthCamel]
+        )
+        let translationLimitMonth = Self.firstInt(
+            in: container,
+            keys: [.translationLimitMonthSnake, .translationLimitMonthCamel]
+        )
+        let folioUsedMonth = Self.firstInt(
+            in: container,
+            keys: [.folioUsedMonthSnake, .folioUsedMonthCamel]
+        )
+        let folioLimitMonth = Self.firstInt(
+            in: container,
+            keys: [.folioLimitMonthSnake, .folioLimitMonthCamel]
+        )
+        let mcpUsedDay = Self.firstInt(
+            in: container,
+            keys: [.mcpUsedDaySnake, .mcpUsedDayCamel]
+        )
+        let mcpLimitDay = Self.firstInt(
+            in: container,
+            keys: [.mcpLimitDaySnake, .mcpLimitDayCamel]
+        )
+        let frontierTTSSecondsUsedMonth = Self.firstInt(
+            in: container,
+            keys: [.frontierTTSSecondsUsedMonthSnake, .frontierTTSSecondsUsedMonthCamel]
+        )
+        let frontierTTSSecondsLimitMonth = Self.firstInt(
+            in: container,
+            keys: [.frontierTTSSecondsLimitMonthSnake, .frontierTTSSecondsLimitMonthCamel]
         )
 
         let dailyRatio = Self.firstDouble(
@@ -339,11 +432,20 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
             trialStartedAt: trialStartedAt,
             trialExpiresAt: trialExpiresAt,
             trialDaysRemaining: trialDaysRemaining,
+            allowStandardTTS: allowStandardTTS,
             frontierTTSAllowed: frontierTTSAllowed,
             dailyMicroUsdUsed: dailyUsed,
             dailyMicroUsdLimit: dailyLimit,
             monthlyMicroUsdUsed: monthlyUsed,
             monthlyMicroUsdLimit: monthlyLimit,
+            translationUsedMonth: translationUsedMonth,
+            translationLimitMonth: translationLimitMonth,
+            folioUsedMonth: folioUsedMonth,
+            folioLimitMonth: folioLimitMonth,
+            mcpUsedDay: mcpUsedDay,
+            mcpLimitDay: mcpLimitDay,
+            frontierTTSSecondsUsedMonth: frontierTTSSecondsUsedMonth,
+            frontierTTSSecondsLimitMonth: frontierTTSSecondsLimitMonth,
             dailyRemainingRatio: dailyRatio,
             monthlyRemainingRatio: monthlyRatio,
             period: period,
@@ -360,11 +462,20 @@ public struct UserQuotaStatusDTO: Codable, Equatable, Sendable {
         try container.encodeIfPresent(trialStartedAt?.formatted(.iso8601), forKey: .trialStartedAtSnake)
         try container.encodeIfPresent(trialExpiresAt?.formatted(.iso8601), forKey: .trialExpiresAtSnake)
         try container.encode(trialDaysRemaining, forKey: .trialDaysRemainingSnake)
+        try container.encode(allowStandardTTS, forKey: .allowStandardTTSSnake)
         try container.encode(frontierTTSAllowed, forKey: .frontierTTSAllowedSnake)
         try container.encodeIfPresent(dailyMicroUsdUsed, forKey: .dailyMicroUsdUsed)
         try container.encodeIfPresent(dailyMicroUsdLimit, forKey: .dailyMicroUsdLimit)
         try container.encodeIfPresent(monthlyMicroUsdUsed, forKey: .monthlyMicroUsdUsed)
         try container.encodeIfPresent(monthlyMicroUsdLimit, forKey: .monthlyMicroUsdLimit)
+        try container.encodeIfPresent(translationUsedMonth, forKey: .translationUsedMonthSnake)
+        try container.encodeIfPresent(translationLimitMonth, forKey: .translationLimitMonthSnake)
+        try container.encodeIfPresent(folioUsedMonth, forKey: .folioUsedMonthSnake)
+        try container.encodeIfPresent(folioLimitMonth, forKey: .folioLimitMonthSnake)
+        try container.encodeIfPresent(mcpUsedDay, forKey: .mcpUsedDaySnake)
+        try container.encodeIfPresent(mcpLimitDay, forKey: .mcpLimitDaySnake)
+        try container.encodeIfPresent(frontierTTSSecondsUsedMonth, forKey: .frontierTTSSecondsUsedMonthSnake)
+        try container.encodeIfPresent(frontierTTSSecondsLimitMonth, forKey: .frontierTTSSecondsLimitMonthSnake)
         try container.encodeIfPresent(dailyRemainingRatio, forKey: .dailyRemainingRatioSnake)
         try container.encodeIfPresent(monthlyRemainingRatio, forKey: .monthlyRemainingRatioSnake)
         try container.encodeIfPresent(period, forKey: .period)
@@ -564,13 +675,31 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         // to the `other` plural branch for `1` ("1 seconds").
         let bundleLocale = Locale(identifier: Bundle.module.preferredLocalizations.first ?? "en")
         switch self {
-        case .tierRequired(let requiredTier, _, let code, _):
-            if code == "FRONTIER_TTS_REQUIRES_PRO" {
+        case .tierRequired(let requiredTier, let currentTier, let code, _):
+            if code == "STANDARD_TTS_REQUIRES_PLUS"
+                || code == "TTS_REQUIRES_PLUS"
+                || code == "AUDIO_REQUIRES_PLUS" {
                 return String(
-                    localized: "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or keep listening with unlimited standard voices.",
+                    localized: "AI voices require ReaderPod Plus or Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices.",
                     bundle: .module,
                     locale: bundleLocale,
-                    comment: "Error message when a frontier AI voice requires ReaderPod Pro"
+                    comment: "Error message when a Free account taps AI voice narration"
+                )
+            }
+            if code == "FRONTIER_TTS_REQUIRES_PRO" {
+                if currentTier == .free {
+                    return String(
+                        localized: "Frontier AI voices require ReaderPod Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Error message when a Free account requests a Frontier AI voice"
+                    )
+                }
+                return String(
+                    localized: "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or listen with a Standard AI voice on Plus.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when a Plus account requests a Frontier AI voice"
                 )
             }
             switch requiredTier {
@@ -590,8 +719,11 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                 )
             }
 
-        case .quotaExceeded(_, _, let resetAt, let retryAfterSeconds, let code, _):
+        case .quotaExceeded(let currentTier, _, let resetAt, let retryAfterSeconds, let code, _):
             let isDailyQuota = code == "DAILY_QUOTA_EXCEEDED"
+                || code == "MCP_DAILY_QUOTA_EXCEEDED"
+                || code == "MCP_DAILY_LIMIT_EXCEEDED"
+            let isFrontierTTSQuota = code.contains("FRONTIER_TTS") && currentTier != .free
             if let resetAt {
                 let style = Date.FormatStyle(
                     date: .abbreviated,
@@ -600,16 +732,24 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
                     timeZone: timeZone
                 )
                 let formattedReset = resetAt.formatted(style)
+                if isFrontierTTSQuota {
+                    return String(
+                        localized: "You've used your monthly Frontier AI voice allowance. It resets \(formattedReset). Playback continues with Standard AI voices.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Error message when monthly Frontier AI voice quota is reached with an exact reset time"
+                    )
+                }
                 if isDailyQuota {
                     return String(
-                        localized: "You've reached your daily allowance. Your allowance resets \(formattedReset). Unlimited standard voices remain available.",
+                        localized: "You've reached your daily allowance. Your allowance resets \(formattedReset).",
                         bundle: .module,
                         locale: bundleLocale,
                         comment: "Error message when daily allowance is reached with an exact reset time"
                     )
                 }
                 return String(
-                    localized: "You've reached your current usage limit. Your allowance resets \(formattedReset). Unlimited standard voices remain available.",
+                    localized: "You've reached your current usage limit. Your allowance resets \(formattedReset).",
                     bundle: .module,
                     locale: bundleLocale,
                     comment: "Error message when usage limit is reached with an exact reset time"
@@ -617,31 +757,47 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
             }
             if let seconds = retryAfterSeconds, seconds > 0 {
                 let window = Self.formatCalmDuration(seconds: seconds, locale: bundleLocale)
+                if isFrontierTTSQuota {
+                    return String(
+                        localized: "You've used your monthly Frontier AI voice allowance. It resets in \(window). Playback continues with Standard AI voices.",
+                        bundle: .module,
+                        locale: bundleLocale,
+                        comment: "Error message when monthly Frontier AI voice quota is reached with a relative reset duration"
+                    )
+                }
                 if isDailyQuota {
                     return String(
-                        localized: "You've reached your daily allowance. Your allowance resets in \(window). Unlimited standard voices remain available.",
+                        localized: "You've reached your daily allowance. Your allowance resets in \(window).",
                         bundle: .module,
                         locale: bundleLocale,
                         comment: "Error message when daily allowance is reached with a relative reset duration"
                     )
                 }
                 return String(
-                    localized: "You've reached your current usage limit. Your allowance resets in \(window). Unlimited standard voices remain available.",
+                    localized: "You've reached your current usage limit. Your allowance resets in \(window).",
                     bundle: .module,
                     locale: bundleLocale,
                     comment: "Error message when usage limit is reached with a relative reset duration"
                 )
             }
+            if isFrontierTTSQuota {
+                return String(
+                    localized: "You've used your monthly Frontier AI voice allowance. Playback continues with Standard AI voices until it resets.",
+                    bundle: .module,
+                    locale: bundleLocale,
+                    comment: "Error message when monthly Frontier AI voice quota is reached without a known reset time"
+                )
+            }
             if isDailyQuota {
                 return String(
-                    localized: "You've reached your daily allowance. Please check back once your allowance resets. Unlimited standard voices remain available.",
+                    localized: "You've reached your daily allowance. Please check back once your allowance resets.",
                     bundle: .module,
                     locale: bundleLocale,
                     comment: "Error message when daily allowance is reached without a known reset time"
                 )
             }
             return String(
-                localized: "You've reached your current usage limit. Please check back once your allowance resets. Unlimited standard voices remain available.",
+                localized: "You've reached your current usage limit. Please check back once your allowance resets.",
                 bundle: .module,
                 locale: bundleLocale,
                 comment: "Error message when usage limit is reached without a known reset time"
@@ -722,15 +878,27 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
 
         let payload = decodePayloadSafely(from: data)
         let normalizedCode = payload?.normalizedCode ?? ""
+        let normalizedReason = payload?.reasonRaw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
         let currentTier = QuotaEffectiveTier.parse(payload?.currentTierRaw)
         let explicitRequiredTier = parsePaidTier(payload?.requiredTierRaw)
         let resetAt = QuotaISO8601Parser.parse(payload?.resetAtRaw)
         let retryAfter = payload?.retryAfterSeconds ?? parseRetryAfterHeader(retryAfterHeader)
         let safeServerMessage = sanitizeServerMessage(payload?.messageRaw)
 
-        // The Worker sends HTTP 429 for both burst pacing and exhaustion of the daily allowance.
-        let quotaCode = statusCode == 429 && normalizedCode == "RATE_LIMITED"
-            && payload?.reasonRaw == "DAILY_QUOTA_EXCEEDED" ? "DAILY_QUOTA_EXCEEDED" : normalizedCode
+        // The Worker sends HTTP 429 for both burst pacing and exhaustion of daily/MCP allowances,
+        // and HTTP 402 with structured `reason` (e.g. `FRONTIER_TTS_DURATION_EXCEEDED`,
+        // `STANDARD_TTS_REQUIRES_PLUS`) while preserving generic `TIER_REQUIRED`/`QUOTA_EXCEEDED`
+        // codes for legacy reasons (`FRONTIER_TTS_REQUIRES_PRO`, `MONTHLY_QUOTA_EXCEEDED`).
+        let quotaCode: String = {
+            if statusCode == 429 && normalizedCode == "RATE_LIMITED"
+                && (normalizedReason == "DAILY_QUOTA_EXCEEDED" || normalizedReason == "MCP_DAILY_LIMIT_EXCEEDED") {
+                return normalizedReason
+            }
+            if isQuotaExceededCode(normalizedCode) && normalizedReason == "FRONTIER_TTS_DURATION_EXCEEDED" {
+                return normalizedReason
+            }
+            return normalizedCode
+        }()
         if isQuotaExceededCode(quotaCode) {
             let recommended = resolveUpgradeTierForQuotaExceeded(
                 explicitRequired: explicitRequiredTier,
@@ -747,15 +915,22 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
         }
 
         if statusCode == 402 {
+            let tierCode: String = {
+                if normalizedReason == "STANDARD_TTS_REQUIRES_PLUS"
+                    && (normalizedCode.isEmpty || normalizedCode == "TIER_REQUIRED") {
+                    return normalizedReason
+                }
+                return normalizedCode.isEmpty ? "TIER_REQUIRED" : normalizedCode
+            }()
             let requiredTier = resolveRequiredTierFor402(
                 explicitRequired: explicitRequiredTier,
                 currentTier: currentTier,
-                normalizedCode: normalizedCode
+                normalizedCode: tierCode
             )
             return .tierRequired(
                 requiredTier: requiredTier,
                 currentTier: currentTier,
-                code: normalizedCode.isEmpty ? "TIER_REQUIRED" : normalizedCode,
+                code: tierCode,
                 serverMessage: safeServerMessage
             )
         }
@@ -936,6 +1111,8 @@ public enum EdgeQuotaError: Error, Equatable, Sendable, LocalizedError {
     private static func isQuotaExceededCode(_ normalizedCode: String) -> Bool {
         normalizedCode == "QUOTA_EXCEEDED"
             || normalizedCode.contains("QUOTA_EXCEEDED")
+            || normalizedCode.contains("LIMIT_EXCEEDED")
+            || normalizedCode.contains("DURATION_EXCEEDED")
             || normalizedCode == "ALLOWANCE_EXCEEDED"
             || normalizedCode == "BUDGET_EXCEEDED"
     }

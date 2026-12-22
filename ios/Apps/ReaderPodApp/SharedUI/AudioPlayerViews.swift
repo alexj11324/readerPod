@@ -510,14 +510,14 @@ public struct FullAudioPlayerSheet: View {
             controller: controller,
             isActivePresenter: controller.isFullPlayerVisible && !controller.isVoicePickerVisible,
             onChooseVoice: { isPresentingVoicePicker = true },
-            onUpgrade: {
+            onUpgrade: { targetTier in
                 dismiss()
                 if let store = ReaderPodAppStore.current {
                     store.isPresentingRootAudioSheet = false
                 }
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(350))
-                    ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: .pro)
+                    ReaderPodAppStore.current?.openSubscriptionPaywall(preferredTier: targetTier)
                 }
             }
         )

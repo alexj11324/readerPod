@@ -26,21 +26,23 @@ struct ReaderPodLinksTests {
         }
     }
 
-    @Test("The library command uses the current service and stays hidden when unconfigured")
+    @Test("The MCP agent example uses the current service via OAuth and stays hidden when unconfigured")
     func libraryExamples() throws {
         for host in ["dev.example.org", "release.example.org", "localhost:8443"] {
-            for path in ["/v1", "/v1/", "/test/v1", "/reader's/v1"] {
+            for path in ["/v1", "/v1/", "/test/v1"] {
                 let base = try #require(URL(string: "https://\(host)\(path)"))
-                let command = try #require(ReaderPodLinks.libraryCommand(baseURL: base))
-                let prefix = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-                    .replacingOccurrences(of: "'", with: "%27")
-                #expect(command.contains("https://\(host)/\(prefix)/library"))
-                #expect(command.contains("Bearer <YOUR_API_TOKEN>"))
+                let endpoint = try #require(MCPAgentConfigurationBuilder.mcpEndpointURL(from: base))
+                let snippet = MCPAgentConfigurationBuilder.configurationSnippet(for: .claudeCode, endpointURL: endpoint)
+                #expect(endpoint.absoluteString.hasPrefix("https://\(host)"))
+                #expect(endpoint.absoluteString.hasSuffix("/v1/mcp"))
+                #expect(snippet.contains(endpoint.absoluteString))
+                #expect(!snippet.contains("Authorization"))
+                #expect(!snippet.contains("Bearer"))
             }
         }
         for raw in ["http://example.org/v1", "readerpod-unconfigured://api", "/v1"] {
             let base = try #require(URL(string: raw))
-            #expect(ReaderPodLinks.libraryCommand(baseURL: base) == nil)
+            #expect(MCPAgentConfigurationBuilder.mcpEndpointURL(from: base) == nil)
         }
     }
 }

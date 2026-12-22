@@ -3131,53 +3131,6 @@
         }
       }
     },
-    "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or keep listening with unlimited standard voices.": {
-      "comment": "Error message when a frontier AI voice requires ReaderPod Pro",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or keep listening with unlimited standard voices."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Las voces de IA avanzadas requieren ReaderPod Pro. Mejora a Pro para usar esta voz o sigue escuchando con voces estándar ilimitadas."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les voix IA avancées nécessitent ReaderPod Pro. Passez à Pro pour utiliser cette voix ou continuez d’écouter avec les voix standard illimitées."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "最先端 AI 音声には ReaderPod Pro が必要です。この音声を使うには Pro にアップグレードするか、無制限の標準音声で引き続きお聴きください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "최신 AI 음성은 ReaderPod Pro가 필요합니다. 이 음성을 사용하려면 Pro로 업그레이드하거나 무제한 기본 음성으로 계속 들으세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "前沿 AI 语音需要 ReaderPod Pro。升级至 Pro 即可使用此语音，或继续使用无限标准语音收听。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "前瞻 AI 語音需要 ReaderPod Pro。升級至 Pro 即可使用此語音，或繼續使用無限標準語音聆聽。"
-          }
-        }
-      }
-    },
     "Image blocked by host": {
       "comment": "Inline image placeholder caption on HTTP 401/403",
       "localizations": {
@@ -6282,53 +6235,6 @@
         }
       }
     },
-    "This voice requires ReaderPod Pro. You can still listen with a Standard voice.": {
-      "comment": "Audio playback error when a Pro-only voice is requested",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This voice requires ReaderPod Pro. You can still listen with a Standard voice."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Esta voz requiere ReaderPod Pro. Puedes seguir escuchando con una voz estándar."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cette voix nécessite ReaderPod Pro. Vous pouvez tout de même écouter avec une voix standard."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "この音声には ReaderPod Pro が必要です。標準音声で引き続き聴くことができます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "이 음성은 ReaderPod Pro가 필요합니다. 기본 음성으로 계속 들을 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此语音需要 ReaderPod Pro。你仍可使用标准语音收听。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "此語音需要 ReaderPod Pro。你仍可使用標準語音聆聽。"
-          }
-        }
-      }
-    },
     "Timeless Classic": {
       "comment": "Discover card recommendation reason for a timeless classic",
       "localizations": {
@@ -7799,288 +7705,6 @@
         }
       }
     },
-    "You've reached your current usage limit. Please check back once your allowance resets. Unlimited standard voices remain available.": {
-      "comment": "Error message when usage limit is reached without a known reset time",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your current usage limit. Please check back once your allowance resets. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite de uso actual. Vuelve a intentarlo cuando se restablezca. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre limite d’utilisation actuelle. Revenez une fois votre quota réinitialisé. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在の利用上限に達しました。上限がリセットされてから再度お試しください。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "현재 사용 한도에 도달했습니다. 한도가 초기화된 후 다시 이용해 주세요. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到当前使用上限，请在额度重置后再试。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到目前使用上限，請在額度重設後再試。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
-    "You've reached your current usage limit. Your allowance resets %@. Unlimited standard voices remain available.": {
-      "comment": "Error message when usage limit is reached with an exact reset time",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your current usage limit. Your allowance resets %@. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite de uso actual. Tu límite se restablecerá el %@. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre limite d’utilisation actuelle. Votre quota sera réinitialisé le %@. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在の利用上限に達しました。上限は %@ にリセットされます。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "현재 사용 한도에 도달했습니다. 한도는 %@에 초기화됩니다. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到当前使用上限。额度将于 %@ 重置。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到目前使用上限。額度將於 %@ 重設。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
-    "You've reached your current usage limit. Your allowance resets in %@. Unlimited standard voices remain available.": {
-      "comment": "Error message when usage limit is reached with a relative reset duration",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your current usage limit. Your allowance resets in %@. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite de uso actual. Tu límite se restablecerá en %@. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre limite d’utilisation actuelle. Votre quota sera réinitialisé dans %@. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "現在の利用上限に達しました。上限は%@後にリセットされます。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "현재 사용 한도에 도달했습니다. 한도는 %@ 후에 초기화됩니다. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到当前使用上限。额度将在 %@ 后重置。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到目前使用上限。額度將在 %@ 後重設。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
-    "You've reached your daily allowance. Please check back once your allowance resets. Unlimited standard voices remain available.": {
-      "comment": "Error message when daily allowance is reached without a known reset time",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your daily allowance. Please check back once your allowance resets. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite diario. Vuelve a intentarlo cuando se restablezca. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre quota quotidien. Revenez une fois votre quota réinitialisé. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1日の利用上限に達しました。上限がリセットされてから再度お試しください。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일일 한도에 도달했습니다. 한도가 초기화된 후 다시 이용해 주세요. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到今日额度上限，请在额度重置后再试。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到今日額度上限，請在額度重設後再試。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
-    "You've reached your daily allowance. Your allowance resets %@. Unlimited standard voices remain available.": {
-      "comment": "Error message when daily allowance is reached with an exact reset time",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your daily allowance. Your allowance resets %@. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite diario. Tu límite se restablecerá el %@. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre quota quotidien. Votre quota sera réinitialisé le %@. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1日の利用上限に達しました。上限は %@ にリセットされます。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일일 한도에 도달했습니다. 한도는 %@에 초기화됩니다. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到今日额度上限。额度将于 %@ 重置。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到今日額度上限。額度將於 %@ 重設。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
-    "You've reached your daily allowance. Your allowance resets in %@. Unlimited standard voices remain available.": {
-      "comment": "Error message when daily allowance is reached with a relative reset duration",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You've reached your daily allowance. Your allowance resets in %@. Unlimited standard voices remain available."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Has alcanzado tu límite diario. Tu límite se restablecerá en %@. Las voces estándar ilimitadas siguen disponibles."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous avez atteint votre quota quotidien. Votre quota sera réinitialisé dans %@. Les voix standard illimitées restent disponibles."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "1日の利用上限に達しました。上限は%@後にリセットされます。無制限の標準音声は引き続きご利用いただけます。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "일일 한도에 도달했습니다. 한도는 %@ 후에 초기화됩니다. 무제한 기본 음성은 계속 사용할 수 있습니다."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已达到今日额度上限。额度将在 %@ 后重置。无限标准语音仍可正常使用。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "你已達到今日額度上限。額度將在 %@ 後重設。無限標準語音仍可正常使用。"
-          }
-        }
-      }
-    },
     "about %lld days": {
       "comment": "Approximate duration in days",
       "localizations": {
@@ -8338,52 +7962,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "享 %@"
-          }
-        }
-      }
-    },
-    "API token service is temporarily unavailable. Please try again shortly.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API token service is temporarily unavailable. Please try again shortly."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "El servicio de tokens API no está disponible temporalmente. Inténtalo de nuevo en breve."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le service de jetons API est temporairement indisponible. Veuillez réessayer sous peu."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンサービスは一時的に利用できません。しばらくしてからもう一度お試しください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰 서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 令牌服务暂时不可用，请稍后重试。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 權杖服務暫時無法使用，請稍後再試。"
           }
         }
       }
@@ -9442,52 +9020,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Gmail 回應逾時，請再試一次。"
-          }
-        }
-      }
-    },
-    "Loading API tokens took too long to respond. Please try again.": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Loading API tokens took too long to respond. Please try again."
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "La carga de tokens API tardó demasiado. Inténtalo de nuevo."
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Le chargement des jetons API a expiré. Veuillez réessayer."
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API トークンの読み込みがタイムアウトしました。もう一度お試しください。"
-          }
-        },
-        "ko": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "API 토큰을 불러오는 중 시간이 초과되었습니다. 다시 시도해 주세요."
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "加载 API 令牌响应超时，请重试。"
-          }
-        },
-        "zh-Hant": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "載入 API 權杖回應逾時，請再試一次。"
           }
         }
       }
@@ -11197,6 +10729,617 @@
           "stringUnit": {
             "state": "translated",
             "value": "連線中斷 · 顯示快取內容"
+          }
+        }
+      }
+    },
+    "AI voices require ReaderPod Plus or Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices.": {
+      "comment": "Error message when a Free account taps AI voice narration",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI voices require ReaderPod Plus or Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las voces IA requieren ReaderPod Plus o Pro. Mejora a Plus para voces IA estándar ilimitadas, o a Pro para voces IA de frontera."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les voix IA nécessitent ReaderPod Plus ou Pro. Passez à Plus pour les voix IA standard illimitées, ou à Pro pour les voix IA de pointe."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 音声には ReaderPod Plus または Pro が必要です。無制限の標準 AI 音声は Plus、最先端 AI 音声は Pro にアップグレードしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 음성은 ReaderPod Plus 또는 Pro가 필요합니다. 무제한 표준 AI 음성은 Plus로, 프런티어 AI 음성은 Pro로 업그레이드하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 语音朗读需要 ReaderPod Plus 或 Pro。升级至 Plus 享不限量标准 AI 语音，或升级至 Pro 享前沿 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 語音朗讀需要 ReaderPod Plus 或 Pro。升級至 Plus 享不限量標準 AI 語音，或升級至 Pro 享前沿 AI 語音。"
+          }
+        }
+      }
+    },
+    "Frontier AI voices require ReaderPod Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices.": {
+      "comment": "Error message when a Free account requests a Frontier AI voice",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frontier AI voices require ReaderPod Pro. Upgrade to Plus for unlimited Standard AI voices, or Pro for Frontier AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las voces IA de frontera requieren ReaderPod Pro. Mejora a Plus para voces IA estándar ilimitadas, o a Pro para voces IA de frontera."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les voix IA de pointe nécessitent ReaderPod Pro. Passez à Plus pour les voix IA standard illimitées, ou à Pro pour les voix IA de pointe."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最先端 AI 音声には ReaderPod Pro が必要です。無制限の標準 AI 音声は Plus、最先端 AI 音声は Pro にアップグレードしてください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프런티어 AI 음성은 ReaderPod Pro가 필요합니다. 무제한 표준 AI 음성은 Plus로, 프런티어 AI 음성은 Pro로 업그레이드하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 语音需要 ReaderPod Pro。升级至 Plus 享不限量标准 AI 语音，或升级至 Pro 享前沿 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 語音需要 ReaderPod Pro。升級至 Plus 享不限量標準 AI 語音，或升級至 Pro 享前沿 AI 語音。"
+          }
+        }
+      }
+    },
+    "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or listen with a Standard AI voice on Plus.": {
+      "comment": "Error message when a Plus account requests a Frontier AI voice",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Frontier AI voices require ReaderPod Pro. Upgrade to Pro to use this voice, or listen with a Standard AI voice on Plus."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Las voces IA de frontera requieren ReaderPod Pro. Mejora a Pro para usar esta voz o escucha con una voz IA estándar en Plus."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Les voix IA de pointe nécessitent ReaderPod Pro. Passez à Pro pour utiliser cette voix, ou écoutez avec une voix IA standard sur Plus."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "最先端 AI 音声には ReaderPod Pro が必要です。この音声を使うには Pro へアップグレードするか、Plus の標準 AI 音声をご利用ください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "프런티어 AI 음성은 ReaderPod Pro가 필요합니다. 이 음성을 사용하려면 Pro로 업그레이드하거나 Plus의 표준 AI 음성으로 들어보세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 语音需要 ReaderPod Pro。请升级至 Pro 使用此音色，或继续使用 Plus 的标准 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "前沿 AI 語音需要 ReaderPod Pro。請升級至 Pro 使用此音色，或繼續使用 Plus 的標準 AI 語音。"
+          }
+        }
+      }
+    },
+    "This voice requires ReaderPod Pro. Upgrade to Pro or choose a Standard AI voice.": {
+      "comment": "Audio playback error when a Plus user requests a Pro-only voice",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This voice requires ReaderPod Pro. Upgrade to Pro or choose a Standard AI voice."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Esta voz requiere ReaderPod Pro. Mejora a Pro o elige una voz IA estándar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cette voix nécessite ReaderPod Pro. Passez à Pro ou choisissez une voix IA standard."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この音声には ReaderPod Pro が必要です。Pro にアップグレードするか、標準 AI 音声をお選びください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이 음성은 ReaderPod Pro가 필요합니다. Pro로 업그레이드하거나 표준 AI 음성을 선택하세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此音色需要 ReaderPod Pro。请升级至 Pro，或改选标准 AI 语音。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此音色需要 ReaderPod Pro。請升級至 Pro，或改選標準 AI 語音。"
+          }
+        }
+      }
+    },
+    "You've reached your current usage limit. Please check back once your allowance resets.": {
+      "comment": "Error message when usage limit is reached without a known reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your current usage limit. Please check back once your allowance resets."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu límite de uso actual. Vuelve a intentarlo cuando se restablezca."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre limite d'utilisation actuelle. Réessayez après la réinitialisation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の利用上限に達しました。リセット後に再度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 사용 한도에 도달했습니다. 한도가 초기화된 후 다시 이용해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到当前使用额度，请等待额度重置后再试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到目前使用額度，請等待額度重置後再試。"
+          }
+        }
+      }
+    },
+    "You've reached your current usage limit. Your allowance resets %@.": {
+      "comment": "Error message when usage limit is reached with an exact reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your current usage limit. Your allowance resets %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu límite de uso actual. Tu cuota se restablece el %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre limite d'utilisation actuelle. Votre quota se réinitialise le %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の利用上限に達しました。%@ にリセットされます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 사용 한도에 도달했습니다. 한도는 %@에 초기화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到当前使用额度，将于 %@ 重置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到目前使用額度，將於 %@ 重置。"
+          }
+        }
+      }
+    },
+    "You've reached your current usage limit. Your allowance resets in %@.": {
+      "comment": "Error message when usage limit is reached with a relative reset duration",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your current usage limit. Your allowance resets in %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu límite de uso actual. Tu cuota se restablece en %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre limite d'utilisation actuelle. Votre quota se réinitialise dans %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "現在の利用上限に達しました。%@後にリセットされます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "현재 사용 한도에 도달했습니다. %@ 후 초기화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到当前使用额度，将于 %@ 后重置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到目前使用額度，將於 %@ 後重置。"
+          }
+        }
+      }
+    },
+    "You've reached your daily allowance. Please check back once your allowance resets.": {
+      "comment": "Error message when daily allowance is reached without a known reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your daily allowance. Please check back once your allowance resets."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu cuota diaria. Vuelve a intentarlo cuando se restablezca."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre quota quotidien. Réessayez après la réinitialisation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1日の利用上限に達しました。リセット後に再度お試しください。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일일 사용 한도에 도달했습니다. 한도가 초기화된 후 다시 이용해 주세요."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到今日使用额度，请等待额度重置后再试。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到今日使用額度，請等待額度重置後再試。"
+          }
+        }
+      }
+    },
+    "You've reached your daily allowance. Your allowance resets %@.": {
+      "comment": "Error message when daily allowance is reached with an exact reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your daily allowance. Your allowance resets %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu cuota diaria. Tu cuota se restablece el %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre quota quotidien. Votre quota se réinitialise le %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1日の利用上限に達しました。%@ にリセットされます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일일 사용 한도에 도달했습니다. 한도는 %@에 초기화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到今日使用额度，将于 %@ 重置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到今日使用額度，將於 %@ 重置。"
+          }
+        }
+      }
+    },
+    "You've reached your daily allowance. Your allowance resets in %@.": {
+      "comment": "Error message when daily allowance is reached with a relative reset duration",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've reached your daily allowance. Your allowance resets in %@."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has alcanzado tu cuota diaria. Tu cuota se restablece en %@."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez atteint votre quota quotidien. Votre quota se réinitialise dans %@."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "1日の利用上限に達しました。%@後にリセットされます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "일일 사용 한도에 도달했습니다. %@ 후 초기화됩니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已达到今日使用额度，将于 %@ 后重置。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已達到今日使用額度，將於 %@ 後重置。"
+          }
+        }
+      }
+    },
+    "You've used your monthly Frontier AI voice allowance. It resets %@. Playback continues with Standard AI voices.": {
+      "comment": "Error message when monthly Frontier AI voice quota is reached with an exact reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've used your monthly Frontier AI voice allowance. It resets %@. Playback continues with Standard AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has agotado tu cuota mensual de voces IA de frontera. Se restablece el %@. La reproducción continúa con voces IA estándar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez utilisé votre forfait mensuel de voix IA de pointe. Il se réinitialise le %@. La lecture continue avec les voix IA standard."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今月の最先端 AI 音声の上限に達しました。%@ にリセットされます。標準 AI 音声で再生を続けます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번 달 프런티어 AI 음성 한도를 모두 사용했습니다. %@에 초기화되며, 표준 AI 음성으로 재생을 계속합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 语音额度，将于 %@ 重置。现已继续使用标准 AI 语音朗读。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 語音額度，將於 %@ 重置。現已繼續使用標準 AI 語音朗讀。"
+          }
+        }
+      }
+    },
+    "You've used your monthly Frontier AI voice allowance. It resets in %@. Playback continues with Standard AI voices.": {
+      "comment": "Error message when monthly Frontier AI voice quota is reached with a relative reset duration",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've used your monthly Frontier AI voice allowance. It resets in %@. Playback continues with Standard AI voices."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has agotado tu cuota mensual de voces IA de frontera. Se restablece en %@. La reproducción continúa con voces IA estándar."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez utilisé votre forfait mensuel de voix IA de pointe. Il se réinitialise dans %@. La lecture continue avec les voix IA standard."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今月の最先端 AI 音声の上限に達しました。%@後にリセットされます。標準 AI 音声で再生を続けます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번 달 프런티어 AI 음성 한도를 모두 사용했습니다. %@ 후 초기화되며, 표준 AI 음성으로 재생을 계속합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 语音额度，将于 %@ 后重置。现已继续使用标准 AI 语音朗读。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 語音額度，將於 %@ 後重置。現已繼續使用標準 AI 語音朗讀。"
+          }
+        }
+      }
+    },
+    "You've used your monthly Frontier AI voice allowance. Playback continues with Standard AI voices until it resets.": {
+      "comment": "Error message when monthly Frontier AI voice quota is reached without a known reset time",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You've used your monthly Frontier AI voice allowance. Playback continues with Standard AI voices until it resets."
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Has agotado tu cuota mensual de voces IA de frontera. La reproducción continúa con voces IA estándar hasta que se restablezca."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous avez utilisé votre forfait mensuel de voix IA de pointe. La lecture continue avec les voix IA standard jusqu'à la réinitialisation."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "今月の最先端 AI 音声の上限に達しました。リセットされるまで標準 AI 音声で再生を続けます。"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "이번 달 프런티어 AI 음성 한도를 모두 사용했습니다. 초기화될 때까지 표준 AI 음성으로 재생을 계속합니다."
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 语音额度，在重置前将继续使用标准 AI 语音朗读。"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "你已用完本月前沿 AI 語音額度，在重置前將繼續使用標準 AI 語音朗讀。"
           }
         }
       }
