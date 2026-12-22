@@ -3,6 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import worker, {
   computeTranslationCacheKeys,
+  fetchDjangoContainer,
   resetClerkJwksCacheForTests,
   resetDjangoContainerPoolCursorForTests,
   resetProductAdmissionCacheForTests,
@@ -303,7 +304,7 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
     assert.equal(afterErasure.status, 401, "Admission cache must be immediately invalidated upon account erasure");
   });
 
-  it("distributes interactive Django container requests across primary/replica-1/replica-2 while pinning health and internal probes to primary", () => {
+  it("distributes interactive Django container requests across primary/replica-1 while pinning health and internal probes to primary", () => {
     resetDjangoContainerPoolCursorForTests();
     assert.equal(selectDjangoContainerInstance("/v1/health"), "primary");
     assert.equal(selectDjangoContainerInstance("/v1/health/deep"), "primary");
@@ -316,7 +317,7 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
       selectDjangoContainerInstance("/v1/library/items"),
       selectDjangoContainerInstance("/v1/internal/accounts/product-session"),
     ];
-    assert.deepEqual(interactiveSequence, ["primary", "replica-1", "replica-2", "primary"]);
+    assert.deepEqual(interactiveSequence, ["primary", "replica-1", "primary", "replica-1"]);
 
     // Staging configures max_instances: 1 -> ALWAYS pinned to "primary"
     const stagingEnv = { READERPOD_ENVIRONMENT: "staging" };
@@ -336,6 +337,130 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//mcp//"), false);
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//users//session//initialize"), false);
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//library//items"), true);
+  });
+
+  it("retries POST and PATCH mutations with a body against primary when replica-1 fails with max_instances capacity error", async () => {
+    setContainerFetchForTests(null);
+    for (const method of ["POST", "PATCH"]) {
+      resetDjangoContainerPoolCursorForTests();
+      // Advance cursor once so the next interactive call selects "replica-1".
+      assert.equal(selectDjangoContainerInstance("/v1/library/items"), "primary");
+
+      const payload = JSON.stringify({
+        item_id: "item_123",
+        state: "queue",
+        method,
+      });
+      const calls = [];
+      const env = {
+        DJANGO_BACKEND: {
+          idFromName(name) {
+            return { name };
+          },
+          get({ name }) {
+            return {
+              async fetch(req) {
+                const bodyText = await req.text();
+                calls.push({ instance: name, method: req.method, bodyText });
+                if (name === "replica-1") {
+                  assert.equal(req.bodyUsed, true, "simulates container.fetch consuming body before throwing");
+                  throw new Error(
+                    "Container error: Error: Maximum number of running container instances exceeded. Try again later, or try configuring a higher value for max_instances"
+                  );
+                }
+                return Response.json({ ok: true, instance: name, echoed: JSON.parse(bodyText) }, { status: 200 });
+              },
+            };
+          },
+        },
+      };
+
+      const resp = await fetchDjangoContainer(
+        env,
+        new Request("https://django.readerpod.internal/v1/library/items", {
+          method,
+          headers: { "Content-Type": "application/json" },
+          body: payload,
+        })
+      );
+
+      assert.equal(resp.status, 200, `${method} mutation must succeed via primary fallback`);
+      const json = await resp.json();
+      assert.equal(json.instance, "primary");
+      assert.deepEqual(json.echoed, JSON.parse(payload));
+      assert.deepEqual(
+        calls.map((c) => c.instance),
+        ["replica-1", "primary"],
+        `${method} mutation must fail over from replica-1 to primary with intact body`
+      );
+      assert.equal(calls[1].bodyText, payload);
+    }
+
+    // Non-capacity errors on mutations must NOT retry on primary (avoid duplicating non-idempotent writes).
+    resetDjangoContainerPoolCursorForTests();
+    assert.equal(selectDjangoContainerInstance("/v1/library/items"), "primary");
+    const nonCapacityCalls = [];
+    const nonCapacityEnv = {
+      DJANGO_BACKEND: {
+        idFromName(name) {
+          return { name };
+        },
+        get({ name }) {
+          return {
+            async fetch(req) {
+              await req.text();
+              nonCapacityCalls.push(name);
+              throw new Error("connection reset by peer");
+            },
+          };
+        },
+      },
+    };
+    await assert.rejects(
+      () =>
+        fetchDjangoContainer(
+          nonCapacityEnv,
+          new Request("https://django.readerpod.internal/v1/library/items", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ url: "https://example.com/a" }),
+          })
+        ),
+      /connection reset by peer/
+    );
+    assert.deepEqual(nonCapacityCalls, ["replica-1"]);
+
+    // Happy-path POST on replica-1 must succeed without calling primary and cleanly cancel unused clone.
+    resetDjangoContainerPoolCursorForTests();
+    assert.equal(selectDjangoContainerInstance("/v1/library/items"), "primary");
+    const happyCalls = [];
+    const happyEnv = {
+      DJANGO_BACKEND: {
+        idFromName(name) {
+          return { name };
+        },
+        get({ name }) {
+          return {
+            async fetch(req) {
+              happyCalls.push({ instance: name, body: await req.text() });
+              return Response.json({ ok: true, instance: name }, { status: 201 });
+            },
+          };
+        },
+      },
+    };
+    const happyResp = await fetchDjangoContainer(
+      happyEnv,
+      new Request("https://django.readerpod.internal/v1/library/items", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://example.com/b" }),
+      })
+    );
+    assert.equal(happyResp.status, 201);
+    assert.deepEqual(happyCalls, [
+      { instance: "replica-1", body: JSON.stringify({ url: "https://example.com/b" }) },
+    ]);
   });
 
   it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {

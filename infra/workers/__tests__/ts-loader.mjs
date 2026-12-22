@@ -11,9 +11,19 @@ export class Container {
     this.envVars = {};
   }
 }
-export function getContainer(namespace) {
+export function getContainer(namespace, instanceName = "default") {
+  if (namespace && typeof namespace.__getContainer === "function") {
+    return namespace.__getContainer(instanceName);
+  }
   if (namespace && typeof namespace.__fetch === "function") {
     return { fetch: namespace.__fetch.bind(namespace) };
+  }
+  if (
+    namespace &&
+    typeof namespace.idFromName === "function" &&
+    typeof namespace.get === "function"
+  ) {
+    return namespace.get(namespace.idFromName(instanceName));
   }
   return {
     async fetch() {

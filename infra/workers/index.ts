@@ -492,7 +492,10 @@ function isUpstreamTimeoutError(error: unknown): boolean {
   );
 }
 
-const DJANGO_INTERACTIVE_POOL = ["primary", "replica-1", "replica-2"] as const;
+// Keep interactive pool at 2 instances ("primary", "replica-1") so that together with the
+// dedicated "author-sync" instance (infra/workers/author-registry.ts), total unique
+// DJANGO_BACKEND container instances never exceed `max_instances: 3` in infra/wrangler.jsonc.
+export const DJANGO_INTERACTIVE_POOL = ["primary", "replica-1"] as const;
 let djangoPoolCursor = 0;
 
 export function selectDjangoContainerInstance(
@@ -523,30 +526,48 @@ export function resetDjangoContainerPoolCursorForTests(): void {
 }
 
 function isContainerCapacityError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /max_instances|capacity|too many instances|instance limit/i.test(error.message);
+  const message =
+    error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (!message) return false;
+  return /max_instances|maximum number of running container instances|capacity|too many instances|instance limit/i.test(
+    message
+  );
 }
 
-async function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
+export async function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
   const boundedRequest = withInteractiveContainerTimeout(request);
   if (containerFetchOverride) {
     return containerFetchOverride(boundedRequest, env);
   }
   const pathname = new URL(boundedRequest.url).pathname;
   const instanceName = selectDjangoContainerInstance(pathname, env);
+  const method = boundedRequest.method.toUpperCase();
+  const isBodylessMethod = method === "GET" || method === "HEAD";
+  // Clone non-GET/HEAD requests before dispatching to a non-primary replica so that if
+  // container.fetch() consumes boundedRequest.body before throwing a max_instances capacity
+  // error, we can still cleanly retry the intact body against "primary".
+  const retryClone =
+    instanceName !== "primary" && !isBodylessMethod && !boundedRequest.bodyUsed
+      ? boundedRequest.clone()
+      : null;
   const container = getContainer(env.DJANGO_BACKEND, instanceName);
   try {
-    return await container.fetch(boundedRequest);
+    const response = await container.fetch(boundedRequest);
+    if (retryClone?.body && !retryClone.body.locked) {
+      void retryClone.body.cancel().catch(() => {});
+    }
+    return response;
   } catch (error) {
-    const method = boundedRequest.method.toUpperCase();
     const canFallbackToPrimary =
       instanceName !== "primary" &&
       !isUpstreamTimeoutError(error) &&
-      (method === "GET" ||
-        method === "HEAD" ||
-        (!boundedRequest.bodyUsed && isContainerCapacityError(error)));
+      (isBodylessMethod ||
+        (isContainerCapacityError(error) && Boolean(retryClone && !retryClone.bodyUsed)));
     if (canFallbackToPrimary) {
-      return getContainer(env.DJANGO_BACKEND, "primary").fetch(boundedRequest);
+      return getContainer(env.DJANGO_BACKEND, "primary").fetch(retryClone ?? boundedRequest);
+    }
+    if (retryClone?.body && !retryClone.body.locked) {
+      void retryClone.body.cancel().catch(() => {});
     }
     throw error;
   }
