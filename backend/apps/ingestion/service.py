@@ -16,6 +16,7 @@ from django.db import transaction
 from django.db.models import BooleanField, Case, F, Q, Value, When
 from django.utils import timezone
 
+from apps.accounts.membership import MembershipTier, resolve_membership_tier
 from apps.accounts.models import UserProfile
 from apps.extraction.models import ImportJob
 from apps.extraction.security import UnsafeURLError, canonicalize_url, detect_source_type
@@ -84,6 +85,18 @@ _CADENCE_CONFIG_SPECS: dict[tuple[FeedCadenceTier, FeedRouteKind], tuple[str, in
 }
 
 
+DEFAULT_FEED_SUBSCRIPTION_LIMIT_FREE = 50
+DEFAULT_FEED_SUBSCRIPTION_LIMIT_PLUS = 500
+DEFAULT_FEED_SUBSCRIPTION_LIMIT_PRO = 2000
+
+_SUBSCRIPTION_LIMIT_CONFIG_SPECS: dict[MembershipTier, tuple[str, int]] = {
+    "free": ("FEED_SUBSCRIPTION_LIMIT_FREE", DEFAULT_FEED_SUBSCRIPTION_LIMIT_FREE),
+    "plus": ("FEED_SUBSCRIPTION_LIMIT_PLUS", DEFAULT_FEED_SUBSCRIPTION_LIMIT_PLUS),
+    "pro": ("FEED_SUBSCRIPTION_LIMIT_PRO", DEFAULT_FEED_SUBSCRIPTION_LIMIT_PRO),
+    "trial": ("FEED_SUBSCRIPTION_LIMIT_PRO", DEFAULT_FEED_SUBSCRIPTION_LIMIT_PRO),
+}
+
+
 class InvalidFeedError(ValueError):
     """Raised when a URL does not return a valid RSS/Atom feed."""
 
@@ -94,6 +107,28 @@ class FeedFetchError(RuntimeError):
     def __init__(self, message: str, *, error_code: str = "fetch_failed") -> None:
         super().__init__(message)
         self.error_code = error_code
+
+
+class FeedSubscriptionLimitExceeded(Exception):
+    """Raised when creating or reactivating a subscription exceeds the user's tier cap."""
+
+    error_code = "FEED_SUBSCRIPTION_LIMIT_REACHED"
+
+    def __init__(
+        self,
+        *,
+        tier: MembershipTier,
+        current_count: int,
+        limit: int,
+        message: str | None = None,
+    ) -> None:
+        self.tier = tier
+        self.current_count = current_count
+        self.limit = limit
+        super().__init__(
+            message
+            or f"RSS subscription limit reached for {tier} tier ({current_count}/{limit})."
+        )
 
 
 @dataclass(frozen=True)
@@ -280,6 +315,53 @@ def compute_backoff_minutes(poll_interval_minutes: int, consecutive_failures: in
 def resolve_feed_route_kind(feed_url: str | None) -> FeedRouteKind:
     """Classify a feed URL as 'rsshub' (`rsshub://`) or 'direct' (`http(s)://`)."""
     return "rsshub" if is_rsshub_url(feed_url) else "direct"
+
+
+def get_feed_subscription_limit(tier: MembershipTier) -> int:
+    """Resolve runtime-configurable RSS subscription cap for a membership tier."""
+    env_key, default_val = _SUBSCRIPTION_LIMIT_CONFIG_SPECS[tier]
+    raw_env = os.environ.get(env_key)
+    if raw_env is not None and raw_env.strip() != "":
+        raw: Any = raw_env
+    else:
+        raw = getattr(settings, env_key, None)
+
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return default_val
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return default_val
+    return value if value > 0 else default_val
+
+
+def get_user_feed_subscription_limit(
+    user: UserProfile,
+    *,
+    now: datetime | None = None,
+) -> tuple[MembershipTier, int]:
+    """Return `(effective_tier, subscription_limit)` for a user."""
+    tier = resolve_membership_tier(user, now=now)
+    return tier, get_feed_subscription_limit(tier)
+
+
+def _assert_subscription_cap_allows_addition(
+    user: UserProfile,
+    *,
+    now: datetime,
+) -> None:
+    """Fail closed with `FeedSubscriptionLimitExceeded` if user is at/above their active cap."""
+    tier, limit = get_user_feed_subscription_limit(user, now=now)
+    current_count = FeedSubscription.objects.filter(
+        user=user,
+        status__in=ACTIVE_SUBSCRIPTION_STATUSES,
+    ).count()
+    if current_count >= limit:
+        raise FeedSubscriptionLimitExceeded(
+            tier=tier,
+            current_count=current_count,
+            limit=limit,
+        )
 
 
 def get_poll_interval_minutes(
@@ -1594,6 +1676,9 @@ def subscribe_user_to_feed(
     response: FetchedFeedResponse | None = None
 
     if not known:
+        # Unknown feed cannot already belong to the user; fail closed before making
+        # any upstream HTTP request if the user is already at or above their tier cap.
+        _assert_subscription_cap_allows_addition(user, now=current_time)
         fetch_fn = fetcher or default_feed_fetcher
         try:
             response = fetch_fn(canonical_feed_url, "", "")
@@ -1629,6 +1714,21 @@ def subscribe_user_to_feed(
         resolved_site = resolve_rsshub_site_url(canonical_feed_url)
 
     with transaction.atomic():
+        # Serialize concurrent subscription additions for the same user so parallel
+        # requests cannot both observe N-1 and bypass the tier cap.
+        UserProfile.objects.select_for_update(no_key=True).only("pk").get(pk=user.pk)
+
+        existing_sub = (
+            FeedSubscription.objects.filter(
+                user=user,
+                feed__canonical_feed_url=canonical_feed_url,
+            )
+            .only("id", "status")
+            .first()
+        )
+        if existing_sub is None or existing_sub.status not in ACTIVE_SUBSCRIPTION_STATUSES:
+            _assert_subscription_cap_allows_addition(user, now=current_time)
+
         # Two readers can both finish validation before either has saved the feed.
         feed, new_source = FeedSource.objects.select_for_update().get_or_create(
             canonical_feed_url=canonical_feed_url,
@@ -1648,6 +1748,9 @@ def subscribe_user_to_feed(
             feed=feed,
             defaults={"status": FeedSubscription.Status.ACTIVE},
         )
+        if not joined and subscription.status == FeedSubscription.Status.PAUSED:
+            subscription.status = FeedSubscription.Status.ACTIVE
+            subscription.save(update_fields=["status"])
         subscription.feed = feed
 
         resolved_tier, resolved_route_kind, resolved_interval = resolve_feed_cadence(

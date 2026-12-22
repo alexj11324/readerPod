@@ -12,7 +12,9 @@ from apps.ingestion.service import (
     FeedCadenceTier,
     FeedFetchError,
     FeedRouteKind,
+    FeedSubscriptionLimitExceeded,
     InvalidFeedError,
+    get_user_feed_subscription_limit,
     resolve_feed_cadence,
     resolve_feed_cadences_by_id,
     subscribe_user_to_feed,
@@ -33,6 +35,15 @@ router = Router(tags=["feeds"])
 FeedStatusLiteral = Literal["active", "paused", "error"]
 FeedRouteKindLiteral = Literal["direct", "rsshub"]
 FeedCadenceTierLiteral = Literal["free", "pro"]
+MembershipTierLiteral = Literal["free", "plus", "pro", "trial"]
+
+
+class FeedSubscriptionLimitErrorSchema(Schema):
+    code: str
+    message: str
+    tier: MembershipTierLiteral
+    current_count: int
+    limit: int
 
 
 class FeedSubscriptionSchema(Schema):
@@ -53,6 +64,7 @@ class FeedSubscriptionSchema(Schema):
 
 class FeedSubscriptionListResponseSchema(Schema):
     subscriptions: list[FeedSubscriptionSchema]
+    subscription_limit: int | None = None
 
 
 class SubscribeFeedRequestSchema(Schema):
@@ -124,26 +136,43 @@ def list_feed_subscriptions(request: Any):
         .order_by("-created_at")
     )
     cadences = resolve_feed_cadences_by_id([sub.feed for sub in subs])
+    _, subscription_limit = get_user_feed_subscription_limit(user)
     return Status(
         200,
         FeedSubscriptionListResponseSchema(
             subscriptions=[
                 _serialize_subscription(sub, cadence=cadences.get(sub.feed_id))
                 for sub in subs
-            ]
+            ],
+            subscription_limit=subscription_limit,
         ),
     )
 
 
 @router.post(
     "/subscriptions",
-    response={201: FeedSubscriptionSchema, 422: ErrorResponseSchema},
+    response={
+        201: FeedSubscriptionSchema,
+        402: FeedSubscriptionLimitErrorSchema,
+        422: ErrorResponseSchema,
+    },
     operation_id="subscribeFeed",
 )
 def subscribe_feed(request: Any, payload: SubscribeFeedRequestSchema):
     user = _get_current_user(request)
     try:
         sub = subscribe_user_to_feed(user=user, feed_url=payload.feed_url)
+    except FeedSubscriptionLimitExceeded as exc:
+        return Status(
+            402,
+            FeedSubscriptionLimitErrorSchema(
+                code=exc.error_code,
+                message=str(exc),
+                tier=exc.tier,
+                current_count=exc.current_count,
+                limit=exc.limit,
+            ),
+        )
     except (UnsafeURLError, InvalidFeedError, FeedFetchError) as exc:
         code = getattr(exc, "error_code", "invalid_feed")
         return Status(422, ErrorResponseSchema(code=code, message=str(exc)))

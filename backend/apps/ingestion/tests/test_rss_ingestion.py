@@ -4020,3 +4020,521 @@ def test_spec011_warm_backfill_concurrent_conflict_emits_no_phantom_changelog_or
 
     bob_jobs = list(ImportJob.objects.filter(user=bob))
     assert len(bob_jobs) == 1, "Orphan ImportJob emitted for skipped conflict row during warm backfill!"
+
+
+def _seed_user_feed_subscriptions(
+    user: UserProfile,
+    count: int,
+    *,
+    prefix: str = "cap",
+    error_count: int = 0,
+    paused_count: int = 0,
+) -> list[FeedSubscription]:
+    """Bulk-seed FeedSource + FeedSubscription rows for tier cap tests."""
+    sources = [
+        FeedSource(
+            canonical_feed_url=f"https://{prefix}-{idx}.example.org/rss.xml",
+            title=f"{prefix.title()} Feed {idx}",
+            last_polled_at=timezone.now(),
+        )
+        for idx in range(count + paused_count)
+    ]
+    FeedSource.objects.bulk_create(sources)
+
+    subs: list[FeedSubscription] = []
+    for idx, src in enumerate(sources):
+        if idx < error_count:
+            status = FeedSubscription.Status.ERROR
+        elif idx < count:
+            status = FeedSubscription.Status.ACTIVE
+        else:
+            status = FeedSubscription.Status.PAUSED
+        subs.append(FeedSubscription(user=user, feed=src, status=status))
+    FeedSubscription.objects.bulk_create(subs)
+    return subs
+
+
+@pytest.mark.django_db
+def test_rss_subscription_cap_default_limits_and_env_overrides(monkeypatch):
+    from apps.ingestion.service import (
+        DEFAULT_FEED_SUBSCRIPTION_LIMIT_FREE,
+        DEFAULT_FEED_SUBSCRIPTION_LIMIT_PLUS,
+        DEFAULT_FEED_SUBSCRIPTION_LIMIT_PRO,
+        get_feed_subscription_limit,
+    )
+
+    for env_key in (
+        "FEED_SUBSCRIPTION_LIMIT_FREE",
+        "FEED_SUBSCRIPTION_LIMIT_PLUS",
+        "FEED_SUBSCRIPTION_LIMIT_PRO",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+
+    assert DEFAULT_FEED_SUBSCRIPTION_LIMIT_FREE == 50
+    assert DEFAULT_FEED_SUBSCRIPTION_LIMIT_PLUS == 500
+    assert DEFAULT_FEED_SUBSCRIPTION_LIMIT_PRO == 2000
+    assert get_feed_subscription_limit("free") == 50
+    assert get_feed_subscription_limit("plus") == 500
+    assert get_feed_subscription_limit("pro") == 2000
+    assert get_feed_subscription_limit("trial") == 2000
+
+    # Runtime env overrides work cleanly and invalid/non-positive values fall back safely.
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_FREE", "7")
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PLUS", "3")
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PRO", "11")
+    assert get_feed_subscription_limit("free") == 7
+    assert get_feed_subscription_limit("plus") == 3
+    assert get_feed_subscription_limit("pro") == 11
+    assert get_feed_subscription_limit("trial") == 11
+
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_FREE", "0")
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PLUS", "-5")
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PRO", "not-a-number")
+    assert get_feed_subscription_limit("free") == 50
+    assert get_feed_subscription_limit("plus") == 500
+    assert get_feed_subscription_limit("pro") == 2000
+
+
+@pytest.mark.django_db
+def test_free_user_rss_subscription_cap_50_idempotent_resubscribe_and_unsubscribe(
+    auth_client, monkeypatch, users
+):
+    alice = users["alice"]
+    seeded = _seed_user_feed_subscriptions(
+        alice,
+        50,
+        prefix="free-cap",
+        error_count=1,
+        paused_count=1,
+    )
+    active_sub = seeded[1]
+    error_sub = seeded[0]
+    paused_sub = seeded[-1]
+
+    upstream_fetches = 0
+
+    def fake_fetch(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+        nonlocal upstream_fetches
+        upstream_fetches += 1
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML)
+
+    monkeypatch.setattr(ingestion_service, "default_feed_fetcher", fake_fetch)
+
+    # GET /v1/feeds/subscriptions exposes additive subscription_limit=50 cleanly.
+    list_resp = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_resp.status_code == 200
+    assert list_resp.json()["subscription_limit"] == 50
+    assert len(list_resp.json()["subscriptions"]) == 51  # 49 active + 1 error + 1 paused
+
+    # 51st active subscription fails closed with HTTP 402 and makes 0 upstream fetches.
+    blocked = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://brand-new-51st.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert blocked.status_code == 402
+    assert blocked.json() == {
+        "code": "FEED_SUBSCRIPTION_LIMIT_REACHED",
+        "message": "RSS subscription limit reached for free tier (50/50).",
+        "tier": "free",
+        "current_count": 50,
+        "limit": 50,
+    }
+    assert upstream_fetches == 0
+    assert not FeedSource.objects.filter(
+        canonical_feed_url="https://brand-new-51st.example.org/rss.xml"
+    ).exists()
+
+    # Re-activating a paused subscription while at cap is also blocked with 402.
+    paused_blocked = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": paused_sub.feed.canonical_feed_url}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert paused_blocked.status_code == 402
+    assert paused_blocked.json()["code"] == "FEED_SUBSCRIPTION_LIMIT_REACHED"
+    paused_sub.refresh_from_db()
+    assert paused_sub.status == FeedSubscription.Status.PAUSED
+
+    # Re-subscribing to already-active and already-error feeds remains strictly idempotent!
+    for existing in (active_sub, error_sub):
+        resub = auth_client.post(
+            "/v1/feeds/subscriptions",
+            data=json.dumps({"feed_url": existing.feed.canonical_feed_url}),
+            content_type="application/json",
+            **_headers("tok-alice"),
+        )
+        assert resub.status_code == 201
+        assert resub.json()["id"] == str(existing.id)
+
+    # Unsubscribing from 1 active feed frees a slot, allowing the 51st feed to succeed.
+    del_resp = auth_client.delete(
+        f"/v1/feeds/subscriptions/{active_sub.id}", **_headers("tok-alice")
+    )
+    assert del_resp.status_code == 204
+
+    allowed = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://brand-new-51st.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert allowed.status_code == 201
+    assert allowed.json()["feed_url"] == "https://brand-new-51st.example.org/rss.xml"
+    assert upstream_fetches == 1
+    assert (
+        FeedSubscription.objects.filter(
+            user=alice,
+            status__in=(FeedSubscription.Status.ACTIVE, FeedSubscription.Status.ERROR),
+        ).count()
+        == 50
+    )
+
+    # Unsubscribing another feed allows reactivating the paused subscription cleanly.
+    del_err = auth_client.delete(
+        f"/v1/feeds/subscriptions/{error_sub.id}", **_headers("tok-alice")
+    )
+    assert del_err.status_code == 204
+    reactivated = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": paused_sub.feed.canonical_feed_url}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert reactivated.status_code == 201
+    assert reactivated.json()["id"] == str(paused_sub.id)
+    assert reactivated.json()["status"] == "active"
+    paused_sub.refresh_from_db()
+    assert paused_sub.status == FeedSubscription.Status.ACTIVE
+
+
+@pytest.mark.django_db
+def test_plus_user_allowed_past_50_and_capped_via_env_and_edge_header(
+    auth_client, client, monkeypatch, settings, users
+):
+    from apps.sync.models import UserEntitlement
+
+    now = timezone.now()
+    alice = users["alice"]
+    bob = users["bob"]
+    UserEntitlement.objects.create(
+        user=alice,
+        tier="plus",
+        status=UserEntitlement.Status.ACTIVE,
+        revenuecat_app_user_id="rc_plus_alice",
+        expires_at=now + timedelta(days=30),
+    )
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "default_feed_fetcher",
+        lambda url, etag="", lm="": FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+
+    # Default Plus limit is 500; user with 50 feeds can cleanly subscribe to a 51st.
+    _seed_user_feed_subscriptions(alice, 50, prefix="plus-past-50")
+    list_alice = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_alice.status_code == 200
+    assert list_alice.json()["subscription_limit"] == 500
+
+    sub_51 = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://plus-51st.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert sub_51.status_code == 201
+
+    # With FEED_SUBSCRIPTION_LIMIT_PLUS=3, Plus user (resolved via verified Edge header too)
+    # is allowed up to 3 and blocked on 4th with HTTP 402.
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PLUS", "3")
+    settings.WORKER_SHARED_SECRET = "test-plus-cap-secret"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    plus_headers = {
+        "HTTP_X_WORKER_SECRET": settings.WORKER_SHARED_SECRET,
+        "HTTP_X_READERPOD_API_USER_ID": bob.clerk_user_id,
+        "HTTP_X_READERPOD_MEMBERSHIP": json.dumps(
+            {
+                "tier": "plus",
+                "status": "active",
+                "product_id": "app.readerpod.plus.annual",
+                "expires_at": (now + timedelta(days=30)).isoformat(),
+                "grace_period_expires_at": None,
+            }
+        ),
+    }
+
+    list_bob = client.get("/v1/feeds/subscriptions", **plus_headers)
+    assert list_bob.status_code == 200
+    assert list_bob.json()["subscription_limit"] == 3
+
+    for idx in range(3):
+        resp = client.post(
+            "/v1/feeds/subscriptions",
+            data=json.dumps({"feed_url": f"https://plus-edge-{idx}.example.org/rss.xml"}),
+            content_type="application/json",
+            **plus_headers,
+        )
+        assert resp.status_code == 201
+
+    blocked_4th = client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://plus-edge-3.example.org/rss.xml"}),
+        content_type="application/json",
+        **plus_headers,
+    )
+    assert blocked_4th.status_code == 402
+    assert blocked_4th.json() == {
+        "code": "FEED_SUBSCRIPTION_LIMIT_REACHED",
+        "message": "RSS subscription limit reached for plus tier (3/3).",
+        "tier": "plus",
+        "current_count": 3,
+        "limit": 3,
+    }
+
+
+@pytest.mark.django_db
+def test_pro_and_active_trial_users_allowed_up_to_2000_and_expired_trial_reverts_to_free(
+    auth_client, monkeypatch, users
+):
+    now = timezone.now()
+    pro_user = users["alice"]
+    pro_user.pro_entitlement_active = True
+    pro_user.save(update_fields=["pro_entitlement_active"])
+
+    trial_user = users["bob"]
+    trial_user.pro_entitlement_active = False
+    trial_user.trial_expires_at = now + timedelta(days=7)
+    trial_user.save(update_fields=["pro_entitlement_active", "trial_expires_at"])
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "default_feed_fetcher",
+        lambda url, etag="", lm="": FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+
+    # Default limit for both Pro and active Trial is 2,000.
+    assert auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice")).json()["subscription_limit"] == 2000
+    assert auth_client.get("/v1/feeds/subscriptions", **_headers("tok-bob")).json()["subscription_limit"] == 2000
+
+    # Active Trial user with 50 feeds can subscribe past 50.
+    _seed_user_feed_subscriptions(trial_user, 50, prefix="trial-past-50")
+    trial_51 = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://trial-51st.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-bob"),
+    )
+    assert trial_51.status_code == 201
+
+    # Enforced cap via FEED_SUBSCRIPTION_LIMIT_PRO for both Pro and Trial.
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_PRO", "2")
+    _seed_user_feed_subscriptions(pro_user, 2, prefix="pro-env-cap")
+    pro_blocked = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://pro-3rd.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert pro_blocked.status_code == 402
+    assert pro_blocked.json()["code"] == "FEED_SUBSCRIPTION_LIMIT_REACHED"
+    assert pro_blocked.json()["tier"] == "pro"
+    assert pro_blocked.json()["current_count"] == 2
+    assert pro_blocked.json()["limit"] == 2
+
+    trial_blocked = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://trial-52nd.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-bob"),
+    )
+    assert trial_blocked.status_code == 402
+    assert trial_blocked.json()["code"] == "FEED_SUBSCRIPTION_LIMIT_REACHED"
+    assert trial_blocked.json()["tier"] == "trial"
+    assert trial_blocked.json()["current_count"] == 51
+    assert trial_blocked.json()["limit"] == 2
+
+    # Once trial expires, user reverts cleanly to free (50).
+    monkeypatch.delenv("FEED_SUBSCRIPTION_LIMIT_PRO", raising=False)
+    trial_user.trial_expires_at = now - timedelta(minutes=1)
+    trial_user.save(update_fields=["trial_expires_at"])
+    expired_list = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-bob"))
+    assert expired_list.status_code == 200
+    assert expired_list.json()["subscription_limit"] == 50
+
+
+@pytest.mark.django_db
+def test_downgraded_user_keeps_existing_feeds_readable_while_new_additions_blocked(
+    auth_client, monkeypatch, users
+):
+    alice = users["alice"]
+    # Previously paid user amassed 55 feeds, then downgraded to Free.
+    seeded = _seed_user_feed_subscriptions(alice, 55, prefix="downgraded")
+    alice.pro_entitlement_active = False
+    alice.trial_expires_at = None
+    alice.save(update_fields=["pro_entitlement_active", "trial_expires_at"])
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "default_feed_fetcher",
+        lambda url, etag="", lm="": FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+
+    # All 55 existing feeds remain readable via GET /v1/feeds/subscriptions.
+    list_resp = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_resp.status_code == 200
+    body = list_resp.json()
+    assert len(body["subscriptions"]) == 55
+    assert body["subscription_limit"] == 50
+
+    # Re-subscribing to any of the 55 existing feeds remains idempotent (never blocked!).
+    resub = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": seeded[0].feed.canonical_feed_url}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert resub.status_code == 201
+    assert resub.json()["id"] == str(seeded[0].id)
+
+    # Adding a new 56th feed fails closed with HTTP 402.
+    blocked = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://downgraded-new-56th.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert blocked.status_code == 402
+    assert blocked.json() == {
+        "code": "FEED_SUBSCRIPTION_LIMIT_REACHED",
+        "message": "RSS subscription limit reached for free tier (55/50).",
+        "tier": "free",
+        "current_count": 55,
+        "limit": 50,
+    }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_subscriptions_at_cap_never_exceed_limit(monkeypatch, users):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connection, connections
+
+    from apps.ingestion.service import FeedSubscriptionLimitExceeded, subscribe_user_to_feed
+
+    if connection.vendor != "postgresql":
+        pytest.skip("Concurrent subscription cap locking requires PostgreSQL transactions.")
+
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_FREE", "2")
+    alice = users["alice"]
+    _seed_user_feed_subscriptions(alice, 1, prefix="race-existing")
+    gate = Barrier(2, timeout=15)
+
+    def racing_fetch(*_):
+        gate.wait()
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML)
+
+    def attempt(url: str) -> str:
+        try:
+            subscribe_user_to_feed(alice, url, fetcher=racing_fetch)
+            return "ok"
+        except FeedSubscriptionLimitExceeded:
+            return "limit"
+        finally:
+            connections.close_all()
+
+    urls = [
+        "https://race-candidate-a.example.org/rss.xml",
+        "https://race-candidate-b.example.org/rss.xml",
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = sorted(pool.map(attempt, urls))
+
+    assert outcomes == ["limit", "ok"]
+    assert FeedSubscription.objects.filter(user=alice).count() == 2
+
+
+@pytest.mark.django_db
+def test_atomic_cap_recheck_blocks_mid_fetch_race_and_edge_header_overrides_stale_pro(
+    client, monkeypatch, settings, users
+):
+    from apps.ingestion.service import FeedSubscriptionLimitExceeded, subscribe_user_to_feed
+
+    now = timezone.now()
+    alice = users["alice"]
+    monkeypatch.setenv("FEED_SUBSCRIPTION_LIMIT_FREE", "2")
+    _seed_user_feed_subscriptions(alice, 1, prefix="toctou-base")
+
+    # Simulate a second request taking the final slot while the first request is fetching upstream.
+    def interleaving_fetch(url: str, etag: str = "", last_modified: str = "") -> FetchedFeedResponse:
+        other = FeedSource.objects.create(
+            canonical_feed_url="https://toctou-winner.example.org/rss.xml",
+            title="Winner Feed",
+        )
+        FeedSubscription.objects.create(
+            user=alice, feed=other, status=FeedSubscription.Status.ACTIVE
+        )
+        return FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML)
+
+    with pytest.raises(FeedSubscriptionLimitExceeded) as exc_info:
+        subscribe_user_to_feed(
+            alice,
+            "https://toctou-loser.example.org/rss.xml",
+            fetcher=interleaving_fetch,
+            now=now,
+        )
+    assert exc_info.value.tier == "free"
+    assert exc_info.value.current_count == 2
+    assert exc_info.value.limit == 2
+    assert not FeedSource.objects.filter(
+        canonical_feed_url="https://toctou-loser.example.org/rss.xml"
+    ).exists()
+
+    # Verified Edge header saying free/expired overrides stale DB pro_entitlement_active=True
+    # and stale trial_expires_at, and active verified trial unlocks Pro limit (2000).
+    monkeypatch.delenv("FEED_SUBSCRIPTION_LIMIT_FREE", raising=False)
+    settings.WORKER_SHARED_SECRET = "test-edge-override-cap"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    bob = users["bob"]
+    bob.pro_entitlement_active = True
+    bob.trial_expires_at = now + timedelta(days=5)
+    bob.save(update_fields=["pro_entitlement_active", "trial_expires_at"])
+
+    revoked_headers = {
+        "HTTP_X_WORKER_SECRET": settings.WORKER_SHARED_SECRET,
+        "HTTP_X_READERPOD_API_USER_ID": bob.clerk_user_id,
+        "HTTP_X_READERPOD_MEMBERSHIP": json.dumps(
+            {
+                "tier": "free",
+                "status": "expired",
+                "product_id": None,
+                "expires_at": None,
+                "grace_period_expires_at": None,
+                "trial_expires_at": None,
+            }
+        ),
+    }
+    revoked_list = client.get("/v1/feeds/subscriptions", **revoked_headers)
+    assert revoked_list.status_code == 200
+    assert revoked_list.json()["subscription_limit"] == 50
+
+    verified_trial_headers = {
+        "HTTP_X_WORKER_SECRET": settings.WORKER_SHARED_SECRET,
+        "HTTP_X_READERPOD_API_USER_ID": bob.clerk_user_id,
+        "HTTP_X_READERPOD_MEMBERSHIP": json.dumps(
+            {
+                "tier": "free",
+                "status": "expired",
+                "product_id": None,
+                "expires_at": None,
+                "grace_period_expires_at": None,
+                "trial_expires_at": (now + timedelta(days=7)).isoformat(),
+            }
+        ),
+    }
+    trial_list = client.get("/v1/feeds/subscriptions", **verified_trial_headers)
+    assert trial_list.status_code == 200
+    assert trial_list.json()["subscription_limit"] == 2000

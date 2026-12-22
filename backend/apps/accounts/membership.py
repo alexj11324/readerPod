@@ -1,12 +1,16 @@
 """Request-scoped membership from the authenticated ReaderPod gateway."""
 
+from datetime import datetime
 from typing import Literal
 
 from django.conf import settings
+from django.utils import timezone
 from ninja.errors import HttpError
 from pydantic import AwareDatetime, BaseModel, ValidationError
 
 from apps.accounts.models import UserProfile
+
+MembershipTier = Literal["free", "plus", "pro", "trial"]
 
 
 class VerifiedMembership(BaseModel):
@@ -39,6 +43,86 @@ def verified_membership(user: UserProfile) -> VerifiedMembership | None:
 
 def uses_verified_membership() -> bool:
     return settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED
+
+
+def _is_entitlement_status_active(
+    status: str,
+    expires_at: datetime | None,
+    grace_period_expires_at: datetime | None,
+    now: datetime,
+) -> bool:
+    if status == "active":
+        return expires_at is None or expires_at > now
+    if status == "grace_period":
+        return grace_period_expires_at is None or grace_period_expires_at > now
+    return False
+
+
+def resolve_membership_tier(
+    user: UserProfile,
+    *,
+    now: datetime | None = None,
+) -> MembershipTier:
+    """Resolve effective membership tier (`free`, `plus`, `pro`, or `trial`) for a user.
+
+    Uses the authenticated Edge gateway `VerifiedMembership` snapshot when attached on the
+    request; otherwise falls back to `UserProfile` (`pro_entitlement_active`,
+    `trial_expires_at`) and `UserEntitlement`.
+    """
+    current_time = now or timezone.now()
+    membership = verified_membership(user)
+    if membership is not None:
+        is_paid_active = _is_entitlement_status_active(
+            membership.status,
+            membership.expires_at,
+            membership.grace_period_expires_at,
+            current_time,
+        )
+        if is_paid_active and membership.tier == "pro":
+            return "pro"
+        if "trial_expires_at" in membership.model_fields_set:
+            has_active_trial = (
+                membership.trial_expires_at is not None
+                and membership.trial_expires_at > current_time
+            )
+        else:
+            has_active_trial = (
+                user.trial_expires_at is not None
+                and user.trial_expires_at > current_time
+            )
+        if has_active_trial:
+            return "trial"
+        if is_paid_active and membership.tier == "plus":
+            return "plus"
+        return "free"
+
+    if user.pro_entitlement_active:
+        return "pro"
+
+    from apps.sync.models import UserEntitlement
+
+    ent = (
+        UserEntitlement.objects.filter(user_id=user.pk)
+        .only("tier", "status", "expires_at", "grace_period_expires_at")
+        .first()
+    )
+    if ent is not None and _is_entitlement_status_active(
+        ent.status,
+        ent.expires_at,
+        ent.grace_period_expires_at,
+        current_time,
+    ):
+        if ent.tier == "pro":
+            return "pro"
+        if user.trial_expires_at is not None and user.trial_expires_at > current_time:
+            return "trial"
+        if ent.tier == "plus":
+            return "plus"
+        return "free"
+
+    if user.trial_expires_at is not None and user.trial_expires_at > current_time:
+        return "trial"
+    return "free"
 
 
 def has_pro_membership(user: UserProfile) -> bool:
