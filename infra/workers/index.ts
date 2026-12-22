@@ -227,6 +227,11 @@ import {
   isStagingEnvironment,
 } from "./staging-r2-overlay";
 import {
+  DJANGO_INTERACTIVE_POOL,
+  DJANGO_PRIMARY_CONTAINER_INSTANCE,
+  fetchDjangoWithCapacityFallback,
+} from "./django-container";
+import {
   FOLIO_QA_AI_PROMPT_VERSION,
   FOLIO_SUMMARY_PROMPT_VERSION,
   HN_COMMENT_TRANSLATION_PROMPT_VERSION,
@@ -492,7 +497,6 @@ function isUpstreamTimeoutError(error: unknown): boolean {
   );
 }
 
-const DJANGO_INTERACTIVE_POOL = ["primary", "replica-1", "replica-2"] as const;
 let djangoPoolCursor = 0;
 
 export function selectDjangoContainerInstance(
@@ -522,11 +526,6 @@ export function resetDjangoContainerPoolCursorForTests(): void {
   djangoPoolCursor = 0;
 }
 
-function isContainerCapacityError(error: unknown): boolean {
-  if (!(error instanceof Error)) return false;
-  return /max_instances|capacity|too many instances|instance limit/i.test(error.message);
-}
-
 async function fetchDjangoContainer(env: Env, request: Request): Promise<Response> {
   const boundedRequest = withInteractiveContainerTimeout(request);
   if (containerFetchOverride) {
@@ -534,22 +533,15 @@ async function fetchDjangoContainer(env: Env, request: Request): Promise<Respons
   }
   const pathname = new URL(boundedRequest.url).pathname;
   const instanceName = selectDjangoContainerInstance(pathname, env);
-  const container = getContainer(env.DJANGO_BACKEND, instanceName);
-  try {
-    return await container.fetch(boundedRequest);
-  } catch (error) {
-    const method = boundedRequest.method.toUpperCase();
-    const canFallbackToPrimary =
-      instanceName !== "primary" &&
-      !isUpstreamTimeoutError(error) &&
-      (method === "GET" ||
-        method === "HEAD" ||
-        (!boundedRequest.bodyUsed && isContainerCapacityError(error)));
-    if (canFallbackToPrimary) {
-      return getContainer(env.DJANGO_BACKEND, "primary").fetch(boundedRequest);
-    }
-    throw error;
-  }
+  return fetchDjangoWithCapacityFallback({
+    primaryInstance: instanceName,
+    fallbackInstance:
+      instanceName !== DJANGO_PRIMARY_CONTAINER_INSTANCE ? DJANGO_PRIMARY_CONTAINER_INSTANCE : null,
+    makeRequest: () => boundedRequest,
+    getStub: (name) => getContainer(env.DJANGO_BACKEND, name),
+    allowNonCapacityGetFallback: true,
+    isTimeoutError: isUpstreamTimeoutError,
+  });
 }
 
 async function fetchPairedDiscoverBackend(env: Env, request: Request): Promise<Response | null> {

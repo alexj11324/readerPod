@@ -40,7 +40,7 @@
       "instance_type": "basic",
       "image": "./containers/Dockerfile",
       "image_build_context": "..",
-      "max_instances": 3,
+      "max_instances": 4,
       "rollout_step_percentage": 100,
       "rollout_active_grace_period": 0
     },

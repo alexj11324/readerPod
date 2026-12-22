@@ -18,6 +18,12 @@ import { authorFetch } from "./author-budget";
 import { getContainer } from "@cloudflare/containers";
 import { classifyFirecrawlContentKind, isCleanAuthorWorkItem } from "./author-firecrawl";
 import {
+  DJANGO_AUTHOR_SYNC_FALLBACK_INSTANCE,
+  DJANGO_PRIMARY_CONTAINER_INSTANCE,
+  fetchDjangoWithCapacityFallback,
+  selectAuthorSyncContainerInstance,
+} from "./django-container";
+import {
   sanitizeAuthorDisplayName,
   sanitizeAuthorFeedSourceName,
   sanitizeVerifiedAuthorBio,
@@ -260,6 +266,7 @@ export interface AuthorRegistryEnv extends JevEnv {
   CONTENT_BUCKET?: R2Bucket;
   IMPORT_QUEUE?: Queue<unknown>;
   DJANGO_BACKEND?: DurableObjectNamespace<unknown>;
+  READERPOD_ENVIRONMENT?: string;
   BACKEND_ORIGIN?: string;
   PUBLIC_API_ORIGIN?: string;
   WORKER_SHARED_SECRET?: string;
@@ -3906,10 +3913,21 @@ async function postDjangoAuthorSync(
       method: "POST", headers, body, signal: AbortSignal.timeout(DJANGO_SYNC_TIMEOUT_MS),
     });
   } else if (env.DJANGO_BACKEND) {
-    const container = getContainer(env.DJANGO_BACKEND as never, "author-sync");
-    response = await container.fetch(new Request("https://django.readerpod.internal/v1/authors/upsert", {
-      method: "POST", headers, body,
-    }));
+    const instanceName = selectAuthorSyncContainerInstance(env);
+    response = await fetchDjangoWithCapacityFallback({
+      primaryInstance: instanceName,
+      fallbackInstance:
+        instanceName !== DJANGO_PRIMARY_CONTAINER_INSTANCE
+          ? DJANGO_AUTHOR_SYNC_FALLBACK_INSTANCE
+          : null,
+      makeRequest: () =>
+        new Request("https://django.readerpod.internal/v1/authors/upsert", {
+          method: "POST",
+          headers,
+          body,
+        }),
+      getStub: (name) => getContainer(env.DJANGO_BACKEND as never, name),
+    });
   } else {
     throw new Error("author_sync_unconfigured");
   }
