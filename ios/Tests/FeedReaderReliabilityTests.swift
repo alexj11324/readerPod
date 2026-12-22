@@ -364,6 +364,168 @@ final class FeedReaderReliabilityTests: XCTestCase {
         XCTAssertTrue(reloaded.feedDiscoveryShowAllLanguages)
     }
 
+    func testFeedLanguagesPickerOrderedPrimaryLanguagesPreservesPreferredAndSortsRemaining() {
+        let directoryLanguages: [FeedDirectoryLanguageCountDTO] = [
+            FeedDirectoryLanguageCountDTO(code: "ko", count: 1),
+            FeedDirectoryLanguageCountDTO(code: "en", count: 156),
+            FeedDirectoryLanguageCountDTO(code: "fr", count: 3),
+            FeedDirectoryLanguageCountDTO(code: "ja", count: 11),
+            FeedDirectoryLanguageCountDTO(code: "und", count: 99),
+            FeedDirectoryLanguageCountDTO(code: "es", count: 0),
+        ]
+
+        // Chinese iPhone: zh-Hans must remain at the top even when directory has 0 zh-Hans feeds.
+        let zhPhoneOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: directoryLanguages,
+            preferredLanguages: ["zh-Hans-CN", "en-US"],
+            defaultLanguages: ["zh-Hans"]
+        )
+        XCTAssertEqual(zhPhoneOrder, ["zh-Hans", "en", "ja", "fr", "ko"])
+
+        // Chinese-only preferred list still surfaces zh-Hans first, followed by directory languages by count desc.
+        let zhOnlyOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: directoryLanguages + [FeedDirectoryLanguageCountDTO(code: "zh-Hans", count: 0)],
+            preferredLanguages: ["zh-Hans-CN"],
+            defaultLanguages: ["zh-Hans"]
+        )
+        XCTAssertEqual(zhOnlyOrder, ["zh-Hans", "en", "ja", "fr", "ko"])
+
+        // Deduplicates aliases, drops invalid/und/zero-count entries, and tie-breaks equal counts ascending by code.
+        let tieBreakOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: [
+                FeedDirectoryLanguageCountDTO(code: "ko", count: 5),
+                FeedDirectoryLanguageCountDTO(code: "de", count: 5),
+                FeedDirectoryLanguageCountDTO(code: "fr", count: 10),
+                FeedDirectoryLanguageCountDTO(code: "en-GB", count: 100),
+                FeedDirectoryLanguageCountDTO(code: "und", count: 42),
+                FeedDirectoryLanguageCountDTO(code: " ", count: 12),
+                FeedDirectoryLanguageCountDTO(code: "it", count: -1),
+            ],
+            preferredLanguages: ["cmn", "zh-Hans-CN", "en-US"],
+            defaultLanguages: ["zh-Hans", "en"]
+        )
+        XCTAssertEqual(tieBreakOrder, ["zh-Hans", "en", "fr", "de", "ko"])
+
+        // Empty directory still retains sanitized preferred + default languages.
+        let emptyDirectoryOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: [],
+            preferredLanguages: ["zh-Hans-CN"],
+            defaultLanguages: ["en"]
+        )
+        XCTAssertEqual(emptyDirectoryOrder, ["zh-Hans", "en"])
+
+        // Unmasked regression: blank, whitespace, separator-only, and "und" entries must be dropped
+        // and must NEVER silently fabricate "en" when "en" is absent from preferred/default/available.
+        let noEnglishFabricationOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: [
+                FeedDirectoryLanguageCountDTO(code: "", count: 25),
+                FeedDirectoryLanguageCountDTO(code: "   ", count: 20),
+                FeedDirectoryLanguageCountDTO(code: "---", count: 15),
+                FeedDirectoryLanguageCountDTO(code: "___", count: 10),
+                FeedDirectoryLanguageCountDTO(code: "und", count: 40),
+                FeedDirectoryLanguageCountDTO(code: "fr", count: 3),
+            ],
+            preferredLanguages: ["ja", "", "   ", "---"],
+            defaultLanguages: []
+        )
+        XCTAssertEqual(noEnglishFabricationOrder, ["ja", "fr"])
+        XCTAssertFalse(noEnglishFabricationOrder.contains("en"))
+    }
+
+    func testFeedLanguagesPickerHidesRawDirectoryCounts() throws {
+        let englishLocale = Locale(identifier: "en_US")
+        let zhHansLocale = Locale(identifier: "zh_Hans_CN")
+
+        XCTAssertEqual(
+            FeedLanguagesPickerSheet.languageRowAccessibilityLabel(code: "en", locale: englishLocale),
+            "English"
+        )
+        XCTAssertEqual(
+            FeedLanguagesPickerSheet.languageRowAccessibilityLabel(code: "zh-Hans", locale: zhHansLocale),
+            "简体中文"
+        )
+
+        let zhLabelInEnglish = FeedLanguagesPickerSheet.languageRowAccessibilityLabel(
+            code: "zh-Hans",
+            locale: englishLocale
+        )
+        XCTAssertTrue(zhLabelInEnglish.hasPrefix("简体中文, "), "Expected native + localized label, got \(zhLabelInEnglish)")
+        XCTAssertTrue(zhLabelInEnglish.localizedCaseInsensitiveContains("Chinese"))
+
+        for code in ["en", "zh-Hans", "ja", "fr", "ko"] {
+            for locale in [englishLocale, zhHansLocale] {
+                let label = FeedLanguagesPickerSheet.languageRowAccessibilityLabel(code: code, locale: locale)
+                XCTAssertFalse(label.isEmpty)
+                XCTAssertNil(
+                    label.rangeOfCharacter(from: .decimalDigits),
+                    "Language row accessibility label must never contain raw counts: \(label)"
+                )
+                XCTAssertFalse(
+                    label.localizedCaseInsensitiveContains("feed"),
+                    "Language row accessibility label must never mention feed counts: \(label)"
+                )
+            }
+        }
+
+        // Static contract guard: FeedLanguagesPickerSheet.swift must never read or render raw directory counts.
+        #if targetEnvironment(simulator)
+        let pickerURL = try XCTUnwrap(
+            resolveRepoFile(relativePath: "ios/Apps/ReaderPodApp/Features/Subscriptions/FeedLanguagesPickerSheet.swift"),
+            "Expected to locate FeedLanguagesPickerSheet.swift from simulator test checkout"
+        )
+        let source = try String(contentsOf: pickerURL, encoding: .utf8)
+        XCTAssertFalse(
+            source.contains("feedCount("),
+            "FeedLanguagesPickerSheet must not query directory.feedCount(forLanguageCode:) for display"
+        )
+        XCTAssertFalse(
+            source.contains(" feeds\")"),
+            "FeedLanguagesPickerSheet must not emit raw 'N feeds' accessibility labels"
+        )
+        #endif
+    }
+
+    private func resolveRepoFile(relativePath: String) -> URL? {
+        var seeds: [URL] = [
+            Bundle(for: Self.self).bundleURL,
+            URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
+        ]
+        for envKey in [
+            "XCTestBundlePath",
+            "XCTestConfigurationFilePath",
+            "DYLD_FRAMEWORK_PATH",
+            "__XPC_DYLD_FRAMEWORK_PATH",
+            "DYLD_LIBRARY_PATH",
+            "READERPOD_WORKTREE_ROOT",
+            "GITHUB_WORKSPACE",
+            "SRCROOT",
+            "PROJECT_DIR",
+        ] {
+            if let rawValue = ProcessInfo.processInfo.environment[envKey], !rawValue.isEmpty {
+                for segment in rawValue.split(separator: ":").map(String.init) where !segment.isEmpty {
+                    seeds.append(URL(fileURLWithPath: segment))
+                }
+            }
+        }
+        let rawFile = #filePath
+        if !rawFile.hasPrefix("/^") {
+            seeds.append(URL(fileURLWithPath: rawFile))
+        }
+        for seed in seeds {
+            var cursor = seed
+            for _ in 0..<10 {
+                let candidate = cursor.appendingPathComponent(relativePath)
+                if FileManager.default.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+                let parent = cursor.deletingLastPathComponent()
+                if parent.path == cursor.path { break }
+                cursor = parent
+            }
+        }
+        return nil
+    }
+
     func testBestAvailableMemoryImageReusesInlineCacheForLightboxResolution() throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("rp-img-lightbox-\(UUID().uuidString)", isDirectory: true)
