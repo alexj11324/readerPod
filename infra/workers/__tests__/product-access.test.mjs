@@ -311,6 +311,10 @@ test("GET /v1/feeds/directory preserves private max-age=300 SWR=3600 cache heade
   assert.equal(dirResp.status, 200);
   assert.equal(dirResp.headers.get("Cache-Control"), "private, max-age=300, stale-while-revalidate=3600");
   assert.equal(dirResp.headers.get("Vary"), "Authorization");
+  const dirBody = await dirResp.json();
+  assert.equal(dirBody.items.length, 1);
+  assert.equal(dirBody.items[0].source_badge, null, "Public directory responses must strip internal source_badge labels");
+  assert.equal(dirBody.items[0].recent_posts_7d, 3, "Public directory responses must preserve recent_posts_7d");
 
   // Unauthenticated GET /v1/feeds/directory still fails closed with 401 + private, no-store
   const unauthDir = await worker.fetch(
