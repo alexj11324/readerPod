@@ -1248,8 +1248,12 @@ def _backfill_warm_feed_for_subscriber(
     user: UserProfile,
     *,
     limit: int = WARM_BACKFILL_MAX_ITEMS,
-) -> int:
+) -> tuple[bool, int]:
     """Backfill up to `limit` recent Zone A public FeedSourceArticle rows into subscriber Inbox.
+
+    Returns `(has_warm_links, inserted_count)` where `has_warm_links` is True whenever at least
+    one Zone A public `FeedSourceArticle` row exists for this feed (distinct from `inserted_count == 0`
+    when the subscriber already owns all recent articles).
 
     Executes strictly inside the short atomic subscribe transaction with 0 upstream HTTP/R2 calls
     and strict Zone A (`visibility_zone="public"`, `owner_user__isnull=True`) tenant isolation.
@@ -1285,7 +1289,7 @@ def _backfill_warm_feed_for_subscriber(
         )[:limit]
     )
     if not recent_rows:
-        return 0
+        return False, 0
 
     article_ids = [row[0] for row in recent_rows]
     existing_article_ids = set(
@@ -1295,7 +1299,7 @@ def _backfill_warm_feed_for_subscriber(
     )
 
     items_to_create: list[LibraryItem] = []
-    import_jobs_to_create: list[ImportJob] = []
+    import_job_candidates: list[tuple[UUID, ImportJob]] = []
     for (
         article_id,
         canonical_url,
@@ -1313,28 +1317,30 @@ def _backfill_warm_feed_for_subscriber(
             has_stored_content=has_stored,
             access_state=access_state,
         )
-        items_to_create.append(
-            LibraryItem(
-                user_id=user.pk,
-                article_id=article_id,
-                state=LibraryItem.State.INBOX,
-                saved_via=LibraryItem.SavedVia.RSS,
-                import_status=stored_import_status or LibraryItem.ImportStatus.QUEUED,
-            )
+        new_item = LibraryItem(
+            user_id=user.pk,
+            article_id=article_id,
+            state=LibraryItem.State.INBOX,
+            saved_via=LibraryItem.SavedVia.RSS,
+            import_status=stored_import_status or LibraryItem.ImportStatus.QUEUED,
         )
+        items_to_create.append(new_item)
         if stored_import_status is None:
-            import_jobs_to_create.append(
-                ImportJob(
-                    user_id=user.pk,
-                    idempotency_key=f"rss:{feed.id}:{url_hash}"[:128],
-                    submitted_url=canonical_url,
-                    source_type=source_type,
-                    status=ImportJob.Status.QUEUED,
+            import_job_candidates.append(
+                (
+                    new_item.id,
+                    ImportJob(
+                        user_id=user.pk,
+                        idempotency_key=f"rss:{feed.id}:{url_hash}"[:128],
+                        submitted_url=canonical_url,
+                        source_type=source_type,
+                        status=ImportJob.Status.QUEUED,
+                    ),
                 )
             )
 
     if not items_to_create:
-        return 0
+        return True, 0
 
     inserted_ids: set[UUID] = set()
     inserted_count = _bulk_create_count_inserted(
@@ -1372,6 +1378,9 @@ def _backfill_warm_feed_for_subscriber(
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
 
+    import_jobs_to_create = [
+        job for item_id, job in import_job_candidates if item_id in inserted_ids
+    ]
     if import_jobs_to_create:
         ImportJob.objects.bulk_create(
             import_jobs_to_create,
@@ -1379,7 +1388,7 @@ def _backfill_warm_feed_for_subscriber(
             batch_size=_INGEST_BULK_BATCH_SIZE,
         )
 
-    return len(inserted_ids)
+    return True, len(inserted_ids)
 
 
 def _apply_poll_failure(feed: FeedSource, *, error_code: str, now: datetime) -> PollResult:
@@ -1645,12 +1654,18 @@ def subscribe_user_to_feed(
             feed, now=current_time
         )
 
+        warm_backfill_satisfied = False
         if joined and parsed is not None:
             _ingest_parsed_entries(feed, parsed, [subscription], import_jobs_out=[])
+            warm_backfill_satisfied = True
         elif joined and feed.last_polled_at is not None:
             # Spec 011 FR-006 (Phase 1B): Warm feed — zero upstream fetches, preserve
-            # ETag/Last-Modified, and immediately backfill <= 20 Zone A public entries.
-            _backfill_warm_feed_for_subscriber(feed, user)
+            # ETag/Last-Modified, and immediately backfill <= 20 Zone A public entries
+            # when FeedSourceArticle links exist. If a pre-Phase-1B warm source has 0
+            # FeedSourceArticle rows yet, fall through to one coalesced unconditional poll
+            # so FeedSourceArticle self-heals instead of stranding subscribers behind 304s.
+            has_warm_links, _backfilled = _backfill_warm_feed_for_subscriber(feed, user)
+            warm_backfill_satisfied = has_warm_links
 
         if new_source:
             feed.route_kind = resolved_route_kind
@@ -1671,9 +1686,10 @@ def subscribe_user_to_feed(
                     "next_poll_at",
                 ]
             )
-        elif joined and feed.last_polled_at is None:
-            # Cold existing source (never polled yet): coalesce new readers into one full
-            # refresh while preserving any failure backoff delay.
+        elif joined and (feed.last_polled_at is None or not warm_backfill_satisfied):
+            # Cold existing source (never polled yet) OR pre-Phase-1B warm source with 0
+            # FeedSourceArticle links: coalesce new readers into one unconditional refresh
+            # while preserving any failure backoff delay.
             feed.route_kind = resolved_route_kind
             feed.effective_tier = resolved_tier
             feed.etag = ""

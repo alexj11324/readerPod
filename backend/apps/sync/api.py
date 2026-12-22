@@ -406,9 +406,6 @@ def _membership_response(request: Any, *, reconcile_feeds: bool = False):
         has_active_trial = (
             membership.trial_expires_at is not None and membership.trial_expires_at > now
         )
-        if membership.trial_expires_at is not None and user.trial_expires_at != membership.trial_expires_at:
-            user.trial_expires_at = membership.trial_expires_at
-            user.save(update_fields=["trial_expires_at", "updated_at"])
         is_paid_active = has_active_trial or (
             membership.tier in ("pro", "plus")
             and (
@@ -425,6 +422,19 @@ def _membership_response(request: Any, *, reconcile_feeds: bool = False):
                 )
             )
         )
+        if (
+            "trial_expires_at" in membership.model_fields_set
+            and user.trial_expires_at != membership.trial_expires_at
+        ):
+            try:
+                user.trial_expires_at = membership.trial_expires_at
+                user.save(update_fields=["trial_expires_at", "updated_at"])
+            except Exception:
+                logger.warning(
+                    "Failed to project trial_expires_at during verified entitlement sync user_id=%s",
+                    user.pk,
+                    exc_info=True,
+                )
         try:
             from apps.ingestion.service import reconcile_feed_cadences_for_user
 

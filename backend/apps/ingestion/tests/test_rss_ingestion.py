@@ -3738,3 +3738,285 @@ def test_spec011_postgres_explain_scheduler_and_article_indexes(db):
         assert "Sort" not in art_nodes, (
             f"Expected zero-sort index scan on idx_feed_source_article_recent, got nodes={art_nodes}"
         )
+
+
+@pytest.mark.django_db
+def test_spec011_legacy_pre_phase1b_warm_feed_self_heals_on_new_subscriber(auth_client, users):
+    """Blind-review Finding 1: pre-Phase-1B warm FeedSource (last_polled_at != None, etag set,
+    0 FeedSourceArticle rows) must coalesce one unconditional poll to self-heal FeedSourceArticle
+    (preserving failure backoff), after which subsequent subscribers get 0-fetch warm backfill.
+    """
+    from apps.ingestion.models import FeedSourceArticle
+    from apps.ingestion.service import subscribe_user_to_feed
+
+    now = datetime(2026, 12, 22, 20, 0, tzinfo=UTC)
+    alice = users["alice"]
+    bob = users["bob"]
+    charlie = UserProfile.objects.create(clerk_user_id="spec011_legacy_charlie", email="c@example.com")
+
+    # 1. Healthy pre-Phase-1B warm feed with 0 FeedSourceArticle rows.
+    legacy_feed = FeedSource.objects.create(
+        canonical_feed_url="https://legacy-warm.example.org/rss.xml",
+        title="Legacy Warm Feed",
+        etag='"legacy-etag-v1"',
+        last_modified="Tue, 22 Dec 2026 10:00:00 GMT",
+        last_polled_at=now - timedelta(minutes=30),
+        next_poll_at=now + timedelta(hours=5),
+        consecutive_failures=0,
+    )
+    assert FeedSourceArticle.objects.filter(feed=legacy_feed).count() == 0
+
+    # Alice joins -> 0 FeedSourceArticle links exist -> clears etag/last_modified & schedules due now.
+    subscribe_user_to_feed(
+        alice,
+        legacy_feed.canonical_feed_url,
+        fetcher=lambda *_: (_ for _ in ()).throw(AssertionError("Known source must not fetch inline")),
+        now=now,
+    )
+    legacy_feed.refresh_from_db()
+    assert legacy_feed.etag == ""
+    assert legacy_feed.last_modified == ""
+    assert legacy_feed.next_poll_at == now
+
+    # Next shared poll executes unconditionally and self-heals FeedSourceArticle!
+    seen_headers: list[tuple[str, str]] = []
+
+    def self_heal_fetch(_url: str, etag: str, lm: str) -> FetchedFeedResponse:
+        seen_headers.append((etag, lm))
+        return FetchedFeedResponse(
+            status_code=200,
+            body=SAMPLE_RSS_XML,
+            etag='"healed-etag-v2"',
+            last_modified="Tue, 22 Dec 2026 20:00:00 GMT",
+        )
+
+    poll_res = poll_feed_source(legacy_feed, fetcher=self_heal_fetch, now=now)
+    assert poll_res.status == "ok"
+    assert poll_res.entries_created == 2
+    assert seen_headers == [("", "")]
+    assert FeedSourceArticle.objects.filter(feed=legacy_feed).count() == 2
+    assert LibraryItem.objects.filter(user=alice).count() == 2
+
+    # Bob joins after self-heal -> warm backfill satisfies with 0 upstream fetches & preserves etag!
+    bob_sub = subscribe_user_to_feed(
+        bob,
+        legacy_feed.canonical_feed_url,
+        fetcher=lambda *_: (_ for _ in ()).throw(AssertionError("Healed warm join must not fetch")),
+        now=now + timedelta(minutes=5),
+    )
+    legacy_feed.refresh_from_db()
+    assert legacy_feed.etag == '"healed-etag-v2"'
+    assert legacy_feed.last_modified == "Tue, 22 Dec 2026 20:00:00 GMT"
+    assert LibraryItem.objects.filter(user=bob).count() == 2
+    articles_resp = auth_client.get(
+        f"/v1/feeds/subscriptions/{bob_sub.id}/articles",
+        **_headers("tok-bob"),
+    )
+    assert articles_resp.status_code == 200
+    assert len(articles_resp.json()["articles"]) == 2
+
+    # Charlie already owns all 2 articles in Queue before subscribing: has_warm_links=True
+    # (even though inserted_count==0), so etag/last_modified MUST still be preserved!
+    for link in FeedSourceArticle.objects.filter(feed=legacy_feed):
+        LibraryItem.objects.create(
+            user=charlie,
+            article_id=link.article_id,
+            state=LibraryItem.State.QUEUE,
+            saved_via=LibraryItem.SavedVia.MANUAL,
+        )
+    subscribe_user_to_feed(
+        charlie,
+        legacy_feed.canonical_feed_url,
+        fetcher=lambda *_: (_ for _ in ()).throw(AssertionError("Warm join must not fetch")),
+        now=now + timedelta(minutes=10),
+    )
+    legacy_feed.refresh_from_db()
+    assert legacy_feed.etag == '"healed-etag-v2"'
+    assert legacy_feed.last_modified == "Tue, 22 Dec 2026 20:00:00 GMT"
+
+    # 2. Legacy warm feed currently in failure backoff: clears etag/last_modified but preserves backoff!
+    backoff_until = now + timedelta(hours=12)
+    flaky_legacy = FeedSource.objects.create(
+        canonical_feed_url="https://legacy-flaky.example.org/rss.xml",
+        etag='"stale-flaky"',
+        last_modified="Mon, 21 Dec 2026 00:00:00 GMT",
+        last_polled_at=now - timedelta(hours=1),
+        consecutive_failures=2,
+        next_poll_at=backoff_until,
+    )
+    subscribe_user_to_feed(alice, flaky_legacy.canonical_feed_url, now=now)
+    flaky_legacy.refresh_from_db()
+    assert flaky_legacy.etag == ""
+    assert flaky_legacy.last_modified == ""
+    assert flaky_legacy.next_poll_at == backoff_until
+
+
+@pytest.mark.django_db
+def test_spec011_verified_membership_trial_revocation_clears_projection_and_isolates_save_errors(
+    monkeypatch, settings, client, users
+):
+    """Blind-review Finding 2: explicit `"trial_expires_at": null` clears stale projected trial so
+    subsequent polls & `/v1/internal/feeds/due` stay Free; omitted key preserves webhook-projected
+    trial; transient UserProfile.save errors never break `POST /v1/sync/entitlements/sync`.
+    """
+    from django.db import OperationalError
+
+    settings.WORKER_SHARED_SECRET = "test-spec011-trial-revoke"
+    settings.REVENUECAT_DJANGO_MEMBERSHIP_ENABLED = True
+    now = timezone.now()
+
+    bob = users["bob"]
+    bob.pro_entitlement_active = False
+    bob.trial_expires_at = now + timedelta(days=7)
+    bob.save(update_fields=["pro_entitlement_active", "trial_expires_at"])
+
+    bob_feed = FeedSource.objects.create(
+        canonical_feed_url="https://trial-revoke.example.org/rss.xml",
+        effective_tier=FeedSource.EffectiveTier.PRO,
+        poll_interval_minutes=60,
+        last_polled_at=now - timedelta(minutes=10),
+        next_poll_at=now - timedelta(minutes=1),
+    )
+    FeedSubscription.objects.create(user=bob, feed=bob_feed, status=FeedSubscription.Status.ACTIVE)
+
+    # 1. Explicit `"trial_expires_at": null` clears UserProfile.trial_expires_at and demotes feed.
+    revoked_snapshot = {
+        "tier": "free",
+        "status": "expired",
+        "product_id": None,
+        "expires_at": None,
+        "grace_period_expires_at": None,
+        "trial_expires_at": None,
+    }
+    resp = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=bob.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(revoked_snapshot),
+    )
+    assert resp.status_code == 200, resp.content
+    bob.refresh_from_db()
+    bob_feed.refresh_from_db()
+    assert bob.trial_expires_at is None
+    assert bob_feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert bob_feed.poll_interval_minutes == 360
+
+    # Subsequent poll_feed_source() and GET /v1/internal/feeds/due MUST stay Free (never re-promote!).
+    bob_feed.next_poll_at = now - timedelta(minutes=5)
+    bob_feed.save(update_fields=["next_poll_at"])
+    due_resp = client.get(
+        "/v1/internal/feeds/due",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+    )
+    assert due_resp.status_code == 200
+    due_by_id = {row["id"]: row for row in due_resp.json()["feeds"]}
+    assert due_by_id[str(bob_feed.id)]["effective_tier"] == "free"
+
+    poll_feed_source(bob_feed, fetcher=lambda *_: FetchedFeedResponse(status_code=304), now=now)
+    bob_feed.refresh_from_db()
+    assert bob_feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert bob_feed.poll_interval_minutes == 360
+
+    # 2. Legacy gateway omitting `"trial_expires_at"` preserves webhook-projected trial_expires_at.
+    alice = users["alice"]
+    webhook_trial_end = now + timedelta(days=10)
+    alice.trial_expires_at = webhook_trial_end
+    alice.save(update_fields=["trial_expires_at"])
+    legacy_snapshot = {
+        "tier": "free",
+        "status": "expired",
+        "product_id": None,
+        "expires_at": None,
+        "grace_period_expires_at": None,
+    }
+    resp_legacy = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=alice.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(legacy_snapshot),
+    )
+    assert resp_legacy.status_code == 200, resp_legacy.content
+    alice.refresh_from_db()
+    assert alice.trial_expires_at == webhook_trial_end
+
+    # 3. Transient UserProfile.save error during trial projection is isolated: endpoint still returns 200
+    #    and cadence reconciliation still executes!
+    bob.trial_expires_at = now + timedelta(days=5)
+    bob.save(update_fields=["trial_expires_at"])
+    bob_feed.effective_tier = FeedSource.EffectiveTier.PRO
+    bob_feed.poll_interval_minutes = 60
+    bob_feed.save(update_fields=["effective_tier", "poll_interval_minutes"])
+
+    def failing_user_save(self, *args, **kwargs):
+        raise OperationalError("simulated UserProfile row lock timeout")
+
+    monkeypatch.setattr(UserProfile, "save", failing_user_save)
+    resp_isolated = client.post(
+        "/v1/sync/entitlements/sync",
+        HTTP_X_WORKER_SECRET=settings.WORKER_SHARED_SECRET,
+        HTTP_X_READERPOD_API_USER_ID=bob.clerk_user_id,
+        HTTP_X_READERPOD_MEMBERSHIP=json.dumps(revoked_snapshot),
+    )
+    assert resp_isolated.status_code == 200, resp_isolated.content
+    bob_feed.refresh_from_db()
+    assert bob_feed.effective_tier == FeedSource.EffectiveTier.FREE
+    assert bob_feed.poll_interval_minutes == 360
+
+
+@pytest.mark.django_db
+def test_spec011_warm_backfill_concurrent_conflict_emits_no_phantom_changelog_or_import_job(
+    monkeypatch, users
+):
+    """Blind-review Nit 3: concurrent LibraryItem insert race during warm backfill emits neither
+    phantom SyncChangeLog nor orphan ImportJob for skipped conflict rows.
+    """
+    from apps.extraction.models import ImportJob
+    from apps.ingestion.service import subscribe_user_to_feed
+    from apps.sync.models import SyncChangeLog
+
+    now = datetime(2026, 12, 22, 21, 0, tzinfo=UTC)
+    alice = users["alice"]
+    bob = users["bob"]
+
+    # Seed a warm feed with 2 entries via Alice.
+    subscribe_user_to_feed(
+        alice,
+        "https://paulgraham.com/rss.xml",
+        fetcher=lambda *_: FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML, etag='"warm-c"'),
+        now=now,
+    )
+
+    real_bulk_create = LibraryItem.objects.bulk_create
+    race_injected = {"done": False}
+
+    def racing_bulk_create(objs, *args, **kwargs):
+        if not race_injected["done"] and objs:
+            race_injected["done"] = True
+            first = objs[0]
+            LibraryItem.objects.create(
+                user_id=first.user_id,
+                article_id=first.article_id,
+                state=LibraryItem.State.INBOX,
+                saved_via=LibraryItem.SavedVia.RSS,
+                import_status=LibraryItem.ImportStatus.QUEUED,
+            )
+        return real_bulk_create(objs, *args, **kwargs)
+
+    monkeypatch.setattr(LibraryItem.objects, "bulk_create", racing_bulk_create)
+
+    subscribe_user_to_feed(
+        bob,
+        "https://paulgraham.com/rss.xml",
+        fetcher=lambda *_: (_ for _ in ()).throw(AssertionError("Warm join must not fetch")),
+        now=now + timedelta(minutes=5),
+    )
+
+    bob_item_ids = set(LibraryItem.objects.filter(user=bob).values_list("id", flat=True))
+    assert len(bob_item_ids) == 2
+
+    bob_logs = list(SyncChangeLog.objects.filter(user=bob))
+    assert len(bob_logs) == 1
+    assert bob_logs[0].entity_id in bob_item_ids, "Phantom SyncChangeLog emitted during warm backfill!"
+
+    bob_jobs = list(ImportJob.objects.filter(user=bob))
+    assert len(bob_jobs) == 1, "Orphan ImportJob emitted for skipped conflict row during warm backfill!"
