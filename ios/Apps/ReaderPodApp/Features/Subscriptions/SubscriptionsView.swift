@@ -14,7 +14,7 @@ public struct SubscriptionsView: View {
 
     @Environment(\.colorScheme) private var colorScheme
 
-    private struct SubscriptionMetrics: Equatable {
+    internal struct SubscriptionMetrics: Equatable {
         let kind: FollowedSourceKind
         let latestItemDate: Date?
         let unreadCount: Int
@@ -98,11 +98,14 @@ public struct SubscriptionsView: View {
         }
     }
 
-    private func computeMetrics(for subscriptions: [FeedSubscriptionItem]) -> [String: SubscriptionMetrics] {
+    internal static func computeMetrics(
+        for subscriptions: [FeedSubscriptionItem],
+        items: [LibraryItemViewModel]
+    ) -> [String: SubscriptionMetrics] {
         var result: [String: SubscriptionMetrics] = [:]
         result.reserveCapacity(subscriptions.count)
         for sub in subscriptions {
-            let matches = matchingItems(for: sub)
+            let matches = Self.matchingItems(for: sub, in: items)
             let latest = matches.map { $0.publishedAt ?? $0.savedAt }.max()
             let unread = matches.filter { $0.progressRatio < 0.95 && $0.state != .archive }.count
             let kind = sub.sourceKind
@@ -115,6 +118,10 @@ public struct SubscriptionsView: View {
             )
         }
         return result
+    }
+
+    private func computeMetrics(for subscriptions: [FeedSubscriptionItem]) -> [String: SubscriptionMetrics] {
+        Self.computeMetrics(for: subscriptions, items: store.items)
     }
 
     private func resolvedMetricsBySubscriptionID(
@@ -647,30 +654,21 @@ public struct SubscriptionsView: View {
         }
     }
 
-    private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
-        let subDomain = AuthorIdentityMatcher.normalizedDomain(from: subscription.siteDomain)
-        let subTitle = subscription.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let isMultiAuthorFeed = AuthorIdentityMatcher.isAuthorScopedFeedURL(subscription.feedURL)
-            || AuthorIdentityMatcher.isSharedHostingDomain(subDomain)
-            || (subscription.sourceKind == .writer && !AuthorIdentityMatcher.authorMatchesSiteDomain(authorName: subTitle, domain: subDomain))
-        let targetNames: Set<String> = subTitle.isEmpty ? [] : [subTitle]
-        let knownDomains: Set<String> = subDomain.isEmpty ? [] : [subDomain]
-
-        return store.items.filter { item in
-            AuthorIdentityMatcher.matchesArticle(
-                targetAuthorNames: targetNames,
-                targetDomain: subDomain,
-                isMultiAuthorHost: isMultiAuthorFeed,
-                itemAuthors: item.authors,
-                itemAuthorsDisplay: item.authorsDisplay,
-                itemDomain: item.sourceDomain,
-                itemCanonicalURL: item.canonicalURL,
-                targetAuthorID: subscription.authorID,
-                itemAuthorID: item.authorID,
-                knownTargetDomains: knownDomains,
-                requireDomainScopeWhenIDMissing: !knownDomains.isEmpty
+    internal static func matchingItems(
+        for subscription: FeedSubscriptionItem,
+        in items: [LibraryItemViewModel]
+    ) -> [LibraryItemViewModel] {
+        let target = FeedSubscriptionMatchTarget(subscription: subscription)
+        return items.filter { item in
+            FeedSubscriptionArticleMatcher.matches(
+                article: FeedMatchArticleCandidate(item: item),
+                target: target
             )
         }
+    }
+
+    private func matchingItems(for subscription: FeedSubscriptionItem) -> [LibraryItemViewModel] {
+        Self.matchingItems(for: subscription, in: store.items)
     }
 
     private func showToast(_ message: String, undoAction: (() -> Void)? = nil) {

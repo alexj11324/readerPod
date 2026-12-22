@@ -1434,4 +1434,454 @@ final class FeedReaderReliabilityTests: XCTestCase {
             Set(["https://sspai.com/post/short-1", "https://sspai.com/post/short-2", "https://sspai.com/post/week6"])
         )
     }
+
+    // MARK: - Publication & RSSHub Feed Matching, Unified Chronology & Preview Thumbnails
+
+    func testFeedDetailUnifiedListForRssHubSspaiShowsAll10RealAuthorEntriesHydratedNewestFirstWithZeroUnrelatedColumns() throws {
+        let baseDec19 = Date(timeIntervalSince1970: 1_766_102_400) // 2025-12-19 00:00:00 UTC (reference day 0)
+        func dayOffset(_ days: Double, hours: Double = 0) -> Date {
+            baseDec19.addingTimeInterval(days * 86_400 + hours * 3_600)
+        }
+
+        let dec21 = dayOffset(2, hours: 12)
+        // 5 old authorless sspai.com/series/ column landing pages saved on Dec 21 (the exact bug repro!)
+        let unrelatedAuthorlessColumns: [LibraryItemViewModel] = [
+            ("series-1", "逃离办公室", "https://sspai.com/series/101"),
+            ("series-2", "内向的力量", "https://sspai.com/series/102"),
+            ("series-3", "今夜无人入睡", "https://sspai.com/series/103"),
+            ("series-4", "性感的脊椎", "https://sspai.com/series/104"),
+            ("series-5", "职场生存手册", "https://sspai.com/series/105"),
+        ].map { id, title, url in
+            LibraryItemViewModel(
+                id: id,
+                articleID: "art-\(id)",
+                sourceType: .web,
+                canonicalURL: url,
+                sourceDomain: "sspai.com",
+                title: title,
+                authors: [],
+                summary: "少数派栏目页",
+                state: .inbox,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: 4,
+                publishedAt: nil,
+                savedAt: dec21,
+                progressLocatorID: nil,
+                progressRatio: 0,
+                blocks: [],
+                transcriptMetadata: nil,
+                transcriptSegments: [],
+                savedVia: .manual,
+                bodyCompleteness: .full
+            )
+        }
+
+        // 10 live rsshub://sspai/index homepage articles (Dec 19–22) with real human/editorial authors.
+        // Intentionally supply them out of order to verify chronological sorting.
+        let liveSpecs: [(slug: Int, title: String, author: String, date: Date, cover: String?, inlineImg: String?)] = [
+            (121510, "社区速递 171", "Matrix机器人", dayOffset(3, hours: 18), "https://cdnfile.sspai.com/2026/12/22/cover-171.jpg", nil),
+            (121509, "App+1｜lil babel", "Ventuss", dayOffset(3, hours: 14), "https://cdnfile.sspai.com/2026/12/22/cover-babel.jpg", nil),
+            (121508, "回顾 2026：我的效率工具清单", "PiEgg", dayOffset(2, hours: 20), nil, "https://cdnfile.sspai.com/2026/12/21/inline-2026.png"),
+            (121507, "派早报：系统更新与新品速览", "少数派编辑部", dayOffset(2, hours: 9), "https://cdnfile.sspai.com/2026/12/21/cover-zaobao.jpg", nil),
+            (121506, "派评｜近期值得关注的效率应用", "manman", dayOffset(1, hours: 18), "https://cdnfile.sspai.com/2026/12/20/cover-paiping.jpg", nil),
+            (121505, "桌面改造与人体工学实战", "大大大K", dayOffset(1, hours: 15), "https://cdnfile.sspai.com/2026/12/20/cover-desk.jpg", nil),
+            (121504, "用本地模型整理一年读书笔记", "Ventuss", dayOffset(1, hours: 10), nil, "https://cdnfile.sspai.com/2026/12/20/inline-notes.jpg"),
+            (121503, "iPad 生产力工作流重构记录", "PiEgg", dayOffset(0, hours: 20), "https://cdnfile.sspai.com/2026/12/19/cover-ipad.jpg", nil),
+            (121502, "摄影新手的胶片色彩入门指南", "manman", dayOffset(0, hours: 14), nil, nil),
+            (121501, "周末玩什么：独立游戏精选", "少数派编辑部", dayOffset(0, hours: 8), "https://cdnfile.sspai.com/2026/12/19/cover-game.jpg", nil),
+        ]
+
+        let liveEntries: [RSSFeedEntry] = liveSpecs.reversed().map { spec in
+            let blocks: [RSSFeedBlock] = spec.inlineImg.map {
+                [RSSFeedBlock(blockType: "image", plainText: "配图", mediaRef: $0)]
+            } ?? []
+            return RSSFeedEntry(
+                title: spec.title,
+                link: "https://sspai.com/post/\(spec.slug)",
+                summary: "\(spec.title) 摘要",
+                paragraphs: ["正文内容"],
+                blocks: blocks,
+                author: spec.author,
+                publishedAt: spec.date,
+                coverImageURL: spec.cover,
+                bodyCompleteness: .full
+            )
+        }
+
+        // 3 of the 10 live articles already exist in store.items (including one with http://www + utm params & progress).
+        let hydratedBlocks = [
+            ContentBlock(locatorID: "b0", position: 0, blockType: "paragraph", plainText: "完整离线正文第一段"),
+            ContentBlock(locatorID: "b1", position: 1, blockType: "paragraph", plainText: "完整离线正文第二段"),
+        ]
+        let existingHydratedItems: [LibraryItemViewModel] = [
+            LibraryItemViewModel(
+                id: "lib-121510",
+                articleID: "art-121510",
+                sourceType: .web,
+                canonicalURL: "http://www.sspai.com/post/121510/?utm_source=rsshub",
+                sourceDomain: "sspai.com",
+                title: "社区速递 171",
+                authors: ["Matrix机器人"],
+                summary: "社区速递 171 摘要",
+                state: .queue,
+                queueOrder: 1,
+                isPinned: false,
+                isFavorite: true,
+                tags: ["weekly"],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: 7,
+                publishedAt: dayOffset(3, hours: 18),
+                savedAt: dayOffset(3, hours: 19),
+                progressLocatorID: "b1",
+                progressRatio: 0.45,
+                blocks: hydratedBlocks,
+                transcriptMetadata: nil,
+                transcriptSegments: [],
+                savedVia: .rss,
+                bodyCompleteness: .full,
+                discoveryCoverURL: URL(string: "https://cdnfile.sspai.com/2026/12/22/cover-171.jpg")
+            ),
+            LibraryItemViewModel(
+                id: "lib-121507",
+                articleID: "art-121507",
+                sourceType: .web,
+                canonicalURL: "https://sspai.com/post/121507",
+                sourceDomain: "sspai.com",
+                title: "派早报：系统更新与新品速览",
+                authors: ["少数派编辑部"],
+                summary: "派早报摘要",
+                state: .inbox,
+                queueOrder: 2,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: 5,
+                publishedAt: dayOffset(2, hours: 9),
+                savedAt: dayOffset(2, hours: 10),
+                progressLocatorID: nil,
+                progressRatio: 0.0,
+                blocks: hydratedBlocks,
+                transcriptMetadata: nil,
+                transcriptSegments: [],
+                savedVia: .rss,
+                bodyCompleteness: .full
+            ),
+        ]
+
+        // Private Gmail newsletter item on sspai.com must NEVER leak into the public RSSHub feed.
+        let privateEmailNewsletter = LibraryItemViewModel(
+            id: "gmail-sspai-private",
+            articleID: "gmail-sspai-private",
+            sourceType: .web,
+            canonicalURL: "readerpod-mail://digest@sspai.com/private-1",
+            sourceDomain: "sspai.com",
+            title: "少数派私人邮件通讯",
+            authors: ["少数派编辑部"],
+            summary: "Private newsletter",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: ["newsletter"],
+            note: "",
+            accessState: .authorizedFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 3,
+            publishedAt: dayOffset(4, hours: 0),
+            savedAt: dayOffset(4, hours: 0),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .authorizedWeb,
+            bodyCompleteness: .full
+        )
+
+        let allLibraryItems = unrelatedAuthorlessColumns + existingHydratedItems + [privateEmailNewsletter]
+        let sspaiTarget = FeedSubscriptionMatchTarget(
+            sourceKind: .feed,
+            feedURL: "rsshub://sspai/index",
+            siteDomain: "sspai.com",
+            title: "少数派 sspai · 首页"
+        )
+
+        // 1. Live rsshub://sspai/index loaded: MUST display ALL 10 live entries in exact newest-first order,
+        //    hydrated with matching library items, with ZERO unrelated authorless promo columns or private emails.
+        let builtLive = FeedDetailArticleListBuilder.build(
+            target: sspaiTarget,
+            libraryItems: allLibraryItems,
+            previewEntries: liveEntries
+        )
+        XCTAssertEqual(builtLive.rows.count, 10)
+        XCTAssertEqual(
+            builtLive.rows.map(\.title),
+            liveSpecs.map(\.title),
+            "rsshub://sspai/index must render all 10 live route articles newest-first without unrelated columns"
+        )
+
+        // Verify #1 (社区速递 171) hydrated with its LibraryItemViewModel (preserving progress, blocks, favorite, cover).
+        let firstHydrated = try XCTUnwrap(builtLive.rows[0].hydratedLibraryItem)
+        XCTAssertEqual(firstHydrated.id, "lib-121510")
+        XCTAssertEqual(firstHydrated.progressRatio, 0.45, accuracy: 0.001)
+        XCTAssertEqual(firstHydrated.blocks.count, 2)
+        XCTAssertTrue(firstHydrated.isFavorite)
+
+        // Verify #4 (派早报) hydrated as LibraryItemViewModel.
+        XCTAssertEqual(builtLive.rows[3].hydratedLibraryItem?.id, "lib-121507")
+
+        // Verify #2 (App+1｜lil babel) & #3 (回顾 2026) render as preview entries with cover/inline thumbnail + D9 Referer.
+        let secondPreview = try XCTUnwrap(builtLive.rows[1].previewFeedEntry)
+        XCTAssertEqual(
+            FeedDetailArticleListBuilder.resolvedPreviewThumbnailURL(for: secondPreview)?.absoluteString,
+            "https://cdnfile.sspai.com/2026/12/22/cover-babel.jpg"
+        )
+        XCTAssertEqual(
+            FeedDetailArticleListBuilder.previewImageRefererURL(for: secondPreview, fallbackFeedURL: sspaiTarget.feedURL)?.absoluteString,
+            "https://sspai.com/"
+        )
+
+        let thirdPreview = try XCTUnwrap(builtLive.rows[2].previewFeedEntry)
+        XCTAssertEqual(
+            FeedDetailArticleListBuilder.resolvedPreviewThumbnailURL(for: thirdPreview)?.absoluteString,
+            "https://cdnfile.sspai.com/2026/12/21/inline-2026.png",
+            "Preview rows without coverImageURL must fall back to the first inline image block mediaRef"
+        )
+
+        // Verify ZERO unrelated authorless promo columns or private email newsletters appear.
+        let renderedTitles = Set(builtLive.rows.map(\.title))
+        for promo in ["逃离办公室", "内向的力量", "今夜无人入睡", "性感的脊椎", "职场生存手册", "少数派私人邮件通讯"] {
+            XCTAssertFalse(renderedTitles.contains(promo), "Unexpected unrelated/private item in rsshub://sspai/index: \(promo)")
+        }
+
+        // 2. Offline / loading state (`previewEntries.isEmpty`): immediately shows matched library articles
+        //    including real-author articles sorted newest-first, still excluding private Gmail newsletters.
+        let builtOffline = FeedDetailArticleListBuilder.build(
+            target: sspaiTarget,
+            libraryItems: allLibraryItems,
+            previewEntries: []
+        )
+        XCTAssertEqual(builtOffline.rows.first?.title, "社区速递 171")
+        XCTAssertFalse(builtOffline.rows.map(\.title).contains("少数派私人邮件通讯"))
+        XCTAssertTrue(builtOffline.rows.map(\.title).contains("派早报：系统更新与新品速览"))
+    }
+
+    func testFeedDetailUnifiedListForStandardHTTPPublicationMergesNewestLiveEntriesChronologicallyAboveOlderLibraryItems() throws {
+        let base = Date(timeIntervalSince1970: 1_766_102_400)
+        func day(_ offset: Double) -> Date { base.addingTimeInterval(offset * 86_400) }
+
+        let target = FeedSubscriptionMatchTarget(
+            sourceKind: .feed,
+            feedURL: "https://www.theatlantic.com/feed/all/",
+            siteDomain: "theatlantic.com",
+            title: "The Atlantic"
+        )
+
+        let olderBrooks = LibraryItemViewModel(
+            id: "atl-brooks",
+            articleID: "art-brooks",
+            sourceType: .web,
+            canonicalURL: "https://www.theatlantic.com/ideas/archive/2026/12/brooks/",
+            sourceDomain: "theatlantic.com",
+            title: "How Institutions Rebuild Trust",
+            authors: ["David Brooks"],
+            summary: "Brooks essay",
+            state: .inbox,
+            queueOrder: 0,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 8,
+            publishedAt: day(0),
+            savedAt: day(0),
+            progressLocatorID: nil,
+            progressRatio: 0,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+        let ingestedLowrey = LibraryItemViewModel(
+            id: "atl-lowrey",
+            articleID: "art-lowrey",
+            sourceType: .web,
+            canonicalURL: "https://www.theatlantic.com/ideas/archive/2026/12/lowrey/",
+            sourceDomain: "theatlantic.com",
+            title: "The New Economics of Abundance",
+            authors: ["Annie Lowrey"],
+            summary: "Lowrey essay",
+            state: .queue,
+            queueOrder: 1,
+            isPinned: false,
+            isFavorite: false,
+            tags: [],
+            note: "",
+            accessState: .publicFull,
+            fallbackReason: nil,
+            importStatus: "ready",
+            estimatedMinutes: 6,
+            publishedAt: day(3),
+            savedAt: day(3),
+            progressLocatorID: nil,
+            progressRatio: 0.3,
+            blocks: [],
+            transcriptMetadata: nil,
+            transcriptSegments: [],
+            savedVia: .rss,
+            bodyCompleteness: .full
+        )
+
+        let liveEntries = [
+            RSSFeedEntry(
+                title: "The Hidden World of Sensory Biology",
+                link: "https://www.theatlantic.com/science/archive/2026/12/ed-yong/",
+                summary: "Ed Yong essay",
+                paragraphs: [],
+                author: "Ed Yong",
+                publishedAt: day(4),
+                coverImageURL: "https://cdn.theatlantic.com/media/ed-yong.jpg",
+                bodyCompleteness: .summaryOnly
+            ),
+            RSSFeedEntry(
+                title: "The New Economics of Abundance",
+                link: "https://theatlantic.com/ideas/archive/2026/12/lowrey/?utm_source=rss",
+                summary: "Lowrey live copy",
+                paragraphs: [],
+                author: "Annie Lowrey",
+                publishedAt: day(3),
+                bodyCompleteness: .summaryOnly
+            ),
+        ]
+
+        let built = FeedDetailArticleListBuilder.build(
+            target: target,
+            libraryItems: [olderBrooks, ingestedLowrey],
+            previewEntries: liveEntries
+        )
+
+        // Merged into ONE deduplicated newest-first list: Dec 23 Ed Yong (preview) -> Dec 22 Lowrey (hydrated) -> Dec 19 Brooks (library).
+        XCTAssertEqual(built.rows.map(\.title), [
+            "The Hidden World of Sensory Biology",
+            "The New Economics of Abundance",
+            "How Institutions Rebuild Trust",
+        ])
+        XCTAssertNotNil(built.rows[0].previewFeedEntry)
+        XCTAssertEqual(built.rows[1].hydratedLibraryItem?.id, "atl-lowrey")
+        XCTAssertEqual(built.rows[2].hydratedLibraryItem?.id, "atl-brooks")
+    }
+
+    func testSubscriptionsViewUnreadCountAndLatestDateAccuratelyCountMultiAuthorArticlesWhileIsolatingWritersAndEmails() throws {
+        let base = Date(timeIntervalSince1970: 1_766_102_400)
+        func day(_ offset: Double) -> Date { base.addingTimeInterval(offset * 86_400) }
+
+        let sspaiSub = FeedSubscriptionItem(
+            id: "sub-sspai",
+            feedURL: "rsshub://sspai/index",
+            title: "少数派 sspai · 首页",
+            siteDomain: "sspai.com",
+            sourceKind: .feed
+        )
+        let davidAuthorID = AuthorIdentityMatcher.deterministicAuthorID(
+            domain: "theatlantic.com",
+            authorName: "David Brooks"
+        )
+        let davidWriterSub = FeedSubscriptionItem(
+            id: "sub-david",
+            feedURL: "https://www.theatlantic.com/author/david-brooks/feed/",
+            title: "David Brooks",
+            siteDomain: "theatlantic.com",
+            sourceKind: .writer,
+            authorID: davidAuthorID
+        )
+
+        func makeItem(
+            id: String,
+            url: String,
+            domain: String,
+            title: String,
+            author: String,
+            state: LibraryState = .inbox,
+            progress: Double = 0,
+            publishedAt: Date,
+            authorID: String? = nil
+        ) -> LibraryItemViewModel {
+            LibraryItemViewModel(
+                id: id,
+                articleID: "art-\(id)",
+                sourceType: .web,
+                canonicalURL: url,
+                sourceDomain: domain,
+                title: title,
+                authors: [author],
+                summary: "Summary",
+                state: state,
+                queueOrder: 0,
+                isPinned: false,
+                isFavorite: false,
+                tags: [],
+                note: "",
+                accessState: .publicFull,
+                fallbackReason: nil,
+                importStatus: "ready",
+                estimatedMinutes: 5,
+                publishedAt: publishedAt,
+                savedAt: publishedAt,
+                progressLocatorID: nil,
+                progressRatio: progress,
+                blocks: [],
+                transcriptMetadata: nil,
+                transcriptSegments: [],
+                authorID: authorID,
+                savedVia: .rss,
+                bodyCompleteness: .full
+            )
+        }
+
+        let latestSspaiDate = day(5)
+        let items: [LibraryItemViewModel] = [
+            // 4 unread multi-author sspai articles
+            makeItem(id: "s1", url: "https://sspai.com/post/1", domain: "sspai.com", title: "社区速递 171", author: "Matrix机器人", publishedAt: latestSspaiDate),
+            makeItem(id: "s2", url: "https://sspai.com/post/2", domain: "sspai.com", title: "App+1｜lil babel", author: "Ventuss", publishedAt: day(4)),
+            makeItem(id: "s3", url: "https://sspai.com/post/3", domain: "sspai.com", title: "回顾 2026", author: "PiEgg", publishedAt: day(3)),
+            makeItem(id: "s4", url: "https://sspai.com/post/4", domain: "sspai.com", title: "派早报", author: "少数派编辑部", state: .queue, progress: 0.4, publishedAt: day(2)),
+            // 1 finished & 1 archived sspai article (should not inflate unread count)
+            makeItem(id: "s5", url: "https://sspai.com/post/5", domain: "sspai.com", title: "派评", author: "manman", progress: 1.0, publishedAt: day(1)),
+            makeItem(id: "s6", url: "https://sspai.com/post/6", domain: "sspai.com", title: "桌面改造", author: "大大大K", state: .archive, publishedAt: day(1)),
+            // Private Gmail newsletter on sspai.com (must NOT be counted in public RSS feed!)
+            makeItem(id: "gmail-999", url: "readerpod-mail://digest@sspai.com/999", domain: "sspai.com", title: "私人通讯", author: "少数派编辑部", publishedAt: day(9)),
+            // Individual writer isolation check on theatlantic.com
+            makeItem(id: "a1", url: "https://theatlantic.com/p/david", domain: "theatlantic.com", title: "David Essay", author: "David Brooks", publishedAt: day(3), authorID: davidAuthorID),
+            makeItem(id: "a2", url: "https://theatlantic.com/p/derek", domain: "theatlantic.com", title: "Derek Essay", author: "Derek Thompson", publishedAt: day(6)),
+        ]
+
+        let metrics = SubscriptionsView.computeMetrics(for: [sspaiSub, davidWriterSub], items: items)
+
+        let sspaiMetrics = try XCTUnwrap(metrics[sspaiSub.id])
+        XCTAssertEqual(sspaiMetrics.unreadCount, 4, "Publication feed must count all 4 unread real-author articles instead of returning 0")
+        XCTAssertEqual(sspaiMetrics.latestItemDate, latestSspaiDate, "Latest date must come from matched public articles and ignore private Gmail copy")
+
+        let davidMetrics = try XCTUnwrap(metrics[davidWriterSub.id])
+        XCTAssertEqual(davidMetrics.unreadCount, 1, "Writer subscription must strictly count only David Brooks and never Derek Thompson")
+        XCTAssertEqual(davidMetrics.latestItemDate, day(3))
+    }
 }
