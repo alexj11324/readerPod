@@ -2151,6 +2151,10 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
             )
             return {"status": "ignored_stale", "event_id": event_id}
 
+        prev_pro_active = bool(user.pro_entitlement_active)
+        prev_tier = entitlement.tier
+        prev_status = entitlement.status
+
         expires_at = _ms_to_dt(expiration_ms)
         now = timezone.now()
 
@@ -2210,6 +2214,15 @@ def process_revenuecat_webhook(event: dict[str, Any]) -> dict[str, str]:
         if user.pro_entitlement_active != pro_active:
             user.pro_entitlement_active = pro_active
             user.save(update_fields=["pro_entitlement_active", "updated_at"])
+
+        if (
+            pro_active != prev_pro_active
+            or entitlement.tier != prev_tier
+            or entitlement.status != prev_status
+        ):
+            from apps.ingestion.service import reconcile_feed_cadences_for_user
+
+            reconcile_feed_cadences_for_user(user, now=now)
 
         EntitlementEvent.objects.create(
             event_id=event_id,

@@ -374,10 +374,14 @@ def search_user_library_endpoint(
     return Status(200, SearchResponseSchema(**res))
 
 
-def _membership_response(request: Any):
+def _membership_response(request: Any, *, reconcile_feeds: bool = False):
     user = _get_current_user(request)
     if not uses_verified_membership():
         existing = get_or_create_entitlement(user)
+        if reconcile_feeds:
+            from apps.ingestion.service import reconcile_feed_cadences_for_user
+
+            reconcile_feed_cadences_for_user(user)
         return Status(200, UserEntitlementSchema(**serialize_entitlement(existing, user)))
     membership = verified_membership(user)
     if membership is None:
@@ -385,6 +389,14 @@ def _membership_response(request: Any):
             error_code="membership_unavailable",
             message="Membership could not be verified. Try again shortly.",
         ))
+    if reconcile_feeds:
+        from apps.ingestion.service import reconcile_feed_cadences_for_user
+
+        is_paid_active = membership.tier in ("pro", "plus") and membership.status in (
+            "active",
+            "grace_period",
+        )
+        reconcile_feed_cadences_for_user(user, effective_user_pro=is_paid_active)
     return Status(200, UserEntitlementSchema(
         **membership.model_dump(),
         pro_entitlement_active=membership.is_pro,
@@ -407,7 +419,7 @@ def get_my_entitlement(request: Any):
     operation_id="reconcileRevenueCatEntitlement",
 )
 def reconcile_revenuecat_entitlement(request: Any):
-    return _membership_response(request)
+    return _membership_response(request, reconcile_feeds=True)
 
 
 @router.post(
