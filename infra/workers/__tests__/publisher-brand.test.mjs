@@ -25,6 +25,8 @@ import {
   handlePublisherBrandGet,
   isBrandfetchParentRollupUnsafeHost,
   isChromaticHexColor,
+  isCssDependentUnstyledSvg,
+  lookupPublisherBrand,
   normalizePublisherDomain,
   parseBrandfetchMarkdown,
   rasterizeSvgToPng,
@@ -1243,6 +1245,278 @@ RGB: 255, 255, 255
         false,
         `publisher-brand.ts must not contain hardcoded publisher/color/LLM token: ${token}`
       );
+    }
+  });
+
+  // 11. CSS-dependent unstyled multi-class SVG rejection & one-time R2 self-healing
+  it("rejects CSS-dependent unstyled multi-class inline SVGs during ingestion while allowing valid monochrome/styled SVGs", async () => {
+    const unstyledMultiClassSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32" fill="none">
+      <path class="badge-outer" d="M2 2h28v28H2z"/>
+      <path class="badge-symbol" fill="currentColor" d="M10 10h12v12H10z"/>
+      <path class="wordmark-main" d="M40 8h40v16H40z"/>
+      <path class="wordmark-sub" d="M84 8h28v16H84z"/>
+    </svg>`;
+
+    const unstyledEmptyStyleSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32"><style>/* empty */</style><path class="layer-a" d="M0 0h20v20H0z"/><path class="layer-b" d="M4 4h12v12H4z"/></svg>`;
+
+    const validSingleLayerNoClassSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48"><path d="M0 0h240v48H0z"/></svg>';
+
+    const validSingleChildClassSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" class="navbar-brand logo-root" viewBox="0 0 240 48"><path class="ink" d="M0 0h100v48H0z"/><path class="ink" d="M120 0h100v48H120z"/></svg>';
+
+    const validEmbeddedStyleSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32"><style>.badge{fill:#da282a}.glyph{fill:#ffffff}</style><path class="badge" d="M0 0h32v32H0z"/><path class="glyph" d="M8 8h16v16H8z"/></svg>';
+
+    const validInlineStyleSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32"><path class="badge" style="fill: #da282a;" d="M0 0h32v32H0z"/><path class="glyph" style="fill: #fff" d="M8 8h16v16H8z"/></svg>';
+
+    const validInlineFillAttrSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32"><path class="badge" fill="#da282a" d="M0 0h32v32H0z"/><path class="glyph" fill="#ffffff" d="M8 8h16v16H8z"/></svg>';
+
+    // Direct helper assertions
+    assert.equal(isCssDependentUnstyledSvg(unstyledMultiClassSvg), true);
+    assert.equal(isCssDependentUnstyledSvg(unstyledEmptyStyleSvg), true);
+    assert.equal(isCssDependentUnstyledSvg(validSingleLayerNoClassSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validSingleChildClassSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validEmbeddedStyleSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validInlineStyleSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validInlineFillAttrSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(VALID_MONO_SVG), false);
+    assert.equal(isCssDependentUnstyledSvg(VALID_CHROMATIC_SVG), false);
+
+    // Direct rasterization must refuse CSS-dependent unstyled SVG
+    assert.equal(await rasterizeSvgToPng(unstyledMultiClassSvg, { mode: "wordmark" }), null);
+
+    // End-to-end ingestion: unstyled multi-class dark SVG is rejected while valid single-layer light SVG + raster icon succeed
+    const markdown = `
+# Layered Editorial Press
+
+## Colors
+#DA282A
+Brand Red
+RGB: 218, 40, 42
+
+## Logos
+- ![Light Logo SVG](https://cdn.brandfetch.io/layered-press.example/theme/light/logo.svg)
+- ![Dark Logo SVG](https://cdn.brandfetch.io/layered-press.example/theme/dark/logo.svg)
+- ![Icon PNG](https://cdn.brandfetch.io/layered-press.example/w/128/h/128/icon.png)
+`;
+
+    const bucket = createMemoryR2();
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/custom-firecrawl/v2/scrape")) {
+        return Response.json({ data: { markdown } });
+      }
+      if (url.includes("/theme/dark/logo.svg")) {
+        return new Response(unstyledMultiClassSvg, {
+          status: 200,
+          headers: { "Content-Type": "image/svg+xml" },
+        });
+      }
+      if (url.includes("/theme/light/logo.svg")) {
+        return new Response(validSingleLayerNoClassSvg, {
+          status: 200,
+          headers: { "Content-Type": "image/svg+xml" },
+        });
+      }
+      if (url.includes("/icon.png")) {
+        return new Response(VALID_PNG_BYTES, {
+          status: 200,
+          headers: { "Content-Type": "image/png" },
+        });
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    try {
+      const rec = await enrichPublisherBrand(
+        {
+          CONTENT_BUCKET: bucket,
+          CF_AIG_TOKEN: "aig-token",
+          CF_AIG_FIRECRAWL_PROVIDER: "custom-firecrawl",
+        },
+        { domain: "layered-press.example" }
+      );
+
+      assert.equal(rec.logo_dark_svg_r2_key, null, "Unstyled multi-class SVG must never be archived");
+      assert.equal(rec.logo_dark_r2_key, null, "Unstyled multi-class SVG must never be rasterized");
+      assert.ok(
+        rec.logo_light_svg_r2_key?.endsWith(".svg"),
+        "Valid single-layer monochrome SVG must still be archived"
+      );
+      assert.ok(
+        rec.logo_light_r2_key?.endsWith(".png"),
+        "Valid single-layer monochrome SVG must still be rasterized to PNG"
+      );
+      assert.ok(rec.icon_r2_key?.endsWith(".png"), "Authentic raster icon must remain preserved");
+      assert.equal(rec.svg_style_verified, true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("self-heals stale cached R2 records pointing to CSS-dependent unstyled SVGs once and stays O(1) on subsequent reads", async () => {
+    const unstyledMultiClassSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32">
+      <path class="circle-bg" d="M2 2h28v28H2z"/>
+      <path class="inner-glyph" d="M10 10h12v12H10z"/>
+      <path class="title-mark" d="M40 8h64v16H40z"/>
+    </svg>`;
+
+    const bucket = createMemoryR2();
+    const brokenSvgKey = `publishers/assets/${"a".repeat(64)}.svg`;
+    const brokenPngKey = `publishers/assets/${"b".repeat(64)}.png`;
+    const validSvgKey = `publishers/assets/${"c".repeat(64)}.svg`;
+    const validPngKey = `publishers/assets/${"d".repeat(64)}.png`;
+    const iconPngKey = `publishers/assets/${"e".repeat(64)}.png`;
+
+    await bucket.put(brokenSvgKey, unstyledMultiClassSvg, {
+      httpMetadata: { contentType: "image/svg+xml; charset=utf-8" },
+    });
+    await bucket.put(brokenPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+    await bucket.put(validSvgKey, VALID_CHROMATIC_SVG, {
+      httpMetadata: { contentType: "image/svg+xml; charset=utf-8" },
+    });
+    await bucket.put(validPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+    await bucket.put(iconPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+
+    // Seed stale unverified record with broken unstyled dark SVG + authentic icon
+    await bucket.put(
+      "publishers/by-domain/stale-broken.example.json",
+      JSON.stringify({
+        schema_version: 1,
+        domain: "stale-broken.example",
+        site_name: "Stale Broken Pub",
+        brand_color_hex: "#da282a",
+        brand_color_source: "firecrawl_brandfetch",
+        brand_colors: [{ hex: "#da282a", name: "Red", rgb: [218, 40, 42], role: "accent", is_chromatic: true }],
+        logo_light_r2_key: null,
+        logo_dark_r2_key: brokenPngKey,
+        logo_light_svg_r2_key: null,
+        logo_dark_svg_r2_key: brokenSvgKey,
+        symbol_svg_r2_key: null,
+        icon_r2_key: iconPngKey,
+        logo_source: "firecrawl_brandfetch",
+        brand_description: null,
+        brand_industry: null,
+        social_links: [],
+        status: "complete",
+        firecrawl_used: true,
+        firecrawl_attempted_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-01T00:00:00.000Z",
+      }),
+      { httpMetadata: { contentType: "application/json" } }
+    );
+
+    // Seed stale unverified record with a valid styled SVG
+    await bucket.put(
+      "publishers/by-domain/stale-valid.example.json",
+      JSON.stringify({
+        schema_version: 1,
+        domain: "stale-valid.example",
+        site_name: "Stale Valid Pub",
+        brand_color_hex: "#e21221",
+        brand_color_source: "firecrawl_brandfetch",
+        brand_colors: [],
+        logo_light_r2_key: validPngKey,
+        logo_dark_r2_key: null,
+        logo_light_svg_r2_key: validSvgKey,
+        logo_dark_svg_r2_key: null,
+        symbol_svg_r2_key: null,
+        icon_r2_key: iconPngKey,
+        logo_source: "firecrawl_brandfetch",
+        brand_description: null,
+        brand_industry: null,
+        social_links: [],
+        status: "complete",
+        firecrawl_used: true,
+        firecrawl_attempted_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-01T00:00:00.000Z",
+      }),
+      { httpMetadata: { contentType: "application/json" } }
+    );
+
+    // Track SVG R2 reads to prove O(1) after one-time verification
+    let svgReads = 0;
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key) => {
+      if (key.endsWith(".svg")) svgReads += 1;
+      return origGet(key);
+    };
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      throw new Error("Self-healing cached R2 records must make zero outbound network calls");
+    };
+
+    try {
+      const env = { CONTENT_BUCKET: bucket, PUBLIC_API_ORIGIN: "https://api.readerpod.app" };
+
+      // 1. Stale broken record heals on first GET
+      const ctx1 = createWaitUntilCtx();
+      const brokenResp = await handlePublisherBrandGet(
+        new Request("https://api.readerpod.app/v1/publishers/brand?domain=stale-broken.example"),
+        env,
+        ctx1
+      );
+      await ctx1.flush();
+      assert.equal(brokenResp.status, 200);
+      assert.equal(brokenResp.headers.get("X-ReaderPod-Cache"), "HIT");
+      const brokenData = await brokenResp.json();
+      assert.equal(brokenData.logo_dark_url, null, "Broken rasterized PNG URL must be stripped");
+      assert.equal(brokenData.logo_dark_svg_url, null, "Broken unstyled SVG URL must be stripped");
+      assert.ok(brokenData.icon_url?.endsWith(`${"e".repeat(64)}.png`), "Authentic icon must survive self-heal");
+      assert.equal(brokenData.brand_color_hex, "#da282a");
+      assert.equal(svgReads, 1, "First read inspects archived SVG exactly once");
+
+      // Persisted record in R2 is now healed & marked svg_style_verified
+      const healedInR2 = await (await origGet("publishers/by-domain/stale-broken.example.json")).json();
+      assert.equal(healedInR2.logo_dark_r2_key, null);
+      assert.equal(healedInR2.logo_dark_svg_r2_key, null);
+      assert.equal(healedInR2.svg_style_verified, true);
+
+      // 2nd read is O(1) with ZERO additional SVG reads
+      const ctx2 = createWaitUntilCtx();
+      const secondBroken = await lookupPublisherBrand(env, "stale-broken.example", ctx2);
+      await ctx2.flush();
+      assert.equal(secondBroken?.logo_dark_r2_key, null);
+      assert.equal(secondBroken?.logo_dark_svg_r2_key, null);
+      assert.equal(svgReads, 1, "Subsequent reads of healed record must stay O(1) with zero SVG reads");
+
+      // 2. Stale valid record keeps its logos, sets svg_style_verified, and stays O(1) on 2nd read
+      svgReads = 0;
+      const ctx3 = createWaitUntilCtx();
+      const validResp1 = await handlePublisherBrandGet(
+        new Request("https://api.readerpod.app/v1/publishers/brand?domain=stale-valid.example"),
+        env,
+        ctx3
+      );
+      await ctx3.flush();
+      assert.equal(validResp1.status, 200);
+      const validData1 = await validResp1.json();
+      assert.ok(validData1.logo_light_url?.endsWith(`${"d".repeat(64)}.png`));
+      assert.ok(validData1.logo_light_svg_url?.endsWith(`${"c".repeat(64)}.svg`));
+      assert.equal(svgReads, 1);
+
+      const ctx4 = createWaitUntilCtx();
+      const validResp2 = await handlePublisherBrandGet(
+        new Request("https://api.readerpod.app/v1/publishers/brand?domain=stale-valid.example"),
+        env,
+        ctx4
+      );
+      await ctx4.flush();
+      assert.equal(validResp2.status, 200);
+      assert.equal(svgReads, 1, "Verified valid record must stay O(1) with zero SVG re-reads");
+    } finally {
+      globalThis.fetch = originalFetch;
     }
   });
 });
