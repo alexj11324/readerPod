@@ -338,4 +338,118 @@ struct PublisherBrandModelsTests {
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "astralcodexten.substack.com", sourceType: .web) == true)
         #expect(EditorialMastheadPolicy.shouldSkipRemoteBrandRegistry(for: "aeon.co", sourceType: .web) == false)
     }
+
+    @Test("Wordmark template-tint rules preserve vibrant chromatic and multi-tone badge logos in Dark Mode while tinting pure dark monochrome marks")
+    func wordmarkTintPreservesChromaticAndMultiToneLogos() {
+        // 1. Vibrant red chromatic wordmark (e.g. #DA282A, L ≈ 0.16) -> keep brand color on dark masthead
+        let vibrantRed = EditorialWordmarkVisualMetrics(
+            meanLuminance: 0.16,
+            isChromaticInk: true,
+            hasMultiToneContrast: false
+        )
+        #expect(vibrantRed.needsWhiteTintOnDark == false)
+        #expect(vibrantRed.needsDarkTintOnLight == false)
+
+        // 2. Multi-tone badge + internal white symbol (e.g. colored disc with white glyph, L ≈ 0.20)
+        //    must NEVER be flattened by .renderingMode(.template) on either dark or light surfaces
+        let multiToneBadge = EditorialWordmarkVisualMetrics(
+            meanLuminance: 0.20,
+            isChromaticInk: true,
+            hasMultiToneContrast: true
+        )
+        #expect(multiToneBadge.needsWhiteTintOnDark == false)
+        #expect(multiToneBadge.needsDarkTintOnLight == false)
+
+        // Even a high-luminance monochrome multi-tone badge (e.g. white box + black lettering)
+        // must never be flattened on light surfaces
+        let brightMultiToneBadge = EditorialWordmarkVisualMetrics(
+            meanLuminance: 0.78,
+            isChromaticInk: false,
+            hasMultiToneContrast: true
+        )
+        #expect(brightMultiToneBadge.needsWhiteTintOnDark == false)
+        #expect(brightMultiToneBadge.needsDarkTintOnLight == false)
+
+        // 3. Pure dark monochrome wordmark (e.g. black serif text, L ≈ 0.02) -> tint white on dark surfaces
+        let darkMonochrome = EditorialWordmarkVisualMetrics(
+            meanLuminance: 0.02,
+            isChromaticInk: false,
+            hasMultiToneContrast: false
+        )
+        #expect(darkMonochrome.needsWhiteTintOnDark == true)
+        #expect(darkMonochrome.needsDarkTintOnLight == false)
+
+        // 4. Deep dark monochrome-like crimson (L = 0.08 < 0.12, single-tone) still tints white on dark
+        let deepCrimson = EditorialWordmarkVisualMetrics(
+            meanLuminance: 0.08,
+            isChromaticInk: true,
+            hasMultiToneContrast: false
+        )
+        #expect(deepCrimson.needsWhiteTintOnDark == true)
+
+        // 5. Pixel-level measurement: red badge (#DA282A) + white inner symbol (#FFFFFF) on transparent canvas
+        var badgePixels: [UInt8] = []
+        // 80 opaque red pixels (#DA282A = 218, 40, 42) + 20 opaque white pixels (#FFFFFF) + 20 transparent pixels
+        for _ in 0..<80 { badgePixels.append(contentsOf: [218, 40, 42, 255]) }
+        for _ in 0..<20 { badgePixels.append(contentsOf: [255, 255, 255, 255]) }
+        for _ in 0..<20 { badgePixels.append(contentsOf: [0, 0, 0, 0]) }
+        let measuredBadge = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(badgePixels)
+        #expect(measuredBadge.hasMultiToneContrast == true)
+        #expect(measuredBadge.isChromaticInk == true)
+        #expect(measuredBadge.needsWhiteTintOnDark == false)
+        #expect(measuredBadge.needsDarkTintOnLight == false)
+
+        // 6. Pixel-level measurement: pure vibrant red wordmark (#DA282A) without white cutouts
+        var vibrantRedPixels: [UInt8] = []
+        for _ in 0..<100 { vibrantRedPixels.append(contentsOf: [218, 40, 42, 255]) }
+        let measuredVibrantRed = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(vibrantRedPixels)
+        #expect(measuredVibrantRed.hasMultiToneContrast == false)
+        #expect(measuredVibrantRed.isChromaticInk == true)
+        #expect(measuredVibrantRed.meanLuminance >= 0.12)
+        #expect(measuredVibrantRed.needsWhiteTintOnDark == false)
+
+        // 7. Pixel-level measurement: pure black monochrome wordmark (#111111)
+        var blackPixels: [UInt8] = []
+        for _ in 0..<100 { blackPixels.append(contentsOf: [17, 17, 17, 255]) }
+        let measuredBlack = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(blackPixels)
+        #expect(measuredBlack.hasMultiToneContrast == false)
+        #expect(measuredBlack.isChromaticInk == false)
+        #expect(measuredBlack.needsWhiteTintOnDark == true)
+        #expect(measuredBlack.needsDarkTintOnLight == false)
+
+        // 8. Pixel-level measurement: pure white monochrome wordmark (#FFFFFF)
+        var whitePixels: [UInt8] = []
+        for _ in 0..<100 { whitePixels.append(contentsOf: [255, 255, 255, 255]) }
+        let measuredWhite = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(whitePixels)
+        #expect(measuredWhite.hasMultiToneContrast == false)
+        #expect(measuredWhite.isChromaticInk == false)
+        #expect(measuredWhite.needsWhiteTintOnDark == false)
+        #expect(measuredWhite.needsDarkTintOnLight == true)
+
+        // 9. Boundary pixel buffers: empty, short (< 6 opaque pixels), non-multiple-of-4, and premultiplied semi-transparent
+        let emptyMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels([])
+        #expect(emptyMetrics == EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false, hasMultiToneContrast: false))
+
+        var shortOpaquePixels: [UInt8] = []
+        for _ in 0..<5 { shortOpaquePixels.append(contentsOf: [255, 255, 255, 255]) }
+        let shortMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(shortOpaquePixels)
+        #expect(shortMetrics == EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false, hasMultiToneContrast: false))
+
+        var nonMultipleOf4Pixels: [UInt8] = []
+        for _ in 0..<10 { nonMultipleOf4Pixels.append(contentsOf: [17, 17, 17, 255]) }
+        nonMultipleOf4Pixels.append(contentsOf: [255, 255, 255]) // 3 trailing bytes safely ignored
+        let nonMultipleMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(nonMultipleOf4Pixels)
+        #expect(nonMultipleMetrics.needsWhiteTintOnDark == true)
+        #expect(nonMultipleMetrics.hasMultiToneContrast == false)
+
+        // Semi-transparent premultiplied red (#DA282A @ alpha 200 -> 171, 31, 33, 200) plus low-alpha fringe (alpha 120 ignored)
+        var premultipliedRedPixels: [UInt8] = []
+        for _ in 0..<20 { premultipliedRedPixels.append(contentsOf: [171, 31, 33, 200]) }
+        for _ in 0..<40 { premultipliedRedPixels.append(contentsOf: [120, 120, 120, 120]) }
+        let measuredPremultiplied = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(premultipliedRedPixels)
+        #expect(measuredPremultiplied.isChromaticInk == true)
+        #expect(measuredPremultiplied.meanLuminance >= 0.12)
+        #expect(measuredPremultiplied.hasMultiToneContrast == false)
+        #expect(measuredPremultiplied.needsWhiteTintOnDark == false)
+    }
 }

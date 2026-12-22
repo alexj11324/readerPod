@@ -187,10 +187,65 @@ public enum EditorialMastheadSurfaceStyle: String, Sendable, Equatable {
 public struct EditorialWordmarkVisualMetrics: Sendable, Equatable {
     public let meanLuminance: Double
     public let isChromaticInk: Bool
+    /// True when the artwork combines both bright (`L >= 0.70`) and dark/mid (`L <= 0.35`)
+    /// opaque regions (e.g. a colored or dark badge containing an internal white symbol/text),
+    /// where `.renderingMode(.template)` would obliterate the internal contrast into a solid blob.
+    public let hasMultiToneContrast: Bool
 
-    public init(meanLuminance: Double, isChromaticInk: Bool) {
+    public init(
+        meanLuminance: Double,
+        isChromaticInk: Bool,
+        hasMultiToneContrast: Bool = false
+    ) {
         self.meanLuminance = meanLuminance
         self.isChromaticInk = isChromaticInk
+        self.hasMultiToneContrast = hasMultiToneContrast
+    }
+
+    /// Computes luminance, chromaticity, and multi-tone contrast metrics from a premultiplied
+    /// 8-bit RGBA (`sRGB`) pixel buffer sampled from a transparent wordmark image.
+    public static func fromPremultipliedSRGBPixels(_ pixels: [UInt8]) -> EditorialWordmarkVisualMetrics {
+        var lumaSum: Double = 0
+        var opaqueCount: Double = 0
+        var chromaticCount: Double = 0
+        var brightCount: Double = 0
+        var darkOrMidCount: Double = 0
+        let count = pixels.count - (pixels.count % 4)
+        for i in stride(from: 0, to: count, by: 4) {
+            let alpha = pixels[i + 3]
+            guard alpha >= 180 else { continue }
+            let a = Double(alpha) / 255.0
+            let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
+            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
+            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
+            let luma = EditorialMastheadPolicy.relativeLuminance(r: r, g: g, b: b)
+            lumaSum += luma
+            opaqueCount += 1
+
+            if luma >= 0.70 {
+                brightCount += 1
+            } else if luma <= 0.35 {
+                darkOrMidCount += 1
+            }
+
+            let maxC = max(r, g, b)
+            let minC = min(r, g, b)
+            let saturation = maxC > 0 ? ((maxC - minC) / maxC) : 0
+            if maxC >= 0.14 && saturation >= 0.22 {
+                chromaticCount += 1
+            }
+        }
+        guard opaqueCount >= 6 else {
+            return EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false)
+        }
+        let meanLum = lumaSum / opaqueCount
+        let isChromatic = (chromaticCount / opaqueCount) >= 0.25
+        let hasMultiToneContrast = (brightCount / opaqueCount) >= 0.08 && (darkOrMidCount / opaqueCount) >= 0.15
+        return EditorialWordmarkVisualMetrics(
+            meanLuminance: meanLum,
+            isChromaticInk: isChromatic,
+            hasMultiToneContrast: hasMultiToneContrast
+        )
     }
 
     /// Legible against a light editorial canvas (`#F3F4F6` / `#FFFFFF`).
@@ -204,13 +259,24 @@ public struct EditorialWordmarkVisualMetrics: Sendable, Equatable {
     }
 
     /// Dark ink that must be tinted pure white when rendered on a dark masthead surface.
+    /// Multi-tone badge/symbol logos and vibrant chromatic brand marks (`L >= 0.12`) are never
+    /// flattened with `.renderingMode(.template)` so brand colors and internal symbols survive Dark Mode.
     public var needsWhiteTintOnDark: Bool {
-        !isLegibleOnDarkSurface
+        if hasMultiToneContrast {
+            return false
+        }
+        if isChromaticInk && meanLuminance >= 0.12 {
+            return false
+        }
+        return !isLegibleOnDarkSurface
     }
 
     /// Near-white monochrome ink that must be tinted dark charcoal if rendered on a light surface.
     public var needsDarkTintOnLight: Bool {
-        meanLuminance >= 0.72 && !isChromaticInk
+        if hasMultiToneContrast {
+            return false
+        }
+        return meanLuminance >= 0.72 && !isChromaticInk
     }
 }
 

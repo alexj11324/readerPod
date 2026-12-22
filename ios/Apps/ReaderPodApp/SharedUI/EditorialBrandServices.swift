@@ -945,32 +945,7 @@ public enum PublisherWordmarkService {
         ctx.clear(CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
         ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
 
-        var lumaSum: Double = 0
-        var opaqueCount: Double = 0
-        var chromaticCount: Double = 0
-        for i in stride(from: 0, to: pixels.count, by: 4) {
-            let alpha = pixels[i + 3]
-            guard alpha >= 180 else { continue }
-            let a = Double(alpha) / 255.0
-            let r = min(1.0, (Double(pixels[i]) / 255.0) / a)
-            let g = min(1.0, (Double(pixels[i + 1]) / 255.0) / a)
-            let b = min(1.0, (Double(pixels[i + 2]) / 255.0) / a)
-            lumaSum += EditorialMastheadPolicy.relativeLuminance(r: r, g: g, b: b)
-            opaqueCount += 1
-
-            let maxC = max(r, g, b)
-            let minC = min(r, g, b)
-            let saturation = maxC > 0 ? ((maxC - minC) / maxC) : 0
-            if maxC >= 0.14 && saturation >= 0.22 {
-                chromaticCount += 1
-            }
-        }
-        guard opaqueCount >= 6 else {
-            return EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false)
-        }
-        let meanLum = lumaSum / opaqueCount
-        let isChromatic = (chromaticCount / opaqueCount) >= 0.25
-        return EditorialWordmarkVisualMetrics(meanLuminance: meanLum, isChromaticInk: isChromatic)
+        return EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(pixels)
     }
     #endif
 }
