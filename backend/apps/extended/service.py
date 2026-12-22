@@ -5,17 +5,21 @@ import os
 import posixpath
 import re
 import secrets
+import threading
 import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import quote, urlsplit
 from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models.fields.json import KeyTransform
 from django.utils import timezone
 
 from apps.accounts.auth import active_product_profile
@@ -75,6 +79,9 @@ class DocumentBinaryStore:
 
     def __init__(self) -> None:
         self._memory: dict[str, bytes] = {}
+        self._client_lock = threading.Lock()
+        self._cached_client: Any = None
+        self._cached_client_key: tuple[str, str, str] | None = None
 
     def _r2_enabled(self) -> bool:
         return bool(
@@ -84,15 +91,33 @@ class DocumentBinaryStore:
         )
 
     def _client(self) -> Any:
-        import boto3
-
-        return boto3.client(
-            "s3",
-            endpoint_url=settings.CLOUDFLARE_R2_ENDPOINT,
-            aws_access_key_id=settings.CLOUDFLARE_R2_ACCESS_KEY_ID,
-            aws_secret_access_key=settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY,
-            region_name="auto",
+        key = (
+            str(settings.CLOUDFLARE_R2_ENDPOINT or ""),
+            str(settings.CLOUDFLARE_R2_ACCESS_KEY_ID or ""),
+            str(settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY or ""),
         )
+        if self._cached_client is not None and self._cached_client_key == key:
+            return self._cached_client
+        with self._client_lock:
+            if self._cached_client is not None and self._cached_client_key == key:
+                return self._cached_client
+            import boto3
+            from botocore.config import Config
+
+            self._cached_client = boto3.client(
+                "s3",
+                endpoint_url=key[0],
+                aws_access_key_id=key[1],
+                aws_secret_access_key=key[2],
+                region_name="auto",
+                config=Config(
+                    connect_timeout=5,
+                    read_timeout=60,
+                    max_pool_connections=16,
+                ),
+            )
+            self._cached_client_key = key
+            return self._cached_client
 
     def put_bytes(
         self, key: str, data: bytes, content_type: str = "application/octet-stream"
@@ -106,6 +131,46 @@ class DocumentBinaryStore:
             )
             return
         self._memory[key] = data
+
+    def copy_object(
+        self,
+        src_key: str,
+        dst_key: str,
+        *,
+        content_type: str = "application/octet-stream",
+        fallback_data: bytes | None = None,
+    ) -> None:
+        """Promote a validated upload via server-side S3 copy_object with safe fallback."""
+        if self._r2_enabled():
+            client = self._client()
+            copy_fn = getattr(client, "copy_object", None)
+            if callable(copy_fn):
+                try:
+                    copy_fn(
+                        Bucket=settings.CLOUDFLARE_R2_BUCKET,
+                        CopySource={
+                            "Bucket": settings.CLOUDFLARE_R2_BUCKET,
+                            "Key": src_key,
+                        },
+                        Key=dst_key,
+                        ContentType=content_type,
+                        MetadataDirective="REPLACE",
+                    )
+                    return
+                except NotImplementedError:
+                    pass
+            data = fallback_data if fallback_data is not None else self.get_bytes(src_key)
+            if data is None:
+                raise FileNotFoundError(f"Source object missing for copy: {src_key}")
+            self.put_bytes(dst_key, data, content_type=content_type)
+            return
+        if src_key in self._memory:
+            self._memory[dst_key] = self._memory[src_key]
+            return
+        if fallback_data is not None:
+            self._memory[dst_key] = fallback_data
+            return
+        raise FileNotFoundError(f"Source object missing in local store: {src_key}")
 
     def get_bytes(self, key: str) -> bytes | None:
         if self._r2_enabled():
@@ -567,6 +632,25 @@ def ingest_inbound_newsletter(payload: dict[str, Any]) -> dict[str, Any]:
     return {"status": "queued", "job_id": article.id}
 
 
+def _detached_article_read_proxy(article: CanonicalArticle) -> SimpleNamespace:
+    """Detached scalar copy for worker-thread R2 reads (never triggers lazy DB access)."""
+    return SimpleNamespace(
+        id=article.id,
+        visibility_zone=article.visibility_zone,
+        owner_user_id=article.owner_user_id,
+        access_state=article.access_state,
+        fallback_reason=article.fallback_reason,
+        content_format=article.content_format,
+        content_version=article.content_version,
+        detected_language=article.detected_language,
+        r2_markdown_key=article.r2_markdown_key,
+        r2_sidecar_key=article.r2_sidecar_key,
+        r2_content_key=article.r2_content_key,
+        content_sha256=article.content_sha256,
+        content_json=None,
+    )
+
+
 def list_owned_forwarded_newsletters(
     *,
     user: UserProfile,
@@ -582,6 +666,8 @@ def list_owned_forwarded_newsletters(
     safe_limit = min(max(int(limit), 1), 50)
     library_items = list(
         LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .annotate(_newsletter_metadata=KeyTransform("newsletter_metadata", "article__content_json"))
         .filter(
             user=user,
             saved_via="newsletter_forwarding",
@@ -592,16 +678,40 @@ def list_owned_forwarded_newsletters(
         .order_by("-article__published_at", "-saved_at")[:safe_limit]
     )
 
+    if len(library_items) > 1:
+        proxies = [_detached_article_read_proxy(li.article) for li in library_items]
+        with ThreadPoolExecutor(max_workers=min(8, len(proxies))) as pool:
+            docs: list[dict[str, Any] | None] = list(
+                pool.map(
+                    lambda proxy: article_content_repo.read_article_content(
+                        proxy, requesting_user_id=user.id
+                    ),
+                    proxies,
+                )
+            )
+        # Main-thread fallback only for legacy PG-JSON-only rows missing R2 objects.
+        for idx, doc in enumerate(docs):
+            if doc is None:
+                docs[idx] = article_content_repo.read_article_content(
+                    library_items[idx].article, requesting_user_id=user.id
+                )
+    else:
+        docs = [
+            article_content_repo.read_article_content(li.article, requesting_user_id=user.id)
+            for li in library_items
+        ]
+
     items: list[dict[str, Any]] = []
-    for lib_item in library_items:
+    for lib_item, doc in zip(library_items, docs, strict=True):
         article = lib_item.article
-        doc = article_content_repo.read_article_content(article, requesting_user_id=user.id)
         blocks = list((doc or {}).get("blocks") or [])
-        meta: dict[str, Any] = {}
-        if isinstance(article.content_json, dict) and isinstance(
-            article.content_json.get("newsletter_metadata"), dict
-        ):
-            meta = article.content_json["newsletter_metadata"]
+        raw_meta = getattr(lib_item, "_newsletter_metadata", None)
+        if isinstance(raw_meta, str):
+            try:
+                raw_meta = json.loads(raw_meta)
+            except ValueError:
+                raw_meta = None
+        meta: dict[str, Any] = raw_meta if isinstance(raw_meta, dict) else {}
 
         plain_text = "\n\n".join(
             str(b.get("plain_text") or "").strip()
@@ -1058,18 +1168,21 @@ def _parse_epub_bytes(raw_bytes: bytes) -> dict[str, Any]:
         }
 
 
+_PDF_PAGE_RE = re.compile(rb"/Type\s*/Page\b(?!s)")
+_PDF_TJ_RE = re.compile(rb"\(([^()]{2,})\)\s*Tj")
+
+
 def _parse_pdf_bytes(raw_bytes: bytes, fallback_title: str) -> dict[str, Any]:
     if _detect_pdf_drm(raw_bytes):
         raise DrmRejectedError("DRM-encrypted or password-protected PDF files are not supported.")
 
-    text_blob = raw_bytes.decode("latin-1", errors="ignore")
-    page_matches = re.findall(r"/Type\s*/Page\b(?!s)", text_blob)
-    page_count = max(1, len(page_matches))
+    # Match directly on bytes to avoid duplicating a 50-100 MB buffer via latin-1 decode.
+    page_count = max(1, sum(1 for _ in _PDF_PAGE_RE.finditer(raw_bytes)))
 
     # Extract text literals from PDF Tj / TJ operators.
     extracted_lines: list[str] = []
-    for m in re.finditer(r"\(([^()]{2,})\)\s*Tj", text_blob):
-        cleaned = _normalize_text(m.group(1))
+    for m in _PDF_TJ_RE.finditer(raw_bytes):
+        cleaned = _normalize_text(m.group(1).decode("latin-1", errors="ignore"))
         if cleaned:
             extracted_lines.append(cleaned)
 
@@ -1159,87 +1272,154 @@ def create_document_upload(
     return _document_upload_session(doc)
 
 
-@transaction.atomic
+def _mark_document_failed(
+    *,
+    document_id: UUID,
+    user: UserProfile,
+    error_code: str,
+    drm_status: str | None = None,
+) -> ExtendedDocument | None:
+    with transaction.atomic():
+        doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
+        if doc is None:
+            return None
+        if doc.article_id is not None and doc.status in {
+            ExtendedDocument.Status.READY,
+            ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+        }:
+            return doc
+        update_fields = ["status", "error_code", "updated_at"]
+        doc.status = ExtendedDocument.Status.FAILED
+        doc.error_code = error_code
+        if drm_status is not None:
+            doc.drm_status = drm_status
+            update_fields.append("drm_status")
+        doc.save(update_fields=update_fields)
+        return doc
+
+
+def _cleanup_phase2_document_objects(
+    *,
+    binary_key: str | None = None,
+    content_key: str | None = None,
+    locator_key: str | None = None,
+) -> None:
+    if binary_key:
+        try:
+            document_binary_store.delete_object(binary_key)
+        except Exception:
+            pass
+    if content_key:
+        try:
+            content_store.delete_object(content_key)
+        except Exception:
+            pass
+    if locator_key:
+        try:
+            content_store.delete_object(locator_key)
+        except Exception:
+            pass
+
+
 def complete_document_upload(
     *, user: UserProfile, document_id: UUID
 ) -> ExtendedDocument | None:
-    doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
-    if doc is None:
-        return None
-    if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
-        return doc
-    if doc.article_id is not None and doc.status in {
-        ExtendedDocument.Status.READY,
-        ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
-    }:
-        return doc
-
-    upload_key = document_upload_key(doc)
-    data = document_binary_store.get_bytes(upload_key)
-    if data is None:
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "binary_not_uploaded"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
-
-    if len(data) != doc.file_size_bytes or hashlib.sha256(data).hexdigest() != doc.sha256:
-        document_binary_store.delete_object(upload_key)
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "binary_integrity_mismatch"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
-
-    base_title = os.path.splitext(doc.original_filename)[0] or "Uploaded Document"
-    try:
-        if doc.asset_kind == ExtendedDocument.AssetKind.EPUB:
-            parsed = _parse_epub_bytes(data)
-        else:
-            parsed = _parse_pdf_bytes(data, fallback_title=base_title)
-    except DrmRejectedError:
-        document_binary_store.delete_object(upload_key)
-        doc.drm_status = ExtendedDocument.DrmStatus.DRM_REJECTED
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "drm_encrypted_rejected"
-        doc.save(update_fields=["drm_status", "status", "error_code", "updated_at"])
-        return doc
-    except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "document_parse_failed"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
-
-    if doc.asset_kind == ExtendedDocument.AssetKind.EPUB and not parsed["has_text_layer"]:
-        document_binary_store.delete_object(upload_key)
-        doc.status = ExtendedDocument.Status.FAILED
-        doc.error_code = "epub_no_readable_text"
-        doc.save(update_fields=["status", "error_code", "updated_at"])
-        return doc
-
-    document_binary_store.put_bytes(doc.r2_binary_key, data)
-
+    # Phase 1 (short atomic tx): lock row, validate ownership/status, claim work, release DB lock.
     with transaction.atomic():
-        article = CanonicalArticle.objects.create(
-            source_type=doc.asset_kind,
-            canonical_url=f"document://{doc.asset_kind}/{doc.id}",
-            url_hash=hashlib.sha256(f"doc:{user.id}:{doc.sha256}".encode()).hexdigest(),
-            visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
-            owner_user=user,
-            source_domain="local-document",
-            title=parsed["title"],
-            authors=parsed["authors"],
-            detected_language=parsed["language"],
-            access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
-            word_count=sum(len(b["plain_text"].split()) for b in parsed["blocks"]),
+        doc = ExtendedDocument.objects.select_for_update().filter(id=document_id, user=user).first()
+        if doc is None:
+            return None
+        if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+            return doc
+        if doc.article_id is not None and doc.status in {
+            ExtendedDocument.Status.READY,
+            ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+        }:
+            return doc
+
+        doc.status = ExtendedDocument.Status.PROCESSING
+        doc.error_code = None
+        doc.save(update_fields=["status", "error_code", "updated_at"])
+
+        asset_kind = doc.asset_kind
+        original_filename = doc.original_filename
+        file_size_bytes = doc.file_size_bytes
+        expected_sha256 = doc.sha256
+        r2_binary_key = doc.r2_binary_key
+        doc_tags = list(doc.tags or [])
+        upload_key = document_upload_key(doc)
+
+    # Phase 2 (OUTSIDE any DB transaction): download, validate, hash, parse, and promote in R2.
+    written_binary = False
+    r2_content_key: str | None = None
+    r2_loc_key: str | None = None
+
+    try:
+        data = document_binary_store.get_bytes(upload_key)
+        if data is None:
+            return _mark_document_failed(
+                document_id=document_id,
+                user=user,
+                error_code="binary_not_uploaded",
+            )
+
+        if len(data) != file_size_bytes or hashlib.sha256(data).hexdigest() != expected_sha256:
+            document_binary_store.delete_object(upload_key)
+            return _mark_document_failed(
+                document_id=document_id,
+                user=user,
+                error_code="binary_integrity_mismatch",
+            )
+
+        base_title = os.path.splitext(original_filename)[0] or "Uploaded Document"
+        try:
+            if asset_kind == ExtendedDocument.AssetKind.EPUB:
+                parsed = _parse_epub_bytes(data)
+            else:
+                parsed = _parse_pdf_bytes(data, fallback_title=base_title)
+        except DrmRejectedError:
+            document_binary_store.delete_object(upload_key)
+            return _mark_document_failed(
+                document_id=document_id,
+                user=user,
+                error_code="drm_encrypted_rejected",
+                drm_status=ExtendedDocument.DrmStatus.DRM_REJECTED,
+            )
+        except (ValueError, KeyError, zipfile.BadZipFile, ET.ParseError):
+            return _mark_document_failed(
+                document_id=document_id,
+                user=user,
+                error_code="document_parse_failed",
+            )
+
+        if asset_kind == ExtendedDocument.AssetKind.EPUB and not parsed["has_text_layer"]:
+            document_binary_store.delete_object(upload_key)
+            return _mark_document_failed(
+                document_id=document_id,
+                user=user,
+                error_code="epub_no_readable_text",
+            )
+
+        content_type = (
+            "application/pdf"
+            if asset_kind == ExtendedDocument.AssetKind.PDF
+            else "application/epub+zip"
         )
+        document_binary_store.copy_object(
+            upload_key,
+            r2_binary_key,
+            content_type=content_type,
+            fallback_data=data,
+        )
+        written_binary = True
+
+        article_id = uuid4()
         r2_content_key = build_r2_content_key(
-            article_id=article.id,
+            article_id=article_id,
             content_version=1,
             visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
             owner_user_id=user.id,
         )
-        article.r2_content_key = r2_content_key
-        article.save(update_fields=["r2_content_key"])
-
         content_store.put_json(
             r2_content_key,
             {
@@ -1250,49 +1430,106 @@ def complete_document_upload(
             },
         )
 
-        r2_loc_key: str | None = None
-        if doc.asset_kind == ExtendedDocument.AssetKind.EPUB:
-            r2_loc_key = f"private/{user.id}/epubs/{doc.id}/locators-v1.json"
+        if asset_kind == ExtendedDocument.AssetKind.EPUB:
+            r2_loc_key = f"private/{user.id}/epubs/{document_id}/locators-v1.json"
             content_store.put_json(
                 r2_loc_key,
                 {
                     "schema_version": 1,
-                    "article_id": str(article.id),
+                    "article_id": str(article_id),
                     "epub_version": "3.0",
                     "mappings": parsed["mappings"],
                 },
             )
 
-        LibraryItem.objects.get_or_create(
-            user=user,
-            article=article,
-            defaults={
-                "state": LibraryItem.State.QUEUE,
-                "tags": list(doc.tags or []),
-                "saved_via": "file_import",
-                "import_status": LibraryItem.ImportStatus.READY
+        # Phase 3 (short atomic tx): re-lock row, persist finalized metadata/status, commit cleanly.
+        with transaction.atomic():
+            doc = (
+                ExtendedDocument.objects.select_for_update()
+                .filter(id=document_id, user=user)
+                .first()
+            )
+            if doc is None:
+                _cleanup_phase2_document_objects(
+                    binary_key=r2_binary_key if written_binary else None,
+                    content_key=r2_content_key,
+                    locator_key=r2_loc_key,
+                )
+                return None
+            if doc.drm_status == ExtendedDocument.DrmStatus.DRM_REJECTED:
+                _cleanup_phase2_document_objects(
+                    binary_key=r2_binary_key if written_binary else None,
+                    content_key=r2_content_key,
+                    locator_key=r2_loc_key,
+                )
+                return doc
+            if doc.article_id is not None and doc.status in {
+                ExtendedDocument.Status.READY,
+                ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY,
+            }:
+                _cleanup_phase2_document_objects(content_key=r2_content_key)
+                return doc
+
+            article = CanonicalArticle.objects.create(
+                id=article_id,
+                source_type=asset_kind,
+                canonical_url=f"document://{asset_kind}/{doc.id}",
+                url_hash=hashlib.sha256(f"doc:{user.id}:{expected_sha256}".encode()).hexdigest(),
+                visibility_zone=CanonicalArticle.VisibilityZone.PRIVATE,
+                owner_user=user,
+                source_domain="local-document",
+                title=parsed["title"],
+                authors=parsed["authors"],
+                detected_language=parsed["language"],
+                access_state=CanonicalArticle.AccessState.AUTHORIZED_FULL,
+                word_count=sum(len(b["plain_text"].split()) for b in parsed["blocks"]),
+                r2_content_key=r2_content_key,
+            )
+
+            LibraryItem.objects.get_or_create(
+                user=user,
+                article=article,
+                defaults={
+                    "state": LibraryItem.State.QUEUE,
+                    "tags": doc_tags,
+                    "saved_via": "file_import",
+                    "import_status": LibraryItem.ImportStatus.READY
+                    if parsed["has_text_layer"]
+                    else LibraryItem.ImportStatus.FALLBACK,
+                },
+            )
+
+            doc.article = article
+            doc.drm_status = ExtendedDocument.DrmStatus.DRM_FREE
+            doc.has_text_layer = bool(parsed["has_text_layer"])
+            doc.page_or_spine_count = int(parsed["page_or_spine_count"])
+            doc.toc_json = parsed["toc"]
+            doc.locator_mappings_json = parsed["mappings"]
+            doc.r2_locator_map_key = r2_loc_key
+            doc.error_code = None
+            doc.status = (
+                ExtendedDocument.Status.READY
                 if parsed["has_text_layer"]
-                else LibraryItem.ImportStatus.FALLBACK,
-            },
-        )
+                else ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY
+            )
+            doc.save()
 
-        doc.article = article
-        doc.drm_status = ExtendedDocument.DrmStatus.DRM_FREE
-        doc.has_text_layer = bool(parsed["has_text_layer"])
-        doc.page_or_spine_count = int(parsed["page_or_spine_count"])
-        doc.toc_json = parsed["toc"]
-        doc.locator_mappings_json = parsed["mappings"]
-        doc.r2_locator_map_key = r2_loc_key
-        doc.error_code = None
-        doc.status = (
-            ExtendedDocument.Status.READY
-            if parsed["has_text_layer"]
-            else ExtendedDocument.Status.FALLBACK_ORIGINAL_ONLY
+            transaction.on_commit(
+                lambda: document_binary_store.delete_object(upload_key), robust=True
+            )
+            return doc
+    except Exception:
+        _cleanup_phase2_document_objects(
+            binary_key=r2_binary_key if written_binary else None,
+            content_key=r2_content_key,
+            locator_key=r2_loc_key,
         )
-        doc.save()
-
-    transaction.on_commit(lambda: document_binary_store.delete_object(upload_key), robust=True)
-    return doc
+        _mark_document_failed(
+            document_id=document_id,
+            user=user,
+            error_code="document_processing_failed",
+        )
+        raise
 
 
 def serialize_document_status(doc: ExtendedDocument) -> dict[str, Any]:
@@ -1501,12 +1738,19 @@ def trigger_export_sync(
     if integration is None:
         raise ValueError(f"Export integration '{provider}' is not active.")
 
-    qs = LibraryItem.objects.select_related("article").filter(user=user)
+    qs = (
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(user=user)
+    )
     if library_item_ids:
         qs = qs.filter(id__in=library_item_ids)
 
+    items = list(qs)
     job_id = uuid4()
-    for item in qs:
+    now = timezone.now()
+    delivery_logs: list[ExportDeliveryLog] = []
+    for item in items:
         bundle = {
             "title": item.article.title,
             "url": item.article.canonical_url,
@@ -1520,18 +1764,28 @@ def trigger_export_sync(
         content_hash = hashlib.sha256(
             json.dumps(formatted, sort_keys=True, ensure_ascii=False).encode("utf-8")
         ).hexdigest()
-        ExportDeliveryLog.objects.update_or_create(
-            integration=integration,
-            entity_type="library_item",
-            entity_id=item.id,
-            defaults={
-                "content_hash": content_hash,
-                "external_id": f"{provider}:{item.id}",
-                "status": "synced",
-            },
+        delivery_logs.append(
+            ExportDeliveryLog(
+                integration=integration,
+                entity_type="library_item",
+                entity_id=item.id,
+                content_hash=content_hash,
+                external_id=f"{provider}:{item.id}",
+                status="synced",
+                synced_at=now,
+            )
         )
 
-    integration.last_synced_at = timezone.now()
+    if delivery_logs:
+        ExportDeliveryLog.objects.bulk_create(
+            delivery_logs,
+            batch_size=500,
+            update_conflicts=True,
+            unique_fields=["integration", "entity_type", "entity_id"],
+            update_fields=["content_hash", "external_id", "status", "synced_at"],
+        )
+
+    integration.last_synced_at = now
     integration.save(update_fields=["last_synced_at", "updated_at"])
     return {"job_id": job_id, "status": "queued"}
 

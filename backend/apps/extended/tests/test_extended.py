@@ -1128,3 +1128,240 @@ def test_retired_export_not_discoverable_or_callable_even_with_active_row(
         format_export_payload(retired, {})
     assert list(ExportIntegration.objects.order_by("pk").values()) == before
     assert list(ExportDeliveryLog.objects.order_by("pk").values()) == logs
+
+
+@pytest.mark.django_db(transaction=True)
+def test_complete_document_upload_decouples_r2_io_from_db_transaction_and_handles_phase2_failure(
+    ext_users, monkeypatch
+):
+    from django.db import connection
+
+    from apps.extended import service
+
+    alice = ext_users["alice"]
+    pdf_bytes = _build_sample_pdf(has_text=True, encrypted=False)
+    pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
+
+    session = service.create_document_upload(
+        user=alice,
+        asset_kind="pdf",
+        filename="decoupled.pdf",
+        file_size_bytes=len(pdf_bytes),
+        sha256=pdf_sha,
+        idempotency_key="doc-idem-decoupled-1",
+    )
+    doc = ExtendedDocument.objects.get(id=session["document_id"])
+    upload_key = document_upload_key(doc)
+    document_binary_store.put_bytes(upload_key, pdf_bytes)
+
+    observed_atomic_states: dict[str, bool] = {}
+    orig_get_bytes = document_binary_store.get_bytes
+    orig_parse_pdf = service._parse_pdf_bytes
+    orig_copy_object = document_binary_store.copy_object
+    orig_put_json = content_store.put_json
+
+    def traced_get_bytes(key: str):
+        observed_atomic_states["get_bytes"] = connection.in_atomic_block
+        return orig_get_bytes(key)
+
+    def traced_parse_pdf(raw_bytes: bytes, fallback_title: str):
+        observed_atomic_states["parse_pdf"] = connection.in_atomic_block
+        return orig_parse_pdf(raw_bytes, fallback_title=fallback_title)
+
+    def traced_copy_object(src_key: str, dst_key: str, **kwargs):
+        observed_atomic_states["copy_object"] = connection.in_atomic_block
+        return orig_copy_object(src_key, dst_key, **kwargs)
+
+    def traced_put_json(key: str, payload: dict):
+        observed_atomic_states["put_json"] = connection.in_atomic_block
+        return orig_put_json(key, payload)
+
+    monkeypatch.setattr(document_binary_store, "get_bytes", traced_get_bytes)
+    monkeypatch.setattr(service, "_parse_pdf_bytes", traced_parse_pdf)
+    monkeypatch.setattr(document_binary_store, "copy_object", traced_copy_object)
+    monkeypatch.setattr(content_store, "put_json", traced_put_json)
+
+    completed = service.complete_document_upload(user=alice, document_id=doc.id)
+    assert completed is not None
+    assert completed.status == ExtendedDocument.Status.READY
+    assert completed.article_id is not None
+    assert observed_atomic_states == {
+        "get_bytes": False,
+        "parse_pdf": False,
+        "copy_object": False,
+        "put_json": False,
+    }
+    assert document_binary_store.get_bytes(completed.r2_binary_key) == pdf_bytes
+    assert document_binary_store.get_bytes(upload_key) is None
+
+    # Phase 2 unexpected storage failure rolls doc status back to FAILED and cleans partial R2 writes.
+    pdf2 = _build_sample_pdf(has_text=True, encrypted=False) + b"\n%phase2-fail"
+    session2 = service.create_document_upload(
+        user=alice,
+        asset_kind="pdf",
+        filename="phase2-fail.pdf",
+        file_size_bytes=len(pdf2),
+        sha256=hashlib.sha256(pdf2).hexdigest(),
+        idempotency_key="doc-idem-decoupled-fail",
+    )
+    doc2 = ExtendedDocument.objects.get(id=session2["document_id"])
+    upload_key2 = document_upload_key(doc2)
+    document_binary_store.put_bytes(upload_key2, pdf2)
+
+    def fail_put_json(key: str, payload: dict):
+        raise OSError("Simulated R2 outage in Phase 2")
+
+    monkeypatch.setattr(content_store, "put_json", fail_put_json)
+    with pytest.raises(OSError, match="Simulated R2 outage"):
+        service.complete_document_upload(user=alice, document_id=doc2.id)
+
+    doc2.refresh_from_db()
+    assert doc2.status == ExtendedDocument.Status.FAILED
+    assert doc2.error_code == "document_processing_failed"
+    assert doc2.article_id is None
+    assert document_binary_store.get_bytes(doc2.r2_binary_key) is None
+    # Original upload stays intact so caller can retry once R2 recovers.
+    assert document_binary_store.get_bytes(upload_key2) == pdf2
+
+
+def test_document_binary_store_caches_boto3_client_with_config_and_uses_server_side_copy(
+    settings, monkeypatch
+):
+    import boto3
+
+    from apps.extended.service import DocumentBinaryStore
+
+    settings.CLOUDFLARE_R2_ENDPOINT = "https://r2-unit-test.invalid"
+    settings.CLOUDFLARE_R2_ACCESS_KEY_ID = "test-ak"
+    settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY = "test-sk"
+    settings.CLOUDFLARE_R2_BUCKET = "readerpod-unit-bucket"
+
+    created_clients: list[tuple[dict, object]] = []
+    copy_calls: list[dict] = []
+    put_calls: list[dict] = []
+
+    class FakeS3Client:
+        def copy_object(self, **kwargs):
+            copy_calls.append(kwargs)
+
+        def put_object(self, **kwargs):
+            put_calls.append(kwargs)
+
+    def fake_boto3_client(service_name: str, **kwargs):
+        assert service_name == "s3"
+        client = FakeS3Client()
+        created_clients.append((kwargs, client))
+        return client
+
+    monkeypatch.setattr(boto3, "client", fake_boto3_client)
+
+    store = DocumentBinaryStore()
+    c1 = store._client()
+    c2 = store._client()
+    assert c1 is c2
+    assert len(created_clients) == 1
+    cfg = created_clients[0][0]["config"]
+    assert cfg.connect_timeout == 5
+    assert cfg.read_timeout == 60
+    assert cfg.max_pool_connections == 16
+
+    store.copy_object(
+        "private/u1/document-uploads/d1.pdf",
+        "private/u1/pdfs/d1.pdf",
+        content_type="application/pdf",
+        fallback_data=b"%PDF-1.4",
+    )
+    assert len(copy_calls) == 1
+    assert copy_calls[0]["Bucket"] == "readerpod-unit-bucket"
+    assert copy_calls[0]["CopySource"] == {
+        "Bucket": "readerpod-unit-bucket",
+        "Key": "private/u1/document-uploads/d1.pdf",
+    }
+    assert copy_calls[0]["Key"] == "private/u1/pdfs/d1.pdf"
+    assert put_calls == []
+
+
+@pytest.mark.django_db
+def test_trigger_export_sync_batches_delivery_logs_and_defers_content_json(ext_users):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.extended.service import configure_export_integration, trigger_export_sync
+
+    alice = ext_users["alice"]
+    configure_export_integration(
+        user=alice,
+        provider="readwise",
+        api_token="synthetic-batch-token",
+        auto_sync_enabled=True,
+    )
+
+    items: list[LibraryItem] = []
+    for idx in range(20):
+        article = CanonicalArticle.objects.create(
+            source_type=CanonicalArticle.SourceType.WEB,
+            canonical_url=f"https://example.com/export-batch-{idx}",
+            url_hash=hashlib.sha256(f"export-batch-{idx}".encode()).hexdigest(),
+            source_domain="example.com",
+            title=f"Export Article {idx}",
+            content_json={"blocks": [{"plain_text": "huge-toast-payload" * 50}]},
+        )
+        items.append(LibraryItem.objects.create(user=alice, article=article, note=f"Note {idx}"))
+
+    with CaptureQueriesContext(connection) as first_ctx:
+        trigger_export_sync(user=alice, provider="readwise")
+
+    # Constant query count (~4 queries) instead of 1 + 2*20 = 41 queries.
+    assert len(first_ctx) <= 6, f"Expected batched export sync, got {len(first_ctx)} queries"
+    assert not any("content_json" in q["sql"] for q in first_ctx)
+    assert ExportDeliveryLog.objects.filter(integration__user=alice).count() == 20
+
+    # Re-sync updates existing delivery logs in a single bulk upsert too.
+    LibraryItem.objects.filter(pk=items[0].pk).update(note="Updated note")
+    with CaptureQueriesContext(connection) as second_ctx:
+        trigger_export_sync(user=alice, provider="readwise")
+
+    assert len(second_ctx) <= 6, f"Expected batched re-sync, got {len(second_ctx)} queries"
+    assert ExportDeliveryLog.objects.filter(integration__user=alice).count() == 20
+
+
+@pytest.mark.django_db
+def test_list_owned_forwarded_newsletters_defers_content_json_and_reads_multiple_items(ext_users):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.extended.service import (
+        get_or_provision_newsletter_alias,
+        ingest_inbound_newsletter,
+        list_owned_forwarded_newsletters,
+    )
+
+    alice = ext_users["alice"]
+    alias = get_or_provision_newsletter_alias(alice)
+    for idx in range(4):
+        res = ingest_inbound_newsletter(
+            {
+                "recipient_local_part": alias.local_part,
+                "sender_email": f"editor{idx}@dispatch.invalid",
+                "sender_name": f"Editor {idx}",
+                "message_id": f"<batch-nl-{idx}@dispatch.invalid>",
+                "subject": f"Dispatch Issue {idx}",
+                "markdown_body": f"# Issue {idx}\n\nParagraph content for issue {idx}.",
+                "spf_pass": True,
+                "dkim_pass": True,
+            }
+        )
+        assert res["status"] == "queued"
+
+    with CaptureQueriesContext(connection) as ctx:
+        inbox = list_owned_forwarded_newsletters(user=alice, limit=25)
+
+    assert inbox["count"] == 4
+    assert len(inbox["items"]) == 4
+    # Must NOT execute N lazy SELECTs for article.content_json.
+    assert len(ctx) <= 3, f"Unexpected query count: {len(ctx)}"
+    for item in inbox["items"]:
+        assert item["sender_email"].endswith("@dispatch.invalid")
+        assert item["plain_text"]
+        assert item["blocks"]
+        assert item["markdown_body"]

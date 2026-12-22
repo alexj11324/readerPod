@@ -1943,3 +1943,323 @@ def test_erasing_either_reader_preserves_peer_and_public_versions(sync_users, ta
         assert TranslationSegment.objects.filter(artifact_id=artifact_id).exists() == retained
         for key, before in contents.items():
             assert content_store.get_text(key) == (before if retained else None)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_account_erasure_runs_r2_purge_outside_transaction_and_batches_without_double_sweep(
+    sync_users, settings, monkeypatch
+):
+    import boto3
+    from django.db import connection
+
+    from apps.sync import service as sync_service
+
+    # 1. Verify ExportArchiveStore caches boto3 client with Config and batches delete_objects in 1,000s.
+    settings.CLOUDFLARE_R2_ENDPOINT = "https://r2-sync-test.invalid"
+    settings.CLOUDFLARE_R2_ACCESS_KEY_ID = "sync-ak"
+    settings.CLOUDFLARE_R2_SECRET_ACCESS_KEY = "sync-sk"
+    settings.CLOUDFLARE_R2_BUCKET = "readerpod-sync-bucket"
+
+    alice = sync_users["alice"]
+    alice_keys = [f"private/{alice.id}/obj-{i}.md" for i in range(2350)] + [
+        f"exports/{alice.id}/exp-0.zip"
+    ]
+    bucket_objects: set[str] = set(alice_keys)
+    list_calls: list[str] = []
+    delete_batches: list[int] = []
+    single_deletes: list[str] = []
+    created_clients: list[dict] = []
+
+    class FakePaginator:
+        def paginate(self, *, Bucket: str, Prefix: str):
+            list_calls.append(Prefix)
+            matched = sorted(k for k in bucket_objects if k.startswith(Prefix))
+            return [{"Contents": [{"Key": k} for k in matched]}] if matched else [{}]
+
+    class FakeS3Client:
+        def get_paginator(self, name: str):
+            assert name == "list_objects_v2"
+            return FakePaginator()
+
+        def delete_objects(self, *, Bucket: str, Delete: dict):
+            objs = Delete["Objects"]
+            delete_batches.append(len(objs))
+            for item in objs:
+                bucket_objects.discard(item["Key"])
+            return {"Deleted": objs}
+
+        def delete_object(self, *, Bucket: str, Key: str):
+            single_deletes.append(Key)
+            bucket_objects.discard(Key)
+
+    shared_s3 = FakeS3Client()
+
+    def fake_boto3_client(service_name: str, **kwargs):
+        assert service_name == "s3"
+        created_clients.append(kwargs)
+        return shared_s3
+
+    monkeypatch.setattr(boto3, "client", fake_boto3_client)
+    monkeypatch.setattr(sync_service.export_archive_store, "_cached_client", None)
+    monkeypatch.setattr(sync_service.export_archive_store, "_cached_client_key", None)
+    monkeypatch.setattr(content_store, "_cached_client", None)
+    monkeypatch.setattr(content_store, "_cached_client_key", None)
+
+    # Cached client check with botocore.config.Config
+    c1 = export_archive_store._client()
+    c2 = export_archive_store._client()
+    assert c1 is c2
+    assert len(created_clients) == 1
+    assert created_clients[0]["config"].connect_timeout == 5
+    assert created_clients[0]["config"].read_timeout == 60
+    assert created_clients[0]["config"].max_pool_connections == 16
+
+    # Spy on _purge_r2_prefixes_for_user to verify it runs OUTSIDE transaction.atomic().
+    in_atomic_during_r2_purge: list[bool] = []
+    orig_purge_r2 = sync_service._purge_r2_prefixes_for_user
+
+    def traced_purge_r2(uid):
+        in_atomic_during_r2_purge.append(connection.in_atomic_block)
+        return orig_purge_r2(uid)
+
+    monkeypatch.setattr(sync_service, "_purge_r2_prefixes_for_user", traced_purge_r2)
+    monkeypatch.setenv("CLERK_SECRET_KEY", "sk_test_erasure_tx_decouple")
+    monkeypatch.setattr(
+        httpx,
+        "delete",
+        lambda *args, **kwargs: httpx.Response(200, json={"deleted": True}),
+    )
+
+    erasure_req, receipt = sync_service.execute_verified_account_erasure(
+        user=alice,
+        confirmation_phrase="DELETE MY ACCOUNT",
+    )
+    assert erasure_req.status == ErasureRequest.Status.COMPLETED
+    assert receipt.r2_verified_empty is True
+    assert receipt.r2_objects_deleted == 2351
+    assert in_atomic_during_r2_purge == [False]
+    # Batched in chunks of 1,000: 1000 + 1000 + 350 for private/, plus 1 for exports/
+    assert delete_batches == [1000, 1000, 350, 1]
+    assert single_deletes == []
+    # Single-bucket sweep: 2 prefixes × (1 list for delete + 1 list for verify) = 4 list calls, NOT 8!
+    assert len(list_calls) == 4
+    assert bucket_objects == set()
+
+    # Also verify _purge_owner_application_storage runs R2 purge outside transaction.atomic().
+    bob = sync_users["bob"]
+    in_atomic_during_r2_purge.clear()
+    report = _purge_owner_application_storage(user=bob)
+    assert report.r2_verified_empty is True
+    assert in_atomic_during_r2_purge == [False]
+
+
+@pytest.mark.django_db
+def test_search_user_library_filters_sql_skips_ast_parse_and_early_exits(sync_users, monkeypatch):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.extraction import markdown_content
+    from apps.sync.service import search_user_library
+
+    alice = sync_users["alice"]
+
+    # Seed 30 markdown_v1 articles whose bodies all match "quantum" (titles do NOT match).
+    articles: list[CanonicalArticle] = []
+    items: list[LibraryItem] = []
+    for idx in range(30):
+        article = CanonicalArticle.objects.create(
+            source_type=CanonicalArticle.SourceType.WEB,
+            canonical_url=f"https://example.com/md-search-{idx}",
+            url_hash=uuid4().hex + uuid4().hex,
+            visibility_zone=CanonicalArticle.VisibilityZone.PUBLIC,
+            source_domain="example.com",
+            title=f"Systems Paper {idx}",
+            authors=["Author"],
+            detected_language="en",
+            content_format="markdown_v1",
+            r2_markdown_key=f"public-catalog/search-{idx}/v1.md",
+            content_json={"blocks": [{"plain_text": "toast-should-be-deferred"}]},
+        )
+        content_store.put_text(
+            article.r2_markdown_key,
+            f"# Heading {idx}\n\nDeep exploration of quantum error correction #{idx}.",
+        )
+        item = LibraryItem.objects.create(user=alice, article=article, state=LibraryItem.State.QUEUE)
+        articles.append(article)
+        items.append(item)
+
+    # Seed 10 non-matching highlights + 1 matching highlight, and 10 non-matching notes + 1 matching note.
+    for idx in range(10):
+        Highlight.objects.create(
+            user=alice,
+            library_item=items[0],
+            article=articles[0],
+            locator_id=f"blk_v1_{idx:04d}_11111111",
+            start_offset=0,
+            end_offset=5,
+            quoted_text=f"Unrelated quote {idx}",
+        )
+        Note.objects.create(
+            user=alice,
+            library_item=items[0],
+            locator_id=f"blk_v1_{idx:04d}_11111111",
+            body=f"Unrelated note {idx}",
+        )
+    Highlight.objects.create(
+        user=alice,
+        library_item=items[0],
+        article=articles[0],
+        locator_id="blk_v1_9999_22222222",
+        start_offset=0,
+        end_offset=12,
+        quoted_text="Quantum highlight snippet",
+    )
+    Note.objects.create(
+        user=alice,
+        library_item=items[0],
+        locator_id="blk_v1_9999_22222222",
+        body="Quantum note reflection",
+    )
+
+    # AST parser MUST NEVER be called during search!
+    def forbidden_ast_parse(*args, **kwargs):
+        pytest.fail("search_user_library must not invoke markdown-it-py AST parser")
+
+    monkeypatch.setattr(markdown_content, "parse_markdown_to_canonical_document", forbidden_ast_parse)
+    monkeypatch.setattr(
+        "apps.library.storage.parse_markdown_to_canonical_document", forbidden_ast_parse
+    )
+
+    r2_fetches: list[str] = []
+    orig_get_text = content_store.get_text
+
+    def counted_get_text(key: str):
+        r2_fetches.append(key)
+        return orig_get_text(key)
+
+    monkeypatch.setattr(content_store, "get_text", counted_get_text)
+
+    with CaptureQueriesContext(connection) as ctx:
+        res = search_user_library(user=alice, q="quantum", scope="all", limit=5, offset=0)
+
+    assert len(res["hits"]) == 5
+    # Top 2 hits must be highlight (8.0) and note (7.5), followed by 3 article body hits (6.0).
+    assert [h["hit_type"] for h in res["hits"][:2]] == ["highlight", "note"]
+    assert all(h["hit_type"] == "article" for h in res["hits"][2:])
+    # Early exit: fetched only first chunk (<= 8 articles), NOT all 30!
+    assert len(r2_fetches) <= 8, f"Expected early exit without reading all 30 articles, fetched {len(r2_fetches)}"
+    # Highlight & Note filtering pushed into SQL (LIKE), and content_json deferred.
+    sql_joined = "\n".join(q["sql"] for q in ctx)
+    assert "quoted_text" in sql_joined
+    assert "sync_note" in sql_joined
+    assert "content_json" not in sql_joined
+
+
+@pytest.mark.django_db
+def test_push_sync_mutations_batches_queries_and_idle_pull_performs_zero_writes(sync_users):
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.sync.service import pull_sync_deltas, push_sync_mutations
+
+    alice = sync_users["alice"]
+    items = [
+        _seed_library_item(alice, title=f"Batch Item {i}", url=f"https://example.com/batch-{i}")[1]
+        for i in range(10)
+    ]
+    now = timezone.now()
+
+    mutations: list[dict] = []
+    hl_ids: list = []
+    # 25 highlights + 15 notes referencing those highlights + 10 reading_progress = 50 mutations
+    for idx in range(25):
+        hl_id = uuid4()
+        hl_ids.append(hl_id)
+        mutations.append(
+            {
+                "mutation_id": str(uuid4()),
+                "entity_type": "highlight",
+                "entity_id": str(hl_id),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {
+                    "library_item_id": str(items[idx % 10].id),
+                    "locator_id": "blk_v1_0000_a1b2c3d4",
+                    "start_offset": idx,
+                    "end_offset": idx + 5,
+                    "quoted_text": f"Quote {idx}",
+                    "color": "yellow",
+                },
+            }
+        )
+    for idx in range(15):
+        mutations.append(
+            {
+                "mutation_id": str(uuid4()),
+                "entity_type": "note",
+                "entity_id": str(uuid4()),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {
+                    "library_item_id": str(items[idx % 10].id),
+                    "highlight_id": str(hl_ids[idx]),
+                    "body": f"Batch note {idx}",
+                },
+            }
+        )
+    for idx in range(10):
+        mutations.append(
+            {
+                "mutation_id": str(uuid4()),
+                "entity_type": "reading_progress",
+                "entity_id": str(items[idx].id),
+                "operation": "upsert",
+                "base_version": None,
+                "client_ts": now,
+                "payload": {"progress_ratio": 0.5},
+            }
+        )
+
+    with CaptureQueriesContext(connection) as push_ctx:
+        push_res = push_sync_mutations(
+            user=alice,
+            device_id="iphone-batch-device",
+            platform="ios",
+            app_version="1.0.0",
+            mutations=mutations,
+        )
+
+    assert len(push_res["results"]) == 50
+    assert all(r["status"] == "applied" for r in push_res["results"])
+    seqs = [r["server_seq"] for r in push_res["results"]]
+    assert all(s is not None for s in seqs)
+    assert seqs == sorted(seqs)
+    assert push_res["server_cursor"] == seqs[-1]
+    assert Highlight.objects.filter(user=alice).count() == 25
+    assert Note.objects.filter(user=alice).count() == 15
+    assert SyncChangeLog.objects.filter(user=alice).count() == 50
+    # 50 mutations should take ~15 queries via bulk pre-fetch & bulk_create/bulk_update (not 250+).
+    assert len(push_ctx) <= 25, f"Expected batched push queries (<=25), got {len(push_ctx)}"
+
+    # Pull once to advance cursor for tablet device, then verify idle poll performs 0 DB writes.
+    first_pull = pull_sync_deltas(
+        user=alice, cursor=0, device_id="ipad-idle-poll-device", limit=100
+    )
+    assert len(first_pull["changes"]) == 50
+    latest_cursor = first_pull["next_cursor"]
+
+    with CaptureQueriesContext(connection) as idle_ctx:
+        idle_pull = pull_sync_deltas(
+            user=alice, cursor=latest_cursor, device_id="ipad-idle-poll-device", limit=100
+        )
+
+    assert idle_pull["changes"] == []
+    assert idle_pull["next_cursor"] == latest_cursor
+    write_queries = [
+        q["sql"]
+        for q in idle_ctx
+        if q["sql"].lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE"))
+    ]
+    assert write_queries == [], f"Idle pull_sync_deltas must perform 0 DB writes, got: {write_queries}"
