@@ -327,10 +327,16 @@ extension ArticleReaderView {
                 undoKind: wasAlreadyInLibrary ? .restoreState : .removeSavedItem(saved.id)
             )
         } label: {
-            Image(systemName: "bookmark")
-                .font(.subheadline.weight(.medium))
+            Label {
+                Text("Save to Queue")
+            } icon: {
+                Image(systemName: "bookmark")
+                    .font(.subheadline.weight(.medium))
+            }
+            .labelStyle(.iconOnly)
         }
         .accessibilityLabel("Save to Queue")
+        .accessibilityIdentifier("reader.toolbar.bookmark")
     }
 
     func readerMoreMenuButton(

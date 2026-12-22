@@ -773,6 +773,10 @@ public struct ArticleReaderView: View {
         isAwaitingExtraction: Bool
     ) -> some View {
         let isArticleMode = hnStore.readerMode == .article
+        let showsTranslateToolbarItem = !isAwaitingExtraction
+            && isArticleMode
+            && canRunFull
+            && LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage)
         return content
             .toolbar {
                 if !isAwaitingExtraction && canRunFull && isArticleMode {
@@ -782,19 +786,34 @@ public struct ArticleReaderView: View {
                         } label: {
                             Text("Ask").font(.subheadline.weight(.semibold))
                         }
+                        .id("reader.toolbar.folio")
                         .accessibilityLabel("Ask Folio about this article")
                         .accessibilityIdentifier("reader.toolbar.folio")
                     }
                     if #available(iOS 26.0, *) { ToolbarSpacer(.fixed, placement: .topBarTrailing) }
                 }
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    if !isAwaitingExtraction {
-                        if isArticleMode, canRunFull, LanguagePreferences.needsTranslation(from: detectedArticleLanguage, to: targetLanguage) {
-                            readerTranslateButton(currentItem: currentItem, blocks: blocks)
-                        }
-                        if !isBookmarked { readerBookmarkButton }
-                        if isArticleMode, canRunFull { readerPlayButton(currentItem: currentItem, blocks: blocks) }
+                if showsTranslateToolbarItem {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        readerTranslateButton(currentItem: currentItem, blocks: blocks)
+                            .id("reader.toolbar.translate")
+                    }
+                }
+                if !isAwaitingExtraction && !isBookmarked {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        readerBookmarkButton
+                            .id("reader.toolbar.bookmark")
+                    }
+                }
+                if !isAwaitingExtraction && isArticleMode && canRunFull {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        readerPlayButton(currentItem: currentItem, blocks: blocks)
+                            .id("reader.toolbar.listen")
+                    }
+                }
+                if !isAwaitingExtraction {
+                    ToolbarItem(placement: .topBarTrailing) {
                         readerMoreMenuButton(currentItem: currentItem, blocks: blocks, isArticleMode: isArticleMode)
+                            .id("reader.toolbar.more")
                     }
                 }
             }
@@ -854,6 +873,7 @@ public struct ArticleReaderView: View {
         let isOverDarkMasthead = !isScrolledPastMasthead && effectiveMastheadIsDarkSurface(for: currentItem)
         return ReaderTranslateToolbarButton(
             articleLanguage: detectedArticleLanguage,
+            targetLanguage: targetLanguage,
             isTranslating: hasVisibleUntranslated,
             isTranslated: languageMode != .original,
             globalAutoTranslate: store.languagePreferences.autoTranslateArticles,

@@ -2185,6 +2185,56 @@ for path in app_swift_files:
                 f"Toast view `{struct_name}` must wire `.toastSwipeToDismiss(...)` instead of tap-only or non-swipeable dismissal."
             )
         i = end_idx
+
+# Rule 74: NO_CONDITIONAL_TOOLBAR_ITEM_GROUP — on iOS 26/27 Liquid Glass, conditional `if`/`switch`
+# branches or `Menu(..., primaryAction:)` inside a `ToolbarItemGroup` trigger SwiftUI/UIKit
+# `UIBarButtonItemGroup` slot-recycling and hit-target misrouting (e.g., first tap on Translate
+# firing adjacent Save-to-Queue bookmark toast). Keep conditional toolbar actions in independent
+# top-level `ToolbarItem`s with explicit `.id(...)`, and never pack `Menu(..., primaryAction:)`
+# inside a `ToolbarItemGroup`.
+r74_group_re = re.compile(r"\bToolbarItemGroup\b")
+r74_top_cond_re = re.compile(r"^\s*(?:if|switch)\b")
+r74_primary_action_re = re.compile(r"\bprimaryAction\s*:")
+for path in app_swift_files:
+    raw_lines = open(path, encoding="utf-8").readlines()
+    code_lines = _strip_swift_lines(raw_lines)
+    i = 0
+    while i < len(raw_lines):
+        if not r74_group_re.search(code_lines[i]):
+            i += 1
+            continue
+        group_start = i + 1
+        depth = 0
+        opened = False
+        j = i
+        while j < len(raw_lines):
+            line_code = code_lines[j]
+            line_raw = raw_lines[j]
+            # Check conditional branches that sit directly inside the ToolbarItemGroup body (depth == 1)
+            # before opening nested closures/views, excluding compiler directives (`#if`).
+            if opened and depth == 1:
+                stripped_raw = line_raw.lstrip()
+                if not stripped_raw.startswith("#") and r74_top_cond_re.match(line_code):
+                    emit(
+                        "NO_CONDITIONAL_TOOLBAR_ITEM_GROUP",
+                        path,
+                        j + 1,
+                        "Conditional `if`/`switch` inside `ToolbarItemGroup` causes iOS 26/27 Liquid Glass toolbar slot recycling and wrong-button taps; move conditions outside into separate `ToolbarItem`s with explicit `.id(...)`."
+                    )
+            if opened and depth >= 1 and r74_primary_action_re.search(line_code):
+                emit(
+                    "NO_CONDITIONAL_TOOLBAR_ITEM_GROUP",
+                    path,
+                    j + 1,
+                    "`Menu(..., primaryAction:)` inside `ToolbarItemGroup` causes iOS 26/27 Liquid Glass gesture/hit-target collisions with sibling buttons; place it in its own dedicated `ToolbarItem`."
+                )
+            depth += line_code.count("{") - line_code.count("}")
+            if "{" in line_code:
+                opened = True
+            if opened and depth <= 0:
+                break
+            j += 1
+        i = max(i + 1, j + 1)
 PYEOF
 )
 
@@ -2216,7 +2266,7 @@ while IFS= read -r hit; do
 done < <(grep -rnE '\.confirmationDialog\(' "${ALL_IOS_DIRS[@]}" || true)
 
 file_count="$(find "${ALL_IOS_DIRS[@]}" -name "*.swift" | wc -l | tr -d ' ')"
-echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (73 rules)."
+echo "ReaderPod 2026 iOS Architecture, UX, Billing & Security Guard checked ${file_count} Swift files (74 rules)."
 if [[ "$violations" -gt 0 ]]; then
   echo "FAILED: $violations violation(s) found."
   exit 1
