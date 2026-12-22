@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   Archive,
   ArrowUpDown,
@@ -71,7 +71,9 @@ function countFormat(items: LibraryItem[], bucket: string): number {
 export function SearchPage() {
   const api = useApi();
   const navigate = useNavigate();
+  const location = useLocation();
   const { showToast } = useToast();
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SearchScope>('all');
@@ -220,10 +222,27 @@ export function SearchPage() {
     });
   }, [allHighlights, allItems, scope, trimmedQuery]);
 
+  useEffect(() => {
+    const state = location.state as { focusSearch?: boolean } | null;
+    if (state?.focusSearch) {
+      searchInputRef.current?.focus();
+    }
+  }, [location.state]);
+
+  const queueUnreadCount = useMemo(() => {
+    if (loading) return undefined;
+    return allItems.filter(
+      (i) => i.state === 'queue' && !i.is_completed && i.progress_ratio < 0.95,
+    ).length;
+  }, [allItems, loading]);
+
   const visibleSources = showAllSources ? sources : sources.slice(0, 4);
 
   return (
-    <AppShell>
+    <AppShell
+      queueUnreadCount={queueUnreadCount}
+      notebookEntryCount={loading ? undefined : collectionCounts.highlights}
+    >
       {/* Focused Header + Search Input + Scope Toggle */}
       <header className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -266,13 +285,14 @@ export function SearchPage() {
         <div className="relative">
           <SearchIcon className="pointer-events-none absolute left-4 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--text-faint)]" />
           <input
+            ref={searchInputRef}
             type="search"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Search your library"
             aria-label="Search your library"
             data-testid="search-library-input"
-            className="rp-card w-full py-3 pl-11 pr-10 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:outline-none"
+            className="w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] py-3 pl-11 pr-10 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
           />
           {query && (
             <button

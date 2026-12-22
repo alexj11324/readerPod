@@ -18,6 +18,7 @@ export interface RenderSegment {
 }
 
 const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:', 'mailto:']);
+const SAFE_HTTP_PROTOCOLS = new Set(['http:', 'https:']);
 
 export function sanitizeLinkHref(rawHref?: string | null): string | null {
   if (!rawHref) return null;
@@ -26,6 +27,23 @@ export function sanitizeLinkHref(rawHref?: string | null): string | null {
   try {
     const parsed = new URL(trimmed);
     return SAFE_URL_PROTOCOLS.has(parsed.protocol) ? parsed.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Strict HTTP(S)-only URL sanitizer for media (`<img>`, video links),
+ * preview extraction targets, Open Original links, and Share links.
+ * Rejects `mailto:`, `javascript:`, `data:`, `blob:`, `tel:`, and invalid/relative URLs.
+ */
+export function sanitizeHttpUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl) return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return SAFE_HTTP_PROTOCOLS.has(parsed.protocol) ? parsed.toString() : null;
   } catch {
     return null;
   }

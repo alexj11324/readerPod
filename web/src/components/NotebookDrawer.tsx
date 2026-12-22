@@ -103,7 +103,7 @@ function HighlightNoteCard({
     <div
       data-testid={`notebook-card-${annotation.id}`}
       className={[
-        'rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 p-3.5 transition-colors',
+        'rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3.5 transition-colors',
         isFocused ? 'ring-2 ring-[var(--accent-link)]/50' : '',
       ].join(' ')}
     >
@@ -393,7 +393,7 @@ export function NotebookDrawer({
       <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
         {/* Article Note FIRST (always visible even with 0 highlights) */}
         <section aria-label="Article note">
-          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 p-3 focus-within:border-[var(--accent-link)]">
+          <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] p-3 focus-within:border-[var(--accent-link)]">
             <div className="flex items-start gap-2.5">
               <div
                 aria-hidden="true"
@@ -489,11 +489,11 @@ export function NotebookDrawer({
         className="fixed inset-0 z-30 bg-black/30 backdrop-blur-[1px] xl:hidden"
       />
 
-      {/* Single mounted Notebook panel: slide-over on narrow viewports, docked .rp-card on wide desktop */}
+      {/* Single mounted Notebook panel: slide-over on narrow viewports, seamless full-height docked column on desktop */}
       <aside
         aria-label="Notebook panel"
         data-testid="notebook-drawer"
-        className="fixed inset-y-0 right-0 z-40 w-full max-w-[360px] shrink-0 overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-card)] shadow-2xl xl:sticky xl:top-[76px] xl:z-10 xl:h-[calc(100vh-96px)] xl:w-[348px] xl:max-w-none xl:rounded-2xl xl:border xl:shadow-xs"
+        className="fixed inset-y-0 right-0 z-40 w-full max-w-[360px] shrink-0 overflow-hidden border-l border-[var(--border-hairline)] bg-[var(--bg-sidebar)] shadow-2xl xl:sticky xl:top-14 xl:z-10 xl:h-[calc(100vh-56px)] xl:w-[356px] xl:max-w-none xl:border-l xl:shadow-none"
       >
         {panelBody}
       </aside>

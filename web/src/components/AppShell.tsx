@@ -1,35 +1,13 @@
-import React, { useState } from 'react';
-import { Link, NavLink } from 'react-router-dom';
-import {
-  ChevronRight,
-  Compass,
-  Layers,
-  Monitor,
-  Moon,
-  Plus,
-  Rss,
-  Search,
-  Sun,
-} from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { ChevronRight, Menu, PanelLeftOpen, Plus } from 'lucide-react';
+import { AppSidebar } from './AppSidebar';
 import { BrandMark } from './BrandMark';
 import { SaveUrlModal } from './SaveUrlModal';
-import { ReaderPodAccountMenu } from '../lib/auth';
-import { useTheme, type ThemePreference } from '../lib/theme';
+import { isEditableTarget, useSidebar } from '../lib/sidebar';
 import { useToast } from '../lib/toast';
+import { useApi } from '../lib/useApi';
 import type { LibraryItem } from '../types/api';
-
-const PRIMARY_NAV = [
-  { to: '/discover', label: 'Discover', icon: Compass },
-  { to: '/feeds', label: 'Feeds', icon: Rss },
-  { to: '/queue', label: 'Queue', icon: Layers },
-  { to: '/search', label: 'Search', icon: Search },
-] as const;
-
-const THEME_OPTIONS: Array<{ value: ThemePreference; label: string; icon: typeof Sun }> = [
-  { value: 'light', label: 'Light theme', icon: Sun },
-  { value: 'dark', label: 'Dark theme', icon: Moon },
-  { value: 'system', label: 'System theme', icon: Monitor },
-];
 
 export interface BreadcrumbItem {
   label: string;
@@ -39,21 +17,161 @@ export interface BreadcrumbItem {
 interface AppShellProps {
   children: React.ReactNode;
   breadcrumbs?: BreadcrumbItem[];
+  queueUnreadCount?: number;
+  notebookEntryCount?: number;
   onItemSaved?: (item: LibraryItem, deduplicated: boolean) => void;
   onOpenSaveModal?: () => void;
   maxWidthClass?: string;
 }
 
+/**
+ * Industry-standard Desktop Left-Sidebar + Main Content Canvas layout.
+ *
+ * - Desktop (`>= 1024px`): Fixed/sticky 248px cool-neutral left sidebar rail,
+ *   collapsible via button or `[` shortcut, ZERO top floating capsule tab bar.
+ * - Narrow (`< 1024px`): Clean compact mobile top bar (`Menu` + brand + `+ Save URL`)
+ *   opening the left sidebar as a slide-over drawer.
+ */
 export function AppShell({
   children,
   breadcrumbs,
+  queueUnreadCount: queueUnreadCountProp,
+  notebookEntryCount: notebookEntryCountProp,
   onItemSaved,
   onOpenSaveModal,
-  maxWidthClass = 'max-w-[960px]',
+  maxWidthClass = 'max-w-[900px]',
 }: AppShellProps) {
-  const { theme, setTheme } = useTheme();
+  const api = useApi();
+  const navigate = useNavigate();
+  const location = useLocation();
   const { showToast } = useToast();
+  const {
+    desktopOpen,
+    setDesktopOpen,
+    toggleDesktopSidebar,
+    queueUnreadCount: contextUnreadCount,
+    setQueueUnreadCount,
+    notebookEntryCount: contextNotebookCount,
+    setNotebookEntryCount,
+  } = useSidebar();
+
+  const [mobileOpen, setMobileOpen] = useState(false);
   const [internalSaveOpen, setInternalSaveOpen] = useState(false);
+
+  const effectiveQueueUnread =
+    typeof queueUnreadCountProp === 'number' ? queueUnreadCountProp : contextUnreadCount;
+  const effectiveNotebookCount =
+    typeof notebookEntryCountProp === 'number' ? notebookEntryCountProp : contextNotebookCount;
+
+  // Close mobile drawer automatically on route change
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname, location.search]);
+
+  // Populate live Queue unread badge once if this page didn't already supply it
+  useEffect(() => {
+    if (typeof queueUnreadCountProp === 'number') {
+      if (contextUnreadCount !== queueUnreadCountProp) {
+        setQueueUnreadCount(queueUnreadCountProp);
+      }
+      return;
+    }
+    if (contextUnreadCount !== null) return;
+
+    let active = true;
+    api
+      .listLibraryItems({ state: 'queue', limit: 100 })
+      .then((res) => {
+        if (!active) return;
+        const unread = (res.items || []).filter(
+          (i) => !i.is_completed && i.progress_ratio < 0.95,
+        ).length;
+        setQueueUnreadCount(unread);
+      })
+      .catch(() => {
+        // Silent best-effort badge count; never block page rendering
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [api, queueUnreadCountProp, contextUnreadCount, setQueueUnreadCount]);
+
+  // Populate live Notebook entry badge once if this page didn't already supply it
+  useEffect(() => {
+    if (typeof notebookEntryCountProp === 'number') {
+      if (contextNotebookCount !== notebookEntryCountProp) {
+        setNotebookEntryCount(notebookEntryCountProp);
+      }
+      return;
+    }
+    if (contextNotebookCount !== null) return;
+
+    let active = true;
+    api
+      .listAllNotebookAnnotations({ maxPages: 3 })
+      .then((res) => {
+        if (!active) return;
+        setNotebookEntryCount((res.items || []).length);
+      })
+      .catch(() => {
+        // Silent best-effort badge count; never block page rendering
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [api, notebookEntryCountProp, contextNotebookCount, setNotebookEntryCount]);
+
+  // Global keyboard shortcuts: `[` toggles sidebar, `/` or Cmd/Ctrl+K jumps to Search, Esc closes mobile drawer
+  useEffect(() => {
+    const focusOrNavigateSearch = () => {
+      if (location.pathname === '/search') {
+        const input = document.querySelector<HTMLInputElement>(
+          '[data-testid="search-library-input"]',
+        );
+        input?.focus();
+      } else {
+        navigate('/search', { state: { focusSearch: true } });
+      }
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && mobileOpen) {
+        setMobileOpen(false);
+        return;
+      }
+
+      if (e.isComposing || e.defaultPrevented || isEditableTarget(e.target)) {
+        return;
+      }
+
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        focusOrNavigateSearch();
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) {
+        return;
+      }
+
+      if (e.key === '[') {
+        e.preventDefault();
+        if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+          setMobileOpen((v) => !v);
+        } else {
+          toggleDesktopSidebar();
+        }
+      } else if (e.key === '/') {
+        e.preventDefault();
+        focusOrNavigateSearch();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [location.pathname, mobileOpen, navigate, toggleDesktopSidebar]);
 
   const handleSaveTrigger = () => {
     if (onOpenSaveModal) {
@@ -64,143 +182,103 @@ export function AppShell({
   };
 
   return (
-    <div className="min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
-      {/* Browser-native sticky top navigation bar (56px desktop, clean 2-row on narrow screens) */}
-      <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-3 px-4 sm:px-6">
-          {/* Left: BrandMark */}
-          <Link
-            to="/queue"
-            className="shrink-0 rounded-lg py-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]"
-          >
-            <BrandMark />
-          </Link>
+    <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+      {/* Desktop Left Sidebar + Narrow Slide-Over Drawer */}
+      <AppSidebar
+        desktopOpen={desktopOpen}
+        mobileOpen={mobileOpen}
+        queueUnreadCount={effectiveQueueUnread}
+        notebookEntryCount={effectiveNotebookCount}
+        onCollapseDesktop={() => setDesktopOpen(false)}
+        onCloseMobile={() => setMobileOpen(false)}
+        onSaveUrl={handleSaveTrigger}
+      />
 
-          {/* Center: Exact 4 ReaderPod primary destinations (desktop/tablet) */}
-          <nav
-            aria-label="Primary navigation"
-            className="hidden items-center gap-0.5 rounded-full bg-[var(--bg-control)] p-1 md:flex"
-          >
-            {PRIMARY_NAV.map(({ to, label, icon: Icon }) => (
-              <NavLink
-                key={to}
-                to={to}
-                data-testid={`nav-${label.toLowerCase()}`}
-                className={({ isActive }) =>
-                  [
-                    'inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[13px] font-medium transition-all',
-                    isActive
-                      ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                  ].join(' ')
-                }
-              >
-                <Icon className="h-3.5 w-3.5 stroke-[2]" />
-                <span>{label}</span>
-              </NavLink>
-            ))}
-          </nav>
-
-          {/* Right: Save URL + Theme toggle + Account */}
-          <div className="flex shrink-0 items-center gap-2">
+      {/* Right Workspace Column */}
+      <div className="relative flex min-w-0 flex-1 flex-col">
+        {/* Compact Mobile Top Bar (< 1024px ONLY — zero top bar on desktop) */}
+        <header
+          data-testid="mobile-topbar"
+          className="sticky top-0 z-30 flex h-13 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] px-3.5 backdrop-blur-md lg:hidden"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
-              onClick={handleSaveTrigger}
-              data-testid="topbar-save-url"
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90 active:scale-[0.97]"
+              onClick={() => setMobileOpen(true)}
+              aria-label="Open navigation menu"
+              aria-expanded={mobileOpen}
+              data-testid="mobile-menu-button"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
-              <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
-              <span className="hidden sm:inline">Save URL</span>
-              <span className="sm:hidden">Save</span>
+              <Menu className="h-5 w-5" />
             </button>
-
-            <div
-              role="radiogroup"
-              aria-label="Theme preference"
-              className="flex items-center rounded-full bg-[var(--bg-control)] p-0.5"
+            <Link
+              to="/queue"
+              className="shrink-0 rounded-lg py-1 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-link)]"
             >
-              {THEME_OPTIONS.map(({ value, label, icon: Icon }) => {
-                const active = theme === value;
-                return (
-                  <button
-                    key={value}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    aria-label={label}
-                    title={label}
-                    data-testid={`theme-toggle-${value}`}
-                    onClick={() => setTheme(value)}
-                    className={[
-                      'flex h-7 w-7 items-center justify-center rounded-full transition-all',
-                      active
-                        ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
-                    ].join(' ')}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                  </button>
-                );
-              })}
-            </div>
-
-            <ReaderPodAccountMenu />
+              <BrandMark />
+            </Link>
           </div>
-        </div>
 
-        {/* Narrow/Mobile responsive horizontal tab strip (browser-native, not fake iOS tab bar) */}
-        <nav
-          aria-label="Mobile primary navigation"
-          className="flex items-center gap-1 overflow-x-auto border-t border-[var(--border-hairline)] px-3 py-1.5 md:hidden"
-        >
-          {PRIMARY_NAV.map(({ to, label, icon: Icon }) => (
-            <NavLink
-              key={to}
-              to={to}
-              data-testid={`mobile-nav-${label.toLowerCase()}`}
-              className={({ isActive }) =>
-                [
-                  'inline-flex flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-medium transition-colors',
-                  isActive
-                    ? 'bg-[var(--bg-card)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
-                ].join(' ')
-              }
-            >
-              <Icon className="h-3.5 w-3.5" />
-              <span>{label}</span>
-            </NavLink>
-          ))}
-        </nav>
-      </header>
-
-      {/* Main Centered Grouped Canvas Workspace */}
-      <main className={`mx-auto w-full ${maxWidthClass} px-4 pb-16 pt-6 sm:px-6 sm:pt-7`}>
-        {breadcrumbs && breadcrumbs.length > 0 && (
-          <nav
-            aria-label="Breadcrumb"
-            className="mb-4 flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]"
+          <button
+            type="button"
+            onClick={handleSaveTrigger}
+            data-testid="mobile-save-url"
+            className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--text-primary)] px-3 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 active:scale-[0.97]"
           >
-            {breadcrumbs.map((crumb, idx) => (
-              <React.Fragment key={`${crumb.label}-${idx}`}>
-                {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-[var(--text-faint)]" />}
-                {crumb.to ? (
-                  <Link
-                    to={crumb.to}
-                    className="text-[var(--accent-link)] transition-opacity hover:opacity-80"
-                  >
-                    {crumb.label}
-                  </Link>
-                ) : (
-                  <span className="text-[var(--text-primary)]">{crumb.label}</span>
-                )}
-              </React.Fragment>
-            ))}
-          </nav>
+            <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
+            <span>Save Link</span>
+          </button>
+        </header>
+
+        {/* Desktop Re-Expand Sidebar Trigger (only when collapsed on >= 1024px) */}
+        {!desktopOpen && (
+          <button
+            type="button"
+            onClick={() => setDesktopOpen(true)}
+            aria-label="Expand sidebar"
+            title="Show sidebar ([)"
+            data-testid="sidebar-expand-btn"
+            className="fixed left-4 top-4 z-20 hidden h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-card)]/95 text-[var(--text-secondary)] shadow-xs backdrop-blur-sm transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] lg:flex"
+          >
+            <PanelLeftOpen className="h-4 w-4" />
+          </button>
         )}
 
-        {children}
-      </main>
+        {/* Main Content Canvas */}
+        <main
+          className={[
+            'mx-auto w-full flex-1 px-4 pb-16 pt-6 sm:px-8 sm:pt-8',
+            maxWidthClass,
+            !desktopOpen ? 'lg:pl-16' : '',
+          ].join(' ')}
+        >
+          {breadcrumbs && breadcrumbs.length > 0 && (
+            <nav
+              aria-label="Breadcrumb"
+              className="mb-4 flex items-center gap-1.5 text-xs font-medium text-[var(--text-muted)]"
+            >
+              {breadcrumbs.map((crumb, idx) => (
+                <React.Fragment key={`${crumb.label}-${idx}`}>
+                  {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-[var(--text-faint)]" />}
+                  {crumb.to ? (
+                    <Link
+                      to={crumb.to}
+                      className="text-[var(--accent-link)] transition-opacity hover:opacity-80"
+                    >
+                      {crumb.label}
+                    </Link>
+                  ) : (
+                    <span className="text-[var(--text-primary)]">{crumb.label}</span>
+                  )}
+                </React.Fragment>
+              ))}
+            </nav>
+          )}
+
+          {children}
+        </main>
+      </div>
 
       {!onOpenSaveModal && (
         <SaveUrlModal
@@ -208,6 +286,9 @@ export function AppShell({
           onClose={() => setInternalSaveOpen(false)}
           onSaved={(savedItem, deduplicated) => {
             showToast(deduplicated ? 'Already in your library' : 'Saved to Queue');
+            if (!deduplicated && typeof contextUnreadCount === 'number') {
+              setQueueUnreadCount(contextUnreadCount + 1);
+            }
             onItemSaved?.(savedItem, deduplicated);
           }}
         />

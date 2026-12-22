@@ -2,14 +2,12 @@ import { useMemo, useState } from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import {
   AlertCircle,
-  BookmarkPlus,
+  BookOpen,
+  Bookmark,
   Highlighter,
   Loader2,
-  Puzzle,
   ShieldCheck,
-  Sparkles,
 } from 'lucide-react';
-import { BrandMark } from '../components/BrandMark';
 import { ProductAccountGate } from '../lib/ProductAccountGate';
 import { ReaderPodSignInBox, useReaderPodAuth } from '../lib/auth';
 import {
@@ -20,9 +18,9 @@ import {
 } from '../lib/oauth';
 import { useApi } from '../lib/useApi';
 
-const SCOPE_ICON: Record<OAuthScope, typeof BookmarkPlus> = {
-  'import:write': BookmarkPlus,
-  'highlights:read': Sparkles,
+const SCOPE_ICON: Record<OAuthScope, typeof Bookmark> = {
+  'import:write': Bookmark,
+  'highlights:read': BookOpen,
   'highlights:write': Highlighter,
 };
 
@@ -74,46 +72,43 @@ function ConsentStep({ params }: { params: ValidatedOAuthParams }) {
 
   return (
     <div data-testid="oauth-consent-card">
-      {/* Browser-Neutral Extension Header */}
-      <div className="flex items-center gap-3.5">
-        <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-link-bg)] text-[var(--accent-link)]">
-          <Puzzle className="h-5 w-5" />
-        </div>
-        <div>
-          <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
-            Authorize ReaderPod Browser Extension
-          </h1>
-          <p className="mt-0.5 text-xs text-[var(--text-muted)]">
-            Signed in as{' '}
-            <span className="font-medium text-[var(--text-secondary)]">
-              {user?.email || user?.fullName}
-            </span>
-          </p>
-        </div>
+      {/* Single Clean Centered Identity Header */}
+      <div className="flex flex-col items-center text-center">
+        <img
+          src="/app-icon.png"
+          alt="ReaderPod"
+          width={52}
+          height={52}
+          className="h-[52px] w-[52px] rounded-[13px] object-cover shadow-xs ring-1 ring-black/10 dark:ring-white/15"
+        />
+        <h1 className="mt-4 text-[19px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
+          Authorize ReaderPod Browser Extension
+        </h1>
+        <p className="mt-1 text-[13px] text-[var(--text-muted)]">
+          Signed in as{' '}
+          <span className="font-medium text-[var(--text-primary)]">
+            {user?.email || user?.fullName}
+          </span>
+        </p>
       </div>
 
-      {/* Requested Scopes */}
+      {/* Unified Hairline-Separated Permission List */}
       <div className="mt-6">
-        <div className="text-[11px] font-semibold uppercase tracking-[0.05em] text-[var(--text-faint)]">
-          This extension is requesting permission to
+        <div className="text-[12px] font-medium text-[var(--text-muted)]">
+          This extension will be able to:
         </div>
-        <ul className="mt-3 space-y-2.5">
+        <ul className="mt-2.5 divide-y divide-[var(--border-hairline)] rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/55 px-4">
           {params.scopes.map((scope) => {
             const descriptor = OAUTH_SCOPE_DESCRIPTORS[scope];
             const Icon = SCOPE_ICON[scope];
             return (
-              <li
-                key={scope}
-                className="flex items-start gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 p-3"
-              >
-                <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card)] text-[var(--accent-link)] ring-1 ring-[var(--border-hairline)]">
-                  <Icon className="h-4 w-4" />
-                </div>
+              <li key={scope} className="flex items-start gap-3 py-3">
+                <Icon className="mt-0.5 h-4 w-4 shrink-0 text-[var(--text-secondary)]" />
                 <div className="min-w-0">
-                  <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
+                  <div className="text-[13.5px] font-medium text-[var(--text-primary)]">
                     {descriptor.title}
                   </div>
-                  <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-muted)]">
+                  <p className="mt-0.5 text-[12px] leading-relaxed text-[var(--text-muted)]">
                     {descriptor.description}
                   </p>
                 </div>
@@ -123,8 +118,9 @@ function ConsentStep({ params }: { params: ValidatedOAuthParams }) {
         </ul>
       </div>
 
-      <div className="mt-5 flex items-center gap-2 text-[11.5px] text-[var(--text-muted)]">
-        <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+      {/* Quiet Security Notice */}
+      <div className="mt-5 flex items-center justify-center gap-1.5 text-center text-[12px] text-[var(--text-muted)]">
+        <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
         <span>Secured with OAuth 2.0 + PKCE (S256). You can revoke access anytime.</span>
       </div>
 
@@ -137,13 +133,14 @@ function ConsentStep({ params }: { params: ValidatedOAuthParams }) {
         </p>
       )}
 
+      {/* Equal-Width Action Buttons */}
       <div className="mt-6 flex items-center gap-2.5">
         <button
           type="button"
           onClick={handleCancel}
           disabled={authorizing}
           data-testid="oauth-cancel-button"
-          className="flex-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-4 py-2.5 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-50"
+          className="flex h-10 flex-1 items-center justify-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-card)] px-4 text-sm font-medium text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50"
         >
           Cancel
         </button>
@@ -152,7 +149,7 @@ function ConsentStep({ params }: { params: ValidatedOAuthParams }) {
           onClick={() => void handleAuthorize()}
           disabled={authorizing}
           data-testid="oauth-authorize-button"
-          className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-[var(--text-primary)] px-4 py-2.5 text-sm font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90 disabled:opacity-50 active:scale-[0.98]"
+          className="inline-flex h-10 flex-1 items-center justify-center gap-2 rounded-xl bg-[var(--text-primary)] px-4 text-sm font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50 active:scale-[0.98]"
         >
           {authorizing && <Loader2 className="h-4 w-4 animate-spin" />}
           Authorize
@@ -184,11 +181,8 @@ export function OAuthAuthorizePage() {
   if (validation.ok && isLoaded && isSignedIn) {
     return (
       <ProductAccountGate>
-        <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 py-12">
-          <div className="mb-6">
-            <BrandMark />
-          </div>
-          <div className="rp-card w-full max-w-[460px] p-6 shadow-sm sm:p-7">
+        <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-sidebar)] px-4 py-12">
+          <div className="rp-card w-full max-w-[440px] p-6 shadow-xs sm:p-7">
             <ConsentStep params={validation.params} />
           </div>
         </div>
@@ -197,12 +191,8 @@ export function OAuthAuthorizePage() {
   }
 
   return (
-    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-canvas)] px-4 py-12">
-      <div className="mb-6">
-        <BrandMark />
-      </div>
-
-      <div className="rp-card w-full max-w-[460px] p-6 shadow-sm sm:p-7">
+    <div className="flex min-h-screen flex-col items-center justify-center bg-[var(--bg-sidebar)] px-4 py-12">
+      <div className="rp-card w-full max-w-[440px] p-6 shadow-xs sm:p-7">
         {!validation.ok ? (
           <div role="alert" data-testid="oauth-invalid-request" className="text-center">
             <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-red-50 text-red-600 dark:bg-red-950/50 dark:text-red-400">
@@ -225,8 +215,15 @@ export function OAuthAuthorizePage() {
           </div>
         ) : (
           <div>
-            <div className="mb-5 text-center">
-              <h1 className="text-lg font-semibold tracking-[-0.015em] text-[var(--text-primary)]">
+            <div className="mb-5 flex flex-col items-center text-center">
+              <img
+                src="/app-icon.png"
+                alt="ReaderPod"
+                width={48}
+                height={48}
+                className="h-12 w-12 rounded-xl object-cover shadow-xs ring-1 ring-black/10 dark:ring-white/15"
+              />
+              <h1 className="mt-4 text-[19px] font-semibold tracking-[-0.02em] text-[var(--text-primary)]">
                 Sign in to ReaderPod
               </h1>
               <p className="mt-1 text-xs text-[var(--text-muted)]">

@@ -226,7 +226,11 @@ export function ReaderPodSignInBox({ redirectUrl }: { redirectUrl?: string }) {
   );
 }
 
-export function ReaderPodAccountMenu() {
+export function ReaderPodAccountMenu({
+  menuPlacement = 'down',
+}: {
+  menuPlacement?: 'up' | 'down';
+} = {}) {
   const { mode, user, signOut } = useReaderPodAuth();
   const [open, setOpen] = useState(false);
 
@@ -246,6 +250,9 @@ export function ReaderPodAccountMenu() {
 
   if (!user) return null;
 
+  const popoverPositionClass =
+    menuPlacement === 'up' ? 'bottom-full right-0 mb-2' : 'top-full right-0 mt-2';
+
   return (
     <div className="relative">
       <button
@@ -261,7 +268,7 @@ export function ReaderPodAccountMenu() {
       {open && (
         <div
           role="menu"
-          className="absolute right-0 top-full z-40 mt-2 w-56 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-popover)] p-2 shadow-xl"
+          className={`absolute z-50 w-56 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-popover)] p-2 shadow-xl ${popoverPositionClass}`}
         >
           <div className="border-b border-[var(--border-hairline)] px-2.5 pb-2 pt-1">
             <div className="truncate text-xs font-semibold text-[var(--text-primary)]">

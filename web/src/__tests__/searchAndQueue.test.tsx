@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { SidebarProvider } from '../lib/sidebar';
 import { ThemeProvider } from '../lib/theme';
 import { ToastProvider } from '../lib/toast';
 import { LibraryListPage } from '../pages/LibraryListPage';
@@ -9,15 +10,19 @@ import { SearchPage } from '../pages/SearchPage';
 import { HighlightsPage } from '../pages/HighlightsPage';
 import type { LibraryItem } from '../types/api';
 
+const mockGetToken = async () => 'test-token';
+const mockSignOut = async () => {};
+const mockAuthValue = {
+  mode: 'local-dev' as const,
+  isLoaded: true,
+  isSignedIn: true,
+  user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
+  getToken: mockGetToken,
+  signOut: mockSignOut,
+};
+
 vi.mock('../lib/auth', () => ({
-  useReaderPodAuth: () => ({
-    mode: 'local-dev',
-    isLoaded: true,
-    isSignedIn: true,
-    user: { id: 'u1', email: 'alex@getreaderpod.app', fullName: 'Alex Jiang', initials: 'AJ' },
-    getToken: async () => 'test-token',
-    signOut: async () => {},
-  }),
+  useReaderPodAuth: () => mockAuthValue,
   ReaderPodAccountMenu: () => <div data-testid="mock-account-menu">AJ</div>,
 }));
 
@@ -57,13 +62,15 @@ function makeItem(id: string, domain: string, title: string, overrides: Partial<
 function wrap(ui: React.ReactNode, initialPath = '/') {
   return render(
     <ThemeProvider>
-      <ToastProvider>
-        <MemoryRouter initialEntries={[initialPath]}>
-          <Routes>
-            <Route path="*" element={ui} />
-          </Routes>
-        </MemoryRouter>
-      </ToastProvider>
+      <SidebarProvider>
+        <ToastProvider>
+          <MemoryRouter initialEntries={[initialPath]}>
+            <Routes>
+              <Route path="*" element={ui} />
+            </Routes>
+          </MemoryRouter>
+        </ToastProvider>
+      </SidebarProvider>
     </ThemeProvider>,
   );
 }
@@ -160,15 +167,22 @@ describe('ReaderPod Search Directory, Queue Tip & Highlights Note-Only Items', (
     expect(screen.getByTestId('article-row-r1')).toBeInTheDocument();
   });
 
-  it('shows article-note-only items on Highlights page with Article Note first', async () => {
+  it('shows article-note-only items on Notebook page with Article Note first and preserves global sidebar Notebook badge under filtering', async () => {
+    const user = userEvent.setup();
     const noteOnlyItem = makeItem('note-only', 'inkandswitch.com', 'Local-First Software', {
       note: 'Key architectural reference for CRDT sync.',
+    });
+    const secondNoteItem = makeItem('note-two', 'paulgraham.com', 'The Need to Read', {
+      note: 'Writing shapes thinking.',
     });
 
     globalThis.fetch = vi.fn(async (input) => {
       const url = String(input);
       if (url.includes('/v1/library/items')) {
-        return new Response(JSON.stringify({ items: [noteOnlyItem], next_cursor: null }), { status: 200 });
+        return new Response(
+          JSON.stringify({ items: [noteOnlyItem, secondNoteItem], next_cursor: null }),
+          { status: 200 },
+        );
       }
       if (url.includes('/v1/reader-audio/notebook/annotations')) {
         return new Response(JSON.stringify({ items: [], next_cursor: null }), { status: 200 });
@@ -180,7 +194,14 @@ describe('ReaderPod Search Directory, Queue Tip & Highlights Note-Only Items', (
 
     await waitFor(() => {
       expect(screen.getByTestId('highlights-article-note-note-only')).toBeInTheDocument();
+      expect(screen.getByTestId('nav-notebook-count')).toHaveTextContent('2');
     });
     expect(screen.getByText('Key architectural reference for CRDT sync.')).toBeInTheDocument();
+
+    // Typing a search filter hides unmatched cards but MUST NOT shrink global sidebar Notebook badge!
+    await user.type(screen.getByLabelText('Filter highlights'), 'CRDT');
+    expect(screen.getByTestId('highlights-article-note-note-only')).toBeInTheDocument();
+    expect(screen.queryByTestId('highlights-article-note-note-two')).not.toBeInTheDocument();
+    expect(screen.getByTestId('nav-notebook-count')).toHaveTextContent('2');
   });
 });
