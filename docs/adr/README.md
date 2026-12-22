@@ -56,3 +56,4 @@ To eliminate multi-branch / multi-agent numbering collisions (following Kubernet
 | `ADR-0564` | `#564` | Accepted | [Separate deploy from exposure for high-risk changes](ADR-0564-separate-deploy-from-high-risk-exposure.md) |
 | `ADR-0925` | `#925` | Proposed | [OAuth 2.1–Only MCP Server (Clerk Production) & Complete Personal API Token / CLI Retirement](ADR-0925-mcp-oauth-only-and-pat-retirement.md) |
 | `ADR-0930` | `#930` | Proposed | [Root-Cause Performance Architecture & 6-Pillar Mechanical Governance](ADR-0930-root-cause-perf-architecture-and-ci-gates.md) |
+| `ADR-0957` | `#957` | Proposed | [Server-Scheduled Cloud Feed Polling & Pure Cloud-Sync iOS Feeds](ADR-0957-server-scheduled-cloud-feed-polling-and-sync.md) |
