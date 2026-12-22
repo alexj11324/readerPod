@@ -12,6 +12,9 @@ on:
       - "scripts/ai-eval-gate.mjs"
       - "scripts/contract-check.sh"
       - "scripts/django-migration-safety-guard.py"
+      - "scripts/perf-architecture-guard.py"
+      - "scripts/__tests__/test_perf_architecture_guard.py"
+      - "docs/governance/perf-guard-baseline.json"
       - "scripts/readerpod-ordered-cloudflare-rollout.py"
       - "scripts/readerpod-resume-worker*.py"
       - "scripts/readerpod-paired-release.py"
@@ -75,7 +78,7 @@ jobs:
           fi
           git fetch --no-tags origin "${{ github.base_ref }}" || true
           CHANGED="$(git diff --name-only "origin/${{ github.base_ref }}...HEAD" || git diff --name-only HEAD~1 HEAD || true)"
-          if grep -qE '^(backend/|infra/|evals/|ios/Tests/DiscoverReadingTime\.json$|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod-manual-discover-producer-smoke\.py$|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|\.github/workflows/readerpod-release-eligibility\.yml|scripts/readerpod-release-eligibility\.mjs|scripts/readerpod-release-eligibility\.test\.mjs|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
+          if grep -qE '^(backend/|infra/|evals/|ios/Tests/DiscoverReadingTime\.json$|scripts/extraction-regression-gate\.sh|scripts/ai-eval-gate\.mjs|scripts/contract-check\.sh|scripts/django-migration-safety-guard\.py|scripts/perf-architecture-guard\.py|scripts/__tests__/test_perf_architecture_guard\.py|docs/governance/perf-guard-baseline\.json|scripts/readerpod-ordered-cloudflare-rollout\.py|scripts/readerpod-resume-worker[-a-z]*\.py|scripts/readerpod-paired-release\.py|scripts/readerpod-prelaunch-direct-smoke\.py|scripts/readerpod-manual-discover-producer-smoke\.py$|scripts/readerpod_current_capability\.py|scripts/readerpod_release_custody\.py|scripts/readerpod-release-custody-smoke\.py|\.github/workflows/build-readerpod-release\.yml|\.github/workflows/readerpod-release-eligibility\.yml|scripts/readerpod-release-eligibility\.mjs|scripts/readerpod-release-eligibility\.test\.mjs|scripts/readerpod-current-capability-smoke\.py|\.github/workflows/deploy-readerpod-paired-protected\.yml|\.github/workflows/resume-readerpod-worker\.yml|\.github/workflows/backend-ci\.yml)' <<< "$CHANGED"; then
             echo "should_run=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_run=false" >> "$GITHUB_OUTPUT"
@@ -197,6 +200,12 @@ jobs:
       - name: Expand-and-Contract Django migration safety guard
         working-directory: .
         run: python scripts/django-migration-safety-guard.py backend
+
+      - name: Performance Architecture AST Guard & Monotonic Ratchet (Pillar 1)
+        working-directory: .
+        run: |
+          python scripts/perf-architecture-guard.py --check --summary
+          python -m unittest scripts/__tests__/test_perf_architecture_guard.py
 
       - name: Django system check, migrations & pytest on PostgreSQL 16 (P0-7)
         env:

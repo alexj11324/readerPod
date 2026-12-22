@@ -1075,6 +1075,7 @@ def _refresh_existing_topics(
         return existing
     existing = (
         CatalogItem.objects.select_related("article", "source")
+        .defer("article__content_json")
         .select_for_update(of=("self",))
         .filter(url_hash=url_hash)
         .first()
@@ -1261,7 +1262,9 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
         if unique_url_hashes:
             prefetched_items_by_hash = {
                 row.url_hash: row
-                for row in CatalogItem.objects.select_related("article").filter(url_hash__in=unique_url_hashes)
+                for row in CatalogItem.objects.select_related("article")
+                .defer("article__content_json")
+                .filter(url_hash__in=unique_url_hashes)
             }
             missing_item_hashes = [h for h in unique_url_hashes if h not in prefetched_items_by_hash]
             if missing_item_hashes:
@@ -1338,6 +1341,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                 if prefetched_item is not None:
                     locked_item = (
                         CatalogItem.objects.select_related("article")
+                        .defer("article__content_json")
                         .select_for_update(of=("self",))
                         .filter(pk=prefetched_item.pk)
                         .first()
@@ -1374,6 +1378,7 @@ def upsert_discover_catalog_batch(request: Any, payload: DiscoverCatalogSyncBatc
                     )
                     catalog_item = (
                         CatalogItem.objects.select_related("article")
+                        .defer("article__content_json")
                         .select_for_update(of=("self",))
                         .get(pk=created_or_found.pk)
                     )
