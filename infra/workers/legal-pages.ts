@@ -130,30 +130,36 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <p>ReaderPod respects your privacy. We do not sell your personal data, and we do not track you across third-party apps or websites.</p>
        <h2>1. Account &amp; Authentication (Clerk)</h2>
        <ul>
-         <li><strong>Sign-In Methods:</strong> We use Clerk to authenticate your account across Sign in with Apple, Sign in with Google, and Email one-time passcode (OTP).</li>
+         <li><strong>Sign-In Methods:</strong> We use Clerk to authenticate your account across Sign in with Apple, Sign in with Google, and Email one-time passcode (OTP) on iPhone, iPad, and the ReaderPod Web App (<code>app.getreaderpod.app</code>).</li>
          <li><strong>Identity Data:</strong> Depending on your sign-in method, Clerk processes your email address or Sign in with Apple identifier. If you choose Sign in with Google, Clerk receives your Google account identifier, email address, and any basic profile information Google provides, such as your name or profile picture. We use this information to sign you in, identify your ReaderPod account, and manage your session. Signing in with Google does not grant ReaderPod access to your Gmail messages; connecting Gmail is a separate opt-in.</li>
        </ul>
        <h2>2. Library, Subscriptions &amp; Private Content Isolation</h2>
        <ul>
          <li><strong>Library &amp; Reading State:</strong> Articles, forwarded newsletters, highlights, notes, annotations, followed feeds, and reading preferences you explicitly save to your private library.</li>
-         <li><strong>Private Content Isolation:</strong> Your private library items, forwarded newsletters, highlights, notes, and uploaded files are isolated to your account and are never published to public discovery feeds or shared with other users.</li>
+         <li><strong>Private Content Isolation:</strong> Your private library items, authorized page captures, forwarded newsletters, highlights, notes, and uploaded files are isolated to your account and are never published to public discovery feeds or shared with other users.</li>
          <li><strong>Subscriptions &amp; Entitlements (Apple StoreKit &amp; RevenueCat):</strong> Purchase history, subscription status for ReaderPod Plus and ReaderPod Pro, and Offer Code redemptions are verified via Apple StoreKit and RevenueCat to unlock and sync your entitlements across devices. Payment processing is handled exclusively by Apple; ReaderPod never receives your payment card details.</li>
        </ul>
-       <h2>3. Folio AI, Translation &amp; Audio Processing</h2>
+       <h2>3. ReaderPod Web App &amp; Browser Extension (Limited Use Disclosure)</h2>
+       <ul>
+         <li><strong>Pure OAuth 2.0 + PKCE Sign-In:</strong> The ReaderPod Browser Extension (supported on Chromium browsers including Chrome, Brave, Edge, and Arc) connects exclusively via OAuth 2.0 with PKCE through <code>app.getreaderpod.app</code> and stores only a scoped, revocable extension token inside trusted browser extension storage. You can sign out and revoke extension access at any time.</li>
+         <li><strong>Least-Privilege &amp; User-Initiated Capture Only:</strong> The extension never monitors your browsing history in the background. It reads the active tab only when you explicitly save a page, capture authorized page content privately to your library, or highlight a passage. Optional site permissions are requested only if you explicitly enable automatic highlight restoration when revisiting saved pages.</li>
+         <li><strong>Chrome Web Store Limited Use Compliance:</strong> The use of information received by the ReaderPod Browser Extension strictly adheres to the Chrome Web Store User Data Policy, including the Limited Use requirements. Page URLs, user-selected highlights, notes, and user-initiated private page snapshots are used solely to provide and sync your personal ReaderPod reading library — never sold, never used for advertising, and never transferred to third parties except essential infrastructure required to operate the service.</li>
+       </ul>
+       <h2>4. Folio AI, Translation &amp; Audio Processing</h2>
        <ul>
          <li><strong>Folio AI &amp; Bilingual Translation:</strong> When you ask Folio AI questions, generate article summaries, or request cloud bilingual translation, the article text needed for your request is sent through Cloudflare AI Gateway to Google Vertex AI (Google Vertex Gemini models). Permission to translate or analyze an article is not permission to publish the article or a promise that third-party providers retain nothing. Saved private translations can remain with your private library so you can reopen them until deleted.</li>
          <li><strong>Text-to-Speech &amp; Transcription:</strong> When you listen with AI narration or transcribe podcasts, only the article text or audio needed to produce narration or transcripts is processed by our configured speech providers.</li>
        </ul>
-       <h2>4. Optional Gmail Read-Only Newsletter Sync</h2>
+       <h2>5. Optional Gmail Read-Only Newsletter Sync</h2>
        <p>Connecting Gmail is strictly optional and only available when Gmail newsletter sync is enabled. If you explicitly opt in and authorize read-only access (<code>gmail.readonly</code>), ReaderPod scans only for newsletter messages you choose to sync to Feeds in your private library and never sends, modifies, or deletes email. You can disconnect Gmail anytime in app settings or revoke access in your Google Account security settings. You can also receive newsletters without connecting Gmail by using your personal <code>@mail.getreaderpod.app</code> forwarding address.</p>
-       <h2>5. Product Analytics &amp; Crash Diagnostics</h2>
+       <h2>6. Product Analytics &amp; Crash Diagnostics</h2>
        <ul>
          <li><strong>PostHog Product Analytics (In-App Opt-Out):</strong> We use PostHog to understand feature usage and service reliability, linked to your ReaderPod user ID when signed in (never for third-party advertising or cross-app tracking). You can opt out of usage analytics at any time directly inside the app in <strong>Settings</strong> via the <strong>Share Usage Analytics</strong> toggle.</li>
          <li><strong>Apple MetricKit Diagnostics:</strong> We use Apple MetricKit to receive aggregated crash reports, hang metrics, memory usage, and performance diagnostics so we can fix stability issues without collecting your private reading content.</li>
        </ul>
-       <h2>6. In-App Account Deletion &amp; Data Export</h2>
+       <h2>7. In-App Account Deletion &amp; Data Export</h2>
        <ul>
-         <li><strong>In-App Account Deletion:</strong> You can delete your ReaderPod account directly inside the app via <strong>Settings → Account → Delete Account</strong>. Account deletion removes your Clerk authentication identity and purges your private library data, highlights, notes, and saved private translations from ReaderPod servers and your device. Deletion is fail-closed: the app reports honestly when it cannot confirm end-to-end account deletion rather than claiming completion, so you can retry or contact us for help. Deleting your ReaderPod account does not automatically cancel an active Apple App Store subscription (manage or cancel in iOS Settings → Apple Account → Subscriptions).</li>
+         <li><strong>In-App Account Deletion:</strong> You can delete your ReaderPod account directly inside the app via <strong>Settings → Account → Delete Account</strong>. Account deletion removes your Clerk authentication identity, revokes connected browser extension sessions, and purges your private library data, highlights, notes, and saved private translations from ReaderPod servers and your device. Deletion is fail-closed: the app reports honestly when it cannot confirm end-to-end account deletion rather than claiming completion, so you can retry or contact us for help. Deleting your ReaderPod account does not automatically cancel an active Apple App Store subscription (manage or cancel in iOS Settings → Apple Account → Subscriptions).</li>
          <li><strong>Data Export &amp; Privacy Requests:</strong> You can request a portable copy of your library, highlights, notes, and followed feeds (or use on-device Markdown/JSON export when enabled in <strong>Settings → Account</strong>). For any privacy, export, or deletion request, email <a href="mailto:privacy@getreaderpod.app">privacy@getreaderpod.app</a>.</li>
        </ul>`,
       "Learn what data ReaderPod collects, how it uses your information, and how to export your data or delete your account."
@@ -168,7 +174,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
       "Terms of Service",
       `<p class="muted">Last updated: <time datetime="2026-12-22">December 22, 2026</time></p>
        <h2>1. Use of ReaderPod</h2>
-       <p>ReaderPod is a native iOS &amp; iPadOS personal reading, bilingual translation, <strong>Folio</strong> AI reading assistant, and AI narration tool for articles, newsletters, feeds, and podcasts. You are responsible for ensuring you have the right to save, import, translate, and process any content you bring into ReaderPod, and you agree not to use ReaderPod to bypass publisher paywalls or unlawfully redistribute copyrighted material.</p>
+       <p>ReaderPod is a native iOS &amp; iPadOS personal reading, bilingual translation, <strong>Folio</strong> AI reading assistant, and AI narration library complemented by the first-party ReaderPod Web App (<code>app.getreaderpod.app</code>) and the ReaderPod Browser Extension for Chromium browsers (Chrome, Brave, Edge, and Arc). You are responsible for ensuring you have the right to save, import, highlight, translate, and process any content you bring into ReaderPod, and you agree not to use ReaderPod or its browser extension to bypass publisher paywalls or unlawfully redistribute copyrighted material. Authorized page snapshots captured from your signed-in browser session are strictly private to your personal library.</p>
        <h2>2. Folio AI &amp; Bilingual Translation</h2>
        <p><strong>Folio</strong> is ReaderPod&rsquo;s built-in AI reading assistant for article summaries and passage-grounded Q&amp;A. Outputs from Folio and bilingual translation are provided for personal reading comprehension and may occasionally contain inaccuracies; always refer to the original source for authoritative information.</p>
        <h2>3. Subscription Plans &amp; Pricing</h2>
@@ -209,6 +215,7 @@ export function handlePublicSiteRoute(pathname: string): Response | null {
        <h2>How do I save articles and forward newsletters?</h2>
        <ul>
          <li><strong>iOS &amp; iPadOS Saving:</strong> Save articles, newsletters, RSS feeds, and podcast or YouTube links directly inside ReaderPod or from Safari and other apps using the native <strong>iOS Share Sheet</strong>.</li>
+         <li><strong>Web App &amp; Browser Extension:</strong> Save links, read, and highlight passages in the ReaderPod Web App (<code>app.getreaderpod.app</code>) or save and highlight directly from Chromium browsers (Chrome, Brave, Edge, and Arc) using the ReaderPod Browser Extension via OAuth 2.0 + PKCE sign-in.</li>
          <li><strong>Personal Forwarding Address (Plus &amp; Pro):</strong> On ReaderPod Plus or Pro, sign in and open <strong>Settings → Connections</strong> (or <strong>Add Sources</strong>) to view and copy your personal <code>@mail.getreaderpod.app</code> forwarding address, or opt in to read-only Gmail newsletter sync. Subscribe with that address or forward newsletters to receive issues privately in the <strong>Feeds</strong> tab.</li>
        </ul>
        <h2>How do subscriptions, the trial and offer codes work?</h2>

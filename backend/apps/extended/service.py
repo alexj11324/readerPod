@@ -51,7 +51,6 @@ from apps.extraction.markdown_content import (
 )
 from apps.extraction.models import ImportJob
 from apps.extraction.security import (
-    assert_safe_public_url,
     canonicalize_url,
     detect_source_type,
     evaluate_extraction_policy,
@@ -59,8 +58,10 @@ from apps.extraction.security import (
 from apps.library.import_processing import (
     ARTICLE_EXTRACTION_UPDATE_FIELDS,
     article_has_stored_content,
+    compute_word_count_from_blocks,
     finish_unreadable_web_import,
     has_readable_text_blocks,
+    infer_language_from_blocks,
     mark_import_job_extracted,
     matching_import_items,
     reserve_import_job,
@@ -1169,9 +1170,9 @@ def exchange_extension_oauth_code(
 def _find_user_library_item_for_url_hash(user: UserProfile, url_hash: str) -> LibraryItem | None:
     """Return user's LibraryItem for a canonical url_hash, preferring private Zone C copies."""
     candidates = list(
-        LibraryItem.objects.select_related("article").filter(
-            user=user, article__url_hash=url_hash
-        )
+        LibraryItem.objects.select_related("article")
+        .defer("article__content_json")
+        .filter(user=user, article__url_hash=url_hash)
     )
     for item in candidates:
         if (
@@ -1233,11 +1234,7 @@ def _persist_authorized_dom_content(
     pre_extracted: Any | None,
     job: ImportJob | None,
 ) -> None:
-    from apps.library.api import (
-        _apply_preextracted_content,
-        _compute_word_count_from_blocks,
-        _infer_language_from_blocks,
-    )
+    from apps.library.api import _apply_preextracted_content
 
     if pre_extracted is not None and job is not None:
         # Ensure Zone C authorized DOM imports always persist with authorized_full when readable
@@ -1270,8 +1267,8 @@ def _persist_authorized_dom_content(
             if blk.get("block_type") == "heading" and str(blk.get("plain_text") or "").strip():
                 resolved_title = str(blk["plain_text"]).strip()
                 break
-    detected_language = _infer_language_from_blocks(blocks, resolved_title or article.title)
-    word_count = _compute_word_count_from_blocks(blocks)
+    detected_language = infer_language_from_blocks(blocks, resolved_title or article.title)
+    word_count = compute_word_count_from_blocks(blocks)
     article_content_repo.write_article_content(
         article,
         markdown_body=doc["markdown_body"],
@@ -1448,6 +1445,7 @@ def import_from_browser_extension(
             # Upgrade an existing browser_extension url_only item in-place (preserving manual siblings).
             existing_ext_public = (
                 LibraryItem.objects.select_related("article")
+                .defer("article__content_json")
                 .filter(
                     user=user,
                     article__url_hash=url_hash,
@@ -1531,14 +1529,14 @@ def import_from_browser_extension(
                     assert candidate_doc is not None
                     resolved_title = (page_title or "").strip() or previous.title
                     detected_language = (
-                        _infer_language_from_blocks(candidate_blocks, resolved_title)
+                        infer_language_from_blocks(candidate_blocks, resolved_title)
                         or previous.detected_language
                     )
                     article.title = resolved_title
                     article.authors = previous.authors
                     article.published_at = previous.published_at
                     article.detected_language = detected_language
-                    article.word_count = _compute_word_count_from_blocks(candidate_blocks)
+                    article.word_count = compute_word_count_from_blocks(candidate_blocks)
                     article_content_repo.write_article_content(
                         article,
                         markdown_body=candidate_doc["markdown_body"],
@@ -1563,17 +1561,12 @@ def import_from_browser_extension(
             receipt.status = ImportJob.Status.COMPLETED
             receipt.completed_at = timezone.now()
             receipt.save(update_fields=["provider_used", "status", "completed_at"])
-            append_library_item_change(
-                item,
-                operation=SyncChangeLog.Operation.UPSERT,
-                origin_device_id="server:extension",
-            )
             unpublished.pop_all()
             return item, deduplicated
 
         # capture_mode == "url_only"
         lock_change_stream(user)
-        existing_for_url = _find_user_library_item_for_url_hash(user, url_hash)
+        existing_for_url = matching.first()
         if existing_for_url is not None:
             changed = _merge_resaved_library_item(
                 existing_for_url,
@@ -1720,6 +1713,7 @@ def update_extension_library_item(
         lock_change_stream(user)
         item = (
             LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
             .filter(id=item_id, user=user)
             .first()
         )
@@ -1915,6 +1909,7 @@ def create_extension_highlight(
 
     existing = (
         Highlight.objects.select_related("library_item", "article")
+        .defer("article__content_json")
         .filter(user=user, idempotency_key=idempotency_key, deleted_at__isnull=True)
         .first()
     )
@@ -1924,6 +1919,7 @@ def create_extension_highlight(
     if library_item_id is not None:
         item = (
             LibraryItem.objects.select_related("article")
+            .defer("article__content_json")
             .filter(id=library_item_id, user=user)
             .first()
         )

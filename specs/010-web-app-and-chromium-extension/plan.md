@@ -138,9 +138,9 @@ scripts/supply-chain-and-release-guard.sh             # Extended SPDX copyleft l
 
 ---
 
-## 6. Ready-to-File ADR Draft (Bind to GitHub Issue Before Merge)
+## 6. Bound Architecture Decision Record (`ADR-0966`)
 
-> **Governance Note**: Per `docs/adr/README.md` and `scripts/adr-governance-check.sh`, every new ADR file in `docs/adr/` MUST bind 1:1 to a real GitHub Issue labeled `adr` (`docs/adr/ADR-<4-digit-issue-number>-<slug>.md`). Do **not** commit an ADR file with an invented issue number. Before merging this feature, open a GitHub Issue labeled `adr`, replace `<ISSUE>` / `<NNNN>` below with the assigned issue number, save as `docs/adr/ADR-<NNNN>-web-app-chromium-extension-oauth-and-highlights.md`, and register it in `docs/adr/README.md`.
+> **Status**: Promoted and bound 1:1 to GitHub Issue `#966` (`adr` label) at [`docs/adr/ADR-0966-web-app-chromium-extension-oauth-and-highlights.md`](../../docs/adr/ADR-0966-web-app-chromium-extension-oauth-and-highlights.md) and indexed in [`docs/adr/README.md`](../../docs/adr/README.md). Below is the canonical summary retained for quick plan traceability.
 
 ```markdown
 # ADR-<NNNN>: First-Party Web App (Cloudflare Workers Static Assets), Chromium MV3 Extension, Pure OAuth 2.0 PKCE, Strict Environment Isolation, and Unified Cross-Surface Highlighting

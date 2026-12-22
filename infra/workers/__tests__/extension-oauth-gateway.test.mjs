@@ -143,9 +143,11 @@ describe("Extension & Web App Edge Gateway Hardening (CORS, Auth Boundaries, Rat
     assert.equal(authOk.status, 200);
     assert.equal(authOk.headers.get("Cache-Control"), "private, no-store");
     assert.equal(authOk.headers.get("Access-Control-Allow-Origin"), "https://app.getreaderpod.app");
+    // Direct-Django signed product route skips the redundant Edge product-session hop (#937)
+    // and forwards the Clerk-verified request in a single hop to Django's ClerkBearerAuth.
     assert.deepEqual(
       containerCalls.map((c) => c.pathname),
-      [PROOF_PATH, "/v1/extended/extensions/oauth/authorize"]
+      ["/v1/extended/extensions/oauth/authorize"]
     );
 
     // 2. Extension-bearer & PKCE endpoints pass cleanly to Django WITHOUT Clerk owner check

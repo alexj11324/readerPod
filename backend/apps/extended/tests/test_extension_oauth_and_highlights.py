@@ -132,13 +132,18 @@ def test_saved_via_browser_extension_and_newsletter_serialize_cleanly_in_library
         import_status=LibraryItem.ImportStatus.READY,
     )
 
+    # DB stores canonical browser_extension; wire serialization uses client_saved_via
+    # backward-compatibility mapping ("authorized_web" for private captures) so shipped
+    # iOS 1.0.x clients never fail Codable decoding.
+    assert LibraryItem.objects.get(id=item_id).saved_via == LibraryItem.SavedVia.BROWSER_EXTENSION
+
     # GET /v1/library/items
     list_resp = unified_client.get(
         "/library/items", headers={"Authorization": "Bearer clerk-alice"}
     )
     assert list_resp.status_code == 200
     by_id = {row["id"]: row for row in list_resp.json()["items"]}
-    assert by_id[item_id]["saved_via"] == "browser_extension"
+    assert by_id[item_id]["saved_via"] == "authorized_web"
     assert by_id[str(nl_item.id)]["saved_via"] == "newsletter_forwarding"
 
     # GET /v1/library/items/{id}
@@ -146,7 +151,7 @@ def test_saved_via_browser_extension_and_newsletter_serialize_cleanly_in_library
         f"/library/items/{item_id}", headers={"Authorization": "Bearer clerk-alice"}
     )
     assert get_resp.status_code == 200
-    assert get_resp.json()["saved_via"] == "browser_extension"
+    assert get_resp.json()["saved_via"] == "authorized_web"
 
     # PATCH /v1/library/items/{id}
     patch_resp = unified_client.patch(
@@ -155,7 +160,7 @@ def test_saved_via_browser_extension_and_newsletter_serialize_cleanly_in_library
         headers={"Authorization": "Bearer clerk-alice"},
     )
     assert patch_resp.status_code == 200
-    assert patch_resp.json()["saved_via"] == "browser_extension"
+    assert patch_resp.json()["saved_via"] == "authorized_web"
     assert patch_resp.json()["is_favorite"] is True
 
     # GET /v1/library/tags returns sorted counts isolated to user

@@ -8767,22 +8767,6 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
       return upstream;
     }
-    const forwardWithTimeoutResponse = async (forwarded: Request): Promise<Response> => {
-      try {
-        return await fetchDjangoContainer(env, forwarded);
-      } catch (error) {
-        if (isUpstreamTimeoutError(error)) {
-          return Response.json(
-            {
-              error_code: "upstream_timeout",
-              message: "Backend request timed out. Please try again.",
-            },
-            { status: 504, headers: { "Cache-Control": "private, no-store" } }
-          );
-        }
-        throw error;
-      }
-    };
 
     if (
       request.method === "POST" &&

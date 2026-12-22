@@ -93,8 +93,8 @@ test("all public legal & support routes contain zero legacy Co-Reader, REST API,
     assert.doesNotMatch(html, /\bKindle\b/i, `${route} must not promise retired Send to Kindle integration`);
     assert.doesNotMatch(
       html,
-      /\b(browser|chrome|safari)\s+extension\b/i,
-      `${route} must not promise unlaunched browser extensions`
+      /\b(safari|firefox)\s+extension\b/i,
+      `${route} must not promise deferred Safari or Firefox browser extensions`
     );
     assert.doesNotMatch(html, /\bOPML\b/i, `${route} must not promise unshipped OPML ZIP export`);
     assert.doesNotMatch(html, /\bREST\s+API\b/i, `${route} must not mention retired REST API`);
@@ -231,6 +231,14 @@ test("/privacy discloses Clerk, RevenueCat, Folio/Vertex Gemini via Cloudflare A
   // In-app account deletion
   assert.match(html, /Settings → Account → Delete Account/);
   assert.match(html, /cannot confirm end-to-end account deletion/);
+
+  // Web App & Chromium Browser Extension Limited Use disclosures (Spec 010 / ADR-0966)
+  assert.match(html, /app\.getreaderpod\.app/);
+  assert.match(html, /ReaderPod Browser Extension/);
+  assert.match(html, /OAuth 2\.0 \+ PKCE|OAuth 2\.0 with PKCE/);
+  assert.match(html, /Chrome Web Store User Data Policy/);
+  assert.match(html, /Limited Use/);
+  assert.match(html, /never monitors your browsing history/i);
 });
 
 test("/support aligns forwarding, Offer Codes, data export, analytics opt-out, and account deletion with shipped app", async () => {
