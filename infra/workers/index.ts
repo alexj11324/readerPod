@@ -131,7 +131,17 @@ import {
   handleAIFolioChatUIMessageStream,
 } from "./ai/folio-chat";
 import type { ModelMessage } from "ai";
-import { generateBlockTranslationsStructured, streamBlockTranslationsStructured } from "./ai/translation";
+import {
+  generateBlockTranslationsStructured,
+  streamBlockTranslationsStructured,
+  TRANSLATION_FIRST_ELEMENT_STALL_MS,
+  TRANSLATION_INTER_ELEMENT_STALL_MS,
+  TRANSLATION_SINGLE_RETRY_MAX_ATTEMPTS,
+  TRANSLATION_SINGLE_RETRY_TIMEOUT_MS,
+  TRANSLATION_STREAM_MAX_ATTEMPTS,
+  TRANSLATION_STREAM_TIMEOUT_MS,
+  type TranslationStreamTimingOptions,
+} from "./ai/translation";
 import { normalizeAIGatewayModelId } from "./ai/provider";
 import { edgeAIGatewayMetadata } from "./ai/gateway-metadata";
 import { handleCachedSttTranscribe } from "./stt-proxy";
@@ -2004,6 +2014,75 @@ const FIRST_CHUNK_MAX_CHARS = 1600;
 const REMAINING_CHUNK_MAX_BLOCKS = 8;
 const REMAINING_CHUNK_MAX_CHARS = 3600;
 const TRANSLATION_MAX_CONCURRENT_CHUNKS = 3;
+const TRANSLATION_MAX_CHUNK_STALL_RETRIES = 1;
+
+type WatchdogNextResult<T> =
+  | { stalled: true }
+  | { stalled: false; done: true }
+  | { stalled: false; done: false; value: T };
+
+function nextElementWithStallTimeout<T>(
+  iterator: AsyncIterator<T>,
+  timeoutMs: number,
+  onStall: () => void,
+  parentAbortSignal?: AbortSignal
+): Promise<WatchdogNextResult<T>> {
+  return new Promise<WatchdogNextResult<T>>((resolve, reject) => {
+    if (parentAbortSignal?.aborted) {
+      reject(parentAbortSignal.reason ?? new Error("Translation stream aborted"));
+      return;
+    }
+
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      parentAbortSignal?.removeEventListener("abort", onParentAbort);
+    };
+
+    const onParentAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(parentAbortSignal?.reason ?? new Error("Translation stream aborted"));
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onStall();
+      resolve({ stalled: true });
+    }, timeoutMs);
+
+    parentAbortSignal?.addEventListener("abort", onParentAbort, { once: true });
+
+    try {
+      iterator.next().then(
+        (res) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          if (res.done) {
+            resolve({ stalled: false, done: true });
+          } else {
+            resolve({ stalled: false, done: false, value: res.value });
+          }
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      );
+    } catch (err) {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    }
+  });
+}
 
 interface TranslationBlockInput {
   locator_id: string;
@@ -2659,7 +2738,12 @@ async function translateBlocksOnce(
   articleTitle: string,
   articleContext: string,
   strictSingleRetry: boolean = false,
-  contentFormat: TranslationContentFormat = "plain"
+  contentFormat: TranslationContentFormat = "plain",
+  options?: {
+    timeoutMs?: number;
+    maxAttempts?: number;
+    abortSignal?: AbortSignal;
+  }
 ): Promise<Map<string, string>> {
   const systemInstruction = buildBlockTranslationSystemInstruction({
     targetLang,
@@ -2669,11 +2753,20 @@ async function translateBlocksOnce(
     strictSingleRetry,
   });
   const userPrompt = buildBlockTranslationUserPrompt(blocks);
+  const timeoutMs =
+    options?.timeoutMs ??
+    (strictSingleRetry ? TRANSLATION_SINGLE_RETRY_TIMEOUT_MS : TRANSLATION_STREAM_TIMEOUT_MS);
+  const maxAttempts =
+    options?.maxAttempts ??
+    (strictSingleRetry ? TRANSLATION_SINGLE_RETRY_MAX_ATTEMPTS : TRANSLATION_STREAM_MAX_ATTEMPTS);
   const translations = await generateBlockTranslationsStructured({
     env,
     instructions: systemInstruction,
     userPrompt,
     blockCount: blocks.length,
+    timeoutMs,
+    maxAttempts,
+    abortSignal: options?.abortSignal,
   });
 
   const result = new Map<string, string>();
@@ -2736,7 +2829,8 @@ export async function handleLiveBlockTranslationStream(
   request: Request,
   env: Env,
   ctx?: Pick<ExecutionContext, "waitUntil">,
-  quotaContext?: RouteQuotaContext
+  quotaContext?: RouteQuotaContext,
+  timingOverrides?: TranslationStreamTimingOptions
 ): Promise<Response> {
   let body: {
     target_lang?: string;
@@ -2883,6 +2977,25 @@ export async function handleLiveBlockTranslationStream(
     );
   };
 
+  const effectiveTiming = {
+    firstElementStallMs: Math.max(
+      1,
+      timingOverrides?.firstElementStallMs ?? TRANSLATION_FIRST_ELEMENT_STALL_MS
+    ),
+    interElementStallMs: Math.max(
+      1,
+      timingOverrides?.interElementStallMs ?? TRANSLATION_INTER_ELEMENT_STALL_MS
+    ),
+    streamTimeoutMs: Math.max(
+      1,
+      timingOverrides?.streamTimeoutMs ?? TRANSLATION_STREAM_TIMEOUT_MS
+    ),
+    singleRetryTimeoutMs: Math.max(
+      1,
+      timingOverrides?.singleRetryTimeoutMs ?? TRANSLATION_SINGLE_RETRY_TIMEOUT_MS
+    ),
+  };
+
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       const safeEnqueue = (chunk: Uint8Array) => {
@@ -2907,18 +3020,66 @@ export async function handleLiveBlockTranslationStream(
       try {
         let cacheHits = 0;
         const verified = plan.verified;
+
+        // Ordered SSE emission frontier keyed by input blocks[] index (0 .. blocks.length - 1).
+        // R2 persistence and single-flight settlement still execute immediately on arrival;
+        // only client SSE emission waits for the contiguous prefix to be ready or settledFailed.
+        type FrontierSlotState =
+          | { kind: "pending" }
+          | { kind: "ready"; locatorId: string; translatedText: string; cached: boolean }
+          | { kind: "settledFailed" };
+
+        const indexByLocatorId = new Map<string, number>();
+        const frontierSlots: FrontierSlotState[] = blocks.map((block, idx) => {
+          if (indexByLocatorId.has(block.locator_id)) {
+            return { kind: "settledFailed" };
+          }
+          indexByLocatorId.set(block.locator_id, idx);
+          return { kind: "pending" };
+        });
+        const emittedLocators = new Set<string>();
+        let nextEmitIndex = 0;
+
+        const flushFrontier = () => {
+          while (nextEmitIndex < frontierSlots.length && !closed) {
+            const slot = frontierSlots[nextEmitIndex];
+            if (slot.kind === "pending") break;
+            nextEmitIndex += 1;
+            if (slot.kind === "ready" && !emittedLocators.has(slot.locatorId)) {
+              emittedLocators.add(slot.locatorId);
+              safeEnqueue(
+                sseLine({
+                  type: "block",
+                  locator_id: slot.locatorId,
+                  translated_text: slot.translatedText,
+                  cached: slot.cached,
+                })
+              );
+            }
+          }
+        };
+
+        const markBlockReady = (locatorId: string, translatedText: string, cached: boolean) => {
+          const idx = indexByLocatorId.get(locatorId);
+          if (idx === undefined) return;
+          if (frontierSlots[idx].kind !== "pending") return;
+          frontierSlots[idx] = { kind: "ready", locatorId, translatedText, cached };
+          flushFrontier();
+        };
+
+        const markBlockSettledFailed = (locatorId: string) => {
+          const idx = indexByLocatorId.get(locatorId);
+          if (idx === undefined) return;
+          if (frontierSlots[idx].kind !== "pending") return;
+          frontierSlots[idx] = { kind: "settledFailed" };
+          flushFrontier();
+        };
+
         for (const locatorId of plan.r2HitLocators) {
           const text = verified.get(locatorId);
           if (!text) continue;
           cacheHits += 1;
-          safeEnqueue(
-            sseLine({
-              type: "block",
-              locator_id: locatorId,
-              translated_text: text,
-              cached: true,
-            })
-          );
+          markBlockReady(locatorId, text, true);
         }
 
         const pendingMissBlocks: TranslationBlockInput[] = [...plan.missBlocks];
@@ -2943,14 +3104,7 @@ export async function handleLiveBlockTranslationStream(
               if (validated.ok) {
                 verified.set(item.block.locator_id, validated.text);
                 cacheHits += 1;
-                safeEnqueue(
-                  sseLine({
-                    type: "block",
-                    locator_id: item.block.locator_id,
-                    translated_text: validated.text,
-                    cached: true,
-                  })
-                );
+                markBlockReady(item.block.locator_id, validated.text, true);
                 continue;
               }
             }
@@ -2964,6 +3118,13 @@ export async function handleLiveBlockTranslationStream(
             pendingMissBlocks.push(item.block);
           }
         }
+
+        // Preserve input order so chunk 0 always translates the earliest missing indices first.
+        pendingMissBlocks.sort(
+          (a, b) =>
+            (indexByLocatorId.get(a.locator_id) ?? Number.MAX_SAFE_INTEGER) -
+            (indexByLocatorId.get(b.locator_id) ?? Number.MAX_SAFE_INTEGER)
+        );
 
         const cacheMisses = pendingMissBlocks.length;
         const pendingR2Writes: Promise<unknown>[] = [];
@@ -2983,14 +3144,6 @@ export async function handleLiveBlockTranslationStream(
           verified.set(block.locator_id, validated.text);
           const r2Key = plan.blockWriteKeys.get(block.locator_id);
           settleOwnedInFlight(plan.ownedInFlight, r2Key, validated.text);
-          safeEnqueue(
-            sseLine({
-              type: "block",
-              locator_id: block.locator_id,
-              translated_text: validated.text,
-              cached: false,
-            })
-          );
           const writePromise = persistVerifiedBlockToR2({
             bucket,
             ctx,
@@ -3001,6 +3154,7 @@ export async function handleLiveBlockTranslationStream(
             providerModel,
           });
           if (writePromise) pendingR2Writes.push(writePromise);
+          markBlockReady(block.locator_id, validated.text, false);
           return true;
         };
 
@@ -3017,48 +3171,142 @@ export async function handleLiveBlockTranslationStream(
             chunks,
             TRANSLATION_MAX_CONCURRENT_CHUNKS,
             async (chunkBlocks) => {
-              if (closed) return;
+              if (closed || upstreamAbort.signal.aborted) return;
               const chunkBlockById = new Map(chunkBlocks.map((b) => [b.locator_id, b]));
-              const seenStreamIds = new Set<string>();
-              const userPrompt = buildStreamTranslationUserPrompt(chunkBlocks);
 
-              try {
-                const result = streamBlockTranslationsStructured({
-                  env,
-                  instructions: systemInstruction,
-                  userPrompt,
-                  blockCount: chunkBlocks.length,
-                  abortSignal: upstreamAbort.signal,
-                });
-                for await (const item of result.elementStream) {
-                  if (closed) break;
-                  const locatorId = item.locator_id.trim();
-                  const block = chunkBlockById.get(locatorId);
-                  if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) continue;
-                  seenStreamIds.add(locatorId);
-                  commitAndPersistBlock(block, item.translated_text);
+              for (let stallAttempt = 0; stallAttempt <= TRANSLATION_MAX_CHUNK_STALL_RETRIES; stallAttempt += 1) {
+                if (closed || upstreamAbort.signal.aborted) break;
+                const remainingBlocks = chunkBlocks.filter((b) => !verified.has(b.locator_id));
+                if (remainingBlocks.length === 0) break;
+
+                const attemptAbort = new AbortController();
+                const onParentAbort = () => {
+                  attemptAbort.abort(upstreamAbort.signal.reason);
+                };
+                if (upstreamAbort.signal.aborted) {
+                  attemptAbort.abort(upstreamAbort.signal.reason);
+                } else {
+                  upstreamAbort.signal.addEventListener("abort", onParentAbort, { once: true });
                 }
 
-                if (!closed) {
-                  const finishReason = await result.finishReason;
-                  if (finishReason !== "stop") {
-                    throw new Error(
-                      `AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`
+                const seenStreamIds = new Set<string>();
+                const userPrompt = buildStreamTranslationUserPrompt(remainingBlocks);
+                let elementsSeen = 0;
+                let verifiedInAttempt = 0;
+                let stallReason: "first_element_stall" | "inter_element_stall" | null = null;
+                let iterator: AsyncIterator<{ locator_id: string; translated_text: string }> | null = null;
+                let streamResult: ReturnType<typeof streamBlockTranslationsStructured> | null = null;
+
+                try {
+                  streamResult = streamBlockTranslationsStructured({
+                    env,
+                    instructions: systemInstruction,
+                    userPrompt,
+                    blockCount: remainingBlocks.length,
+                    abortSignal: attemptAbort.signal,
+                    timeoutMs: effectiveTiming.streamTimeoutMs,
+                  });
+                  iterator = streamResult.elementStream[Symbol.asyncIterator]();
+
+                  while (!closed && !upstreamAbort.signal.aborted) {
+                    const stallBudgetMs =
+                      elementsSeen === 0
+                        ? effectiveTiming.firstElementStallMs
+                        : effectiveTiming.interElementStallMs;
+                    const step = await nextElementWithStallTimeout(
+                      iterator,
+                      stallBudgetMs,
+                      () => {
+                        stallReason = elementsSeen === 0 ? "first_element_stall" : "inter_element_stall";
+                        attemptAbort.abort(
+                          new Error(`Translation stream ${stallReason} after ${stallBudgetMs}ms`)
+                        );
+                      },
+                      upstreamAbort.signal
                     );
+                    if (step.stalled || step.done || closed || upstreamAbort.signal.aborted) {
+                      break;
+                    }
+                    elementsSeen += 1;
+                    const item = step.value;
+                    const locatorId = item.locator_id.trim();
+                    const block = chunkBlockById.get(locatorId);
+                    if (!block || seenStreamIds.has(locatorId) || verified.has(locatorId)) continue;
+                    seenStreamIds.add(locatorId);
+                    if (commitAndPersistBlock(block, item.translated_text)) {
+                      verifiedInAttempt += 1;
+                    }
                   }
+
+                  if (stallReason) {
+                    if (
+                      verifiedInAttempt === 0 &&
+                      stallAttempt < TRANSLATION_MAX_CHUNK_STALL_RETRIES &&
+                      !closed &&
+                      !upstreamAbort.signal.aborted
+                    ) {
+                      continue;
+                    }
+                    break;
+                  }
+
+                  if (!closed && !upstreamAbort.signal.aborted) {
+                    const finishReason = await streamResult.finishReason;
+                    if (finishReason !== "stop") {
+                      throw new Error(
+                        `AI SDK structured translation finished with provider reason ${finishReason || "unknown"}`
+                      );
+                    }
+                  }
+                  break;
+                } catch (err) {
+                  if (err instanceof EdgeBudgetAdmissionError) {
+                    upstreamAbort.abort(err);
+                    throw err;
+                  }
+                  if (
+                    stallReason &&
+                    verifiedInAttempt === 0 &&
+                    stallAttempt < TRANSLATION_MAX_CHUNK_STALL_RETRIES &&
+                    !closed &&
+                    !upstreamAbort.signal.aborted
+                  ) {
+                    continue;
+                  }
+                  // Fall through to bounded individual retries for blocks that remain unverified.
+                  break;
+                } finally {
+                  upstreamAbort.signal.removeEventListener("abort", onParentAbort);
+                  if (streamResult) {
+                    void Promise.resolve(streamResult.finishReason).catch(() => {});
+                  }
+                  void iterator?.return?.().catch(() => {});
                 }
-              } catch (err) {
-                if (err instanceof EdgeBudgetAdmissionError) throw err;
-                // Fall through to bounded individual retries for blocks that remain unverified.
               }
 
               // Bounded individual fallback for any blocks missed or failing quality/marker validation
               const failedBlocks = chunkBlocks.filter((b) => !verified.has(b.locator_id));
-              if (!closed && failedBlocks.length > 0) {
-                const retryTargets = failedBlocks.slice(0, 4);
+              const retryTargets =
+                !closed && !upstreamAbort.signal.aborted ? failedBlocks.slice(0, 4) : [];
+              const skippedBlocks = failedBlocks.slice(retryTargets.length);
+              for (const block of skippedBlocks) {
+                settleOwnedInFlight(plan.ownedInFlight, plan.blockWriteKeys.get(block.locator_id), null);
+                markBlockSettledFailed(block.locator_id);
+              }
+
+              if (!closed && !upstreamAbort.signal.aborted && retryTargets.length > 0) {
                 await Promise.all(
                   retryTargets.map(async (block) => {
-                    if (closed) return;
+                    if (closed || upstreamAbort.signal.aborted) {
+                      settleOwnedInFlight(
+                        plan.ownedInFlight,
+                        plan.blockWriteKeys.get(block.locator_id),
+                        null
+                      );
+                      markBlockSettledFailed(block.locator_id);
+                      return;
+                    }
+                    let isFatal = false;
                     try {
                       const singleMap = await translateBlocksOnce(
                         env,
@@ -3067,13 +3315,31 @@ export async function handleLiveBlockTranslationStream(
                         articleTitle,
                         articleContext,
                         true,
-                        contentFormat
+                        contentFormat,
+                        {
+                          timeoutMs: effectiveTiming.singleRetryTimeoutMs,
+                          abortSignal: upstreamAbort.signal,
+                        }
                       );
+                      if (closed || upstreamAbort.signal.aborted) return;
                       const rawCandidate = singleMap.get(block.locator_id) || "";
                       commitAndPersistBlock(block, rawCandidate);
                     } catch (err) {
-                      if (err instanceof EdgeBudgetAdmissionError) throw err;
+                      if (err instanceof EdgeBudgetAdmissionError) {
+                        isFatal = true;
+                        upstreamAbort.abort(err);
+                        throw err;
+                      }
                       // Ignore single-block retry error
+                    } finally {
+                      if (!isFatal && !closed && !upstreamAbort.signal.aborted && !verified.has(block.locator_id)) {
+                        settleOwnedInFlight(
+                          plan.ownedInFlight,
+                          plan.blockWriteKeys.get(block.locator_id),
+                          null
+                        );
+                        markBlockSettledFailed(block.locator_id);
+                      }
                     }
                   })
                 );
@@ -3086,6 +3352,14 @@ export async function handleLiveBlockTranslationStream(
           }
         }
 
+        // Defensive sweep: ensure no ready suffix can remain buffered before emitting done.
+        for (let i = nextEmitIndex; i < frontierSlots.length; i += 1) {
+          if (frontierSlots[i].kind === "pending") {
+            frontierSlots[i] = { kind: "settledFailed" };
+          }
+        }
+        flushFrontier();
+
         safeEnqueue(
           sseLine({
             type: "done",
@@ -3097,6 +3371,7 @@ export async function handleLiveBlockTranslationStream(
         finalizeStreamQuota(true, cacheMisses === 0 ? 0 : undefined);
         safeClose();
       } catch (err) {
+        upstreamAbort.abort(err);
         finalizeStreamQuota(false, 0);
         safeEnqueue(
           sseLine({
@@ -3106,6 +3381,9 @@ export async function handleLiveBlockTranslationStream(
         );
         safeClose();
       } finally {
+        if (closed && !upstreamAbort.signal.aborted) {
+          upstreamAbort.abort();
+        }
         finalizeStreamQuota(false, 0);
         releaseRemainingOwnedInFlight(plan.ownedInFlight);
       }
