@@ -602,7 +602,7 @@ def _split_top_level_ternary(expr: str) -> tuple[str, str] | None:
         elif ch == "?" and paren == 0 and brace == 0 and bracket == 0:
             # Ignore optional chaining `?.`, nullish coalescing `??`, and Swift `as?`
             prev_word = expr[:i].rstrip()
-            if nxt in ("?", ".") or prev_word.endswith("as"):
+            if nxt in ("?", ".") or re.search(r"\bas$", prev_word):
                 i += 2 if nxt in ("?", ".") else 1
                 continue
             q_idx = i
@@ -645,7 +645,7 @@ def _split_top_level_ternary(expr: str) -> tuple[str, str] | None:
         elif paren == 0 and brace == 0 and bracket == 0:
             if ch == "?":
                 prev_word = expr[:i].rstrip()
-                if nxt in ("?", ".") or prev_word.endswith("as"):
+                if nxt in ("?", ".") or re.search(r"\bas$", prev_word):
                     i += 2 if nxt in ("?", ".") else 1
                     continue
                 nested_q += 1
@@ -686,6 +686,13 @@ def _strip_ts_type_wrappers(expr: str) -> str:
                 tail = cur[end_brace + 1 :].strip()
                 if re.match(r"^(?:as|satisfies)\b", tail):
                     cur = cur[: end_brace + 1].strip()
+        elif cur and cur[0] in ('"', "'", "`"):
+            str_m = re.match(
+                r'^("[^"\\]*(?:\\.[^"\\]*)*"|\'[^\'\\]*(?:\\.[^\'\\]*)*\'|`[^`\\$]*(?:\\.[^`\\$]*)*`)\s+(?:as|satisfies)\b',
+                cur,
+            )
+            if str_m:
+                cur = str_m.group(1)
         else:
             m = re.match(r"^([A-Za-z_$][A-Za-z0-9_$]*)\s+(?:as|satisfies)\b", cur)
             if m:
@@ -986,6 +993,17 @@ def _find_ts_body_brace_after_params(text: str, paren_close: int, limit: int) ->
 
     while i < n:
         ch = text[i]
+        if not in_return_type:
+            if ch.isspace():
+                i += 1
+                continue
+            if ch == ":":
+                in_return_type = True
+                i += 1
+                continue
+            if ch == "{":
+                return i
+            return -1
         if in_str is not None:
             if ch == "\\" and i + 1 < n:
                 i += 2
@@ -1006,18 +1024,14 @@ def _find_ts_body_brace_after_params(text: str, paren_close: int, limit: int) ->
             bracket += 1
         elif ch == "]":
             bracket = max(0, bracket - 1)
-        elif ch == "<" and in_return_type:
+        elif ch == "<":
             angle += 1
-        elif ch == ">" and in_return_type and angle > 0:
+        elif ch == ">" and angle > 0:
             angle -= 1
         elif paren == 0 and bracket == 0 and angle == 0:
             if ch == ";":
                 return -1
-            if ch == ":" and not in_return_type:
-                in_return_type = True
-            elif ch == "{":
-                if not in_return_type:
-                    return i
+            if ch == "{":
                 # Distinguish inline object return type `: { a: string } {` from function body `{`
                 before = text[paren_close + 1 : i].rstrip()
                 end_b = find_matching_delimiter(text, i, "{", "}")
@@ -1124,10 +1138,16 @@ def _collect_ts_bindings_from_segment(
     str_consts: dict[str, list[str]],
     obj_vars: dict[str, list[str]],
     obj_exprs: dict[str, str],
+    declared_vars: set[str],
 ) -> None:
     """Scan a TS scope segment in source order for string/object bindings, reassignments, and mutations."""
+    # Pre-record declared variable names (including uninitialized `let x: T;`) so bare reassignments
+    # only track real declared bindings and never bleed default parameter values like `fn(ev = "x")`.
+    for dm in re.finditer(r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b", segment):
+        declared_vars.add(dm.group(1))
+
     token_re = re.compile(
-        r"\b(?:export\s+)?(?:const|let)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=(?!=|>)"
+        r"\b(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=\n]{1,120})?=(?!=|>)"
         r"|\bObject\.assign\s*\("
         r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*=(?!=|>)"
         r"|\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\[\s*([\"'])([^\"'\\\n]+)\5\s*\]\s*=(?!=|>)"
@@ -1137,10 +1157,13 @@ def _collect_ts_bindings_from_segment(
         if m.group(1) is not None or m.group(7) is not None:
             is_decl = m.group(1) is not None
             var_name = m.group(1) if is_decl else m.group(7)
-            if not is_decl:
+            if is_decl:
+                declared_vars.add(var_name)
+            else:
+                if var_name not in declared_vars:
+                    continue
                 if var_name in TS_CONTROL_FLOW_KEYWORDS or var_name in ("const", "let", "var", "return"):
                     continue
-                # Skip property-like or parameter-default contexts; only track known bindings or object/string reassignments
                 prev_non_ws = segment[: m.start()].rstrip()
                 if prev_non_ws.endswith((".", "const", "let", "var")):
                     continue
@@ -1152,17 +1175,12 @@ def _collect_ts_bindings_from_segment(
             if not rhs:
                 continue
             unwrapped = _strip_ts_type_wrappers(rhs)
-            # Plain string literal assignment (including non-interpolated backtick)
-            str_m = re.fullmatch(
-                r"(?:\"([^\"\\\n]+)\"|'([^'\\\n]+)'|`([^`\\\n$]+)`)",
-                unwrapped,
-            )
-            if str_m:
-                val = next((g for g in str_m.groups() if g is not None), None)
-                if val is not None:
-                    existing_strs = list(str_consts.get(var_name, [])) if not is_decl else []
-                    existing_strs.append(val)
-                    str_consts[var_name] = list(dict.fromkeys(existing_strs))
+            # String literal, `as const`, ternary, or string-const alias assignment
+            ev_vals = _resolve_ts_event_expr(rhs, str_consts)
+            if ev_vals:
+                existing_strs = list(str_consts.get(var_name, [])) if not is_decl else []
+                existing_strs.extend(ev_vals)
+                str_consts[var_name] = list(dict.fromkeys(existing_strs))
                 continue
             if unwrapped.startswith("{") and unwrapped.endswith("}"):
                 new_keys = extract_ts_object_keys(unwrapped, obj_vars)
@@ -1229,19 +1247,20 @@ def _resolve_ts_scope_bindings(
     str_consts: dict[str, list[str]] = {}
     obj_vars: dict[str, list[str]] = {}
     obj_exprs: dict[str, str] = {}
+    declared_vars: set[str] = set()
 
     enclosing_fns = _find_enclosing_ts_function_bodies(cleaned, call_pos)
 
     # 1) Top-level module declarations before call_pos (with function/class bodies masked)
     top_end = enclosing_fns[0][0] if enclosing_fns else call_pos
     top_segment = _mask_ts_non_enclosing_function_bodies(cleaned, 0, top_end)
-    _collect_ts_bindings_from_segment(top_segment, str_consts, obj_vars, obj_exprs)
+    _collect_ts_bindings_from_segment(top_segment, str_consts, obj_vars, obj_exprs, declared_vars)
 
     # 2) Outer-to-inner enclosing function bodies strictly up to call_pos (masking sibling inner functions)
     for idx, (b_open, _b_close) in enumerate(enclosing_fns):
         seg_end = enclosing_fns[idx + 1][0] if idx + 1 < len(enclosing_fns) else call_pos
         fn_segment = _mask_ts_non_enclosing_function_bodies(cleaned, b_open + 1, seg_end)
-        _collect_ts_bindings_from_segment(fn_segment, str_consts, obj_vars, obj_exprs)
+        _collect_ts_bindings_from_segment(fn_segment, str_consts, obj_vars, obj_exprs, declared_vars)
 
     return str_consts, obj_vars, obj_exprs
 
@@ -1586,7 +1605,7 @@ def _scan_py_scope(
     local_consts = {k: list(v) for k, v in parent_consts.items()}
     local_dict_keys = {k: list(v) for k, v in parent_dict_keys.items()}
 
-    def scan_parallel_branches(branch_bodies: list[list[ast.stmt]]) -> None:
+    def scan_parallel_branches(branch_bodies: list[list[ast.stmt]], branch_in_loop: bool = False) -> None:
         pre_consts = {k: list(v) for k, v in local_consts.items()}
         pre_dicts = {k: list(v) for k, v in local_dict_keys.items()}
         result_consts: list[dict[str, list[str]]] = []
@@ -1602,7 +1621,7 @@ def _scan_py_scope(
                 imports_posthog=imports_posthog,
                 emitted=emitted,
                 prop_sites=prop_sites,
-                in_branch=True,
+                in_branch=branch_in_loop,
             )
             result_consts.append(cc)
             result_dicts.append(cd)
@@ -1720,14 +1739,14 @@ def _scan_py_scope(
             _scan_py_expr_calls(
                 stmt.iter, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            scan_parallel_branches([stmt.body, stmt.orelse])
+            scan_parallel_branches([stmt.body, stmt.orelse], branch_in_loop=True)
             continue
 
         if isinstance(stmt, ast.While):
             _scan_py_expr_calls(
                 stmt.test, local_consts, local_dict_keys, rel_path, imports_posthog, emitted, prop_sites
             )
-            scan_parallel_branches([stmt.body, stmt.orelse])
+            scan_parallel_branches([stmt.body, stmt.orelse], branch_in_loop=True)
             continue
 
         if isinstance(stmt, (ast.With, ast.AsyncWith)):

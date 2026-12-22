@@ -1067,6 +1067,145 @@ export function tsTernary(env: any, kind: string, ok: boolean, ctx: any) {
             ]
             self.assertEqual(unstripped, [], f"Unstripped // lines in {rel}: {unstripped[:5]}")
 
+    # --- Round-4 Blind Review Regression Tests (Findings #1-#4) ---
+
+    def test_round4_finding1_ts_multiline_if_not_masked_as_method_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/round4_multiline_if.ts",
+                """
+export function checkMultilineIf(env: any, x: string, ctx: any) {
+  let ev = "edge_ok_event";
+  let props: Record<string, unknown> = { domain_host: "safe.com" };
+  if (
+    isAllowed(x)
+  ) {
+    props = { email: "leaked@example.com" };
+    ev = "wild_after_multiline_if";
+  }
+  capturePostHogEvent(env, ev, props, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(wild_events, {"wild_after_multiline_if"})
+            pii_keys = {
+                v["key"]
+                for v in report["violations"]
+                if v["rule"] == "telemetry_pii_key_violation"
+            }
+            self.assertEqual(pii_keys, {"email"})
+
+    def test_round4_finding2_ternary_condition_ending_in_as_word_boundary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "ios/Apps/ReaderPodApp/Features/Round4HasExtras.swift",
+                """
+func checkHasExtras(hasExtras: Bool, wasAlias: Bool) {
+    LiveServicesManager.track(hasExtras ? "wild_swift_has_extras" : "reader_open", properties: ["source_type": "web"])
+    LiveServicesManager.track(wasAlias ? "reader_open" : "wild_swift_was_alias", properties: ["source_type": "web"])
+}
+""",
+            )
+            _write_file(
+                root,
+                "infra/workers/round4_has_extras.ts",
+                """
+export function checkHasExtrasTs(env: any, hasExtras: boolean, ctx: any) {
+  capturePostHogEvent(env, hasExtras ? "wild_ts_has_extras" : "edge_ok_event", { domain_host: "a.com" }, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(
+                wild_events,
+                {"wild_swift_has_extras", "wild_swift_was_alias", "wild_ts_has_extras"},
+            )
+
+    def test_round4_finding3_ts_as_const_ternary_consts_and_no_default_param_bleed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "infra/workers/round4_ts_consts.ts",
+                """
+export function helperWithDefault(evName = "not_an_event_default_param") {
+  return evName;
+}
+
+export function trackIt(env: any, evName: string, cond: boolean, ctx: any) {
+  // Default param from helperWithDefault must NOT bleed into evName here!
+  capturePostHogEvent(env, evName, { domain_host: "safe.com" }, ctx);
+
+  // `as const` inline and bound string literals
+  capturePostHogEvent(env, "wild_inline_as_const" as const, { domain_host: "safe.com" }, ctx);
+  const boundAsConst = "wild_bound_as_const" as const;
+  capturePostHogEvent(env, boundAsConst, { domain_host: "safe.com" }, ctx);
+
+  // Ternary event const and alias
+  const ev1 = cond ? "wild_ternary_const" : "edge_ok_event";
+  const ev2 = ev1;
+  capturePostHogEvent(env, ev2, { domain_host: "safe.com" }, ctx);
+}
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertFalse(report["ok"])
+            wild_events = {
+                v["event_name"]
+                for v in report["violations"]
+                if v["rule"] == "unregistered_telemetry_event"
+            }
+            self.assertEqual(
+                wild_events,
+                {"wild_inline_as_const", "wild_bound_as_const", "wild_ternary_const"},
+            )
+            self.assertNotIn("not_an_event_default_param", wild_events)
+
+    def test_round4_finding4_python_intra_branch_overwrite_no_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg_path = _make_clean_repo(root)
+            _write_file(
+                root,
+                "backend/apps/core/round4_overwrite.py",
+                """
+import posthog
+
+def unconditional_overwrite_inside_if(uid: str, cond: bool) -> None:
+    ev = "placeholder_not_emitted"
+    props = {"email": "not_emitted@example.com"}
+    if cond:
+        ev = "django_ok_event"
+        props = {"error_code": "none"}
+        posthog.capture(uid, ev, props)
+""",
+            )
+            report = guard.run_governance_check(root, reg_path)
+            self.assertTrue(
+                report["ok"],
+                f"Overwritten pre-if placeholder/PII caused false positive: {report['violations']}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
