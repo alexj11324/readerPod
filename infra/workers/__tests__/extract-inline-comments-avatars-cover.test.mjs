@@ -195,6 +195,15 @@ export const comment_list = ["alpha", "beta"];</code></pre>
               <img src="https://cdn.example-journal.org/uploads/avatar-movie-frame-wide.jpg" width="1280" height="720" style="border: 1px solid #ccc; max-width: 100%;" alt="Wide film still">
               <figcaption>Editorial still whose filename contains the word avatar in a non-placeholder title.</figcaption>
             </figure>
+            <figure class="author-portrait">
+              <img src="https://cdn.example-journal.org/uploads/interview-subject-portrait.jpg" width="1200" height="1600" alt="Interviewee studio portrait">
+              <figcaption>Editorial portrait photographed in the author studio.</figcaption>
+            </figure>
+            <div class="photo-portrait">
+              <a href="https://cdn.example-journal.org/uploads/gallery-vertical-full.jpg">
+                <img src="https://cdn.example-journal.org/uploads/gallery-vertical-full.jpg" width="1000" height="1400" alt="Clickable lightbox vertical photograph">
+              </a>
+            </div>
             <p>Ensuring precision on both precision and recall avoids stripping legitimate illustrations about cinema or digital identity.</p>
           </article>
         </main>
@@ -206,8 +215,10 @@ export const comment_list = ["alpha", "beta"];</code></pre>
       "https://example-journal.org/articles/avatar-filtering"
     );
     const images = res.blocks.filter((b) => b.block_type === "image" || b.block_type === "cover");
-    assert.equal(images.length, 1, `Expected only the editorial figure to remain, got ${JSON.stringify(images)}`);
-    assert.ok(images[0].media_ref?.includes("avatar-movie-frame-wide.jpg"));
+    assert.equal(images.length, 3, `Expected all 3 editorial figures/portraits to remain, got ${JSON.stringify(images)}`);
+    assert.ok(images.some((b) => b.media_ref?.includes("avatar-movie-frame-wide.jpg")));
+    assert.ok(images.some((b) => b.media_ref?.includes("interview-subject-portrait.jpg")));
+    assert.ok(images.some((b) => b.media_ref?.includes("gallery-vertical-full.jpg")));
   });
 
   it("upgrades in-body sibling-CDN lead cover to clean uncropped og:image while preserving watermarked-og DOM preference", async () => {
@@ -274,6 +285,117 @@ export const comment_list = ["alpha", "beta"];</code></pre>
     assert.equal(
       watermarkRes.blocks[0].media_ref,
       "https://img.example-media.org/2026/12/22/article/6728e7ec-6219-8be4-67ba-b354d78f1753.png?width=1600"
+    );
+
+    // Same-host match keeps high-res DOM primaryUrl instead of downgrading to og:image
+    const sameHostHtml = `<!doctype html>
+      <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <title>Same-Host High-Res DOM Preference</title>
+        <meta property="og:image" content="https://cdn.example-media.org/2026/12/22/article/6728e7ec-6219-8be4-67ba-b354d78f1753.png?width=600">
+      </head>
+      <body>
+        <main>
+          <div class="lead-slot">
+            <figure>
+              <picture>
+                <source srcset="https://cdn.example-media.org/2026/12/22/article/6728e7ec-6219-8be4-67ba-b354d78f1753.png?width=1800 1800w" type="image/png">
+                <img src="https://cdn.example-media.org/2026/12/22/article/6728e7ec-6219-8be4-67ba-b354d78f1753.png?width=400" alt="High-res editorial hero">
+              </picture>
+              <figcaption>High-resolution lead hero</figcaption>
+            </figure>
+          </div>
+          <article>
+            <h1>Same-Host High-Res DOM Preference</h1>
+            <p>When both Open Graph and the visible DOM hero share the exact same CDN hostname, the extractor must retain the higher-resolution responsive picture candidate.</p>
+            <p>This guarantees full-bleed sharpness on Retina displays while avoiding unnecessary downgrades to smaller social preview dimensions.</p>
+          </article>
+        </main>
+      </body>
+      </html>`;
+
+    const sameHostRes = await extractArticleFromHtml(
+      sameHostHtml,
+      "https://example-media.org/post/same-host"
+    );
+    assert.equal(sameHostRes.blocks[0].block_type, "cover");
+    assert.equal(
+      sameHostRes.blocks[0].media_ref,
+      "https://cdn.example-media.org/2026/12/22/article/6728e7ec-6219-8be4-67ba-b354d78f1753.png?width=1800"
+    );
+  });
+
+  it("blocks false sibling-subdomain cover matches on short root filenames and shared-hosting apexes", async () => {
+    // 1. Short root-level filename (/1.png) must NOT match across sibling subdomains
+    const shortRootHtml = `<!doctype html>
+      <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <title>Short Root Filename Isolation</title>
+        <meta property="og:image" content="https://static.example-news.org/1.png">
+      </head>
+      <body>
+        <article>
+          <h1>Short Root Filename Isolation</h1>
+          <p>Short generic root-level filenames like 1.png on one subdomain must never be conflated with an unrelated inline diagram on another subdomain.</p>
+          <figure>
+            <img src="https://img.example-news.org/1.png" width="800" height="600" alt="Inline chart 1">
+            <figcaption>Chart 1 inside body prose</figcaption>
+          </figure>
+          <p>Requiring either directory depth or a sufficiently specific filename stem prevents accidental cover hijacking across subdomains.</p>
+        </article>
+      </body>
+      </html>`;
+
+    const shortRootRes = await extractArticleFromHtml(
+      shortRootHtml,
+      "https://example-news.org/articles/short-root"
+    );
+    assert.equal(
+      shortRootRes.blocks.filter((b) => b.block_type === "cover").length,
+      0,
+      "Short root filename /1.png must not match across sibling subdomains"
+    );
+    assert.equal(
+      shortRootRes.blocks.filter((b) => b.block_type === "image").length,
+      1,
+      "Inline body image must remain an inline image block"
+    );
+
+    // 2. Shared-hosting apexes (e.g. alice.substack.com vs bob.substack.com) must NEVER match as sibling CDNs
+    const sharedApexHtml = `<!doctype html>
+      <html lang="en">
+      <head>
+        <meta charset="utf-8">
+        <title>Shared Hosting Apex Isolation</title>
+        <meta property="og:image" content="https://alice.substack.com/2026/12/article/506d4bf8-bf2c-b139-4e11-11318d326981.png">
+      </head>
+      <body>
+        <article>
+          <h1>Shared Hosting Apex Isolation</h1>
+          <p>Independent publications hosted on different subdomains of a multi-tenant publishing platform do not share a single publisher media authority.</p>
+          <figure>
+            <img src="https://bob.substack.com/2026/12/article/506d4bf8-bf2c-b139-4e11-11318d326981.png" width="1200" height="800" alt="Referenced chart from another newsletter">
+            <figcaption>Chart embedded from another independent publication</figcaption>
+          </figure>
+          <p>Keeping multi-tenant subdomains isolated ensures cross-publication images are never treated as the same publisher cover asset.</p>
+        </article>
+      </body>
+      </html>`;
+
+    const sharedApexRes = await extractArticleFromHtml(
+      sharedApexHtml,
+      "https://alice.substack.com/p/shared-hosting-isolation"
+    );
+    assert.equal(
+      sharedApexRes.blocks.filter((b) => b.block_type === "cover").length,
+      0,
+      "Shared-hosting subdomains (alice.substack.com vs bob.substack.com) must not match as sibling publisher CDNs"
+    );
+    assert.equal(
+      sharedApexRes.blocks.filter((b) => b.block_type === "image").length,
+      1
     );
   });
 

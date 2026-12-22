@@ -2851,7 +2851,7 @@ function normalizedEditorialAssetParts(urlString: string): {
     const dir = parts.slice(0, -1).join("/");
     return {
       host,
-      pathStem: `${dir}/${filename}`.toLowerCase(),
+      pathStem: (dir ? `${dir}/${filename}` : filename).toLowerCase(),
       hasImageExtension,
       hasQueryAssetSelector,
     };
@@ -2950,6 +2950,7 @@ function choosePreferredHeroUrl(domUrl: string, ogHeroUrl: string): string {
     // subdomain (often hotlink-Referer gated or banner-cropped), prefer the clean uncropped og:image.
     if (
       domHost !== ogHost &&
+      samePublisherMediaHost(domHost, ogHost) &&
       !hasTinyThumbnailUrlHint(ogHeroUrl) &&
       (!hasCroppedThumbnailTransform(ogHeroUrl) || hasCroppedThumbnailTransform(domUrl))
     ) {
@@ -3000,7 +3001,7 @@ function hasTinyThumbnailUrlHint(urlString: string): boolean {
   return false;
 }
 
-function isInsideTinyAvatarOrIconWrapper(img: Element): boolean {
+function isInsideTinyAvatarOrIconWrapper(img: Element, hasLargeExplicitDimension: boolean): boolean {
   let cur: Element | null = img.parentElement;
   for (let depth = 0; cur && depth < 3; depth += 1, cur = cur.parentElement) {
     const tag = cur.tagName.toLowerCase();
@@ -3011,14 +3012,17 @@ function isInsideTinyAvatarOrIconWrapper(img: Element): boolean {
     if (tag !== "figure" && textLen <= 80 && hasTinyInlineStyleDimension(cur.getAttribute("style"), 48)) {
       return true;
     }
+    // Never strip editorial <figure> portraits or images with explicit large editorial dimensions (>128px)
+    // based purely on wrapper class heuristics.
+    if (hasLargeExplicitDimension || tag === "figure" || Boolean(cur.querySelector("figcaption"))) {
+      continue;
+    }
     const classAndId = `${cur.getAttribute("class") || ""} ${cur.getAttribute("id") || ""}`.trim();
     if (!classAndId || textLen > 80) continue;
     if (AVATAR_WRAPPER_CLASS_ID_RE.test(classAndId)) {
       return true;
     }
     if (
-      tag !== "figure" &&
-      !cur.querySelector("figcaption") &&
       textLen <= 40 &&
       COMPACT_PORTRAIT_WRAPPER_RE.test(classAndId) &&
       (hasTinyInlineStyleDimension(cur.getAttribute("style"), 64) ||
@@ -3050,8 +3054,10 @@ function isNoiseImage(img: Element, resolvedUrl: string): boolean {
   if ((!Number.isNaN(w) && w > 0 && w <= 48) || (!Number.isNaN(h) && h > 0 && h <= 48)) {
     return true;
   }
+  const hasLargeExplicitDimension =
+    (!Number.isNaN(w) && w > 128) || (!Number.isNaN(h) && h > 128);
 
-  if (isInsideTinyAvatarOrIconWrapper(img)) {
+  if (isInsideTinyAvatarOrIconWrapper(img, hasLargeExplicitDimension)) {
     return true;
   }
 
