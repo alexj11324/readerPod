@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import worker, {
@@ -10,6 +12,12 @@ import worker, {
   setClerkJwtVerifierForTests,
   setContainerFetchForTests,
 } from "../index.ts";
+import {
+  DJANGO_ALL_CONTAINER_INSTANCES,
+  DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE,
+  DJANGO_INTERACTIVE_POOL,
+  selectAuthorSyncContainerInstance,
+} from "../django-container.ts";
 import { verifyClerkJWT } from "../integrations.ts";
 import {
   isAccountErasureOrRevocationRoute,
@@ -336,6 +344,170 @@ describe("P0-1: Edge admission cache, direct proxy preflight skip, header delega
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//mcp//"), false);
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//users//session//initialize"), false);
     assert.equal(shouldForwardVerifiedSubjectToDjango("//v1//library//items"), true);
+  });
+
+  it("enforces DjangoBackendContainer pool budget against wrangler max_instances and falls back to primary on capacity 500/503 responses", async (t) => {
+    const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../../..");
+    const stripJsonc = (raw) =>
+      raw
+        .replace(/\/\*[\s\S]*?\*\//g, "")
+        .replace(/^\s*\/\/.*$/gm, "");
+    const prodWrangler = JSON.parse(stripJsonc(fs.readFileSync(path.join(repoRoot, "infra/wrangler.jsonc"), "utf8")));
+    const stagingWrangler = JSON.parse(stripJsonc(fs.readFileSync(path.join(repoRoot, "infra/wrangler.staging.jsonc"), "utf8")));
+    const prodMax = prodWrangler.containers.find((c) => c.class_name === "DjangoBackendContainer")?.max_instances;
+    const stagingMax = stagingWrangler.containers.find((c) => c.class_name === "DjangoBackendContainer")?.max_instances;
+
+    assert.ok(
+      DJANGO_ALL_CONTAINER_INSTANCES.length <= prodMax,
+      `Production container instances (${DJANGO_ALL_CONTAINER_INSTANCES.join(", ")}) must fit within wrangler.jsonc max_instances (${prodMax})`
+    );
+    assert.equal(selectAuthorSyncContainerInstance(), DJANGO_AUTHOR_SYNC_CONTAINER_INSTANCE);
+    assert.equal(selectAuthorSyncContainerInstance({ READERPOD_ENVIRONMENT: "staging" }), "primary");
+    assert.equal(stagingMax, 1);
+
+    // Whole-family static scan: every getContainer(env.DJANGO_BACKEND, "<literal>") in infra/ must stay in DJANGO_ALL_CONTAINER_INSTANCES.
+    const scanDirs = ["infra/workers", "infra/workflows"];
+    for (const dir of scanDirs) {
+      for (const entry of fs.readdirSync(path.join(repoRoot, dir))) {
+        if (!entry.endsWith(".ts")) continue;
+        const src = fs.readFileSync(path.join(repoRoot, dir, entry), "utf8");
+        for (const match of src.matchAll(/\bgetContainer\s*\([^,]+,\s*(["'])([^"']+)\1\s*\)/g)) {
+          assert.ok(
+            DJANGO_ALL_CONTAINER_INSTANCES.includes(match[2]),
+            `Unexpected hardcoded DjangoBackendContainer instance "${match[2]}" in ${dir}/${entry}`
+          );
+        }
+      }
+    }
+
+    // Runtime capacity fallback: @cloudflare/containers returns HTTP 500/503 (does not reject) on max_instances.
+    resetClerkJwksCacheForTests();
+    resetProductAdmissionCacheForTests();
+    resetDjangoContainerPoolCursorForTests();
+    setContainerFetchForTests(null);
+    t.after(() => {
+      resetClerkJwksCacheForTests();
+      resetProductAdmissionCacheForTests();
+      resetDjangoContainerPoolCursorForTests();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    setClerkJwtVerifierForTests(async (token) => ({
+      ok: true,
+      sub: token,
+      sid: "sess_cap_1",
+      sts: "active",
+    }));
+
+    for (const [capStatus, capBody] of [
+      [
+        500,
+        "Failed to start container: Maximum number of running container instances exceeded. Try again later, or try configuring a higher value for max_instances",
+      ],
+      [503, "There is no Container instance available at this time."],
+    ]) {
+      resetDjangoContainerPoolCursorForTests();
+      const calls = [];
+      const env = {
+        CONTENT_BUCKET: createMemoryR2(),
+        WORKER_SHARED_SECRET: "worker-secret-cap",
+        DJANGO_BACKEND: {
+          __getContainer(name) {
+            return {
+              async fetch(req) {
+                const bodyText = req.method === "POST" ? await req.text() : "";
+                calls.push({ name, method: req.method, path: new URL(req.url).pathname, bodyText });
+                if (name !== "primary") {
+                  return new Response(capBody, { status: capStatus });
+                }
+                return Response.json({ ok: true, instance: name });
+              },
+            };
+          },
+        },
+      };
+
+      // Cursor call #1 -> primary; call #2 -> replica-1 (hits capacity 500/503, retries on primary with intact POST body!)
+      const first = await worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/library/items", {
+          headers: { Authorization: "Bearer user_cap_1" },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(first.status, 200);
+
+      const postRetry = await worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/library/items", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer user_cap_1",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ url: "https://example.com/post" }),
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(postRetry.status, 200);
+      assert.deepEqual(calls.slice(1), [
+        {
+          name: "replica-1",
+          method: "POST",
+          path: "/v1/library/items",
+          bodyText: JSON.stringify({ url: "https://example.com/post" }),
+        },
+        {
+          name: "primary",
+          method: "POST",
+          path: "/v1/library/items",
+          bodyText: JSON.stringify({ url: "https://example.com/post" }),
+        },
+      ]);
+    }
+
+    // Normal application HTTP 500 on replica MUST NOT be retried onto primary.
+    resetDjangoContainerPoolCursorForTests();
+    const nonCapCalls = [];
+    const nonCapEnv = {
+      CONTENT_BUCKET: createMemoryR2(),
+      WORKER_SHARED_SECRET: "worker-secret-cap",
+      DJANGO_BACKEND: {
+        __getContainer(name) {
+          return {
+            async fetch(req) {
+              nonCapCalls.push({ name, method: req.method });
+              if (name === "replica-1") {
+                return Response.json({ error: "internal" }, { status: 500 });
+              }
+              return Response.json({ ok: true });
+            },
+          };
+        },
+      },
+    };
+    await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        headers: { Authorization: "Bearer user_cap_1" },
+      }),
+      nonCapEnv,
+      { waitUntil() {} }
+    );
+    const nonCapPost = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/library/items", {
+        method: "POST",
+        headers: { Authorization: "Bearer user_cap_1", "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://example.com/post" }),
+      }),
+      nonCapEnv,
+      { waitUntil() {} }
+    );
+    assert.equal(nonCapPost.status, 500);
+    assert.deepEqual(nonCapCalls, [
+      { name: "primary", method: "GET" },
+      { name: "replica-1", method: "POST" },
+    ]);
   });
 
   it("enforces full Clerk session/delegation claim parity (sid, sts, act, sub bounds) before admitting, caching, or delegating X-ReaderPod-Api-User-Id", async (t) => {

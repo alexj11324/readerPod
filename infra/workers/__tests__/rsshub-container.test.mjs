@@ -872,7 +872,7 @@ describe("Serverless Run-and-Stop RssHubContainer (Task 1)", () => {
       (c) => c.class_name === "DjangoBackendContainer"
     );
     assert.ok(djangoContainer, "DjangoBackendContainer must remain intact");
-    assert.equal(djangoContainer.max_instances, 3);
+    assert.equal(djangoContainer.max_instances, 4);
 
     const rsshubContainer = wrangler.containers.find(
       (c) => c.class_name === "RssHubContainer"
