@@ -239,7 +239,10 @@ export function SearchPage() {
   const visibleSources = showAllSources ? sources : sources.slice(0, 4);
 
   return (
-    <AppShell queueUnreadCount={queueUnreadCount}>
+    <AppShell
+      queueUnreadCount={queueUnreadCount}
+      notebookEntryCount={loading ? undefined : collectionCounts.highlights}
+    >
       {/* Focused Header + Search Input + Scope Toggle */}
       <header className="space-y-3.5">
         <div className="flex flex-wrap items-center justify-between gap-3">

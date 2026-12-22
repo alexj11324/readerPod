@@ -51,17 +51,20 @@ export function AppRoutes() {
       >
         <Route path="/" element={<Navigate to="/queue" replace />} />
         <Route path="/discover" element={<DiscoverPage />} />
+        <Route path="/discover/read" element={<ReaderPage mode="discover-preview" />} />
         <Route path="/feeds" element={<LibraryListPage view="feeds" />} />
         <Route path="/queue" element={<LibraryListPage view="queue" />} />
         <Route path="/search" element={<SearchPage />} />
         <Route path="/all" element={<LibraryListPage view="all" />} />
         <Route path="/favorites" element={<LibraryListPage view="favorites" />} />
         <Route path="/highlights" element={<HighlightsPage />} />
+        <Route path="/notebook" element={<Navigate to="/highlights" replace />} />
         <Route path="/archive" element={<LibraryListPage view="archive" />} />
         <Route path="/tag/:tag" element={<LibraryListPage view="tag" />} />
         <Route path="/source/:domain" element={<LibraryListPage view="source" />} />
         <Route path="/format/:format" element={<LibraryListPage view="format" />} />
         <Route path="/item/:id" element={<ReaderPage />} />
+        <Route path="/article/:id" element={<ReaderPage />} />
       </Route>
 
       <Route path="*" element={<Navigate to="/queue" replace />} />

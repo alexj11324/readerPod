@@ -18,6 +18,7 @@ interface AppShellProps {
   children: React.ReactNode;
   breadcrumbs?: BreadcrumbItem[];
   queueUnreadCount?: number;
+  notebookEntryCount?: number;
   onItemSaved?: (item: LibraryItem, deduplicated: boolean) => void;
   onOpenSaveModal?: () => void;
   maxWidthClass?: string;
@@ -35,6 +36,7 @@ export function AppShell({
   children,
   breadcrumbs,
   queueUnreadCount: queueUnreadCountProp,
+  notebookEntryCount: notebookEntryCountProp,
   onItemSaved,
   onOpenSaveModal,
   maxWidthClass = 'max-w-[900px]',
@@ -49,6 +51,8 @@ export function AppShell({
     toggleDesktopSidebar,
     queueUnreadCount: contextUnreadCount,
     setQueueUnreadCount,
+    notebookEntryCount: contextNotebookCount,
+    setNotebookEntryCount,
   } = useSidebar();
 
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -56,6 +60,8 @@ export function AppShell({
 
   const effectiveQueueUnread =
     typeof queueUnreadCountProp === 'number' ? queueUnreadCountProp : contextUnreadCount;
+  const effectiveNotebookCount =
+    typeof notebookEntryCountProp === 'number' ? notebookEntryCountProp : contextNotebookCount;
 
   // Close mobile drawer automatically on route change
   useEffect(() => {
@@ -90,6 +96,32 @@ export function AppShell({
       active = false;
     };
   }, [api, queueUnreadCountProp, contextUnreadCount, setQueueUnreadCount]);
+
+  // Populate live Notebook entry badge once if this page didn't already supply it
+  useEffect(() => {
+    if (typeof notebookEntryCountProp === 'number') {
+      if (contextNotebookCount !== notebookEntryCountProp) {
+        setNotebookEntryCount(notebookEntryCountProp);
+      }
+      return;
+    }
+    if (contextNotebookCount !== null) return;
+
+    let active = true;
+    api
+      .listAllNotebookAnnotations({ maxPages: 3 })
+      .then((res) => {
+        if (!active) return;
+        setNotebookEntryCount((res.items || []).length);
+      })
+      .catch(() => {
+        // Silent best-effort badge count; never block page rendering
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [api, notebookEntryCountProp, contextNotebookCount, setNotebookEntryCount]);
 
   // Global keyboard shortcuts: `[` toggles sidebar, `/` or Cmd/Ctrl+K jumps to Search, Esc closes mobile drawer
   useEffect(() => {
@@ -156,6 +188,7 @@ export function AppShell({
         desktopOpen={desktopOpen}
         mobileOpen={mobileOpen}
         queueUnreadCount={effectiveQueueUnread}
+        notebookEntryCount={effectiveNotebookCount}
         onCollapseDesktop={() => setDesktopOpen(false)}
         onCloseMobile={() => setMobileOpen(false)}
         onSaveUrl={handleSaveTrigger}
@@ -194,7 +227,7 @@ export function AppShell({
             className="inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-[var(--text-primary)] px-3 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 active:scale-[0.97]"
           >
             <Plus className="h-3.5 w-3.5 stroke-[2.25]" />
-            <span>Save URL</span>
+            <span>Save Link</span>
           </button>
         </header>
 

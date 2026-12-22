@@ -1,6 +1,7 @@
 import React from 'react';
+import { ExternalLink, Play } from 'lucide-react';
 import type { Annotation, ContentBlock } from '../types/api';
-import { buildBlockRenderSegments, type RenderSegment } from '../lib/highlightRenderer';
+import { buildBlockRenderSegments, sanitizeLinkHref, type RenderSegment } from '../lib/highlightRenderer';
 import { resolveBlockHighlights } from '../lib/utf16';
 
 interface BlockRendererProps {
@@ -224,7 +225,7 @@ export function BlockRenderer({
                     alt={block.plain_text || ''}
                     referrerPolicy="no-referrer"
                     loading="lazy"
-                    className="w-full rounded-xl border border-[var(--border-hairline)] object-cover"
+                    className="mx-auto block max-h-[460px] w-auto max-w-full rounded-xl border border-[var(--border-hairline)] object-contain"
                   />
                 )}
                 {block.plain_text && (
@@ -244,8 +245,41 @@ export function BlockRenderer({
               />
             );
 
+          case 'video': {
+            const safeVideoUrl = sanitizeLinkHref(block.media_ref);
+            return (
+              <div
+                key={block.locator_id}
+                data-locator-id={block.locator_id}
+                className="my-6 flex items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-4 py-3 font-ui text-[13px] text-[var(--text-secondary)]"
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[var(--bg-card)] text-[var(--accent-link)] ring-1 ring-[var(--border-hairline)]"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                  </span>
+                  <span className="truncate font-medium text-[var(--text-primary)]" data-block-text="true">
+                    {textContent}
+                  </span>
+                </span>
+                {safeVideoUrl && (
+                  <a
+                    href={safeVideoUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex shrink-0 items-center gap-1 text-xs font-semibold text-[var(--accent-link)] hover:underline"
+                  >
+                    Watch
+                    <ExternalLink className="h-3 w-3" />
+                  </a>
+                )}
+              </div>
+            );
+          }
+
           case 'tweet':
-          case 'video':
             return (
               <div
                 key={block.locator_id}

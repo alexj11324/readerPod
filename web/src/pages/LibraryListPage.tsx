@@ -2,8 +2,6 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
   LayoutList,
-  Link2,
-  Loader2,
   Puzzle,
   RefreshCw,
   Rows3,
@@ -114,6 +112,9 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
 
   const [items, setItems] = useState<LibraryItem[]>([]);
   const [highlightCounts, setHighlightCounts] = useState<Record<string, number>>({});
+  const [totalNotebookAnnotations, setTotalNotebookAnnotations] = useState<number | undefined>(
+    undefined,
+  );
   const [subscriptions, setSubscriptions] = useState<FeedSubscription[]>([]);
   const [feedUrlInput, setFeedUrlInput] = useState('');
   const [subscribingFeed, setSubscribingFeed] = useState(false);
@@ -130,8 +131,6 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     }
   });
 
-  const [quickUrl, setQuickUrl] = useState('');
-  const [quickSaving, setQuickSaving] = useState(false);
   const [tipDismissed, setTipDismissed] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     try {
@@ -195,11 +194,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
       setItems(fetched);
 
       const counts: Record<string, number> = {};
-      for (const entry of notebookRes.items || []) {
+      const nbItems = notebookRes.items || [];
+      for (const entry of nbItems) {
         const lid = entry.annotation.library_item_id;
         counts[lid] = (counts[lid] || 0) + 1;
       }
       setHighlightCounts(counts);
+      setTotalNotebookAnnotations(nbItems.length);
 
       if (view === 'feeds') {
         const subsRes = await api.listFeedSubscriptions().catch(() => ({ subscriptions: [] }));
@@ -247,46 +248,6 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
       localStorage.setItem(DENSITY_KEY, next);
     } catch {
       // ignore
-    }
-  }
-
-  async function handleQuickSave(e: React.FormEvent) {
-    e.preventDefault();
-    const raw = quickUrl.trim();
-    if (!raw || quickSaving) return;
-    const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
-    try {
-      const parsed = new URL(normalized);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-        showToast('Enter a valid http:// or https:// link');
-        return;
-      }
-    } catch {
-      showToast('Enter a valid article link');
-      return;
-    }
-
-    setQuickSaving(true);
-    try {
-      const res = await api.importUrl({
-        url: normalized,
-        saved_via: 'manual',
-      });
-      setQuickUrl('');
-      showToast(res.deduplicated ? 'Already in your library' : 'Saved to Queue');
-      if (!res.deduplicated) {
-        setItems((prev) => [
-          res.library_item,
-          ...prev.filter((i) => i.id !== res.library_item.id),
-        ]);
-        if (sourceType && typeof sidebarQueueUnread === 'number') {
-          setQueueUnreadCount(sidebarQueueUnread + 1);
-        }
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Unable to save link');
-    } finally {
-      setQuickSaving(false);
     }
   }
 
@@ -392,6 +353,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
 
   const breadcrumbs: BreadcrumbItem[] | undefined = useMemo(() => {
     if (
+      view === 'favorites' ||
       view === 'all' ||
       view === 'tag' ||
       view === 'source' ||
@@ -415,17 +377,18 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     <AppShell
       breadcrumbs={breadcrumbs}
       queueUnreadCount={queueUnreadCount}
+      notebookEntryCount={totalNotebookAnnotations}
       onOpenSaveModal={() => setSaveModalOpen(true)}
     >
-      {/* Header Row: Title + Unread/Read Segmented Toggle + Sort/Filter/View Controls */}
-      <header className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
+      {/* Clean Single Header Bar: Title + Unread/Read Tabs on Left; Subtle Controls on Right */}
+      <header className="flex flex-wrap items-center justify-between gap-3 pb-4">
+        <div className="flex flex-wrap items-center gap-3.5">
           <div className="flex items-baseline gap-2">
-            <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
               {pageTitle}
             </h1>
             {!loading && (
-              <span className="text-xs font-semibold tabular-nums text-[var(--text-faint)]">
+              <span className="text-[13px] font-medium tabular-nums text-[var(--text-faint)]">
                 {visibleItems.length}
               </span>
             )}
@@ -436,7 +399,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               role="tablist"
               aria-label="Queue reading status"
               data-testid="queue-segment-picker"
-              className="inline-flex rounded-full bg-[var(--bg-control)] p-0.5"
+              className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5"
             >
               {(['unread', 'read'] as const).map((seg) => {
                 const active = segment === seg;
@@ -449,10 +412,10 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
                     data-testid={`queue-segment-${seg}`}
                     onClick={() => setSegment(seg)}
                     className={[
-                      'rounded-full px-3.5 py-1 text-xs font-semibold capitalize transition-all',
+                      'rounded-md px-3 py-1 text-xs font-semibold capitalize transition-all',
                       active
                         ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
-                        : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]',
+                        : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
                     ].join(' ')}
                   >
                     {seg === 'unread' ? 'Unread' : 'Read'}
@@ -463,13 +426,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           )}
         </div>
 
-        {/* Right Controls: Type Filter, Sort, Compact/Summary View */}
-        <div className="flex flex-wrap items-center gap-2">
+        {/* Right Controls: Understated Filter, Sort, Density */}
+        <div className="flex flex-wrap items-center gap-1.5">
           <select
             aria-label="Content type filter"
             value={sourceType}
             onChange={(e) => setSourceType(e.target.value as '' | SourceType)}
-            className="h-8 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] focus:outline-none"
+            className="h-8 rounded-lg border border-transparent bg-transparent px-2 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-hairline)] focus:outline-none"
           >
             {SOURCE_TYPE_OPTIONS.map((opt) => (
               <option key={opt.value || 'all'} value={opt.value}>
@@ -482,11 +445,11 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
             aria-label="Sort order"
             value={sort}
             onChange={(e) => setSort(e.target.value as LibrarySort)}
-            className="h-8 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-card)] px-3 text-xs font-medium text-[var(--text-secondary)] transition-colors hover:border-[var(--border-strong)] focus:outline-none"
+            className="h-8 rounded-lg border border-transparent bg-transparent px-2 text-xs font-medium text-[var(--text-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] focus:border-[var(--border-hairline)] focus:outline-none"
           >
             {SORT_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
-                Sort: {opt.label}
+                {opt.label}
               </option>
             ))}
           </select>
@@ -494,7 +457,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           <div
             role="group"
             aria-label="List density"
-            className="inline-flex rounded-full bg-[var(--bg-control)] p-0.5"
+            className="inline-flex rounded-lg bg-[var(--bg-subtle)] p-0.5"
           >
             <button
               type="button"
@@ -503,14 +466,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               title="Compact view"
               data-testid="view-density-compact"
               className={[
-                'flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all',
+                'flex h-7 w-7 items-center justify-center rounded-md transition-all',
                 density === 'compact'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
               ].join(' ')}
             >
               <Rows3 className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Compact</span>
             </button>
             <button
               type="button"
@@ -519,80 +481,48 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               title="Summary view"
               data-testid="view-density-summary"
               className={[
-                'flex h-7 items-center gap-1 rounded-full px-2.5 text-[11.5px] font-medium transition-all',
+                'flex h-7 w-7 items-center justify-center rounded-md transition-all',
                 density === 'summary'
-                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs'
+                  ? 'bg-[var(--bg-active)] text-[var(--text-primary)] shadow-xs ring-1 ring-[var(--border-hairline)]'
                   : 'text-[var(--text-muted)] hover:text-[var(--text-primary)]',
               ].join(' ')}
             >
               <LayoutList className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Summary</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Pocket-inspired Quick Inline URL Capture Bar on Queue */}
-      {view === 'queue' && (
-        <form
-          onSubmit={handleQuickSave}
-          className="mt-4 flex items-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2 transition-colors focus-within:border-[var(--accent-link)] focus-within:bg-[var(--bg-card)]"
-        >
-          <Link2 className="h-4 w-4 shrink-0 text-[var(--text-faint)]" />
-          <input
-            type="text"
-            value={quickUrl}
-            onChange={(e) => setQuickUrl(e.target.value)}
-            placeholder="Enter or paste a link"
-            aria-label="Enter or paste a link"
-            data-testid="quick-save-url-input"
-            className="min-w-0 flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:outline-none"
-          />
-          <button
-            type="submit"
-            disabled={quickSaving || !quickUrl.trim()}
-            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90 disabled:opacity-35"
-          >
-            {quickSaving && <Loader2 className="h-3 w-3 animate-spin" />}
-            Save
-          </button>
-        </form>
-      )}
-
-      {/* Offline Banner */}
+      {/* Offline Notice */}
       {isOffline && (
         <div
           role="status"
-          className="rp-card mt-4 flex items-center gap-2.5 px-4 py-3 text-xs text-[var(--text-secondary)]"
+          className="mb-4 flex items-center gap-2.5 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 text-xs text-[var(--text-secondary)]"
         >
-          <WifiOff className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <WifiOff className="h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
           <span>You’re offline. Saved articles will refresh when your connection returns.</span>
         </div>
       )}
 
-      {/* Compact Dismissible Browser-Neutral Incoming Save Tip (`Save from your browser`) */}
+      {/* Ultra-Quiet 1-Line Browser-Neutral Tip Strip (never louder than articles) */}
       {showBrowserSaveTip && !loading && (
         <section
           aria-label="Browser saving tip"
           data-testid="browser-save-tip"
-          className="mt-4 flex items-start justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-3.5 sm:items-center sm:px-5"
+          className="mb-3 flex items-center justify-between gap-3 rounded-xl bg-[var(--bg-subtle)]/75 px-3.5 py-2 text-xs text-[var(--text-secondary)]"
         >
-          <div className="flex items-start gap-3 sm:items-center">
-            <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-link-bg)] text-[var(--accent-link)] sm:mt-0">
-              <Puzzle className="h-4 w-4" />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[13.5px] font-semibold text-[var(--text-primary)]">
-                Save from your browser
-              </div>
-              <p className="mt-0.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                Click the ReaderPod button in your browser toolbar, or press{' '}
-                <kbd className="font-code rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] ring-1 ring-[var(--border-hairline)]">
+          <div className="flex min-w-0 items-center gap-2">
+            <Puzzle className="h-3.5 w-3.5 shrink-0 text-[var(--accent-link)]" />
+            <p className="truncate">
+              <span className="font-medium text-[var(--text-primary)]">Save from your browser</span>
+              <span className="hidden sm:inline">
+                {' '}— click the toolbar button or press{' '}
+                <kbd className="font-code rounded bg-[var(--bg-card)] px-1 py-0.5 text-[10.5px] ring-1 ring-[var(--border-hairline)]">
                   Alt+Shift+S
-                </kbd>{' '}
-                to save any page.
-              </p>
-            </div>
+                </kbd>
+                .
+              </span>
+            </p>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
@@ -600,7 +530,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               type="button"
               onClick={() => setGuideOpen(true)}
               data-testid="browser-save-tip-see-how"
-              className="rounded-full bg-[var(--accent-link-bg)] px-3 py-1.5 text-xs font-semibold text-[var(--accent-link)] transition-opacity hover:opacity-85"
+              className="font-semibold text-[var(--accent-link)] transition-opacity hover:opacity-80"
             >
               See how
             </button>
@@ -609,7 +539,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               onClick={dismissTip}
               aria-label="Dismiss save from your browser tip"
               data-testid="browser-save-tip-dismiss"
-              className="rounded-full p-1.5 text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              className="rounded-md p-1 text-[var(--text-faint)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -617,21 +547,21 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
         </section>
       )}
 
-      {/* Feeds subscriptions card */}
+      {/* Feeds Subscriptions Strip (un-boxed hairline bar) */}
       {view === 'feeds' && (
         <section
           aria-label="Feed subscriptions"
-          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-3 sm:px-5"
+          className="flex flex-wrap items-center justify-between gap-3 border-t border-[var(--border-hairline)] py-3.5"
         >
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
-            <Rss className="h-4 w-4 text-[var(--accent-link)]" />
-            <span className="font-semibold text-[var(--text-primary)]">
+            <Rss className="h-3.5 w-3.5 text-[var(--accent-link)]" />
+            <span className="font-medium text-[var(--text-primary)]">
               {subscriptions.length} active subscription{subscriptions.length === 1 ? '' : 's'}
             </span>
             {subscriptions.slice(0, 4).map((sub) => (
               <span
                 key={sub.id}
-                className="rounded-full bg-[var(--bg-subtle)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
+                className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)]"
               >
                 {sub.title}
               </span>
@@ -643,12 +573,12 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               value={feedUrlInput}
               onChange={(e) => setFeedUrlInput(e.target.value)}
               placeholder="Follow RSS or Atom URL…"
-              className="h-8 min-w-0 flex-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none sm:w-56 sm:flex-none"
+              className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none sm:w-56 sm:flex-none"
             />
             <button
               type="submit"
               disabled={subscribingFeed || !feedUrlInput.trim()}
-              className="h-8 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90 disabled:opacity-40"
+              className="h-8 rounded-lg bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-35"
             >
               Follow
             </button>
@@ -656,34 +586,34 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
         </section>
       )}
 
-      {/* Grouped Surface List Container */}
-      <div className="mt-4">
+      {/* Un-Boxed Editorial List Directly on Main Canvas */}
+      <div>
         {loading ? (
-          <div className="rp-card divide-y divide-[var(--border-hairline)]">
+          <div className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]">
             {[0, 1, 2, 3, 4].map((row) => (
-              <div key={row} className="flex items-center gap-3.5 px-5 py-4">
-                <div className="h-10 w-10 animate-pulse rounded-xl bg-[var(--bg-control)]" />
-                <div className="flex-1 space-y-2">
-                  <div className="h-4 w-3/5 animate-pulse rounded bg-[var(--bg-control)]" />
-                  <div className="h-3 w-2/5 animate-pulse rounded bg-[var(--bg-control)]" />
-                </div>
+              <div key={row} className="space-y-2.5 py-4.5">
+                <div className="h-3 w-44 animate-pulse rounded bg-[var(--bg-subtle)]" />
+                <div className="h-5 w-3/4 animate-pulse rounded bg-[var(--bg-subtle)]" />
               </div>
             ))}
           </div>
         ) : error ? (
-          <div className="rp-card p-8 text-center">
+          <div className="border-t border-[var(--border-hairline)] py-12 text-center">
             <p className="text-sm font-semibold text-[var(--text-primary)]">{error}</p>
             <button
               type="button"
               onClick={() => void loadItems()}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-card)] hover:opacity-90"
+              className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)] hover:opacity-90"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Retry
             </button>
           </div>
         ) : visibleItems.length === 0 ? (
-          <div className="rp-card px-6 py-14 text-center" data-testid="queue-empty-state">
+          <div
+            className="border-t border-[var(--border-hairline)] px-4 py-16 text-center"
+            data-testid="queue-empty-state"
+          >
             <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">
               {emptyStateTitle}
             </h2>
@@ -701,9 +631,9 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
                 <button
                   type="button"
                   onClick={() => setSaveModalOpen(true)}
-                  className="inline-flex h-10 items-center rounded-full bg-[var(--text-primary)] px-5 text-xs font-semibold text-[var(--bg-card)] transition-opacity hover:opacity-90"
+                  className="inline-flex h-9 items-center rounded-full bg-[var(--text-primary)] px-5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90"
                 >
-                  Enter or paste a link
+                  Save a link
                 </button>
                 <button
                   type="button"
@@ -719,7 +649,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
           <div
             role="list"
             aria-label={`${pageTitle} articles`}
-            className="rp-card divide-y divide-[var(--border-hairline)] shadow-xs"
+            className="divide-y divide-[var(--border-hairline)] border-t border-[var(--border-hairline)]"
           >
             {visibleItems.map((item) => (
               <div role="listitem" key={item.id}>

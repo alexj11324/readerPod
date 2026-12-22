@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   Archive,
   ArchiveRestore,
+  Bookmark,
   ChevronLeft,
   ExternalLink,
+  Loader2,
   NotebookPen,
   PanelLeft,
   PanelLeftClose,
+  Share2,
   Star,
   Type,
 } from 'lucide-react';
@@ -18,6 +21,7 @@ import { NotebookDrawer } from '../components/NotebookDrawer';
 import { SaveUrlModal } from '../components/SaveUrlModal';
 import { SelectionToolbar } from '../components/SelectionToolbar';
 import { TypographyPopover } from '../components/TypographyPopover';
+import { isValidHttpImageUrl } from '../lib/discoverLayout';
 import { useApi } from '../lib/useApi';
 import {
   estimateReadingMinutes,
@@ -32,10 +36,15 @@ import { computeSelectionAnchor, type SelectionAnchor } from '../lib/utf16';
 import type {
   Annotation,
   ArticleContentPayload,
+  ContentBlock,
+  DiscoverCard,
   HighlightColor,
   LibraryItem,
   PresentationStyle,
+  WebExtractResponse,
 } from '../types/api';
+
+const DISCOVER_PREVIEW_STORAGE_KEY = 'readerpod.discoverPreview';
 
 async function copyTextToClipboard(text: string): Promise<boolean> {
   try {
@@ -72,27 +81,87 @@ function generateUuid(): string {
   });
 }
 
+function readStoredDiscoverCard(targetUrl: string): DiscoverCard | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = sessionStorage.getItem(DISCOVER_PREVIEW_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as DiscoverCard;
+    if (!parsed || typeof parsed.canonical_url !== 'string') return null;
+    if (!targetUrl || parsed.canonical_url === targetUrl) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizePreviewBlocks(blocks: ContentBlock[] | undefined): ContentBlock[] {
+  if (!Array.isArray(blocks)) return [];
+  return blocks.map((block, idx) => ({
+    ...block,
+    locator_id: block.locator_id || `preview_blk_${idx}`,
+    position: typeof block.position === 'number' ? block.position : idx,
+    plain_text: typeof block.plain_text === 'string' ? block.plain_text : '',
+  }));
+}
+
+function extractDomain(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname.replace(/^www\./, '');
+  } catch {
+    return '';
+  }
+}
+
+export interface ReaderPageProps {
+  mode?: 'library' | 'discover-preview';
+}
+
 /**
- * ReaderPod Editorial Web Reader (`/item/:id`):
- * - Substack-inspired sticky top reader bar with thin reading progress indicator
- * - Craft-inspired elevated paper card on `#F3F3F5` / `#0B0B0D` grouped canvas
- * - Superhuman-inspired multi-color adaptive Selection Pill (4 colors + Underline + Note + Copy)
- * - ReaderPod `NotebookView.swift`-aligned docked Notebook card (`xl:`) / slide-over drawer
+ * ReaderPod Editorial Web Reader (`/item/:id`, `/article/:id`, and `/discover/read`):
+ * - Pure un-boxed full-height reading canvas (`#FFFFFF` Light / `#0B0B0D` Dark) with `max-w-[680px]` measure
+ * - Clean horizontal top utility bar with left sidebar toggle, back navigation, Share, Typography, and Notebook
+ * - Supports instant Discover preview via `POST /v1/extract` with `Save to Queue` seamlessly unlocking Highlights & Notebook
+ * - Seamless full-height docked right `Notebook` column (`border-l`) on desktop
+ * - ReaderPod `ADR-0047` 4-color + dotted-underline highlights
  */
-export function ReaderPage() {
+export function ReaderPage({ mode = 'library' }: ReaderPageProps = {}) {
+  const isDiscoverPreview = mode === 'discover-preview';
   const { id: itemId } = useParams<{ id: string }>();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const api = useApi();
   const { readerSettings } = useTheme();
   const { showToast } = useToast();
-  const { queueUnreadCount, setQueueUnreadCount } = useSidebar();
+  const {
+    queueUnreadCount,
+    setQueueUnreadCount,
+    notebookEntryCount,
+  } = useSidebar();
 
   const articleRef = useRef<HTMLDivElement>(null);
 
+  const urlParam = (searchParams.get('url') || '').trim();
+  const stateCard = (location.state as { discoverCard?: DiscoverCard } | null)?.discoverCard ?? null;
+  const discoverCard = useMemo<DiscoverCard | null>(() => {
+    if (!isDiscoverPreview) return null;
+    if (stateCard && (!urlParam || stateCard.canonical_url === urlParam)) return stateCard;
+    return readStoredDiscoverCard(urlParam);
+  }, [isDiscoverPreview, stateCard, urlParam]);
+
+  const previewTargetUrl = urlParam || discoverCard?.canonical_url || '';
+
+  // Library reader state
   const [item, setItem] = useState<LibraryItem | null>(null);
   const [content, setContent] = useState<ArticleContentPayload | null>(null);
   const [annotations, setAnnotations] = useState<Annotation[]>([]);
+
+  // Discover preview state
+  const [previewData, setPreviewData] = useState<WebExtractResponse | null>(null);
+  const [savingPreviewToQueue, setSavingPreviewToQueue] = useState(false);
+  const [heroImageIdx, setHeroImageIdx] = useState(0);
+
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -101,7 +170,7 @@ export function ReaderPage() {
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [notebookOpen, setNotebookOpen] = useState(
-    () => searchParams.get('notebook') === '1',
+    () => !isDiscoverPreview && searchParams.get('notebook') === '1',
   );
   const [typographyOpen, setTypographyOpen] = useState(false);
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
@@ -114,9 +183,35 @@ export function ReaderPage() {
   } | null>(null);
 
   const loadArticle = useCallback(async () => {
-    if (!itemId) return;
     setLoading(true);
     setError(null);
+    setHeroImageIdx(0);
+
+    if (isDiscoverPreview) {
+      if (!previewTargetUrl) {
+        setError('Missing article link to preview.');
+        setLoading(false);
+        return;
+      }
+      try {
+        const extracted = await api.extractArticlePreview(previewTargetUrl);
+        setPreviewData(extracted);
+      } catch (err) {
+        setPreviewData(null);
+        if (!discoverCard) {
+          setError(err instanceof Error ? err.message : 'Unable to load article preview.');
+        }
+      } finally {
+        setLoading(false);
+      }
+      return;
+    }
+
+    if (!itemId) {
+      setError('Article not found.');
+      setLoading(false);
+      return;
+    }
     try {
       const [itemRes, contentRes, annRes] = await Promise.all([
         api.getLibraryItem(itemId),
@@ -131,7 +226,7 @@ export function ReaderPage() {
     } finally {
       setLoading(false);
     }
-  }, [api, itemId]);
+  }, [api, isDiscoverPreview, itemId, previewTargetUrl, discoverCard]);
 
   useEffect(() => {
     void loadArticle();
@@ -154,7 +249,7 @@ export function ReaderPage() {
       window.removeEventListener('scroll', updateProgress);
       window.removeEventListener('resize', updateProgress);
     };
-  }, [content]);
+  }, [content, previewData]);
 
   const triggerHighlightFlash = useCallback((annotationId: string, locatorId?: string) => {
     const markEl = document.querySelector<HTMLElement>(
@@ -178,6 +273,7 @@ export function ReaderPage() {
 
   const deepLinkedRef = useRef<string | null>(null);
   useEffect(() => {
+    if (isDiscoverPreview) return;
     const highlightParam = searchParams.get('highlight');
     if (!highlightParam || loading || !content || deepLinkedRef.current === highlightParam) {
       return;
@@ -189,10 +285,10 @@ export function ReaderPage() {
       triggerHighlightFlash(targetAnn.id, targetAnn.start_locator_id);
     }, 80);
     return () => window.clearTimeout(timer);
-  }, [searchParams, loading, content, annotations, triggerHighlightFlash]);
+  }, [isDiscoverPreview, searchParams, loading, content, annotations, triggerHighlightFlash]);
 
   const syncSelectionToolbar = useCallback(() => {
-    if (!articleRef.current || !content) return;
+    if (isDiscoverPreview || !articleRef.current || !content) return;
     const sel = window.getSelection();
     if (!sel || sel.isCollapsed) {
       setSelectionAnchor(null);
@@ -206,7 +302,7 @@ export function ReaderPage() {
     } else {
       setSelectionAnchor(null);
     }
-  }, [content]);
+  }, [isDiscoverPreview, content]);
 
   useEffect(() => {
     const onMouseUp = () => {
@@ -342,6 +438,48 @@ export function ReaderPage() {
     }
   }, [api, item, showToast]);
 
+  const handleSaveDiscoverPreviewToQueue = useCallback(async () => {
+    const targetUrl = previewData?.canonical_url || previewTargetUrl;
+    if (!targetUrl || savingPreviewToQueue) return;
+    setSavingPreviewToQueue(true);
+    try {
+      const res = await api.importUrl({
+        url: targetUrl,
+        saved_via: 'manual',
+        tags: discoverCard?.topics?.slice(0, 3) || [],
+      });
+      if (!res.deduplicated && typeof queueUnreadCount === 'number') {
+        setQueueUnreadCount(queueUnreadCount + 1);
+      }
+      showToast(res.deduplicated ? 'Opened saved article' : 'Saved to Queue');
+      navigate(`/item/${res.library_item.id}`, { replace: true });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Unable to save article');
+    } finally {
+      setSavingPreviewToQueue(false);
+    }
+  }, [
+    api,
+    discoverCard,
+    navigate,
+    previewData,
+    previewTargetUrl,
+    queueUnreadCount,
+    savingPreviewToQueue,
+    setQueueUnreadCount,
+    showToast,
+  ]);
+
+  const handleShareLink = useCallback(
+    async (shareUrl: string) => {
+      const safe = sanitizeLinkHref(shareUrl);
+      if (!safe) return;
+      const ok = await copyTextToClipboard(safe);
+      showToast(ok ? 'Link copied' : 'Could not copy link');
+    },
+    [showToast],
+  );
+
   const toggleReaderSidebar = useCallback(() => {
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setMobileSidebarOpen((v) => !v);
@@ -397,6 +535,8 @@ export function ReaderPage() {
         return;
       }
 
+      if (isDiscoverPreview) return;
+
       const lower = e.key.toLowerCase();
       if (lower === 'h' && selectionAnchor) {
         e.preventDefault();
@@ -420,6 +560,7 @@ export function ReaderPage() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isDiscoverPreview,
     selectionAnchor,
     editingHighlight,
     typographyOpen,
@@ -550,16 +691,21 @@ export function ReaderPage() {
         ? 'reader-surface-paper'
         : '';
 
+  const previewBlocks = useMemo(
+    () => normalizePreviewBlocks(previewData?.blocks),
+    [previewData?.blocks],
+  );
+
   if (loading) {
     return (
-      <div className="min-h-screen bg-[var(--reader-canvas)] px-4 py-12">
-        <div className="rp-card mx-auto max-w-[740px] space-y-5 p-10">
-          <div className="h-3 w-28 animate-pulse rounded bg-[var(--bg-control)]" />
-          <div className="h-10 w-4/5 animate-pulse rounded bg-[var(--bg-control)]" />
-          <div className="h-4 w-1/2 animate-pulse rounded bg-[var(--bg-control)]" />
+      <div className="min-h-screen bg-[var(--reader-canvas)] px-6 py-14">
+        <div className="mx-auto max-w-[680px] space-y-5">
+          <div className="h-3 w-28 animate-pulse rounded bg-[var(--bg-subtle)]" />
+          <div className="h-10 w-4/5 animate-pulse rounded bg-[var(--bg-subtle)]" />
+          <div className="h-4 w-1/2 animate-pulse rounded bg-[var(--bg-subtle)]" />
           <div className="mt-10 space-y-3">
             {[0, 1, 2, 3, 4].map((n) => (
-              <div key={n} className="h-4 w-full animate-pulse rounded bg-[var(--bg-control)]" />
+              <div key={n} className="h-4 w-full animate-pulse rounded bg-[var(--bg-subtle)]" />
             ))}
           </div>
         </div>
@@ -567,17 +713,338 @@ export function ReaderPage() {
     );
   }
 
+  if (isDiscoverPreview) {
+    if (error && !discoverCard && !previewData) {
+      return (
+        <div className="flex min-h-screen items-center justify-center bg-[var(--reader-canvas)] p-6">
+          <div className="max-w-md text-center">
+            <p className="text-sm font-semibold text-[var(--text-primary)]">{error}</p>
+            <button
+              type="button"
+              onClick={() => navigate('/discover')}
+              className="mt-4 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)]"
+            >
+              Back to Discover
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    const previewTitle = previewData?.title || discoverCard?.title || 'Article Preview';
+    const previewCanonicalUrl =
+      previewData?.canonical_url || discoverCard?.canonical_url || previewTargetUrl;
+    const previewPublisher =
+      previewData?.site_name ||
+      discoverCard?.publisher_site_name ||
+      discoverCard?.source_name ||
+      extractDomain(previewCanonicalUrl);
+    const previewDomain =
+      discoverCard?.source_domain?.replace(/^www\./, '') || extractDomain(previewCanonicalUrl);
+    const previewAuthors =
+      previewData?.authors && previewData.authors.length > 0
+        ? previewData.authors
+        : (discoverCard?.authors?.map((a) => a.name).filter(Boolean) ?? []);
+    const previewMinutes =
+      previewData?.estimated_reading_minutes || discoverCard?.reading_time_minutes || 4;
+    const previewPublishDate = formatPublishDate(
+      previewData?.published_at || discoverCard?.published_at,
+    );
+    const firstBlock = previewBlocks[0];
+    const firstBlockIsImage =
+      firstBlock?.block_type === 'image' || firstBlock?.block_type === 'cover';
+    const firstBlockMedia = firstBlockIsImage ? firstBlock.media_ref || null : null;
+    const heroCandidates = Array.from(
+      new Set(
+        [previewData?.hero_image_url, discoverCard?.cover_image_url].filter(
+          (u): u is string => isValidHttpImageUrl(u) && u !== firstBlockMedia,
+        ),
+      ),
+    );
+    const previewHeroUrl = heroCandidates[heroImageIdx] ?? null;
+    const safeCanonicalHref = sanitizeLinkHref(previewCanonicalUrl);
+    const previewSummary = previewData?.summary || discoverCard?.summary || '';
+
+    return (
+      <div
+        className={[
+          'flex min-h-screen bg-[var(--reader-canvas)] text-[var(--reader-ink)] transition-colors',
+          surfaceClass,
+        ].join(' ')}
+      >
+        <AppSidebar
+          desktopOpen={desktopSidebarOpen}
+          mobileOpen={mobileSidebarOpen}
+          queueUnreadCount={queueUnreadCount}
+          notebookEntryCount={notebookEntryCount}
+          onCollapseDesktop={() => setDesktopSidebarOpen(false)}
+          onCloseMobile={() => setMobileSidebarOpen(false)}
+          onSaveUrl={() => setSaveModalOpen(true)}
+        />
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          {/* Clean Horizontal Top Reader Utility Bar (Discover Preview) */}
+          <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
+            <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
+              {/* Left: Sidebar Toggle + Back to Discover */}
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleReaderSidebar}
+                  aria-label={
+                    desktopSidebarOpen || mobileSidebarOpen ? 'Hide sidebar' : 'Show sidebar'
+                  }
+                  aria-pressed={desktopSidebarOpen || mobileSidebarOpen}
+                  title="Toggle sidebar ([)"
+                  data-testid="reader-sidebar-toggle"
+                  className={[
+                    'flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
+                    desktopSidebarOpen || mobileSidebarOpen
+                      ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                  ].join(' ')}
+                >
+                  {desktopSidebarOpen || mobileSidebarOpen ? (
+                    <PanelLeftClose className="h-4 w-4" />
+                  ) : (
+                    <PanelLeft className="h-4 w-4" />
+                  )}
+                </button>
+
+                <span aria-hidden="true" className="h-4 w-px bg-[var(--border-hairline)]" />
+
+                <button
+                  type="button"
+                  onClick={() => navigate('/discover')}
+                  aria-label="Back to Discover"
+                  data-testid="reader-back"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                  <span>Discover</span>
+                </button>
+              </div>
+
+              {/* Center: Compact Title + Domain */}
+              <div className="hidden min-w-0 flex-1 text-center md:block">
+                <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                  {previewTitle}
+                </div>
+                <div className="truncate text-[11px] text-[var(--text-muted)]">
+                  {previewDomain}
+                </div>
+              </div>
+
+              {/* Right: Save to Queue + Share + Open Original + Aa Typography */}
+              <div className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => void handleSaveDiscoverPreviewToQueue()}
+                  disabled={savingPreviewToQueue}
+                  data-testid="reader-save-to-queue"
+                  className="mr-1 inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50 active:scale-[0.98]"
+                >
+                  {savingPreviewToQueue ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Bookmark className="h-3.5 w-3.5" />
+                  )}
+                  <span>Save to Queue</span>
+                </button>
+
+                {safeCanonicalHref && (
+                  <button
+                    type="button"
+                    onClick={() => void handleShareLink(previewCanonicalUrl)}
+                    aria-label="Share article link"
+                    title="Copy link"
+                    data-testid="reader-share"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <Share2 className="h-4 w-4" />
+                  </button>
+                )}
+
+                {safeCanonicalHref && (
+                  <a
+                    href={safeCanonicalHref}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    aria-label="Open original article"
+                    title="Open original"
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  >
+                    <ExternalLink className="h-4 w-4" />
+                  </a>
+                )}
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={() => setTypographyOpen((v) => !v)}
+                    aria-label="Typography settings"
+                    aria-expanded={typographyOpen}
+                    title="Typography (Aa)"
+                    data-testid="reader-typography-toggle"
+                    className={[
+                      'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
+                      typographyOpen
+                        ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
+                        : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                    ].join(' ')}
+                  >
+                    <Type className="h-4 w-4" />
+                  </button>
+                  <TypographyPopover open={typographyOpen} />
+                </div>
+              </div>
+            </div>
+
+            <div className="h-[2px] w-full bg-transparent">
+              <div
+                className="h-full bg-[var(--accent-link)] transition-[width] duration-150"
+                style={{ width: `${Math.round(scrollProgress * 100)}%` }}
+              />
+            </div>
+          </header>
+
+          {/* Pure Un-Boxed Full-Height Reading Canvas */}
+          <main className="flex-1">
+            <article
+              ref={articleRef}
+              data-testid="editorial-article"
+              className="mx-auto w-full max-w-[680px] px-6 pb-24 pt-10 sm:px-8 sm:pt-12"
+            >
+              <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
+                <div className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent-link)]">
+                  {previewPublisher}
+                </div>
+
+                <h1 className="mt-2.5 font-editorial text-[32px] font-bold leading-[1.15] tracking-[-0.025em] text-[var(--reader-ink)] sm:text-[40px]">
+                  {previewTitle}
+                </h1>
+
+                <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] text-[var(--reader-muted)]">
+                  {previewAuthors.length > 0 && (
+                    <>
+                      <span className="font-medium text-[var(--text-secondary)]">
+                        {previewAuthors.join(', ')}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
+                  <span>{previewMinutes} min read</span>
+                  {previewPublishDate && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{previewPublishDate}</span>
+                    </>
+                  )}
+                </div>
+              </header>
+
+              {previewHeroUrl && (
+                <figure className="mb-8 overflow-hidden rounded-xl bg-[var(--bg-subtle)] ring-1 ring-inset ring-black/6 dark:ring-white/10">
+                  <img
+                    src={previewHeroUrl}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onError={() => setHeroImageIdx((idx) => idx + 1)}
+                    className="mx-auto block max-h-[420px] w-full object-cover"
+                  />
+                </figure>
+              )}
+
+              {previewBlocks.length > 0 ? (
+                <div
+                  className={fontClass}
+                  style={{
+                    fontSize: `${readerSettings.fontSize}px`,
+                    lineHeight: readerSettings.lineHeight,
+                  }}
+                >
+                  <BlockRenderer
+                    blocks={previewBlocks}
+                    annotations={[]}
+                    locatorAliases={previewData?.sidecar?.locator_aliases}
+                    onHighlightClick={() => {}}
+                  />
+                </div>
+              ) : (
+                <div className="space-y-5">
+                  {previewSummary && (
+                    <p
+                      className={`${fontClass} text-[var(--reader-ink)]`}
+                      style={{
+                        fontSize: `${readerSettings.fontSize}px`,
+                        lineHeight: readerSettings.lineHeight,
+                      }}
+                    >
+                      {previewSummary}
+                    </p>
+                  )}
+                  <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70 px-5 py-4 text-sm text-[var(--text-secondary)]">
+                    <p>Full text preview is not available directly for this publisher.</p>
+                    {safeCanonicalHref && (
+                      <a
+                        href={safeCanonicalHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="mt-3 inline-flex items-center gap-1.5 font-semibold text-[var(--accent-link)] hover:underline"
+                      >
+                        Read on {previewPublisher}
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Subtle Footer Prompt: Save to unlock Highlights & Notebook */}
+              <footer className="mt-14 flex flex-wrap items-center justify-between gap-4 border-t border-[var(--border-hairline)] pt-6">
+                <p className="text-xs text-[var(--text-muted)]">
+                  Save to your Queue to highlight passages and capture notes in Notebook.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveDiscoverPreviewToQueue()}
+                  disabled={savingPreviewToQueue}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[var(--text-primary)] px-3.5 text-xs font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <Bookmark className="h-3.5 w-3.5" />
+                  <span>Save to Queue</span>
+                </button>
+              </footer>
+            </article>
+          </main>
+        </div>
+
+        <SaveUrlModal
+          open={saveModalOpen}
+          onClose={() => setSaveModalOpen(false)}
+          onSaved={(_savedItem, deduplicated) => {
+            showToast(deduplicated ? 'Already in your library' : 'Saved to Queue');
+            if (!deduplicated && typeof queueUnreadCount === 'number') {
+              setQueueUnreadCount(queueUnreadCount + 1);
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
   if (error || !item || !content) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-[var(--reader-canvas)] p-6">
-        <div className="rp-card max-w-md p-7 text-center shadow-sm">
+        <div className="max-w-md text-center">
           <p className="text-sm font-semibold text-[var(--text-primary)]">
             {error || 'Article not found.'}
           </p>
           <button
             type="button"
             onClick={() => navigate('/queue')}
-            className="mt-4 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-card)]"
+            className="mt-4 rounded-full bg-[var(--text-primary)] px-4 py-2 text-xs font-semibold text-[var(--bg-canvas)]"
           >
             Back to Queue
           </button>
@@ -589,6 +1056,7 @@ export function ReaderPage() {
   const readingMinutes = estimateReadingMinutes(item.article);
   const publishDate = formatPublishDate(item.article.published_at);
   const publisher = item.article.source_domain.replace(/^www\./, '');
+  const safeArticleHref = sanitizeLinkHref(item.article.canonical_url);
 
   return (
     <div
@@ -602,6 +1070,7 @@ export function ReaderPage() {
         desktopOpen={desktopSidebarOpen}
         mobileOpen={mobileSidebarOpen}
         queueUnreadCount={queueUnreadCount}
+        notebookEntryCount={notebookEntryCount}
         onCollapseDesktop={() => setDesktopSidebarOpen(false)}
         onCloseMobile={() => setMobileSidebarOpen(false)}
         onSaveUrl={() => setSaveModalOpen(true)}
@@ -610,7 +1079,7 @@ export function ReaderPage() {
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Clean Horizontal Sticky Top Reader Utility Bar */}
         <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
-          <div className="mx-auto flex h-14 max-w-[1180px] items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex h-14 items-center justify-between gap-3 px-4 sm:px-6">
             {/* Left: Sidebar Toggle + Back to Queue */}
             <div className="flex shrink-0 items-center gap-1.5">
               <button
@@ -650,255 +1119,269 @@ export function ReaderPage() {
               </button>
             </div>
 
-          {/* Center: Compact article title + publisher */}
-          <div className="hidden min-w-0 flex-1 text-center md:block">
-            <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-              {item.article.title}
+            {/* Center: Compact article title + publisher */}
+            <div className="hidden min-w-0 flex-1 text-center md:block">
+              <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                {item.article.title}
+              </div>
+              <div className="truncate text-[11px] text-[var(--text-muted)]">
+                {publisher}
+              </div>
             </div>
-            <div className="truncate text-[11px] text-[var(--text-muted)]">
-              {publisher}
-            </div>
-          </div>
 
-          {/* Right: Reader Actions + Typography + Notebook */}
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              onClick={() => void handleToggleArchive()}
-              aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
-              title={item.state === 'archive' ? 'Move to Queue (E)' : 'Archive (E)'}
-              data-testid="reader-archive"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              {item.state === 'archive' ? (
-                <ArchiveRestore className="h-4 w-4" />
-              ) : (
-                <Archive className="h-4 w-4" />
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleToggleFavorite()}
-              aria-label={item.is_favorite ? 'Remove favorite' : 'Favorite'}
-              title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
-              data-testid="reader-favorite"
-              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-            >
-              <Star
-                className={[
-                  'h-4 w-4',
-                  item.is_favorite ? 'fill-amber-400 text-amber-400' : '',
-                ].join(' ')}
-              />
-            </button>
-
-            {sanitizeLinkHref(item.article.canonical_url) && (
-              <a
-                href={sanitizeLinkHref(item.article.canonical_url)!}
-                target="_blank"
-                rel="noopener noreferrer"
-                aria-label="Open original article"
-                title="Open original"
-                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-              >
-                <ExternalLink className="h-4 w-4" />
-              </a>
-            )}
-
-            <div className="relative">
+            {/* Right: Reader Actions + Share + Typography + Notebook */}
+            <div className="flex shrink-0 items-center gap-1">
               <button
                 type="button"
-                onMouseDown={(e) => e.stopPropagation()}
-                onClick={() => setTypographyOpen((v) => !v)}
-                aria-label="Typography settings"
-                aria-expanded={typographyOpen}
-                title="Typography (Aa)"
-                data-testid="reader-typography-toggle"
-                className={[
-                  'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
-                  typographyOpen
-                    ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
-                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
-                ].join(' ')}
+                onClick={() => void handleToggleArchive()}
+                aria-label={item.state === 'archive' ? 'Move to Queue' : 'Archive'}
+                title={item.state === 'archive' ? 'Move to Queue (E)' : 'Archive (E)'}
+                data-testid="reader-archive"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               >
-                <Type className="h-4 w-4" />
+                {item.state === 'archive' ? (
+                  <ArchiveRestore className="h-4 w-4" />
+                ) : (
+                  <Archive className="h-4 w-4" />
+                )}
               </button>
-              <TypographyPopover open={typographyOpen} />
-            </div>
 
-            <button
-              type="button"
-              onClick={toggleNotebook}
-              aria-label="Toggle Notebook"
-              aria-pressed={notebookOpen}
-              data-testid="reader-top-notebook-toggle"
-              className={[
-                'ml-1 inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors',
-                notebookOpen
-                  ? 'bg-[var(--accent-link)] text-white'
-                  : 'border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
-              ].join(' ')}
-            >
-              <NotebookPen className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Notebook</span>
-              {annotations.length > 0 && (
-                <span
+              <button
+                type="button"
+                onClick={() => void handleToggleFavorite()}
+                aria-label={item.is_favorite ? 'Remove favorite' : 'Favorite'}
+                title={item.is_favorite ? 'Unfavorite' : 'Favorite'}
+                data-testid="reader-favorite"
+                className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Star
                   className={[
-                    'rounded-full px-1.5 py-0.5 text-[10.5px] font-bold tabular-nums leading-none',
-                    notebookOpen
-                      ? 'bg-white/20 text-white'
-                      : 'bg-[var(--badge-hl-bg)] text-[var(--badge-hl-fg)]',
+                    'h-4 w-4',
+                    item.is_favorite ? 'fill-amber-400 text-amber-400' : '',
+                  ].join(' ')}
+                />
+              </button>
+
+              {safeArticleHref && (
+                <button
+                  type="button"
+                  onClick={() => void handleShareLink(item.article.canonical_url)}
+                  aria-label="Share article link"
+                  title="Copy link"
+                  data-testid="reader-share"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <Share2 className="h-4 w-4" />
+                </button>
+              )}
+
+              {safeArticleHref && (
+                <a
+                  href={safeArticleHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="Open original article"
+                  title="Open original"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                >
+                  <ExternalLink className="h-4 w-4" />
+                </a>
+              )}
+
+              <div className="relative">
+                <button
+                  type="button"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onClick={() => setTypographyOpen((v) => !v)}
+                  aria-label="Typography settings"
+                  aria-expanded={typographyOpen}
+                  title="Typography (Aa)"
+                  data-testid="reader-typography-toggle"
+                  className={[
+                    'flex h-8 w-8 items-center justify-center rounded-full transition-colors',
+                    typographyOpen
+                      ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
+                      : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
                   ].join(' ')}
                 >
-                  {annotations.length}
-                </span>
-              )}
-            </button>
-          </div>
-        </div>
+                  <Type className="h-4 w-4" />
+                </button>
+                <TypographyPopover open={typographyOpen} />
+              </div>
 
-        {/* Thin reading progress bar along bottom edge */}
-        <div className="h-[2px] w-full bg-transparent">
-          <div
-            className="h-full bg-[var(--accent-link)] transition-[width] duration-150"
-            style={{ width: `${Math.round(scrollProgress * 100)}%` }}
-          />
-        </div>
-      </header>
-
-      {/* Main Workspace: Elevated Paper Card + Docked Notebook Card */}
-      <div className="mx-auto flex w-full max-w-[1180px] items-start justify-center gap-6 px-3 pb-24 pt-5 sm:px-6 sm:pt-8">
-        {/* Elevated Editorial Paper Sheet */}
-        <article
-          ref={articleRef}
-          data-testid="editorial-article"
-          className="min-w-0 w-full max-w-[740px] flex-1 rounded-2xl border border-[var(--border-hairline)] bg-[var(--reader-paper)] px-6 py-9 shadow-xs sm:px-14 sm:py-13"
-        >
-          {/* Editorial Masthead */}
-          <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
-            <div className="text-[11.5px] font-semibold uppercase tracking-[0.09em] text-[var(--accent-link)]">
-              {publisher}
-            </div>
-
-            <h1 className="mt-2.5 font-editorial text-[30px] font-bold leading-[1.15] tracking-[-0.025em] text-[var(--reader-ink)] sm:text-[38px]">
-              {item.article.title}
-            </h1>
-
-            <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] text-[var(--reader-muted)]">
-              {item.article.authors.length > 0 && (
-                <>
-                  <span className="font-medium text-[var(--text-secondary)]">
-                    {item.article.authors.join(', ')}
+              <button
+                type="button"
+                onClick={toggleNotebook}
+                aria-label="Toggle Notebook"
+                aria-pressed={notebookOpen}
+                data-testid="reader-top-notebook-toggle"
+                className={[
+                  'ml-1 inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-semibold transition-colors',
+                  notebookOpen
+                    ? 'bg-[var(--accent-link)] text-white'
+                    : 'border border-[var(--border-hairline)] bg-[var(--bg-card)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)]',
+                ].join(' ')}
+              >
+                <NotebookPen className="h-3.5 w-3.5" />
+                <span className="hidden sm:inline">Notebook</span>
+                {annotations.length > 0 && (
+                  <span
+                    className={[
+                      'rounded-full px-1.5 py-0.5 text-[10.5px] font-bold tabular-nums leading-none',
+                      notebookOpen
+                        ? 'bg-white/20 text-white'
+                        : 'bg-[var(--badge-hl-bg)] text-[var(--badge-hl-fg)]',
+                    ].join(' ')}
+                  >
+                    {annotations.length}
                   </span>
-                  <span aria-hidden="true">·</span>
-                </>
-              )}
-              <span>{readingMinutes} min read</span>
-              {publishDate && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{publishDate}</span>
-                </>
-              )}
+                )}
+              </button>
             </div>
-          </header>
+          </div>
 
-          {/* Canonical Blocks */}
-          <div
-            className={fontClass}
-            style={{
-              fontSize: `${readerSettings.fontSize}px`,
-              lineHeight: readerSettings.lineHeight,
-            }}
-          >
-            <BlockRenderer
-              blocks={content.blocks}
-              annotations={annotations}
-              locatorAliases={content.sidecar?.locator_aliases}
-              flashingAnnotationId={flashingAnnotationId}
-              onHighlightClick={(annotation, rect) => {
-                setSelectionAnchor(null);
-                setEditingHighlight({
-                  annotation,
-                  rect: {
-                    top: rect.top,
-                    left: rect.left,
-                    width: rect.width,
-                    bottom: rect.bottom,
-                  },
-                });
-              }}
+          {/* Thin reading progress bar along bottom edge */}
+          <div className="h-[2px] w-full bg-transparent">
+            <div
+              className="h-full bg-[var(--accent-link)] transition-[width] duration-150"
+              style={{ width: `${Math.round(scrollProgress * 100)}%` }}
             />
           </div>
-        </article>
+        </header>
 
-        {/* Docked Notebook Card (wide desktop) / Slide-over Drawer (narrow) */}
-        <NotebookDrawer
-          open={notebookOpen}
-          item={item}
-          blocks={content.blocks}
-          annotations={annotations}
-          focusedAnnotationId={focusedAnnotationId}
-          onClose={() => {
-            setNotebookOpen(false);
-            setFocusedAnnotationId(null);
-          }}
-          onExportMarkdown={() => void handleExportMarkdown()}
-          onSaveArticleNote={handleSaveArticleNote}
-          onSaveAnnotationNote={handleSaveAnnotationNote}
-          onDeleteAnnotation={handleDeleteAnnotation}
-          onCopyText={async (text, label) => {
-            await copyTextToClipboard(text);
-            showToast(label);
-          }}
-          onJumpToAnnotation={(ann) => triggerHighlightFlash(ann.id, ann.start_locator_id)}
-        />
-      </div>
+        {/* Main Workspace: Pure Un-Boxed Reading Canvas + Seamless Docked Notebook Column */}
+        <div className="flex flex-1 items-start">
+          <div className="min-w-0 flex-1">
+            <article
+              ref={articleRef}
+              data-testid="editorial-article"
+              className="mx-auto w-full max-w-[680px] px-6 pb-24 pt-10 sm:px-8 sm:pt-12"
+            >
+              {/* Editorial Masthead */}
+              <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
+                <div className="text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--accent-link)]">
+                  {publisher}
+                </div>
 
-      {/* Multi-Color ReaderPod Selection Pill */}
-      {selectionAnchor && (
-        <SelectionToolbar
-          rect={selectionAnchor.rect}
-          onHighlight={(color, style) =>
-            void createHighlightFromAnchor(selectionAnchor, { color, style })
-          }
-          onAddNote={() =>
-            void createHighlightFromAnchor(selectionAnchor, {
-              color: 'yellow',
-              style: 'highlight',
-              openNoteEditor: true,
-            })
-          }
-          onCopyQuote={async () => {
-            await copyTextToClipboard(selectionAnchor.quoted_text);
-            setSelectionAnchor(null);
-            window.getSelection()?.removeAllRanges();
-            showToast('Quote copied');
-          }}
-        />
-      )}
+                <h1 className="mt-2.5 font-editorial text-[32px] font-bold leading-[1.15] tracking-[-0.025em] text-[var(--reader-ink)] sm:text-[40px]">
+                  {item.article.title}
+                </h1>
 
-      {/* Existing Highlight Click-to-Edit Popover */}
-      {editingHighlight && (
-        <HighlightEditPopover
-          annotation={editingHighlight.annotation}
-          rect={editingHighlight.rect}
-          onEditNote={(ann) => {
-            setEditingHighlight(null);
-            setNotebookOpen(true);
-            setFocusedAnnotationId(ann.id);
-          }}
-          onChangeColor={(ann, color) => void handleChangeHighlightColor(ann, color)}
-          onToggleStyle={(ann, style) => void handleToggleHighlightStyle(ann, style)}
-          onCopy={async (ann) => {
-            await copyTextToClipboard(ann.quoted_text);
-            setEditingHighlight(null);
-            showToast('Quote copied');
-          }}
-          onDelete={(ann) => void handleDeleteAnnotation(ann.id)}
-        />
-      )}
+                <div className="mt-4 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13.5px] text-[var(--reader-muted)]">
+                  {item.article.authors.length > 0 && (
+                    <>
+                      <span className="font-medium text-[var(--text-secondary)]">
+                        {item.article.authors.join(', ')}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                    </>
+                  )}
+                  <span>{readingMinutes} min read</span>
+                  {publishDate && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span>{publishDate}</span>
+                    </>
+                  )}
+                </div>
+              </header>
+
+              {/* Canonical Blocks */}
+              <div
+                className={fontClass}
+                style={{
+                  fontSize: `${readerSettings.fontSize}px`,
+                  lineHeight: readerSettings.lineHeight,
+                }}
+              >
+                <BlockRenderer
+                  blocks={content.blocks}
+                  annotations={annotations}
+                  locatorAliases={content.sidecar?.locator_aliases}
+                  flashingAnnotationId={flashingAnnotationId}
+                  onHighlightClick={(annotation, rect) => {
+                    setSelectionAnchor(null);
+                    setEditingHighlight({
+                      annotation,
+                      rect: {
+                        top: rect.top,
+                        left: rect.left,
+                        width: rect.width,
+                        bottom: rect.bottom,
+                      },
+                    });
+                  }}
+                />
+              </div>
+            </article>
+          </div>
+
+          {/* Seamless Full-Height Docked Notebook Column (wide desktop) / Slide-Over Drawer (narrow) */}
+          <NotebookDrawer
+            open={notebookOpen}
+            item={item}
+            blocks={content.blocks}
+            annotations={annotations}
+            focusedAnnotationId={focusedAnnotationId}
+            onClose={() => {
+              setNotebookOpen(false);
+              setFocusedAnnotationId(null);
+            }}
+            onExportMarkdown={() => void handleExportMarkdown()}
+            onSaveArticleNote={handleSaveArticleNote}
+            onSaveAnnotationNote={handleSaveAnnotationNote}
+            onDeleteAnnotation={handleDeleteAnnotation}
+            onCopyText={async (text, label) => {
+              await copyTextToClipboard(text);
+              showToast(label);
+            }}
+            onJumpToAnnotation={(ann) => triggerHighlightFlash(ann.id, ann.start_locator_id)}
+          />
+        </div>
+
+        {/* Multi-Color ReaderPod Selection Pill */}
+        {selectionAnchor && (
+          <SelectionToolbar
+            rect={selectionAnchor.rect}
+            onHighlight={(color, style) =>
+              void createHighlightFromAnchor(selectionAnchor, { color, style })
+            }
+            onAddNote={() =>
+              void createHighlightFromAnchor(selectionAnchor, {
+                color: 'yellow',
+                style: 'highlight',
+                openNoteEditor: true,
+              })
+            }
+            onCopyQuote={async () => {
+              await copyTextToClipboard(selectionAnchor.quoted_text);
+              setSelectionAnchor(null);
+              window.getSelection()?.removeAllRanges();
+              showToast('Quote copied');
+            }}
+          />
+        )}
+
+        {/* Existing Highlight Click-to-Edit Popover */}
+        {editingHighlight && (
+          <HighlightEditPopover
+            annotation={editingHighlight.annotation}
+            rect={editingHighlight.rect}
+            onEditNote={(ann) => {
+              setEditingHighlight(null);
+              setNotebookOpen(true);
+              setFocusedAnnotationId(ann.id);
+            }}
+            onChangeColor={(ann, color) => void handleChangeHighlightColor(ann, color)}
+            onToggleStyle={(ann, style) => void handleToggleHighlightStyle(ann, style)}
+            onCopy={async (ann) => {
+              await copyTextToClipboard(ann.quoted_text);
+              setEditingHighlight(null);
+              showToast('Quote copied');
+            }}
+            onDelete={(ann) => void handleDeleteAnnotation(ann.id)}
+          />
+        )}
       </div>
 
       <SaveUrlModal

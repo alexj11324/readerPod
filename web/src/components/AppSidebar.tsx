@@ -1,8 +1,8 @@
 import { Link, NavLink } from 'react-router-dom';
 import {
   Archive,
+  BookOpenText,
   Compass,
-  Highlighter,
   Layers,
   Monitor,
   Moon,
@@ -10,7 +10,6 @@ import {
   Plus,
   Rss,
   Search,
-  Star,
   Sun,
   X,
 } from 'lucide-react';
@@ -26,8 +25,7 @@ export const PRIMARY_NAV = [
 ] as const;
 
 export const LIBRARY_NAV = [
-  { to: '/favorites', label: 'Favorites', icon: Star },
-  { to: '/highlights', label: 'Highlights', icon: Highlighter },
+  { to: '/highlights', label: 'Notebook', icon: BookOpenText },
   { to: '/archive', label: 'Archive', icon: Archive },
 ] as const;
 
@@ -41,23 +39,26 @@ export interface AppSidebarProps {
   desktopOpen: boolean;
   mobileOpen: boolean;
   queueUnreadCount: number | null;
+  notebookEntryCount: number | null;
   onCollapseDesktop: () => void;
   onCloseMobile: () => void;
   onSaveUrl: () => void;
 }
 
 /**
- * Canonical ReaderPod Desktop Left-Sidebar & Responsive Slide-Over Drawer.
+ * Canonical ReaderPod Desktop Left-Sidebar & Responsive Slide-Over Drawer,
+ * aligned with ReaderPod's own `iPadRootSplitView.swift` (`Reading` + `Library`).
  *
  * - Cool Apple/iPadOS neutral rail (`#F5F5F7` Light / `#141416` Dark) with 1px hairline separation.
- * - Strict 4-tab primary order (`Discover`, `Feeds`, `Queue`, `Search`) per AGENTS.md §1.
- * - Secondary `LIBRARY` section (`Favorites`, `Highlights`, `Archive`).
+ * - `READING`: exact 4 canonical tabs (`Discover`, `Feeds`, `Queue`, `Search`) per AGENTS.md §1.
+ * - `LIBRARY`: `Notebook` (live highlights+notes count) and `Archive`.
  * - Single mounted `<aside>` element across desktop and mobile to prevent duplicate DOM nodes.
  */
 export function AppSidebar({
   desktopOpen,
   mobileOpen,
   queueUnreadCount,
+  notebookEntryCount,
   onCollapseDesktop,
   onCloseMobile,
   onSaveUrl,
@@ -131,8 +132,8 @@ export function AppSidebar({
           </button>
         </div>
 
-        {/* Primary Rail CTA: Full-width + Save URL */}
-        <div className="px-3 pb-3 pt-1.5">
+        {/* Primary Rail CTA: Clean full-width + Save Link */}
+        <div className="px-3 pb-3.5 pt-1.5">
           <button
             type="button"
             onClick={() => {
@@ -140,16 +141,19 @@ export function AppSidebar({
               onSaveUrl();
             }}
             data-testid="sidebar-save-url"
-            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--text-primary)] px-3 text-[13px] font-semibold text-[var(--bg-canvas)] shadow-xs transition-all hover:opacity-90 active:scale-[0.98]"
+            className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-xl bg-[var(--text-primary)] px-3 text-[13px] font-semibold text-[var(--bg-canvas)] transition-opacity hover:opacity-90 active:scale-[0.98]"
           >
             <Plus className="h-3.5 w-3.5 stroke-[2.5]" />
-            <span>Save URL</span>
+            <span>Save Link</span>
           </button>
         </div>
 
-        {/* Scrollable Navigation Sections */}
+        {/* Scrollable Navigation Sections (`iPadRootSplitView.swift`: Reading + Library) */}
         <div className="flex-1 overflow-y-auto px-2.5 pb-4">
-          {/* Primary 4 Canonical Tabs (AGENTS.md §1) */}
+          {/* Primary Section: READING (exact 4 canonical tabs per AGENTS.md §1) */}
+          <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-faint)]">
+            Reading
+          </div>
           <nav
             aria-label="Primary navigation"
             data-testid="sidebar-primary-nav"
@@ -214,7 +218,7 @@ export function AppSidebar({
             ))}
           </nav>
 
-          {/* Secondary Library Section */}
+          {/* Secondary Section: LIBRARY (`Notebook` + `Archive` matching iPadRootSplitView.swift) */}
           <div className="mt-6">
             <div className="mb-1.5 px-2.5 text-[10.5px] font-semibold uppercase tracking-[0.07em] text-[var(--text-faint)]">
               Library
@@ -232,7 +236,7 @@ export function AppSidebar({
                   data-testid={`nav-${label.toLowerCase()}`}
                   className={({ isActive }) =>
                     [
-                      'group flex h-9 items-center gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-all',
+                      'group flex h-9 items-center justify-between gap-2.5 rounded-[10px] px-2.5 text-[13.5px] transition-all',
                       isActive
                         ? 'bg-[var(--bg-active)] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(0,0,0,0.06)] ring-1 ring-[var(--border-hairline)]'
                         : 'font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-primary)]',
@@ -241,15 +245,33 @@ export function AppSidebar({
                 >
                   {({ isActive }) => (
                     <>
-                      <Icon
-                        className={[
-                          'h-4 w-4 shrink-0 stroke-[1.9] transition-colors',
-                          isActive
-                            ? 'text-[var(--accent-link)]'
-                            : 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
-                        ].join(' ')}
-                      />
-                      <span className="truncate">{label}</span>
+                      <span className="flex min-w-0 items-center gap-2.5">
+                        <Icon
+                          className={[
+                            'h-4 w-4 shrink-0 stroke-[1.9] transition-colors',
+                            isActive
+                              ? 'text-[var(--accent-link)]'
+                              : 'text-[var(--text-muted)] group-hover:text-[var(--text-primary)]',
+                          ].join(' ')}
+                        />
+                        <span className="truncate">{label}</span>
+                      </span>
+
+                      {to === '/highlights' &&
+                        typeof notebookEntryCount === 'number' &&
+                        notebookEntryCount > 0 && (
+                          <span
+                            data-testid="nav-notebook-count"
+                            className={[
+                              'inline-flex min-w-[20px] shrink-0 items-center justify-center rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums leading-none',
+                              isActive
+                                ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
+                                : 'bg-[var(--bg-sidebar-control)] text-[var(--text-secondary)]',
+                            ].join(' ')}
+                          >
+                            {notebookEntryCount}
+                          </span>
+                        )}
                     </>
                   )}
                 </NavLink>

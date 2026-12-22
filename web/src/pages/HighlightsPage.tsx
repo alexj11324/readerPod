@@ -173,14 +173,14 @@ export function HighlightsPage() {
   }, [groups, entries.length]);
 
   return (
-    <AppShell>
+    <AppShell notebookEntryCount={loading ? undefined : totalCount}>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5">
-          <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
-            Highlights
+          <h1 className="text-[28px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
+            Notebook
           </h1>
           {!loading && (
-            <span className="text-xs font-semibold tabular-nums text-[var(--text-faint)]">
+            <span className="text-[13px] font-medium tabular-nums text-[var(--text-faint)]">
               {totalCount}
             </span>
           )}

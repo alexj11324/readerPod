@@ -113,9 +113,9 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders canonical 4-tab primary nav in exact order, secondary LIBRARY links, live Queue pill, and zero top floating tab bar', () => {
+  it('renders canonical 4-tab READING nav, iPadRootSplitView LIBRARY links (Notebook + Archive), live pills, and zero top floating tab bar', () => {
     renderWithProviders(
-      <AppShell queueUnreadCount={4}>
+      <AppShell queueUnreadCount={4} notebookEntryCount={7}>
         <h1>Queue</h1>
       </AppShell>,
       '/queue',
@@ -140,20 +140,24 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
       'nav-search',
     ]);
 
-    // Live Queue unread badge pill
+    // Live Queue unread badge pill + Notebook count pill
     expect(screen.getByTestId('nav-queue-count')).toHaveTextContent('4');
+    expect(screen.getByTestId('nav-notebook-count')).toHaveTextContent('7');
 
-    // Secondary LIBRARY section links
+    // Secondary LIBRARY section links aligned with iPadRootSplitView.swift (Notebook + Archive)
     const libraryNav = screen.getByTestId('sidebar-library-nav');
     const libraryLinks = within(libraryNav).getAllByRole('link');
     expect(libraryLinks.map((el) => el.getAttribute('href'))).toEqual([
-      '/favorites',
       '/highlights',
       '/archive',
     ]);
+    expect(libraryLinks.map((el) => el.getAttribute('data-testid'))).toEqual([
+      'nav-notebook',
+      'nav-archive',
+    ]);
 
     // Sidebar CTA + bottom footer theme toggle + upward-opening account menu
-    expect(within(sidebar).getByTestId('sidebar-save-url')).toHaveTextContent('Save URL');
+    expect(within(sidebar).getByTestId('sidebar-save-url')).toHaveTextContent('Save Link');
     expect(within(sidebar).getByTestId('theme-toggle-light')).toBeInTheDocument();
     expect(within(sidebar).getByTestId('theme-toggle-dark')).toBeInTheDocument();
     expect(within(sidebar).getByTestId('theme-toggle-system')).toBeInTheDocument();
@@ -171,13 +175,14 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
 
   it('hides Queue unread count pill when count is 0', () => {
     renderWithProviders(
-      <AppShell queueUnreadCount={0}>
+      <AppShell queueUnreadCount={0} notebookEntryCount={0}>
         <h1>Queue</h1>
       </AppShell>,
       '/queue',
     );
 
     expect(screen.queryByTestId('nav-queue-count')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('nav-notebook-count')).not.toBeInTheDocument();
   });
 
   it('collapses and expands desktop sidebar via toggle button and `[` shortcut, ignoring editable inputs', async () => {
@@ -263,7 +268,7 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
                 <Route
                   path="/queue"
                   element={
-                    <AppShell queueUnreadCount={2}>
+                    <AppShell queueUnreadCount={2} notebookEntryCount={0}>
                       <LocationEcho />
                       <input aria-label="Text input" />
                       <textarea aria-label="Note textarea" />
@@ -280,7 +285,7 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
                 <Route
                   path="/search"
                   element={
-                    <AppShell queueUnreadCount={2}>
+                    <AppShell queueUnreadCount={2} notebookEntryCount={0}>
                       <LocationEcho />
                       <input data-testid="search-library-input" aria-label="Search your library" />
                     </AppShell>
@@ -336,7 +341,7 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
                 <Route
                   path="/feeds"
                   element={
-                    <AppShell queueUnreadCount={1}>
+                    <AppShell queueUnreadCount={1} notebookEntryCount={0}>
                       <LocationEcho />
                     </AppShell>
                   }
@@ -344,7 +349,7 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
                 <Route
                   path="/search"
                   element={
-                    <AppShell queueUnreadCount={1}>
+                    <AppShell queueUnreadCount={1} notebookEntryCount={0}>
                       <LocationEcho />
                     </AppShell>
                   }
@@ -392,6 +397,9 @@ describe('Desktop Left-Sidebar AppShell & ReaderPage integration', () => {
     await waitFor(() => {
       expect(screen.getByTestId('nav-queue-count')).toHaveTextContent('2');
     });
+
+    // Queue must NOT render redundant inline URL input bar (Save Link lives in left sidebar)
+    expect(screen.queryByTestId('quick-save-url-input')).not.toBeInTheDocument();
 
     // Apply PDF content type filter (returns 0 items) — global Queue unread badge must stay 2!
     await user.selectOptions(screen.getByLabelText('Content type filter'), 'pdf');

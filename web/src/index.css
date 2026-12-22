@@ -33,8 +33,8 @@
   --toast-fg: #FAFAFA;
   --toast-action: #6BB8FF;
 
-  /* Reader editorial sheet tokens (cool Apple/iPadOS neutral, zero warm beige) */
-  --reader-canvas: #F8F8FA;
+  /* Pure full-height reading canvas (un-boxed editorial sheet) */
+  --reader-canvas: #FFFFFF;
   --reader-paper: #FFFFFF;
   --reader-ink: #1C1B19;
   --reader-muted: #6D6A66;
@@ -97,7 +97,7 @@
   --toast-action: #6BB8FF;
 
   --reader-canvas: #0B0B0D;
-  --reader-paper: #141416;
+  --reader-paper: #0B0B0D;
   --reader-ink: #ECECE9;
   --reader-muted: #9898A0;
 
@@ -126,20 +126,25 @@
 }
 
 .reader-surface-sepia {
-  --reader-canvas: #EDE5D5;
+  --reader-canvas: #F8F3E8;
   --reader-paper: #F8F3E8;
   --reader-ink: #2C241B;
   --reader-muted: #766859;
-  --bg-canvas: #EDE5D5;
+  --bg-canvas: #F8F3E8;
   --bg-card: #F8F3E8;
-  --bg-topbar: rgba(237, 229, 213, 0.90);
+  --bg-topbar: rgba(248, 243, 232, 0.92);
 }
 
 .reader-surface-paper {
-  --reader-canvas: #F8F8FA;
+  --reader-canvas: #FFFFFF;
   --reader-paper: #FFFFFF;
   --reader-ink: #1C1B19;
   --reader-muted: #6D6A66;
+}
+
+::selection {
+  background-color: var(--accent-link-bg);
+  color: inherit;
 }
 
 html, body {

@@ -30,6 +30,8 @@ export interface SidebarContextValue {
   toggleDesktopSidebar: () => void;
   queueUnreadCount: number | null;
   setQueueUnreadCount: (count: number | null) => void;
+  notebookEntryCount: number | null;
+  setNotebookEntryCount: (count: number | null) => void;
 }
 
 const SidebarContext = createContext<SidebarContextValue | null>(null);
@@ -49,6 +51,7 @@ function readStoredSidebarOpen(): boolean {
 export function SidebarProvider({ children }: { children: React.ReactNode }) {
   const [desktopOpen, setDesktopOpenState] = useState<boolean>(readStoredSidebarOpen);
   const [queueUnreadCount, setQueueUnreadCount] = useState<number | null>(null);
+  const [notebookEntryCount, setNotebookEntryCount] = useState<number | null>(null);
 
   const setDesktopOpen = useCallback((next: boolean) => {
     setDesktopOpenState(next);
@@ -78,8 +81,10 @@ export function SidebarProvider({ children }: { children: React.ReactNode }) {
       toggleDesktopSidebar,
       queueUnreadCount,
       setQueueUnreadCount,
+      notebookEntryCount,
+      setNotebookEntryCount,
     }),
-    [desktopOpen, setDesktopOpen, toggleDesktopSidebar, queueUnreadCount],
+    [desktopOpen, setDesktopOpen, toggleDesktopSidebar, queueUnreadCount, notebookEntryCount],
   );
 
   return <SidebarContext.Provider value={value}>{children}</SidebarContext.Provider>;
@@ -93,6 +98,7 @@ export function useSidebar(): SidebarContextValue {
   const ctx = useContext(SidebarContext);
   const [localOpen, setLocalOpen] = useState<boolean>(readStoredSidebarOpen);
   const [localUnread, setLocalUnread] = useState<number | null>(null);
+  const [localNotebook, setLocalNotebook] = useState<number | null>(null);
 
   const setLocalDesktopOpen = useCallback((next: boolean) => {
     setLocalOpen(next);
@@ -123,5 +129,7 @@ export function useSidebar(): SidebarContextValue {
     toggleDesktopSidebar: toggleLocalDesktop,
     queueUnreadCount: localUnread,
     setQueueUnreadCount: setLocalUnread,
+    notebookEntryCount: localNotebook,
+    setNotebookEntryCount: setLocalNotebook,
   };
 }
