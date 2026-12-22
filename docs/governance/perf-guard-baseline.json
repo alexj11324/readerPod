@@ -5,14 +5,14 @@
     "direct_boto3_client": 3,
     "edge_asset_django_hop": 0,
     "io_inside_atomic_tx": 12,
-    "loop_save_or_create": 27,
+    "loop_save_or_create": 22,
     "python_syntax_error": 0,
     "read_path_sync_saas_rpc": 1,
     "temp_patch_expired_or_malformed": 0,
-    "undeferred_content_json": 35,
+    "undeferred_content_json": 18,
     "worker_hardcoded_primary_container": 13
   },
-  "total_debt": 91,
+  "total_debt": 69,
   "counts": {
     "direct_boto3_client": {
       "backend/apps/audio/service.py": 1,
@@ -28,7 +28,6 @@
       "backend/apps/sync/service.py": 1
     },
     "loop_save_or_create": {
-      "backend/apps/audio/api.py": 1,
       "backend/apps/audio/service.py": 3,
       "backend/apps/discovery/author_api.py": 1,
       "backend/apps/discovery/catalog_sync_api.py": 3,
@@ -37,7 +36,6 @@
       "backend/apps/discovery/service.py": 3,
       "backend/apps/discovery/supply.py": 4,
       "backend/apps/extended/service.py": 1,
-      "backend/apps/library/api.py": 4,
       "backend/apps/sync/service.py": 1,
       "backend/apps/translation/service.py": 1
     },
@@ -47,14 +45,10 @@
     },
     "temp_patch_expired_or_malformed": {},
     "undeferred_content_json": {
-      "backend/apps/ai_companion/service.py": 2,
-      "backend/apps/audio/api.py": 3,
-      "backend/apps/audio/service.py": 4,
       "backend/apps/discovery/registry.py": 1,
       "backend/apps/discovery/service.py": 3,
       "backend/apps/extended/service.py": 2,
       "backend/apps/ingestion/internal_api.py": 1,
-      "backend/apps/library/api.py": 8,
       "backend/apps/library/import_processing.py": 1,
       "backend/apps/library/management/commands/migrate_content_markdown.py": 2,
       "backend/apps/sync/service.py": 7,
