@@ -20,6 +20,7 @@ echo "==> Running L1 Golden Extraction Regression, Markdown-v1 Conformance & Ant
 node --import ./workers/__tests__/ts-loader.mjs \
   --test \
   ./workers/__tests__/golden-extraction-corpus.test.mjs \
+  ./workers/__tests__/extract-inline-comments-avatars-cover.test.mjs \
   ./workers/__tests__/markdown-content.test.mjs \
   ./workers/__tests__/table-cell-links.test.mjs \
   ./workers/__tests__/feed-summary-links.test.mjs \
