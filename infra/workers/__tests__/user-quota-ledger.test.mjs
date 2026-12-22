@@ -7,22 +7,29 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIER_QUOTA_POLICIES,
   NON_PRO_TIER_CACHE_TTL_MS,
+  PRO_FRONTIER_TTS_MONTHLY_MS,
+  PRO_FRONTIER_TTS_MONTHLY_SECONDS,
   QUOTA_DEGRADED_HEADER,
   QUOTA_DEGRADED_MISSING_RC_SECRET,
   REQUIRED_QUOTA_CLOUDFLARE_SECRETS,
   SHORT_NON_PRO_TIER_CACHE_TTL_MS,
   STALE_RESERVATION_TTL_MS,
+  TRIAL_FRONTIER_TTS_MONTHLY_SECONDS,
   UserQuotaLedgerCore,
   UserQuotaLedgerDO,
   buildQuotaErrorResponse,
+  enforceEdgeMcpDailyQuota,
   enforceEdgeUserQuota,
+  estimateFrontierTtsDurationMs,
   estimateQuotaCostMicroUsd,
   invalidateQuotaTierCache,
   invalidateShortPaidTierCache,
   reconcileEdgeUserQuota,
   resolveAuthoritativePaidTier,
+  resolveQuotaPoliciesFromEnv,
   utf8ByteLength,
 } from "../user-quota-do.ts";
+import { handleMcpRequest } from "../mcp-server.ts";
 import {
   EDGE_SKU_REGISTRY,
   EdgeBudgetAdmissionError,
@@ -32,7 +39,13 @@ import {
   reconcileEdgeAdmission,
   resetDefaultEdgeBudgetGuard,
 } from "../cost-budget-guard.ts";
-import worker, { handleCachedTtsSynthesize, setClerkJwtVerifierForTests, setContainerFetchForTests } from "../index.ts";
+import worker, {
+  handleCachedTtsSynthesize,
+  handleLiveBlockTranslation,
+  handleLiveBlockTranslationStream,
+  setClerkJwtVerifierForTests,
+  setContainerFetchForTests,
+} from "../index.ts";
 import { existingOwnerReceipt } from "./authenticated-product-fixture.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -43,6 +56,8 @@ class InMemoryQuotaStore {
     this.trial = null;
     this.cachedTier = null;
     this.reservations = new Map();
+    this.translationArticles = new Map(); // `${period}\u0000${articleKey}` -> { period, articleKey, status, createdAtMs, updatedAtMs }
+    this.mcpDaily = new Map(); // day -> count
   }
   getTrialState() {
     return this.trial;
@@ -68,7 +83,22 @@ class InMemoryQuotaStore {
       if (row.status === "reserved" && row.createdAtMs < cutoffMs) {
         row.status = "released";
         row.settledMicroUsd = 0;
+        row.actualDurationMs = 0;
         row.updatedAtMs = nowMs;
+      }
+    }
+    for (const [key, entry] of this.translationArticles.entries()) {
+      if (entry.status === "reserved" && entry.createdAtMs < cutoffMs) {
+        const hasOtherActive = [...this.reservations.values()].some(
+          (r) =>
+            r.period === entry.period &&
+            r.capability === "translation" &&
+            r.articleKey === entry.articleKey &&
+            (r.status === "reserved" || r.status === "settled")
+        );
+        if (!hasOtherActive) {
+          this.translationArticles.delete(key);
+        }
       }
     }
   }
@@ -84,23 +114,111 @@ class InMemoryQuotaStore {
     }
     return { dailyMicroUsd, monthlyMicroUsd };
   }
+  countTranslatedArticles(period) {
+    let count = 0;
+    for (const entry of this.translationArticles.values()) {
+      if (entry.period === period && (entry.status === "reserved" || entry.status === "settled")) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  hasTranslatedArticle(period, articleKey) {
+    const entry = this.translationArticles.get(`${period}\u0000${articleKey}`);
+    return Boolean(entry && (entry.status === "reserved" || entry.status === "settled"));
+  }
+  countMonthlyCapabilityUsage(period, capability) {
+    let count = 0;
+    for (const row of this.reservations.values()) {
+      if (row.period === period && row.capability === capability && (row.status === "reserved" || row.status === "settled")) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+  sumMonthlyFrontierTtsMs(period) {
+    let totalMs = 0;
+    for (const row of this.reservations.values()) {
+      if (row.period !== period || row.capability !== "tts_frontier") continue;
+      if (row.status !== "reserved" && row.status !== "settled") continue;
+      totalMs +=
+        row.status === "settled"
+          ? (row.actualDurationMs ?? row.estimatedDurationMs ?? 0)
+          : (row.estimatedDurationMs ?? 0);
+    }
+    return totalMs;
+  }
+  getDailyMcpCount(day) {
+    return this.mcpDaily.get(day) ?? 0;
+  }
+  incrementDailyMcpCount(day) {
+    const next = (this.mcpDaily.get(day) ?? 0) + 1;
+    this.mcpDaily.set(day, next);
+    return next;
+  }
   insertReservation(row) {
     this.reservations.set(row.reservationId, {
       ...row,
+      estimatedDurationMs: row.estimatedDurationMs ?? 0,
+      actualDurationMs: null,
+      articleKey: row.articleKey ?? null,
       status: "reserved",
       settledMicroUsd: null,
       actualUnits: null,
       createdAtMs: row.nowMs,
       updatedAtMs: row.nowMs,
     });
+    if (row.capability === "translation" && row.articleKey) {
+      const key = `${row.period}\u0000${row.articleKey}`;
+      if (!this.translationArticles.has(key)) {
+        this.translationArticles.set(key, {
+          period: row.period,
+          articleKey: row.articleKey,
+          status: "reserved",
+          createdAtMs: row.nowMs,
+          updatedAtMs: row.nowMs,
+        });
+      }
+    }
   }
-  reconcileReservation({ reservationId, succeeded, actualMicroUsd, actualUnits, nowMs }) {
+  reconcileReservation({ reservationId, succeeded, actualMicroUsd, actualUnits, actualAudioDurationMs, nowMs }) {
     const row = this.reservations.get(reservationId);
     if (!row || row.status !== "reserved") return false;
     row.status = succeeded ? "settled" : "released";
     row.settledMicroUsd = succeeded ? Math.max(0, Math.round(actualMicroUsd ?? row.reservedMicroUsd)) : 0;
     row.actualUnits = actualUnits ?? null;
+    row.actualDurationMs = succeeded
+      ? actualAudioDurationMs !== undefined
+        ? Math.max(0, Math.round(actualAudioDurationMs))
+        : actualUnits !== undefined && row.capability === "tts_frontier"
+          ? estimateFrontierTtsDurationMs(actualUnits)
+          : (row.estimatedDurationMs ?? 0)
+      : 0;
     row.updatedAtMs = nowMs;
+    if (row.capability === "translation" && row.articleKey) {
+      const key = `${row.period}\u0000${row.articleKey}`;
+      if (succeeded) {
+        const entry = this.translationArticles.get(key);
+        if (entry) {
+          entry.status = "settled";
+          entry.updatedAtMs = nowMs;
+        }
+      } else {
+        const hasOtherActive = [...this.reservations.values()].some(
+          (r) =>
+            r.period === row.period &&
+            r.capability === "translation" &&
+            r.articleKey === row.articleKey &&
+            (r.status === "reserved" || r.status === "settled")
+        );
+        if (!hasOtherActive) {
+          const entry = this.translationArticles.get(key);
+          if (entry && entry.status === "reserved") {
+            this.translationArticles.delete(key);
+          }
+        }
+      }
+    }
     return true;
   }
 }
@@ -734,8 +852,9 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     const core = new UserQuotaLedgerCore(store);
     assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyMicroUsd, 6_000_000);
 
-    // Spread 4 days of $1.50/day Fish S3 Pro usage = $6.00 monthly cap
-    for (let dayOffset = 0; dayOffset < 4; dayOffset += 1) {
+    // Spread 2 days of $1.50/day Fish S3 Pro (200,000 bytes = 13,334s < 18,000s 5h duration cap)
+    // + 2 days of $1.50/day Gemini translation = $6.00 unified monthly micro-USD cap
+    for (let dayOffset = 0; dayOffset < 2; dayOffset += 1) {
       const ts = BASE_NOW + dayOffset * 86_400_000;
       const r = core.reserve({
         skuId: "fish_audio:s3-pro-free",
@@ -748,8 +867,22 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
       assert.equal(r.allowed, true);
       core.reconcile({ reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
     }
+    for (let dayOffset = 2; dayOffset < 4; dayOffset += 1) {
+      const ts = BASE_NOW + dayOffset * 86_400_000;
+      const r = core.reserve({
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        articleKey: `article_unified_${dayOffset}`,
+        estimatedUnits: 10_000_000, // $1.50
+        paidTier: "pro",
+        isAuthenticated: true,
+        nowMs: ts,
+      });
+      assert.equal(r.allowed, true);
+      core.reconcile({ reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
+    }
 
-    // Day 5 in same UTC month: even a tiny Gemini or MiMo call is blocked by unified $6.00 monthly cap (402 QUOTA_EXCEEDED)
+    // Day 5 in same UTC month: even a tiny MiMo call (well under 5h duration) is blocked by unified $6.00 monthly cap
     const blocked = core.reserve({
       skuId: "xiaomi_mimo:mimo-v2.6-tts",
       capability: "tts_frontier",
@@ -761,6 +894,8 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     assert.equal(blocked.allowed, false);
     assert.equal(blocked.status, 402);
     assert.equal(blocked.code, "QUOTA_EXCEEDED");
+    assert.equal(blocked.reason, "MONTHLY_QUOTA_EXCEEDED");
+    assert.equal(blocked.fallbackToStandard, true);
     assert.equal(blocked.requiredTier, null);
     assert.equal(blocked.effectiveTier, "pro");
     assert.equal(blocked.resetAtIso, "2027-01-01T00:00:00.000Z");
@@ -782,8 +917,9 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     const store = new InMemoryQuotaStore();
     const core = new UserQuotaLedgerCore(store);
 
-    // Pro user uses $1.50/day on days 0..2 ($4.50) + $1.35 on day 3 ($5.85 monthly, $1.35 daily)
-    for (let dayOffset = 0; dayOffset < 3; dayOffset += 1) {
+    // Pro user uses $1.50/day Fish on days 0..1 ($3.00, 13,334s < 18,000s) + $1.50 Gemini on day 2 ($4.50)
+    // + $1.35 Gemini on day 3 ($5.85 monthly, $1.35 daily)
+    for (let dayOffset = 0; dayOffset < 2; dayOffset += 1) {
       const ts = BASE_NOW + dayOffset * 86_400_000;
       const r = core.reserve({
         skuId: "fish_audio:s3-pro-free",
@@ -796,23 +932,37 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
       assert.equal(r.allowed, true);
       core.reconcile({ reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
     }
+    const day2 = BASE_NOW + 2 * 86_400_000;
+    const g2 = core.reserve({
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "article_day2",
+      estimatedUnits: 10_000_000, // $1.50
+      paidTier: "pro",
+      isAuthenticated: true,
+      nowMs: day2,
+    });
+    assert.equal(g2.allowed, true);
+    core.reconcile({ reservationId: g2.reservationId, succeeded: true, nowMs: day2 + 100 });
+
     const day3 = BASE_NOW + 3 * 86_400_000;
     const partial = core.reserve({
-      skuId: "fish_audio:s3-pro-free",
-      capability: "tts_frontier",
-      estimatedUnits: 90_000, // $1.35 -> monthly $5.85, daily $1.35
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "article_day3",
+      estimatedUnits: 9_000_000, // $1.35 -> monthly $5.85, daily $1.35
       paidTier: "pro",
       isAuthenticated: true,
       nowMs: day3,
     });
     assert.equal(partial.allowed, true);
 
-    // Next $0.30 call exceeds BOTH daily ($1.65 > $1.50) AND monthly ($6.15 > $6.00).
+    // Next $0.30 call exceeds BOTH daily ($1.65 > $1.50) AND monthly ($6.15 > $6.00) while staying under 5h duration.
     // Must report 402 QUOTA_EXCEEDED with next-month reset_at (never a misleading midnight retry).
     const blocked = core.reserve({
       skuId: "fish_audio:s3-pro-free",
       capability: "tts_frontier",
-      estimatedUnits: 20_000, // $0.30
+      estimatedUnits: 20_000, // $0.30 (1,334s -> total 14,668s < 18,000s)
       paidTier: "pro",
       isAuthenticated: true,
       nowMs: day3 + 1_000,
@@ -820,6 +970,7 @@ describe("UserQuotaLedgerCore multi-model anti-abuse metering", () => {
     assert.equal(blocked.allowed, false);
     assert.equal(blocked.status, 402);
     assert.equal(blocked.code, "QUOTA_EXCEEDED");
+    assert.equal(blocked.reason, "MONTHLY_QUOTA_EXCEEDED");
     assert.equal(blocked.resetAtIso, "2027-01-01T00:00:00.000Z");
   });
 });
@@ -1597,4 +1748,1425 @@ it("applies AbortSignal.timeout(3500) to V1 RevenueCat fallback and caches free/
   assert.equal(afterUpgrade.status, 200);
   assert.equal((await afterUpgrade.json()).effective_tier, "pro");
   assert.equal(rcFetchCount, rcAfterSync + 1, "POST /v1/sync/entitlements/sync must bust short poll cache immediately");
+});
+
+function makeRealSqliteQuotaNamespace(t, envOverrides = {}) {
+  const instances = new Map();
+  return {
+    instances,
+    idFromName(name) {
+      return { toString: () => name };
+    },
+    get(id) {
+      const name = id.toString();
+      if (!instances.has(name)) {
+        const db = new DatabaseSync(":memory:");
+        t.after(() => db.close());
+        const ctx = {
+          blockConcurrencyWhile: (cb) => cb(),
+          storage: {
+            sql: {
+              exec(sql, ...args) {
+                if (!args.length && !sql.trimStart().startsWith("SELECT")) {
+                  return db.exec(sql);
+                }
+                const stmt = db.prepare(sql);
+                if (sql.trimStart().startsWith("SELECT")) {
+                  return { toArray: () => stmt.all(...args) };
+                }
+                return { rowsWritten: stmt.run(...args).changes };
+              },
+            },
+          },
+        };
+        const instance = new UserQuotaLedgerDO(ctx, {
+          REVENUECAT_SECRET_API_KEY: "rc_secret_sqlite_fixture",
+          ...envOverrides,
+        });
+        instances.set(name, { db, instance });
+      }
+      const { instance } = instances.get(name);
+      return {
+        fetch: (url, init) => instance.fetch(new Request(String(url), init)),
+      };
+    },
+  };
+}
+
+describe("Owner-approved pricing & quota alignment (Standard TTS Free block, Frontier 5h/mo, Translation 15/150/500, Folio 30/200/600, MCP 5/day, /v1/quota/me)", () => {
+  const BASE_NOW = Date.UTC(2026, 11, 17, 6, 0, 0);
+
+  it("matches exact owner-approved DEFAULT_TIER_QUOTA_POLICIES and supports env overrides", () => {
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.allowStandardTts, false);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.allowFrontierTts, false);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.monthlyTranslationArticleLimit, 15);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.monthlyFolioQueryLimit, 30);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.dailyMcpLimit, 5);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.free.monthlyFrontierTtsSecondsLimit, 0);
+
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.allowStandardTts, true);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.allowFrontierTts, true);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyTranslationArticleLimit, 150);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyFolioQueryLimit, 100);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.dailyMcpLimit, null);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyFrontierTtsSecondsLimit, TRIAL_FRONTIER_TTS_MONTHLY_SECONDS);
+
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.allowStandardTts, true);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.allowFrontierTts, false);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyTranslationArticleLimit, 150);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyFolioQueryLimit, 200);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.dailyMcpLimit, null);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyFrontierTtsSecondsLimit, 0);
+
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.allowStandardTts, true);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.allowFrontierTts, true);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyTranslationArticleLimit, 500);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyFolioQueryLimit, 600);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.dailyMcpLimit, null);
+    assert.equal(DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyFrontierTtsSecondsLimit, PRO_FRONTIER_TTS_MONTHLY_SECONDS);
+    assert.equal(PRO_FRONTIER_TTS_MONTHLY_SECONDS, 18_000);
+    assert.equal(PRO_FRONTIER_TTS_MONTHLY_MS, 18_000_000);
+
+    const overridden = resolveQuotaPoliciesFromEnv({
+      QUOTA_FREE_MCP_DAILY_LIMIT: "3",
+      QUOTA_PLUS_MCP_DAILY_LIMIT: "unlimited",
+      QUOTA_FREE_TRANSLATION_MONTHLY_LIMIT: "20",
+      QUOTA_FREE_FOLIO_MONTHLY_LIMIT: "40",
+      QUOTA_PRO_FRONTIER_TTS_MONTHLY_SECONDS: "21600",
+    });
+    assert.equal(overridden.free.dailyMcpLimit, 3);
+    assert.equal(overridden.plus.dailyMcpLimit, null);
+    assert.equal(overridden.free.monthlyTranslationArticleLimit, 20);
+    assert.equal(overridden.free.monthlyFolioQueryLimit, 40);
+    assert.equal(overridden.pro.monthlyFrontierTtsSecondsLimit, 21_600);
+  });
+
+  it("blocks Standard AI voices (edge_tts) with 402 TIER_REQUIRED for Free (even on R2 cache HIT) while keeping Plus/Pro/Trial unlimited", async (t) => {
+    const quotaNamespace = makeRealSqliteQuotaNamespace(t);
+    const r2Objects = new Map();
+    const bucket = {
+      async get(key) {
+        return r2Objects.get(key) ?? null;
+      },
+      async put(key, value, opts) {
+        const bytes = new Uint8Array(value);
+        r2Objects.set(key, {
+          body: bytes,
+          async arrayBuffer() {
+            return bytes.slice().buffer;
+          },
+          httpMetadata: opts?.httpMetadata,
+          customMetadata: opts?.customMetadata,
+        });
+      },
+    };
+    const env = {
+      CONTENT_BUCKET: bucket,
+      USER_QUOTA_LEDGER: quotaNamespace,
+      WORKER_SHARED_SECRET: "tts-gate-secret",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_tts_gate",
+    };
+
+    // Expire trial for user_free_expired so effectiveTier is strictly "free"
+    const freeStub = quotaNamespace.get(quotaNamespace.idFromName("user:user_free_expired"));
+    await freeStub.fetch("https://quota-do.internal/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: BASE_NOW }),
+    });
+    const afterTrialMs = BASE_NOW + 8 * 86_400_000;
+
+    let upstreamCalls = 0;
+    const fakeUpstream = async () => {
+      upstreamCalls += 1;
+      return new Response(new Uint8Array([0x49, 0x44, 0x33, 0x04]), {
+        status: 200,
+        headers: { "Content-Type": "audio/mpeg" },
+      });
+    };
+
+    // 1. Free user requesting Standard AI voice (edge_tts) -> 402 TIER_REQUIRED, 0 upstream calls
+    const freeEdgeCold = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({ text: "Standard voice test clip.", provider: "edge_tts", voice_id: "edge_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_free_expired", nowMs: afterTrialMs }
+    );
+    assert.equal(freeEdgeCold.status, 402);
+    const freeEdgeBody = await freeEdgeCold.json();
+    assert.equal(freeEdgeBody.code, "TIER_REQUIRED");
+    assert.equal(freeEdgeBody.reason, "STANDARD_TTS_REQUIRES_PLUS");
+    assert.equal(freeEdgeBody.required_tier, "plus");
+    assert.equal(freeEdgeBody.current_tier, "free");
+    assert.equal(freeEdgeBody.message, "AI voices require ReaderPod Plus or Pro.");
+    assert.equal(freeEdgeBody.fallback_to_standard, false);
+    assert.equal(upstreamCalls, 0);
+
+    // 2. Plus user requesting the same Standard AI voice -> 200 OK, caches clip in R2, 0 micro-USD
+    const plusEdge = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "plus",
+        },
+        body: JSON.stringify({ text: "Standard voice test clip.", provider: "edge_tts", voice_id: "edge_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_plus_edge", nowMs: afterTrialMs }
+    );
+    assert.equal(plusEdge.status, 200);
+    await plusEdge.arrayBuffer();
+    assert.equal(upstreamCalls, 1);
+    assert.equal(r2Objects.size, 1);
+
+    // 3. Free user trying the SAME already-cached edge_tts clip -> STILL blocked 402 (never bypasses via R2 cache!)
+    const freeEdgeCached = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({ text: "Standard voice test clip.", provider: "edge_tts", voice_id: "edge_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_free_expired", nowMs: afterTrialMs }
+    );
+    assert.equal(freeEdgeCached.status, 402);
+    assert.equal((await freeEdgeCached.json()).reason, "STANDARD_TTS_REQUIRES_PLUS");
+    assert.equal(upstreamCalls, 1);
+
+    // 4. Pro user & active Trial user hit the cached Standard voice cleanly with 0 cost
+    const proEdge = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "pro",
+        },
+        body: JSON.stringify({ text: "Standard voice test clip.", provider: "edge_tts", voice_id: "edge_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_pro_edge", nowMs: afterTrialMs }
+    );
+    assert.equal(proEdge.status, 200);
+    assert.equal(proEdge.headers.get("X-ReaderPod-Cache"), "HIT");
+
+    const trialEdge = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({ text: "Standard voice test clip.", provider: "edge_tts", voice_id: "edge_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_fresh_trial", nowMs: BASE_NOW }
+    );
+    assert.equal(trialEdge.status, 200);
+    assert.equal(trialEdge.headers.get("X-ReaderPod-Cache"), "HIT");
+
+    // 5. Free user requesting Frontier voice gets fallback_to_standard: false (no misleading Standard voice promise!)
+    const freeFrontier = await handleCachedTtsSynthesize(
+      new Request("https://api.getreaderpod.app/v1/tts", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "tts-gate-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({ text: "Frontier test", provider: "fish_audio", voice_id: "fish_en_aria" }),
+      }),
+      env,
+      undefined,
+      fakeUpstream,
+      { authenticatedUserId: "user_free_expired", nowMs: afterTrialMs }
+    );
+    assert.equal(freeFrontier.status, 402);
+    const freeFrontierBody = await freeFrontier.json();
+    assert.equal(freeFrontierBody.code, "TIER_REQUIRED");
+    assert.equal(freeFrontierBody.required_tier, "pro");
+    assert.equal(freeFrontierBody.fallback_to_standard, false);
+    assert.doesNotMatch(freeFrontierBody.message, /standard.*remain available/i);
+  });
+
+  it("enforces Pro Frontier AI voices 5h/mo (18,000s) cap in SQLite DO with fallback_to_standard: true and unlimited Standard fallback", async (t) => {
+    const { request } = sqliteQuotaLedger(t);
+    const proAccount = { paidTier: "pro", isAuthenticated: true };
+
+    // Spread 5 hours (5 x 54,000 UTF-8 bytes = 5 x 3,600s = 18,000s; $4.05 < $6.00 USD cap!) across 5 days
+    for (let day = 0; day < 5; day += 1) {
+      const ts = BASE_NOW + day * 86_400_000;
+      const res = await request("reserve", {
+        ...proAccount,
+        skuId: "fish_audio:s3-pro-free",
+        capability: "tts_frontier",
+        estimatedUnits: 54_000, // exactly 1h = 3,600,000ms ($0.81 < $1.50 daily cap)
+        nowMs: ts,
+      });
+      assert.equal(res.allowed, true, `Hour ${day + 1} should succeed`);
+      await request("reconcile", {
+        reservationId: res.reservationId,
+        succeeded: true,
+        actualUnits: 54_000,
+        nowMs: ts + 500,
+      });
+    }
+
+    const statusAtCap = await request("status", { ...proAccount, nowMs: BASE_NOW + 5 * 86_400_000 });
+    assert.equal(statusAtCap.frontierTtsSecondsUsedMonth, 18_000);
+    assert.equal(statusAtCap.frontierTtsSecondsLimitMonth, 18_000);
+    assert.equal(statusAtCap.allowStandardTts, true);
+    assert.ok(statusAtCap.monthlyUsedMicroUsd < statusAtCap.monthlyCapMicroUsd, "USD pool still has headroom");
+
+    // Next Frontier TTS call hits 5h/mo duration cap -> 402 QUOTA_EXCEEDED with fallback_to_standard: true
+    const blocked = await request("reserve", {
+      ...proAccount,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 1_500, // 100s
+      nowMs: BASE_NOW + 5 * 86_400_000,
+    });
+    assert.equal(blocked.allowed, false);
+    assert.equal(blocked.status, 402);
+    assert.equal(blocked.code, "QUOTA_EXCEEDED");
+    assert.equal(blocked.reason, "FRONTIER_TTS_DURATION_EXCEEDED");
+    assert.equal(blocked.fallbackToStandard, true);
+    assert.equal(blocked.used, 18_000);
+    assert.equal(blocked.limit, 18_000);
+    assert.equal(blocked.resetAtIso, "2027-01-01T00:00:00.000Z");
+
+    const httpResp = buildQuotaErrorResponse(blocked);
+    assert.equal(httpResp.status, 402);
+    const httpBody = await httpResp.json();
+    assert.equal(httpBody.reason, "FRONTIER_TTS_DURATION_EXCEEDED");
+    assert.equal(httpBody.fallback_to_standard, true);
+    assert.equal(httpBody.used, 18_000);
+    assert.equal(httpBody.limit, 18_000);
+
+    // Immediately after exhausting 5h Frontier voices, Standard AI voices remain unlimited!
+    const fallbackStd = await request("reserve", {
+      ...proAccount,
+      skuId: "edge_tts:neural",
+      capability: "tts_standard",
+      estimatedUnits: 100_000,
+      nowMs: BASE_NOW + 5 * 86_400_000,
+    });
+    assert.equal(fallbackStd.allowed, true);
+    assert.equal(fallbackStd.code, "ZERO_COST_BYPASS");
+
+    // Next UTC month resets frontier duration cleanly
+    const nextMonthMs = Date.UTC(2027, 0, 1, 0, 1, 0);
+    const resetOk = await request("reserve", {
+      ...proAccount,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 54_000,
+      nowMs: nextMonthMs,
+    });
+    assert.equal(resetOk.allowed, true);
+  });
+
+  it("enforces distinct-article monthly translation cap (15/mo Free, 150 Plus, 500 Pro) without double-counting paragraphs or re-opens", async (t) => {
+    const { request } = sqliteQuotaLedger(t);
+    // Start & expire 7-day trial so account is strictly Free
+    await request("status", { paidTier: "free", isAuthenticated: true, nowMs: BASE_NOW });
+    const freeNow = Date.UTC(2027, 0, 5, 10, 0, 0); // new month, trial expired
+    const freeAccount = { paidTier: "free", isAuthenticated: true };
+
+    // Article 1: 20 paragraphs translated across 4 separate batch requests -> counts as 1 article!
+    for (let batch = 0; batch < 4; batch += 1) {
+      const r = await request("reserve", {
+        ...freeAccount,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        articleKey: "id:article-01",
+        estimatedUnits: 500,
+        estimatedOutputUnits: 500,
+        nowMs: freeNow + batch * 1_000,
+      });
+      assert.equal(r.allowed, true);
+      await request("reconcile", { reservationId: r.reservationId, succeeded: true, nowMs: freeNow + batch * 1_000 + 200 });
+    }
+    // Re-opening Article 1 later in the same month -> still counts as 1!
+    const reopen = await request("reserve", {
+      ...freeAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-01",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: freeNow + 86_400_000,
+    });
+    assert.equal(reopen.allowed, true);
+    await request("reconcile", { reservationId: reopen.reservationId, succeeded: true, nowMs: freeNow + 86_400_000 + 100 });
+
+    const afterOne = await request("status", { ...freeAccount, nowMs: freeNow + 86_400_000 + 200 });
+    assert.equal(afterOne.translationUsedMonth, 1);
+    assert.equal(afterOne.translationLimitMonth, 15);
+
+    // Failed translation of a brand-new article refunds the article slot completely!
+    const failedArt = await request("reserve", {
+      ...freeAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-failed-temp",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: freeNow + 86_400_000 + 500,
+    });
+    assert.equal(failedArt.allowed, true);
+    await request("reconcile", {
+      reservationId: failedArt.reservationId,
+      succeeded: false,
+      actualMicroUsd: 0,
+      nowMs: freeNow + 86_400_000 + 600,
+    });
+    assert.equal(
+      (await request("status", { ...freeAccount, nowMs: freeNow + 86_400_000 + 700 })).translationUsedMonth,
+      1,
+      "Failed translation must refund distinct article count"
+    );
+
+    // Translate distinct articles #2..#15 (14 more articles)
+    for (let idx = 2; idx <= 15; idx += 1) {
+      const ts = freeNow + 2 * 86_400_000 + idx * 1_000;
+      const r = await request("reserve", {
+        ...freeAccount,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "translation",
+        articleKey: `id:article-${String(idx).padStart(2, "0")}`,
+        estimatedUnits: 500,
+        estimatedOutputUnits: 500,
+        nowMs: ts,
+      });
+      assert.equal(r.allowed, true, `Article #${idx} should be allowed on Free`);
+      await request("reconcile", { reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
+    }
+
+    const at15 = await request("status", { ...freeAccount, nowMs: freeNow + 2 * 86_400_000 + 20_000 });
+    assert.equal(at15.translationUsedMonth, 15);
+
+    // Translating another paragraph of already-counted Article #15 STILL succeeds!
+    const moreOf15 = await request("reserve", {
+      ...freeAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-15",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: freeNow + 2 * 86_400_000 + 25_000,
+    });
+    assert.equal(moreOf15.allowed, true);
+    await request("reconcile", { reservationId: moreOf15.reservationId, succeeded: true, nowMs: freeNow + 2 * 86_400_000 + 26_000 });
+
+    // 16th distinct article on Free -> 402 QUOTA_EXCEEDED (TRANSLATION_LIMIT_EXCEEDED)
+    const sixteenth = await request("reserve", {
+      ...freeAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-16",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: freeNow + 2 * 86_400_000 + 30_000,
+    });
+    assert.equal(sixteenth.allowed, false);
+    assert.equal(sixteenth.status, 402);
+    assert.equal(sixteenth.code, "QUOTA_EXCEEDED");
+    assert.equal(sixteenth.reason, "TRANSLATION_LIMIT_EXCEEDED");
+    assert.equal(sixteenth.used, 15);
+    assert.equal(sixteenth.limit, 15);
+    assert.equal(sixteenth.requiredTier, "plus");
+    assert.equal(sixteenth.resetAtIso, "2027-02-01T00:00:00.000Z");
+
+    // Upgrading to Plus immediately unlocks Article #16 (limit jumps to 150/mo)
+    const sixteenthOnPlus = await request("reserve", {
+      paidTier: "plus",
+      isAuthenticated: true,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-16",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: freeNow + 2 * 86_400_000 + 31_000,
+    });
+    assert.equal(sixteenthOnPlus.allowed, true);
+  });
+
+  it("enforces Folio AI monthly query cap (30/mo Free, 100 Trial, 200 Plus, 600 Pro) in SQLite DO with failure refunds", async (t) => {
+    const { request } = sqliteQuotaLedger(t);
+    await request("status", { paidTier: "free", isAuthenticated: true, nowMs: BASE_NOW });
+    const freeNow = Date.UTC(2027, 0, 10, 10, 0, 0);
+    const freeAccount = { paidTier: "free", isAuthenticated: true };
+
+    for (let i = 1; i <= 30; i += 1) {
+      const ts = freeNow + i * 1_000;
+      const r = await request("reserve", {
+        ...freeAccount,
+        skuId: "google_vertex_ai:gemini-3.8-flash",
+        capability: "folio",
+        estimatedUnits: 400,
+        estimatedOutputUnits: 200,
+        nowMs: ts,
+      });
+      assert.equal(r.allowed, true, `Folio query #${i} should be allowed on Free`);
+      await request("reconcile", { reservationId: r.reservationId, succeeded: true, nowMs: ts + 100 });
+    }
+
+    // 31st Folio query on Free -> 402 QUOTA_EXCEEDED (FOLIO_LIMIT_EXCEEDED)
+    const thirtyFirst = await request("reserve", {
+      ...freeAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "folio",
+      estimatedUnits: 400,
+      estimatedOutputUnits: 200,
+      nowMs: freeNow + 40_000,
+    });
+    assert.equal(thirtyFirst.allowed, false);
+    assert.equal(thirtyFirst.status, 402);
+    assert.equal(thirtyFirst.code, "QUOTA_EXCEEDED");
+    assert.equal(thirtyFirst.reason, "FOLIO_LIMIT_EXCEEDED");
+    assert.equal(thirtyFirst.used, 30);
+    assert.equal(thirtyFirst.limit, 30);
+    assert.equal(thirtyFirst.requiredTier, "plus");
+    assert.equal(thirtyFirst.resetAtIso, "2027-02-01T00:00:00.000Z");
+
+    const httpResp = buildQuotaErrorResponse(thirtyFirst);
+    const httpBody = await httpResp.json();
+    assert.equal(httpBody.reason, "FOLIO_LIMIT_EXCEEDED");
+    assert.equal(httpBody.used, 30);
+    assert.equal(httpBody.limit, 30);
+
+    // Failed Folio query on Plus refunds count cleanly
+    const plusFail = await request("reserve", {
+      paidTier: "plus",
+      isAuthenticated: true,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "folio",
+      estimatedUnits: 400,
+      estimatedOutputUnits: 200,
+      nowMs: freeNow + 41_000,
+    });
+    assert.equal(plusFail.allowed, true);
+    await request("reconcile", {
+      reservationId: plusFail.reservationId,
+      succeeded: false,
+      actualMicroUsd: 0,
+      nowMs: freeNow + 41_500,
+    });
+    const plusStatus = await request("status", { paidTier: "plus", isAuthenticated: true, nowMs: freeNow + 42_000 });
+    assert.equal(plusStatus.folioUsedMonth, 30);
+    assert.equal(plusStatus.folioLimitMonth, 200);
+  });
+
+  it("enforces MCP (OAuth) daily cap (5/day Free -> 6th 429 vs Plus/Pro/Trial unlimited) on /v1/mcp and enforceEdgeMcpDailyQuota", async (t) => {
+    const quotaNamespace = makeRealSqliteQuotaNamespace(t);
+    const env = {
+      USER_QUOTA_LEDGER: quotaNamespace,
+      WORKER_SHARED_SECRET: "mcp-quota-secret",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_mcp_quota",
+    };
+
+    // Expire trial for user_mcp_free so effectiveTier is strictly "free"
+    const freeStub = quotaNamespace.get(quotaNamespace.idFromName("user:user_mcp_free"));
+    await freeStub.fetch("https://quota-do.internal/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: BASE_NOW }),
+    });
+    const day1Ms = Date.UTC(2027, 0, 12, 8, 0, 0);
+
+    const mcpRpc = (method, params, id, tier) =>
+      new Request("https://api.getreaderpod.app/v1/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "mcp-quota-secret",
+          "X-ReaderPod-Verified-Tier": tier,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      });
+
+    // Handshake / discovery methods NEVER consume daily MCP quota
+    for (const method of ["initialize", "ping", "tools/list", "resources/list"]) {
+      const resp = await handleMcpRequest(mcpRpc(method, {}, 1, "free"), env, {
+        authenticatedUserId: "user_mcp_free",
+        nowMs: day1Ms,
+      });
+      assert.equal(resp.status, 200, `${method} must succeed without burning MCP quota`);
+    }
+
+    // Calls 1..5 on Free succeed
+    for (let i = 1; i <= 5; i += 1) {
+      const resp = await handleMcpRequest(
+        mcpRpc("tools/call", { name: "get_reading_memory", arguments: {} }, i + 10, "free"),
+        env,
+        { authenticatedUserId: "user_mcp_free", nowMs: day1Ms + i * 1_000 }
+      );
+      assert.equal(resp.status, 200, `MCP tool call #${i} should succeed on Free`);
+    }
+
+    // 6th MCP call on Free -> 429 RATE_LIMITED (MCP_DAILY_LIMIT_EXCEEDED)
+    const sixth = await handleMcpRequest(
+      mcpRpc("tools/call", { name: "get_reading_memory", arguments: {} }, 99, "free"),
+      env,
+      { authenticatedUserId: "user_mcp_free", nowMs: day1Ms + 10_000 }
+    );
+    assert.equal(sixth.status, 429);
+    assert.ok(Number(sixth.headers.get("Retry-After")) >= 60);
+    const sixthBody = await sixth.json();
+    assert.equal(sixthBody.code, "RATE_LIMITED");
+    assert.equal(sixthBody.reason, "MCP_DAILY_LIMIT_EXCEEDED");
+    assert.equal(sixthBody.used, 5);
+    assert.equal(sixthBody.limit, 5);
+    assert.equal(sixthBody.required_tier, "plus");
+    assert.equal(sixthBody.reset_at, "2027-01-13T00:00:00.000Z");
+
+    // Next UTC day resets Free MCP daily quota cleanly!
+    const day2Ms = Date.UTC(2027, 0, 13, 0, 5, 0);
+    const day2Resp = await handleMcpRequest(
+      mcpRpc("resources/read", { uri: "readerpod://memory" }, 100, "free"),
+      env,
+      { authenticatedUserId: "user_mcp_free", nowMs: day2Ms }
+    );
+    assert.equal(day2Resp.status, 200);
+
+    // Plus user has unlimited MCP invocations (verify 10 consecutive calls all succeed)
+    for (let i = 1; i <= 10; i += 1) {
+      const gate = await enforceEdgeMcpDailyQuota({
+        env,
+        userId: "user_mcp_plus",
+        trustedWorkerTierHeader: "plus",
+        nowMs: day1Ms + i * 500,
+      });
+      assert.equal(gate.allowed, true, `Plus MCP call #${i} must be unlimited`);
+    }
+
+    // Env override QUOTA_FREE_MCP_DAILY_LIMIT=2 blocks 3rd call
+    const customNs = makeRealSqliteQuotaNamespace(t, { QUOTA_FREE_MCP_DAILY_LIMIT: "2" });
+    const customEnv = {
+      USER_QUOTA_LEDGER: customNs,
+      REVENUECAT_SECRET_API_KEY: "rc_secret_custom_mcp",
+    };
+    const customStub = customNs.get(customNs.idFromName("user:user_mcp_custom"));
+    await customStub.fetch("https://quota-do.internal/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: BASE_NOW }),
+    });
+    for (let i = 1; i <= 2; i += 1) {
+      const ok = await enforceEdgeMcpDailyQuota({
+        env: customEnv,
+        userId: "user_mcp_custom",
+        trustedWorkerTierHeader: "free",
+        nowMs: day1Ms + i * 100,
+      });
+      assert.equal(ok.allowed, true);
+    }
+    const thirdBlocked = await enforceEdgeMcpDailyQuota({
+      env: customEnv,
+      userId: "user_mcp_custom",
+      trustedWorkerTierHeader: "free",
+      nowMs: day1Ms + 500,
+    });
+    assert.equal(thirdBlocked.allowed, false);
+    assert.equal(thirdBlocked.response.status, 429);
+    const thirdBody = await thirdBlocked.response.json();
+    assert.equal(thirdBody.used, 2);
+    assert.equal(thirdBody.limit, 2);
+  });
+
+  it("exposes all 10 additive structured usage fields on GET /v1/quota/me across Free, Trial, Plus & Pro", async (t) => {
+    invalidateShortPaidTierCache();
+    const quotaNamespace = makeRealSqliteQuotaNamespace(t);
+    const tiers = new Map([
+      ["owner.free", "free"],
+      ["owner.trial", "free"],
+      ["owner.plus", "plus"],
+      ["owner.pro", "pro"],
+    ]);
+    t.mock.method(globalThis, "fetch", async (input) => {
+      const url = new URL(input instanceof Request ? input.url : String(input));
+      assert.equal(url.hostname, "api.revenuecat.com");
+      const id = decodeURIComponent(url.pathname.slice("/v1/subscribers/".length));
+      const tier = tiers.get(id);
+      if (!tier || tier === "free") return Response.json({ subscriber: { entitlements: {} } });
+      return Response.json({
+        subscriber: {
+          entitlements: { [tier]: { expires_date: null, product_identifier: `prod.${tier}` } },
+          subscriptions: { [`prod.${tier}`]: { is_sandbox: false } },
+        },
+      });
+    });
+    setClerkJwtVerifierForTests(async (token) => (tiers.has(token) ? { ok: true, sub: token } : { ok: false }));
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === "/v1/internal/accounts/product-session") {
+        return existingOwnerReceipt(req, req.headers.get("Authorization"));
+      }
+      return Response.json({ ok: true });
+    });
+    t.after(() => {
+      invalidateShortPaidTierCache();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    // Expire owner.free's 7-day trial so effective_tier is "free"
+    const freeStub = quotaNamespace.get(quotaNamespace.idFromName("user:owner.free"));
+    await freeStub.fetch("https://quota-do.internal/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: Date.now() - 10 * 86_400_000 }),
+    });
+
+    const env = {
+      USER_QUOTA_LEDGER: quotaNamespace,
+      REVENUECAT_SECRET_API_KEY: "rc_secret_quota_me_fields",
+    };
+    const fetchQuotaMe = async (subject) => {
+      const resp = await worker.fetch(
+        new Request("https://api.getreaderpod.app/v1/quota/me", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${subject}` },
+        }),
+        env,
+        { waitUntil() {} }
+      );
+      assert.equal(resp.status, 200);
+      return resp.json();
+    };
+
+    const freeQ = await fetchQuotaMe("owner.free");
+    assert.equal(freeQ.effective_tier, "free");
+    assert.equal(freeQ.allow_standard_tts, false);
+    assert.equal(freeQ.allow_frontier_tts, false);
+    assert.equal(freeQ.frontier_tts_allowed, false);
+    assert.equal(freeQ.translation_used_month, 0);
+    assert.equal(freeQ.translation_limit_month, 15);
+    assert.equal(freeQ.folio_used_month, 0);
+    assert.equal(freeQ.folio_limit_month, 30);
+    assert.equal(freeQ.mcp_used_day, 0);
+    assert.equal(freeQ.mcp_limit_day, 5);
+    assert.equal(freeQ.frontier_tts_seconds_used_month, 0);
+    assert.equal(freeQ.frontier_tts_seconds_limit_month, 0);
+
+    const trialQ = await fetchQuotaMe("owner.trial");
+    assert.equal(trialQ.effective_tier, "trial");
+    assert.equal(trialQ.allow_standard_tts, true);
+    assert.equal(trialQ.allow_frontier_tts, true);
+    assert.equal(trialQ.translation_limit_month, 150);
+    assert.equal(trialQ.folio_limit_month, 100);
+    assert.equal(trialQ.mcp_limit_day, null);
+    assert.equal(trialQ.frontier_tts_seconds_limit_month, 7_200);
+
+    const plusQ = await fetchQuotaMe("owner.plus");
+    assert.equal(plusQ.effective_tier, "plus");
+    assert.equal(plusQ.allow_standard_tts, true);
+    assert.equal(plusQ.allow_frontier_tts, false);
+    assert.equal(plusQ.translation_limit_month, 150);
+    assert.equal(plusQ.folio_limit_month, 200);
+    assert.equal(plusQ.mcp_limit_day, null);
+    assert.equal(plusQ.frontier_tts_seconds_limit_month, 0);
+
+    const proQ = await fetchQuotaMe("owner.pro");
+    assert.equal(proQ.effective_tier, "pro");
+    assert.equal(proQ.allow_standard_tts, true);
+    assert.equal(proQ.allow_frontier_tts, true);
+    assert.equal(proQ.translation_limit_month, 500);
+    assert.equal(proQ.folio_limit_month, 600);
+    assert.equal(proQ.mcp_limit_day, null);
+    assert.equal(proQ.frontier_tts_seconds_limit_month, 18_000);
+  });
+
+  it("migrates legacy SQLite quota_reservations tables online without losing existing rows", async (t) => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    // Seed pre-migration schema lacking estimated_duration_ms, actual_duration_ms, article_key
+    db.exec(`
+      CREATE TABLE quota_reservations (
+        reservation_id TEXT PRIMARY KEY,
+        period TEXT NOT NULL,
+        day TEXT NOT NULL,
+        sku_id TEXT NOT NULL,
+        capability TEXT NOT NULL,
+        tier TEXT NOT NULL,
+        estimated_units INTEGER NOT NULL,
+        actual_units INTEGER,
+        reserved_microusd INTEGER NOT NULL,
+        settled_microusd INTEGER,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+      INSERT INTO quota_reservations (
+        reservation_id, period, day, sku_id, capability, tier,
+        estimated_units, actual_units, reserved_microusd, settled_microusd,
+        status, created_at_ms, updated_at_ms
+      ) VALUES (
+        'legacy_res_1', '2026-12', '2026-12-17', 'google_vertex_ai:gemini-3.8-flash', 'folio', 'plus',
+        1000, 1000, 1500, 1500, 'settled', 1797480000000, 1797480001000
+      );
+    `);
+    const ctx = {
+      blockConcurrencyWhile: (cb) => cb(),
+      storage: {
+        sql: {
+          exec(sql, ...args) {
+            if (!args.length && !sql.trimStart().startsWith("SELECT")) return db.exec(sql);
+            const stmt = db.prepare(sql);
+            if (sql.trimStart().startsWith("SELECT")) return { toArray: () => stmt.all(...args) };
+            return { rowsWritten: stmt.run(...args).changes };
+          },
+        },
+      },
+    };
+    const migrated = new UserQuotaLedgerDO(ctx, { REVENUECAT_SECRET_API_KEY: "rc_legacy_mig" });
+    const statusResp = await migrated.fetch(
+      new Request("https://quota-do.internal/status", {
+        method: "POST",
+        body: JSON.stringify({ paidTier: "plus", isAuthenticated: true, nowMs: BASE_NOW }),
+      })
+    );
+    assert.equal(statusResp.status, 200);
+    const snap = await statusResp.json();
+    assert.equal(snap.folioUsedMonth, 1);
+    assert.equal(snap.monthlyUsedMicroUsd, 1_500);
+    assert.equal(snap.allowStandardTts, true);
+  });
+
+  it("wires handleLiveBlockTranslation distinct-article key so 20 paragraphs across 4 batches = 1 count and 16th article on Free = 402", async (t) => {
+    const quotaNamespace = makeRealSqliteQuotaNamespace(t);
+    // Expire trial for user_trans_free so effectiveTier is strictly "free"
+    const stub = quotaNamespace.get(quotaNamespace.idFromName("user:user_trans_free"));
+    await stub.fetch("https://quota-do.internal/status", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: Date.now() - 10 * 86_400_000 }),
+    });
+
+    t.mock.method(globalThis, "fetch", async (_input, init) => {
+      const parsed = JSON.parse(String(init?.body || "{}"));
+      const userMsg = parsed?.messages?.find?.((m) => m.role === "user")?.content || "";
+      const locators = [...String(userMsg).matchAll(/"locator_id"\s*:\s*"([^"]+)"/g)].map((m) => m[1]);
+      const items = (locators.length ? locators : ["p0"]).map((locator_id) => ({
+        locator_id,
+        translated_text: `这是段落 ${locator_id} 关于分布式系统与专注阅读的中文译文内容。`,
+      }));
+      return Response.json({
+        id: "chatcmpl_test_trans",
+        object: "chat.completion",
+        created: Math.floor(Date.now() / 1000),
+        model: "google-vertex-ai/google/gemini-3.8-flash",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: JSON.stringify({ elements: items }) },
+            finish_reason: "stop",
+          },
+        ],
+        usage: { prompt_tokens: 120, completion_tokens: 80, total_tokens: 200 },
+      });
+    });
+
+    const env = {
+      USER_QUOTA_LEDGER: quotaNamespace,
+      CF_AIG_TOKEN: "test-aig-token",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_trans_e2e",
+      WORKER_SHARED_SECRET: "trans-e2e-secret",
+    };
+
+    const translateArticle = (title, context, locators) =>
+      handleLiveBlockTranslation(
+        new Request("https://api.getreaderpod.app/v1/translations/blocks", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Worker-Secret": "trans-e2e-secret",
+            "X-ReaderPod-Verified-Tier": "free",
+          },
+          body: JSON.stringify({
+            target_lang: "zh-Hans",
+            article_title: title,
+            article_context: context,
+            blocks: locators.map((id) => ({
+              locator_id: id,
+              text: `English paragraph ${id} about distributed systems and calm reading.`,
+            })),
+          }),
+        }),
+        env,
+        undefined,
+        {
+          userId: "user_trans_free",
+          clientIp: "198.51.100.5",
+          fallbackInputTokens: 512,
+          trustedWorkerTierHeader: "free",
+        }
+      );
+
+    // Article #1: 20 paragraphs across 4 separate 5-paragraph batches -> counts as 1 distinct article!
+    for (let batch = 0; batch < 4; batch += 1) {
+      const locators = Array.from({ length: 5 }, (_, idx) => `p${batch * 5 + idx}`);
+      const resp = await translateArticle("Essay One", "Stable article summary context #1", locators);
+      assert.equal(resp.status, 200, `Batch ${batch + 1} of Essay One must succeed`);
+    }
+
+    const statusAfter1 = await (
+      await stub.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: true }),
+      })
+    ).json();
+    assert.equal(statusAfter1.translationUsedMonth, 1, "20 paragraphs of the same article must count as 1");
+
+    // Articles #2..#15 succeed
+    for (let art = 2; art <= 15; art += 1) {
+      const resp = await translateArticle(`Essay #${art}`, `Stable article context #${art}`, ["p0"]);
+      assert.equal(resp.status, 200, `Article #${art} must succeed on Free`);
+    }
+
+    // Article #16 -> 402 QUOTA_EXCEEDED (TRANSLATION_LIMIT_EXCEEDED)
+    const sixteenth = await translateArticle("Essay #16", "Stable article context #16", ["p0"]);
+    assert.equal(sixteenth.status, 402);
+    const sixteenthBody = await sixteenth.json();
+    assert.equal(sixteenthBody.code, "QUOTA_EXCEEDED");
+    assert.equal(sixteenthBody.reason, "TRANSLATION_LIMIT_EXCEEDED");
+    assert.equal(sixteenthBody.used, 15);
+    assert.equal(sixteenthBody.limit, 15);
+    assert.equal(sixteenthBody.required_tier, "plus");
+    assert.ok(sixteenthBody.reset_at);
+  });
+
+  it("fails closed with 503 on DO stub.fetch outage across enforceEdgeMcpDailyQuota, /v1/mcp, enforceEdgeUserQuota, and GET /v1/quota/me, and cancels unconsumed error bodies", async (t) => {
+    invalidateShortPaidTierCache();
+    let cancelledErrorBodies = 0;
+    let mode = "throw";
+    const failingNamespace = {
+      idFromName: (name) => ({ toString: () => name }),
+      get: () => ({
+        async fetch() {
+          if (mode === "throw") {
+            throw new Error("Simulated Durable Object outage");
+          }
+          const body = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode("internal error body"));
+              controller.close();
+            },
+            cancel() {
+              cancelledErrorBodies += 1;
+            },
+          });
+          return new Response(body, { status: 500 });
+        },
+      }),
+    };
+
+    const env = {
+      USER_QUOTA_LEDGER: failingNamespace,
+      WORKER_SHARED_SECRET: "outage-secret",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_outage",
+    };
+
+    // 1. Direct enforceEdgeMcpDailyQuota throws -> 503 QUOTA_LEDGER_UNAVAILABLE (known tier)
+    const mcpGate = await enforceEdgeMcpDailyQuota({
+      env,
+      userId: "user_outage_mcp",
+      trustedWorkerTierHeader: "free",
+    });
+    assert.equal(mcpGate.allowed, false);
+    assert.equal(mcpGate.response.status, 503);
+    assert.equal((await mcpGate.response.json()).code, "QUOTA_LEDGER_UNAVAILABLE");
+
+    // 2. /v1/mcp handler when DO throws -> 503 QUOTA_LEDGER_UNAVAILABLE (never unhandled rejection)
+    const mcpResp = await handleMcpRequest(
+      new Request("https://api.getreaderpod.app/v1/mcp", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "outage-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "get_reading_memory", arguments: {} },
+        }),
+      }),
+      env,
+      { authenticatedUserId: "user_outage_mcp" }
+    );
+    assert.equal(mcpResp.status, 503);
+    assert.equal((await mcpResp.json()).code, "QUOTA_LEDGER_UNAVAILABLE");
+
+    // 3. Unknown paidTier (RC unavailable) + DO outage -> 503 MEMBERSHIP_UNAVAILABLE
+    const unknownGate = await enforceEdgeUserQuota({
+      env,
+      userId: "user_outage_unknown",
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "folio",
+      estimatedUnits: 500,
+      revenueCatFetcher: async () => new Response(null, { status: 503 }),
+    });
+    assert.equal(unknownGate.allowed, false);
+    assert.equal(unknownGate.response.status, 503);
+    assert.equal((await unknownGate.response.json()).code, "MEMBERSHIP_UNAVAILABLE");
+
+    // 4. GET /v1/quota/me when DO throws -> 503 QUOTA_LEDGER_UNAVAILABLE
+    t.mock.method(globalThis, "fetch", async () => Response.json({ subscriber: { entitlements: {} } }));
+    setClerkJwtVerifierForTests(async (tok) => (tok === "user_outage_qme" ? { ok: true, sub: tok } : { ok: false }));
+    setContainerFetchForTests(async (req) => {
+      if (new URL(req.url).pathname === "/v1/internal/accounts/product-session") {
+        return existingOwnerReceipt(req, req.headers.get("Authorization"));
+      }
+      return Response.json({ ok: true });
+    });
+    t.after(() => {
+      invalidateShortPaidTierCache();
+      setClerkJwtVerifierForTests(null);
+      setContainerFetchForTests(null);
+    });
+
+    const qmeThrow = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/quota/me", {
+        method: "GET",
+        headers: { Authorization: "Bearer user_outage_qme" },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(qmeThrow.status, 503);
+    assert.equal((await qmeThrow.json()).code, "QUOTA_LEDGER_UNAVAILABLE");
+
+    // 5. Non-2xx DO responses cancel unconsumed resp.body cleanly
+    mode = "http500";
+    const nonOkGate = await enforceEdgeMcpDailyQuota({
+      env,
+      userId: "user_outage_mcp",
+      trustedWorkerTierHeader: "free",
+    });
+    assert.equal(nonOkGate.allowed, false);
+    assert.equal(nonOkGate.response.status, 503);
+
+    const qme500 = await worker.fetch(
+      new Request("https://api.getreaderpod.app/v1/quota/me?refresh=1", {
+        method: "GET",
+        headers: { Authorization: "Bearer user_outage_qme" },
+      }),
+      env,
+      { waitUntil() {} }
+    );
+    assert.equal(qme500.status, 503);
+    assert.equal(cancelledErrorBodies, 2, "Unconsumed non-ok DO error response bodies must be cancelled");
+  });
+
+  it("executes initSchema, /reserve, /reconcile, and /status inside ctx.storage.transactionSync", async (t) => {
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    let txCalls = 0;
+    const ctx = {
+      blockConcurrencyWhile: (cb) => cb(),
+      storage: {
+        transactionSync(fn) {
+          txCalls += 1;
+          db.exec("BEGIN");
+          try {
+            const out = fn();
+            db.exec("COMMIT");
+            return out;
+          } catch (err) {
+            db.exec("ROLLBACK");
+            throw err;
+          }
+        },
+        sql: {
+          exec(sql, ...args) {
+            if (!args.length && !sql.trimStart().startsWith("SELECT")) return db.exec(sql);
+            const stmt = db.prepare(sql);
+            if (sql.trimStart().startsWith("SELECT")) return { toArray: () => stmt.all(...args) };
+            return { rowsWritten: stmt.run(...args).changes };
+          },
+        },
+      },
+    };
+    const quota = new UserQuotaLedgerDO(ctx, { REVENUECAT_SECRET_API_KEY: "rc_tx_sync" });
+    assert.equal(txCalls, 1, "initSchema must run inside transactionSync");
+
+    const post = async (route, body) => {
+      const resp = await quota.fetch(
+        new Request(`https://quota-do.internal${route}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        })
+      );
+      assert.equal(resp.status, 200);
+      return resp.json();
+    };
+
+    const res = await post("/reserve", {
+      paidTier: "plus",
+      isAuthenticated: true,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:tx-article",
+      estimatedUnits: 1_000,
+      estimatedOutputUnits: 1_000,
+      nowMs: BASE_NOW,
+    });
+    assert.equal(res.allowed, true);
+    assert.equal(txCalls, 2, "/reserve must run inside transactionSync");
+
+    const rec = await post("/reconcile", {
+      reservationId: res.reservationId,
+      succeeded: true,
+      nowMs: BASE_NOW + 100,
+    });
+    assert.equal(rec.updated, true);
+    assert.equal(txCalls, 3, "/reconcile must run inside transactionSync");
+
+    const snap = await post("/status", {
+      paidTier: "plus",
+      isAuthenticated: true,
+      nowMs: BASE_NOW + 200,
+    });
+    assert.equal(snap.translationUsedMonth, 1);
+    assert.equal(txCalls, 4, "/status must run inside transactionSync");
+  });
+
+  it("refunds distinct-article quota on handleLiveBlockTranslationStream total upstream failure and 100%-coalesced requests", async (t) => {
+    const quotaNamespace = makeRealSqliteQuotaNamespace(t);
+    const expireUser = async (uid) => {
+      const stub = quotaNamespace.get(quotaNamespace.idFromName(`user:${uid}`));
+      await stub.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: true, nowMs: Date.now() - 10 * 86_400_000 }),
+      });
+      return stub;
+    };
+    const stubFail = await expireUser("user_sse_fail");
+    const stubLeader = await expireUser("user_sse_leader");
+    const stubFollower = await expireUser("user_sse_follower");
+
+    const r2Objects = new Map();
+    const bucket = {
+      async get(key) {
+        return r2Objects.get(key) ?? null;
+      },
+      async put(key, value) {
+        r2Objects.set(key, {
+          async json() {
+            return JSON.parse(String(value));
+          },
+          async text() {
+            return String(value);
+          },
+        });
+      },
+    };
+
+    const env = {
+      CONTENT_BUCKET: bucket,
+      USER_QUOTA_LEDGER: quotaNamespace,
+      CF_AIG_TOKEN: "test-sse-token",
+      REVENUECAT_SECRET_API_KEY: "rc_secret_sse_refund",
+      WORKER_SHARED_SECRET: "sse-refund-secret",
+    };
+
+    let mode = "fail";
+    let releaseLeader;
+    const leaderStarted = new Promise((resolve) => {
+      t.mock.method(globalThis, "fetch", async (_input, init) => {
+        if (mode === "fail") {
+          return new Response("upstream down", { status: 503 });
+        }
+        resolve();
+        await new Promise((r) => {
+          releaseLeader = r;
+        });
+        const body = JSON.parse(String(init?.body || "{}"));
+        if (body.stream) {
+          const payload = JSON.stringify({
+            elements: [{ locator_id: "p_coal", translated_text: "这是单飞合并测试段落的完整中文译文。" }],
+          });
+          const sse =
+            `data: ${JSON.stringify({ id: "cmpl", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: { role: "assistant", content: payload }, finish_reason: null }] })}\n\n` +
+            `data: ${JSON.stringify({ id: "cmpl", object: "chat.completion.chunk", created: 1, model: "m", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\n` +
+            `data: [DONE]\n\n`;
+          return new Response(sse, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+        }
+        return Response.json({
+          id: "cmpl",
+          object: "chat.completion",
+          created: 1,
+          model: "m",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: JSON.stringify({
+                  elements: [{ locator_id: "p_coal", translated_text: "这是单飞合并测试段落的完整中文译文。" }],
+                }),
+              },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 50, completion_tokens: 50, total_tokens: 100 },
+        });
+      });
+    });
+
+    const pendingWaitUntil = [];
+    const ctx = { waitUntil: (p) => pendingWaitUntil.push(p) };
+
+    const makeStreamReq = (title, locatorId, text) =>
+      new Request("https://api.getreaderpod.app/v1/translations/blocks/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Worker-Secret": "sse-refund-secret",
+          "X-ReaderPod-Verified-Tier": "free",
+        },
+        body: JSON.stringify({
+          target_lang: "zh-Hans",
+          article_title: title,
+          article_context: `Context for ${title}`,
+          blocks: [{ locator_id: locatorId, text }],
+        }),
+      });
+
+    // 1. Total upstream failure on SSE stream -> refunds distinct-article count & micro-USD
+    const failResp = await handleLiveBlockTranslationStream(
+      makeStreamReq("Total Failure Essay", "p_fail", "A paragraph whose upstream translation fails completely."),
+      env,
+      ctx,
+      { userId: "user_sse_fail", clientIp: "198.51.100.7", fallbackInputTokens: 512, trustedWorkerTierHeader: "free" },
+      { firstElementStallMs: 1_000, interElementStallMs: 1_000, streamTimeoutMs: 2_000, singleRetryTimeoutMs: 1_000 }
+    );
+    assert.equal(failResp.status, 200);
+    await failResp.text();
+    await Promise.all(pendingWaitUntil.splice(0));
+
+    const failStatus = await (
+      await stubFail.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: true }),
+      })
+    ).json();
+    assert.equal(failStatus.translationUsedMonth, 0, "Total-failure SSE stream must refund distinct article count");
+    assert.equal(failStatus.monthlyUsedMicroUsd, 0, "Total-failure SSE stream must refund micro-USD");
+
+    // 2. 100%-coalesced follower SSE request -> refunds follower's reservation (0 article count, 0 micro-USD)
+    mode = "coalesce";
+    const sharedText = "A shared public paragraph coalesced across two concurrent readers.";
+    const leaderResp = await handleLiveBlockTranslationStream(
+      makeStreamReq("Coalesced Essay", "p_coal", sharedText),
+      env,
+      ctx,
+      { userId: "user_sse_leader", clientIp: "198.51.100.8", fallbackInputTokens: 512, trustedWorkerTierHeader: "free" }
+    );
+    const leaderTextPromise = leaderResp.text();
+    await leaderStarted;
+
+    const followerResp = await handleLiveBlockTranslationStream(
+      makeStreamReq("Coalesced Essay", "p_coal", sharedText),
+      env,
+      ctx,
+      { userId: "user_sse_follower", clientIp: "198.51.100.9", fallbackInputTokens: 512, trustedWorkerTierHeader: "free" }
+    );
+    const followerTextPromise = followerResp.text();
+
+    releaseLeader();
+    await Promise.all([leaderTextPromise, followerTextPromise]);
+    await Promise.all(pendingWaitUntil.splice(0));
+
+    const leaderStatus = await (
+      await stubLeader.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: true }),
+      })
+    ).json();
+    const followerStatus = await (
+      await stubFollower.fetch("https://quota-do.internal/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ paidTier: "free", isAuthenticated: true }),
+      })
+    ).json();
+    assert.equal(leaderStatus.translationUsedMonth, 1, "Leader that ran upstream translation counts 1 article");
+    assert.equal(followerStatus.translationUsedMonth, 0, "100%-coalesced follower must refund distinct article count");
+    assert.equal(followerStatus.monthlyUsedMicroUsd, 0, "100%-coalesced follower must refund micro-USD");
+  });
+
+  it("handles SQLite DO multi-batch partial failure, stale translation rollback, actualAudioDurationMs override, Frontier duration refunds, and double-reconcile no-op", async (t) => {
+    const { request } = sqliteQuotaLedger(t);
+    const proAccount = { paidTier: "pro", isAuthenticated: true };
+
+    // (a) Batch 1 of article A succeeds, Batch 2 fails & refunds -> article A stays counted as 1
+    const b1 = await request("reserve", {
+      ...proAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-partial-fail",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: BASE_NOW,
+    });
+    assert.equal(b1.allowed, true);
+    await request("reconcile", { reservationId: b1.reservationId, succeeded: true, nowMs: BASE_NOW + 100 });
+
+    const b2 = await request("reserve", {
+      ...proAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-partial-fail",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: BASE_NOW + 200,
+    });
+    assert.equal(b2.allowed, true);
+    await request("reconcile", {
+      reservationId: b2.reservationId,
+      succeeded: false,
+      actualMicroUsd: 0,
+      nowMs: BASE_NOW + 300,
+    });
+    const afterPartialFail = await request("status", { ...proAccount, nowMs: BASE_NOW + 400 });
+    assert.equal(
+      afterPartialFail.translationUsedMonth,
+      1,
+      "Refunding failed batch 2 must never delete settled article A from translation_monthly_articles"
+    );
+
+    // (b) Stale abandoned translation reservation for article B rolls back via releaseStaleReservations
+    const staleArt = await request("reserve", {
+      ...proAccount,
+      skuId: "google_vertex_ai:gemini-3.8-flash",
+      capability: "translation",
+      articleKey: "id:article-stale-abandoned",
+      estimatedUnits: 500,
+      estimatedOutputUnits: 500,
+      nowMs: BASE_NOW + 1_000,
+    });
+    assert.equal(staleArt.allowed, true);
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: BASE_NOW + 2_000 })).translationUsedMonth,
+      2
+    );
+    const afterStaleMs = BASE_NOW + 1_000 + STALE_RESERVATION_TTL_MS + 1;
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: afterStaleMs })).translationUsedMonth,
+      1,
+      "Stale un-reconciled translation reservation must auto-reclaim its article slot after 5 minutes"
+    );
+
+    // (c) actualAudioDurationMs settlement override + failed/stale Frontier TTS duration refund + double-reconcile no-op
+    const f1 = await request("reserve", {
+      ...proAccount,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 15_000, // estimated 1,000s (1,000,000 ms)
+      nowMs: afterStaleMs + 1_000,
+    });
+    assert.equal(f1.allowed, true);
+    // Reconcile with explicit actualAudioDurationMs = 420_000 ms (420s)
+    const firstRec = await request("reconcile", {
+      reservationId: f1.reservationId,
+      succeeded: true,
+      actualAudioDurationMs: 420_000,
+      nowMs: afterStaleMs + 2_000,
+    });
+    assert.equal(firstRec.updated, true);
+    // Double-reconcile with conflicting failure MUST be a strict no-op
+    const secondRec = await request("reconcile", {
+      reservationId: f1.reservationId,
+      succeeded: false,
+      actualAudioDurationMs: 0,
+      actualMicroUsd: 0,
+      nowMs: afterStaleMs + 3_000,
+    });
+    assert.equal(secondRec.updated, false);
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: afterStaleMs + 4_000 })).frontierTtsSecondsUsedMonth,
+      420
+    );
+
+    // Failed Frontier TTS reservation refunds duration completely
+    const fFail = await request("reserve", {
+      ...proAccount,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 15_000, // +1,000s while in-flight
+      nowMs: afterStaleMs + 5_000,
+    });
+    assert.equal(fFail.allowed, true);
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: afterStaleMs + 6_000 })).frontierTtsSecondsUsedMonth,
+      1_420
+    );
+    await request("reconcile", {
+      reservationId: fFail.reservationId,
+      succeeded: false,
+      actualMicroUsd: 0,
+      nowMs: afterStaleMs + 7_000,
+    });
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: afterStaleMs + 8_000 })).frontierTtsSecondsUsedMonth,
+      420,
+      "Failed Frontier TTS reservation must refund 100% of reserved duration"
+    );
+
+    // Stale abandoned Frontier TTS reservation refunds duration after 5 minutes
+    const fStale = await request("reserve", {
+      ...proAccount,
+      skuId: "fish_audio:s3-pro-free",
+      capability: "tts_frontier",
+      estimatedUnits: 15_000, // +1,000s
+      nowMs: afterStaleMs + 9_000,
+    });
+    assert.equal(fStale.allowed, true);
+    assert.equal(
+      (await request("status", { ...proAccount, nowMs: afterStaleMs + 10_000 })).frontierTtsSecondsUsedMonth,
+      1_420
+    );
+    assert.equal(
+      (
+        await request("status", {
+          ...proAccount,
+          nowMs: afterStaleMs + 9_000 + STALE_RESERVATION_TTL_MS + 1,
+        })
+      ).frontierTtsSecondsUsedMonth,
+      420,
+      "Stale abandoned Frontier TTS reservation must refund duration after 5 minutes"
+    );
+  });
 });

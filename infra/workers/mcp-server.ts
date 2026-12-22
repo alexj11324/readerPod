@@ -14,11 +14,16 @@ import {
   extractBearerToken,
   isPersonalApiTokenValue,
   sha256Hex,
+  timingSafeStringEqual,
   verifyClerkJWT,
   verifyPersonalApiToken,
 } from "./integrations";
 import { validateSafePublicHttpUrl } from "./url-safety";
-import { utf8ByteLength } from "./user-quota-do";
+import {
+  enforceEdgeMcpDailyQuota,
+  utf8ByteLength,
+  type QuotaLedgerEnv,
+} from "./user-quota-do";
 
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 export const MCP_DEFAULT_PROTOCOL_VERSION = "2025-03-26";
@@ -39,6 +44,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const VALID_LIBRARY_STATES = new Set(["inbox", "queue", "archive"]);
 
 export type McpBackendFetcher = (request: Request) => Promise<Response>;
+export type McpEnv = FolioMemoryEnv & QuotaLedgerEnv;
 
 export interface McpRouteOptions {
   authenticatedUserId?: string;
@@ -46,6 +52,10 @@ export interface McpRouteOptions {
   tokenScopes?: string[];
   fetchBackend?: McpBackendFetcher;
   importUrl?: (request: Request) => Promise<Response>;
+  /** Optional custom MCP daily quota gate override (defaults to `enforceEdgeMcpDailyQuota`). */
+  enforceMcpQuota?: (userId: string) => Promise<Response | null>;
+  trustedWorkerTierHeader?: string | null;
+  nowMs?: number;
 }
 
 interface JsonRpcRequest {
@@ -1608,9 +1618,43 @@ function negotiateProtocolVersion(raw: unknown): string {
   return MCP_DEFAULT_PROTOCOL_VERSION;
 }
 
+function hasTrustedMcpWorkerSecret(request: Request, env: McpEnv): boolean {
+  const configured = (env.WORKER_SHARED_SECRET || env.INTERNAL_WORKER_SECRET || "").trim();
+  const provided = (request.headers.get("X-Worker-Secret") || "").trim();
+  return Boolean(configured && provided && timingSafeStringEqual(configured, provided));
+}
+
+async function checkMcpDailyInvocationQuota(
+  request: Request,
+  env: McpEnv,
+  userId: string,
+  options: McpRouteOptions
+): Promise<Response | null> {
+  if (options.enforceMcpQuota) {
+    return options.enforceMcpQuota(userId);
+  }
+  const trustedWorkerTierHeader =
+    options.trustedWorkerTierHeader !== undefined
+      ? options.trustedWorkerTierHeader
+      : hasTrustedMcpWorkerSecret(request, env)
+        ? request.headers.get("X-ReaderPod-Verified-Tier")
+        : null;
+  const gate = await enforceEdgeMcpDailyQuota({
+    env,
+    userId,
+    clientIp:
+      request.headers.get("CF-Connecting-IP") ||
+      request.headers.get("X-Forwarded-For")?.split(",")[0]?.trim() ||
+      "unknown",
+    trustedWorkerTierHeader,
+    nowMs: options.nowMs,
+  });
+  return gate.allowed ? null : gate.response;
+}
+
 export async function handleMcpRequest(
   request: Request,
-  env: FolioMemoryEnv,
+  env: McpEnv,
   options: McpRouteOptions = {}
 ): Promise<Response> {
   // Fail-closed auth BEFORE touching any protocol metadata, tools, or user data
@@ -1743,6 +1787,10 @@ export async function handleMcpRequest(
       if (rawArgs !== undefined && (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs))) {
         return jsonRpcError(responseId, -32602, "Invalid params: tool arguments must be an object.");
       }
+      const mcpQuotaBlocked = await checkMcpDailyInvocationQuota(request, env, auth.userId, options);
+      if (mcpQuotaBlocked) {
+        return mcpQuotaBlocked;
+      }
       const toolArgs = (rawArgs as Record<string, unknown> | undefined) ?? {};
       const result = await executeMcpTool(name, toolArgs, request, env, auth, options);
       return jsonRpcSuccess(responseId, result);
@@ -1758,6 +1806,10 @@ export async function handleMcpRequest(
       const uri = typeof rpc.params?.uri === "string" ? rpc.params.uri.trim() : "";
       if (!uri) {
         return jsonRpcError(responseId, -32602, "Invalid params: resource uri is required.");
+      }
+      const mcpQuotaBlocked = await checkMcpDailyInvocationQuota(request, env, auth.userId, options);
+      if (mcpQuotaBlocked) {
+        return mcpQuotaBlocked;
       }
       const readResult = await readMcpResource(uri, request, env, auth, options);
       if (!readResult.ok) {

@@ -8,18 +8,22 @@
  * - Multi-model pricing uses integer micro-USD (`1 USD = 1_000_000 microusd`) sourced directly
  *   from `EDGE_SKU_REGISTRY` so adding or re-pricing any TTS/LLM/STT model automatically weighs
  *   every user's budget accurately without changing tier rules.
- * - Zero-cost paths (`edge_tts:neural` standard TTS and R2 cache hits) ALWAYS bill `0 microUsd`
- *   and never consume quota.
+ * - Zero-cost paths (`edge_tts:neural` standard TTS for entitled tiers and R2 cache hits) ALWAYS bill `0 microUsd`
+ *   and never consume micro-USD budget.
  * - Tier gating & structured error responses:
- *     - `free` (unsubscribed / expired trial): blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
- *       minimal anti-abuse safety cap (`$0.25/mo` -> `402 QUOTA_EXCEEDED`, `$0.10/day` -> `429 RATE_LIMITED`).
+ *     - `free` ($0, unsubscribed / expired trial): blocks Standard AI voices (`402 TIER_REQUIRED`, `required_tier: "plus"`)
+ *       and Frontier AI voices (`402 TIER_REQUIRED`, `required_tier: "pro"`), caps bilingual translation at 15 unique articles/mo,
+ *       Folio AI at 30 queries/mo, MCP (OAuth) at 5 requests/day, plus anti-abuse micro-USD safety caps
+ *       (`$0.25/mo` -> `402 QUOTA_EXCEEDED`, `$0.10/day` -> `429 RATE_LIMITED`).
  *     - `trial` (server-authoritative 7-day silent trial started on first authenticated call; never resets):
- *       unlocks frontier TTS & AI up to `$1.50` (`402 QUOTA_EXCEEDED`) / `$0.60/day` (`429 RATE_LIMITED`)
- *       unified budget; unlimited standard Edge TTS.
- *     - `plus` ($9.99/mo · $83.99/yr): blocks frontier TTS (`402 TIER_REQUIRED`, `required_tier: "pro"`),
- *       unlimited standard Edge TTS (`0 microUsd`), `$2.50/mo` (`$0.50/day`) AI budget.
- *     - `pro` ($19.99/mo · $143.99/yr): unlocks frontier TTS + AI unified `$6.00/mo` (`$1.50/day`) budget,
- *       plus unlimited standard Edge TTS (`0 microUsd`).
+ *       unlocks unlimited Standard AI voices, bounded Frontier AI voices (`2h/mo` = `7,200s`), 150 translated articles/mo,
+ *       100 Folio queries/mo, unlimited MCP (OAuth), and `$1.50` (`402 QUOTA_EXCEEDED`) / `$0.60/day` (`429 RATE_LIMITED`) safety budget.
+ *     - `plus` ($9.99/mo · $83.99/yr): unlocks unlimited Standard AI voices (`0 microUsd`), blocks Frontier AI voices
+ *       (`402 TIER_REQUIRED`, `required_tier: "pro"`, `fallback_to_standard: true`), 150 translated articles/mo,
+ *       200 Folio queries/mo, unlimited MCP (OAuth), and `$2.50/mo` (`$0.50/day`) AI safety budget.
+ *     - `pro` ($19.99/mo · $143.99/yr): unlocks unlimited Standard AI voices (`0 microUsd`), 5h/mo (`18,000s`) Frontier AI voices
+ *       (auto-fallback to unlimited Standard voices on exhaustion), 500 translated articles/mo, 600 Folio queries/mo,
+ *       unlimited MCP (OAuth), and `$6.00/mo` (`$1.50/day`) unified AI/audio safety budget.
  * - Two-phase reserve -> reconcile: upstream failures refund 100% of reserved budget immediately,
  *   and abandoned reservations older than 5 minutes auto-expire cleanly.
  *
@@ -43,7 +47,8 @@ export type QuotaCapability =
   | "tts_frontier"
   | "translation"
   | "folio"
-  | "stt";
+  | "stt"
+  | "mcp";
 
 export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
   USER_QUOTA_LEDGER?: DurableObjectNamespace<UserQuotaLedgerDO>;
@@ -55,6 +60,20 @@ export interface QuotaLedgerEnv extends RevenueCatMembershipEnv {
   QUOTA_PRO_DAILY_MICROUSD?: string;
   QUOTA_FREE_MONTHLY_MICROUSD?: string;
   QUOTA_FREE_DAILY_MICROUSD?: string;
+  QUOTA_FREE_TRANSLATION_MONTHLY_LIMIT?: string;
+  QUOTA_TRIAL_TRANSLATION_MONTHLY_LIMIT?: string;
+  QUOTA_PLUS_TRANSLATION_MONTHLY_LIMIT?: string;
+  QUOTA_PRO_TRANSLATION_MONTHLY_LIMIT?: string;
+  QUOTA_FREE_FOLIO_MONTHLY_LIMIT?: string;
+  QUOTA_TRIAL_FOLIO_MONTHLY_LIMIT?: string;
+  QUOTA_PLUS_FOLIO_MONTHLY_LIMIT?: string;
+  QUOTA_PRO_FOLIO_MONTHLY_LIMIT?: string;
+  QUOTA_FREE_MCP_DAILY_LIMIT?: string;
+  QUOTA_TRIAL_MCP_DAILY_LIMIT?: string;
+  QUOTA_PLUS_MCP_DAILY_LIMIT?: string;
+  QUOTA_PRO_MCP_DAILY_LIMIT?: string;
+  QUOTA_TRIAL_FRONTIER_TTS_MONTHLY_SECONDS?: string;
+  QUOTA_PRO_FRONTIER_TTS_MONTHLY_SECONDS?: string;
   /**
    * REQUIRED Cloudflare Worker Secret (provision via `wrangler secret put REVENUECAT_SECRET_API_KEY`).
    * Never commit to `wrangler.jsonc`. When absent, paid-tier verification fails closed to `"free"`
@@ -140,9 +159,18 @@ export function getQuotaDegradedReason(env?: QuotaLedgerEnv): QuotaDegradedReaso
 
 export interface TierQuotaPolicy {
   readonly tier: QuotaSubscriptionTier;
+  readonly allowStandardTts: boolean;
   readonly allowFrontierTts: boolean;
   readonly dailyMicroUsd: number;
   readonly monthlyMicroUsd: number;
+  /** Monthly distinct translated article cap (`null` = unlimited). */
+  readonly monthlyTranslationArticleLimit: number | null;
+  /** Monthly Folio AI query cap (`null` = unlimited). */
+  readonly monthlyFolioQueryLimit: number | null;
+  /** Daily MCP (OAuth) invocation cap (`null` = unlimited). */
+  readonly dailyMcpLimit: number | null;
+  /** Monthly Frontier AI voice duration cap in seconds (`null` = unlimited, `0` = unavailable). */
+  readonly monthlyFrontierTtsSecondsLimit: number | null;
 }
 
 export interface QuotaReservationRequest {
@@ -153,6 +181,12 @@ export interface QuotaReservationRequest {
   readonly cacheHit?: boolean;
   readonly paidTier: PaidSubscriptionTier | null;
   readonly isAuthenticated: boolean;
+  /** Stable per-article identity for distinct monthly translation metering (never double-counts paragraphs/re-opens). */
+  readonly articleKey?: string | null;
+  /** Optional explicit Frontier TTS duration estimate in milliseconds (defaults to UTF-8 byte estimate). */
+  readonly estimatedAudioDurationMs?: number;
+  /** When true (e.g. empty blocks membership probe), verifies membership/tier without consuming capability counts. */
+  readonly skipCapabilityQuota?: boolean;
   readonly policyOverrides?: Partial<Record<QuotaSubscriptionTier, Partial<TierQuotaPolicy>>>;
   readonly nowMs?: number;
 }
@@ -173,6 +207,9 @@ export interface QuotaBlockedErrorBody {
   readonly retry_after_seconds: number | null;
   readonly reset_at: string | null;
   readonly reason?: string;
+  readonly used?: number;
+  readonly limit?: number;
+  readonly fallback_to_standard?: boolean;
 }
 
 export interface QuotaReservationResult {
@@ -192,6 +229,9 @@ export interface QuotaReservationResult {
   readonly retryAfterSeconds?: number;
   readonly resetAtIso?: string | null;
   readonly trialExpiresAtMs?: number | null;
+  readonly used?: number;
+  readonly limit?: number | null;
+  readonly fallbackToStandard?: boolean;
 }
 
 export interface QuotaReconcileRequest {
@@ -199,6 +239,7 @@ export interface QuotaReconcileRequest {
   readonly succeeded: boolean;
   readonly actualMicroUsd?: number;
   readonly actualUnits?: number;
+  readonly actualAudioDurationMs?: number;
   readonly nowMs?: number;
 }
 
@@ -209,13 +250,36 @@ export interface QuotaStatusResponse {
   readonly trialStartedAtMs: number | null;
   readonly trialExpiresAtMs: number | null;
   readonly trialDaysRemaining: number;
+  readonly allowStandardTts: boolean;
   readonly frontierTtsAllowed: boolean;
   readonly dailyUsedMicroUsd: number;
   readonly dailyCapMicroUsd: number;
   readonly monthlyUsedMicroUsd: number;
   readonly monthlyCapMicroUsd: number;
+  readonly translationUsedMonth: number;
+  readonly translationLimitMonth: number | null;
+  readonly folioUsedMonth: number;
+  readonly folioLimitMonth: number | null;
+  readonly mcpUsedDay: number;
+  readonly mcpLimitDay: number | null;
+  readonly frontierTtsSecondsUsedMonth: number;
+  readonly frontierTtsSecondsLimitMonth: number | null;
   readonly period: string;
   readonly resetAtIso: string;
+}
+
+export const PRO_FRONTIER_TTS_MONTHLY_SECONDS = 18_000 as const; // 5 hours / month (300 min)
+export const PRO_FRONTIER_TTS_MONTHLY_MS = 18_000_000 as const;
+export const TRIAL_FRONTIER_TTS_MONTHLY_SECONDS = 7_200 as const; // 2 hours bounded 7-day trial cap
+export const FRONTIER_TTS_ESTIMATED_UTF8_BYTES_PER_SECOND = 15 as const; // 54,000 UTF-8 bytes/hr
+
+export function estimateFrontierTtsDurationMs(utf8Bytes: number): number {
+  const safeBytes = Math.max(0, Math.ceil(utf8Bytes));
+  if (safeBytes === 0) return 0;
+  return Math.max(
+    1_000,
+    Math.ceil((safeBytes * 1_000) / FRONTIER_TTS_ESTIMATED_UTF8_BYTES_PER_SECOND)
+  );
 }
 
 /**
@@ -315,33 +379,62 @@ const EXISTING_TRIAL_RESERVE_PATH = "/reserve/existing-trial";
 export const DEFAULT_TIER_QUOTA_POLICIES: Readonly<Record<QuotaSubscriptionTier, TierQuotaPolicy>> = {
   free: {
     tier: "free",
+    allowStandardTts: false, // AI voices require ReaderPod Plus or Pro
     allowFrontierTts: false,
-    dailyMicroUsd: 100_000, // $0.10 / day
-    monthlyMicroUsd: 250_000, // $0.25 / month
+    dailyMicroUsd: 100_000, // $0.10 / day safety cap
+    monthlyMicroUsd: 250_000, // $0.25 / month safety cap
+    monthlyTranslationArticleLimit: 15, // 15 unique translated articles / month
+    monthlyFolioQueryLimit: 30, // 30 Folio AI queries / month
+    dailyMcpLimit: 5, // 5 MCP (OAuth) requests / day
+    monthlyFrontierTtsSecondsLimit: 0,
   },
   trial: {
     tier: "trial",
+    allowStandardTts: true, // Unlimited Standard AI voices during 7-day trial
     allowFrontierTts: true,
     dailyMicroUsd: 600_000, // $0.60 / day
-    monthlyMicroUsd: 1_500_000, // $1.50 across 7-day trial (~1.85 hrs Fish S3 Pro + AI)
+    monthlyMicroUsd: 1_500_000, // $1.50 across 7-day trial
+    monthlyTranslationArticleLimit: 150, // 150 unique translated articles / month
+    monthlyFolioQueryLimit: 100, // 100 Folio AI queries / month
+    dailyMcpLimit: null, // Unlimited MCP (OAuth)
+    monthlyFrontierTtsSecondsLimit: TRIAL_FRONTIER_TTS_MONTHLY_SECONDS, // 2h bounded trial cap
   },
   plus: {
     tier: "plus",
-    allowFrontierTts: false, // Edge standard voices only (0 microUsd, unlimited)
+    allowStandardTts: true, // Unlimited Standard AI voices (Edge Neural, 0 microUsd)
+    allowFrontierTts: false,
     dailyMicroUsd: 500_000, // $0.50 / day for translation + Folio
     monthlyMicroUsd: 2_500_000, // $2.50 / month
+    monthlyTranslationArticleLimit: 150, // 150 unique translated articles / month
+    monthlyFolioQueryLimit: 200, // 200 Folio AI queries / month
+    dailyMcpLimit: null, // Unlimited MCP (OAuth)
+    monthlyFrontierTtsSecondsLimit: 0,
   },
   pro: {
     tier: "pro",
-    allowFrontierTts: true, // Fish Audio / MiMo + Edge unlimited + translation + Folio
+    allowStandardTts: true, // Unlimited Standard AI voices (Edge Neural, 0 microUsd)
+    allowFrontierTts: true, // 5h/mo Fish Audio / MiMo + auto-fallback to unlimited Standard voices
     dailyMicroUsd: 1_500_000, // $1.50 / day
     monthlyMicroUsd: 6_000_000, // $6.00 / month unified frontier pool
+    monthlyTranslationArticleLimit: 500, // 500 unique translated articles / month
+    monthlyFolioQueryLimit: 600, // 600 Folio AI queries / month
+    dailyMcpLimit: null, // Unlimited MCP (OAuth)
+    monthlyFrontierTtsSecondsLimit: PRO_FRONTIER_TTS_MONTHLY_SECONDS, // 5h/mo (18,000 sec)
   },
 };
 
 function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
   const trimmed = (raw || "").trim();
   if (!trimmed) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function parseOptionalPositiveIntEnv(raw: string | undefined, fallback: number | null): number | null {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return fallback;
+  const lower = trimmed.toLowerCase();
+  if (lower === "null" || lower === "unlimited") return null;
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 }
@@ -354,21 +447,77 @@ export function resolveQuotaPoliciesFromEnv(
       ...DEFAULT_TIER_QUOTA_POLICIES.free,
       dailyMicroUsd: parsePositiveIntEnv(env?.QUOTA_FREE_DAILY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.free.dailyMicroUsd),
       monthlyMicroUsd: parsePositiveIntEnv(env?.QUOTA_FREE_MONTHLY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.free.monthlyMicroUsd),
+      monthlyTranslationArticleLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_FREE_TRANSLATION_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.free.monthlyTranslationArticleLimit
+      ),
+      monthlyFolioQueryLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_FREE_FOLIO_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.free.monthlyFolioQueryLimit
+      ),
+      dailyMcpLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_FREE_MCP_DAILY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.free.dailyMcpLimit
+      ),
     },
     trial: {
       ...DEFAULT_TIER_QUOTA_POLICIES.trial,
       dailyMicroUsd: parsePositiveIntEnv(env?.QUOTA_TRIAL_DAILY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.trial.dailyMicroUsd),
       monthlyMicroUsd: parsePositiveIntEnv(env?.QUOTA_TRIAL_MONTHLY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyMicroUsd),
+      monthlyTranslationArticleLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_TRIAL_TRANSLATION_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyTranslationArticleLimit
+      ),
+      monthlyFolioQueryLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_TRIAL_FOLIO_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyFolioQueryLimit
+      ),
+      dailyMcpLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_TRIAL_MCP_DAILY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.trial.dailyMcpLimit
+      ),
+      monthlyFrontierTtsSecondsLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_TRIAL_FRONTIER_TTS_MONTHLY_SECONDS,
+        DEFAULT_TIER_QUOTA_POLICIES.trial.monthlyFrontierTtsSecondsLimit
+      ),
     },
     plus: {
       ...DEFAULT_TIER_QUOTA_POLICIES.plus,
       dailyMicroUsd: parsePositiveIntEnv(env?.QUOTA_PLUS_DAILY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.plus.dailyMicroUsd),
       monthlyMicroUsd: parsePositiveIntEnv(env?.QUOTA_PLUS_MONTHLY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyMicroUsd),
+      monthlyTranslationArticleLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PLUS_TRANSLATION_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyTranslationArticleLimit
+      ),
+      monthlyFolioQueryLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PLUS_FOLIO_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.plus.monthlyFolioQueryLimit
+      ),
+      dailyMcpLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PLUS_MCP_DAILY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.plus.dailyMcpLimit
+      ),
     },
     pro: {
       ...DEFAULT_TIER_QUOTA_POLICIES.pro,
       dailyMicroUsd: parsePositiveIntEnv(env?.QUOTA_PRO_DAILY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.pro.dailyMicroUsd),
       monthlyMicroUsd: parsePositiveIntEnv(env?.QUOTA_PRO_MONTHLY_MICROUSD, DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyMicroUsd),
+      monthlyTranslationArticleLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PRO_TRANSLATION_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyTranslationArticleLimit
+      ),
+      monthlyFolioQueryLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PRO_FOLIO_MONTHLY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyFolioQueryLimit
+      ),
+      dailyMcpLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PRO_MCP_DAILY_LIMIT,
+        DEFAULT_TIER_QUOTA_POLICIES.pro.dailyMcpLimit
+      ),
+      monthlyFrontierTtsSecondsLimit: parseOptionalPositiveIntEnv(
+        env?.QUOTA_PRO_FRONTIER_TTS_MONTHLY_SECONDS,
+        DEFAULT_TIER_QUOTA_POLICIES.pro.monthlyFrontierTtsSecondsLimit
+      ),
     },
   };
 }
@@ -397,7 +546,11 @@ export function estimateQuotaCostMicroUsd(params: {
   cacheHit?: boolean;
 }): number | null {
   if (params.cacheHit) return 0;
-  if (params.capability === "tts_standard" || params.skuId === "edge_tts:neural") {
+  if (
+    params.capability === "tts_standard" ||
+    params.capability === "mcp" ||
+    params.skuId === "edge_tts:neural"
+  ) {
     return 0;
   }
 
@@ -450,6 +603,9 @@ export function resolveRequiredUpgradeTier(
 ): PaidSubscriptionTier | null {
   if (currentTier === "pro") return null;
   if (capability === "tts_frontier") return "pro";
+  if (capability === "tts_standard" || capability === "mcp") {
+    return currentTier === "free" ? "plus" : null;
+  }
   if (currentTier === "free") return "plus";
   return "pro";
 }
@@ -495,6 +651,12 @@ export interface QuotaLedgerStore {
   clearCachedPaidTier?(): void;
   releaseStaleReservations(cutoffMs: number, nowMs: number): void;
   sumActiveUsage(period: string, day: string): { dailyMicroUsd: number; monthlyMicroUsd: number };
+  countTranslatedArticles?(period: string): number;
+  hasTranslatedArticle?(period: string, articleKey: string): boolean;
+  countMonthlyCapabilityUsage?(period: string, capability: QuotaCapability): number;
+  sumMonthlyFrontierTtsMs?(period: string): number;
+  getDailyMcpCount?(day: string): number;
+  incrementDailyMcpCount?(day: string, nowMs: number): number;
   insertReservation(row: {
     reservationId: string;
     period: string;
@@ -504,6 +666,8 @@ export interface QuotaLedgerStore {
     tier: QuotaSubscriptionTier;
     estimatedUnits: number;
     reservedMicroUsd: number;
+    estimatedDurationMs?: number;
+    articleKey?: string | null;
     nowMs: number;
   }): void;
   reconcileReservation(params: {
@@ -511,6 +675,7 @@ export interface QuotaLedgerStore {
     succeeded: boolean;
     actualMicroUsd?: number;
     actualUnits?: number;
+    actualAudioDurationMs?: number;
     nowMs: number;
   }): boolean;
 }
@@ -640,14 +805,37 @@ export class UserQuotaLedgerCore {
       };
     }
 
-    // Tier entitlement gate: Plus & Free cannot call frontier TTS models (Fish Audio / MiMo).
+    // Tier entitlement gate: Free (non-trial) accounts cannot call Standard AI voices (Edge Neural).
+    if (req.capability === "tts_standard" && !policy.allowStandardTts) {
+      return {
+        allowed: false,
+        status: 402,
+        code: "TIER_REQUIRED",
+        reason: "STANDARD_TTS_REQUIRES_PLUS",
+        message: "AI voices require ReaderPod Plus or Pro.",
+        effectiveTier: tierState.effectiveTier,
+        requiredTier: "plus",
+        estimatedMicroUsd: 0,
+        dailyUsedMicroUsd: usage.dailyMicroUsd,
+        dailyCapMicroUsd: policy.dailyMicroUsd,
+        monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+        monthlyCapMicroUsd: policy.monthlyMicroUsd,
+        resetAtIso: null,
+        trialExpiresAtMs: tierState.trialExpiresAtMs,
+        fallbackToStandard: false,
+      };
+    }
+
+    // Tier entitlement gate: Plus & Free cannot call Frontier AI voices (Fish Audio / MiMo).
     if (req.capability === "tts_frontier" && !policy.allowFrontierTts) {
       return {
         allowed: false,
         status: 402,
         code: "TIER_REQUIRED",
         reason: "FRONTIER_TTS_REQUIRES_PRO",
-        message: "Access to frontier TTS models requires ReaderPod Pro. Unlimited standard voices remain available.",
+        message: policy.allowStandardTts
+          ? "Frontier AI voices require ReaderPod Pro. Unlimited Standard AI voices remain available on Plus."
+          : "Frontier AI voices require ReaderPod Pro.",
         effectiveTier: tierState.effectiveTier,
         requiredTier: "pro",
         estimatedMicroUsd: 0,
@@ -657,6 +845,50 @@ export class UserQuotaLedgerCore {
         monthlyCapMicroUsd: policy.monthlyMicroUsd,
         resetAtIso: null,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
+        fallbackToStandard: policy.allowStandardTts,
+      };
+    }
+
+    const requiredUpgradeTier = resolveRequiredUpgradeTier(tierState.effectiveTier, req.capability);
+
+    // MCP (OAuth) daily invocation cap (5/day on Free; unlimited on Trial / Plus / Pro).
+    if (req.capability === "mcp") {
+      const mcpUsedDay = this.store.getDailyMcpCount?.(day) ?? 0;
+      if (policy.dailyMcpLimit !== null && mcpUsedDay >= policy.dailyMcpLimit) {
+        return {
+          allowed: false,
+          status: 429,
+          code: "RATE_LIMITED",
+          reason: "MCP_DAILY_LIMIT_EXCEEDED",
+          message: `Daily MCP limit reached (${policy.dailyMcpLimit} requests/day on Free). Upgrade to ReaderPod Plus or Pro for unlimited MCP access.`,
+          effectiveTier: tierState.effectiveTier,
+          requiredTier: requiredUpgradeTier,
+          estimatedMicroUsd: 0,
+          dailyUsedMicroUsd: usage.dailyMicroUsd,
+          dailyCapMicroUsd: policy.dailyMicroUsd,
+          monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+          monthlyCapMicroUsd: policy.monthlyMicroUsd,
+          retryAfterSeconds: nextDaySeconds,
+          resetAtIso: nextDayIso,
+          trialExpiresAtMs: tierState.trialExpiresAtMs,
+          used: mcpUsedDay,
+          limit: policy.dailyMcpLimit,
+        };
+      }
+      const nextCount = this.store.incrementDailyMcpCount?.(day, nowMs) ?? mcpUsedDay + 1;
+      return {
+        allowed: true,
+        status: 200,
+        code: "OK",
+        effectiveTier: tierState.effectiveTier,
+        estimatedMicroUsd: 0,
+        dailyUsedMicroUsd: usage.dailyMicroUsd,
+        dailyCapMicroUsd: policy.dailyMicroUsd,
+        monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+        monthlyCapMicroUsd: policy.monthlyMicroUsd,
+        trialExpiresAtMs: tierState.trialExpiresAtMs,
+        used: nextCount,
+        limit: policy.dailyMcpLimit,
       };
     }
 
@@ -687,7 +919,7 @@ export class UserQuotaLedgerCore {
       };
     }
 
-    // Zero-cost path (standard Edge TTS or R2 cache hit): always allow, 0 budget consumed.
+    // Zero-cost path (entitled Standard AI voices or R2 cache hit): allow with 0 budget consumed.
     if (estimatedMicroUsd === 0) {
       return {
         allowed: true,
@@ -703,16 +935,128 @@ export class UserQuotaLedgerCore {
       };
     }
 
-    const requiredUpgradeTier = resolveRequiredUpgradeTier(tierState.effectiveTier, req.capability);
+    const normalizedArticleKey = (req.articleKey || "").trim().slice(0, 256) || null;
+    const estimatedDurationMs =
+      req.capability === "tts_frontier"
+        ? req.estimatedAudioDurationMs !== undefined
+          ? Math.max(0, Math.ceil(req.estimatedAudioDurationMs))
+          : estimateFrontierTtsDurationMs(req.estimatedUnits)
+        : 0;
+
+    // Capability-specific monthly caps (evaluated before micro-USD ceilings for clear product limits).
+    if (req.skipCapabilityQuota !== true) {
+      if (req.capability === "translation" && policy.monthlyTranslationArticleLimit !== null) {
+        const alreadyCounted = normalizedArticleKey
+          ? (this.store.hasTranslatedArticle?.(period, normalizedArticleKey) ?? false)
+          : false;
+        if (!alreadyCounted) {
+          const usedArticles = this.store.countTranslatedArticles?.(period) ?? 0;
+          if (usedArticles >= policy.monthlyTranslationArticleLimit) {
+            const translationMessage =
+              tierState.effectiveTier === "free"
+                ? `Monthly translation limit reached (${policy.monthlyTranslationArticleLimit} articles/month). Upgrade to ReaderPod Plus for 150 articles/month.`
+                : tierState.effectiveTier === "plus"
+                  ? `Monthly translation limit reached (${policy.monthlyTranslationArticleLimit} articles/month). Upgrade to ReaderPod Pro for 500 articles/month.`
+                  : tierState.effectiveTier === "trial"
+                    ? `Trial translation limit reached (${policy.monthlyTranslationArticleLimit} articles/month). Subscribe to ReaderPod Plus or Pro to continue.`
+                    : `Monthly translation limit reached (${policy.monthlyTranslationArticleLimit} articles/month). Your allowance resets next month.`;
+            return {
+              allowed: false,
+              status: 402,
+              code: "QUOTA_EXCEEDED",
+              reason: "TRANSLATION_LIMIT_EXCEEDED",
+              message: translationMessage,
+              effectiveTier: tierState.effectiveTier,
+              requiredTier: requiredUpgradeTier,
+              estimatedMicroUsd,
+              dailyUsedMicroUsd: usage.dailyMicroUsd,
+              dailyCapMicroUsd: policy.dailyMicroUsd,
+              monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+              monthlyCapMicroUsd: policy.monthlyMicroUsd,
+              resetAtIso: nextMonthIso,
+              trialExpiresAtMs: tierState.trialExpiresAtMs,
+              used: usedArticles,
+              limit: policy.monthlyTranslationArticleLimit,
+            };
+          }
+        }
+      }
+
+      if (req.capability === "folio" && policy.monthlyFolioQueryLimit !== null) {
+        const usedFolio = this.store.countMonthlyCapabilityUsage?.(period, "folio") ?? 0;
+        if (usedFolio >= policy.monthlyFolioQueryLimit) {
+          const folioMessage =
+            tierState.effectiveTier === "free"
+              ? `Monthly Folio AI limit reached (${policy.monthlyFolioQueryLimit} queries/month). Upgrade to ReaderPod Plus for 200 queries/month.`
+              : tierState.effectiveTier === "plus"
+                ? `Monthly Folio AI limit reached (${policy.monthlyFolioQueryLimit} queries/month). Upgrade to ReaderPod Pro for 600 queries/month.`
+                : tierState.effectiveTier === "trial"
+                  ? `Trial Folio AI limit reached (${policy.monthlyFolioQueryLimit} queries/month). Subscribe to ReaderPod Plus or Pro to continue.`
+                  : `Monthly Folio AI limit reached (${policy.monthlyFolioQueryLimit} queries/month). Your allowance resets next month.`;
+          return {
+            allowed: false,
+            status: 402,
+            code: "QUOTA_EXCEEDED",
+            reason: "FOLIO_LIMIT_EXCEEDED",
+            message: folioMessage,
+            effectiveTier: tierState.effectiveTier,
+            requiredTier: requiredUpgradeTier,
+            estimatedMicroUsd,
+            dailyUsedMicroUsd: usage.dailyMicroUsd,
+            dailyCapMicroUsd: policy.dailyMicroUsd,
+            monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+            monthlyCapMicroUsd: policy.monthlyMicroUsd,
+            resetAtIso: nextMonthIso,
+            trialExpiresAtMs: tierState.trialExpiresAtMs,
+            used: usedFolio,
+            limit: policy.monthlyFolioQueryLimit,
+          };
+        }
+      }
+
+      if (req.capability === "tts_frontier" && policy.monthlyFrontierTtsSecondsLimit !== null) {
+        const usedFrontierMs = this.store.sumMonthlyFrontierTtsMs?.(period) ?? 0;
+        const limitMs = policy.monthlyFrontierTtsSecondsLimit * 1_000;
+        if (usedFrontierMs + estimatedDurationMs > limitMs) {
+          const usedSeconds = Math.ceil(usedFrontierMs / 1_000);
+          const frontierMessage =
+            tierState.effectiveTier === "pro"
+              ? "Monthly Frontier AI voice allowance (5 hours) reached. Switching to unlimited Standard AI voices."
+              : "Trial Frontier AI voice allowance reached. Unlimited Standard AI voices remain available.";
+          return {
+            allowed: false,
+            status: 402,
+            code: "QUOTA_EXCEEDED",
+            reason: "FRONTIER_TTS_DURATION_EXCEEDED",
+            message: frontierMessage,
+            effectiveTier: tierState.effectiveTier,
+            requiredTier: requiredUpgradeTier,
+            estimatedMicroUsd,
+            dailyUsedMicroUsd: usage.dailyMicroUsd,
+            dailyCapMicroUsd: policy.dailyMicroUsd,
+            monthlyUsedMicroUsd: usage.monthlyMicroUsd,
+            monthlyCapMicroUsd: policy.monthlyMicroUsd,
+            resetAtIso: nextMonthIso,
+            trialExpiresAtMs: tierState.trialExpiresAtMs,
+            used: usedSeconds,
+            limit: policy.monthlyFrontierTtsSecondsLimit,
+            fallbackToStandard: policy.allowStandardTts,
+          };
+        }
+      }
+    }
 
     // Monthly hard cap check (evaluated before daily so exhausted monthly pools never claim a midnight reset)
     if (usage.monthlyMicroUsd + estimatedMicroUsd > policy.monthlyMicroUsd) {
+      const canFallbackStandard = req.capability === "tts_frontier" && policy.allowStandardTts;
       return {
         allowed: false,
         status: 402,
         code: "QUOTA_EXCEEDED",
         reason: "MONTHLY_QUOTA_EXCEEDED",
-        message: "Monthly AI/audio allowance reached. Standard voices remain unlimited.",
+        message: policy.allowStandardTts
+          ? "Monthly AI allowance reached. Unlimited Standard AI voices remain available."
+          : "Monthly AI allowance reached. Upgrade to ReaderPod Plus or Pro for higher monthly limits.",
         effectiveTier: tierState.effectiveTier,
         requiredTier: requiredUpgradeTier,
         estimatedMicroUsd,
@@ -722,17 +1066,21 @@ export class UserQuotaLedgerCore {
         monthlyCapMicroUsd: policy.monthlyMicroUsd,
         resetAtIso: nextMonthIso,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
+        ...(canFallbackStandard ? { fallbackToStandard: true } : {}),
       };
     }
 
     // Daily anti-abuse pacing / rate-limit cap check (resets at UTC midnight)
     if (usage.dailyMicroUsd + estimatedMicroUsd > policy.dailyMicroUsd) {
+      const canFallbackStandard = req.capability === "tts_frontier" && policy.allowStandardTts;
       return {
         allowed: false,
         status: 429,
         code: "RATE_LIMITED",
         reason: "DAILY_QUOTA_EXCEEDED",
-        message: "Daily AI/audio allowance reached. Standard voices remain unlimited.",
+        message: policy.allowStandardTts
+          ? "Daily AI allowance reached. Unlimited Standard AI voices remain available."
+          : "Daily AI allowance reached. Upgrade to ReaderPod Plus or Pro for higher limits.",
         effectiveTier: tierState.effectiveTier,
         requiredTier: requiredUpgradeTier,
         estimatedMicroUsd,
@@ -743,10 +1091,15 @@ export class UserQuotaLedgerCore {
         retryAfterSeconds: nextDaySeconds,
         resetAtIso: nextDayIso,
         trialExpiresAtMs: tierState.trialExpiresAtMs,
+        ...(canFallbackStandard ? { fallbackToStandard: true } : {}),
       };
     }
 
     const reservationId = `qres_${nowMs}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
+    const storedArticleKey =
+      req.capability === "translation" && req.skipCapabilityQuota !== true
+        ? normalizedArticleKey ?? `unkeyed:${reservationId}`
+        : null;
     this.store.insertReservation({
       reservationId,
       period,
@@ -756,6 +1109,8 @@ export class UserQuotaLedgerCore {
       tier: tierState.effectiveTier,
       estimatedUnits: Math.max(0, Math.ceil(req.estimatedUnits)),
       reservedMicroUsd: estimatedMicroUsd,
+      estimatedDurationMs: req.skipCapabilityQuota === true ? 0 : estimatedDurationMs,
+      articleKey: storedArticleKey,
       nowMs,
     });
 
@@ -780,6 +1135,7 @@ export class UserQuotaLedgerCore {
       succeeded: req.succeeded,
       actualMicroUsd: req.actualMicroUsd,
       actualUnits: req.actualUnits,
+      actualAudioDurationMs: req.actualAudioDurationMs,
       nowMs: req.nowMs ?? Date.now(),
     });
   }
@@ -800,6 +1156,10 @@ export class UserQuotaLedgerCore {
     });
     const policy = this.policyFor(tierState.effectiveTier);
     const usage = this.store.sumActiveUsage(period, day);
+    const translationUsedMonth = this.store.countTranslatedArticles?.(period) ?? 0;
+    const folioUsedMonth = this.store.countMonthlyCapabilityUsage?.(period, "folio") ?? 0;
+    const mcpUsedDay = this.store.getDailyMcpCount?.(day) ?? 0;
+    const frontierTtsMsUsedMonth = this.store.sumMonthlyFrontierTtsMs?.(period) ?? 0;
 
     return {
       effectiveTier: tierState.effectiveTier,
@@ -808,11 +1168,20 @@ export class UserQuotaLedgerCore {
       trialStartedAtMs: tierState.trialStartedAtMs,
       trialExpiresAtMs: tierState.trialExpiresAtMs,
       trialDaysRemaining: tierState.trialDaysRemaining,
+      allowStandardTts: policy.allowStandardTts,
       frontierTtsAllowed: policy.allowFrontierTts,
       dailyUsedMicroUsd: usage.dailyMicroUsd,
       dailyCapMicroUsd: policy.dailyMicroUsd,
       monthlyUsedMicroUsd: usage.monthlyMicroUsd,
       monthlyCapMicroUsd: policy.monthlyMicroUsd,
+      translationUsedMonth,
+      translationLimitMonth: policy.monthlyTranslationArticleLimit,
+      folioUsedMonth,
+      folioLimitMonth: policy.monthlyFolioQueryLimit,
+      mcpUsedDay,
+      mcpLimitDay: policy.dailyMcpLimit,
+      frontierTtsSecondsUsedMonth: Math.ceil(frontierTtsMsUsedMonth / 1_000),
+      frontierTtsSecondsLimitMonth: policy.monthlyFrontierTtsSecondsLimit,
       period,
       resetAtIso: nextMonthIso,
     };
@@ -850,6 +1219,9 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
         actual_units INTEGER,
         reserved_microusd INTEGER NOT NULL,
         settled_microusd INTEGER,
+        estimated_duration_ms INTEGER NOT NULL DEFAULT 0,
+        actual_duration_ms INTEGER,
+        article_key TEXT,
         status TEXT NOT NULL,
         created_at_ms INTEGER NOT NULL,
         updated_at_ms INTEGER NOT NULL
@@ -858,12 +1230,49 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
         ON quota_reservations(period, status);
       CREATE INDEX IF NOT EXISTS idx_quota_res_day_status
         ON quota_reservations(day, status);
+      CREATE INDEX IF NOT EXISTS idx_quota_res_period_cap_status
+        ON quota_reservations(period, capability, status);
+      CREATE TABLE IF NOT EXISTS translation_monthly_articles (
+        period TEXT NOT NULL,
+        article_key TEXT NOT NULL,
+        first_reservation_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL,
+        PRIMARY KEY (period, article_key)
+      );
+      CREATE INDEX IF NOT EXISTS idx_translation_articles_period_status
+        ON translation_monthly_articles(period, status);
+      CREATE TABLE IF NOT EXISTS mcp_daily_invocations (
+        day TEXT PRIMARY KEY,
+        count INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS source_refresh_cooldown (
         feed_source_id TEXT PRIMARY KEY,
         last_triggered_at_ms INTEGER NOT NULL,
         triggered_by_user_id TEXT NOT NULL
       );
     `);
+
+    // Idempotent online column migration for pre-existing production Durable Objects.
+    const existingCols = new Set(
+      this.sql
+        .exec<{ name: string }>("SELECT name FROM pragma_table_info('quota_reservations')")
+        .toArray()
+        .map((row) => String(row.name))
+    );
+    if (existingCols.size > 0) {
+      if (!existingCols.has("estimated_duration_ms")) {
+        this.sql.exec("ALTER TABLE quota_reservations ADD COLUMN estimated_duration_ms INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!existingCols.has("actual_duration_ms")) {
+        this.sql.exec("ALTER TABLE quota_reservations ADD COLUMN actual_duration_ms INTEGER");
+      }
+      if (!existingCols.has("article_key")) {
+        this.sql.exec("ALTER TABLE quota_reservations ADD COLUMN article_key TEXT");
+      }
+    }
   }
 
   getTrialState(): { startedAtMs: number; expiresAtMs: number; trialDays: number } | null {
@@ -923,8 +1332,21 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
 
   releaseStaleReservations(cutoffMs: number, nowMs: number): void {
     this.sql.exec(
-      "UPDATE quota_reservations SET status = 'released', settled_microusd = 0, updated_at_ms = ? WHERE status = 'reserved' AND created_at_ms < ?",
+      "UPDATE quota_reservations SET status = 'released', settled_microusd = 0, actual_duration_ms = 0, updated_at_ms = ? WHERE status = 'reserved' AND created_at_ms < ?",
       nowMs,
+      cutoffMs
+    );
+    this.sql.exec(
+      `DELETE FROM translation_monthly_articles
+       WHERE status = 'reserved'
+         AND created_at_ms < ?
+         AND NOT EXISTS (
+           SELECT 1 FROM quota_reservations qr
+           WHERE qr.period = translation_monthly_articles.period
+             AND qr.capability = 'translation'
+             AND qr.article_key = translation_monthly_articles.article_key
+             AND qr.status IN ('reserved', 'settled')
+         )`,
       cutoffMs
     );
   }
@@ -948,6 +1370,71 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     };
   }
 
+  countTranslatedArticles(period: string): number {
+    const rows = this.sql
+      .exec<{ count: number | null }>(
+        "SELECT COUNT(*) AS count FROM translation_monthly_articles WHERE period = ? AND status IN ('reserved', 'settled')",
+        period
+      )
+      .toArray();
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  hasTranslatedArticle(period: string, articleKey: string): boolean {
+    const rows = this.sql
+      .exec<{ found: number }>(
+        "SELECT 1 AS found FROM translation_monthly_articles WHERE period = ? AND article_key = ? AND status IN ('reserved', 'settled') LIMIT 1",
+        period,
+        articleKey
+      )
+      .toArray();
+    return rows.length > 0;
+  }
+
+  countMonthlyCapabilityUsage(period: string, capability: QuotaCapability): number {
+    const rows = this.sql
+      .exec<{ count: number | null }>(
+        "SELECT COUNT(*) AS count FROM quota_reservations WHERE period = ? AND capability = ? AND status IN ('reserved', 'settled')",
+        period,
+        capability
+      )
+      .toArray();
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  sumMonthlyFrontierTtsMs(period: string): number {
+    const rows = this.sql
+      .exec<{ total_ms: number | null }>(
+        "SELECT COALESCE(SUM(CASE WHEN status = 'settled' THEN COALESCE(actual_duration_ms, estimated_duration_ms) WHEN status = 'reserved' THEN estimated_duration_ms ELSE 0 END), 0) AS total_ms FROM quota_reservations WHERE period = ? AND capability = 'tts_frontier' AND status IN ('reserved', 'settled')",
+        period
+      )
+      .toArray();
+    return Number(rows[0]?.total_ms ?? 0);
+  }
+
+  getDailyMcpCount(day: string): number {
+    const rows = this.sql
+      .exec<{ count: number | null }>(
+        "SELECT count FROM mcp_daily_invocations WHERE day = ?",
+        day
+      )
+      .toArray();
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  incrementDailyMcpCount(day: string, nowMs: number): number {
+    this.sql.exec(
+      `INSERT INTO mcp_daily_invocations (day, count, updated_at_ms)
+       VALUES (?, 1, ?)
+       ON CONFLICT(day) DO UPDATE SET
+         count = mcp_daily_invocations.count + 1,
+         updated_at_ms = excluded.updated_at_ms`,
+      day,
+      nowMs
+    );
+    return this.getDailyMcpCount(day);
+  }
+
   insertReservation(row: {
     reservationId: string;
     period: string;
@@ -957,14 +1444,19 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     tier: QuotaSubscriptionTier;
     estimatedUnits: number;
     reservedMicroUsd: number;
+    estimatedDurationMs?: number;
+    articleKey?: string | null;
     nowMs: number;
   }): void {
+    const estimatedDurationMs = Math.max(0, Math.round(row.estimatedDurationMs ?? 0));
+    const articleKey = row.articleKey ?? null;
     this.sql.exec(
       `INSERT INTO quota_reservations (
         reservation_id, period, day, sku_id, capability, tier,
         estimated_units, actual_units, reserved_microusd, settled_microusd,
+        estimated_duration_ms, actual_duration_ms, article_key,
         status, created_at_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, 'reserved', ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, NULL, ?, 'reserved', ?, ?)`,
       row.reservationId,
       row.period,
       row.day,
@@ -973,9 +1465,23 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
       row.tier,
       row.estimatedUnits,
       row.reservedMicroUsd,
+      estimatedDurationMs,
+      articleKey,
       row.nowMs,
       row.nowMs
     );
+    if (row.capability === "translation" && articleKey) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO translation_monthly_articles (
+          period, article_key, first_reservation_id, status, created_at_ms, updated_at_ms
+        ) VALUES (?, ?, ?, 'reserved', ?, ?)`,
+        row.period,
+        articleKey,
+        row.reservationId,
+        row.nowMs,
+        row.nowMs
+      );
+    }
   }
 
   reconcileReservation(params: {
@@ -983,31 +1489,74 @@ class SqliteQuotaLedgerStore implements QuotaLedgerStore {
     succeeded: boolean;
     actualMicroUsd?: number;
     actualUnits?: number;
+    actualAudioDurationMs?: number;
     nowMs: number;
   }): boolean {
     const rows = this.sql
-      .exec<{ reserved_microusd: number; status: string }>(
-        "SELECT reserved_microusd, status FROM quota_reservations WHERE reservation_id = ?",
+      .exec<{
+        reserved_microusd: number;
+        status: string;
+        period: string;
+        capability: string;
+        estimated_duration_ms: number;
+        article_key: string | null;
+      }>(
+        "SELECT reserved_microusd, status, period, capability, estimated_duration_ms, article_key FROM quota_reservations WHERE reservation_id = ?",
         params.reservationId
       )
       .toArray();
     if (!rows.length || rows[0].status !== "reserved") {
       return false;
     }
+    const existing = rows[0];
     const finalStatus = params.succeeded ? "settled" : "released";
     const settledMicroUsd = params.succeeded
-      ? Math.max(0, Math.round(params.actualMicroUsd ?? Number(rows[0].reserved_microusd)))
+      ? Math.max(0, Math.round(params.actualMicroUsd ?? Number(existing.reserved_microusd)))
       : 0;
     const actualUnits = params.actualUnits !== undefined ? Math.max(0, Math.round(params.actualUnits)) : null;
+    const actualDurationMs = params.succeeded
+      ? params.actualAudioDurationMs !== undefined
+        ? Math.max(0, Math.round(params.actualAudioDurationMs))
+        : params.actualUnits !== undefined && existing.capability === "tts_frontier"
+          ? estimateFrontierTtsDurationMs(params.actualUnits)
+          : Number(existing.estimated_duration_ms ?? 0)
+      : 0;
 
     this.sql.exec(
-      "UPDATE quota_reservations SET status = ?, settled_microusd = ?, actual_units = ?, updated_at_ms = ? WHERE reservation_id = ?",
+      "UPDATE quota_reservations SET status = ?, settled_microusd = ?, actual_units = ?, actual_duration_ms = ?, updated_at_ms = ? WHERE reservation_id = ?",
       finalStatus,
       settledMicroUsd,
       actualUnits,
+      actualDurationMs,
       params.nowMs,
       params.reservationId
     );
+
+    if (existing.capability === "translation" && existing.article_key) {
+      if (params.succeeded) {
+        this.sql.exec(
+          "UPDATE translation_monthly_articles SET status = 'settled', updated_at_ms = ? WHERE period = ? AND article_key = ?",
+          params.nowMs,
+          existing.period,
+          existing.article_key
+        );
+      } else {
+        const remaining = this.sql
+          .exec<{ count: number | null }>(
+            "SELECT COUNT(*) AS count FROM quota_reservations WHERE period = ? AND capability = 'translation' AND article_key = ? AND status IN ('reserved', 'settled')",
+            existing.period,
+            existing.article_key
+          )
+          .toArray();
+        if (Number(remaining[0]?.count ?? 0) === 0) {
+          this.sql.exec(
+            "DELETE FROM translation_monthly_articles WHERE period = ? AND article_key = ? AND status = 'reserved'",
+            existing.period,
+            existing.article_key
+          );
+        }
+      }
+    }
     return true;
   }
 
@@ -1117,8 +1666,14 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
     this.sqliteStore = new SqliteQuotaLedgerStore(ctx.storage.sql);
     this.core = new UserQuotaLedgerCore(this.sqliteStore, resolveQuotaPoliciesFromEnv(env));
     ctx.blockConcurrencyWhile(async () => {
-      this.sqliteStore.initSchema();
+      this.runAtomic(() => this.sqliteStore.initSchema());
     });
+  }
+
+  private runAtomic<T>(fn: () => T): T {
+    return typeof this.ctx.storage.transactionSync === "function"
+      ? this.ctx.storage.transactionSync(fn)
+      : fn();
   }
 
   private jsonResponse(body: unknown, status = 200): Response {
@@ -1140,15 +1695,17 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
       if (url.pathname === "/reserve" || url.pathname === EXISTING_TRIAL_RESERVE_PATH) {
         const body = (await request.json()) as QuotaReservationRequest;
         if (url.pathname === "/reserve" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
-        const result = this.core.reserve({
-          ...body,
-          paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
-        });
+        const result = this.runAtomic(() =>
+          this.core.reserve({
+            ...body,
+            paidTier: url.pathname === EXISTING_TRIAL_RESERVE_PATH ? null : body.paidTier,
+          })
+        );
         return this.jsonResponse(result, 200);
       }
       if (url.pathname === "/reconcile") {
         const body = (await request.json()) as QuotaReconcileRequest;
-        const updated = this.core.reconcile(body);
+        const updated = this.runAtomic(() => this.core.reconcile(body));
         return this.jsonResponse({ updated }, 200);
       }
       if (url.pathname === "/status" || url.pathname === EXISTING_TRIAL_STATUS_PATH) {
@@ -1158,10 +1715,12 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           nowMs?: number;
         };
         if (url.pathname === "/status" && body.paidTier == null) return quotaMembershipUnavailable(this.env);
-        const status = this.core.status({
-          ...body,
-          paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
-        });
+        const status = this.runAtomic(() =>
+          this.core.status({
+            ...body,
+            paidTier: url.pathname === EXISTING_TRIAL_STATUS_PATH ? null : body.paidTier,
+          })
+        );
         return this.jsonResponse(status, 200);
       }
       const v2Cache = url.pathname.startsWith("/tier-cache-v2/");
@@ -1240,11 +1799,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           nowMs = Math.floor(rawNowMs);
         }
 
-        const runAtomic = <T>(fn: () => T): T =>
-          typeof this.ctx.storage.transactionSync === "function"
-            ? this.ctx.storage.transactionSync(fn)
-            : fn();
-        const result = runAtomic(() =>
+        const result = this.runAtomic(() =>
           this.sqliteStore.acquireSourceRefreshCooldown({
             feedSourceId,
             userId,
@@ -1294,11 +1849,7 @@ export class UserQuotaLedgerDO extends DurableObject<QuotaLedgerEnv> {
           );
         }
         const lastTriggeredAtMs = Math.floor(rawLastTriggeredAtMs);
-        const runAtomic = <T>(fn: () => T): T =>
-          typeof this.ctx.storage.transactionSync === "function"
-            ? this.ctx.storage.transactionSync(fn)
-            : fn();
-        const released = runAtomic(() =>
+        const released = this.runAtomic(() =>
           this.sqliteStore.releaseSourceRefreshCooldown({
             feedSourceId,
             userId,
@@ -1594,6 +2145,11 @@ export function buildQuotaErrorResponse(
     retry_after_seconds: retryAfterSeconds,
     reset_at: result.resetAtIso ?? null,
     ...(result.reason ? { reason: result.reason } : {}),
+    ...(result.used !== undefined ? { used: result.used } : {}),
+    ...(result.limit !== undefined && result.limit !== null ? { limit: result.limit } : {}),
+    ...(result.fallbackToStandard !== undefined
+      ? { fallback_to_standard: result.fallbackToStandard }
+      : {}),
   };
 
   return Response.json(body, { status: result.status, headers });
@@ -1620,11 +2176,19 @@ export async function enforceEdgeUserQuota(params: {
   estimatedUnits: number;
   estimatedOutputUnits?: number;
   cacheHit?: boolean;
+  articleKey?: string | null;
+  estimatedAudioDurationMs?: number;
+  skipCapabilityQuota?: boolean;
   revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
   nowMs?: number;
 }): Promise<EdgeQuotaGateHandle | EdgeQuotaGateBlocked> {
   const degradedReason = getQuotaDegradedReason(params.env);
-  if (params.cacheHit || params.capability === "tts_standard" || params.skuId === "edge_tts:neural") {
+  const isTtsCapability =
+    params.capability === "tts_standard" || params.capability === "tts_frontier";
+  // Non-TTS cache hits bypass DO metering completely (0 RevenueCat/DO calls on R2 hit).
+  // TTS capabilities ALWAYS verify tier entitlement (Free cannot access Standard or Frontier AI voices,
+  // Plus cannot access Frontier AI voices), while keeping R2 hits and entitled Standard voices at 0 cost.
+  if (params.cacheHit && !isTtsCapability) {
     return degradedReason ? { allowed: true, degradedReason } : { allowed: true };
   }
 
@@ -1647,24 +2211,14 @@ export async function enforceEdgeUserQuota(params: {
     nowMs: params.nowMs,
   });
 
-  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
-  const resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      skuId: params.skuId,
-      capability: params.capability,
-      estimatedUnits: params.estimatedUnits,
-      estimatedOutputUnits: params.estimatedOutputUnits,
-      cacheHit: false,
-      paidTier,
-      isAuthenticated: Boolean(params.userId),
-      nowMs: params.nowMs,
-    } satisfies QuotaReservationRequest),
-  });
-
-  if (!resp.ok) {
-    if (paidTier === null) return { allowed: false, response: quotaMembershipUnavailable(params.env) };
+  const quotaLedgerUnavailable = (): EdgeQuotaGateBlocked => {
+    if (paidTier === null) {
+      return {
+        allowed: false,
+        ...(degradedReason ? { degradedReason } : {}),
+        response: quotaMembershipUnavailable(params.env),
+      };
+    }
     const headers: Record<string, string> = { "Cache-Control": "no-store" };
     if (degradedReason) {
       headers[QUOTA_DEGRADED_HEADER] = degradedReason;
@@ -1680,9 +2234,43 @@ export async function enforceEdgeUserQuota(params: {
         { status: 503, headers }
       ),
     };
+  };
+
+  const reservePath = paidTier === null ? EXISTING_TRIAL_RESERVE_PATH : "/reserve";
+  let resp: Response;
+  try {
+    resp = await stub.fetch(`https://quota-do.internal${reservePath}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        skuId: params.skuId,
+        capability: params.capability,
+        estimatedUnits: params.estimatedUnits,
+        estimatedOutputUnits: params.estimatedOutputUnits,
+        cacheHit: Boolean(params.cacheHit),
+        articleKey: params.articleKey,
+        estimatedAudioDurationMs: params.estimatedAudioDurationMs,
+        skipCapabilityQuota: params.skipCapabilityQuota,
+        paidTier,
+        isAuthenticated: Boolean(params.userId),
+        nowMs: params.nowMs,
+      } satisfies QuotaReservationRequest),
+    });
+  } catch {
+    return quotaLedgerUnavailable();
   }
 
-  const result = (await resp.json()) as QuotaReservationResult;
+  if (!resp.ok) {
+    await resp.body?.cancel().catch(() => undefined);
+    return quotaLedgerUnavailable();
+  }
+
+  let result: QuotaReservationResult;
+  try {
+    result = (await resp.json()) as QuotaReservationResult;
+  } catch {
+    return quotaLedgerUnavailable();
+  }
   if (!result.allowed) {
     return {
       allowed: false,
@@ -1700,13 +2288,45 @@ export async function enforceEdgeUserQuota(params: {
   };
 }
 
+/**
+ * Enforces the daily MCP (OAuth) invocation cap (5/day on Free; unlimited on Trial / Plus / Pro).
+ * Exported cleanly for both `/v1/mcp` and future MCP OAuth routes.
+ */
+export async function enforceEdgeMcpDailyQuota(params: {
+  env: QuotaLedgerEnv;
+  userId?: string;
+  clientIp?: string;
+  trustedWorkerTierHeader?: string | null;
+  revenueCatFetcher?: (url: string, init: RequestInit) => Promise<Response>;
+  nowMs?: number;
+}): Promise<EdgeQuotaGateHandle | EdgeQuotaGateBlocked> {
+  return enforceEdgeUserQuota({
+    env: params.env,
+    userId: params.userId,
+    clientIp: params.clientIp,
+    trustedWorkerTierHeader: params.trustedWorkerTierHeader,
+    skuId: "mcp:invocation",
+    capability: "mcp",
+    estimatedUnits: 1,
+    cacheHit: false,
+    revenueCatFetcher: params.revenueCatFetcher,
+    nowMs: params.nowMs,
+  });
+}
+
 export async function reconcileEdgeUserQuota(
   handle: EdgeQuotaGateHandle,
-  params: { succeeded: boolean; actualMicroUsd?: number; actualUnits?: number; nowMs?: number }
+  params: {
+    succeeded: boolean;
+    actualMicroUsd?: number;
+    actualUnits?: number;
+    actualAudioDurationMs?: number;
+    nowMs?: number;
+  }
 ): Promise<void> {
   if (!handle.stub || !handle.reservationId) return;
   try {
-    await handle.stub.fetch("https://quota-do.internal/reconcile", {
+    const resp = await handle.stub.fetch("https://quota-do.internal/reconcile", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1714,9 +2334,11 @@ export async function reconcileEdgeUserQuota(
         succeeded: params.succeeded,
         actualMicroUsd: params.actualMicroUsd,
         actualUnits: params.actualUnits,
+        actualAudioDurationMs: params.actualAudioDurationMs,
         nowMs: params.nowMs,
       } satisfies QuotaReconcileRequest),
     });
+    await resp.body?.cancel().catch(() => undefined);
   } catch {
     // Stale reservation auto-reclaims after 5 minutes if reconcile fails.
   }

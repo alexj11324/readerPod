@@ -226,6 +226,7 @@ import {
   type EdgeSkuPricingSpec,
 } from "./cost-budget-guard";
 import {
+  DEFAULT_TIER_QUOTA_POLICIES,
   enforceEdgeUserQuota,
   EXISTING_TRIAL_STATUS_PATH,
   FEED_REFRESH_COOLDOWN_ACQUIRE_PATH,
@@ -3605,6 +3606,49 @@ interface RouteQuotaContext {
   readonly userId?: string;
   readonly clientIp?: string;
   readonly fallbackInputTokens: number;
+  readonly trustedWorkerTierHeader?: string | null;
+}
+
+/**
+ * Resolves a deterministic per-article key for monthly distinct-article translation metering
+ * so translating multiple paragraph batches or re-opening an article NEVER double-counts.
+ */
+async function resolveTranslationArticleKey(params: {
+  articleKey?: string | null;
+  articleId?: string | null;
+  libraryItemId?: string | null;
+  canonicalUrl?: string | null;
+  articleUrl?: string | null;
+  articleTitle?: string;
+  articleContext?: string;
+  blocks?: readonly TranslationBlockInput[];
+}): Promise<string | null> {
+  const explicitId = (params.articleKey || params.articleId || params.libraryItemId || "").trim();
+  if (explicitId) {
+    return `id:${explicitId.slice(0, 220)}`;
+  }
+  const explicitUrl = (params.canonicalUrl || params.articleUrl || "").trim();
+  if (explicitUrl) {
+    const hash = (await sha256Hex(explicitUrl.toLowerCase())).slice(0, 32);
+    return `url:${hash}`;
+  }
+  const title = (params.articleTitle || "").trim();
+  const context = (params.articleContext || "").trim().slice(0, 512);
+  if (title || context) {
+    const hash = (await sha256Hex(`${title.toLowerCase()}\u0000${context}`)).slice(0, 32);
+    return `ctx:${hash}`;
+  }
+  if (params.blocks && params.blocks.length > 0) {
+    const signature = params.blocks
+      .slice(0, 8)
+      .map((b) => `${b.locator_id}:${(b.text || "").trim().slice(0, 120)}`)
+      .join("\u0000");
+    if (signature) {
+      const hash = (await sha256Hex(signature)).slice(0, 32);
+      return `blocks:${hash}`;
+    }
+  }
+  return null;
 }
 
 function estimateTranslationTokensForBlocks(blocks: readonly TranslationBlockInput[]): number {
@@ -3624,6 +3668,11 @@ export async function handleLiveBlockTranslationStream(
 ): Promise<Response> {
   let body: {
     target_lang?: string;
+    article_key?: string | null;
+    article_id?: string | null;
+    library_item_id?: string | null;
+    canonical_url?: string | null;
+    article_url?: string | null;
     article_title?: string;
     article_context?: string;
     content_format?: TranslationContentFormat;
@@ -3661,15 +3710,17 @@ export async function handleLiveBlockTranslationStream(
         env,
         userId: quotaContext.userId,
         clientIp: quotaContext.clientIp,
+        trustedWorkerTierHeader: quotaContext.trustedWorkerTierHeader,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: quotaContext.fallbackInputTokens,
         estimatedOutputUnits: quotaContext.fallbackInputTokens,
+        skipCapabilityQuota: true,
       });
       if (!emptyGate.allowed) return emptyGate.response;
       await scheduleR2Write(
         ctx,
-        reconcileEdgeUserQuota(emptyGate, { succeeded: true, actualMicroUsd: 0 })
+        reconcileEdgeUserQuota(emptyGate, { succeeded: false, actualMicroUsd: 0 })
       );
     }
     const emptyStream = new ReadableStream<Uint8Array>({
@@ -3729,14 +3780,26 @@ export async function handleLiveBlockTranslationStream(
     const estMissTokens = estimateTranslationTokensForBlocks(
       potentialMissBlocks.length > 0 ? potentialMissBlocks : blocks
     );
+    const articleKey = await resolveTranslationArticleKey({
+      articleKey: body.article_key,
+      articleId: body.article_id,
+      libraryItemId: body.library_item_id,
+      canonicalUrl: body.canonical_url,
+      articleUrl: body.article_url,
+      articleTitle,
+      articleContext,
+      blocks,
+    });
     const gateResult = await enforceEdgeUserQuota({
       env,
       userId: quotaContext.userId,
       clientIp: quotaContext.clientIp,
+      trustedWorkerTierHeader: quotaContext.trustedWorkerTierHeader,
       skuId: "google_vertex_ai:gemini-3.8-flash",
       capability: "translation",
       estimatedUnits: estMissTokens,
       estimatedOutputUnits: estMissTokens,
+      articleKey,
     });
     if (!gateResult.allowed) {
       releaseRemainingOwnedInFlight(plan.ownedInFlight);
@@ -4158,7 +4221,8 @@ export async function handleLiveBlockTranslationStream(
             cache_misses: cacheMisses,
           })
         );
-        finalizeStreamQuota(true, cacheMisses === 0 ? 0 : undefined);
+        const newlyTranslated = Math.max(0, verified.size - cacheHits);
+        finalizeStreamQuota(newlyTranslated > 0, newlyTranslated > 0 ? undefined : 0);
         safeClose();
       } catch (err) {
         upstreamAbort.abort(err);
@@ -4220,6 +4284,11 @@ export async function handleLiveBlockTranslation(
   try {
     const body = (await request.json()) as {
       target_lang?: string;
+      article_key?: string | null;
+      article_id?: string | null;
+      library_item_id?: string | null;
+      canonical_url?: string | null;
+      article_url?: string | null;
       article_title?: string;
       article_context?: string;
       content_format?: TranslationContentFormat;
@@ -4245,15 +4314,17 @@ export async function handleLiveBlockTranslation(
           env,
           userId: quotaContext.userId,
           clientIp: quotaContext.clientIp,
+          trustedWorkerTierHeader: quotaContext.trustedWorkerTierHeader,
           skuId: "google_vertex_ai:gemini-3.8-flash",
           capability: "translation",
           estimatedUnits: quotaContext.fallbackInputTokens,
           estimatedOutputUnits: quotaContext.fallbackInputTokens,
+          skipCapabilityQuota: true,
         });
         if (!emptyGate.allowed) return emptyGate.response;
         await scheduleR2Write(
           ctx,
-          reconcileEdgeUserQuota(emptyGate, { succeeded: true, actualMicroUsd: 0 })
+          reconcileEdgeUserQuota(emptyGate, { succeeded: false, actualMicroUsd: 0 })
         );
       }
       return Response.json(
@@ -4343,14 +4414,26 @@ export async function handleLiveBlockTranslation(
       // Enforce user quota ONLY when there are actual cache misses (0 quota & 0 RC calls on 100% cache hit).
       if (quotaContext && cacheMisses > 0) {
         const estMissTokens = estimateTranslationTokensForBlocks(pendingMissBlocks);
+        const articleKey = await resolveTranslationArticleKey({
+          articleKey: body.article_key,
+          articleId: body.article_id,
+          libraryItemId: body.library_item_id,
+          canonicalUrl: body.canonical_url,
+          articleUrl: body.article_url,
+          articleTitle,
+          articleContext,
+          blocks,
+        });
         const gateResult = await enforceEdgeUserQuota({
           env,
           userId: quotaContext.userId,
           clientIp: quotaContext.clientIp,
+          trustedWorkerTierHeader: quotaContext.trustedWorkerTierHeader,
           skuId: "google_vertex_ai:gemini-3.8-flash",
           capability: "translation",
           estimatedUnits: estMissTokens,
           estimatedOutputUnits: estMissTokens,
+          articleKey,
         });
         if (!gateResult.allowed) {
           return gateResult.response;
@@ -4468,7 +4551,8 @@ export async function handleLiveBlockTranslation(
 
       const totalMs = Math.max(0, Date.now() - startedAt);
       const isFullHit = !bypassSharedCache && cacheMisses === 0 && cacheHits > 0;
-      await finalizeQuota(true, cacheMisses === 0 ? 0 : undefined);
+      const newlyTranslated = Math.max(0, verified.size - cacheHits);
+      await finalizeQuota(newlyTranslated > 0, newlyTranslated > 0 ? undefined : 0);
       return Response.json(
         {
           target_lang: targetLang,
@@ -4704,6 +4788,7 @@ export async function handleLiveCoReaderAsk(
           env,
           userId: summaryQuotaContext.userId,
           clientIp: summaryQuotaContext.clientIp,
+          trustedWorkerTierHeader: summaryQuotaContext.trustedWorkerTierHeader,
           skuId: "google_vertex_ai:gemini-3.8-flash",
           capability: "folio",
           estimatedUnits: estSummaryTokens,
@@ -6271,6 +6356,29 @@ export async function handleCachedTtsSynthesize(
   const isPrivate = isPrivateVisibilityZone(parsedBody.visibility_zone, parsedBody.privacy_zone);
   const bucket = isPrivate ? undefined : env.CONTENT_BUCKET;
   let r2Key: string | null = null;
+  const trustedWorkerTierHeader = hasValidWorkerSecret(request, env)
+    ? request.headers.get("X-ReaderPod-Verified-Tier")
+    : null;
+
+  // Fail-closed Standard AI voices tier gate BEFORE R2 cache or Django forwarding:
+  // Free (non-trial) accounts cannot access Standard AI voices (402 TIER_REQUIRED);
+  // Plus, Pro, and active Trial accounts enjoy unlimited 0-cost Standard AI voices.
+  if (requestedProvider === "edge_tts") {
+    const standardQuotaGate = await enforceEdgeUserQuota({
+      env,
+      userId: authenticatedUserId,
+      clientIp: getClientIp(request),
+      trustedWorkerTierHeader,
+      skuId: "edge_tts:neural",
+      capability: "tts_standard",
+      estimatedUnits: utf8ByteLength(rawText),
+      cacheHit: false,
+      nowMs: options?.nowMs,
+    });
+    if (!standardQuotaGate.allowed) {
+      return standardQuotaGate.response;
+    }
+  }
 
   if (bucket && normalizedText) {
     const speed =
@@ -6292,6 +6400,27 @@ export async function handleCachedTtsSynthesize(
           // Auto-heal corrupt / all-zero R2 entries (e.g., from mid-stream cancellations)
           // by falling through to live synthesis so the entry is cleanly overwritten.
           if (isValidAudioBytes(cachedBytes, cachedContentType)) {
+            // Ensure Free/Plus accounts cannot bypass Pro Frontier TTS gating via shared R2 cache,
+            // while Pro/Trial R2 hits consume 0 micro-USD and 0 frontier seconds.
+            if (requestedProvider === "fish_audio" || requestedProvider === "xiaomi_mimo") {
+              const frontierHitGate = await enforceEdgeUserQuota({
+                env,
+                userId: authenticatedUserId,
+                clientIp: getClientIp(request),
+                trustedWorkerTierHeader,
+                skuId:
+                  requestedProvider === "fish_audio"
+                    ? "fish_audio:s3-pro-free"
+                    : "xiaomi_mimo:mimo-v2.6-tts",
+                capability: "tts_frontier",
+                estimatedUnits: 0,
+                cacheHit: true,
+                nowMs: options?.nowMs,
+              });
+              if (!frontierHitGate.allowed) {
+                return frontierHitGate.response;
+              }
+            }
             const hitHeaders: Record<string, string> = {
               "Content-Type": cachedContentType,
               "X-ReaderPod-Cache": "HIT",
@@ -6520,13 +6649,12 @@ export async function handleCachedTtsSynthesize(
       env,
       userId: authenticatedUserId,
       clientIp: getClientIp(request),
-      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
-        ? request.headers.get("X-ReaderPod-Verified-Tier")
-        : null,
+      trustedWorkerTierHeader,
       skuId: "fish_audio:s3-pro-free",
       capability: "tts_frontier",
       estimatedUnits: utf8Bytes,
       cacheHit: false,
+      nowMs: options?.nowMs,
     });
     if (!quotaGate.allowed) {
       return quotaGate.response;
@@ -6686,13 +6814,12 @@ export async function handleCachedTtsSynthesize(
       env,
       userId: authenticatedUserId,
       clientIp: getClientIp(request),
-      trustedWorkerTierHeader: hasValidWorkerSecret(request, env)
-        ? request.headers.get("X-ReaderPod-Verified-Tier")
-        : null,
+      trustedWorkerTierHeader,
       skuId: "xiaomi_mimo:mimo-v2.6-tts",
       capability: "tts_frontier",
       estimatedUnits: utf8Bytes,
       cacheHit: false,
+      nowMs: options?.nowMs,
     });
     if (!quotaGate.allowed) {
       return quotaGate.response;
@@ -7207,20 +7334,42 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         forceRefresh: forceQuotaRefresh,
       });
       const statusPath = paidTier === null ? EXISTING_TRIAL_STATUS_PATH : "/status";
-      const statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
-      });
-      if (!statusResp.ok) {
+      let statusResp: Response;
+      try {
+        statusResp = await stub.fetch(`https://quota-do.internal${statusPath}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paidTier, isAuthenticated: Boolean(productSubject) }),
+        });
+      } catch {
         if (paidTier === null) return quotaMembershipUnavailable(env);
         return Response.json(
           { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
           { status: 503, headers: { "Cache-Control": "no-store" } }
         );
       }
-      const snap = (await statusResp.json()) as QuotaStatusResponse;
+      if (!statusResp.ok) {
+        await statusResp.body?.cancel().catch(() => undefined);
+        if (paidTier === null) return quotaMembershipUnavailable(env);
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
+      let snap: QuotaStatusResponse;
+      try {
+        snap = (await statusResp.json()) as QuotaStatusResponse;
+      } catch {
+        if (paidTier === null) return quotaMembershipUnavailable(env);
+        return Response.json(
+          { code: "QUOTA_LEDGER_UNAVAILABLE", message: "Could not read quota status." },
+          { status: 503, headers: { "Cache-Control": "no-store" } }
+        );
+      }
       if (paidTier === null && !snap.trialActive) return quotaMembershipUnavailable(env);
+      const fallbackPolicy = DEFAULT_TIER_QUOTA_POLICIES[snap.effectiveTier] ?? DEFAULT_TIER_QUOTA_POLICIES.free;
+      const allowStandardTts = snap.allowStandardTts ?? fallbackPolicy.allowStandardTts;
+      const allowFrontierTts = snap.frontierTtsAllowed ?? fallbackPolicy.allowFrontierTts;
       return Response.json(
         {
           effective_tier: snap.effectiveTier,
@@ -7229,7 +7378,27 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           trial_started_at: snap.trialStartedAtMs ? new Date(snap.trialStartedAtMs).toISOString() : null,
           trial_expires_at: snap.trialExpiresAtMs ? new Date(snap.trialExpiresAtMs).toISOString() : null,
           trial_days_remaining: snap.trialDaysRemaining,
-          frontier_tts_allowed: snap.frontierTtsAllowed,
+          frontier_tts_allowed: allowFrontierTts,
+          allow_standard_tts: allowStandardTts,
+          allow_frontier_tts: allowFrontierTts,
+          translation_used_month: snap.translationUsedMonth ?? 0,
+          translation_limit_month:
+            snap.translationLimitMonth !== undefined
+              ? snap.translationLimitMonth
+              : fallbackPolicy.monthlyTranslationArticleLimit,
+          folio_used_month: snap.folioUsedMonth ?? 0,
+          folio_limit_month:
+            snap.folioLimitMonth !== undefined
+              ? snap.folioLimitMonth
+              : fallbackPolicy.monthlyFolioQueryLimit,
+          mcp_used_day: snap.mcpUsedDay ?? 0,
+          mcp_limit_day:
+            snap.mcpLimitDay !== undefined ? snap.mcpLimitDay : fallbackPolicy.dailyMcpLimit,
+          frontier_tts_seconds_used_month: snap.frontierTtsSecondsUsedMonth ?? 0,
+          frontier_tts_seconds_limit_month:
+            snap.frontierTtsSecondsLimitMonth !== undefined
+              ? snap.frontierTtsSecondsLimitMonth
+              : fallbackPolicy.monthlyFrontierTtsSecondsLimit,
           daily_remaining_ratio:
             snap.dailyCapMicroUsd > 0
               ? Math.max(0, Number(((snap.dailyCapMicroUsd - snap.dailyUsedMicroUsd) / snap.dailyCapMicroUsd).toFixed(4)))
@@ -7244,6 +7413,9 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         { status: 200, headers: { "Cache-Control": "no-store" } }
       );
     }
+    const trustedRouteWorkerTier = hasValidWorkerSecret(request, env)
+      ? request.headers.get("X-ReaderPod-Verified-Tier")
+      : null;
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks/stream") {
       const limited = checkEdgeRateLimit(request, env, "translation");
       if (limited) return limited;
@@ -7255,6 +7427,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         userId: productSubject,
         clientIp: getClientIp(request),
         fallbackInputTokens: estInputTokens,
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
       });
     }
     if (request.method === "POST" && url.pathname === "/v1/translations/blocks") {
@@ -7268,6 +7441,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         userId: productSubject,
         clientIp: getClientIp(request),
         fallbackInputTokens: estInputTokens,
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
       });
     }
     if (
@@ -7285,6 +7459,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const quotaGate = await enforceEdgeUserQuota({
         env,
         userId: productSubject,
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: estInputTokens,
@@ -7306,6 +7481,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         ? await enforceEdgeUserQuota({
             env,
             userId: productSubject,
+            trustedWorkerTierHeader: trustedRouteWorkerTier,
             skuId: "google_vertex_ai:gemini-3.8-flash",
             capability: "folio",
             estimatedUnits: Math.max(512, Math.ceil(Number(request.headers.get("Content-Length") || 2048) / 3)),
@@ -7396,6 +7572,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         tokenScopes: verifiedApiTokenScopes,
         fetchBackend,
         importUrl,
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
       });
     }
     if (
@@ -7412,6 +7589,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         userId: productSubject,
         clientIp: getClientIp(request),
         fallbackInputTokens: estInputTokens,
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
       });
     }
     if (request.method === "GET" && url.pathname === "/v1/hn/lookup") {
@@ -7476,6 +7654,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         env,
         userId: productSubject,
         clientIp: getClientIp(request),
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "folio",
         estimatedUnits: 3000,
@@ -7494,7 +7673,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       await scheduleR2Write(
         ctx,
         reconcileEdgeUserQuota(quotaGate, {
-          succeeded: resp.ok,
+          succeeded: resp.ok && !isZeroCostHit,
           actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
         })
       );
@@ -7596,10 +7775,12 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
         env,
         userId: productSubject,
         clientIp: getClientIp(request),
+        trustedWorkerTierHeader: trustedRouteWorkerTier,
         skuId: "google_vertex_ai:gemini-3.8-flash",
         capability: "translation",
         estimatedUnits: estInputTokens,
         estimatedOutputUnits: estInputTokens,
+        articleKey: hnId !== null ? `hn:${hnId}` : null,
       });
       if (!quotaGate.allowed) return quotaGate.response;
       const rebuiltRequest = new Request(request.url, {
@@ -7614,7 +7795,7 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       await scheduleR2Write(
         ctx,
         reconcileEdgeUserQuota(quotaGate, {
-          succeeded: resp.ok,
+          succeeded: resp.ok && !isZeroCostHit,
           actualMicroUsd: !resp.ok || isZeroCostHit ? 0 : undefined,
         })
       );
