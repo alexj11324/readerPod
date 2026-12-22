@@ -5396,7 +5396,7 @@ export async function refreshDiscoverCatalog(
       if (vettedDomains.size > 0) {
         const domainList = Array.from(vettedDomains.keys());
         const brandBatch = env.CONTENT_BUCKET
-          ? await lookupPublisherBrandBatch(env, domainList)
+          ? await lookupPublisherBrandBatch(env, domainList, ctx)
           : new Map();
 
         for (const it of enrichmentItems) {
@@ -6430,7 +6430,7 @@ export async function hydrateDiscoverCardsWithPublisherBrandRegistry(
   if (domainSiteNames.size === 0) return;
 
   const brandMap = env.CONTENT_BUCKET
-    ? await lookupPublisherBrandBatch(env, Array.from(domainSiteNames.keys()))
+    ? await lookupPublisherBrandBatch(env, Array.from(domainSiteNames.keys()), ctx)
     : new Map();
 
   const pendingBrandDomains: Array<{ domain: string; siteName: string | null }> = [];

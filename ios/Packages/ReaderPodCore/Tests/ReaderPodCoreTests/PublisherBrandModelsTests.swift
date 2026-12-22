@@ -425,5 +425,31 @@ struct PublisherBrandModelsTests {
         #expect(measuredWhite.isChromaticInk == false)
         #expect(measuredWhite.needsWhiteTintOnDark == false)
         #expect(measuredWhite.needsDarkTintOnLight == true)
+
+        // 9. Boundary pixel buffers: empty, short (< 6 opaque pixels), non-multiple-of-4, and premultiplied semi-transparent
+        let emptyMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels([])
+        #expect(emptyMetrics == EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false, hasMultiToneContrast: false))
+
+        var shortOpaquePixels: [UInt8] = []
+        for _ in 0..<5 { shortOpaquePixels.append(contentsOf: [255, 255, 255, 255]) }
+        let shortMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(shortOpaquePixels)
+        #expect(shortMetrics == EditorialWordmarkVisualMetrics(meanLuminance: 0.2, isChromaticInk: false, hasMultiToneContrast: false))
+
+        var nonMultipleOf4Pixels: [UInt8] = []
+        for _ in 0..<10 { nonMultipleOf4Pixels.append(contentsOf: [17, 17, 17, 255]) }
+        nonMultipleOf4Pixels.append(contentsOf: [255, 255, 255]) // 3 trailing bytes safely ignored
+        let nonMultipleMetrics = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(nonMultipleOf4Pixels)
+        #expect(nonMultipleMetrics.needsWhiteTintOnDark == true)
+        #expect(nonMultipleMetrics.hasMultiToneContrast == false)
+
+        // Semi-transparent premultiplied red (#DA282A @ alpha 200 -> 171, 31, 33, 200) plus low-alpha fringe (alpha 120 ignored)
+        var premultipliedRedPixels: [UInt8] = []
+        for _ in 0..<20 { premultipliedRedPixels.append(contentsOf: [171, 31, 33, 200]) }
+        for _ in 0..<40 { premultipliedRedPixels.append(contentsOf: [120, 120, 120, 120]) }
+        let measuredPremultiplied = EditorialWordmarkVisualMetrics.fromPremultipliedSRGBPixels(premultipliedRedPixels)
+        #expect(measuredPremultiplied.isChromaticInk == true)
+        #expect(measuredPremultiplied.meanLuminance >= 0.12)
+        #expect(measuredPremultiplied.hasMultiToneContrast == false)
+        #expect(measuredPremultiplied.needsWhiteTintOnDark == false)
     }
 }

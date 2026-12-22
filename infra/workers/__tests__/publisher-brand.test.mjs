@@ -27,6 +27,7 @@ import {
   isChromaticHexColor,
   isCssDependentUnstyledSvg,
   lookupPublisherBrand,
+  lookupPublisherBrandBatch,
   normalizePublisherDomain,
   parseBrandfetchMarkdown,
   rasterizeSvgToPng,
@@ -1265,6 +1266,12 @@ RGB: 255, 255, 255
     const validSingleChildClassSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" class="navbar-brand logo-root" viewBox="0 0 240 48"><path class="ink" d="M0 0h100v48H0z"/><path class="ink" d="M120 0h100v48H120z"/></svg>';
 
+    const validSingleMultiTokenChildSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48"><path class="foo bar" d="M0 0h240v48H0z"/></svg>';
+
+    const validIdenticalSiblingMultiTokenSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 48"><path class="foo bar" d="M0 0h100v48H0z"/><path class="bar foo" d="M120 0h100v48H120z"/></svg>';
+
     const validEmbeddedStyleSvg =
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32"><style>.badge{fill:#da282a}.glyph{fill:#ffffff}</style><path class="badge" d="M0 0h32v32H0z"/><path class="glyph" d="M8 8h16v16H8z"/></svg>';
 
@@ -1279,6 +1286,8 @@ RGB: 255, 255, 255
     assert.equal(isCssDependentUnstyledSvg(unstyledEmptyStyleSvg), true);
     assert.equal(isCssDependentUnstyledSvg(validSingleLayerNoClassSvg), false);
     assert.equal(isCssDependentUnstyledSvg(validSingleChildClassSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validSingleMultiTokenChildSvg), false);
+    assert.equal(isCssDependentUnstyledSvg(validIdenticalSiblingMultiTokenSvg), false);
     assert.equal(isCssDependentUnstyledSvg(validEmbeddedStyleSvg), false);
     assert.equal(isCssDependentUnstyledSvg(validInlineStyleSvg), false);
     assert.equal(isCssDependentUnstyledSvg(validInlineFillAttrSvg), false);
@@ -1518,6 +1527,172 @@ RGB: 218, 40, 42
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  it("does not stamp svg_style_verified on transient R2 SVG read errors and self-heals on subsequent healthy read", async () => {
+    const unstyledMultiClassSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32">
+      <path class="circle-bg" d="M2 2h28v28H2z"/>
+      <path class="inner-glyph" d="M10 10h12v12H10z"/>
+    </svg>`;
+
+    const bucket = createMemoryR2();
+    const brokenSvgKey = `publishers/assets/${"9".repeat(64)}.svg`;
+    const brokenPngKey = `publishers/assets/${"8".repeat(64)}.png`;
+    const iconPngKey = `publishers/assets/${"7".repeat(64)}.png`;
+
+    await bucket.put(brokenSvgKey, unstyledMultiClassSvg, {
+      httpMetadata: { contentType: "image/svg+xml; charset=utf-8" },
+    });
+    await bucket.put(brokenPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+    await bucket.put(iconPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+    await bucket.put(
+      "publishers/by-domain/transient-err.example.json",
+      JSON.stringify({
+        schema_version: 1,
+        domain: "transient-err.example",
+        site_name: "Transient Error Pub",
+        brand_color_hex: "#da282a",
+        brand_color_source: "firecrawl_brandfetch",
+        brand_colors: [],
+        logo_light_r2_key: null,
+        logo_dark_r2_key: brokenPngKey,
+        logo_light_svg_r2_key: null,
+        logo_dark_svg_r2_key: brokenSvgKey,
+        symbol_svg_r2_key: null,
+        icon_r2_key: iconPngKey,
+        logo_source: "firecrawl_brandfetch",
+        brand_description: null,
+        brand_industry: null,
+        social_links: [],
+        status: "complete",
+        firecrawl_used: true,
+        firecrawl_attempted_at: "2026-12-01T00:00:00.000Z",
+        updated_at: "2026-12-01T00:00:00.000Z",
+      }),
+      { httpMetadata: { contentType: "application/json" } }
+    );
+
+    let failSvgReads = true;
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key) => {
+      if (failSvgReads && key.endsWith(".svg")) {
+        throw new Error("R2 transient timeout");
+      }
+      return origGet(key);
+    };
+
+    const env = { CONTENT_BUCKET: bucket, PUBLIC_API_ORIGIN: "https://api.readerpod.app" };
+
+    // 1st read hits transient R2 error -> must NOT strip blindly and must NOT stamp svg_style_verified
+    const ctx1 = createWaitUntilCtx();
+    const first = await lookupPublisherBrand(env, "transient-err.example", ctx1);
+    await ctx1.flush();
+    assert.equal(first?.logo_dark_svg_r2_key, brokenSvgKey);
+    assert.equal(first?.svg_style_verified, false);
+    const persistedAfterErr = await (await origGet("publishers/by-domain/transient-err.example.json")).json();
+    assert.equal(Boolean(persistedAfterErr.svg_style_verified), false);
+
+    // enrichPublisherBrand must also NOT stamp svg_style_verified while unverified pre-existing SVG remains
+    const enrichedDuringErr = await enrichPublisherBrand(
+      { ...env, PUBLISHER_BRAND_FIRECRAWL_ENABLED: "false" },
+      { domain: "transient-err.example" },
+      ctx1
+    );
+    await ctx1.flush();
+    assert.equal(enrichedDuringErr.svg_style_verified, false);
+
+    // 2nd read succeeds after R2 recovers -> self-heals and stamps svg_style_verified = true
+    failSvgReads = false;
+    const ctx2 = createWaitUntilCtx();
+    const second = await lookupPublisherBrand(env, "transient-err.example", ctx2);
+    await ctx2.flush();
+    assert.equal(second?.logo_dark_r2_key, null);
+    assert.equal(second?.logo_dark_svg_r2_key, null);
+    assert.equal(second?.svg_style_verified, true);
+    const persistedAfterHeal = await (await origGet("publishers/by-domain/transient-err.example.json")).json();
+    assert.equal(persistedAfterHeal.logo_dark_r2_key, null);
+    assert.equal(persistedAfterHeal.logo_dark_svg_r2_key, null);
+    assert.equal(persistedAfterHeal.svg_style_verified, true);
+  });
+
+  it("bounds per-batch SVG self-healing in lookupPublisherBrandBatch while serving all cached records cleanly", async () => {
+    const unstyledMultiClassSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 32">
+      <path class="outer" d="M2 2h28v28H2z"/>
+      <path class="inner" d="M10 10h12v12H10z"/>
+    </svg>`;
+
+    const bucket = createMemoryR2();
+    const brokenSvgKey = `publishers/assets/${"5".repeat(64)}.svg`;
+    const brokenPngKey = `publishers/assets/${"4".repeat(64)}.png`;
+    await bucket.put(brokenSvgKey, unstyledMultiClassSvg, {
+      httpMetadata: { contentType: "image/svg+xml; charset=utf-8" },
+    });
+    await bucket.put(brokenPngKey, VALID_PNG_BYTES, {
+      httpMetadata: { contentType: "image/png" },
+    });
+
+    const domains = [];
+    for (let i = 0; i < 6; i += 1) {
+      const dom = `batch-heal-${i}.example`;
+      domains.push(dom);
+      await bucket.put(
+        `publishers/by-domain/${dom}.json`,
+        JSON.stringify({
+          schema_version: 1,
+          domain: dom,
+          site_name: `Batch Pub ${i}`,
+          brand_color_hex: "#da282a",
+          brand_color_source: "firecrawl_brandfetch",
+          brand_colors: [],
+          logo_light_r2_key: null,
+          logo_dark_r2_key: brokenPngKey,
+          logo_light_svg_r2_key: null,
+          logo_dark_svg_r2_key: brokenSvgKey,
+          symbol_svg_r2_key: null,
+          icon_r2_key: null,
+          logo_source: "firecrawl_brandfetch",
+          brand_description: null,
+          brand_industry: null,
+          social_links: [],
+          status: "complete",
+          firecrawl_used: true,
+          firecrawl_attempted_at: "2026-12-01T00:00:00.000Z",
+          updated_at: "2026-12-01T00:00:00.000Z",
+        }),
+        { httpMetadata: { contentType: "application/json" } }
+      );
+    }
+
+    let svgReads = 0;
+    const origGet = bucket.get.bind(bucket);
+    bucket.get = async (key) => {
+      if (key.endsWith(".svg")) svgReads += 1;
+      return origGet(key);
+    };
+
+    const env = { CONTENT_BUCKET: bucket };
+    const ctx1 = createWaitUntilCtx();
+    const firstBatch = await lookupPublisherBrandBatch(env, domains, ctx1, { maxSvgHeals: 2 });
+    await ctx1.flush();
+
+    assert.equal(firstBatch.size, 6, "All 6 cached records must be returned even when heal budget caps SVG reads");
+    assert.equal(svgReads, 2, "Per-batch SVG heal bound must cap SVG inspections to maxSvgHeals");
+    assert.equal(firstBatch.get("batch-heal-0.example")?.logo_dark_r2_key, null);
+    assert.equal(firstBatch.get("batch-heal-1.example")?.logo_dark_r2_key, null);
+    assert.equal(firstBatch.get("batch-heal-2.example")?.logo_dark_r2_key, brokenPngKey);
+
+    // Subsequent batch drains the next 2 without re-reading already-healed domains
+    const ctx2 = createWaitUntilCtx();
+    const secondBatch = await lookupPublisherBrandBatch(env, domains, ctx2, { maxSvgHeals: 2 });
+    await ctx2.flush();
+    assert.equal(svgReads, 4);
+    assert.equal(secondBatch.get("batch-heal-2.example")?.logo_dark_r2_key, null);
+    assert.equal(secondBatch.get("batch-heal-3.example")?.logo_dark_r2_key, null);
+    assert.equal(secondBatch.get("batch-heal-4.example")?.logo_dark_r2_key, brokenPngKey);
   });
 });
 

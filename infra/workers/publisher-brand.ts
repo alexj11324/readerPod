@@ -670,8 +670,8 @@ const SVG_NON_EXPLICIT_PAINT_VALUES = new Set<string>([
 /**
  * Returns `true` when an SVG has NO embedded `<style>` block with CSS rules, NO explicit
  * inline color paint (`fill` / `stroke` / `stop-color` attribute or inline `style` paint
- * other than `none`/`currentColor`/`inherit`/`transparent`), AND at least 2 distinct CSS
- * `class` tokens on child elements inside `<svg>`.
+ * other than `none`/`currentColor`/`inherit`/`transparent`), AND at least 2 distinct
+ * canonicalized CSS `class` signatures across child elements inside `<svg>`.
  *
  * Such SVGs (typically scraped inline navbar marks) depend on the host page's external CSS
  * stylesheet to distinguish overlapping layers; rasterizing them standalone with
@@ -718,7 +718,7 @@ export function isCssDependentUnstyledSvg(svgText: string): boolean {
     return !SVG_NON_EXPLICIT_PAINT_VALUES.has(normalized);
   };
 
-  const childClassTokens = new Set<string>();
+  const childClassSignatures = new Set<string>();
   const svgOpenEnd = svgOpenMatch.index + svgOpenMatch[0].length;
   let tagMatch: RegExpExecArray | null;
   while ((tagMatch = tagRe.exec(cleaned)) !== null) {
@@ -748,20 +748,24 @@ export function isCssDependentUnstyledSvg(svgText: string): boolean {
     }
 
     if (tagMatch.index >= svgOpenEnd) {
+      const elementTokens = new Set<string>();
       classAttrRe.lastIndex = 0;
       let classMatch: RegExpExecArray | null;
       while ((classMatch = classAttrRe.exec(attrs)) !== null) {
         const rawClasses = (classMatch[1] ?? classMatch[2] ?? classMatch[3] ?? "").trim();
         if (!rawClasses) continue;
         for (const token of rawClasses.split(/\s+/)) {
-          if (token) childClassTokens.add(token);
+          if (token) elementTokens.add(token);
         }
+      }
+      if (elementTokens.size > 0) {
+        childClassSignatures.add(Array.from(elementTokens).sort().join(" "));
       }
     }
   }
 
-  // 3. >= 2 distinct CSS class tokens on child elements indicates multi-layer external styling.
-  return childClassTokens.size >= 2;
+  // 3. >= 2 distinct canonical child class signatures indicates multi-layer external styling.
+  return childClassSignatures.size >= 2;
 }
 
 /**
@@ -1595,18 +1599,22 @@ export function parseBrandfetchMarkdown(
 // R2 Read/Write, Batch Lookup & Best-Effort Django Postgres Sync
 // ============================================================================
 
-async function isArchivedSvgCssDependentUnstyled(
+export const PUBLISHER_BRAND_BATCH_MAX_SVG_HEALS = 8;
+
+type ArchivedSvgInspectionResult = "unstyled" | "valid" | "error";
+
+async function inspectArchivedSvgStyle(
   bucket: R2Bucket,
   r2Key: string | null | undefined
-): Promise<boolean> {
-  if (!r2Key || !r2Key.endsWith(".svg")) return false;
+): Promise<ArchivedSvgInspectionResult> {
+  if (!r2Key || !r2Key.endsWith(".svg")) return "valid";
   try {
     const obj = await bucket.get(r2Key);
-    if (!obj) return false;
+    if (!obj) return "valid";
     const text = await obj.text();
-    return isCssDependentUnstyledSvg(text);
+    return isCssDependentUnstyledSvg(text) ? "unstyled" : "valid";
   } catch {
-    return false;
+    return "error";
   }
 }
 
@@ -1623,24 +1631,29 @@ async function healUnstyledSvgLogosIfNeeded(
     return record;
   }
 
-  const [darkUnstyled, lightUnstyled] = await Promise.all([
-    isArchivedSvgCssDependentUnstyled(bucket, record.logo_dark_svg_r2_key),
-    isArchivedSvgCssDependentUnstyled(bucket, record.logo_light_svg_r2_key),
+  const [darkResult, lightResult] = await Promise.all([
+    inspectArchivedSvgStyle(bucket, record.logo_dark_svg_r2_key),
+    inspectArchivedSvgStyle(bucket, record.logo_light_svg_r2_key),
   ]);
 
   let mutated = false;
-  if (darkUnstyled) {
+  if (darkResult === "unstyled") {
     record.logo_dark_svg_r2_key = null;
     record.logo_dark_r2_key = null;
     mutated = true;
   }
-  if (lightUnstyled) {
+  if (lightResult === "unstyled") {
     record.logo_light_svg_r2_key = null;
     record.logo_light_r2_key = null;
     mutated = true;
   }
 
-  record.svg_style_verified = true;
+  const hasInspectionError = darkResult === "error" || lightResult === "error";
+  if (!mutated && hasInspectionError) {
+    return record;
+  }
+
+  record.svg_style_verified = !hasInspectionError;
   if (mutated) {
     if (!hasAnyArchivedLogo(record) && !record.symbol_svg_r2_key && !record.icon_r2_key) {
       record.logo_source = "none";
@@ -1658,7 +1671,8 @@ async function healUnstyledSvgLogosIfNeeded(
 export async function lookupPublisherBrand(
   env: PublisherBrandEnv | undefined,
   domain: string,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options?: { skipSvgSelfHeal?: boolean }
 ): Promise<PublisherBrandRecord | null> {
   const bucket = env?.CONTENT_BUCKET;
   const cleanDomain = normalizePublisherDomain(domain);
@@ -1691,6 +1705,9 @@ export async function lookupPublisherBrand(
       svg_style_verified: Boolean(parsed.svg_style_verified),
       updated_at: parsed.updated_at || new Date().toISOString(),
     };
+    if (options?.skipSvgSelfHeal) {
+      return record;
+    }
     return await healUnstyledSvgLogosIfNeeded(env, record, ctx);
   } catch {
     return null;
@@ -1700,7 +1717,8 @@ export async function lookupPublisherBrand(
 export async function lookupPublisherBrandBatch(
   env: PublisherBrandEnv | undefined,
   domains: ReadonlyArray<string>,
-  ctx?: ExecutionContext
+  ctx?: ExecutionContext,
+  options?: { maxSvgHeals?: number }
 ): Promise<Map<string, PublisherBrandRecord>> {
   const out = new Map<string, PublisherBrandRecord>();
   if (!env?.CONTENT_BUCKET || domains.length === 0) return out;
@@ -1714,14 +1732,40 @@ export async function lookupPublisherBrandBatch(
     uniqueDomains.push(norm);
   }
 
+  let remainingSvgHeals = Math.max(
+    0,
+    options?.maxSvgHeals ?? PUBLISHER_BRAND_BATCH_MAX_SVG_HEALS
+  );
+
   const CONCURRENCY = 12;
   for (let i = 0; i < uniqueDomains.length; i += CONCURRENCY) {
     const wave = uniqueDomains.slice(i, i + CONCURRENCY);
     const settled = await Promise.all(
-      wave.map(async (dom) => [dom, await lookupPublisherBrand(env, dom, ctx)] as const)
+      wave.map(
+        async (dom) =>
+          [dom, await lookupPublisherBrand(env, dom, ctx, { skipSvgSelfHeal: true })] as const
+      )
     );
+    const toHeal: PublisherBrandRecord[] = [];
     for (const [dom, rec] of settled) {
-      if (rec) out.set(dom, rec);
+      if (!rec) continue;
+      out.set(dom, rec);
+      if (
+        remainingSvgHeals > 0 &&
+        !rec.svg_style_verified &&
+        (rec.logo_dark_svg_r2_key || rec.logo_light_svg_r2_key)
+      ) {
+        remainingSvgHeals -= 1;
+        toHeal.push(rec);
+      }
+    }
+    if (toHeal.length > 0) {
+      await Promise.all(
+        toHeal.map(async (rec) => {
+          const healed = await healUnstyledSvgLogosIfNeeded(env, rec, ctx);
+          out.set(healed.domain, healed);
+        })
+      );
     }
   }
   return out;
@@ -2238,7 +2282,19 @@ export async function enrichPublisherBrand(
     }
   }
 
-  record.svg_style_verified = true;
+  const unverifiedExistingLightSvgKey =
+    existing && !existing.svg_style_verified ? existing.logo_light_svg_r2_key : null;
+  const unverifiedExistingDarkSvgKey =
+    existing && !existing.svg_style_verified ? existing.logo_dark_svg_r2_key : null;
+  const hasRemainingUnverifiedSvg = Boolean(
+    (unverifiedExistingLightSvgKey &&
+      record.logo_light_svg_r2_key === unverifiedExistingLightSvgKey &&
+      !lightSvgTextForRaster) ||
+      (unverifiedExistingDarkSvgKey &&
+        record.logo_dark_svg_r2_key === unverifiedExistingDarkSvgKey &&
+        !darkSvgTextForRaster)
+  );
+  record.svg_style_verified = !hasRemainingUnverifiedSvg;
   record.status = computePublisherBrandStatus(record);
   record.updated_at = nowIso;
 
