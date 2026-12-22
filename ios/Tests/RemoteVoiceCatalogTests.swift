@@ -485,4 +485,133 @@ extension RemoteVoiceCatalogTests {
             }
         }
     }
+
+    func testFreeUserStartListeningGatesBeforeMutatingSessionState() throws {
+        let previousStore = ReaderPodAppStore.current
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.isDebugProOverrideEnabled = false
+        ReaderPodAppStore.current = store
+        defer {
+            store.audioPlayer.stop()
+            ReaderPodAppStore.current = previousStore
+        }
+
+        XCTAssertFalse(store.hasStandardTTSAccess)
+        let controller = store.audioPlayer
+
+        var article = ReaderNativeAcceptanceSeed.makeSeedItem()
+        article.sourceType = .web
+        article.canonicalURL = "https://example.com/free-tts-gate-article.html"
+        article.blocks = [
+            ContentBlock(locatorID: "p-0", position: 0, blockType: "paragraph", plainText: "First paragraph for Free TTS gate verification.")
+        ]
+
+        let initialMode = controller.audioMode
+        let initialTarget = controller.targetLanguage
+        controller.startListening(item: article, mode: .translated, targetLanguage: .zhHans)
+
+        XCTAssertFalse(controller.hasActiveSession, "Free TTS gate must not spawn a ghost mini-player session")
+        XCTAssertNil(controller.activeItem)
+        XCTAssertFalse(controller.isPlaying)
+        XCTAssertEqual(controller.audioMode, initialMode)
+        XCTAssertEqual(controller.targetLanguage, initialTarget)
+        XCTAssertTrue(store.isPresentingProPaywall)
+        XCTAssertEqual(store.paywallPreferredTier, .plus)
+
+        // Gating an article must also never overwrite or corrupt an existing podcast/direct-audio session.
+        var podcast = ReaderNativeAcceptanceSeed.makeSeedItem()
+        podcast.sourceType = .podcast
+        podcast.canonicalURL = "https://cdn.example.com/episode.mp3"
+        controller.activeItem = podcast
+        store.isPresentingProPaywall = false
+
+        controller.startListening(item: article, mode: .translated, targetLanguage: .ja)
+
+        XCTAssertEqual(controller.activeItem?.id, podcast.id, "Free TTS gate must preserve an existing active podcast session")
+        XCTAssertTrue(store.isPresentingProPaywall)
+        XCTAssertEqual(store.paywallPreferredTier, .plus)
+    }
+
+    func testFrontierQuotaExhaustionFallsBackToStandardAcrossSubsequentBlocksWithoutClobberingPreference() throws {
+        let previousStore = ReaderPodAppStore.current
+        let previousPreferences = UserDefaults.standard.data(forKey: TTSVoiceCatalog.explicitVoicePreferencesKey)
+        let store = ReaderPodAppStore(database: try ReaderPodDatabase.inMemory(), apiBaseURL: nil)
+        store.isDebugProOverrideEnabled = true
+        ReaderPodAppStore.current = store
+        let controller = store.audioPlayer
+        defer {
+            controller.stop()
+            ReaderPodAppStore.current = previousStore
+            if let previousPreferences {
+                UserDefaults.standard.set(previousPreferences, forKey: TTSVoiceCatalog.explicitVoicePreferencesKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: TTSVoiceCatalog.explicitVoicePreferencesKey)
+            }
+        }
+
+        XCTAssertTrue(store.hasStandardTTSAccess)
+        XCTAssertTrue(store.hasFrontierTTSAccess)
+
+        let frontierVoice = try XCTUnwrap(
+            TTSVoiceCatalog.voices(forLanguageCode: "en").first(where: { $0.provider.tier == .premium })
+        )
+        let accountA = TTSVoiceCatalog.localFallbackAccountID
+        let accountB = "synthetic-other-pro-account"
+        TTSVoiceCatalog.setExplicitVoice(frontierVoice, forLanguageCode: "en", accountID: accountA)
+
+        // Block 0 initially resolves the user's Frontier voice.
+        XCTAssertEqual(try controller.narrationVoice(for: "en", accountID: accountA).get().id, frontierVoice.id)
+        XCTAssertFalse(controller.isUsingTransientFrontierQuotaFallback(for: accountA))
+
+        // Block 0 hits Edge HTTP 402 FRONTIER_TTS_DURATION_EXCEEDED -> transient fallback activates.
+        let quotaError = EdgeQuotaError.quotaExceeded(
+            currentTier: .pro,
+            recommendedUpgradeTier: nil,
+            resetAt: nil,
+            retryAfterSeconds: nil,
+            code: "FRONTIER_TTS_DURATION_EXCEEDED",
+            serverMessage: nil
+        )
+        let fallbackVoice = try XCTUnwrap(
+            controller.resolveTransientStandardFallback(
+                for: quotaError,
+                requestedVoice: frontierVoice,
+                language: "en",
+                accountID: accountA
+            )
+        )
+        XCTAssertEqual(fallbackVoice.provider.tier, TTSVoiceTier.enhanced)
+        XCTAssertTrue(controller.isUsingTransientFrontierQuotaFallback(for: accountA))
+
+        // Subsequent blocks (block 1, block 2) MUST resolve the exact same Standard voice directly
+        // so prefetched Standard blocks hit cache and Edge Frontier 402 is NOT re-hit on every paragraph.
+        let block1Voice = try controller.narrationVoice(for: "en", accountID: accountA).get()
+        let block2Voice = try controller.narrationVoice(for: "en", accountID: accountA).get()
+        XCTAssertEqual(block1Voice.id, fallbackVoice.id)
+        XCTAssertEqual(block2Voice.id, fallbackVoice.id)
+        XCTAssertEqual(block1Voice.provider.tier, TTSVoiceTier.enhanced)
+
+        // Stored UserDefaults explicit preference MUST remain untouched (Frontier voice never clobbered).
+        let storedData = try XCTUnwrap(UserDefaults.standard.data(forKey: TTSVoiceCatalog.explicitVoicePreferencesKey))
+        let storedPreferences = try JSONDecoder().decode([String: [String: String]].self, from: storedData)
+        XCTAssertEqual(storedPreferences[accountA]?["en"], frontierVoice.id)
+
+        // Explicit voice selection clears the transient fallback so Frontier can be retried cleanly.
+        controller.selectVoice(frontierVoice, forLanguageCode: "en")
+        XCTAssertFalse(controller.isUsingTransientFrontierQuotaFallback(for: accountA))
+        XCTAssertEqual(try controller.narrationVoice(for: "en", accountID: accountA).get().id, frontierVoice.id)
+
+        // Re-activating fallback on accountA MUST NOT leak across an account switch to accountB.
+        XCTAssertNotNil(
+            controller.resolveTransientStandardFallback(
+                for: quotaError,
+                requestedVoice: frontierVoice,
+                language: "en",
+                accountID: accountA
+            )
+        )
+        XCTAssertTrue(controller.isUsingTransientFrontierQuotaFallback(for: accountA))
+        XCTAssertFalse(controller.isUsingTransientFrontierQuotaFallback(for: accountB))
+        XCTAssertEqual(try controller.narrationVoice(for: "en", accountID: accountB).get().provider.tier, TTSVoiceTier.premium)
+    }
 }

@@ -235,13 +235,32 @@ struct LanguageAudioSettingsView: View {
                                 isAnimating: false
                             )
                             .accessibilityHidden(true)
-                        }
 
-                        Text(voice?.displayName ?? String(localized: "Choose a voice"))
-                            .font(DesignTokens.Typography.body)
+                            Text(voice.displayName)
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        } else if !store.hasStandardTTSAccess {
+                            HStack(spacing: 3) {
+                                Image(systemName: "lock.fill")
+                                    .font(DesignTokens.Typography.badge)
+                                    .accessibilityHidden(true)
+                                Text("PLUS")
+                                    .font(DesignTokens.Typography.badge)
+                            }
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .accessibilityLabel(Text("Plus"))
+                        } else {
+                            Text("Choose a voice")
+                                .font(DesignTokens.Typography.body)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
                     }
                 }
             }
@@ -328,6 +347,7 @@ struct LanguageAudioSettingsView: View {
         try? TTSVoiceCatalog.playbackVoice(
             forLanguageCode: effectiveAudioLanguage.rawValue,
             accountID: LiveServicesManager.productReadLease?.subject,
+            standardAllowed: store.hasStandardTTSAccess,
             frontierAllowed: store.hasFrontierTTSAccess,
             prefersFrontierByDefault: store.paidSubscriptionTier == .pro,
             explicitPreferences: voicePreferences
@@ -380,6 +400,7 @@ private struct VoicePickerSettingsView: View {
         (try? TTSVoiceCatalog.playbackVoice(
             forLanguageCode: languageCode,
             accountID: LiveServicesManager.productReadLease?.subject,
+            standardAllowed: store.hasStandardTTSAccess,
             frontierAllowed: store.hasFrontierTTSAccess,
             prefersFrontierByDefault: store.paidSubscriptionTier == .pro,
             explicitPreferences: voicePreferences

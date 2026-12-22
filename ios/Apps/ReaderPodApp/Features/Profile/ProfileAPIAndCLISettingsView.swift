@@ -7,12 +7,22 @@ import UIKit
 // MARK: - 06C · Connect AI Agents (MCP via OAuth 2.1)
 
 struct MCPAgentSettingsView: View {
+    #if DEBUG
+    var debugFallbackEndpointURL: URL? = nil
+    #endif
     @State private var selectedMCPClient: MCPAgentClientKind = .claudeCode
     @State private var copiedMCPEndpoint: Bool = false
     @State private var copiedMCPConfig: Bool = false
 
     private var mcpEndpointURL: URL? {
-        MCPAgentConfigurationBuilder.mcpEndpointURL(from: LiveServicesManager.apiBaseURL)
+        if let configured = MCPAgentConfigurationBuilder.mcpEndpointURL(from: LiveServicesManager.apiBaseURL) {
+            return configured
+        }
+        #if DEBUG
+        return debugFallbackEndpointURL
+        #else
+        return nil
+        #endif
     }
 
     var body: some View {

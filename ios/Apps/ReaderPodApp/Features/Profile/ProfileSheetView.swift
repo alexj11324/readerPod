@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// Profile and related screens in Figma:
 /// - 06A Profile & Account (`34:1569`–`34:2561`)
 /// - 06B Subscription Status (`33:1848`)
-/// - 06C Connections, Import a library & API and CLI (`33:422`–`33:1163`)
+/// - 06C Connections, Import a library & Connect AI Agents (MCP) (`33:422`–`33:1163`)
 /// - 06D Dark Mode, Interface Color & App Icon (`34:396`–`34:1375`)
 /// - 06E Customize, Notifications Overview & Writer Notifications (`33:1971`–`33:2682`)
 /// - 13 Language & Audio Settings

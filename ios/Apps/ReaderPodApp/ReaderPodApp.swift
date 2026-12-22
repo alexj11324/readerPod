@@ -1521,7 +1521,9 @@ private struct AdaptiveRootView: View {
             }
         case "mcp_agents", "api_cli":
             NavigationStack {
-                MCPAgentSettingsView()
+                MCPAgentSettingsView(
+                    debugFallbackEndpointURL: URL(string: "https://preview.readerpod.example/mcp")
+                )
             }
         case "language_audio":
             NavigationStack {
