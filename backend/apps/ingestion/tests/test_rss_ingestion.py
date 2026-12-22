@@ -4538,3 +4538,129 @@ def test_atomic_cap_recheck_blocks_mid_fetch_race_and_edge_header_overrides_stal
     trial_list = client.get("/v1/feeds/subscriptions", **verified_trial_headers)
     assert trial_list.status_code == 200
     assert trial_list.json()["subscription_limit"] == 2000
+
+
+@pytest.mark.django_db
+def test_stale_pro_flag_does_not_bypass_expired_or_revoked_user_entitlement(
+    auth_client, monkeypatch, users
+):
+    """Blind-review Finding 2: stale UserProfile.pro_entitlement_active=True MUST NOT bypass
+    an expired or revoked UserEntitlement row when X-ReaderPod-Membership is absent.
+    """
+    from apps.sync.models import UserEntitlement
+
+    now = timezone.now()
+    alice = users["alice"]
+    alice.pro_entitlement_active = True
+    alice.trial_expires_at = None
+    alice.save(update_fields=["pro_entitlement_active", "trial_expires_at"])
+
+    ent = UserEntitlement.objects.create(
+        user=alice,
+        tier=UserEntitlement.Tier.PRO,
+        status=UserEntitlement.Status.ACTIVE,
+        revenuecat_app_user_id="rc_stale_pro_alice",
+        expires_at=now - timedelta(minutes=5),  # expired before webhook arrived
+    )
+    _seed_user_feed_subscriptions(alice, 50, prefix="stale-pro-expired")
+
+    monkeypatch.setattr(
+        ingestion_service,
+        "default_feed_fetcher",
+        lambda url, etag="", lm="": FetchedFeedResponse(status_code=200, body=SAMPLE_RSS_XML),
+    )
+
+    # Expired active-status UserEntitlement -> resolves to free (limit 50), 51st blocked 402.
+    list_expired = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_expired.status_code == 200
+    assert list_expired.json()["subscription_limit"] == 50
+
+    blocked_expired = auth_client.post(
+        "/v1/feeds/subscriptions",
+        data=json.dumps({"feed_url": "https://stale-pro-51st.example.org/rss.xml"}),
+        content_type="application/json",
+        **_headers("tok-alice"),
+    )
+    assert blocked_expired.status_code == 402
+    assert blocked_expired.json()["code"] == "FEED_SUBSCRIPTION_LIMIT_REACHED"
+    assert blocked_expired.json()["tier"] == "free"
+    assert blocked_expired.json()["limit"] == 50
+
+    # Revoked UserEntitlement with stale pro_entitlement_active=True also stays free (limit 50).
+    ent.status = UserEntitlement.Status.REVOKED
+    ent.expires_at = now + timedelta(days=30)
+    ent.save(update_fields=["status", "expires_at"])
+    list_revoked = auth_client.get("/v1/feeds/subscriptions", **_headers("tok-alice"))
+    assert list_revoked.status_code == 200
+    assert list_revoked.json()["subscription_limit"] == 50
+
+
+@pytest.mark.django_db
+def test_reactivating_paused_never_polled_feed_schedules_next_poll_at(users):
+    """Blind-review Nit: reactivating a paused subscription on a never-polled orphaned feed
+    (`last_polled_at=None, next_poll_at=None`) must schedule `next_poll_at=now`.
+    """
+    from apps.ingestion.service import subscribe_user_to_feed
+
+    now = datetime(2026, 12, 22, 22, 0, tzinfo=UTC)
+    alice = users["alice"]
+    feed = FeedSource.objects.create(
+        canonical_feed_url="rsshub://sspai/never-polled-paused",
+        title="Deferred RSSHub Feed",
+        route_kind=FeedSource.RouteKind.RSSHUB,
+        last_polled_at=None,
+        next_poll_at=None,
+        consecutive_failures=0,
+    )
+    paused_sub = FeedSubscription.objects.create(
+        user=alice,
+        feed=feed,
+        status=FeedSubscription.Status.PAUSED,
+    )
+
+    reactivated = subscribe_user_to_feed(alice, feed.canonical_feed_url, now=now)
+    assert reactivated.id == paused_sub.id
+    assert reactivated.status == FeedSubscription.Status.ACTIVE
+
+    feed.refresh_from_db()
+    assert feed.next_poll_at == now
+
+
+@pytest.mark.django_db
+def test_unsubscribe_locks_user_profile_before_feed_source_and_subscription(users):
+    """Blind-review Finding 1: verify unsubscribe_user_from_feed strictly obeys
+    UserProfile -> FeedSource -> FeedSubscription lock order and reconciles orphaned feed.
+    """
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.ingestion.service import unsubscribe_user_from_feed
+
+    now = datetime(2026, 12, 22, 22, 5, tzinfo=UTC)
+    alice = users["alice"]
+    feed = FeedSource.objects.create(
+        canonical_feed_url="https://lock-order.example.org/rss.xml",
+        title="Lock Order Feed",
+        next_poll_at=now + timedelta(hours=1),
+    )
+    sub = FeedSubscription.objects.create(
+        user=alice,
+        feed=feed,
+        status=FeedSubscription.Status.PAUSED,
+    )
+
+    with CaptureQueriesContext(connection) as ctx:
+        deleted = unsubscribe_user_from_feed(alice, sub.id, now=now)
+    assert deleted is True
+
+    sqls = [q["sql"] for q in ctx.captured_queries]
+    user_idx = next(i for i, s in enumerate(sqls) if '"accounts_user"' in s)
+    source_idx = next(i for i, s in enumerate(sqls) if '"ingestion_feed_source"' in s)
+    delete_idx = next(
+        i for i, s in enumerate(sqls) if s.lstrip().upper().startswith("DELETE FROM")
+    )
+    assert user_idx < source_idx < delete_idx, (
+        f"Expected UserProfile ({user_idx}) -> FeedSource ({source_idx}) -> DELETE ({delete_idx})"
+    )
+    feed.refresh_from_db()
+    assert feed.next_poll_at is None

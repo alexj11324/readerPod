@@ -1748,9 +1748,11 @@ def subscribe_user_to_feed(
             feed=feed,
             defaults={"status": FeedSubscription.Status.ACTIVE},
         )
+        reactivated = False
         if not joined and subscription.status == FeedSubscription.Status.PAUSED:
             subscription.status = FeedSubscription.Status.ACTIVE
             subscription.save(update_fields=["status"])
+            reactivated = True
         subscription.feed = feed
 
         resolved_tier, resolved_route_kind, resolved_interval = resolve_feed_cadence(
@@ -1813,17 +1815,20 @@ def subscribe_user_to_feed(
                 ]
             )
         else:
-            # Warm join or idempotent re-subscribe: NEVER clear ETag/Last-Modified;
-            # persist route_kind/effective_tier and reconcile next_poll_at smoothly.
-            if (
-                feed.next_poll_at is None
-                and feed.last_polled_at is not None
-                and not feed.consecutive_failures
-            ):
-                new_next_poll_at: datetime | None = max(
-                    current_time,
-                    feed.last_polled_at + timedelta(minutes=resolved_interval),
-                )
+            # Warm join, paused reactivation, or idempotent re-subscribe: NEVER clear
+            # ETag/Last-Modified; persist route_kind/effective_tier and reconcile next_poll_at smoothly.
+            if feed.next_poll_at is None and not feed.consecutive_failures:
+                if feed.last_polled_at is not None:
+                    new_next_poll_at: datetime | None = max(
+                        current_time,
+                        feed.last_polled_at + timedelta(minutes=resolved_interval),
+                    )
+                elif reactivated:
+                    # Reactivating a paused subscription on a never-polled orphaned feed
+                    # (e.g. deferred rsshub://) must schedule it for immediate polling.
+                    new_next_poll_at = current_time
+                else:
+                    new_next_poll_at = None
             else:
                 new_next_poll_at = _compute_reconciled_next_poll_at(
                     feed,
@@ -1862,6 +1867,9 @@ def unsubscribe_user_from_feed(
     """Unsubscribe from a feed while preserving all existing Queue/Archive/Library items."""
     current_time = now or timezone.now()
     with transaction.atomic():
+        # Match `subscribe_user_to_feed` lock order strictly to prevent AB-BA deadlocks:
+        # UserProfile (no_key) -> FeedSource (FOR UPDATE) -> FeedSubscription (DELETE).
+        UserProfile.objects.select_for_update(no_key=True).only("pk").get(pk=user.pk)
         sub = (
             FeedSubscription.objects.filter(id=subscription_id, user=user)
             .only("id", "feed_id")
@@ -1870,6 +1878,7 @@ def unsubscribe_user_from_feed(
         if sub is None:
             return False
         feed_id = sub.feed_id
+        FeedSource.objects.select_for_update().filter(pk=feed_id).only("pk").first()
         deleted_count, _ = FeedSubscription.objects.filter(id=subscription_id, user=user).delete()
         if deleted_count == 0:
             return False

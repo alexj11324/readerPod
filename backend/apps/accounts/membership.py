@@ -96,9 +96,6 @@ def resolve_membership_tier(
             return "plus"
         return "free"
 
-    if user.pro_entitlement_active:
-        return "pro"
-
     from apps.sync.models import UserEntitlement
 
     ent = (
@@ -106,20 +103,23 @@ def resolve_membership_tier(
         .only("tier", "status", "expires_at", "grace_period_expires_at")
         .first()
     )
-    if ent is not None and _is_entitlement_status_active(
-        ent.status,
-        ent.expires_at,
-        ent.grace_period_expires_at,
-        current_time,
-    ):
-        if ent.tier == "pro":
+    if ent is not None:
+        is_ent_active = _is_entitlement_status_active(
+            ent.status,
+            ent.expires_at,
+            ent.grace_period_expires_at,
+            current_time,
+        )
+        if is_ent_active and ent.tier == "pro":
             return "pro"
         if user.trial_expires_at is not None and user.trial_expires_at > current_time:
             return "trial"
-        if ent.tier == "plus":
+        if is_ent_active and ent.tier == "plus":
             return "plus"
         return "free"
 
+    if user.pro_entitlement_active:
+        return "pro"
     if user.trial_expires_at is not None and user.trial_expires_at > current_time:
         return "trial"
     return "free"
