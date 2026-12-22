@@ -7,7 +7,8 @@ import { scheduleAuthorFeeds, runAuthorFeed, type AuthorFeedJob } from "./daily-
 // A completed day requires per-article receipts and an approved serving projection.
 import { isEdgeCostKillSwitchActive } from "./cost-budget-guard";
 import {
-  assessCatalogBatch, CURATED_DISCOVER_SOURCES, dailyDiscoverCollectionState, isRecentAssessment, refreshDiscoverCatalog,
+  assessCatalogBatch, CURATED_DISCOVER_SOURCES, dailyDiscoverCollectionState, hasPendingDiscoverCaptureCheckpoint,
+  isRecentAssessment, refreshDiscoverCatalog,
   type DiscoverCatalogArticle, type DiscoverCatalogSnapshot,
 } from "./discover";
 import { inspectRecoveryOrigin } from "./discover-reading";
@@ -25,7 +26,8 @@ import {
 } from "./public-reading";
 import { discoverCatalogWitnessKey } from "./discover-metadata";
 import {
-  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
+  acquisitionEvidence, activeReadingSources, canReadLink, currentReviewRows, invalidateServingActiveReadingSourcesCache,
+  publicationReadingEvidence, readDailyCatalog, revalidateArticles, scanCatalog, syncReadingDecisions,
   type CatalogLane, type HistoryCursors,
 } from "./reading-catalog";
 import type { WebExtractResponse } from "./extract";
@@ -169,6 +171,7 @@ export async function scheduleDailyReading(
 ) {
   const day = at.toISOString().slice(0, 10);
   if (!enabled(env) || day !== today()) return;
+  invalidateServingActiveReadingSourcesCache(env);
   if (at.getUTCHours() >= 4 && env.DISCOVER_DAILY_AUTHOR_RSS === "true") {
     await scheduleAuthorFeeds(env, day).catch(() => console.warn("discover_author_intake_unavailable", day));
   }
@@ -189,6 +192,7 @@ export async function scheduleDailyReading(
     if (!await claim(env, day, "collection", 14 * 60)) return;
     phase?.("collection");
     const catalog = await refreshDiscoverCatalog(env, ctx, undefined, { dailyRunDate: day });
+    if (catalog.collection_continuation_pending) return;
     if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") return;
     if (!catalog.items.length) throw new Error("empty_daily_catalog");
     if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
@@ -572,19 +576,32 @@ async function publish(
     const cutoff = item.approval_proof_cutoff_at ?? item.carried_from ?? previous!.generated_at;
     retained.push(item.approval_proof_cutoff_at === undefined ? { ...item, approval_proof_cutoff_at: cutoff } : item);
   }
-  const candidates: Item[] = [];
-  for (const item of items) {
+  const eligibleForHead = items.filter((item) => {
     const digest = digestOf(item);
-    if (settled.has(digest)) continue;
+    if (settled.has(digest)) return false;
     const status = outcome(paid.get(digest) || free.get(digest));
-    if (!["saved", "cached", "reused"].includes(status) || !await qualifiesForPublication(item)) continue;
-    const key = readingKey(item.canonical_url);
-    const proof = await env.CONTENT_BUCKET.head(key);
-    if (!proof || proof.key !== key || !isFreshProof(proof.uploaded)) continue;
-    const words = Number(proof.customMetadata?.words || 0);
-    const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
-    candidates.push({ ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined });
-  }
+    return ["saved", "cached", "reused"].includes(status);
+  });
+  const PUBLISH_HEAD_CONCURRENCY = 16;
+  const checkedCandidates = new Array<Item | null>(eligibleForHead.length).fill(null);
+  let nextHeadIndex = 0;
+  const headWorkers = Math.min(PUBLISH_HEAD_CONCURRENCY, eligibleForHead.length);
+  await Promise.all(
+    Array.from({ length: headWorkers }, async () => {
+      while (nextHeadIndex < eligibleForHead.length) {
+        const idx = nextHeadIndex++;
+        const item = eligibleForHead[idx];
+        if (!await qualifiesForPublication(item)) continue;
+        const key = readingKey(item.canonical_url);
+        const proof = await env.CONTENT_BUCKET.head(key);
+        if (!proof || proof.key !== key || !isFreshProof(proof.uploaded)) continue;
+        const words = Number(proof.customMetadata?.words || 0);
+        const enriched = words >= 200 ? { word_count: words, reading_time_minutes: Math.ceil(words / 225) } : {};
+        checkedCandidates[idx] = { ...item, ...enriched, jev_answers: undefined, direct_publisher: undefined, feed_trailing_slash: undefined };
+      }
+    }),
+  );
+  const candidates: Item[] = checkedCandidates.filter((item): item is Item => item !== null);
   // Independent sources must not withhold the verified media release when
   // PostgreSQL cannot recheck a supplemental row. Retry the missing verification
   // before finalizing any cursors or claiming a complete day.
@@ -739,6 +756,13 @@ async function publicationFinished(env: DailyEnv, day: string) {
 
 async function advance(env: DailyEnv, day: string) {
   if (await publicationFinished(env, day)) return;
+  if (await hasPendingDiscoverCaptureCheckpoint(env, day)) {
+    const catalog = await refreshDiscoverCatalog(env, undefined, undefined, { dailyRunDate: day });
+    if (catalog.collection_continuation_pending) return;
+    if (catalog.collection_verified_empty && await dailyDiscoverCollectionState(env, day) === "verified_empty") return;
+    if (!catalog.items.length) throw new Error("empty_daily_catalog");
+    if (classificationUnavailable(catalog)) throw new Error("daily_classifier_unavailable");
+  }
   const input = await dailyPublicationInput(env, day);
   if (classificationUnavailable(input.catalog)) throw new Error("daily_classifier_unavailable");
   const key = prefix(day) + "selection.json";

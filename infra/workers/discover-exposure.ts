@@ -59,8 +59,15 @@ const publisherHost = (host: string) => {
   return normalized.endsWith(".reuters.com") ? "reuters.com" : normalized;
 };
 
+const policyTopPublishersCache = new WeakMap<DiscoverOperatingPolicy, ReadonlySet<string>>();
+
 function policyTopPublishers(policy: DiscoverOperatingPolicy): ReadonlySet<string> {
-  return new Set(policy.publisher_tiers.top_publishers.map(domain => publisherHost(hostKey(domain))));
+  let cached = policyTopPublishersCache.get(policy);
+  if (!cached) {
+    cached = new Set(policy.publisher_tiers.top_publishers.map(domain => publisherHost(hostKey(domain))));
+    policyTopPublishersCache.set(policy, cached);
+  }
+  return cached;
 }
 
 function policyOrdinaryPublishers(
@@ -74,7 +81,7 @@ function policyOrdinaryPublishers(
   ]);
 }
 
-export function discoverExposureKey(card: ExposureCard): string | null {
+function parseNormalizedExposureUrl(card: ExposureCard): { key: string; host: string; pathname: string } | null {
   const raw = typeof card.canonical_url === "string" && card.canonical_url.trim()
     ? card.canonical_url
     : card.url;
@@ -84,8 +91,13 @@ export function discoverExposureKey(card: ExposureCard): string | null {
   const url = new URL(canonical);
   if (!url.hostname.includes(".") || url.username || url.password) return null;
   // Known equivalent article hosts (not a guessed roll-up of shared hosting).
-  url.hostname = publisherHost(url.hostname);
-  return url.href;
+  const host = publisherHost(url.hostname);
+  url.hostname = host;
+  return { key: url.href, host, pathname: url.pathname };
+}
+
+export function discoverExposureKey(card: ExposureCard): string | null {
+  return parseNormalizedExposureUrl(card)?.key ?? null;
 }
 
 function chooseIdentity<T extends ExposureCard>(
@@ -94,12 +106,11 @@ function chooseIdentity<T extends ExposureCard>(
   policy: DiscoverOperatingPolicy = DEFAULT_DISCOVER_OPERATING_POLICY,
   topPublishers: ReadonlySet<string> = policyTopPublishers(policy),
 ): Choice<T> | null {
-  const key = discoverExposureKey(card);
-  if (!key) return null;
-  const url = new URL(key);
-  const host = publisherHost(url.hostname);
+  const parsed = parseNormalizedExposureUrl(card);
+  if (!parsed) return null;
+  const { key, host, pathname } = parsed;
   let publisher = host;
-  const first = url.pathname.split("/")[1]?.toLowerCase();
+  const first = pathname.split("/")[1]?.toLowerCase();
   if (host.endsWith(".medium.com")) {
     const sub = host.slice(0, -".medium.com".length);
     if (/^[a-z0-9][a-z0-9-]{0,62}$/.test(sub) && !["cdn", "miro", "help", "policy"].includes(sub)) {
@@ -120,7 +131,7 @@ function chooseIdentity<T extends ExposureCard>(
     }
   }
   if (card.content_kind === "podcast_episode" && host === "podcasts.apple.com") {
-    const show = url.pathname.match(/\/id(\d+)(?:\/|$)/)?.[1];
+    const show = pathname.match(/\/id(\d+)(?:\/|$)/)?.[1];
     if (show) publisher = host + "/" + show;
   }
   const isTop = topPublishers.has(publisher);
@@ -131,6 +142,14 @@ function chooseIdentity<T extends ExposureCard>(
     card, key, publisher, ceiling,
     independent: !isTop && card.content_kind !== "podcast_episode" && !ordinaryPublishers.has(publisher),
   };
+}
+
+export function discoverExposureIdentity(
+  card: ExposureCard,
+  policy: DiscoverOperatingPolicy = DEFAULT_DISCOVER_OPERATING_POLICY,
+): { key: string; publisher: string; ceiling: number } | null {
+  const choice = chooseIdentity(card, new Set(), policy);
+  return choice ? { key: choice.key, publisher: choice.publisher, ceiling: choice.ceiling } : null;
 }
 
 export function discoverExposurePublisher(

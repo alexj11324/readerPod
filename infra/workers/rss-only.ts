@@ -31,10 +31,83 @@ export function substackChannel(generator: string | null | undefined, ...urls: s
 // or their channel documents. A timeout, 304 or competing poll cannot erase it.
 // Return a snapshot to check a whole batch without a request per URL.
 const lastKnownRssOnlyByBucket = new WeakMap<R2Bucket, ReadonlySet<string>>();
+interface CachedRssOnlyEntry {
+  etag: string;
+  version?: string;
+  size?: number;
+  hosts: ReadonlySet<string>;
+}
+let rssOnlyEtagCache = new WeakMap<R2Bucket, CachedRssOnlyEntry>();
+
+export function resetRssOnlyCacheForTests(): void {
+  rssOnlyEtagCache = new WeakMap();
+}
 
 export async function rssOnlyOrigins(bucket?: R2Bucket, discovered: string[] = []): Promise<ReadonlySet<string>> {
   const additions = discovered.map(publisherHost).filter(host => !rssOnly(host) &&
     host.length <= 253 && /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/.test(host));
+  if (bucket && additions.length === 0) {
+    const cached = rssOnlyEtagCache.get(bucket);
+    let obj: R2ObjectBody | R2Object | null | undefined;
+    try {
+      obj = cached
+        ? await bucket.get(KEY, { onlyIf: { etagDoesNotMatch: cached.etag } })
+        : await bucket.get(KEY);
+    } catch (error) {
+      console.warn("discover_rss_only_read_fallback", error instanceof Error ? error.message : String(error));
+      return lastKnownRssOnlyByBucket.get(bucket) ?? new Set(verified);
+    }
+    if (!obj) {
+      rssOnlyEtagCache.delete(bucket);
+      const base = new Set(verified);
+      lastKnownRssOnlyByBucket.set(bucket, base);
+      return base;
+    }
+    if (!("json" in obj) || typeof obj.json !== "function") {
+      if (
+        cached &&
+        obj.etag === cached.etag &&
+        (cached.version === undefined || obj.version === cached.version) &&
+        (cached.size === undefined || obj.size === cached.size)
+      ) {
+        return cached.hosts;
+      }
+      // Precondition metadata did not match our cached tuple; invalidate and do an unconditional read.
+      rssOnlyEtagCache.delete(bucket);
+      try {
+        obj = await bucket.get(KEY);
+      } catch (error) {
+        console.warn("discover_rss_only_read_fallback", error instanceof Error ? error.message : String(error));
+        return lastKnownRssOnlyByBucket.get(bucket) ?? new Set(verified);
+      }
+      if (!obj) {
+        const base = new Set(verified);
+        lastKnownRssOnlyByBucket.set(bucket, base);
+        return base;
+      }
+      if (!("json" in obj) || typeof obj.json !== "function") {
+        throw new Error("invalid_rss_only_registry");
+      }
+    }
+    const previous = await obj.json<string[]>();
+    if (!Array.isArray(previous) || previous.some(h => typeof h !== "string" || !h || publisherHost(h) !== h)) {
+      throw new Error("invalid_rss_only_registry");
+    }
+    const merged = new Set([...verified, ...previous]);
+    lastKnownRssOnlyByBucket.set(bucket, merged);
+    if (obj.etag) {
+      rssOnlyEtagCache.set(bucket, {
+        etag: obj.etag,
+        version: obj.version,
+        size: obj.size,
+        hosts: merged,
+      });
+    } else {
+      rssOnlyEtagCache.delete(bucket);
+    }
+    return merged;
+  }
+
   for (let i = 0; i < 4; i++) {
     let obj: R2ObjectBody | null | undefined;
     try {
@@ -53,17 +126,37 @@ export async function rssOnlyOrigins(bucket?: R2Bucket, discovered: string[] = [
     const hosts = new Set([...previous, ...additions]);
     if (!bucket || hosts.size === previous.length) {
       const merged = new Set([...verified, ...hosts]);
-      if (bucket) lastKnownRssOnlyByBucket.set(bucket, merged);
+      if (bucket) {
+        lastKnownRssOnlyByBucket.set(bucket, merged);
+        if (obj?.etag) {
+          rssOnlyEtagCache.set(bucket, {
+            etag: obj.etag,
+            version: obj.version,
+            size: obj.size,
+            hosts: merged,
+          });
+        }
+      }
       return merged;
     }
     if (obj && !obj.etag) throw new Error("missing_rss_registry_etag");
-    const written = await bucket.put(KEY, JSON.stringify([...hosts].sort()), {
+    const written = (await bucket.put(KEY, JSON.stringify([...hosts].sort()), {
       onlyIf: obj ? { etagMatches: obj.etag } : { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: "application/json" },
-    });
+    })) as R2Object | null;
     if (written) {
       const merged = new Set([...verified, ...hosts]);
       lastKnownRssOnlyByBucket.set(bucket, merged);
+      if (written.etag) {
+        rssOnlyEtagCache.set(bucket, {
+          etag: written.etag,
+          version: written.version,
+          size: written.size,
+          hosts: merged,
+        });
+      } else {
+        rssOnlyEtagCache.delete(bucket);
+      }
       return merged;
     }
   }

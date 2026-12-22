@@ -400,7 +400,7 @@ for (const crossing of [false,true]) test(
   assert.deepEqual(receipt.settlements.map(({outcome,stage})=>[outcome,stage]),[["observed","catalog"]]);
   assert.equal(receipt.published_by_this_run,false);
   assert.equal(receipt.paid_dispatches,0);
-  assert.equal(origins,1);assert.equal(sent.size,3);assert.equal(posts,7);assert.equal(delivered,51);
+  assert.equal(origins,1);assert.equal(sent.size,3);assert.equal(posts,3);assert.equal(delivered,51);
   assert.equal(inserted.size,51);
   assert.strictEqual(await bucket.get(oldDay),before[0]);
   assert.strictEqual(await bucket.get(edition),before[1]);

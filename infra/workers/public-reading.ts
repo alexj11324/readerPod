@@ -241,19 +241,35 @@ export function getSnapshotByUrl(
   return byUrl;
 }
 
+export function cachedRssOnlyOrigins(
+  bucket?: R2Bucket,
+  requestCache?: DiscoverRequestProofCache,
+): Promise<ReadonlySet<string>> {
+  if (!requestCache) return rssOnlyOrigins(bucket);
+  if (requestCache.rssOnlyFacts) return requestCache.rssOnlyFacts;
+  const pending = rssOnlyOrigins(bucket).catch(error => {
+    if (requestCache.rssOnlyFacts === pending) requestCache.rssOnlyFacts = undefined;
+    throw error;
+  });
+  requestCache.rssOnlyFacts = pending;
+  return pending;
+}
+
 interface CachedPublishedReading {
   etag: string;
   version: string;
   size: number;
-  raw: DiscoverCatalogSnapshot;
+  automated: boolean;
+  podcastSourcesChecked: boolean;
+  runCompletedAt: string;
   factsSignature: string;
   recent: boolean;
   filtered: DiscoverCatalogSnapshot;
 }
 
-// Retain only the parsed/filtered publication for the exact live R2 ETag/version.
-// Every request still validates live R2 state via conditional GET; a failed read or
-// deletion always clears the entry and fails closed (never serves a stale edition).
+// Retain only the filtered publication (never a second full raw item array) for the
+// exact live R2 ETag/version. Every request still validates live R2 state via conditional
+// GET; a failed read or deletion always clears the entry and fails closed.
 let publishedReadingCache = new WeakMap<R2Bucket, CachedPublishedReading>();
 
 export function resetPublishedReadingCacheForTests(): void {
@@ -280,7 +296,10 @@ function rssOnlyFactsSignature(facts: ReadonlySet<string>): string {
   return [...facts].sort().join(",");
 }
 
-export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalogSnapshot | null> {
+export async function publishedReading(
+  env: ReadingEnv,
+  requestCache?: DiscoverRequestProofCache,
+): Promise<DiscoverCatalogSnapshot | null> {
   if (!usesPublishedReadingCatalog(env) || !env.CONTENT_BUCKET) return null;
   const bucket = env.CONTENT_BUCKET;
   const prior = publishedReadingCache.get(bucket);
@@ -290,37 +309,53 @@ export async function publishedReading(env: ReadingEnv): Promise<DiscoverCatalog
       ? bucket.get(PUBLISHED_READING_KEY, { onlyIf: { etagDoesNotMatch: prior.etag } })
       : bucket.get(PUBLISHED_READING_KEY)
     ).catch(() => null),
-    rssOnlyOrigins(bucket),
+    cachedRssOnlyOrigins(bucket, requestCache),
   ]);
   if (!obj) {
     publishedReadingCache.delete(bucket);
     return null;
   }
   const factsSignature = rssOnlyFactsSignature(facts);
+  let bodyObj: R2ObjectBody | null = null;
   if (!("json" in obj)) {
     if (prior && obj.key === PUBLISHED_READING_KEY && obj.version === prior.version &&
         obj.etag === prior.etag && obj.size === prior.size) {
-      const recent = currentEdition(prior.raw);
+      const recent = prior.automated && prior.podcastSourcesChecked &&
+        isFreshProof(new Date(prior.runCompletedAt));
       if (prior.factsSignature === factsSignature && prior.recent === recent) {
         return prior.filtered;
       }
-      const filtered = buildFilteredPublishedReading(prior.raw, facts, recent);
-      publishedReadingCache.set(bucket, { ...prior, factsSignature, recent, filtered });
-      return filtered;
+      // Facts or recency window changed while the R2 object ETag stayed identical;
+      // reload the object cleanly instead of retaining a duplicate raw snapshot in heap.
+      const reloaded = await bucket.get(PUBLISHED_READING_KEY).catch(() => null);
+      if (!reloaded) {
+        publishedReadingCache.delete(bucket);
+        return null;
+      }
+      if (!("json" in reloaded)) {
+        publishedReadingCache.delete(bucket);
+        throw new Error("invalid_reading_publication");
+      }
+      bodyObj = reloaded;
+    } else {
+      publishedReadingCache.delete(bucket);
+      throw new Error("invalid_reading_publication");
     }
-    publishedReadingCache.delete(bucket);
-    throw new Error("invalid_reading_publication");
+  } else {
+    bodyObj = obj;
   }
-  const result = await obj.json<DiscoverCatalogSnapshot>();
+  const result = await bodyObj.json<DiscoverCatalogSnapshot>();
   validatePublication(result);
   const recent = currentEdition(result);
   const filtered = buildFilteredPublishedReading(result, facts, recent);
-  if (obj.key === PUBLISHED_READING_KEY && obj.etag && obj.version && obj.size > 0) {
+  if (bodyObj.key === PUBLISHED_READING_KEY && bodyObj.etag && bodyObj.version && bodyObj.size > 0) {
     publishedReadingCache.set(bucket, {
-      etag: obj.etag,
-      version: obj.version,
-      size: obj.size,
-      raw: result,
+      etag: bodyObj.etag,
+      version: bodyObj.version,
+      size: bodyObj.size,
+      automated: result.automated === true,
+      podcastSourcesChecked: result.podcast_sources_checked === true,
+      runCompletedAt: result.run_completed_at || "",
       factsSignature,
       recent,
       filtered,

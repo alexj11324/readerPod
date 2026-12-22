@@ -31,6 +31,7 @@ export async function claim(env: DailyEnv, day: string, stage: string, seconds: 
 // window on approval or on visibility. Hand off before reading any receipts:
 // a racing write is then either in this scan or causes another queued scan.
 const APPROVAL_WAKE = "publication-wake";
+export const PROJECTION_WAKE_DELAY_SECONDS = 15;
 
 async function releaseClaim(bucket: R2Bucket, claim: {key: string; etag?: string}) {
   if (!claim.etag) return;
@@ -43,7 +44,10 @@ export async function requestProjection(env: DailyEnv, day: string) {
   const lease = await tryClaim(env, day, APPROVAL_WAKE, 60);
   if (!lease) return;
   try {
-    await env.IMPORT_QUEUE.send({kind: "discover_publish", day});
+    await env.IMPORT_QUEUE.send(
+      { kind: "discover_publish", day },
+      { delaySeconds: PROJECTION_WAKE_DELAY_SECONDS },
+    );
   } catch (error) {
     // The exact binding is already durable. Redelivery may signal again
     // but must never repeat extraction, recovery or a provider charge.
