@@ -21,6 +21,22 @@ public struct FeedLanguagesPickerSheet: View {
         self.directory = directory
     }
 
+    private nonisolated static func normalizedDiscoveryCode(from raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed
+                  .replacingOccurrences(of: "_", with: "-")
+                  .split(separator: "-")
+                  .map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                  .filter({ !$0.isEmpty })
+                  .isEmpty else {
+            return nil
+        }
+        let normalized = LanguagePreferences.normalizeLanguageCode(trimmed)
+        guard !normalized.isEmpty, normalized != "und" else { return nil }
+        return normalized
+    }
+
     /// Orders primary feed languages for the picker sheet:
     /// 1. Device preferred and default languages (normalized & deduplicated) always stay at the top,
     ///    even when the directory currently has zero feeds for them.
@@ -33,13 +49,12 @@ public struct FeedLanguagesPickerSheet: View {
     ) -> [String] {
         var countsByCode: [String: Int] = [:]
         for entry in availableLanguages where entry.count > 0 {
-            let normalized = LanguagePreferences.normalizeLanguageCode(entry.code)
-            guard !normalized.isEmpty, normalized != "und" else { continue }
+            guard let normalized = Self.normalizedDiscoveryCode(from: entry.code) else { continue }
             countsByCode[normalized] = max(countsByCode[normalized] ?? 0, entry.count)
         }
 
         let prioritized = LanguagePreferences.sanitizeDiscoveryLanguages(
-            preferredLanguages + defaultLanguages
+            (preferredLanguages + defaultLanguages).compactMap(Self.normalizedDiscoveryCode(from:))
         )
         let seen = Set(prioritized)
         let remaining = countsByCode

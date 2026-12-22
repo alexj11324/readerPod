@@ -413,6 +413,23 @@ final class FeedReaderReliabilityTests: XCTestCase {
             defaultLanguages: ["en"]
         )
         XCTAssertEqual(emptyDirectoryOrder, ["zh-Hans", "en"])
+
+        // Unmasked regression: blank, whitespace, separator-only, and "und" entries must be dropped
+        // and must NEVER silently fabricate "en" when "en" is absent from preferred/default/available.
+        let noEnglishFabricationOrder = FeedLanguagesPickerSheet.orderedPrimaryLanguages(
+            availableLanguages: [
+                FeedDirectoryLanguageCountDTO(code: "", count: 25),
+                FeedDirectoryLanguageCountDTO(code: "   ", count: 20),
+                FeedDirectoryLanguageCountDTO(code: "---", count: 15),
+                FeedDirectoryLanguageCountDTO(code: "___", count: 10),
+                FeedDirectoryLanguageCountDTO(code: "und", count: 40),
+                FeedDirectoryLanguageCountDTO(code: "fr", count: 3),
+            ],
+            preferredLanguages: ["ja", "", "   ", "---"],
+            defaultLanguages: []
+        )
+        XCTAssertEqual(noEnglishFabricationOrder, ["ja", "fr"])
+        XCTAssertFalse(noEnglishFabricationOrder.contains("en"))
     }
 
     func testFeedLanguagesPickerHidesRawDirectoryCounts() throws {
