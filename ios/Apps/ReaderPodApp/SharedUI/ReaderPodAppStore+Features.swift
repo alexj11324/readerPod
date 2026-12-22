@@ -1392,6 +1392,7 @@ public extension ReaderPodAppStore {
         // Clear local disk & memory caches (Discover feed, LiveTranslationCache disk store,
         // folio summaries, author directory, remote image cache, and URLCache).
         let fileManager = FileManager.default
+        invalidateInFlightDiscoverFetches()
         discoverService.clearCachedFeed()
         if discoverService === LiveDiscoverService.shared,
            let discoverCacheURL = LiveDiscoverService.cacheFileURL {

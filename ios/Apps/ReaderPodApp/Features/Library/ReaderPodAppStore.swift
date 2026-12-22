@@ -262,6 +262,7 @@ public final class ReaderPodAppStore {
     public var isLoadingDiscover: Bool = false
     public var discoverErrorMessage: String? = nil
     public var discoverErrorCategory: AppNetworkErrorCategory? = nil
+    public var discoverInteractiveErrorRevision: Int = 0
     public var personalizationEnabled: Bool = true {
         didSet {
             guard !isHydratingPersistedState else { return }
@@ -292,8 +293,62 @@ public final class ReaderPodAppStore {
         topics: [String],
         sourceDomain: String
     )] = [:]
-    @ObservationIgnored private var isFetchingDiscoverFromCloud: Bool = false
-    @ObservationIgnored private var discoverFetchRequestID: UInt64 = 0
+    @MainActor
+    private final class ManagedDiscoverFetch {
+        let id: UInt64
+        let sessionGeneration: UInt64
+        let isForceRefresh: Bool
+        var task: Task<Void, Never>?
+        private var isFinished: Bool = false
+        private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+
+        init(id: UInt64, sessionGeneration: UInt64, isForceRefresh: Bool) {
+            self.id = id
+            self.sessionGeneration = sessionGeneration
+            self.isForceRefresh = isForceRefresh
+        }
+
+        func finish() {
+            guard !isFinished else { return }
+            isFinished = true
+            task = nil
+            let pending = waiters.values
+            waiters.removeAll()
+            for continuation in pending {
+                continuation.resume()
+            }
+        }
+
+        func waitRespectingCallerCancellation() async {
+            guard !isFinished, !Task.isCancelled else { return }
+            let waiterID = UUID()
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    if self.isFinished || Task.isCancelled {
+                        continuation.resume()
+                    } else {
+                        self.waiters[waiterID] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in
+                    self.cancelWaiter(id: waiterID)
+                }
+            }
+        }
+
+        private func cancelWaiter(id: UUID) {
+            if let continuation = waiters.removeValue(forKey: id) {
+                continuation.resume()
+            }
+        }
+    }
+
+    @ObservationIgnored private var discoverSessionGeneration: UInt64 = 0
+    @ObservationIgnored private var nextDiscoverFetchID: UInt64 = 0
+    @ObservationIgnored private var lastAppliedDiscoverFetchID: UInt64 = 0
+    @ObservationIgnored private var activePassiveDiscoverFetch: ManagedDiscoverFetch? = nil
+    @ObservationIgnored private var activeForceDiscoverFetch: ManagedDiscoverFetch? = nil
     @ObservationIgnored private var pendingDiscoverSignalTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastReconciledDiscoverLease: LiveServicesManager.ProductReadLease? = nil
 
@@ -489,6 +544,7 @@ public final class ReaderPodAppStore {
         normalizePersistedAuthors()
         deduplicateLibraryItems()
         self.isHydratingPersistedState = false
+        self.lastReconciledDiscoverLease = LiveServicesManager.productReadLease
         if let cachedDiscover = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cachedDiscover)
         }
@@ -593,14 +649,7 @@ public final class ReaderPodAppStore {
             UserDefaults.standard.removeObject(forKey: "readerpod.account.email")
             newsletterForwardingAddress = ""
         }
-        let previousLease = lastReconciledDiscoverLease
-        lastReconciledDiscoverLease = lease
-        if signedIn, let lease, lease != previousLease || discoverErrorCategory == .unauthorized {
-            discoverService.markFeedCacheStaleImmediately()
-            Task { [weak self] in
-                await self?.refreshDiscoverIfStale()
-            }
-        }
+        reconcileDiscoverAuthenticationLease(lease, isSignedIn: signedIn)
         let currentAccountID = signedIn ? activeSpotlightAccountID : nil
         lastReconciledSpotlightAccountID = currentAccountID
         scheduleSpotlightAccountReconciliation(
@@ -697,6 +746,7 @@ public final class ReaderPodAppStore {
         complimentaryTrial.switchAccount(to: nil)
         dismissUndo()
         cancelPendingMutationSyncTasks()
+        invalidateInFlightDiscoverFetches()
         await LiveServicesManager.signOut()
         isAuthenticated = false
         accountOnboarding.select(nil)
@@ -729,6 +779,7 @@ public final class ReaderPodAppStore {
         lastDismissedSourceDomain = nil
         lastDismissedFeedBackup = nil
         lastReconciledDiscoverLease = nil
+        invalidateInFlightDiscoverFetches()
         openedDiscoverCardMetadataByURLKey.removeAll()
         liveDiscoverSections.removeAll()
         discoverCatalog.removeAll()
@@ -788,6 +839,7 @@ public final class ReaderPodAppStore {
         defer { isHydratingPersistedState = false }
 
         cancelPendingMutationSyncTasks()
+        invalidateInFlightDiscoverFetches()
         try? database?.wipeAllTables()
 
         items.removeAll()
@@ -1404,50 +1456,173 @@ public final class ReaderPodAppStore {
     }
 
     public func fetchDiscoverFromCloud(forceRefresh: Bool = false) async {
+        guard !Task.isCancelled else { return }
+
         // Hydrate instantaneously from bounded disk cache if memory is empty.
         if liveDiscoverSections.isEmpty,
            let cached = discoverService.loadCachedFeedSnapshot(allowExpired: true) {
             applyLiveDiscoverResponse(cached)
         }
 
-        if !forceRefresh && isFetchingDiscoverFromCloud {
-            return
+        let targetFetch: ManagedDiscoverFetch
+        if forceRefresh {
+            if let existingForce = activeForceDiscoverFetch,
+               existingForce.sessionGeneration == discoverSessionGeneration {
+                targetFetch = existingForce
+            } else {
+                targetFetch = startManagedDiscoverFetch(forceRefresh: true)
+            }
+        } else {
+            if let existingForce = activeForceDiscoverFetch,
+               existingForce.sessionGeneration == discoverSessionGeneration {
+                targetFetch = existingForce
+            } else if let existingPassive = activePassiveDiscoverFetch,
+                      existingPassive.sessionGeneration == discoverSessionGeneration {
+                targetFetch = existingPassive
+            } else {
+                targetFetch = startManagedDiscoverFetch(forceRefresh: false)
+            }
         }
 
-        discoverFetchRequestID &+= 1
-        let requestID = discoverFetchRequestID
-        isFetchingDiscoverFromCloud = true
-        isLoadingDiscover = liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
+        // Wait for completion while decoupling caller cancellation (e.g. SwiftUI `.refreshable` bounce-back)
+        // from the managed network task so the in-flight refresh completes and updates the store.
+        await targetFetch.waitRespectingCallerCancellation()
+    }
+
+    private func startManagedDiscoverFetch(forceRefresh: Bool) -> ManagedDiscoverFetch {
+        nextDiscoverFetchID &+= 1
+        let fetchID = nextDiscoverFetchID
+        let sessionGeneration = discoverSessionGeneration
+        let managedFetch = ManagedDiscoverFetch(
+            id: fetchID,
+            sessionGeneration: sessionGeneration,
+            isForceRefresh: forceRefresh
+        )
+
+        if forceRefresh {
+            activeForceDiscoverFetch = managedFetch
+        } else {
+            activePassiveDiscoverFetch = managedFetch
+        }
+        updateDiscoverLoadingState()
         if forceRefresh || liveDiscoverSections.isEmpty {
             discoverErrorMessage = nil
             discoverErrorCategory = nil
         }
-        defer {
-            if discoverFetchRequestID == requestID {
-                isFetchingDiscoverFromCloud = false
-                isLoadingDiscover = false
+
+        let topics = preferredDiscoverTopics()
+        let offline = isOfflineMode
+        let service = discoverService
+
+        managedFetch.task = Task { [weak self] in
+            let result = await service.fetchFeedResult(
+                topics: topics,
+                forceRefresh: forceRefresh,
+                isDeviceOffline: offline
+            )
+            guard let self else {
+                managedFetch.finish()
+                return
+            }
+            self.completeManagedDiscoverFetch(managedFetch, result: result)
+        }
+        return managedFetch
+    }
+
+    private func completeManagedDiscoverFetch(
+        _ fetch: ManagedDiscoverFetch,
+        result: Result<LiveDiscoverFeedResponse, AppNetworkErrorCategory>
+    ) {
+        if fetch.isForceRefresh {
+            if activeForceDiscoverFetch === fetch {
+                activeForceDiscoverFetch = nil
+            }
+        } else {
+            if activePassiveDiscoverFetch === fetch {
+                activePassiveDiscoverFetch = nil
             }
         }
 
-        let topics = preferredDiscoverTopics()
-        let result = await discoverService.fetchFeedResult(
-            topics: topics,
-            forceRefresh: forceRefresh,
-            isDeviceOffline: isOfflineMode
-        )
-        guard !Task.isCancelled, discoverFetchRequestID == requestID else { return }
+        defer {
+            updateDiscoverLoadingState()
+            fetch.finish()
+        }
+
+        guard !Task.isCancelled, discoverSessionGeneration == fetch.sessionGeneration else {
+            return
+        }
 
         switch result {
         case .success(let liveResponse):
+            guard fetch.id > lastAppliedDiscoverFetchID else { return }
+            lastAppliedDiscoverFetchID = fetch.id
             applyLiveDiscoverResponse(liveResponse)
         case .failure(let category):
             guard category.shouldPresentToUser else { return }
+            if fetch.id < lastAppliedDiscoverFetchID { return }
+            if !fetch.isForceRefresh && activeForceDiscoverFetch != nil { return }
             discoverErrorCategory = category
             let presentation = category.presentation(context: .discover)
             if visibleLiveDiscoverSections.isEmpty {
                 discoverErrorMessage = presentation.message
-            } else if forceRefresh {
+            } else if fetch.isForceRefresh {
                 discoverErrorMessage = presentation.cachedNotice
+                discoverInteractiveErrorRevision &+= 1
+            }
+        }
+    }
+
+    private func updateDiscoverLoadingState() {
+        let hasActiveFetch = activePassiveDiscoverFetch != nil || activeForceDiscoverFetch != nil
+        isLoadingDiscover = hasActiveFetch && liveDiscoverSections.isEmpty && discoverCatalog.isEmpty
+    }
+
+    internal func invalidateInFlightDiscoverFetches() {
+        discoverSessionGeneration &+= 1
+        lastAppliedDiscoverFetchID = 0
+        if let passive = activePassiveDiscoverFetch {
+            activePassiveDiscoverFetch = nil
+            passive.task?.cancel()
+            passive.finish()
+        }
+        if let force = activeForceDiscoverFetch {
+            activeForceDiscoverFetch = nil
+            force.task?.cancel()
+            force.finish()
+        }
+        isLoadingDiscover = false
+    }
+
+    internal func reconcileDiscoverAuthenticationLease(
+        _ lease: LiveServicesManager.ProductReadLease?,
+        isSignedIn: Bool
+    ) {
+        let previousLease = lastReconciledDiscoverLease
+        lastReconciledDiscoverLease = lease
+        if lease != previousLease {
+            invalidateInFlightDiscoverFetches()
+            if previousLease != nil {
+                liveDiscoverSections.removeAll()
+                discoverCatalog.removeAll()
+                lastDismissedFeedBackup = nil
+                discoverErrorMessage = nil
+                discoverErrorCategory = nil
+                discoverService.clearCachedFeed()
+            }
+        }
+        if isSignedIn, let lease, lease != previousLease || discoverErrorCategory == .unauthorized {
+            discoverService.markFeedCacheStaleImmediately()
+            Task { [weak self] in
+                await self?.refreshDiscoverIfStale()
+            }
+        }
+    }
+
+    internal func waitForActiveDiscoverFetches() async {
+        while activePassiveDiscoverFetch != nil || activeForceDiscoverFetch != nil {
+            let fetches = [activePassiveDiscoverFetch, activeForceDiscoverFetch].compactMap { $0 }
+            for fetch in fetches {
+                await fetch.waitRespectingCallerCancellation()
             }
         }
     }

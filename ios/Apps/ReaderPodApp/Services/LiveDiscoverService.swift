@@ -711,6 +711,7 @@ private final class DiscoverFeedCacheStore: Sendable {
         var envelope: CachedDiscoverFeedEnvelope? = nil
         var markedStaleWithoutEnvelope: Bool = false
         var mutationGeneration: UInt64 = 0
+        var clearGeneration: UInt64 = 0
     }
 
     private let fileURL: URL?
@@ -766,6 +767,10 @@ private final class DiscoverFeedCacheStore: Sendable {
 
     func currentGeneration() -> UInt64 {
         state.withLock { $0.mutationGeneration }
+    }
+
+    func currentClearGeneration() -> UInt64 {
+        state.withLock { $0.clearGeneration }
     }
 
     func currentEnvelopeForPersistence() -> CachedDiscoverFeedEnvelope? {
@@ -863,10 +868,14 @@ private final class DiscoverFeedCacheStore: Sendable {
     func storeFreshInMemory(
         response: LiveDiscoverFeedResponse,
         topicsKey: String,
-        expectedGeneration: UInt64
-    ) -> CachedDiscoverFeedEnvelope {
+        expectedGeneration: UInt64,
+        expectedClearGeneration: UInt64
+    ) -> CachedDiscoverFeedEnvelope? {
         let now = nowProvider()
         return state.withLock { state in
+            guard state.clearGeneration == expectedClearGeneration else {
+                return nil
+            }
             let becameStaleDuringFetch = state.mutationGeneration != expectedGeneration
             if !becameStaleDuringFetch {
                 state.markedStaleWithoutEnvelope = false
@@ -883,8 +892,11 @@ private final class DiscoverFeedCacheStore: Sendable {
         }
     }
 
-    func persistToDisk(_ envelope: CachedDiscoverFeedEnvelope) {
+    func persistToDisk(_ envelope: CachedDiscoverFeedEnvelope, expectedClearGeneration: UInt64? = nil) {
         guard let url = fileURL else { return }
+        if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
+            return
+        }
         do {
             let directory = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -895,7 +907,13 @@ private final class DiscoverFeedCacheStore: Sendable {
                 logger.warning("Skipping Discover disk cache write (\(data.count) bytes exceeds cap)")
                 return
             }
+            if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
+                return
+            }
             try data.write(to: url, options: [.atomic])
+            if let expectedClearGeneration, currentClearGeneration() != expectedClearGeneration {
+                try? FileManager.default.removeItem(at: url)
+            }
         } catch {
             logger.warning("Failed to persist Discover disk cache: \(error.localizedDescription, privacy: .public)")
         }
@@ -907,6 +925,7 @@ private final class DiscoverFeedCacheStore: Sendable {
             state.envelope = nil
             state.markedStaleWithoutEnvelope = false
             state.mutationGeneration &+= 1
+            state.clearGeneration &+= 1
         }
         guard let url = fileURL else { return }
         try? FileManager.default.removeItem(at: url)
@@ -1149,6 +1168,7 @@ public actor LiveDiscoverService {
         }
 
         let startGeneration = cacheStore.currentGeneration()
+        let startClearGeneration = cacheStore.currentClearGeneration()
         let endpoint = apiBaseURLProvider().appendingPathComponent("discover/feed")
         guard var components = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
             return .failure(.serverUnavailable(statusCode: nil))
@@ -1222,15 +1242,22 @@ public actor LiveDiscoverService {
                 Self.logger.warning("Live discover feed decode failed: \(error.localizedDescription, privacy: .public)")
                 return .failure(.decodeFailed)
             }
+            guard !Task.isCancelled, cacheStore.currentClearGeneration() == startClearGeneration else {
+                return .failure(.cancelled)
+            }
             // Never poison discover_feed_v1.json with an empty-cards payload, and treat a valid
             // HTTP 200 OK with empty sections honestly instead of reporting a fake 5xx outage.
             if decoded.sections.contains(where: { !$0.cards.isEmpty }) {
-                let envelope = cacheStore.storeFreshInMemory(
+                if let envelope = cacheStore.storeFreshInMemory(
                     response: decoded,
                     topicsKey: topicsKey,
-                    expectedGeneration: startGeneration
-                )
-                cacheStore.persistToDisk(envelope)
+                    expectedGeneration: startGeneration,
+                    expectedClearGeneration: startClearGeneration
+                ) {
+                    cacheStore.persistToDisk(envelope, expectedClearGeneration: startClearGeneration)
+                } else {
+                    return .failure(.cancelled)
+                }
             } else {
                 Self.logger.info("Live discover feed returned HTTP 200 with zero cards; preserving existing disk cache")
             }

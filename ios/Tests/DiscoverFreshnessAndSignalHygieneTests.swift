@@ -1040,4 +1040,504 @@ struct DiscoverFreshnessAndSignalHygieneTests {
         #expect(defaults.object(forKey: "readerpod.discover.feedback.legacy-card-1") == nil)
         #expect(store.personalizationEnabled == true)
     }
+
+    // MARK: - 10. Pull-to-refresh cancellation decoupling, coalescing & account-isolation
+
+    private final class GatedHTTPTransport: HTTPTransport, Sendable {
+        struct PendingRequest: Sendable {
+            let index: Int
+            let url: URL
+        }
+
+        private struct Entry {
+            let url: URL
+            var continuation: CheckedContinuation<Result<(Data, Int), Error>, Never>?
+            var wasCancelled: Bool = false
+            var cancelledObserver: CheckedContinuation<Void, Never>?
+        }
+
+        private struct State {
+            var requests: [CapturedRequest] = []
+            var entries: [Int: Entry] = [:]
+            var arrivalWaiters: [Int: CheckedContinuation<PendingRequest, Never>] = [:]
+            var nextIndex: Int = 0
+            var cancelledCount: Int = 0
+            var ignoreCancellationForRaceTest: Bool = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func setIgnoreCancellationForRaceTest(_ ignore: Bool) {
+            state.withLock { $0.ignoreCancellationForRaceTest = ignore }
+        }
+
+        func feedRequests() -> [CapturedRequest] {
+            state.withLock { $0.requests.filter { $0.url.path.hasSuffix("/discover/feed") } }
+        }
+
+        func cancelledRequestCount() -> Int {
+            state.withLock { $0.cancelledCount }
+        }
+
+        func wasRequestCancelled(at index: Int) -> Bool {
+            state.withLock { $0.entries[index]?.wasCancelled ?? false }
+        }
+
+        func waitForRequest(at index: Int) async -> PendingRequest {
+            await withCheckedContinuation { continuation in
+                let existing: PendingRequest? = state.withLock { s in
+                    if let entry = s.entries[index] {
+                        return PendingRequest(index: index, url: entry.url)
+                    }
+                    s.arrivalWaiters[index] = continuation
+                    return nil
+                }
+                if let existing {
+                    continuation.resume(returning: existing)
+                }
+            }
+        }
+
+        func waitForCancellation(at index: Int) async {
+            await withCheckedContinuation { continuation in
+                let alreadyCancelled: Bool = state.withLock { s in
+                    if s.entries[index]?.wasCancelled == true {
+                        return true
+                    }
+                    s.entries[index]?.cancelledObserver = continuation
+                    return false
+                }
+                if alreadyCancelled {
+                    continuation.resume()
+                }
+            }
+        }
+
+        func resolve(at index: Int, response: LiveDiscoverFeedResponse, statusCode: Int = 200) throws {
+            let data = try JSONEncoder().encode(response)
+            let continuation: CheckedContinuation<Result<(Data, Int), Error>, Never>? = state.withLock { s in
+                let cont = s.entries[index]?.continuation
+                s.entries[index]?.continuation = nil
+                return cont
+            }
+            continuation?.resume(returning: .success((data, statusCode)))
+        }
+
+        func fail(at index: Int, error: Error) {
+            let continuation: CheckedContinuation<Result<(Data, Int), Error>, Never>? = state.withLock { s in
+                let cont = s.entries[index]?.continuation
+                s.entries[index]?.continuation = nil
+                return cont
+            }
+            continuation?.resume(returning: .failure(error))
+        }
+
+        func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+            guard let url = request.url else {
+                throw URLError(.badURL)
+            }
+            let captured = CapturedRequest(
+                url: url,
+                method: request.httpMethod ?? "GET",
+                cachePolicy: request.cachePolicy,
+                bodyData: request.httpBody
+            )
+            let (index, arrivalWaiter): (Int, CheckedContinuation<PendingRequest, Never>?) = state.withLock { s in
+                let idx = s.nextIndex
+                s.nextIndex += 1
+                s.requests.append(captured)
+                s.entries[idx] = Entry(url: url)
+                let waiter = s.arrivalWaiters.removeValue(forKey: idx)
+                return (idx, waiter)
+            }
+            arrivalWaiter?.resume(returning: PendingRequest(index: index, url: url))
+
+            let result: Result<(Data, Int), Error> = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    let immediateResult: Result<(Data, Int), Error>? = state.withLock { s in
+                        if Task.isCancelled {
+                            if s.entries[index]?.wasCancelled == false {
+                                s.entries[index]?.wasCancelled = true
+                                s.cancelledCount += 1
+                            }
+                            if !s.ignoreCancellationForRaceTest {
+                                return .failure(URLError(.cancelled))
+                            }
+                        }
+                        s.entries[index]?.continuation = continuation
+                        return nil
+                    }
+                    if let immediateResult {
+                        continuation.resume(returning: immediateResult)
+                    }
+                }
+            } onCancel: {
+                let (continuation, cancelObserver, shouldFailImmediately): (
+                    CheckedContinuation<Result<(Data, Int), Error>, Never>?,
+                    CheckedContinuation<Void, Never>?,
+                    Bool
+                ) = state.withLock { s in
+                    if s.entries[index]?.wasCancelled == false {
+                        s.entries[index]?.wasCancelled = true
+                        s.cancelledCount += 1
+                    }
+                    let obs = s.entries[index]?.cancelledObserver
+                    s.entries[index]?.cancelledObserver = nil
+                    if s.ignoreCancellationForRaceTest {
+                        return (nil, obs, false)
+                    }
+                    let cont = s.entries[index]?.continuation
+                    s.entries[index]?.continuation = nil
+                    return (cont, obs, true)
+                }
+                cancelObserver?.resume()
+                if shouldFailImmediately {
+                    continuation?.resume(returning: .failure(URLError(.cancelled)))
+                }
+            }
+
+            switch result {
+            case .success(let (data, statusCode)):
+                let http = HTTPURLResponse(url: url, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (data, http)
+            case .failure(let error):
+                throw error
+            }
+        }
+    }
+
+    private func makeGatedService(
+        transport: GatedHTTPTransport,
+        cacheFileURL: URL,
+        clock: MockClock
+    ) -> LiveDiscoverService {
+        let client = ResilientHTTPClient(
+            configuration: ResilientHTTPClientConfiguration(defaultTimeout: 5, maxRetries: 0),
+            transport: transport,
+            sleeper: { _ in },
+            nowProvider: { clock.now() }
+        )
+        return LiveDiscoverService(
+            httpClient: client,
+            interactiveHTTPClient: client,
+            cacheFileURL: cacheFileURL,
+            apiBaseURLProvider: { URL(string: "https://api.example.com/v1")! },
+            userIDProvider: { "user-discover-test" },
+            authTokenProvider: { "tok-discover-test" },
+            nowProvider: { clock.now() }
+        )
+    }
+
+    @Test("Cancelling a forceRefresh caller does not cancel the underlying network request and still updates liveDiscoverSections")
+    func cancelledForceRefreshCallerDoesNotAbortUnderlyingNetworkRequest() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = GatedHTTPTransport()
+        let service = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let freshFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "fresh-after-cancel", url: "https://example.com/fresh", title: "Fresh After Cancel"),
+            secondCard: makeCard(id: "c2", url: "https://example.com/2", title: "Second"),
+            thirdCard: makeCard(id: "c3", url: "https://example.com/3", title: "Third")
+        )
+
+        let callerTask = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        let req = await transport.waitForRequest(at: 0)
+        #expect(URLComponents(url: req.url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "refresh", value: "1")) == true)
+
+        // Simulate SwiftUI .refreshable cancelling the caller task mid-flight.
+        callerTask.cancel()
+        await callerTask.value
+
+        try #require(transport.cancelledRequestCount() == 0, "Cancelling caller must NOT cancel underlying network request")
+        #expect(!transport.wasRequestCancelled(at: 0))
+
+        // Underlying network request completes with HTTP 200 and must still apply to the store + disk cache.
+        try transport.resolve(at: 0, response: freshFeed)
+        await store.waitForActiveDiscoverFetches()
+
+        #expect(transport.feedRequests().count == 1, "No duplicate request should be needed")
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "fresh-after-cancel")
+        #expect(store.discoverErrorMessage == nil)
+        #expect(store.discoverErrorCategory == nil)
+        #expect(store.isLoadingDiscover == false)
+
+        let reloaded = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        #expect(reloaded.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.catalogItemID == "fresh-after-cancel")
+    }
+
+    @Test("Cancelling a forceRefresh caller does not invalidate an already in-flight valid passive load and preserves newer force results")
+    func cancelledForceRefreshCallerDoesNotInvalidateInFlightPassiveLoad() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = GatedHTTPTransport()
+        let service = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let passiveFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "passive-v1", url: "https://example.com/passive", title: "Passive V1"),
+            secondCard: makeCard(id: "p2", url: "https://example.com/p2", title: "Passive 2"),
+            thirdCard: makeCard(id: "p3", url: "https://example.com/p3", title: "Passive 3")
+        )
+        let forceFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "force-v2", url: "https://example.com/force", title: "Force V2"),
+            secondCard: makeCard(id: "f2", url: "https://example.com/f2", title: "Force 2"),
+            thirdCard: makeCard(id: "f3", url: "https://example.com/f3", title: "Force 3")
+        )
+
+        // 1. Startup passive load is in flight.
+        let passiveCaller = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: false)
+        }
+        let passiveReq = await transport.waitForRequest(at: 0)
+        #expect(URLComponents(url: passiveReq.url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "refresh", value: "1")) != true)
+
+        // 2. Pull-to-refresh starts while passive load is still in flight, then SwiftUI cancels .refreshable.
+        let forceCaller = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        let forceReq = await transport.waitForRequest(at: 1)
+        #expect(URLComponents(url: forceReq.url, resolvingAgainstBaseURL: false)?.queryItems?.contains(URLQueryItem(name: "refresh", value: "1")) == true)
+
+        forceCaller.cancel()
+        await forceCaller.value
+
+        // 3. Passive load returns HTTP 200 FIRST -> MUST apply (never discarded by the cancelled forceRefresh caller).
+        try transport.resolve(at: 0, response: passiveFeed)
+        await passiveCaller.value
+        try #require(store.liveDiscoverSections.first?.items.first?.id == "passive-v1")
+
+        // 4. Decoupled forceRefresh completes SECOND -> upgrades feed to force-v2.
+        try transport.resolve(at: 1, response: forceFeed)
+        await store.waitForActiveDiscoverFetches()
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "force-v2")
+
+        // 5. Reverse ordering: when a newer forceRefresh completes FIRST, a slower older passive load must NOT overwrite it.
+        service.markFeedCacheStaleImmediately()
+        let olderPassive = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: false)
+        }
+        _ = await transport.waitForRequest(at: 2)
+
+        let newerForce = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 3)
+
+        let newerForceFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "force-v3", url: "https://example.com/force-v3", title: "Force V3"),
+            secondCard: makeCard(id: "f2", url: "https://example.com/f2", title: "Force 2"),
+            thirdCard: makeCard(id: "f3", url: "https://example.com/f3", title: "Force 3")
+        )
+        try transport.resolve(at: 3, response: newerForceFeed)
+        await newerForce.value
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "force-v3")
+
+        try transport.resolve(at: 2, response: passiveFeed)
+        await olderPassive.value
+        await store.waitForActiveDiscoverFetches()
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "force-v3")
+    }
+
+    @Test("Concurrent forceRefresh calls coalesce to a single network request and survive one caller cancelling")
+    func concurrentForceRefreshCallsCoalesceToSingleNetworkRequest() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = GatedHTTPTransport()
+        let service = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let refreshedFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "coalesced-v2", url: "https://example.com/coalesced", title: "Coalesced V2"),
+            secondCard: makeCard(id: "c2", url: "https://example.com/2", title: "Second"),
+            thirdCard: makeCard(id: "c3", url: "https://example.com/3", title: "Third")
+        )
+
+        let caller1 = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 0)
+
+        let caller2 = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        await Task.yield()
+        await Task.yield()
+
+        try #require(transport.feedRequests().count == 1, "Concurrent forceRefresh calls must coalesce into one request")
+
+        try transport.resolve(at: 0, response: refreshedFeed)
+        await caller1.value
+        await caller2.value
+
+        #expect(transport.feedRequests().count == 1)
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "coalesced-v2")
+
+        // Second wave: callerA cancels while callerB keeps awaiting -> single request stays alive and updates for callerB.
+        let wave2Feed = makeMultiSectionFeed(
+            topCard: makeCard(id: "coalesced-v3", url: "https://example.com/coalesced-v3", title: "Coalesced V3"),
+            secondCard: makeCard(id: "c2", url: "https://example.com/2", title: "Second"),
+            thirdCard: makeCard(id: "c3", url: "https://example.com/3", title: "Third")
+        )
+        let callerA = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 1)
+
+        let callerB = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        await Task.yield()
+        await Task.yield()
+
+        callerA.cancel()
+        await callerA.value
+        #expect(transport.cancelledRequestCount() == 0)
+        #expect(transport.feedRequests().count == 2)
+
+        try transport.resolve(at: 1, response: wave2Feed)
+        await callerB.value
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "coalesced-v3")
+        #expect(transport.feedRequests().count == 2)
+    }
+
+    @Test("Decoupled forceRefresh records honest user-facing error revision even if caller was cancelled early")
+    func decoupledForceRefreshErrorStillSurfacesAfterCallerCancellation() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = GatedHTTPTransport()
+        let service = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let initialFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "cached-v1", url: "https://example.com/cached", title: "Cached V1"),
+            secondCard: makeCard(id: "c2", url: "https://example.com/2", title: "Second"),
+            thirdCard: makeCard(id: "c3", url: "https://example.com/3", title: "Third")
+        )
+
+        let initialTask = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: false)
+        }
+        _ = await transport.waitForRequest(at: 0)
+        try transport.resolve(at: 0, response: initialFeed)
+        await initialTask.value
+        #expect(store.discoverInteractiveErrorRevision == 0)
+
+        let refreshCaller = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 1)
+        refreshCaller.cancel()
+        await refreshCaller.value
+
+        transport.fail(at: 1, error: URLError(.timedOut))
+        await store.waitForActiveDiscoverFetches()
+
+        #expect(store.discoverErrorCategory == .timedOut)
+        #expect(store.discoverErrorMessage == AppNetworkErrorCategory.timedOut.presentation(context: .discover).cachedNotice)
+        #expect(store.discoverInteractiveErrorRevision == 1)
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "cached-v1")
+    }
+
+    @Test("Sign-out, cache wipe, and account lease switch cancel and invalidate in-flight Discover fetches so stale-account data cannot leak")
+    func signOutCacheWipeAndAccountSwitchInvalidateInFlightDiscoverFetches() async throws {
+        let (tempDir, cacheURL) = makeTempCacheURL()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let clock = MockClock()
+        let transport = GatedHTTPTransport()
+        let service = makeGatedService(transport: transport, cacheFileURL: cacheURL, clock: clock)
+        let store = try makeIsolatedStore(discoverService: service)
+
+        let accountAFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "acct-a-private", url: "https://example.com/a", title: "Account A Pick"),
+            secondCard: makeCard(id: "a2", url: "https://example.com/a2", title: "Account A 2"),
+            thirdCard: makeCard(id: "a3", url: "https://example.com/a3", title: "Account A 3")
+        )
+        let accountBFeed = makeMultiSectionFeed(
+            topCard: makeCard(id: "acct-b-fresh", url: "https://example.com/b", title: "Account B Pick"),
+            secondCard: makeCard(id: "b2", url: "https://example.com/b2", title: "Account B 2"),
+            thirdCard: makeCard(id: "b3", url: "https://example.com/b3", title: "Account B 3")
+        )
+
+        // Part 1: Sign-out cancels in-flight fetch AND blocks late boundary response from leaking into memory or disk cache.
+        transport.setIgnoreCancellationForRaceTest(true)
+        let signOutFetch = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 0)
+
+        await store.signOut()
+        await signOutFetch.value
+        #expect(transport.wasRequestCancelled(at: 0), "signOut must cancel in-flight Discover fetch task")
+
+        // Even if the HTTP response returned at the cancellation boundary, it must NOT apply or persist to cache.
+        try transport.resolve(at: 0, response: accountAFeed)
+        await store.waitForActiveDiscoverFetches()
+        await Task.yield()
+        #expect(store.liveDiscoverSections.isEmpty)
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+        #expect(store.discoverInteractiveErrorRevision == 0)
+
+        // Part 2: Account lease switch (Account A -> Account B) cancels Account A's fetch and prevents Account A leak.
+        let leaseA = LiveServicesManager.ProductReadLease(subject: "user-a", session: "sess-a", generation: 1)
+        let leaseB = LiveServicesManager.ProductReadLease(subject: "user-b", session: "sess-b", generation: 1)
+
+        // Establish Account A lease (reconcile triggers a passive refresh for Account A).
+        store.reconcileDiscoverAuthenticationLease(leaseA, isSignedIn: true)
+        _ = await transport.waitForRequest(at: 1)
+
+        // Also start an explicit force-refresh under Account A.
+        let accountAForce = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 2)
+
+        // Switch lease to Account B while BOTH Account A fetches are in flight.
+        store.reconcileDiscoverAuthenticationLease(leaseB, isSignedIn: true)
+        await accountAForce.value
+        #expect(transport.wasRequestCancelled(at: 1), "Account switch must cancel previous account passive fetch")
+        #expect(transport.wasRequestCancelled(at: 2), "Account switch must cancel previous account force fetch")
+
+        // Wait for Account B's fresh fetch to start, then resolve Account A's stale requests first!
+        _ = await transport.waitForRequest(at: 3)
+        try transport.resolve(at: 1, response: accountAFeed)
+        try transport.resolve(at: 2, response: accountAFeed)
+        await Task.yield()
+        #expect(store.liveDiscoverSections.isEmpty, "Stale Account A responses must never leak into Account B")
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+
+        // Resolve Account B's request -> ONLY Account B's cards appear.
+        try transport.resolve(at: 3, response: accountBFeed)
+        await store.waitForActiveDiscoverFetches()
+        #expect(store.liveDiscoverSections.first?.items.first?.id == "acct-b-fresh")
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true)?.sections.first?.cards.first?.catalogItemID == "acct-b-fresh")
+
+        // Part 3: Cache wipe cancels/invalidates in-flight fetch so stale response cannot repopulate memory or disk cache.
+        let cacheWipeFetch = Task {
+            await store.fetchDiscoverFromCloud(forceRefresh: true)
+        }
+        _ = await transport.waitForRequest(at: 4)
+        store.clearLocalCachesAndNotifications()
+        store.liveDiscoverSections.removeAll()
+        await cacheWipeFetch.value
+        #expect(transport.wasRequestCancelled(at: 4), "Cache wipe must cancel in-flight Discover fetch")
+
+        try transport.resolve(at: 4, response: accountAFeed)
+        await store.waitForActiveDiscoverFetches()
+        await Task.yield()
+        #expect(store.liveDiscoverSections.isEmpty)
+        #expect(service.loadCachedFeedSnapshot(allowExpired: true) == nil)
+    }
 }
