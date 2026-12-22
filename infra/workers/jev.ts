@@ -280,14 +280,81 @@ async function readJevBudgetLedgerObject(
   return { object, ledger: normalizeJevBudgetLedger(parsed, month, now) };
 }
 
+interface CachedJevBudgetLedger {
+  etag: string;
+  version: string;
+  size: number;
+  ledger: JevBudgetLedger;
+}
+
+// Conditional-ETag cache keyed strictly to the live R2 version/etag so hot-path reads
+// avoid re-downloading and re-parsing 195KB of write_ids when the ledger has not changed.
+let jevBudgetLedgerCaches = new WeakMap<R2Bucket, Map<string, CachedJevBudgetLedger>>();
+
+export function resetJevBudgetLedgerCacheForTests(): void {
+  jevBudgetLedgerCaches = new WeakMap();
+}
+
+function invalidateJevBudgetLedgerCache(bucket: R2Bucket, month: string): void {
+  jevBudgetLedgerCaches.get(bucket)?.delete(month);
+}
+
 export async function readJevBudgetLedger(
   env?: JevEnv,
   now: Date = new Date()
 ): Promise<JevBudgetLedger> {
   const month = currentBudgetMonth(now);
-  if (!env?.CONTENT_BUCKET) return emptyJevBudgetLedger(month, now);
-  const { ledger } = await readJevBudgetLedgerObject(env.CONTENT_BUCKET, month, now);
-  return ledger;
+  const bucket = env?.CONTENT_BUCKET;
+  if (!bucket) return emptyJevBudgetLedger(month, now);
+  const key = budgetLedgerKey(month);
+  const bucketCache = jevBudgetLedgerCaches.get(bucket);
+  const prior = bucketCache?.get(month);
+  const object = prior
+    ? await bucket.get(key, { onlyIf: { etagDoesNotMatch: prior.etag } })
+    : await bucket.get(key);
+  if (!object) {
+    bucketCache?.delete(month);
+    return emptyJevBudgetLedger(month, now);
+  }
+  if (!("json" in object)) {
+    if (
+      prior &&
+      object.key === key &&
+      object.version === prior.version &&
+      object.etag === prior.etag &&
+      object.size === prior.size
+    ) {
+      return { ...prior.ledger, write_ids: [...prior.ledger.write_ids] };
+    }
+    bucketCache?.delete(month);
+    throw new Error("jev_budget_ledger_corrupt");
+  }
+  const parsed = (await object.json().catch(() => null)) as Partial<JevBudgetLedger> | null;
+  if (!parsed || typeof parsed !== "object") {
+    bucketCache?.delete(month);
+    throw new Error("jev_budget_ledger_corrupt");
+  }
+  const ledger = normalizeJevBudgetLedger(parsed, month, now);
+  if (object.key === key && object.etag && object.version && object.size > 0) {
+    let cache = bucketCache;
+    if (!cache) {
+      cache = new Map();
+      jevBudgetLedgerCaches.set(bucket, cache);
+    }
+    if (cache.size >= 4 && !cache.has(month)) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(month, {
+      etag: object.etag,
+      version: object.version,
+      size: object.size,
+      ledger,
+    });
+  } else {
+    bucketCache?.delete(month);
+  }
+  return { ...ledger, write_ids: [...ledger.write_ids] };
 }
 
 function budgetLedgerConditionalWriteOptions(object: R2ObjectBody | null): R2PutOptions {
@@ -350,7 +417,10 @@ export async function recordJevUsageBatch(
         // Conditional R2 writes return null only when another writer won the race. Re-read and retry;
         // persistent write failure throws so the caller cannot mistake an unrecorded paid call for
         // successful budget accounting.
-        if (result !== null) return totalCost;
+        if (result !== null) {
+          invalidateJevBudgetLedgerCache(env.CONTENT_BUCKET, month);
+          return totalCost;
+        }
       } catch (error) {
         if (isJevBudgetLedgerError(error)) throw error;
         lastStorageError = error;

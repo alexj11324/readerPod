@@ -1069,11 +1069,16 @@ def _lookup_card_authors(
             "identity_conflict",
         )
     )
+    if not profiles:
+        return {}
+
+    profiles_by_id: dict[UUID, AuthorProfile] = {}
     by_name_domain: dict[tuple[str, str], AuthorProfile] = {}
     by_name_personal: dict[tuple[str, str], AuthorProfile] = {}
     by_name_all: dict[str, list[AuthorProfile]] = {}
 
     for prof in profiles:
+        profiles_by_id[prof.id] = prof
         by_name_all.setdefault(prof.normalized_name, []).append(prof)
         if prof.primary_domain:
             by_name_domain.setdefault((prof.normalized_name, prof.primary_domain), prof)
@@ -1083,12 +1088,29 @@ def _lookup_card_authors(
 
     by_identity: dict[tuple[str, str], AuthorProfile] = {}
     if domains:
-        identities = AuthorIdentity.objects.select_related("author").filter(
-            domain__in=domains,
-            author__normalized_name__in=names,
-        )
-        for ident in identities:
-            by_identity.setdefault((ident.author.normalized_name, ident.domain), ident.author)
+        unmatched_identity_names: set[str] = set()
+        unmatched_identity_domains: set[str] = set()
+        for norm_name, card_domain in pairs:
+            if (
+                card_domain
+                and norm_name in by_name_all
+                and (norm_name, card_domain) not in by_name_domain
+            ):
+                unmatched_identity_names.add(norm_name)
+                unmatched_identity_domains.add(card_domain)
+        if unmatched_identity_names:
+            candidate_author_ids = [
+                prof.id
+                for norm_name in unmatched_identity_names
+                for prof in by_name_all[norm_name]
+            ]
+            for author_id, ident_domain in AuthorIdentity.objects.filter(
+                author_id__in=candidate_author_ids,
+                domain__in=unmatched_identity_domains,
+            ).values_list("author_id", "domain"):
+                prof = profiles_by_id.get(author_id)
+                if prof is not None:
+                    by_identity.setdefault((prof.normalized_name, ident_domain), prof)
 
     resolved: dict[tuple[str, str], tuple[UUID, str | None]] = {}
     for norm_name, card_domain in pairs:
@@ -1198,11 +1220,32 @@ def _reader_signals(user: UserProfile) -> QuerySet[UserSignal]:
     )
 
 
+_DEFERRED_CATALOG_CARD_FIELDS: tuple[str, ...] = (
+    "url_hash",
+    "source_id",
+    "quality_score_source",
+    "rights_basis",
+    "content_hash",
+    "content_version",
+    "external_guid",
+    "event_cluster_id",
+    "is_timeless_classic",
+    "last_checked_at",
+    "created_at",
+    "updated_at",
+)
+
+
 def _get_user_recent_signals(user: UserProfile, pref: UserPreference) -> list[UserSignal]:
     if not pref.personalization_enabled:
         return []
-    qs = _reader_signals(user).select_related("catalog_item").filter(
-        Exists(_active_discover_base_qs().select_related(None).filter(pk=OuterRef("catalog_item_id"))),
+    qs = (
+        _reader_signals(user)
+        .select_related("catalog_item")
+        .defer(*(f"catalog_item__{field}" for field in _DEFERRED_CATALOG_CARD_FIELDS))
+        .filter(
+            Exists(_active_discover_base_qs().select_related(None).filter(pk=OuterRef("catalog_item_id"))),
+        )
     )
     if pref.last_reset_at is not None:
         qs = qs.filter(created_at__gt=pref.last_reset_at)
@@ -1326,6 +1369,7 @@ def _bm25_candidate_recall(
     suppression: _SuppressionFilter,
     limit: int = SQL_BOUNDED_RECALL_LIMIT,
     reader: UserProfile | None = None,
+    known_items: dict[UUID, CatalogItem] | None = None,
 ) -> list[BM25RecallHit]:
     """Recall qualified historical catalog rows through PlanetScale TIN BM25 (managed inverted index).
 
@@ -1391,8 +1435,22 @@ def _bm25_candidate_recall(
         )
         return []
 
-    ids = [row[0] for row in rows]
-    items_by_id = {item.id: item for item in base_qs.filter(id__in=ids)[:250]}
+    ids = [row[0] for row in rows if row[0] not in exclude_ids]
+    if not ids:
+        return []
+    items_by_id: dict[UUID, CatalogItem] = {}
+    missing_ids: list[UUID] = []
+    for item_id in ids:
+        existing = known_items.get(item_id) if known_items is not None else None
+        if existing is not None:
+            items_by_id[item_id] = existing
+        else:
+            missing_ids.append(item_id)
+    if missing_ids:
+        for item in base_qs.filter(id__in=missing_ids)[:250]:
+            items_by_id[item.id] = item
+            if known_items is not None:
+                known_items[item.id] = item
     hits: list[BM25RecallHit] = []
     for item_id, _raw_score, relative_score in rows:
         item = items_by_id.get(item_id)
@@ -1506,6 +1564,30 @@ def _active_discover_base_qs() -> QuerySet[CatalogItem]:
     return _public_discover_inventory_qs().filter(triage_action=CatalogItem.TriageAction.PASS)
 
 
+def _exclude_completed_for_user(
+    qs: QuerySet[CatalogItem],
+    user: UserProfile,
+) -> QuerySet[CatalogItem]:
+    """Exclude this reader's completed stories via index-backed NOT EXISTS anti-joins.
+
+    Equivalent to `exclude(article_id__in=_completion_keys(user))` on any `CatalogItem`
+    queryset already filtered to public ownerless Zone A articles (since `CatalogItem.article`
+    is a OneToOneField), while avoiding a nested 5-table `NOT IN (UNION ALL)` subplan.
+    """
+    saved_completed = LibraryItem.objects.filter(
+        completed_items(),
+        user=user,
+        article_id=OuterRef("article_id"),
+    )
+    finished_signal = _reader_signals(user).filter(
+        event_type=UserSignal.EventType.COMPLETION,
+        catalog_item_id=OuterRef("pk"),
+        catalog_item__content_kind__in=_WRITTEN_CONTENT,
+        catalog_item__rights_state__in=_COMPLETION_METADATA_RIGHTS,
+    )
+    return qs.filter(~Exists(saved_completed), ~Exists(finished_signal))
+
+
 def _sql_bounded_candidate_recall(
     *,
     base_qs: QuerySet[CatalogItem],
@@ -1519,14 +1601,36 @@ def _sql_bounded_candidate_recall(
     qs = base_qs
     if exclude_ids:
         qs = qs.exclude(id__in=list(exclude_ids))
-    if max_age_days is not None:
-        ref_now = now or timezone.now()
-        cutoff = ref_now - timedelta(days=max_age_days)
-        qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
-    bounded_rows = list(
-        qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
-        .order_by("-_catalog_recency_at", "-discovered_at")[: max(1, min(limit, 250))]
-    )
+    bounded_limit = max(1, min(limit, 250))
+    cutoff = (now or timezone.now()) - timedelta(days=max_age_days) if max_age_days is not None else None
+    if connection.features.supports_slicing_ordering_in_compound:
+        # On PostgreSQL, `ORDER BY COALESCE(published_at, discovered_at) DESC` cannot use
+        # `idx_catalog_active_pub (is_dead_link, is_suppressed, triage_action, -published_at)`.
+        # Taking top-N from dated rows and top-N from undated rows in one UNION ALL query and
+        # merging in Python is mathematically identical while using index scans directly.
+        dated_qs = qs.filter(published_at__isnull=False)
+        undated_qs = qs.filter(published_at__isnull=True)
+        if cutoff is not None:
+            dated_qs = dated_qs.filter(published_at__gte=cutoff)
+            undated_qs = undated_qs.filter(discovered_at__gte=cutoff)
+        merged_rows = list(
+            dated_qs.order_by("-published_at", "-discovered_at")[:bounded_limit].union(
+                undated_qs.order_by("-discovered_at")[:bounded_limit],
+                all=True,
+            )
+        )
+        merged_rows.sort(
+            key=lambda item: (item.published_at or item.discovered_at, item.discovered_at),
+            reverse=True,
+        )
+        bounded_rows = merged_rows[:bounded_limit]
+    else:
+        if cutoff is not None:
+            qs = qs.filter(Q(published_at__gte=cutoff) | Q(published_at__isnull=True, discovered_at__gte=cutoff))
+        bounded_rows = list(
+            qs.annotate(_catalog_recency_at=Coalesce("published_at", "discovered_at"))
+            .order_by("-_catalog_recency_at", "-discovered_at")[:bounded_limit]
+        )
     return [item for item in bounded_rows if not suppression.is_suppressed(item)]
 
 
@@ -1590,14 +1694,19 @@ def _assemble_section_candidates(
     jev_client: JevDecisionClient | None = None,
     preferred_topics_override: list[str] | None = None,
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] | None = None,
+    known_items_cache: dict[UUID, CatalogItem] | None = None,
     stable_scoring_clock: bool = False,
 ) -> tuple[list[tuple[CatalogItem, dict[str, Any]]], str | None]:
     """Discover V2 SQL-bounded + TypeSafe Jev section assembler (ZERO Google Ranking / Embedding calls)."""
     # Keep the canonical visibility/access predicates, but do not fetch article
-    # bodies for every ranking candidate. Cards use only the foreign key.
-    base_qs = _active_discover_base_qs().select_related(None)
+    # bodies or unused catalog metadata columns for every ranking candidate.
+    base_qs = (
+        _active_discover_base_qs()
+        .select_related(None)
+        .defer(*_DEFERRED_CATALOG_CARD_FIELDS)
+    )
     if user is not None:
-        base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
+        base_qs = _exclude_completed_for_user(base_qs, user)
 
     def recency(excluded: set[UUID]) -> list[CatalogItem]:
         # Bound to a single build, same user, suppression, timestamp and SQL limit.
@@ -1614,6 +1723,9 @@ def _assemble_section_candidates(
         )
         if recency_cache is not None:
             recency_cache[key] = rows
+        if known_items_cache is not None:
+            for row in rows:
+                known_items_cache[row.id] = row
         return rows
 
     if section_key == "trending":
@@ -1737,17 +1849,25 @@ def _assemble_section_candidates(
             exclude_ids=read_item_ids,
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
+            known_items=known_items_cache,
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
-        structured_hits = _json_metadata_candidate_recall(
-            base_qs=base_qs,
-            topic_slugs=sorted(topic_affinity, key=topic_affinity.get, reverse=True),
-            author_slugs=sorted(author_affinity, key=author_affinity.get, reverse=True),
-            exclude_ids=read_item_ids,
-            suppression=suppression,
-            limit=SQL_BOUNDED_RECALL_LIMIT,
+        structured_hits = (
+            _json_metadata_candidate_recall(
+                base_qs=base_qs,
+                topic_slugs=sorted(topic_affinity, key=topic_affinity.get, reverse=True),
+                author_slugs=sorted(author_affinity, key=author_affinity.get, reverse=True),
+                exclude_ids=read_item_ids,
+                suppression=suppression,
+                limit=SQL_BOUNDED_RECALL_LIMIT,
+            )
+            if (topic_affinity or author_affinity)
+            else []
         )
+        if known_items_cache is not None:
+            for item in structured_hits:
+                known_items_cache[item.id] = item
         recall_pool = _merge_plain_recall_items(recall_pool, structured_hits)
         if stable_scoring_clock and recall_pool:
             anchor_times = [
@@ -1879,7 +1999,9 @@ def _assemble_section_candidates(
                 source_item=anchor,
                 direction_mode=ArticlePairRelation.DirectionMode.DIRECTED_RELATED,
                 validated_duplicate=False,
-            ).order_by("-related_score")[:30]
+            )
+            .only("target_item_id", "related_score", "validated_duplicate")
+            .order_by("-related_score")[:30]
         }
         bounded_pool = recency(exclude_ids)
         bm25_hits = _bm25_candidate_recall(
@@ -1889,6 +2011,7 @@ def _assemble_section_candidates(
             exclude_ids=exclude_ids,
             suppression=suppression,
             limit=SQL_BOUNDED_RECALL_LIMIT,
+            known_items=known_items_cache,
         )
         bm25_by_id = {hit.item.id: hit.relative_score for hit in bm25_hits}
         recall_pool = _merge_recall_items(bounded_pool, bm25_hits)
@@ -2019,6 +2142,7 @@ def build_discover_feed(
         personalization_state = "personalized"
 
     recency_cache: dict[frozenset[UUID], list[CatalogItem]] = {}
+    known_items_cache: dict[UUID, CatalogItem] = {}
     assembled_sections: list[tuple[str, str, str | None, str, bool, list[tuple[CatalogItem, dict[str, Any]]]]] = []
     all_item_ids: list[UUID] = []
 
@@ -2034,6 +2158,7 @@ def build_discover_feed(
             jev_client=jev_client,
             preferred_topics_override=query_topics,
             recency_cache=recency_cache,
+            known_items_cache=known_items_cache,
         )
         windows = _diversified_windows(candidates, limit_per_section)
         page_items = windows[0] if windows else []
@@ -2159,15 +2284,23 @@ def build_discover_feed(
             "expires_at": expires_at,
         }
         try:
-            # Savepoint when nested in an outer atomic block so a failed best-effort snapshot
-            # write cannot poison the caller's transaction; the GET must still return 200.
-            with transaction.atomic():
+            # Use a savepoint ONLY when nested inside an existing atomic block so a failed
+            # best-effort snapshot write cannot poison the caller's transaction. On ordinary
+            # autocommit HTTP GET requests, a single upsert statement is already atomic and
+            # avoids 2 extra BEGIN/COMMIT DB round trips.
+            def _write_snapshot() -> None:
                 DiscoverRecommendationSnapshot.objects.bulk_create(
                     [DiscoverRecommendationSnapshot(snapshot_scope_key=scope_key, **snapshot_values)],
                     update_conflicts=True,
                     unique_fields=["snapshot_scope_key"],
                     update_fields=[*snapshot_values, "updated_at"],
                 )
+
+            if connection.in_atomic_block:
+                with transaction.atomic():
+                    _write_snapshot()
+            else:
+                _write_snapshot()
         except DatabaseError as exc:
             logger.warning(
                 "discover_snapshot_persist_failed",
@@ -2270,9 +2403,13 @@ def get_discover_section_page(
     ranked_count = sum(map(len, windows))
 
     def _for_you_tail_qs() -> QuerySet[CatalogItem]:
-        base_qs = _active_discover_base_qs().select_related(None)
+        base_qs = (
+            _active_discover_base_qs()
+            .select_related(None)
+            .defer(*_DEFERRED_CATALOG_CARD_FIELDS)
+        )
         if user is not None:
-            base_qs = base_qs.exclude(article_id__in=_completion_keys(user))
+            base_qs = _exclude_completed_for_user(base_qs, user)
         read_ids = {
             sig.catalog_item_id
             for sig in recent_signals

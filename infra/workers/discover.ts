@@ -6,9 +6,11 @@ import { timeFeedIO, type DiscoverResponseObservation } from "./discover-observa
 import {
   computeCompositeAuthorId,
   enqueueAuthorEnrichJob,
+  lookupAuthorCardSummariesBatch,
   lookupAuthorRegistryBatch,
   normalizeAuthorKeySlug,
   normalizeRegistryDomain,
+  resetAuthorCardCacheForTests,
   resolvePublicAvatarUrl,
 } from "./author-registry";
 import {
@@ -17,6 +19,7 @@ import {
   lookupPublisherBrandBatch,
   needsPublisherBrandEnrichment,
   normalizePublisherDomain,
+  resetPublisherBrandCacheForTests,
   resolvePublisherBrandSummaryForCard,
 } from "./publisher-brand";
 import { PUBLISHER_FEEDS, PUBLISHER_FEED_AUDIT, acceptPublisherEntry, isFeedOnlyPublisher } from "./publisher-feeds";
@@ -58,6 +61,7 @@ import {
   publishedReading,
   readingDigest,
   readingKey,
+  resetPublishedReadingCacheForTests,
   reviewedArticle,
   usesPublishedReadingCatalog,
   validPublicText,
@@ -108,6 +112,7 @@ import {
   readJevBudgetLedger,
   recordJevUsageBatch,
   rerankCandidatesWithJev,
+  resetJevBudgetLedgerCacheForTests,
   resolveJevTransport,
   type JevAnswer,
   type JevContentFormat,
@@ -2776,6 +2781,10 @@ let inMemoryCatalog: { snapshot: DiscoverCatalogSnapshot; loadedAt: number } | n
 
 export function resetDiscoverCacheForTests(): void {
   inMemoryCatalog = null;
+  resetAuthorCardCacheForTests();
+  resetPublisherBrandCacheForTests();
+  resetPublishedReadingCacheForTests();
+  resetJevBudgetLedgerCacheForTests();
 }
 
 export function slugify(input: string): string {
@@ -6323,7 +6332,11 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
     .filter((c) => Boolean(c.author_name?.trim()) && Boolean(c.source_domain?.trim()))
     .map((c) => ({ domain: c.source_domain, authorName: c.author_name }));
 
-  const batchMap = env.CONTENT_BUCKET ? await lookupAuthorRegistryBatch(env, pairs) : new Map();
+  const batchMap = env.CONTENT_BUCKET
+    ? await lookupAuthorCardSummariesBatch(env, pairs, {
+        computeNeedsRevalidation: shouldRevalidateIncompleteAuthorRecord,
+      })
+    : new Map();
   const pendingEnrichJobs: Array<{
     authorId: string;
     domain: string;
@@ -6343,9 +6356,9 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
     let resolvedAuthorId: string | null = card.primary_author_id ?? null;
     let resolvedAvatarUrl: string | null = card.author_avatar_url ?? null;
 
-    if (lookup?.hit && lookup.record) {
-      resolvedAuthorId = lookup.record.author_id;
-      resolvedAvatarUrl = resolvePublicAvatarUrl(lookup.record, requestUrl, env);
+    if (lookup?.hit && lookup.summary) {
+      resolvedAuthorId = lookup.summary.author_id;
+      resolvedAvatarUrl = resolvePublicAvatarUrl(lookup.summary, requestUrl, env);
     } else if (dom && authorName) {
       resolvedAuthorId =
         resolvedAuthorId || (await computeCompositeAuthorId(dom, authorName, false));
@@ -6369,7 +6382,7 @@ async function hydrateDiscoverCardsWithAuthorRegistry(
       !seenPending.has(mapKey) &&
       !isFeedOnlyPublisher(dom) &&
       isEnrichableDiscoverAuthor(authorName, dom) &&
-      (!lookup?.hit || !lookup.record || shouldRevalidateIncompleteAuthorRecord(lookup.record))
+      (!lookup?.hit || !lookup.summary || lookup.summary.needs_revalidation)
     ) {
       seenPending.add(mapKey);
       pendingEnrichJobs.push({
