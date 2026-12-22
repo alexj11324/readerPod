@@ -1,8 +1,8 @@
 # ReaderPod Specification Roadmap (Issue #1 Breakdown)
 
-This roadmap decomposes [Issue #1](https://github.com/alexj11324/readerPod/issues/1) (ReaderPod’s personal library, article discovery, subscriptions, search, translation, narration, and Folio) into **7 independently verifiable feature specifications**.
+This roadmap decomposes [Issue #1](https://github.com/alexj11324/readerPod/issues/1) (ReaderPod’s personal library, article discovery, subscriptions, search, translation, narration, and Folio) and subsequent companion platform expansions into independently verifiable feature specifications (`001`–`007`, historical release workflow `008`, `009` reserved by Issue `#925`, and `010`).
 
-All specs inherit the [ReaderPod Constitution](../.specify/memory/constitution.md) and [Architecture Governance](../docs/architecture/governance.md). Launch acceptance covers **native iOS & iPadOS** and the **Cloudflare-first Django/PostgreSQL backend**; macOS is deferred to a separate post-MVP spec.
+All specs inherit the [ReaderPod Constitution](../.specify/memory/constitution.md) (`v1.3.0`) and [Architecture Governance](../docs/architecture/governance.md). Launch scope covers **native iOS & iPadOS**, the **Cloudflare-first Django/PostgreSQL backend**, and the first-party **ReaderPod Web App (`app.getreaderpod.app`) + Chromium MV3 extension (`010`)**; macOS native client and Safari/Firefox extensions are deferred to separate post-MVP specs.
 
 ## Delivery Order & Dependency Graph
 
@@ -20,6 +20,9 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
    │                                                               │
    │                                                               ▼
    └──────────────────────────────────────────────► 007-extended-sources-and-epub (P1)
+                                                              │
+                                                              ▼  (008 = historical release workflow; 009 reserved by Issue #925)
+                                                   010-web-app-and-chromium-extension (P1)
 ```
 
 ---
@@ -136,7 +139,7 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
 - **Status**: Planned
 - **Dependencies**: P0 specs (`001`–`006`) accepted
 - **Core User Stories**:
-  1. Newsletter ingestion (dedicated forwarding address + optional Gmail OAuth sync), desktop browser import extensions (Safari/Chrome/Firefox), and extended server-side/cloud PDF workflows (building on native DRM-free PDF import/reading already supported in the iOS Library) — each individually verified for permissions, API terms, and failure fallback.
+  1. Newsletter ingestion (dedicated forwarding address + optional Gmail OAuth sync), desktop browser import extensions (Safari/Firefox deferred; Chromium MV3 + pure OAuth 2.0 PKCE + open-web highlighting delivered in [`010-web-app-and-chromium-extension`](010-web-app-and-chromium-extension/spec.md)), and extended server-side/cloud PDF workflows (building on native DRM-free PDF import/reading already supported in the iOS Library) — each individually verified for permissions, API terms, and failure fallback.
   2. Native podcast playback synchronized with available transcripts; evaluate optional AI dual-host podcast generation as a separate feature distinct from faithful full-text TTS.
   3. Export highlights/notes to Notion, Obsidian, Readwise, quote sharing, and Send-to-Kindle prioritized by real user demand.
   4. EPUB and advanced e-book reading (TOC, dynamic pagination, CFI/locator) referencing Foliate.js / Readium / Anx Reader / Readest strictly within compatible license boundaries.
@@ -178,6 +181,27 @@ Issue #2: Spec Kit Governance & ADR Baseline (Done)
   - `scripts/perf-architecture-guard.py --check` blocks 100% of new perf regressions today and burns `docs/governance/perf-guard-baseline.json` to `0` upon Wave 4 completion.
   - All 10× scale-shape tests (1,000-source cron, 5,000-item Discover feed, 100 sync mutations, 200 bulk ops, 500-article search) and real Postgres 16 `EXPLAIN (ANALYZE, BUFFERS)` index-scan gates pass in CI.
   - Hot-path SLO budgets hold end-to-end (`< 10 ms` DB transactions with `0` external I/O, `0` Django hops on pure-Edge routes, `0` RevenueCat/quota charges on 100% R2 cache hits).
+
+---
+
+### `010-web-app-and-chromium-extension` — First-Party Web App, Chromium MV3 Extension, Pure OAuth 2.0 PKCE & Open-Web/In-Article Highlighting
+*(Note: Coexists with `010-perf-engineering-and-root-cause-arch` under distinct directory slug `specs/010-web-app-and-chromium-extension/` referenced by Issue `#961`.)*
+
+- **Priority**: P1 (First-Party Web Companion & Chromium Extension)
+- **Status**: Spec, Plan, Data Model, OpenAPI 3.1 Contract, Tasks, Backend/Edge, Web App, and Chromium MV3 Extension implemented (`specs/010-web-app-and-chromium-extension/`, Issue `#961`)
+- **Dependencies**: Constitution `v1.3.0`, `001-article-import-and-library`, `004-native-reader-audio-and-locator`, `006-ios-ipados-sync-and-data-portability`, `007-extended-sources-and-epub`, `ADR-0019`, `ADR-0033`, `ADR-0047`, `ADR-0301`, `ADR-0307`
+- **Core User Stories**:
+  1. **Pure Web OAuth 2.0 + PKCE (`S256`), Issue `#961` Account Setup & Strict 3-Environment Isolation**: Browser-neutral Chromium extension (`Chrome`, `Brave`, `Edge`, `Arc`; `"ReaderPod Browser Extension"`) authenticates exclusively through `@clerk/react@6.22.4` + `ProductAccountGate` on the matching Web App environment (Production `app.getreaderpod.app` <-> `getreaderpod.app/v1`; Staging `readerpod-web-staging.orvilo-preview.workers.dev` <-> `readerpod-staging.orvilo-preview.workers.dev/v1`; zero `*.workers.dev` wildcards, zero cross-environment bindings, **zero** manual token paste fallback) -> `externally_connectable` `/oauth/callback` -> atomic PKCE exchange (`POST /v1/extended/extensions/oauth/token`) -> `TRUSTED_CONTEXTS`-locked `chrome.storage.local`.
+  2. **Chromium MV3 One-Click Auto-Save, `PATCH /items/{id}` & Explicit `authorized_dom` Capture**: Opening the ReaderPod-styled toolbar popup auto-saves the active URL (`url_only` -> Edge Defuddle `markdown_v1` Zone A) with idempotency, inline tags/note/archive replacement via `PATCH /v1/extended/extensions/items/{item_id}`, and explicit user-triggered "Save current page content" (`authorized_dom` -> Shadow DOM flatten, lazy-image promotion, DOMPurify Apache-2.0, ≤ 2 MB UTF-8 -> Edge Defuddle -> Zone C private bypassing Zone A cache). Fixes `saved_via="browser_extension"` across Django and iOS `ReaderPodCore`.
+  3. **Direct Open-Web Highlighting (Non-Intrusive Trigger + 4-Color `ADR-0047` `CSS.highlights` + Bidirectional Sync)**: Non-intrusive open-web highlighting via Right-Click (`Highlight to ReaderPod` / `Highlight with note`), `Alt+Shift+H`, or opt-in per-tab Highlighter Mode (never hijacking normal text selection). Renders with zero-DOM-mutation `CSS.highlights` in ReaderPod's 4 colors (`yellow`, `blue`, `green`, `pink`) + dotted underline when a note is attached, W3C `TextQuoteSelector` fuzzy anchoring, Shadow DOM color/note/delete popover, and opt-in `optional_host_permissions` revisit restoration synced bidirectionally with Web Reader and iOS/iPadOS.
+  4. **First-Party ReaderPod Web App (Original ReaderPod Design System)**: Built from ReaderPod's own iOS/Figma design tokens (`DesignTokens.swift`, `#F3F3F5`/`#0B0B0D` grouped canvas, `#FFFFFF`/`#1C1C1E` `rounded-2xl` surfaces, `#0052AD`/`#6BB8FF` accents) synthesized with diverse non-Matter web patterns (sticky 56px top navigation bar for `Discover`/`Feeds`/`Queue`/`Search`, Search Library Directory for Collections/Sources/Formats/Tags, Queue with `Unread | Read` + browser-neutral `"Save from your browser"` tip, sticky top reader bar + `max-w-[740px]` editorial `markdown_v1` paper card, multi-color `ADR-0047` selection pill, and docked/responsive `Notebook` panel with Article Note first), hosted on Cloudflare Workers Static Assets proxying `/v1/*` via Service Binding with strict `/oauth/*` security headers.
+  5. **Unified Highlight Persistence & Sync**: Extends canonical `audio.Highlight` (`library_annotation`) with `ADR-0047` + W3C `TextQuoteSelector` fields (`prefix_context`, `suffix_context`, `track`, `presentation_style`, `source_context`, `web_selector_json`), emits `SyncChangeLog` entries, adds `"web"` to `SyncCursor.Platform`, and adds `GET /v1/library/tags`.
+- **Explicit Non-Goals**: Single-app trade-dress copying; Chrome-only user copy; manual API token paste UI; `*.workers.dev` wildcards or cross-environment OAuth/CORS bindings; Safari and Firefox extension builds (deferred); mandatory `<all_urls>`, `cookies`, `tabs`, `webNavigation`, or `sidePanel` permissions; paywall bypass; AWS services; GPL/AGPL/LGPL/SSPL dependencies.
+- **Critical Failure Paths**: OAuth state/PKCE/origin mismatch, cross-environment callback, or code replay (`400 invalid_grant`), revoked/expired extension token (`401` immediate wipe + stop retries), `authorized_dom` missing HTML (`400`) or > 2 MB (`413`), upstream container timeout (`504 upstream_timeout`), restricted browser URLs (`chrome://`, Web Store, PDF viewer), CORS disallowed origin rejection, missing `/v1/library/tags` (`404` graceful fallback), unresolved open-web quote anchoring (fail-closed preservation in Notebook with `"Open Web"` pill; never expands to full paragraph).
+- **Measurable Success Criteria**:
+  - 100% OAuth PKCE code-exchange, strict Staging vs Production redirect/CORS isolation, `PATCH /items/{id}`, scope-enforcement, Zone C isolation, and unified highlight sync pytest/Worker tests pass.
+  - Chromium MV3 static guard validates BOTH prod (`.output/chrome-mv3/`) and staging (`.output/chrome-mv3-staging/`) manifests for MV3, exact isolated origins, zero wildcards, zero `eval`/RHC, zero manual token paste references, zero Chrome-only user copy, gzipped bundle < 200 KB, and zero copyleft SPDX licenses across `web/` and `extensions/readerpod-chromium/`.
+  - Real Chromium Playwright E2E verifies OAuth callback handoff, popup auto-save + `PATCH /items/{id}` + `authorized_dom`, `CSS.highlights` open-web highlighting + revisit restoration, and Web App Desktop (`1440×900` Light/Dark) + Narrow (`430×900` Light) reading + highlighting + Notebook panel.
 
 ---
 

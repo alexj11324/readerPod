@@ -6623,6 +6623,7 @@ export async function handleWebExtract(
 
     let suggestedTags: string[] = [];
     if (
+      !isPrivate &&
       !isDiscoverContext &&
       resolvedAccessState === "public_full" &&
       (activePolicy.decision === "open" || activePolicy.decision === "allowlisted_paywall") &&
@@ -6673,6 +6674,7 @@ export async function handleWebExtract(
 
     const domain = parsedUrl.hostname.toLowerCase().replace(/^www\./, "");
     if (
+      !isPrivate &&
       resolvedAccessState === "public_full" &&
       qualitySignals.raw_img_count > 0 &&
       qualitySignals.extracted_image_count === 0 &&
@@ -6697,7 +6699,7 @@ export async function handleWebExtract(
         b.block_type === "cover" ||
         (b.block_type === "video" && Boolean(b.media_ref || b.image_url || b.poster))
     );
-    if (resolvedAccessState === "public_full" && !finalPayload.hero_image_url && !hasCoverBlock) {
+    if (!isPrivate && resolvedAccessState === "public_full" && !finalPayload.hero_image_url && !hasCoverBlock) {
       capturePostHogEvent(
         env,
         "article_cover_missing",
@@ -6733,7 +6735,9 @@ export async function handleWebExtract(
 
     // Lazy Publisher Brand Registry V2 hook (ADR-0021 Path B): seed Layer 0 first-party theme_color/site_name
     // and enqueue async logo/brand enrichment without adding latency to `/v1/extract`.
-    await scheduleExtractPublisherBrandHook(finalPayload, effectiveUrl, env, ctx);
+    if (!isPrivate) {
+      await scheduleExtractPublisherBrandHook(finalPayload, effectiveUrl, env, ctx);
+    }
 
     return Response.json(finalPayload, {
       status: 200,

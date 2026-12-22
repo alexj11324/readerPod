@@ -13,6 +13,12 @@ from pydantic import Field
 
 from apps.accounts.auth import ExistingClerkBearerAuth, _extract_header
 from apps.accounts.models import UserProfile
+from apps.audio.api import (
+    AnnotationSchema,
+    HighlightColorLiteral,
+    PresentationStyleLiteral,
+)
+from apps.audio.service import AudioNotFoundError, AudioValidationError
 from apps.extended.models import (
     AiPodcastEpisode,
     BrowserExtensionToken,
@@ -22,35 +28,51 @@ from apps.extended.models import (
 )
 from apps.extended.service import (
     ACTIVE_EXPORT_PROVIDERS,
+    DEFAULT_EXTENSION_OAUTH_SCOPES,
+    OAUTH_CODE_TTL_SECONDS,
     AiPodcastQuotaExceededError,
     DocumentSizeLimitError,
+    ExtensionPayloadTooLargeError,
+    ExtensionValidationError,
+    ExtractionPolicyBlockedError,
     ForwardingInboxAccessError,
     InvalidAuthorizedCaptureError,
     InvalidExtensionKeyError,
     ProEntitlementRequiredError,
-    authenticate_browser_extension_token,
+    _serialize_extension_highlight,
+    authenticate_browser_extension_token_with_record,
     complete_document_upload,
     configure_export_integration,
     connect_gmail_oauth,
     create_ai_podcast_episode,
     create_document_upload,
+    create_extension_highlight,
+    create_extension_oauth_code,
+    delete_extension_highlight,
     disable_newsletter_alias,
     disconnect_export_integration,
     disconnect_gmail_oauth,
     document_binary_store,
+    exchange_extension_oauth_code,
     get_gmail_status,
     get_or_provision_newsletter_alias,
     import_from_browser_extension,
     ingest_inbound_newsletter,
     issue_browser_extension_token,
+    list_extension_highlights,
     list_owned_forwarded_newsletters,
+    lookup_browser_extension_url,
+    revoke_browser_extension_token_record,
     rotate_newsletter_alias,
     serialize_ai_podcast,
     serialize_document_status,
     trigger_export_sync,
     update_blocked_newsletter_senders,
+    update_extension_highlight,
+    update_extension_library_item,
 )
 from apps.extraction.security import UnsafeURLError
+from apps.library.api import PreextractedContentSchema, _can_trust_preextracted_content
 
 router = Router(tags=["extended"])
 
@@ -60,10 +82,15 @@ BrowserLiteral = Literal["safari", "chrome", "firefox"]
 
 
 class ExtensionImportAuth(HttpBearer):
-    """Authenticates import-only desktop browser extension opaque bearer tokens."""
+    """Authenticates scoped desktop browser extension opaque bearer tokens."""
 
     def authenticate(self, request: Any, token: str) -> UserProfile | None:
-        return authenticate_browser_extension_token(token)
+        resolved = authenticate_browser_extension_token_with_record(token)
+        if resolved is None:
+            return None
+        user, token_obj = resolved
+        request.extension_token = token_obj
+        return user
 
 
 class EmailWorkerSecretAuth(HttpBearer):
@@ -202,10 +229,13 @@ class IssueExtensionTokenResponseSchema(Schema):
 class BrowserExtensionImportRequestSchema(Schema):
     url: str
     capture_mode: Literal["url_only", "authorized_dom"]
+    state: Literal["queue", "archive"] = "queue"
     page_title: str | None = None
     dom_html: str | None = None
     tags: list[str] = Field(default_factory=list)
     note: str = Field(default="", max_length=4000)
+    pre_extracted: PreextractedContentSchema | None = None
+    preextracted_content: PreextractedContentSchema | None = None
 
 
 class DocumentImportResponseSchema(Schema):
@@ -213,6 +243,109 @@ class DocumentImportResponseSchema(Schema):
     article_id: UUID
     import_status: Literal["queued", "processing", "ready", "fallback", "failed"]
     visibility_zone: Literal["public", "private"]
+    state: Literal["inbox", "queue", "archive"]
+    deduplicated: bool
+
+
+class ExtensionOAuthAuthorizeRequestSchema(Schema):
+    client_id: str
+    redirect_uri: str = Field(max_length=512)
+    code_challenge: str
+    code_challenge_method: str = "S256"
+    scopes: list[str] = Field(default_factory=lambda: list(DEFAULT_EXTENSION_OAUTH_SCOPES))
+    browser: BrowserLiteral = "chrome"
+    label: str = Field(default="ReaderPod Browser Extension", max_length=128)
+
+
+class ExtensionOAuthAuthorizeResponseSchema(Schema):
+    code: str
+    expires_in: int
+    scopes: list[str]
+
+
+class ExtensionOAuthTokenRequestSchema(Schema):
+    grant_type: str
+    client_id: str
+    code: str
+    code_verifier: str
+    redirect_uri: str
+
+
+class ExtensionUserSchema(Schema):
+    email: str
+
+
+class ExtensionOAuthTokenResponseSchema(Schema):
+    access_token: str
+    token_type: Literal["Bearer"] = "Bearer"
+    scopes: list[str]
+    token_info: BrowserExtensionTokenInfoSchema
+    user: ExtensionUserSchema
+
+
+class ExtensionMeResponseSchema(Schema):
+    token_info: BrowserExtensionTokenInfoSchema
+    user: ExtensionUserSchema
+
+
+class ExtensionLookupResponseSchema(Schema):
+    saved: bool
+    normalized_url: str
+    library_item_id: UUID | None = None
+    article_id: UUID | None = None
+    state: Literal["inbox", "queue", "archive"] | None = None
+    tags: list[str] = Field(default_factory=list)
+    note: str = ""
+    highlights: list[AnnotationSchema] = Field(default_factory=list)
+
+
+class ExtensionItemUpdateRequestSchema(Schema):
+    tags: list[str] | None = None
+    note: str | None = Field(default=None, max_length=4000)
+    state: Literal["queue", "archive"] | None = None
+
+
+class ExtensionItemUpdateResponseSchema(Schema):
+    library_item_id: UUID
+    article_id: UUID
+    state: Literal["inbox", "queue", "archive"]
+    tags: list[str] = Field(default_factory=list)
+    note: str = ""
+    updated_at: datetime
+
+
+class ExtensionHighlightListResponseSchema(Schema):
+    highlights: list[AnnotationSchema] = Field(default_factory=list)
+
+
+class ExtensionHighlightCreateRequestSchema(Schema):
+    url: str | None = None
+    page_title: str | None = None
+    library_item_id: UUID | None = None
+    quoted_text: str = Field(min_length=1, max_length=8000)
+    prefix_context: str = Field(default="", max_length=128)
+    suffix_context: str = Field(default="", max_length=128)
+    note_body: str = Field(default="", max_length=16000)
+    color: HighlightColorLiteral = "yellow"
+    presentation_style: PresentationStyleLiteral = "highlight"
+    web_selector: dict[str, Any] | None = None
+    dom_html: str | None = None
+
+
+class ExtensionHighlightCreateResponseSchema(Schema):
+    highlight: AnnotationSchema
+    library_item_id: UUID
+    article_id: UUID
+
+
+class ExtensionHighlightUpdateRequestSchema(Schema):
+    note_body: str | None = Field(default=None, max_length=16000)
+    color: HighlightColorLiteral | None = None
+    presentation_style: PresentationStyleLiteral | None = None
+
+
+class ExtensionHighlightUpdateResponseSchema(Schema):
+    highlight: AnnotationSchema
 
 
 class CreateDocumentUploadRequestSchema(Schema):
@@ -320,6 +453,34 @@ def _private_json(payload: dict[str, Any], status: int = 200) -> JsonResponse:
         status=status,
         headers={"Cache-Control": "private, no-store", "Vary": "Authorization"},
     )
+
+
+def _private_no_content() -> HttpResponse:
+    response = HttpResponse(status=204)
+    response["Cache-Control"] = "private, no-store"
+    response["Vary"] = "Authorization"
+    return response
+
+
+def _get_extension_token_record(request: Any) -> BrowserExtensionToken:
+    token_obj = getattr(request, "extension_token", None)
+    if not isinstance(token_obj, BrowserExtensionToken):
+        raise PermissionError("Authenticated BrowserExtensionToken required")
+    return token_obj
+
+
+def _require_extension_scope(request: Any, required_scope: str) -> JsonResponse | None:
+    token_obj = getattr(request, "extension_token", None)
+    scopes = list(token_obj.scopes or []) if isinstance(token_obj, BrowserExtensionToken) else []
+    if required_scope not in scopes:
+        return _private_json(
+            {
+                "error_code": "insufficient_scope",
+                "message": f"Extension token lacks required scope '{required_scope}'.",
+            },
+            status=403,
+        )
+    return None
 
 
 def _serialize_alias(alias: NewsletterAlias) -> NewsletterAliasSchema:
@@ -553,12 +714,123 @@ def revoke_browser_extension_token(request: Any, token_id: UUID):
 
 
 @router.post(
+    "/extensions/oauth/authorize",
+    auth=existing_clerk_auth,
+    response={
+        201: ExtensionOAuthAuthorizeResponseSchema,
+        400: ErrorResponseSchema,
+    },
+    operation_id="authorizeBrowserExtensionOAuth",
+)
+def authorize_browser_extension_oauth(
+    request: Any,
+    payload: ExtensionOAuthAuthorizeRequestSchema,
+):
+    user = _get_current_user(request)
+    try:
+        _, code, scopes = create_extension_oauth_code(
+            user=user,
+            client_id=payload.client_id,
+            redirect_uri=payload.redirect_uri,
+            code_challenge=payload.code_challenge,
+            code_challenge_method=payload.code_challenge_method,
+            scopes=payload.scopes,
+            browser=payload.browser,
+            label=payload.label,
+        )
+    except ExtensionValidationError as exc:
+        return _private_json(
+            {"error_code": exc.error_code, "message": exc.message},
+            status=400,
+        )
+    return _private_json(
+        {
+            "code": code,
+            "expires_in": OAUTH_CODE_TTL_SECONDS,
+            "scopes": scopes,
+        },
+        status=201,
+    )
+
+
+@router.post(
+    "/extensions/oauth/token",
+    auth=None,
+    response={
+        200: ExtensionOAuthTokenResponseSchema,
+        400: ErrorResponseSchema,
+    },
+    operation_id="exchangeBrowserExtensionOAuthToken",
+)
+def exchange_browser_extension_oauth_token(
+    request: Any,
+    payload: ExtensionOAuthTokenRequestSchema,
+):
+    try:
+        owner, token_obj, plaintext = exchange_extension_oauth_code(
+            grant_type=payload.grant_type,
+            client_id=payload.client_id,
+            code=payload.code,
+            code_verifier=payload.code_verifier,
+            redirect_uri=payload.redirect_uri,
+        )
+    except ExtensionValidationError as exc:
+        return _private_json(
+            {"error_code": exc.error_code, "message": exc.message},
+            status=400,
+        )
+    return _private_json(
+        {
+            "access_token": plaintext,
+            "token_type": "Bearer",
+            "scopes": list(token_obj.scopes or []),
+            "token_info": _serialize_token(token_obj).model_dump(mode="json"),
+            "user": {"email": owner.email or ""},
+        },
+        status=200,
+    )
+
+
+@router.post(
+    "/extensions/oauth/revoke",
+    auth=extension_import_auth,
+    response={204: None},
+    operation_id="revokeCurrentBrowserExtensionOAuthToken",
+)
+def revoke_current_browser_extension_oauth_token(request: Any):
+    _get_current_user(request)
+    token_obj = _get_extension_token_record(request)
+    revoke_browser_extension_token_record(token_obj)
+    return _private_no_content()
+
+
+@router.get(
+    "/extensions/me",
+    auth=extension_import_auth,
+    response={200: ExtensionMeResponseSchema},
+    operation_id="getBrowserExtensionMe",
+)
+def get_browser_extension_me(request: Any):
+    user = _get_current_user(request)
+    token_obj = _get_extension_token_record(request)
+    return _private_json(
+        {
+            "token_info": _serialize_token(token_obj).model_dump(mode="json"),
+            "user": {"email": user.email or ""},
+        },
+        status=200,
+    )
+
+
+@router.post(
     "/extensions/imports",
     auth=extension_import_auth,
     response={
         200: DocumentImportResponseSchema,
         201: DocumentImportResponseSchema,
         400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+        413: ErrorResponseSchema,
     },
     operation_id="importFromBrowserExtension",
 )
@@ -568,41 +840,292 @@ def import_from_browser_extension_endpoint(
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ):
     user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "import:write")
+    if scope_denied is not None:
+        return scope_denied
     if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
-        return Status(
-            400,
-            ErrorResponseSchema(
-                error_code="invalid_idempotency_key",
-                message="Idempotency-Key header is required (8-128 chars).",
-            ),
+        return _private_json(
+            {
+                "error_code": "invalid_idempotency_key",
+                "message": "Idempotency-Key header is required (8-128 chars).",
+            },
+            status=400,
         )
+
+    incoming_pre = payload.pre_extracted or payload.preextracted_content
+    trusted_pre = incoming_pre if (incoming_pre is not None and _can_trust_preextracted_content(request)) else None
+    explicit_state = "state" in payload.model_fields_set
+
     try:
         item, deduplicated = import_from_browser_extension(
             user=user,
             url=payload.url,
             capture_mode=payload.capture_mode,
+            state=payload.state,
+            explicit_state=explicit_state,
             page_title=payload.page_title,
             dom_html=payload.dom_html,
             tags=payload.tags,
             note=payload.note,
             idempotency_key=idempotency_key.strip(),
+            pre_extracted=trusted_pre,
         )
     except InvalidExtensionKeyError as exc:
-        return Status(400, ErrorResponseSchema(error_code="invalid_idempotency_key", message=str(exc)))
+        return _private_json({"error_code": "invalid_idempotency_key", "message": str(exc)}, status=400)
     except InvalidAuthorizedCaptureError as exc:
-        return Status(400, ErrorResponseSchema(error_code="content_not_ready", message=str(exc)))
+        return _private_json({"error_code": "content_not_ready", "message": str(exc)}, status=400)
+    except ExtensionPayloadTooLargeError as exc:
+        return _private_json({"error_code": "payload_too_large", "message": str(exc)}, status=413)
+    except ExtensionValidationError as exc:
+        return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
+    except ExtractionPolicyBlockedError as exc:
+        return _private_json({"error_code": "domain_blocklisted", "message": str(exc)}, status=403)
     except UnsafeURLError as exc:
-        return Status(400, ErrorResponseSchema(error_code="invalid_url", message=str(exc)))
+        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
 
-    return Status(
-        200 if deduplicated else 201,
-        DocumentImportResponseSchema(
-            library_item_id=item.id,
-            article_id=item.article_id,
-            import_status=item.import_status,  # type: ignore[arg-type]
-            visibility_zone=item.article.visibility_zone,  # type: ignore[arg-type]
-        ),
+    return _private_json(
+        {
+            "library_item_id": str(item.id),
+            "article_id": str(item.article_id),
+            "import_status": item.import_status,
+            "visibility_zone": item.article.visibility_zone,
+            "state": item.state,
+            "deduplicated": deduplicated,
+        },
+        status=200 if deduplicated else 201,
     )
+
+
+@router.patch(
+    "/extensions/items/{item_id}",
+    auth=extension_import_auth,
+    response={
+        200: ExtensionItemUpdateResponseSchema,
+        400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="updateExtensionLibraryItem",
+)
+def update_extension_library_item_endpoint(
+    request: Any,
+    item_id: UUID,
+    payload: ExtensionItemUpdateRequestSchema,
+):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "import:write")
+    if scope_denied is not None:
+        return scope_denied
+
+    fields_set = payload.model_fields_set
+    try:
+        item = update_extension_library_item(
+            user=user,
+            item_id=item_id,
+            tags=payload.tags,
+            update_tags=("tags" in fields_set and payload.tags is not None),
+            note=payload.note,
+            update_note=("note" in fields_set and payload.note is not None),
+            state=payload.state,
+            update_state=("state" in fields_set and payload.state is not None),
+        )
+    except ExtensionValidationError as exc:
+        return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
+    except AudioNotFoundError as exc:
+        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+
+    return _private_json(
+        {
+            "library_item_id": str(item.id),
+            "article_id": str(item.article_id),
+            "state": item.state,
+            "tags": list(item.tags or []),
+            "note": item.note or "",
+            "updated_at": timezone.now().isoformat(),
+        },
+        status=200,
+    )
+
+
+@router.get(
+    "/extensions/lookup",
+    auth=extension_import_auth,
+    response={
+        200: ExtensionLookupResponseSchema,
+        400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+    },
+    operation_id="lookupBrowserExtensionUrl",
+)
+def lookup_browser_extension_url_endpoint(request: Any, url: str):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "highlights:read")
+    if scope_denied is not None:
+        return scope_denied
+    try:
+        result = lookup_browser_extension_url(user=user, raw_url=url)
+    except UnsafeURLError as exc:
+        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
+    return _private_json(result, status=200)
+
+
+@router.get(
+    "/extensions/highlights",
+    auth=extension_import_auth,
+    response={
+        200: ExtensionHighlightListResponseSchema,
+        400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="listBrowserExtensionHighlights",
+)
+def list_browser_extension_highlights_endpoint(
+    request: Any,
+    url: str | None = None,
+    library_item_id: UUID | None = None,
+):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "highlights:read")
+    if scope_denied is not None:
+        return scope_denied
+    try:
+        highlights = list_extension_highlights(
+            user=user, url=url, library_item_id=library_item_id
+        )
+    except ExtensionValidationError as exc:
+        return _private_json({"error_code": exc.error_code, "message": exc.message}, status=400)
+    except UnsafeURLError as exc:
+        return _private_json({"error_code": "invalid_url", "message": str(exc)}, status=400)
+    except AudioNotFoundError as exc:
+        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    return _private_json({"highlights": highlights}, status=200)
+
+
+@router.post(
+    "/extensions/highlights",
+    auth=extension_import_auth,
+    response={
+        200: ExtensionHighlightCreateResponseSchema,
+        201: ExtensionHighlightCreateResponseSchema,
+        400: ErrorResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+        413: ErrorResponseSchema,
+    },
+    operation_id="createBrowserExtensionHighlight",
+)
+def create_browser_extension_highlight_endpoint(
+    request: Any,
+    payload: ExtensionHighlightCreateRequestSchema,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "highlights:write")
+    if scope_denied is not None:
+        return scope_denied
+    if not idempotency_key or not (8 <= len(idempotency_key.strip()) <= 128):
+        return _private_json(
+            {
+                "error_code": "invalid_idempotency_key",
+                "message": "Idempotency-Key header is required (8-128 chars).",
+            },
+            status=400,
+        )
+    try:
+        highlight, item, created = create_extension_highlight(
+            user=user,
+            url=payload.url,
+            page_title=payload.page_title,
+            library_item_id=payload.library_item_id,
+            quoted_text=payload.quoted_text,
+            prefix_context=payload.prefix_context,
+            suffix_context=payload.suffix_context,
+            note_body=payload.note_body,
+            color=payload.color,
+            presentation_style=payload.presentation_style,
+            web_selector=payload.web_selector,
+            dom_html=payload.dom_html,
+            idempotency_key=idempotency_key.strip(),
+        )
+    except ExtensionPayloadTooLargeError as exc:
+        return _private_json({"error_code": "payload_too_large", "message": str(exc)}, status=413)
+    except ExtractionPolicyBlockedError as exc:
+        return _private_json({"error_code": "domain_blocklisted", "message": str(exc)}, status=403)
+    except (ExtensionValidationError, UnsafeURLError, AudioValidationError) as exc:
+        err_code = exc.error_code if isinstance(exc, ExtensionValidationError) else "invalid_request"
+        return _private_json({"error_code": err_code, "message": str(exc)}, status=400)
+    except AudioNotFoundError as exc:
+        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+
+    return _private_json(
+        {
+            "highlight": _serialize_extension_highlight(highlight),
+            "library_item_id": str(item.id),
+            "article_id": str(item.article_id),
+        },
+        status=201 if created else 200,
+    )
+
+
+@router.patch(
+    "/extensions/highlights/{highlight_id}",
+    auth=extension_import_auth,
+    response={
+        200: ExtensionHighlightUpdateResponseSchema,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="updateBrowserExtensionHighlight",
+)
+def update_browser_extension_highlight_endpoint(
+    request: Any,
+    highlight_id: UUID,
+    payload: ExtensionHighlightUpdateRequestSchema,
+):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "highlights:write")
+    if scope_denied is not None:
+        return scope_denied
+    try:
+        highlight = update_extension_highlight(
+            user=user,
+            highlight_id=highlight_id,
+            note_body=payload.note_body,
+            color=payload.color,
+            presentation_style=payload.presentation_style,
+        )
+    except AudioNotFoundError as exc:
+        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    return _private_json(
+        {"highlight": _serialize_extension_highlight(highlight)},
+        status=200,
+    )
+
+
+@router.delete(
+    "/extensions/highlights/{highlight_id}",
+    auth=extension_import_auth,
+    response={
+        204: None,
+        403: ErrorResponseSchema,
+        404: ErrorResponseSchema,
+    },
+    operation_id="deleteBrowserExtensionHighlight",
+)
+def delete_browser_extension_highlight_endpoint(
+    request: Any,
+    highlight_id: UUID,
+):
+    user = _get_current_user(request)
+    scope_denied = _require_extension_scope(request, "highlights:write")
+    if scope_denied is not None:
+        return scope_denied
+    try:
+        delete_extension_highlight(user=user, highlight_id=highlight_id)
+    except AudioNotFoundError as exc:
+        return _private_json({"error_code": "not_found", "message": str(exc)}, status=404)
+    return _private_no_content()
 
 
 # --- DRM-Free PDF & EPUB Documents ---

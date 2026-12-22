@@ -41,6 +41,7 @@ import {
   invalidateProductAdmissionCache,
   isAccountErasureOrRevocationRoute,
   isDirectDjangoProxyRoute,
+  isExtensionApiPath,
   isProductOperatorRequest,
   isRetiredCatalogRefresh,
   isSignedProductRoute,
@@ -292,6 +293,7 @@ export interface Env
     QuotaLedgerEnv,
     ManualCollectionConfig {
   READERPOD_ENVIRONMENT?: string;
+  READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS?: string;
   STAGING_EXPECTED_DB_BRANCH_HOST_SUBSTRING?: string;
   PROD_PUBLIC_CONTENT_BUCKET?: R2Bucket;
   REVENUECAT_WEBHOOK_SECRET?: string;
@@ -407,6 +409,7 @@ const DEFAULT_ROUTE_LIMITS: Record<string, number> = {
   hn: 60,
   folio_memory: 60,
   mcp: 120,
+  extensions: 60,
 };
 
 const edgeRateLimitBuckets = new Map<string, number[]>();
@@ -1118,6 +1121,111 @@ const LIBRARY_ITEM_REEXTRACT_PATH_RE =
   /^\/v1\/library\/items\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/reextract$/i;
 const NON_WEB_MEDIA_EXT_RE = /\.(?:pdf|epub|mp3|m4a|wav|ogg|aac|mp4|mov|webm)(?:$|[?#])/i;
 const YOUTUBE_HOSTS = new Set(["youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"]);
+const MAX_EXTENSION_BODY_BYTES = Math.floor(2.5 * 1024 * 1024); // 2,621,440 bytes (2.5 MB)
+const MAX_EXTENSION_DOM_HTML_BYTES = 2 * 1024 * 1024; // 2,097,152 bytes (2 MB)
+
+const PROD_ALLOWED_CORS_ORIGINS = new Set([
+  "https://app.getreaderpod.app",
+  "https://getreaderpod.app",
+]);
+const STAGING_ALLOWED_CORS_ORIGIN = "https://readerpod-web-staging.orvilo-preview.workers.dev";
+const CHROME_EXTENSION_ORIGIN_RE = /^chrome-extension:\/\/[a-z0-9_-]{4,64}$/i;
+const LOCALHOST_CORS_ORIGIN_RE = /^http:\/\/(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/i;
+
+export function resolveAllowedCorsOrigin(request: Request, env: Env): string | null {
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  if (!rawOrigin || rawOrigin.includes("*")) return null;
+  if (CHROME_EXTENSION_ORIGIN_RE.test(rawOrigin)) return rawOrigin;
+
+  const envName = (env.READERPOD_ENVIRONMENT || "").trim().toLowerCase();
+  const debugEnabled = (env.DJANGO_DEBUG || "").trim().toLowerCase() === "true";
+
+  if (envName === "staging") {
+    if (rawOrigin === STAGING_ALLOWED_CORS_ORIGIN) return rawOrigin;
+    if (LOCALHOST_CORS_ORIGIN_RE.test(rawOrigin)) return rawOrigin;
+    return null;
+  }
+
+  if (envName === "production") {
+    return PROD_ALLOWED_CORS_ORIGINS.has(rawOrigin) ? rawOrigin : null;
+  }
+
+  // Default / local dev (envName unset or "development"): allow prod origins,
+  // allow local loopback only when dev/debug or CLERK_ISSUER unset, and strictly reject staging workers.dev.
+  if (PROD_ALLOWED_CORS_ORIGINS.has(rawOrigin)) return rawOrigin;
+  const allowLocalDev = debugEnabled || envName === "development" || !env.CLERK_ISSUER;
+  if (allowLocalDev && LOCALHOST_CORS_ORIGIN_RE.test(rawOrigin)) {
+    return rawOrigin;
+  }
+  return null;
+}
+
+function appendVaryToken(headers: Headers, token: string): void {
+  const existing = headers.get("Vary");
+  if (!existing) {
+    headers.set("Vary", token);
+    return;
+  }
+  const parts = existing.split(",").map((part) => part.trim().toLowerCase());
+  if (!parts.includes(token.toLowerCase()) && !parts.includes("*")) {
+    headers.set("Vary", `${existing}, ${token}`);
+  }
+}
+
+export function handleCorsPreflight(request: Request, env: Env): Response {
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  if (!rawOrigin) {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        Allow: "GET,POST,PATCH,DELETE,OPTIONS",
+        Vary: "Origin",
+      },
+    });
+  }
+  const allowedOrigin = resolveAllowedCorsOrigin(request, env);
+  if (!allowedOrigin) {
+    return new Response(null, {
+      status: 403,
+      headers: {
+        "Cache-Control": "private, no-store",
+        Vary: "Origin",
+      },
+    });
+  }
+  return new Response(null, {
+    status: 204,
+    headers: {
+      "Access-Control-Allow-Origin": allowedOrigin,
+      "Access-Control-Allow-Methods": "GET,POST,PATCH,DELETE,OPTIONS",
+      "Access-Control-Allow-Headers": "Authorization,Content-Type,Idempotency-Key",
+      "Access-Control-Expose-Headers": "Retry-After",
+      "Access-Control-Max-Age": "600",
+      Vary: "Origin",
+    },
+  });
+}
+
+function applyCorsHeaders(request: Request, env: Env, response: Response): Response {
+  const rawOrigin = (request.headers.get("Origin") || "").trim();
+  if (!rawOrigin) return response;
+  const headers = new Headers(response.headers);
+  appendVaryToken(headers, "Origin");
+  const allowedOrigin = resolveAllowedCorsOrigin(request, env);
+  if (allowedOrigin) {
+    headers.set("Access-Control-Allow-Origin", allowedOrigin);
+    headers.set("Access-Control-Expose-Headers", "Retry-After");
+    headers.delete("Access-Control-Allow-Credentials");
+  } else {
+    headers.delete("Access-Control-Allow-Origin");
+    headers.delete("Access-Control-Allow-Credentials");
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
 
 function inferPreextractedLanguage(blocks: Array<{ plain_text?: string }>, title?: string): string {
   const sample = blocks
@@ -1180,7 +1288,12 @@ function hasReadablePreextractedTextBlocks(
 function buildPreextractedContentPayload(
   extracted: WebExtractResponse,
   normalizedBlocks: ReturnType<typeof normalizePreextractedBlocks>,
-  accessState: "public_full" | "paywall_preview" | "partial_extraction" | "fetch_failed",
+  accessState:
+    | "public_full"
+    | "authorized_full"
+    | "paywall_preview"
+    | "partial_extraction"
+    | "fetch_failed",
   options: { includeCanonicalUrl?: boolean } = {}
 ): Record<string, unknown> {
   const canonicalUrl =
@@ -1212,6 +1325,41 @@ function buildPreextractedContentPayload(
     ...(extracted.sidecar ? { sidecar: extracted.sidecar } : {}),
     blocks: normalizedBlocks,
   };
+}
+
+function buildPreextractedPayloadFromExtract(
+  extracted: WebExtractResponse,
+  options: { forceAuthorizedFullWhenReadable?: boolean } = {}
+): Record<string, unknown> | null {
+  const normalizedBlocks = normalizePreextractedBlocks(extracted);
+  let accessState:
+    | "public_full"
+    | "authorized_full"
+    | "paywall_preview"
+    | "partial_extraction"
+    | "fetch_failed" =
+    extracted.access_state === "paywall_preview" || extracted.access_state === "paywall_direct"
+      ? "paywall_preview"
+      : extracted.access_state === "partial_extraction"
+        ? "partial_extraction"
+        : extracted.access_state === "fetch_failed"
+          ? "fetch_failed"
+          : "public_full";
+  if (options.forceAuthorizedFullWhenReadable && normalizedBlocks.length > 0) {
+    accessState = "authorized_full";
+  }
+  const isTerminalNonFullState =
+    accessState === "paywall_preview" ||
+    accessState === "partial_extraction" ||
+    accessState === "fetch_failed";
+
+  if (normalizedBlocks.length === 0 && !isTerminalNonFullState) {
+    return null;
+  }
+
+  return buildPreextractedContentPayload(extracted, normalizedBlocks, accessState, {
+    includeCanonicalUrl: true,
+  });
 }
 
 function buildImportPreextractedContentPayload(
@@ -2210,6 +2358,271 @@ export async function handleFeedSubscriptionManualRefresh(
   );
 }
 
+async function forwardDjangoWithTimeoutResponse(
+  env: Env,
+  forwarded: Request
+): Promise<Response> {
+  try {
+    return await fetchDjangoContainer(env, forwarded);
+  } catch (error) {
+    if (isUpstreamTimeoutError(error)) {
+      return Response.json(
+        {
+          error_code: "upstream_timeout",
+          message: "Backend request timed out. Please try again.",
+        },
+        { status: 504, headers: { "Cache-Control": "private, no-store" } }
+      );
+    }
+    throw error;
+  }
+}
+
+async function verifyExtensionImportTokenBeforeEdgeWork(
+  request: Request,
+  env: Env,
+  authHeader: string
+): Promise<Response | null> {
+  const verifyHeaders = new Headers({
+    Authorization: authHeader,
+    Accept: "application/json",
+  });
+  const reqId = request.headers.get("X-Request-Id");
+  if (reqId) {
+    verifyHeaders.set("X-Request-Id", reqId);
+  }
+  const verifyReq = new Request("https://internal.readerpod.local/v1/extended/extensions/me", {
+    method: "GET",
+    headers: verifyHeaders,
+  });
+
+  const verifyResp = await forwardDjangoWithTimeoutResponse(env, verifyReq);
+  if (verifyResp.status === 401) {
+    await verifyResp.body?.cancel().catch(() => {});
+    return Response.json(
+      { error_code: "unauthorized", message: "Invalid or revoked extension token." },
+      {
+        status: 401,
+        headers: {
+          "Cache-Control": "private, no-store",
+          "WWW-Authenticate": "Bearer",
+          Vary: "Authorization",
+        },
+      }
+    );
+  }
+  if (verifyResp.status === 403) {
+    await verifyResp.body?.cancel().catch(() => {});
+    return Response.json(
+      { error_code: "forbidden", message: "Extension token is not authorized." },
+      {
+        status: 403,
+        headers: {
+          "Cache-Control": "private, no-store",
+          Vary: "Authorization",
+        },
+      }
+    );
+  }
+  if (!verifyResp.ok) {
+    await verifyResp.body?.cancel().catch(() => {});
+    const status = verifyResp.status === 504 ? 504 : 503;
+    return Response.json(
+      {
+        error_code: status === 504 ? "upstream_timeout" : "auth_verification_unavailable",
+        message: "Could not verify extension credentials.",
+      },
+      {
+        status,
+        headers: {
+          "Cache-Control": "private, no-store",
+          Vary: "Authorization",
+        },
+      }
+    );
+  }
+
+  let payload: Record<string, unknown> | null = null;
+  try {
+    const parsed = await verifyResp.json();
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      payload = parsed as Record<string, unknown>;
+    }
+  } catch {
+    payload = null;
+  }
+
+  const scopes = Array.isArray(payload?.scopes) ? payload.scopes : [];
+  if (!scopes.includes("import:write")) {
+    return Response.json(
+      {
+        error_code: "insufficient_scope",
+        message: "Extension token lacks required 'import:write' scope.",
+      },
+      {
+        status: 403,
+        headers: {
+          "Cache-Control": "private, no-store",
+          Vary: "Authorization",
+        },
+      }
+    );
+  }
+
+  return null;
+}
+
+export async function handleExtensionImportWithEdgeSSOT(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+  rawBodyOverride?: string
+): Promise<Response> {
+  const authHeader = (request.headers.get("Authorization") || "").trim();
+  if (!/^Bearer\s+\S{8,}$/i.test(authHeader)) {
+    return Response.json(
+      { error_code: "unauthorized", message: "Extension Bearer token is required." },
+      {
+        status: 401,
+        headers: {
+          "Cache-Control": "private, no-store",
+          "WWW-Authenticate": "Bearer",
+          Vary: "Authorization",
+        },
+      }
+    );
+  }
+
+  const workerSecret = getConfiguredWorkerSecret(env);
+  const rawBody = rawBodyOverride !== undefined ? rawBodyOverride : await request.text();
+  let parsedBody: Record<string, unknown> | null = null;
+  try {
+    const candidate = JSON.parse(rawBody);
+    if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      parsedBody = candidate as Record<string, unknown>;
+    }
+  } catch {
+    parsedBody = null;
+  }
+
+  if (!parsedBody) {
+    return forwardDjangoWithTimeoutResponse(
+      env,
+      buildContainerForwardRequest(request, {
+        workerSecret,
+        bodyOverride: rawBody,
+      })
+    );
+  }
+
+  const callerIsTrustedWorker = hasValidWorkerSecret(request, env);
+  if (!callerIsTrustedWorker) {
+    delete parsedBody.pre_extracted;
+    delete parsedBody.preextracted_content;
+  }
+
+  const rawUrl = typeof parsedBody.url === "string" ? parsedBody.url.trim() : "";
+  const captureMode = typeof parsedBody.capture_mode === "string" ? parsedBody.capture_mode.trim() : "";
+  const domHtml = typeof parsedBody.dom_html === "string" ? parsedBody.dom_html : "";
+  const alreadyHasPreextracted = Boolean(parsedBody.pre_extracted || parsedBody.preextracted_content);
+  let attachWorkerSecret = callerIsTrustedWorker && alreadyHasPreextracted;
+
+  if (captureMode === "url_only" && "dom_html" in parsedBody) {
+    delete parsedBody.dom_html;
+  }
+
+  if (captureMode === "authorized_dom" && domHtml && utf8ByteLength(domHtml) > MAX_EXTENSION_DOM_HTML_BYTES) {
+    return Response.json(
+      { error_code: "payload_too_large", message: "dom_html exceeds 2 MB UTF-8 limit." },
+      { status: 413, headers: { "Cache-Control": "private, no-store", Vary: "Authorization" } }
+    );
+  }
+
+  let isPublicHttpUrl = false;
+  if (rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      isPublicHttpUrl = u.protocol === "http:" || u.protocol === "https:";
+    } catch {
+      isPublicHttpUrl = false;
+    }
+  }
+
+  const shouldExtractUrlOnly = isPublicHttpUrl && captureMode === "url_only" && !alreadyHasPreextracted;
+  const shouldExtractAuthorizedDom =
+    isPublicHttpUrl &&
+    captureMode === "authorized_dom" &&
+    domHtml.trim().length > 0 &&
+    !alreadyHasPreextracted;
+
+  if (shouldExtractUrlOnly || shouldExtractAuthorizedDom) {
+    // ADR-0307 fail-closed gate: verify the extension Bearer token is active and holds
+    // `import:write` scope BEFORE any Edge origin fetch, R2 read/write, or DOM parsing.
+    if (!callerIsTrustedWorker) {
+      const authFailure = await verifyExtensionImportTokenBeforeEdgeWork(request, env, authHeader);
+      if (authFailure) {
+        return authFailure;
+      }
+    }
+
+    let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const extractPayload = shouldExtractAuthorizedDom
+        ? {
+            url: rawUrl,
+            html: domHtml,
+            visibility_zone: "private",
+            context: "import" as const,
+          }
+        : {
+            url: rawUrl,
+            context: "import" as const,
+          };
+      const extractReq = new Request("https://internal.readerpod.local/v1/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(extractPayload),
+      });
+      const timeoutPromise = new Promise<null>((resolve) => {
+        timeoutHandle = setTimeout(() => resolve(null), EDGE_IMPORT_PREEXTRACT_TIMEOUT_MS);
+      });
+      const extractResp = await Promise.race<Response | null>([
+        handleWebExtract(extractReq, env, ctx),
+        timeoutPromise,
+      ]);
+
+      if (extractResp && extractResp.ok) {
+        const extracted = (await extractResp.json()) as WebExtractResponse;
+        // Preserve caller's parsedBody.url intact so immediate /lookup and subsequent
+        // authorized_dom upgrades match the exact same item without redirect/canonical
+        // drift or duplicates; canonical_url is preserved inside pre_extracted metadata.
+        const preExtracted = buildPreextractedPayloadFromExtract(extracted, {
+          forceAuthorizedFullWhenReadable: shouldExtractAuthorizedDom,
+        });
+        if (preExtracted) {
+          parsedBody.pre_extracted = preExtracted;
+          attachWorkerSecret = true;
+        }
+      }
+    } catch {
+      // Non-fatal: fall through cleanly so Django handles fallback extraction
+    } finally {
+      if (timeoutHandle !== undefined) {
+        clearTimeout(timeoutHandle);
+      }
+    }
+  }
+
+  return forwardDjangoWithTimeoutResponse(
+    env,
+    buildContainerForwardRequest(request, {
+      workerSecret,
+      attachWorkerSecret,
+      bodyOverride: JSON.stringify(parsedBody),
+    })
+  );
+}
+
 export async function handleLibraryImportWithEdgeSSOT(
   request: Request,
   env: Env,
@@ -2739,7 +3152,8 @@ export function checkEdgeRateLimit(
     | "media"
     | "hn"
     | "folio_memory"
-    | "mcp",
+    | "mcp"
+    | "extensions",
   nowMs: number = Date.now()
 ): Response | null {
   if (hasValidWorkerSecret(request, env)) {
@@ -6965,6 +7379,13 @@ export class DjangoBackendContainer extends Container<Env> {
       // ADR-0019 SSOT: seal off direct public web HTML scraping in production Django containers;
       // public web articles must arrive via Cloudflare Edge Defuddle preextracted_content.
       DISABLE_DJANGO_PUBLIC_WEB_SCRAPING: env.DISABLE_DJANGO_PUBLIC_WEB_SCRAPING ?? "true",
+      ...(env.READERPOD_ENVIRONMENT ? { READERPOD_ENVIRONMENT: env.READERPOD_ENVIRONMENT } : {}),
+      ...(env.READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS
+        ? {
+            READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS:
+              env.READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS,
+          }
+        : {}),
       ...(env.DJANGO_SECRET_KEY ? { DJANGO_SECRET_KEY: env.DJANGO_SECRET_KEY } : {}),
       ...(workerSharedSecret
         ? {
@@ -7033,8 +7454,14 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
           .replace(/\/{2,}/g, "/")
           .replace(/\/+$/, "");
       } catch { /* Malformed paths have already been rejected. */ }
-      if (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) {
+      if (
+        (!productPath.startsWith("/v1/ops/") && isSignedProductRoute(request.method, productPath)) ||
+        (request.method !== "OPTIONS" && isExtensionApiPath(productPath))
+      ) {
         response = hideSignedProductFromSharedCaches(response, productPath);
+      }
+      if (productPath.startsWith("/v1/") && request.method !== "OPTIONS") {
+        response = applyCorsHeaders(request, effectiveEnv, response);
       }
       const result = withRequestIdHeader(response, requestId);
       observation?.finish(ctx, result.status);
@@ -7111,6 +7538,10 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
     }
     if (!isBackendReservedPath(url.pathname)) {
       return handlePloySiteProxy(request, env.PLOY_SITE_ORIGIN);
+    }
+
+    if (request.method === "OPTIONS" && endpointPath.startsWith("/v1/")) {
+      return handleCorsPreflight(request, env);
     }
 
     if (endpointPath === PRODUCT_ACCOUNT_INITIALIZATION) {
@@ -8336,6 +8767,23 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       }
       return upstream;
     }
+    const forwardWithTimeoutResponse = async (forwarded: Request): Promise<Response> => {
+      try {
+        return await fetchDjangoContainer(env, forwarded);
+      } catch (error) {
+        if (isUpstreamTimeoutError(error)) {
+          return Response.json(
+            {
+              error_code: "upstream_timeout",
+              message: "Backend request timed out. Please try again.",
+            },
+            { status: 504, headers: { "Cache-Control": "private, no-store" } }
+          );
+        }
+        throw error;
+      }
+    };
+
     if (
       request.method === "POST" &&
       (url.pathname === "/v1/library/imports" || url.pathname === "/v1/library/imports/")
@@ -8351,6 +8799,53 @@ export const createReaderPodWorker = (review?: FeedReviewSink) => ({
       const limited = checkEdgeRateLimit(request, env, "extract");
       if (limited) return limited;
       return handleLibraryItemReextract(request, reextractMatch[1], env, ctx, verifiedApiUserId);
+    }
+    if (isExtensionApiPath(endpointPath)) {
+      const limited = checkEdgeRateLimit(request, env, "extensions");
+      if (limited) return limited;
+
+      let extensionBodyText: string | undefined;
+      if (request.method === "POST" || request.method === "PATCH" || request.method === "PUT") {
+        const declaredLen = Number.parseInt(request.headers.get("Content-Length") || "", 10);
+        if (Number.isFinite(declaredLen) && declaredLen > MAX_EXTENSION_BODY_BYTES) {
+          return Response.json(
+            { error_code: "payload_too_large", message: "Request body exceeds 2.5 MB limit." },
+            { status: 413, headers: { "Cache-Control": "private, no-store" } }
+          );
+        }
+        try {
+          const bodyBytes = await readBoundedBytes(
+            new Response(request.body),
+            MAX_EXTENSION_BODY_BYTES + 1,
+            10_000
+          );
+          if (bodyBytes.byteLength > MAX_EXTENSION_BODY_BYTES) {
+            return Response.json(
+              { error_code: "payload_too_large", message: "Request body exceeds 2.5 MB limit." },
+              { status: 413, headers: { "Cache-Control": "private, no-store" } }
+            );
+          }
+          extensionBodyText = new TextDecoder("utf-8").decode(bodyBytes);
+        } catch {
+          return Response.json(
+            { error_code: "request_body_timeout", message: "Timed out reading request body." },
+            { status: 408, headers: { "Cache-Control": "private, no-store" } }
+          );
+        }
+      }
+
+      if (request.method === "POST" && endpointPath === "/v1/extended/extensions/imports") {
+        return handleExtensionImportWithEdgeSSOT(request, env, ctx, extensionBodyText);
+      }
+
+      return forwardDjangoWithTimeoutResponse(
+        env,
+        buildContainerForwardRequest(request, {
+          verifiedApiUserId,
+          workerSecret: getConfiguredWorkerSecret(env),
+          ...(extensionBodyText !== undefined ? { bodyOverride: extensionBodyText } : {}),
+        })
+      );
     }
     if (
       request.method === "POST" &&

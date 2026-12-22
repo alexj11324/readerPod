@@ -8,6 +8,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-insecure-readerpod-secret-key-change-me")
 DEBUG = os.environ.get("DJANGO_DEBUG", "true").lower() == "true"
+READERPOD_ENVIRONMENT = os.environ.get("READERPOD_ENVIRONMENT", "").strip().lower()
+READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS = os.environ.get(
+    "READERPOD_EXTENSION_ALLOWED_CALLBACK_ORIGINS", ""
+).strip()
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "*").split(",") if h.strip()]
 
 INSTALLED_APPS = [

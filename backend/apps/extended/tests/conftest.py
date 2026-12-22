@@ -12,6 +12,7 @@ from apps.extended.models import (
     ExportDeliveryLog,
     ExportIntegration,
     ExtendedDocument,
+    ExtensionOAuthCode,
     GmailConnection,
     NewsletterAlias,
 )
@@ -22,6 +23,7 @@ EXTENDED_MODELS = [
     NewsletterAlias,
     GmailConnection,
     BrowserExtensionToken,
+    ExtensionOAuthCode,
     ExtendedDocument,
     ExportIntegration,
     ExportDeliveryLog,
