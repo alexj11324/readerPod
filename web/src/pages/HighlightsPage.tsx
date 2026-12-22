@@ -173,7 +173,7 @@ export function HighlightsPage() {
   }, [groups, entries.length]);
 
   return (
-    <AppShell breadcrumbs={[{ label: 'Search', to: '/search' }, { label: 'Highlights' }]}>
+    <AppShell>
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-baseline gap-2.5">
           <h1 className="text-[26px] font-bold tracking-[-0.025em] text-[var(--text-primary)]">
@@ -194,7 +194,7 @@ export function HighlightsPage() {
             onChange={(e) => setFilterQuery(e.target.value)}
             placeholder="Filter highlights & notes…"
             aria-label="Filter highlights"
-            className="rp-card h-9 w-full pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:outline-none"
+            className="h-9 w-full rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] pl-9 pr-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] transition-colors focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none"
           />
         </div>
       </header>

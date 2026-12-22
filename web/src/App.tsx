@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'rea
 import { Loader2 } from 'lucide-react';
 import { ProductAccountGate } from './lib/ProductAccountGate';
 import { ReaderPodAuthProvider, useReaderPodAuth } from './lib/auth';
+import { SidebarProvider } from './lib/sidebar';
 import { ThemeProvider } from './lib/theme';
 import { ToastProvider } from './lib/toast';
 import { DiscoverPage } from './pages/DiscoverPage';
@@ -72,11 +73,13 @@ export default function App() {
   return (
     <ThemeProvider>
       <ReaderPodAuthProvider>
-        <ToastProvider>
-          <BrowserRouter>
-            <AppRoutes />
-          </BrowserRouter>
-        </ToastProvider>
+        <SidebarProvider>
+          <ToastProvider>
+            <BrowserRouter>
+              <AppRoutes />
+            </BrowserRouter>
+          </ToastProvider>
+        </SidebarProvider>
       </ReaderPodAuthProvider>
     </ThemeProvider>
   );

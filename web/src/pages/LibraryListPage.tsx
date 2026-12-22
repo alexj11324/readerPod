@@ -222,6 +222,11 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
     return items.filter((i) => !i.is_completed && i.progress_ratio < 0.95);
   }, [items, view, segment]);
 
+  const queueUnreadCount = useMemo(() => {
+    if (view !== 'queue' || loading) return undefined;
+    return items.filter((i) => !i.is_completed && i.progress_ratio < 0.95).length;
+  }, [items, view, loading]);
+
   const hasActiveFilter = Boolean(sourceType);
   const showBrowserSaveTip = view === 'queue' && segment === 'unread' && !tipDismissed && !hasActiveFilter;
 
@@ -382,8 +387,6 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
 
   const breadcrumbs: BreadcrumbItem[] | undefined = useMemo(() => {
     if (
-      view === 'favorites' ||
-      view === 'archive' ||
       view === 'all' ||
       view === 'tag' ||
       view === 'source' ||
@@ -406,6 +409,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
   return (
     <AppShell
       breadcrumbs={breadcrumbs}
+      queueUnreadCount={queueUnreadCount}
       onOpenSaveModal={() => setSaveModalOpen(true)}
     >
       {/* Header Row: Title + Unread/Read Segmented Toggle + Sort/Filter/View Controls */}
@@ -527,7 +531,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
       {view === 'queue' && (
         <form
           onSubmit={handleQuickSave}
-          className="rp-card mt-4 flex items-center gap-2 px-3.5 py-2 focus-within:border-[var(--accent-link)]"
+          className="mt-4 flex items-center gap-2 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-3.5 py-2 transition-colors focus-within:border-[var(--accent-link)] focus-within:bg-[var(--bg-card)]"
         >
           <Link2 className="h-4 w-4 shrink-0 text-[var(--text-faint)]" />
           <input
@@ -566,7 +570,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
         <section
           aria-label="Browser saving tip"
           data-testid="browser-save-tip"
-          className="rp-card mt-4 flex items-start justify-between gap-3 px-4 py-3.5 sm:items-center sm:px-5"
+          className="mt-4 flex items-start justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-3.5 sm:items-center sm:px-5"
         >
           <div className="flex items-start gap-3 sm:items-center">
             <div className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--accent-link-bg)] text-[var(--accent-link)] sm:mt-0">
@@ -612,7 +616,7 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
       {view === 'feeds' && (
         <section
           aria-label="Feed subscriptions"
-          className="rp-card mt-4 flex flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-5"
+          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-elevated)] px-4 py-3 sm:px-5"
         >
           <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
             <Rss className="h-4 w-4 text-[var(--accent-link)]" />
@@ -628,13 +632,13 @@ export function LibraryListPage({ view }: LibraryListPageProps) {
               </span>
             ))}
           </div>
-          <form onSubmit={handleSubscribeFeed} className="flex items-center gap-1.5">
+          <form onSubmit={handleSubscribeFeed} className="flex w-full items-center gap-1.5 sm:w-auto">
             <input
               type="url"
               value={feedUrlInput}
               onChange={(e) => setFeedUrlInput(e.target.value)}
               placeholder="Follow RSS or Atom URL…"
-              className="h-8 w-48 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none sm:w-56"
+              className="h-8 min-w-0 flex-1 rounded-full border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-faint)] focus:border-[var(--accent-link)] focus:bg-[var(--bg-card)] focus:outline-none sm:w-56 sm:flex-none"
             />
             <button
               type="submit"

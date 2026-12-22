@@ -6,12 +6,16 @@ import {
   ChevronLeft,
   ExternalLink,
   NotebookPen,
+  PanelLeft,
+  PanelLeftClose,
   Star,
   Type,
 } from 'lucide-react';
+import { AppSidebar } from '../components/AppSidebar';
 import { BlockRenderer } from '../components/BlockRenderer';
 import { HighlightEditPopover } from '../components/HighlightEditPopover';
 import { NotebookDrawer } from '../components/NotebookDrawer';
+import { SaveUrlModal } from '../components/SaveUrlModal';
 import { SelectionToolbar } from '../components/SelectionToolbar';
 import { TypographyPopover } from '../components/TypographyPopover';
 import { useApi } from '../lib/useApi';
@@ -21,6 +25,7 @@ import {
   formatPublishDate,
 } from '../lib/format';
 import { sanitizeLinkHref } from '../lib/highlightRenderer';
+import { useSidebar } from '../lib/sidebar';
 import { useTheme } from '../lib/theme';
 import { useToast } from '../lib/toast';
 import { computeSelectionAnchor, type SelectionAnchor } from '../lib/utf16';
@@ -92,6 +97,7 @@ export function ReaderPage() {
   const api = useApi();
   const { readerSettings } = useTheme();
   const { showToast } = useToast();
+  const { queueUnreadCount, setQueueUnreadCount } = useSidebar();
 
   const articleRef = useRef<HTMLDivElement>(null);
 
@@ -102,6 +108,9 @@ export function ReaderPage() {
   const [error, setError] = useState<string | null>(null);
 
   const [scrollProgress, setScrollProgress] = useState(0);
+  const [desktopSidebarOpen, setDesktopSidebarOpen] = useState(false);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [saveModalOpen, setSaveModalOpen] = useState(false);
   const [notebookOpen, setNotebookOpen] = useState(
     () => searchParams.get('notebook') === '1',
   );
@@ -344,7 +353,15 @@ export function ReaderPage() {
     }
   }, [api, item, showToast]);
 
-  // Keyboard shortcuts: H highlight, U underline, N highlight + note, E archive, Esc dismiss
+  const toggleReaderSidebar = useCallback(() => {
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setMobileSidebarOpen((v) => !v);
+    } else {
+      setDesktopSidebarOpen((v) => !v);
+    }
+  }, []);
+
+  // Keyboard shortcuts: [ sidebar, H highlight, U underline, N highlight + note, E archive, Esc dismiss
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -363,9 +380,17 @@ export function ReaderPage() {
           setEditingHighlight(null);
         } else if (typographyOpen) {
           setTypographyOpen(false);
+        } else if (mobileSidebarOpen) {
+          setMobileSidebarOpen(false);
         } else if (notebookOpen) {
           setNotebookOpen(false);
         }
+        return;
+      }
+
+      if (e.key === '[') {
+        e.preventDefault();
+        toggleReaderSidebar();
         return;
       }
 
@@ -395,7 +420,9 @@ export function ReaderPage() {
     selectionAnchor,
     editingHighlight,
     typographyOpen,
+    mobileSidebarOpen,
     notebookOpen,
+    toggleReaderSidebar,
     createHighlightFromAnchor,
     handleToggleArchive,
   ]);
@@ -562,24 +589,62 @@ export function ReaderPage() {
   return (
     <div
       className={[
-        'min-h-screen bg-[var(--reader-canvas)] text-[var(--reader-ink)] transition-colors',
+        'flex min-h-screen bg-[var(--reader-canvas)] text-[var(--reader-ink)] transition-colors',
         surfaceClass,
       ].join(' ')}
     >
-      {/* Substack-inspired Sticky Top Reader Bar */}
-      <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
-        <div className="mx-auto flex h-14 max-w-[1160px] items-center justify-between gap-3 px-4 sm:px-6">
-          {/* Left: Back to Queue */}
-          <button
-            type="button"
-            onClick={() => navigate('/queue')}
-            aria-label="Back to Queue"
-            data-testid="reader-back"
-            className="inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-          >
-            <ChevronLeft className="h-4 w-4" />
-            <span>Queue</span>
-          </button>
+      {/* Left Sidebar (defaults collapsed in Reader for distraction-free reading, 1-click / `[` toggle) */}
+      <AppSidebar
+        desktopOpen={desktopSidebarOpen}
+        mobileOpen={mobileSidebarOpen}
+        queueUnreadCount={queueUnreadCount}
+        onCollapseDesktop={() => setDesktopSidebarOpen(false)}
+        onCloseMobile={() => setMobileSidebarOpen(false)}
+        onSaveUrl={() => setSaveModalOpen(true)}
+      />
+
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* Clean Horizontal Sticky Top Reader Utility Bar */}
+        <header className="sticky top-0 z-30 border-b border-[var(--border-hairline)] bg-[var(--bg-topbar)] backdrop-blur-md">
+          <div className="mx-auto flex h-14 max-w-[1180px] items-center justify-between gap-3 px-4 sm:px-6">
+            {/* Left: Sidebar Toggle + Back to Queue */}
+            <div className="flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleReaderSidebar}
+                aria-label={
+                  desktopSidebarOpen || mobileSidebarOpen ? 'Hide sidebar' : 'Show sidebar'
+                }
+                aria-pressed={desktopSidebarOpen || mobileSidebarOpen}
+                title="Toggle sidebar ([)"
+                data-testid="reader-sidebar-toggle"
+                className={[
+                  'flex h-8 w-8 items-center justify-center rounded-lg transition-colors',
+                  desktopSidebarOpen || mobileSidebarOpen
+                    ? 'bg-[var(--accent-link-bg)] text-[var(--accent-link)]'
+                    : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]',
+                ].join(' ')}
+              >
+                {desktopSidebarOpen ? (
+                  <PanelLeftClose className="h-4 w-4" />
+                ) : (
+                  <PanelLeft className="h-4 w-4" />
+                )}
+              </button>
+
+              <span aria-hidden="true" className="h-4 w-px bg-[var(--border-hairline)]" />
+
+              <button
+                type="button"
+                onClick={() => navigate('/queue')}
+                aria-label="Back to Queue"
+                data-testid="reader-back"
+                className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1.5 text-xs font-semibold text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              >
+                <ChevronLeft className="h-4 w-4" />
+                <span>Queue</span>
+              </button>
+            </div>
 
           {/* Center: Compact article title + publisher */}
           <div className="hidden min-w-0 flex-1 text-center md:block">
@@ -699,12 +764,12 @@ export function ReaderPage() {
       </header>
 
       {/* Main Workspace: Elevated Paper Card + Docked Notebook Card */}
-      <div className="mx-auto flex max-w-[1160px] items-start justify-center gap-6 px-3 pb-24 pt-5 sm:px-6 sm:pt-8">
-        {/* Craft-inspired Elevated Editorial Paper Sheet */}
+      <div className="mx-auto flex w-full max-w-[1180px] items-start justify-center gap-6 px-3 pb-24 pt-5 sm:px-6 sm:pt-8">
+        {/* Elevated Editorial Paper Sheet */}
         <article
           ref={articleRef}
           data-testid="editorial-article"
-          className="w-full max-w-[740px] rounded-2xl border border-[var(--border-hairline)] bg-[var(--reader-paper)] px-6 py-9 shadow-xs sm:px-14 sm:py-13"
+          className="min-w-0 w-full max-w-[740px] flex-1 rounded-2xl border border-[var(--border-hairline)] bg-[var(--reader-paper)] px-6 py-9 shadow-xs sm:px-14 sm:py-13"
         >
           {/* Editorial Masthead */}
           <header className="mb-8 border-b border-[var(--border-hairline)] pb-6">
@@ -830,6 +895,18 @@ export function ReaderPage() {
           onDelete={(ann) => void handleDeleteAnnotation(ann.id)}
         />
       )}
+      </div>
+
+      <SaveUrlModal
+        open={saveModalOpen}
+        onClose={() => setSaveModalOpen(false)}
+        onSaved={(_savedItem, deduplicated) => {
+          showToast(deduplicated ? 'Already in your library' : 'Saved to Queue');
+          if (!deduplicated && typeof queueUnreadCount === 'number') {
+            setQueueUnreadCount(queueUnreadCount + 1);
+          }
+        }}
+      />
     </div>
   );
 }

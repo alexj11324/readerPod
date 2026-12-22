@@ -6,16 +6,19 @@
  * Grounded in ReaderPod iOS DesignTokens.swift, ReaderPodPalette, and ADR-0047.
  */
 :root {
-  --bg-canvas: #F3F3F5;
+  --bg-sidebar: #F5F5F7;
+  --bg-sidebar-hover: rgba(0, 0, 0, 0.05);
+  --bg-sidebar-control: #E8E8ED;
+  --bg-canvas: #FFFFFF;
   --bg-card: #FFFFFF;
   --bg-elevated: #F8F8FA;
-  --bg-control: #EBEBEF;
-  --bg-subtle: #F4F4F6;
-  --bg-hover: rgba(0, 0, 0, 0.045);
+  --bg-control: #ECECF0;
+  --bg-subtle: #F5F5F7;
+  --bg-hover: rgba(0, 0, 0, 0.04);
   --bg-active: #FFFFFF;
   --bg-popover: #FFFFFF;
-  --bg-topbar: rgba(243, 243, 245, 0.88);
-  --border-hairline: rgba(0, 0, 0, 0.08);
+  --bg-topbar: rgba(255, 255, 255, 0.88);
+  --border-hairline: rgba(0, 0, 0, 0.085);
   --border-strong: rgba(0, 0, 0, 0.16);
 
   --text-primary: #141416;
@@ -30,8 +33,8 @@
   --toast-fg: #FAFAFA;
   --toast-action: #6BB8FF;
 
-  /* Editorial paper sheet tokens (Craft-inspired card on grouped canvas) */
-  --reader-canvas: #F3F3F5;
+  /* Reader editorial sheet tokens (cool Apple/iPadOS neutral, zero warm beige) */
+  --reader-canvas: #F8F8FA;
   --reader-paper: #FFFFFF;
   --reader-ink: #1C1B19;
   --reader-muted: #6D6A66;
@@ -66,17 +69,20 @@
 }
 
 .dark {
+  --bg-sidebar: #141416;
+  --bg-sidebar-hover: rgba(255, 255, 255, 0.06);
+  --bg-sidebar-control: #222226;
   --bg-canvas: #0B0B0D;
-  --bg-card: #1C1C1E;
-  --bg-elevated: #242427;
-  --bg-control: #2C2C2E;
-  --bg-subtle: #232326;
-  --bg-hover: rgba(255, 255, 255, 0.065);
-  --bg-active: #2C2C2E;
-  --bg-popover: #1C1C1E;
+  --bg-card: #141416;
+  --bg-elevated: #18181B;
+  --bg-control: #242428;
+  --bg-subtle: #1D1D21;
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: #25252A;
+  --bg-popover: #1C1C1F;
   --bg-topbar: rgba(11, 11, 13, 0.88);
-  --border-hairline: rgba(255, 255, 255, 0.11);
-  --border-strong: rgba(255, 255, 255, 0.20);
+  --border-hairline: rgba(255, 255, 255, 0.095);
+  --border-strong: rgba(255, 255, 255, 0.18);
 
   --text-primary: #F5F5F7;
   --text-secondary: #B8B8C0;
@@ -91,7 +97,7 @@
   --toast-action: #6BB8FF;
 
   --reader-canvas: #0B0B0D;
-  --reader-paper: #161618;
+  --reader-paper: #141416;
   --reader-ink: #ECECE9;
   --reader-muted: #9898A0;
 
@@ -130,7 +136,7 @@
 }
 
 .reader-surface-paper {
-  --reader-canvas: #F3F3F5;
+  --reader-canvas: #F8F8FA;
   --reader-paper: #FFFFFF;
   --reader-ink: #1C1B19;
   --reader-muted: #6D6A66;
