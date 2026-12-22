@@ -64,6 +64,7 @@ import re
 import sys
 from collections import defaultdict
 from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -71,14 +72,25 @@ BASELINE_SCHEMA_VERSION = "1.0.0"
 DEFAULT_BASELINE_REL = Path("docs/governance/perf-guard-baseline.json")
 
 RULE_IDS: tuple[str, ...] = (
+    "temp_patch_expired_or_malformed",
     "direct_boto3_client",
     "io_inside_atomic_tx",
     "undeferred_content_json",
     "loop_save_or_create",
     "worker_hardcoded_primary_container",
+    "read_path_sync_saas_rpc",
+    "edge_asset_django_hop",
 )
 
+# Rules that can NEVER be exempted via baseline JSON (always exit 1 on any violation).
+NON_BASELINEABLE_RULES: frozenset[str] = frozenset({"temp_patch_expired_or_malformed"})
+
 RULE_REMEDIATION: dict[str, str] = {
+    "temp_patch_expired_or_malformed": (
+        "Every temporary mitigation MUST use exact syntax `TEMP-PATCH(expires=YYYY-MM-DD, issue=#<digits>)` "
+        "with a valid non-expired ISO date. Replace expired patches with the root-cause architectural fix "
+        "tracked in the linked GitHub Issue."
+    ),
     "direct_boto3_client": (
         "Reuse the cached thread-safe R2/S3 singleton in `backend/apps/library/storage.py` "
         "(or approved central R2 client module) instead of instantiating `boto3.client(...)` directly."
@@ -100,6 +112,15 @@ RULE_REMEDIATION: dict[str, str] = {
         "hardcoding `getContainer(..., \"primary\")` (or annotate leader-only calls with "
         "`// perf-allow: primary-container-leader`)."
     ),
+    "read_path_sync_saas_rpc": (
+        "Never invoke synchronous RevenueCat (`api.revenuecat.com` / `fetchRevenueCat*` / "
+        "`verifiedRevenueCatMembership`) from read-path/router modules. Serve cached entitlement "
+        "state via the designated quota/membership Durable Object or webhook sync module."
+    ),
+    "edge_asset_django_hop": (
+        "Pure-Edge avatar, media proxy, and publisher-asset handlers MUST serve strictly from R2 / "
+        "Edge Cache without calling `getContainer(...)` or `DJANGO_BACKEND`."
+    ),
 }
 
 APPROVED_BOTO3_SINGLETON_FILES: frozenset[str] = frozenset(
@@ -111,6 +132,30 @@ APPROVED_BOTO3_SINGLETON_FILES: frozenset[str] = frozenset(
 )
 
 APPROVED_PRIMARY_CONTAINER_FILES: frozenset[str] = frozenset()
+
+APPROVED_SAAS_RPC_FILES: frozenset[str] = frozenset(
+    {
+        "infra/workers/user-quota-do.ts",
+        "infra/workers/revenuecat-membership.ts",
+        "backend/apps/accounts/webhooks.py",
+        "backend/apps/accounts/revenuecat.py",
+        "backend/apps/sync/webhooks.py",
+    }
+)
+
+TEMP_PATCH_TOKEN_RE = re.compile(r"\bTEMP-PATCH\b")
+TEMP_PATCH_EXACT_RE = re.compile(
+    r"\bTEMP-PATCH\(expires=(\d{4}-\d{2}-\d{2}),\s*issue=#([1-9]\d*)\)"
+)
+
+SYNC_SAAS_RPC_RE = re.compile(
+    r"""(?:api\.revenuecat\.com|\bfetchRevenueCat[A-Za-z0-9_]*\s*\(|\bverifiedRevenueCatMembership\s*\()"""
+)
+
+PURE_EDGE_ASSET_HANDLER_RE = re.compile(
+    r"""\bexport\s+(?:async\s+)?function\s+(handleAuthorAvatarServe|handlePublisherAssetServe|handleMediaImageProxy|handleImageProxy)\s*\("""
+)
+DJANGO_HOP_IN_EDGE_ASSET_RE = re.compile(r"""\b(?:getContainer\s*\(|DJANGO_BACKEND\b)""")
 
 IO_METHOD_NAMES: frozenset[str] = frozenset(
     {
@@ -547,21 +592,114 @@ def _is_hot_service_or_api_file(rel_path: str) -> bool:
     return True
 
 
-def inspect_python_file(path: Path, repo_root: Path) -> list[Finding]:
+def inspect_temp_patch_markers(
+    rel_path: str,
+    lines: list[str],
+    *,
+    today_utc: date,
+) -> list[Finding]:
+    """Validate every `TEMP-PATCH` annotation in comments for exact format and non-expiry."""
+    findings: list[Finding] = []
+    for idx, line in enumerate(lines, start=1):
+        if not TEMP_PATCH_TOKEN_RE.search(line):
+            continue
+        match = TEMP_PATCH_EXACT_RE.search(line)
+        if not match:
+            findings.append(
+                Finding(
+                    rule="temp_patch_expired_or_malformed",
+                    file=rel_path,
+                    line=idx,
+                    detail=(
+                        "Malformed `TEMP-PATCH` marker — required exact syntax: "
+                        "`TEMP-PATCH(expires=YYYY-MM-DD, issue=#<digits>)`"
+                    ),
+                )
+            )
+            continue
+
+        raw_date, issue_num = match.group(1), match.group(2)
+        try:
+            expires_on = date.fromisoformat(raw_date)
+        except ValueError:
+            findings.append(
+                Finding(
+                    rule="temp_patch_expired_or_malformed",
+                    file=rel_path,
+                    line=idx,
+                    detail=(
+                        f"Invalid ISO expiry date `{raw_date}` in "
+                        f"`TEMP-PATCH(expires={raw_date}, issue=#{issue_num})`"
+                    ),
+                )
+            )
+            continue
+
+        if expires_on < today_utc:
+            findings.append(
+                Finding(
+                    rule="temp_patch_expired_or_malformed",
+                    file=rel_path,
+                    line=idx,
+                    detail=(
+                        f"Expired `TEMP-PATCH` (expires={raw_date} < today={today_utc.isoformat()}, "
+                        f"issue=#{issue_num}) — replace with permanent root-cause fix"
+                    ),
+                )
+            )
+    return findings
+
+
+def _extract_braced_function_span(code_only: str, fn_start_idx: int) -> tuple[int, int] | None:
+    """Locate the `{ ... }` body span for a TS function starting at `fn_start_idx`."""
+    open_brace = code_only.find("{", fn_start_idx)
+    if open_brace == -1:
+        return None
+    depth = 0
+    in_string: str | None = None
+    i = open_brace
+    n = len(code_only)
+    while i < n:
+        ch = code_only[i]
+        if in_string is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_string:
+                in_string = None
+            i += 1
+            continue
+        if ch in {'"', "'", "`"}:
+            in_string = ch
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return open_brace, i + 1
+        i += 1
+    return None
+
+
+def inspect_python_file(path: Path, repo_root: Path, *, today_utc: date) -> list[Finding]:
     rel_path = path.relative_to(repo_root).as_posix()
     source = path.read_text(encoding="utf-8")
     lines = source.splitlines()
+    findings = inspect_temp_patch_markers(rel_path, lines, today_utc=today_utc)
     try:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError as exc:
-        return [
+        findings.append(
             Finding(
                 rule="direct_boto3_client",
                 file=rel_path,
                 line=exc.lineno or 1,
                 detail=f"SyntaxError parsing Python module: {exc}",
             )
-        ]
+        )
+        return findings
 
     parents = _build_parent_map(tree)
     visitor = _PythonPerfVisitor(
@@ -571,7 +709,28 @@ def inspect_python_file(path: Path, repo_root: Path) -> list[Finding]:
         is_hot_service_or_api=_is_hot_service_or_api_file(rel_path),
     )
     visitor.visit(tree)
-    return visitor.findings
+    findings.extend(visitor.findings)
+
+    # Fitness function: read_path_sync_saas_rpc in Python backend outside approved webhook/billing modules
+    if rel_path not in APPROVED_SAAS_RPC_FILES:
+        for idx, line in enumerate(lines, start=1):
+            code_part = line.split("#", 1)[0]
+            if SYNC_SAAS_RPC_RE.search(code_part) and not _has_allow_marker(
+                lines, idx, "perf-allow: saas-rpc-cached"
+            ):
+                findings.append(
+                    Finding(
+                        rule="read_path_sync_saas_rpc",
+                        file=rel_path,
+                        line=idx,
+                        detail=(
+                            "Synchronous RevenueCat SaaS RPC outside approved quota/membership/"
+                            "webhook module"
+                        ),
+                    )
+                )
+
+    return findings
 
 
 def _strip_ts_comments_preserving_lines(source: str) -> str:
@@ -619,35 +778,82 @@ def _strip_ts_comments_preserving_lines(source: str) -> str:
     return "".join(result)
 
 
-def inspect_worker_ts_file(path: Path, repo_root: Path) -> list[Finding]:
+def inspect_worker_ts_file(path: Path, repo_root: Path, *, today_utc: date) -> list[Finding]:
     rel_path = path.relative_to(repo_root).as_posix()
-    if rel_path in APPROVED_PRIMARY_CONTAINER_FILES:
-        return []
     raw = path.read_text(encoding="utf-8")
     lines = raw.splitlines()
     code_only = _strip_ts_comments_preserving_lines(raw)
 
-    findings: list[Finding] = []
-    for match in PRIMARY_CONTAINER_RE.finditer(code_only):
-        start_line = code_only.count("\n", 0, match.start()) + 1
-        end_line = code_only.count("\n", 0, match.end()) + 1
-        if _has_allow_marker_range(
-            lines, start_line, end_line, "perf-allow: primary-container-leader"
-        ):
-            continue
-        findings.append(
-            Finding(
-                rule="worker_hardcoded_primary_container",
-                file=rel_path,
-                line=start_line,
-                detail='Hardcoded `getContainer(..., "primary")` outside leader-only allowlist',
+    findings = inspect_temp_patch_markers(rel_path, lines, today_utc=today_utc)
+
+    # Rule: worker_hardcoded_primary_container
+    if rel_path not in APPROVED_PRIMARY_CONTAINER_FILES:
+        for match in PRIMARY_CONTAINER_RE.finditer(code_only):
+            start_line = code_only.count("\n", 0, match.start()) + 1
+            end_line = code_only.count("\n", 0, match.end()) + 1
+            if _has_allow_marker_range(
+                lines, start_line, end_line, "perf-allow: primary-container-leader"
+            ):
+                continue
+            findings.append(
+                Finding(
+                    rule="worker_hardcoded_primary_container",
+                    file=rel_path,
+                    line=start_line,
+                    detail='Hardcoded `getContainer(..., "primary")` outside leader-only allowlist',
+                )
             )
-        )
+
+    # Rule: read_path_sync_saas_rpc
+    if rel_path not in APPROVED_SAAS_RPC_FILES:
+        for match in SYNC_SAAS_RPC_RE.finditer(code_only):
+            start_line = code_only.count("\n", 0, match.start()) + 1
+            end_line = code_only.count("\n", 0, match.end()) + 1
+            if _has_allow_marker_range(
+                lines, start_line, end_line, "perf-allow: saas-rpc-cached"
+            ):
+                continue
+            findings.append(
+                Finding(
+                    rule="read_path_sync_saas_rpc",
+                    file=rel_path,
+                    line=start_line,
+                    detail=(
+                        "Synchronous RevenueCat SaaS RPC outside approved quota/membership/"
+                        "webhook module"
+                    ),
+                )
+            )
+
+    # Rule: edge_asset_django_hop (pure-Edge avatar/publisher-asset/media-proxy handlers)
+    for fn_match in PURE_EDGE_ASSET_HANDLER_RE.finditer(code_only):
+        fn_name = fn_match.group(1)
+        span = _extract_braced_function_span(code_only, fn_match.end())
+        if span is None:
+            continue
+        body_start, body_end = span
+        body_slice = code_only[body_start:body_end]
+        for hop_match in DJANGO_HOP_IN_EDGE_ASSET_RE.finditer(body_slice):
+            abs_pos = body_start + hop_match.start()
+            hop_line = code_only.count("\n", 0, abs_pos) + 1
+            findings.append(
+                Finding(
+                    rule="edge_asset_django_hop",
+                    file=rel_path,
+                    line=hop_line,
+                    detail=(
+                        f"Pure-Edge asset handler `{fn_name}` invokes Django container "
+                        f"(`{hop_match.group(0).strip()}`)"
+                    ),
+                )
+            )
+
     return findings
 
 
-def scan_repository(repo_root: Path) -> list[Finding]:
+def scan_repository(repo_root: Path, *, today_utc: date | None = None) -> list[Finding]:
     """Scan `backend/apps/` and `infra/workers/` + `infra/workflows/`."""
+    effective_today = today_utc or datetime.now(timezone.utc).date()
     findings: list[Finding] = []
 
     backend_apps = repo_root / "backend" / "apps"
@@ -658,7 +864,7 @@ def scan_repository(repo_root: Path) -> list[Finding]:
             rel_path = py_file.relative_to(repo_root).as_posix()
             if not _should_scan_python_file(rel_path):
                 continue
-            findings.extend(inspect_python_file(py_file, repo_root))
+            findings.extend(inspect_python_file(py_file, repo_root, today_utc=effective_today))
 
     for ts_dir_rel in ("infra/workers", "infra/workflows"):
         ts_dir = repo_root / ts_dir_rel
@@ -670,7 +876,9 @@ def scan_repository(repo_root: Path) -> list[Finding]:
             rel_path = ts_file.relative_to(repo_root).as_posix()
             if "/__tests__/" in f"/{rel_path}" or ts_file.name.endswith(".d.ts"):
                 continue
-            findings.extend(inspect_worker_ts_file(ts_file, repo_root))
+            findings.extend(
+                inspect_worker_ts_file(ts_file, repo_root, today_utc=effective_today)
+            )
 
     findings.sort()
     return findings
@@ -688,13 +896,17 @@ def counts_by_rule_and_file(findings: list[Finding]) -> dict[str, dict[str, int]
 
 
 def build_baseline_payload(findings: list[Finding]) -> dict[str, Any]:
-    counts = counts_by_rule_and_file(findings)
+    baselineable_findings = [f for f in findings if f.rule not in NON_BASELINEABLE_RULES]
+    counts = counts_by_rule_and_file(baselineable_findings)
+    for rule in NON_BASELINEABLE_RULES:
+        counts[rule] = {}
     totals = {rule: sum(files.values()) for rule, files in counts.items()}
     return {
         "schema_version": BASELINE_SCHEMA_VERSION,
         "policy": (
             "Strictly monotonic ratchet: current findings per (rule, file) must NEVER exceed "
-            "this baseline. Burn counts down to 0 across Waves 1-4; never raise counts."
+            "this baseline. `temp_patch_expired_or_malformed` has ZERO baseline exemption and "
+            "always fails CI. Burn all remaining debt counts down to 0 across Waves 1-4."
         ),
         "totals": totals,
         "total_debt": sum(totals.values()),
@@ -746,7 +958,8 @@ def evaluate_ratchet(
     all_rules = sorted(set(RULE_IDS) | set(current_counts.keys()) | set(baseline_counts.keys()))
     for rule in all_rules:
         cur_files = current_counts.get(rule, {})
-        base_files = baseline_counts.get(rule, {})
+        # Non-baselineable rules (e.g. `temp_patch_expired_or_malformed`) NEVER honor baseline exemptions.
+        base_files = {} if rule in NON_BASELINEABLE_RULES else baseline_counts.get(rule, {})
         for file_path in sorted(set(cur_files.keys()) | set(base_files.keys())):
             cur = cur_files.get(file_path, 0)
             base = base_files.get(file_path, 0)
@@ -830,11 +1043,30 @@ def main(argv: list[str] | None = None) -> int:
         help="Write/refresh the baseline JSON from current repository findings.",
     )
     parser.add_argument(
+        "--today",
+        type=str,
+        default=None,
+        help="Override UTC date (YYYY-MM-DD) for deterministic TEMP-PATCH expiry checks.",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         help="Emit machine-readable JSON findings/summary to stdout.",
     )
     args = parser.parse_args(argv)
+
+    today_utc: date
+    if args.today is not None:
+        try:
+            today_utc = date.fromisoformat(args.today)
+        except ValueError:
+            print(
+                f"ERROR: Invalid --today date `{args.today}` (expected YYYY-MM-DD).",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        today_utc = datetime.now(timezone.utc).date()
 
     repo_root = args.root.resolve()
     baseline_path = (
@@ -843,7 +1075,7 @@ def main(argv: list[str] | None = None) -> int:
         else (repo_root / DEFAULT_BASELINE_REL)
     )
 
-    findings = scan_repository(repo_root)
+    findings = scan_repository(repo_root, today_utc=today_utc)
 
     if args.write_baseline:
         payload = build_baseline_payload(findings)

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 
+import { handleAuthorAvatarServe } from "../author-registry.ts";
 import {
   applyPublisherDiversityCap,
   buildSectionItems,
@@ -20,6 +21,7 @@ import {
   DEFAULT_ROUTE_SLO_BUDGETS,
   RequestPerfTracker,
 } from "../perf-telemetry.ts";
+import { handlePublisherAssetServe } from "../publisher-brand.ts";
 
 function createCountingR2Bucket(initialEntries = []) {
   const store = new Map();
@@ -400,6 +402,63 @@ describe("Pillar 1 + Pillar 2: Worker Counting-Mock Budgets & 10x Scale-Shape Te
       assert.equal(ttsFetchCalls, 0, "TTS R2 cache hit must perform 0 upstream TTS fetches");
       assert.equal(bucket.counts.gets, 1, "TTS R2 cache hit should perform 1 R2 GET");
       assert.equal(bucket.counts.puts, 0, "TTS R2 cache hit must perform 0 R2 PUTs");
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it("pure-Edge avatar & publisher-asset routes serve from R2 with 0 Django hops and 0 RevenueCat calls", async () => {
+    const originalFetch = globalThis.fetch;
+    const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    const publisherAssetKey = `${"0123456789abcdef".repeat(4)}.png`;
+    const avatarKey = `${"fedcba9876543210".repeat(4)}.jpg`;
+
+    const bucket = createCountingR2Bucket([
+      [`publishers/assets/${publisherAssetKey}`, pngBytes],
+      [`authors/avatars/${avatarKey}`, jpgBytes],
+    ]);
+
+    let djangoHops = 0;
+    let revenueCatCalls = 0;
+    let upstreamFetches = 0;
+
+    const djangoBackendStub = {
+      async __fetch() {
+        djangoHops += 1;
+        throw new Error("Pure-Edge asset route must never hop to Django container");
+      },
+    };
+
+    globalThis.fetch = async (url) => {
+      upstreamFetches += 1;
+      if (String(url).includes("revenuecat.com")) {
+        revenueCatCalls += 1;
+      }
+      throw new Error(`Pure-Edge asset route must never issue upstream fetch: ${String(url)}`);
+    };
+
+    try {
+      const pubResp = await handlePublisherAssetServe(
+        new Request(`https://api.readerpod.app/v1/publishers/asset/${publisherAssetKey}`),
+        publisherAssetKey,
+        { CONTENT_BUCKET: bucket, DJANGO_BACKEND: djangoBackendStub }
+      );
+      assert.equal(pubResp.status, 200);
+      assert.deepEqual(new Uint8Array(await pubResp.arrayBuffer()), pngBytes);
+
+      const avatarResp = await handleAuthorAvatarServe(
+        new Request(`https://api.readerpod.app/v1/authors/avatar/${avatarKey}`),
+        avatarKey,
+        { CONTENT_BUCKET: bucket, DJANGO_BACKEND: djangoBackendStub }
+      );
+      assert.equal(avatarResp.status, 200);
+      assert.deepEqual(new Uint8Array(await avatarResp.arrayBuffer()), jpgBytes);
+
+      assert.equal(djangoHops, 0, "Avatar and publisher-asset routes must emit 0 Django container hops");
+      assert.equal(revenueCatCalls, 0, "Avatar and publisher-asset routes must emit 0 RevenueCat calls");
+      assert.equal(upstreamFetches, 0, "Avatar and publisher-asset routes must emit 0 upstream fetches");
+      assert.equal(bucket.counts.gets, 2, "Expected 1 R2 GET per asset serve");
     } finally {
       globalThis.fetch = originalFetch;
     }

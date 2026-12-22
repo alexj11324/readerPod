@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import date
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -185,6 +186,144 @@ class PerfArchitectureGuardRuleTests(unittest.TestCase):
                 f for f in findings if f.rule == "worker_hardcoded_primary_container"
             ]
             self.assertEqual([f.line for f in worker_findings], [4, 7])
+
+    def test_read_path_sync_saas_rpc_and_edge_asset_django_hop(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_file(
+                root,
+                "infra/workers/revenuecat-membership.ts",
+                'export const rc = () => fetch("https://api.revenuecat.com/v2/test");\n',
+            )
+            _write_file(
+                root,
+                "infra/workers/discover.ts",
+                (
+                    'export async function badReadPath() {\n'
+                    '  await fetch("https://api.revenuecat.com/v2/customers/u1");\n'
+                    '  await fetchRevenueCatSubscriber("u1");\n'
+                    '  // perf-allow: saas-rpc-cached\n'
+                    '  await fetchRevenueCatCached("u1");\n'
+                    '}\n'
+                ),
+            )
+            _write_file(
+                root,
+                "infra/workers/publisher-brand.ts",
+                (
+                    'export async function handlePublisherAssetServe(req: Request, key: string, env: Env) {\n'
+                    '  return getContainer(env.DJANGO_BACKEND, "shard-1").fetch(req);\n'
+                    '}\n'
+                    'export async function handleAuthorAvatarServe(req: Request, key: string, env: Env) {\n'
+                    '  return env.CONTENT_BUCKET.get(key);\n'
+                    '}\n'
+                ),
+            )
+
+            findings = guard.scan_repository(root)
+            saas_findings = [f for f in findings if f.rule == "read_path_sync_saas_rpc"]
+            self.assertEqual([(f.file, f.line) for f in saas_findings], [
+                ("infra/workers/discover.ts", 2),
+                ("infra/workers/discover.ts", 3),
+            ])
+
+            asset_hop_findings = [f for f in findings if f.rule == "edge_asset_django_hop"]
+            self.assertEqual(len(asset_hop_findings), 2)
+            self.assertTrue(
+                all(
+                    f.file == "infra/workers/publisher-brand.ts" and f.line == 2
+                    for f in asset_hop_findings
+                )
+            )
+
+    def test_temp_patch_expiry_format_and_zero_baseline_exemption(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            baseline_path = root / "docs/governance/perf-guard-baseline.json"
+
+            # Valid future TEMP-PATCH in both Python and TypeScript -> 0 violations
+            py_file = _write_file(
+                root,
+                "backend/apps/library/service.py",
+                "# TEMP-PATCH(expires=2027-01-15, issue=#930): short-term guard\nx = 1\n",
+            )
+            ts_file = _write_file(
+                root,
+                "infra/workers/router.ts",
+                "// TEMP-PATCH(expires=2026-12-22, issue=#930): expires today (still valid)\nexport const ok = 1;\n",
+            )
+            valid_findings = guard.scan_repository(root, today_utc=date(2026, 12, 22))
+            self.assertEqual(
+                [f for f in valid_findings if f.rule == "temp_patch_expired_or_malformed"],
+                [],
+            )
+
+            # Expired TEMP-PATCH, malformed TEMP-PATCH, and invalid calendar date
+            py_file.write_text(
+                (
+                    "# TEMP-PATCH(expires=2026-12-21, issue=#930): expired yesterday\n"
+                    "# TEMP-PATCH: missing parens and issue\n"
+                    "# TEMP-PATCH(expires=2026-02-30, issue=#930): invalid calendar date\n"
+                ),
+                encoding="utf-8",
+            )
+            ts_file.write_text(
+                (
+                    "// TEMP-PATCH(expires=2026-12-20, issue=#930): expired TS patch\n"
+                    "// TEMP-PATCH(expires=2027-01-01): missing issue number\n"
+                ),
+                encoding="utf-8",
+            )
+            bad_findings = [
+                f
+                for f in guard.scan_repository(root, today_utc=date(2026, 12, 22))
+                if f.rule == "temp_patch_expired_or_malformed"
+            ]
+            self.assertEqual(
+                [(f.file, f.line) for f in bad_findings],
+                [
+                    ("backend/apps/library/service.py", 1),
+                    ("backend/apps/library/service.py", 2),
+                    ("backend/apps/library/service.py", 3),
+                    ("infra/workers/router.ts", 1),
+                    ("infra/workers/router.ts", 2),
+                ],
+            )
+
+            # Even if someone hand-edits the baseline JSON to allow `temp_patch_expired_or_malformed`,
+            # `--check --today 2026-12-22` MUST still FAIL (exit 1) — ZERO baseline exemption!
+            baseline_path.parent.mkdir(parents=True, exist_ok=True)
+            baseline_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0.0",
+                        "counts": {
+                            "temp_patch_expired_or_malformed": {
+                                "backend/apps/library/service.py": 99,
+                                "infra/workers/router.ts": 99,
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = guard.main(
+                    [
+                        "--root",
+                        str(root),
+                        "--baseline",
+                        str(baseline_path),
+                        "--today",
+                        "2026-12-22",
+                        "--check",
+                    ]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("temp_patch_expired_or_malformed", err.getvalue())
+            self.assertIn("Expired `TEMP-PATCH`", err.getvalue())
+            self.assertIn("Malformed `TEMP-PATCH`", err.getvalue())
 
 
 class PerfArchitectureRatchetTests(unittest.TestCase):
