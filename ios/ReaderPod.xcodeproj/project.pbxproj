@@ -1610,7 +1610,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios;
 				PRODUCT_NAME = ReaderPod;
 				SDKROOT = iphoneos;
@@ -1732,7 +1732,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.share;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
@@ -1833,7 +1833,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.dev;
 				PRODUCT_NAME = ReaderPod;
 				PROVISIONING_PROFILE_SPECIFIER = "$(READERPOD_DEV_APP_PROFILE)";
@@ -1896,7 +1896,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios;
 				PRODUCT_NAME = ReaderPod;
 				SDKROOT = iphoneos;
@@ -1944,7 +1944,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.share;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
@@ -2108,7 +2108,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.dev.share;
 				PROVISIONING_PROFILE_SPECIFIER = "$(READERPOD_DEV_SHARE_PROFILE)";
 				READERPOD_APP_GROUP = group.app.readerpod.dev.shared;
@@ -2137,7 +2137,7 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios.share;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
@@ -2258,7 +2258,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.0.1;
+				MARKETING_VERSION = 1.0.2;
 				PRODUCT_BUNDLE_IDENTIFIER = app.readerpod.ios;
 				PRODUCT_NAME = ReaderPod;
 				SDKROOT = iphoneos;
